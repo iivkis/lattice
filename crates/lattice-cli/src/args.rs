@@ -121,7 +121,7 @@ impl Args {
         // silently accepting them would make "the command exists" look like
         // conformance. See `STATUS.md` §15.2 for the inventory.
         let allowed: &[&str] = match self.command.as_str() {
-            "check" => &["json", "first", "triple"],
+            "check" => &["json", "first"],
             "build" => &["target", "triple", "fp-mode", "freestanding", "o", "quiet"],
             "run" => &["entry", "caps", "arg", "deterministic"],
             "test" => &["suite"],
@@ -129,7 +129,7 @@ impl Args {
             "stats" => &["json", "first"],
             "mask" => &["stats", "json", "first"],
             "doc" => &["o", "json", "first"],
-            "format" => &["check", "write", "json", "surface"],
+            "format" => &["check", "write", "json"],
             "audit-repo" => &["root", "json"],
             "help" | "version" => &[],
             _ => return Ok(()),
@@ -241,5 +241,37 @@ mod tests {
     fn a_missing_value_is_an_error() {
         let e = Args::parse(&argv("build f.lat --target")).unwrap_err();
         assert!(e.contains("needs a value"), "{e}");
+    }
+
+    #[test]
+    fn a_flag_the_command_does_not_read_is_a_usage_error() {
+        // §15.2 lists these, but the code reads none of them. Accepting one and
+        // ignoring it would make "the command exists" look like conformance.
+        for line in [
+            "run f.lat --json",
+            "check f.lat --triple x86_64-unknown-linux-gnu",
+            "format f.lat --surface",
+            "build f.lat --target llvm-ir -o o.ll --emit-header h.h",
+            "audit-repo --std-dir std/",
+        ] {
+            let a = Args::parse(&argv(line)).unwrap();
+            let err = a.validate().expect_err(line);
+            assert!(err.contains("has no flag"), "{line}: {err}");
+        }
+        // Values the command does read stay accepted.
+        assert!(
+            Args::parse(&argv("build f.lat --target llvm-ir -o o.ll --triple t"))
+                .unwrap()
+                .validate()
+                .is_ok()
+        );
+        assert!(Args::parse(&argv("format f.lat --check"))
+            .unwrap()
+            .validate()
+            .is_ok());
+        assert!(Args::parse(&argv("run f.lat --entry main --caps sql"))
+            .unwrap()
+            .validate()
+            .is_ok());
     }
 }
