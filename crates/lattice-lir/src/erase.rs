@@ -403,12 +403,9 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         let mut instrs = Vec::new();
         let mut results = Vec::new();
         for ins in &r.instrs {
-            match translate(ins, &mut ctx, opts, &mut secrets) {
-                Some((l, res)) => {
-                    instrs.push(l);
-                    results.push(res);
-                }
-                None => {}
+            if let Some((l, res)) = translate(ins, &mut ctx, opts, &mut secrets) {
+                instrs.push(l);
+                results.push(res);
             }
         }
         let term = translate_term(&r.term, &ctx, core.entry, core, opts);

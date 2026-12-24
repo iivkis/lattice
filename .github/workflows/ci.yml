@@ -82,7 +82,17 @@ jobs:
           grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' /tmp/clippy.txt | head -n 200 \
             | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
           grep -E '(generated|could not compile|previous error)' /tmp/clippy.txt | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+          # GitHub keeps only 10 annotations per step: the full list goes to an artifact.
+          cp /tmp/clippy.txt "$RUNNER_TEMP/clippy-findings.txt"
           exit $status
+
+      - name: clippy findings (artifact)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clippy-findings
+          path: ${{ runner.temp }}/clippy-findings.txt
+          if-no-files-found: ignore
 
       # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
       - name: test

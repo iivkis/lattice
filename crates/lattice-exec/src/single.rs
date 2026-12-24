@@ -44,6 +44,12 @@ pub struct Cx {
     bare: bool,
 }
 
+impl Default for Cx {
+    fn default() -> Self {
+        Cx::new()
+    }
+}
+
 impl Cx {
     pub fn bare() -> Cx {
         Cx {

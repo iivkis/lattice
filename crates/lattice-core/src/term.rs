@@ -60,17 +60,21 @@ impl Fraction {
         self.num >= 0
     }
     #[allow(clippy::should_implement_trait)] // inherent API; callers use method syntax
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn add(self, o: Fraction) -> Fraction {
         Fraction::new(self.num * o.den + o.num * self.den, self.den * o.den)
     }
     #[allow(clippy::should_implement_trait)]
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn sub(self, o: Fraction) -> Fraction {
         self.add(o.neg())
     }
     #[allow(clippy::should_implement_trait)]
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn mul(self, o: Fraction) -> Fraction {
         Fraction::new(self.num * o.num, self.den * o.den)
     }
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn div(self, o: Fraction) -> Option<Fraction> {
         if o.num == 0 {
             None
@@ -113,6 +117,7 @@ impl Fraction {
             ))
         }
     }
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn neg(self) -> Fraction {
         Fraction {
             num: -self.num,
@@ -172,6 +177,7 @@ impl LinExpr {
             constant: 0,
         }
     }
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn add(mut self, o: &LinExpr) -> LinExpr {
         for (k, v) in &o.coeffs {
             *self.coeffs.entry(k.clone()).or_insert(0) += *v;
@@ -180,6 +186,7 @@ impl LinExpr {
         self.normalize();
         self
     }
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn sub(mut self, o: &LinExpr) -> LinExpr {
         for (k, v) in &o.coeffs {
             *self.coeffs.entry(k.clone()).or_insert(0) -= *v;
@@ -195,6 +202,7 @@ impl LinExpr {
         self.constant *= k;
         self
     }
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn neg(self) -> LinExpr {
         self.scale(-1)
     }
@@ -275,9 +283,10 @@ pub struct RLinExpr {
 }
 
 impl RLinExpr {
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn add(mut self, o: &RLinExpr) -> RLinExpr {
         for (k, v) in &o.coeffs {
-            let e = self.coeffs.entry(k.clone()).or_insert(Fraction::zero());
+            let e = self.coeffs.entry(k.clone()).or_default();
             *e = e.add(*v);
         }
         self.constant = self.constant.add(o.constant);
@@ -429,6 +438,7 @@ impl Interval {
         };
         lo_ok && hi_ok
     }
+    #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn add(self, o: Interval) -> Interval {
         Interval {
             lo: match (self.lo, o.lo) {
