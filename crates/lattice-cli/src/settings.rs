@@ -187,14 +187,15 @@ pub fn check_lock(st: &Settings, mode: Option<BuildMod>) -> Result<(), Diagnosti
             .as_ref()
             .and_then(|p| p.parent())
             .unwrap_or(Path::new("."));
-        let txt = base.join("vendor/modules.txt");
-        let want = st.lock.as_ref().map(|l| l.to_string()).unwrap_or_default();
-        let got = std::fs::read_to_string(&txt).unwrap_or_default();
-        if got != want || (st.lock.is_some() && !txt.is_file()) {
+        let res = match &st.lock {
+            Some(lock) => crate::pkg::cmd::vendor_matches(base, lock),
+            None => Err("no lat.lock to vendor against".to_string()),
+        };
+        if let Err(m) = res {
             return Err(Diagnostic::new(
                 ErrorCode::Vendor,
                 Span::dummy(),
-                "vendor/modules.txt does not match lat.lock; run `lat mod vendor`",
+                format!("{m}; run `lat mod vendor`"),
             )
             .with_subcode("VENDOR_MISMATCH"));
         }

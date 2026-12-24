@@ -10,6 +10,7 @@
 mod args;
 mod mcp;
 mod pipeline;
+mod pkg;
 mod settings;
 
 use args::{usage_error, Args};
@@ -22,6 +23,7 @@ use lattice_llvm::toolchain::Toolchain;
 use lattice_tool::json::{cegss, json_array, json_diagnostic, json_object, Json};
 use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
 use pipeline::{analyze_file, tool_diagnostic, Options};
+use std::path::PathBuf;
 
 /// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
 /// command line itself was wrong.
@@ -81,7 +83,9 @@ fn run(argv: &[String]) -> i32 {
         // §15.2 commands whose implementation has not landed yet. They are
         // named explicitly (exit 3 = unavailable) rather than treated as typos.
         "verify-bundle" => cmd_verify_bundle(&args),
-        "mod" | "replay" | "conformance" | "lsp" | "init" => Err(format!(
+        "init" => pkg::cmd::run_init(&args),
+        "mod" => pkg::cmd::run_mod(&args),
+        "replay" | "conformance" | "lsp" => Err(format!(
             "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
             args.command
         )),
@@ -222,6 +226,33 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
                 path,
                 src: String::new(),
                 diagnostics: vec![d],
+                core: lattice_ast::core::CoreProgram {
+                    functions: Vec::new(),
+                },
+                expansion: None,
+            });
+        }
+    }
+    // §1.3.9: string imports must name a root requirement present in the build
+    // authority (cache or vendor). Whole-run fatal, like lock consistency.
+    if matches!(args.command.as_str(), "check" | "build" | "run" | "test") {
+        let mode = match args.value("mod") {
+            Some("vendor") => Some(lattice_ast::manifest::BuildMod::Vendor),
+            Some("cache") => Some(lattice_ast::manifest::BuildMod::Cache),
+            _ => None,
+        };
+        let target = PathBuf::from(input(args).unwrap_or("."));
+        let diags = pkg::imports::check(&st, &target, mode);
+        if !diags.is_empty() {
+            let path = st
+                .source
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| target.display().to_string());
+            return Ok(pipeline::Analyzed {
+                path,
+                src: String::new(),
+                diagnostics: diags,
                 core: lattice_ast::core::CoreProgram {
                     functions: Vec::new(),
                 },

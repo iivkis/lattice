@@ -18,8 +18,8 @@
 
 | §15.2 | Статус | Чего не хватает | Проверка (`lat …`) |
 |---|---|---|---|
-| `init <dir> [--lib\|--bin]` | **нет** | всё: скелет пакета, `lat.toml`, `--lib`/`--bin` | `init /tmp/x` → 3 (`not implemented in this build`) |
-| `mod <подкоманда>` (14 подкоманд, §1.3) | **нет** | всё: MVS, `lat.lock`, fetch, vendor, `release-check` (сьюта 33) | `mod tidy` → 3 (`not implemented in this build`) |
+| `init <dir> [--lib\|--bin]` | **частично** | скелет пакета: `lat.toml` и `src/main.lat`, `--lib`/`--bin`; `--module` есть только у `lat mod init` | `init /tmp/x --bin` → 0; повторно → 1 `E1006/MODULE_EXISTS` |
+| `mod <подкоманда>` (13 подкоманд, §1.3.10) | **частично** | реализованы `init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`: MVS, `lat.lock`, git-выборка, кэш, vendor, строгий `modules.txt`; **не сделаны** `replace`, `dropreplace`, `release-check` (код 3), path-требования и `[replace]` (E8006), сьюта 33 частично (`tests/mod_pkg.rs`, D-39) | `mod add github.com/acme/httpie` → 0; `mod add …/verifier/v2@v1.0.0` → 1 `VERSION_MAJOR_MISMATCH`; `mod replace …` → 3 |
 | `check <file\|lat.toml> [--triple] [--json] [--first]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьют 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic]` | **частично** | `.latb` как вход, `--fp-mode`, `--trusted-pubkey` | `run f.lat --entry main --caps sql` → 0; `run x.latb` → 1 `E1001/IO`; `run f.lat --fp-mode strict` → 2 |
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | шаг доверия (подпись по ключу или TCB-проверка); нет шага «caps ⊆ манифест» — команда не принимает манифест (D-38); TCB-верификатора нет, поэтому без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
@@ -41,8 +41,8 @@
 | Категория | Сколько | Какие |
 |---|---|---|
 | есть | **3** | `check`, `view`, `hash` |
-| частично | **8** | `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |
-| нет | **5** | `init`, `mod`, `conformance`, `lsp`, `replay` |
+| частично | **10** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod` |
+| нет | **3** | `conformance`, `lsp`, `replay` |
 | **сумма** | **16** | = числу команд §15.2 |
 
 «Заглушка» — категория *флага*, а не команды: `test` остаётся «частично», потому
@@ -57,7 +57,7 @@
 ## Флаги §15.2
 
 В §15.2 упомянуты **34** пары «команда + флаг». Разложение по трём состояниям:
-**есть 19**, **заглушка 1** (`test --suite`), **нет 14**; сумма 34. Флаг, которого
+**есть 21**, **заглушка 1** (`test --suite`), **нет 12**; сумма 34. Флаг, которого
 нет в столбце «Есть», отвергается кодом 2 и не игнорируется молча.
 
 Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`,
@@ -67,7 +67,7 @@
 
 | Команда | Есть | Заглушка | Нет |
 |---|---|---|---|
-| `init` | — | — | `--lib`, `--bin` |
+| `init` | `--lib`, `--bin` | — | — |
 | `check` | `--json`, `--first`, `--triple` | — | — |
 | `run` | `--entry`, `--caps`, `--deterministic` | — | `--fp-mode`, `--trusted-pubkey` |
 | `verify-bundle` | `--trusted-pubkey` | — | — |
@@ -84,9 +84,9 @@
 
 | | Сколько |
 |---|---|
-| есть | **19** |
+| есть | **21** |
 | заглушка | **1** (`test --suite`) |
-| нет | **14** |
+| нет | **12** |
 | **сумма** | **34** |
 
 ## Расхождения: что есть у нас, но не в §15.2

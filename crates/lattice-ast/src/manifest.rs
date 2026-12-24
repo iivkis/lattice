@@ -889,7 +889,14 @@ pub struct Lock {
 impl Lock {
     /// Parse the deterministic `lat.lock` format (§1.3.7).
     pub fn parse(text: &str) -> Result<Lock, TomlError> {
-        let t = Toml::parse(text)?;
+        // The header (`format`, `[toolchain]`, `[requirements]`) is ordinary
+        // TOML. The repeated `[[modules]]` tables are read by the loop below,
+        // so they are kept out of the generic parse.
+        let head = match text.find("[[modules]]") {
+            Some(i) => &text[..i],
+            None => text,
+        };
+        let t = Toml::parse(head)?;
         let mut l = Lock {
             format: t
                 .root
@@ -1008,8 +1015,7 @@ impl Lock {
 /// (§1.3.7). Nested modules, `.git`, `vendor`, `target` and dot-directories are
 /// excluded; symlinks anywhere are refused (`E1006/PACKAGE_SYMLINK`).
 pub fn pkg_tree_hash(root: &std::path::Path) -> Result<Hash, String> {
-    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
-    collect_tree(root, root, &mut files)?;
+    let mut files = package_files(root)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
     let mut e = Encoder::new();
     e.u64(files.len() as u64);
@@ -1038,6 +1044,15 @@ pub fn pkg_tree_hash(root: &std::path::Path) -> Result<Hash, String> {
         e.u8(mode);
     }
     Ok(domain_hash(DOMAIN_PKG_TREE, &e.finish()))
+}
+
+/// The files of a package tree, as `(relative path with '/', absolute path)`,
+/// in the same selection `pkg_tree_hash` hashes (§1.3.7). Used by the package
+/// manager to copy exactly what the hash covers.
+pub fn package_files(root: &std::path::Path) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    let mut files = Vec::new();
+    collect_tree(root, root, &mut files)?;
+    Ok(files)
 }
 
 fn collect_tree(
