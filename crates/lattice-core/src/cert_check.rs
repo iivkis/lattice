@@ -1822,6 +1822,55 @@ mod tests {
         assert!(check_capture(&illegal, false, &free, &[], &[], false).is_err());
     }
 
+    /// §4.5 + §6.1: a `CaptureCert` is checked rule by rule, so a forged one —
+    /// one that understates what the closure does — must be rejected. The
+    /// existing test covers the honest cases; these are the forgeries.
+    #[test]
+    fn a_forged_capture_certificate_is_rejected() {
+        let honest = CaptureCert {
+            captures: vec![Capture {
+                name: "x".into(),
+                mode: CaptureMode::Move,
+                send: true,
+                sync: true,
+            }],
+        };
+        let free = vec!["x".to_string()];
+        assert!(check_capture(&honest, true, &free, &[], &[], false).is_ok());
+
+        // 1. A capture the certificate simply does not mention.
+        let silent = CaptureCert { captures: vec![] };
+        assert!(check_capture(&silent, true, &free, &[], &[], false).is_err());
+
+        // 2. A borrow claimed for a `move` closure: by-value transfer understated.
+        let as_borrow = CaptureCert {
+            captures: vec![Capture {
+                name: "x".into(),
+                mode: CaptureMode::Borrow,
+                send: true,
+                sync: true,
+            }],
+        };
+        assert!(check_capture(&as_borrow, true, &free, &[], &[], false).is_err());
+
+        // 3. A move out of the body claimed as a borrow.
+        assert!(check_capture(&as_borrow, false, &free, &[], &["x".into()], false).is_err());
+
+        // 4. A mutation claimed as a non-mutating capture.
+        assert!(check_capture(&as_borrow, false, &free, &["x".into()], &[], false).is_err());
+
+        // 5. A spawned closure claiming a non-`Send` capture is `Send`.
+        let not_send = CaptureCert {
+            captures: vec![Capture {
+                name: "x".into(),
+                mode: CaptureMode::Move,
+                send: false,
+                sync: true,
+            }],
+        };
+        assert!(check_capture(&not_send, true, &free, &[], &[], true).is_err());
+    }
+
     #[test]
     fn ffi_slot_order() {
         let ok = FfiBoundaryCert {

@@ -1,0 +1,8 @@
+// E3001: a linear value used after it was consumed.
+pub fn two_reads(f: own File) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let a = f.read();
+  let b = f.read();
+  a + b
+}

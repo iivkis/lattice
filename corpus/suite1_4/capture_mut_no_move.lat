@@ -1,0 +1,11 @@
+// §4.5: a closure that mutates its capture must be `move` — this is the
+// `E2001` row of the capture matrix, not a `FnMut` success.
+pub fn accumulate(n: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let mut total = 0;
+  let mut add = |x: u64| { total = total + x; };
+  add(n);
+  add(n);
+  total
+}
