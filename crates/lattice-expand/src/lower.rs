@@ -3593,6 +3593,7 @@ impl<'a> Lowerer<'a> {
         // without moving it, as indexing does (§4.3). Unknown names consume.
         let borrows =
             self.table.ref_methods.contains(name) && !self.table.own_methods.contains(name);
+        eprintln!("DBG lower_method name={name} borrows={borrows} ref={:?} own={:?} recv_kind={}", self.table.ref_methods, self.table.own_methods, match &recv.kind { ExprKind::Path{..} => "path", _ => "other" });
         let r = match &recv.kind {
             ExprKind::Path { path, args }
                 if borrows
