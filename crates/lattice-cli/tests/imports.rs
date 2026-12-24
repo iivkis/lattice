@@ -1,8 +1,8 @@
 //! String and content imports (SPEC §1.3.9, §3.1, §14 `E1004`).
 //!
 //! In single-file mode there is no build list, so any string or content
-//! import is `E1004/UNKNOWN_IMPORT`. A string or content import without an
-//! `as` alias is rejected with `E1004/IMPORT_ALIAS`. Package-mode resolution
+//! import is `E1004/UNKNOWN_IMPORT`, with or without an `as` alias. The
+//! alias rule (`E1004/IMPORT_ALIAS`) applies in package mode. Package-mode resolution
 //! against `lat.lock` is covered by `mod_pkg.rs`.
 
 use std::path::PathBuf;
@@ -54,11 +54,13 @@ fn bare_hash_content_import_is_unknown_too() {
 }
 
 #[test]
-fn string_import_without_alias_is_rejected() {
+fn string_import_without_alias_is_unknown_in_single_file_mode() {
+    // Single-file mode has no build list: UNKNOWN_IMPORT wins over the alias rule.
     let src = format!("use \"github.com/acme/httpie/client\";\n{MAIN}");
     let (code, out) = check("no_alias", &src);
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("IMPORT_ALIAS"), "{out}");
+    assert!(out.contains("UNKNOWN_IMPORT"), "{out}");
+    assert!(!out.contains("IMPORT_ALIAS"), "{out}");
 }
 
 #[test]

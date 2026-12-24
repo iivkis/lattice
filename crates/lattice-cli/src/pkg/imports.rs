@@ -12,7 +12,7 @@
 //!   build-list module with that tree hash: none is `E1004/UNKNOWN_IMPORT`,
 //!   several `E1004/AMBIGUOUS_CONTENT_IMPORT`;
 //! * in single-file mode (no manifest) there is no build list, so every such
-//!   import is `E1004/UNKNOWN_IMPORT`.
+//!   import is `E1004/UNKNOWN_IMPORT`, checked before the alias rule.
 
 use super::cache_dir;
 use super::cmd::VENDOR_MARKER;
@@ -47,6 +47,21 @@ pub fn check(st: &Settings, target: &Path, mode: Option<BuildMod>) -> Vec<Diagno
             continue;
         };
         let content = import.starts_with('#');
+        // §1.3 loader / §1.3.9: single-file mode has no build list, so any
+        // string or content import is UNKNOWN_IMPORT, whether or not it has an alias.
+        if st.source.is_none() {
+            out.push(
+                Diagnostic::new(
+                    ErrorCode::Name,
+                    u.span,
+                    format!(
+                        "import \"{import}\" is not available in single-file mode: no build list (§1.3.9)"
+                    ),
+                )
+                .with_subcode("UNKNOWN_IMPORT"),
+            );
+            continue;
+        }
         if u.alias.is_none() {
             out.push(
                 Diagnostic::new(
