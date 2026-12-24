@@ -66,6 +66,7 @@ fn var_of(e: &ChorExpr) -> Option<String> {
 }
 
 /// Project `f` onto `node`.
+#[allow(clippy::result_large_err)] // Diagnostic is the crate-wide error type (§15)
 pub fn project(f: &ChorFn, node: &Node) -> Result<LocalFn, Diagnostic> {
     if !f.nodes.contains(node) {
         return Err(Diagnostic::new(
@@ -184,6 +185,7 @@ fn project_body(body: &[ChorStmt], node: &Node, ops: &mut Vec<LocalOp>, net: &mu
 }
 
 /// Project onto every declared node, in declaration order.
+#[allow(clippy::result_large_err)] // Diagnostic is the crate-wide error type (§15)
 pub fn project_all(f: &ChorFn) -> Result<Vec<LocalFn>, Diagnostic> {
     f.nodes.iter().map(|n| project(f, n)).collect()
 }

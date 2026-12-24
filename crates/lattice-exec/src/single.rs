@@ -134,10 +134,7 @@ impl Single {
 
     /// Drive the executor until every job has completed (or the budget is hit).
     pub fn run(&mut self) -> Result<RunReport, TaskError> {
-        loop {
-            let Some(id) = self.ready.pop_front() else {
-                break;
-            };
+        while let Some(id) = self.ready.pop_front() {
             let Some((name, mut job)) = self.jobs.remove(&id) else {
                 continue;
             };

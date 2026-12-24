@@ -434,12 +434,12 @@ mod tests {
         for e in exprs {
             let params = vec![1.7, 2.3, 1.1];
             let g = vjp(&e, &params).unwrap();
-            for i in 0..params.len() {
+            for (i, &gi) in g.iter().enumerate() {
                 let fd = central_difference(&e, &params, i, 1e-6).unwrap();
                 assert!(
-                    within_fast_tolerance(g[i], fd),
+                    within_fast_tolerance(gi, fd),
                     "param {i}: ad {} vs fd {}",
-                    g[i],
+                    gi,
                     fd
                 );
             }

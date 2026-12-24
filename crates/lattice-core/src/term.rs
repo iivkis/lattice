@@ -59,17 +59,14 @@ impl Fraction {
     pub fn is_nonneg(self) -> bool {
         self.num >= 0
     }
-    #[allow(clippy::should_implement_trait)] // inherent API; callers use method syntax
     #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn add(self, o: Fraction) -> Fraction {
         Fraction::new(self.num * o.den + o.num * self.den, self.den * o.den)
     }
-    #[allow(clippy::should_implement_trait)]
     #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn sub(self, o: Fraction) -> Fraction {
         self.add(o.neg())
     }
-    #[allow(clippy::should_implement_trait)]
     #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn mul(self, o: Fraction) -> Fraction {
         Fraction::new(self.num * o.num, self.den * o.den)
