@@ -1,1 +1,583 @@
-fn main() {}
+//! `lat` — the LATTICE reference toolchain (SPEC §15.2).
+//!
+//! Every subcommand shares one pipeline (`pipeline::analyze`), so a report and a
+//! build can never disagree about what the program is. Diagnostics are rendered
+//! two ways, both from the same data: one CEGSS line per rejection for humans,
+//! and the §13 JSON array for tools.
+
+mod args;
+mod pipeline;
+
+use args::{usage_error, Args, HELP};
+use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_lir::erase::{erase_program, EraseOptions};
+use lattice_llvm::driver::{build, BuildTarget};
+use lattice_llvm::emit::EmitOptions;
+use lattice_llvm::toolchain::Toolchain;
+use lattice_tool::json::{cegss, json_array, json_diagnostic, json_object, Json};
+use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
+use pipeline::{analyze_file, tool_diagnostic, Options};
+
+/// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
+/// command line itself was wrong.
+const OK: i32 = 0;
+const REJECTED: i32 = 1;
+const USAGE: i32 = 2;
+
+fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    std::process::exit(run(&argv));
+}
+
+fn run(argv: &[String]) -> i32 {
+    let args = match Args::parse(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{}", usage_error(&e));
+            return USAGE;
+        }
+    };
+    if args.command.is_empty() || args.command == "help" || args.flag("help") {
+        print!("{HELP}");
+        return if args.command.is_empty() { USAGE } else { OK };
+    }
+    let result = match args.command.as_str() {
+        "check" => cmd_check(&args),
+        "build" => cmd_build(&args),
+        "run" => cmd_run(&args),
+        "test" => cmd_test(&args),
+        "view" => cmd_view(&args),
+        "stats" => cmd_stats(&args),
+        "mask" => cmd_mask(&args),
+        "doc" => cmd_doc(&args),
+        "format" => cmd_format(&args),
+        "version" | "--version" => {
+            println!("lat {}", env!("CARGO_PKG_VERSION"));
+            Ok(OK)
+        }
+        other => Err(usage_error(&format!("unknown command `{other}`"))),
+    };
+    match result {
+        Ok(code) => code,
+        Err(msg) => {
+            eprintln!("{msg}");
+            USAGE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading and reporting
+// ---------------------------------------------------------------------------
+
+fn opts() -> Options {
+    Options::default()
+}
+
+/// The single input file a command was given.
+fn input(args: &Args) -> Result<&str, String> {
+    match args.positional.first() {
+        Some(p) => Ok(p.as_str()),
+        None => Err(usage_error(&format!(
+            "`{}` needs a source file",
+            args.command
+        ))),
+    }
+}
+
+fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
+    let path = input(args)?;
+    Ok(analyze_file(path, &opts()).unwrap_or_else(|e| {
+        // A file that cannot be read is a lexical-level rejection, not a crash.
+        let d = tool_diagnostic(ErrorCode::Lex, "IO", format!("cannot read `{path}`: {e}"));
+        pipeline::Analyzed {
+            path: path.into(),
+            src: String::new(),
+            diagnostics: vec![d],
+            core: lattice_ast::core::CoreProgram {
+                functions: Vec::new(),
+            },
+            expansion: None,
+        }
+    }))
+}
+
+/// Print diagnostics and return the exit code they imply.
+fn report(a: &pipeline::Analyzed, json: bool, first: bool) -> i32 {
+    if json {
+        let items = a
+            .diagnostics
+            .iter()
+            .map(|d| json_diagnostic(d, &a.path, &a.src))
+            .collect::<Vec<_>>();
+        println!("{}", json_array(items).compact());
+    } else {
+        let shown = if first {
+            &a.diagnostics[..a.diagnostics.len().min(1)]
+        } else {
+            &a.diagnostics[..]
+        };
+        for d in shown {
+            println!("{}", cegss(d, &a.path, &a.src));
+        }
+    }
+    if a.failed() {
+        REJECTED
+    } else {
+        OK
+    }
+}
+
+/// Report a single tool-level rejection (a failed build, a missing flag value).
+fn report_one(path: &str, src: &str, d: &Diagnostic, json: bool) -> i32 {
+    if json {
+        println!(
+            "{}",
+            json_array(vec![json_diagnostic(d, path, src)]).compact()
+        );
+    } else {
+        println!("{}", cegss(d, path, src));
+    }
+    REJECTED
+}
+
+// ---------------------------------------------------------------------------
+// check
+// ---------------------------------------------------------------------------
+
+fn cmd_check(args: &Args) -> Result<i32, String> {
+    let a = load(args)?;
+    Ok(report(&a, args.flag("json"), args.flag("first")))
+}
+
+// ---------------------------------------------------------------------------
+// build
+// ---------------------------------------------------------------------------
+
+fn target_of(name: &str) -> Result<BuildTarget, String> {
+    Ok(match name {
+        "llvm" => BuildTarget::Exe,
+        "llvm-ir" => BuildTarget::LlvmIr,
+        "c-lib" => BuildTarget::StaticLib,
+        "c-shared" => BuildTarget::SharedLib,
+        "lbc" => {
+            // `.lbc`/`.latb` containers are assembled by the stage-4 packing
+            // pipeline; emitting one is not part of this backend.
+            return Err(
+                "`--target lbc` is not emitted by this backend; use `c-lib` or `llvm-ir`".into(),
+            );
+        }
+        other => {
+            return Err(format!(
+                "unknown target `{other}` (expected llvm, llvm-ir, c-lib or c-shared)"
+            ))
+        }
+    })
+}
+
+fn cmd_build(args: &Args) -> Result<i32, String> {
+    let target_name = args
+        .value("target")
+        .ok_or_else(|| usage_error("`build` needs `--target <llvm|llvm-ir|c-lib|c-shared>`"))?
+        .to_string();
+    let target = target_of(&target_name).map_err(|e| usage_error(&e))?;
+    let out = args
+        .value("o")
+        .ok_or_else(|| usage_error("`build` needs `-o <out>`"))?
+        .to_string();
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if args.flag("freestanding") {
+        if target != BuildTarget::Exe {
+            return Err(usage_error(
+                "`--freestanding` applies to `--target llvm` only",
+            ));
+        }
+        return build_with(&a, BuildTarget::FreestandingObj, &out, args);
+    }
+    build_with(&a, target, &out, args)
+}
+
+fn build_with(
+    a: &pipeline::Analyzed,
+    target: BuildTarget,
+    out: &str,
+    args: &Args,
+) -> Result<i32, String> {
+    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let emit = EmitOptions {
+        triple: args.value("triple").map(|t| t.to_string()),
+        strict_fp: args.value("fp-mode") != Some("fast"),
+        emit_main: matches!(target, BuildTarget::Exe | BuildTarget::FreestandingObj),
+    };
+    let toolchain = Toolchain::detect();
+    match build(&lir, &emit, target, &toolchain, out) {
+        Ok(artifacts) => {
+            if !args.flag("quiet") {
+                match &artifacts.output {
+                    Some(p) => println!("wrote {p}"),
+                    None => print!("{}", artifacts.ir),
+                }
+            }
+            Ok(OK)
+        }
+        Err(d) => Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// run / test
+// ---------------------------------------------------------------------------
+
+fn value_of(text: &str) -> Result<lattice_vm::value::Value, String> {
+    use lattice_vm::value::Value;
+    match text {
+        "true" => return Ok(Value::Bool(true)),
+        "false" => return Ok(Value::Bool(false)),
+        "()" | "unit" => return Ok(Value::Unit),
+        _ => {}
+    }
+    if let Ok(i) = text.parse::<i128>() {
+        return Ok(Value::Int(i));
+    }
+    if let Ok(f) = text.parse::<f64>() {
+        return Ok(Value::float(f));
+    }
+    Err(format!(
+        "cannot read `{text}` as a value (integers, `true`/`false`, floats and `()` only)"
+    ))
+}
+
+fn cmd_run(args: &Args) -> Result<i32, String> {
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    let entry = match args.value("entry") {
+        Some(e) => e.to_string(),
+        None => default_entry(&a)?,
+    };
+    let mut vals = Vec::new();
+    for raw in args.values("arg") {
+        vals.push(value_of(&raw).map_err(|e| usage_error(&e))?);
+    }
+    let caps = match args.value("caps") {
+        Some(csv) => csv
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .collect(),
+        None => Vec::new(),
+    };
+    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(caps);
+    match machine.run(&entry, vals) {
+        Ok(outcome) => {
+            let text = outcome
+                .rets
+                .iter()
+                .map(value_text)
+                .collect::<Vec<_>>()
+                .join(", ");
+            if !text.is_empty() {
+                println!("{text}");
+            }
+            if let Some(tag) = outcome.pending {
+                println!("pending @{tag}");
+            }
+            Ok(OK)
+        }
+        Err(d) => Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+    }
+}
+
+/// The function `lat run` calls when `--entry` is absent: `main` if it exists,
+/// otherwise the only function, otherwise an error listing the choice.
+fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
+    let names = a.function_names();
+    if names.iter().any(|n| n == "main") {
+        return Ok("main".into());
+    }
+    if names.len() == 1 {
+        return Ok(names[0].clone());
+    }
+    Err(usage_error(&format!(
+        "`run` needs `--entry`: the file defines {} functions ({})",
+        names.len(),
+        names.join(", ")
+    )))
+}
+
+fn value_text(v: &lattice_vm::value::Value) -> String {
+    use lattice_vm::value::Value;
+    match v {
+        Value::Unit => "()".into(),
+        Value::Int(i) => i.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Float(b) => format!("{}", f64::from_bits(*b)),
+        Value::Ptr(p) => format!("@{p}"),
+        Value::Agg(items) => {
+            let inner = items.iter().map(value_text).collect::<Vec<_>>().join(", ");
+            format!("({inner})")
+        }
+        Value::Poison => "poison".into(),
+    }
+}
+
+fn cmd_test(args: &Args) -> Result<i32, String> {
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    let suite = args.value("suite").unwrap_or("all");
+    let names = pipeline::test_names(&a);
+    if names.is_empty() {
+        println!("no #[test] functions in {}", a.path);
+        return Ok(OK);
+    }
+    let selected: Vec<(usize, String)> = names
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| match suite {
+            "all" => true,
+            n => match n.parse::<usize>() {
+                Ok(k) if (1..=32).contains(&k) => i % 32 == k - 1,
+                _ => true,
+            },
+        })
+        .map(|(i, n)| (i, n.clone()))
+        .collect();
+    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    for (_, name) in &selected {
+        let mut machine = lattice_vm::machine::Machine::new(&lir);
+        match machine.run(name, Vec::new()) {
+            Ok(outcome) => {
+                let verdict = match outcome.rets.first() {
+                    None | Some(lattice_vm::value::Value::Unit) => true,
+                    Some(lattice_vm::value::Value::Bool(b)) => *b,
+                    Some(_) => false,
+                };
+                if verdict {
+                    passed += 1;
+                    println!("ok      {name}");
+                } else {
+                    failed += 1;
+                    println!("FAILED  {name} (returned a non-`true` value)");
+                }
+            }
+            Err(d) => {
+                failed += 1;
+                println!("FAILED  {name} ({} {})", d.code.code(), d.message);
+            }
+        }
+    }
+    println!(
+        "\n{} passed, {} failed, {} not selected (suite {suite})",
+        passed,
+        failed,
+        names.len() - selected.len()
+    );
+    Ok(if failed == 0 { OK } else { REJECTED })
+}
+
+// ---------------------------------------------------------------------------
+// Tooling (§13)
+// ---------------------------------------------------------------------------
+
+fn cmd_view(args: &Args) -> Result<i32, String> {
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if args.flag("ssmf") || args.flag("skel") {
+        print!("{}", ssmf_view(&a.core));
+        return Ok(OK);
+    }
+    // The human view: one line per function with its parameter and result
+    // types, which is what a reader wants before looking at SSA names.
+    for f in &a.core.functions {
+        let params = f
+            .params
+            .iter()
+            .map(|p| format!("{}: {}", p.name, type_text(&p.ty)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let rets = f.rets.iter().map(type_text).collect::<Vec<_>>().join(", ");
+        println!(
+            "fn {}({}) -> {}  [{} regions, kind {}]",
+            f.name,
+            params,
+            if rets.is_empty() { "()".into() } else { rets },
+            f.regions.len(),
+            kind_text(&f.kind)
+        );
+    }
+    Ok(OK)
+}
+
+fn type_text(t: &lattice_ast::surface::Type) -> String {
+    t.describe()
+}
+
+fn kind_text(k: &lattice_ast::core::FnKind) -> &'static str {
+    use lattice_ast::core::FnKind::*;
+    match k {
+        Sync => "sync",
+        Async => "async",
+        Stream => "stream",
+        Chor => "chor",
+        Extern => "extern",
+    }
+}
+
+fn cmd_stats(args: &Args) -> Result<i32, String> {
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    let s = Stats::of_program(&a.core);
+    if args.flag("json") {
+        println!("{}", s.to_json().compact());
+    } else {
+        print!("{}", s.report());
+    }
+    Ok(OK)
+}
+
+fn cmd_mask(args: &Args) -> Result<i32, String> {
+    let source = input(args)?;
+    let m = if source == "surface" {
+        // The whole vocabulary: every opcode family the surface can lower to.
+        let mut m = mask::OpcodeMask::default();
+        for f in mask::OpcodeFamily::ALL {
+            m.insert(f);
+        }
+        m
+    } else {
+        let a = load(args)?;
+        if a.failed() {
+            return Ok(report(&a, args.flag("json"), args.flag("first")));
+        }
+        mask::opcode_mask(&a.core)
+    };
+    if args.flag("stats") || args.flag("json") {
+        let families = m
+            .names()
+            .iter()
+            .map(|n| Json::Str((*n).to_string()))
+            .collect::<Vec<_>>();
+        let obj = json_object(vec![
+            ("opcode_families", json_array(families)),
+            ("mask", Json::Int(m.0 as i64)),
+            (
+                "absent",
+                json_array(
+                    mask::absent(&m)
+                        .iter()
+                        .map(|n| Json::Str((*n).to_string()))
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+        ]);
+        println!("{}", obj.compact());
+    } else {
+        println!("{}", m.names().join(","));
+    }
+    Ok(OK)
+}
+
+fn cmd_doc(args: &Args) -> Result<i32, String> {
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    let Some(ex) = &a.expansion else {
+        return Ok(REJECTED);
+    };
+    let entries = doc::extract(&ex.items, &a.src);
+    let md = doc::to_markdown(&entries);
+    match args.value("o") {
+        None => print!("{md}"),
+        Some(dir) => {
+            std::fs::create_dir_all(dir).map_err(|e| format!("lat: cannot create `{dir}`: {e}"))?;
+            let stem = std::path::Path::new(&a.path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "module".into());
+            let out = std::path::Path::new(dir).join(format!("{stem}.md"));
+            std::fs::write(&out, &md)
+                .map_err(|e| format!("lat: cannot write {}: {e}", out.display()))?;
+            println!("wrote {}", out.display());
+        }
+    }
+    Ok(OK)
+}
+
+fn cmd_format(args: &Args) -> Result<i32, String> {
+    let path = input(args)?.to_string();
+    let src =
+        std::fs::read_to_string(&path).map_err(|e| format!("lat: cannot read `{path}`: {e}"))?;
+    let formatted = format::format_source(&src);
+    if args.flag("check") {
+        if formatted.text == src {
+            return Ok(OK);
+        }
+        let d = tool_diagnostic(
+            ErrorCode::Parse,
+            "FORMAT",
+            format!("`{path}` is not canonically formatted"),
+        );
+        return Ok(report_one(&path, &src, &d, args.flag("json")));
+    }
+    if args.flag("write") {
+        if formatted.text != src {
+            std::fs::write(&path, &formatted.text)
+                .map_err(|e| format!("lat: cannot write `{path}`: {e}"))?;
+            println!("formatted {path}");
+        }
+        return Ok(OK);
+    }
+    print!("{}", formatted.text);
+    Ok(OK)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(s: &str) -> Vec<String> {
+        s.split_whitespace().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn no_command_is_a_usage_error() {
+        assert_eq!(run(&[]), USAGE);
+        assert_eq!(run(&argv("help")), OK);
+    }
+
+    #[test]
+    fn an_unknown_command_is_a_usage_error() {
+        assert_eq!(run(&argv("frobnicate")), USAGE);
+    }
+
+    #[test]
+    fn unknown_targets_are_rejected_with_the_list() {
+        let e = target_of("wasm").unwrap_err();
+        assert!(e.contains("llvm-ir"), "{e}");
+        assert!(target_of("lbc").is_err());
+        assert_eq!(target_of("llvm-ir").unwrap(), BuildTarget::LlvmIr);
+    }
+
+    #[test]
+    fn values_parse_including_floats_and_bools() {
+        use lattice_vm::value::Value;
+        assert_eq!(value_of("42").unwrap(), Value::Int(42));
+        assert_eq!(value_of("true").unwrap(), Value::Bool(true));
+        assert!(matches!(value_of("1.5").unwrap(), Value::Float(_)));
+        assert!(value_of("nope").is_err());
+    }
+}

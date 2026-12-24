@@ -56,7 +56,8 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
             defined.clear();
             block_has_terminator = true;
             if let Some(at) = line.find('@') {
-                let function_name: String = line[at + 1..].split('(').next().unwrap_or("").to_string();
+                let function_name: String =
+                    line[at + 1..].split('(').next().unwrap_or("").to_string();
                 if seen_functions.contains(&function_name) {
                     errors.push(IrError::new(
                         i + 1,

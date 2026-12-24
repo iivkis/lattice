@@ -295,23 +295,10 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         zeroized: 0,
     };
     // Parameters: erased ones keep a tombstone so uses of them are dropped too.
+    // Their Core value ids are recovered from the graph (see `remap_params`),
+    // because lowering interleaves them with note nodes.
     let mut params = Vec::new();
-    for p in &core.params {
-        match lir_ty(&p.ty, &opts.layout) {
-            Some(t) => {
-                let v = ctx.fresh();
-                ctx.map.insert(core_param_value(core, &p.name), Some(v));
-                params.push((v, t));
-            }
-            None => {
-                ctx.dropped_tokens += 1;
-                ctx.map.insert(core_param_value(core, &p.name), None);
-            }
-        }
-    }
-    // The lowering numbers parameters by position from 0; re-derive that mapping
-    // so erasure works on hand-built Core too.
-    remap_params(core, &mut ctx, &mut params);
+    remap_params(core, opts, &mut ctx, &mut params);
 
     let rets: Vec<LirTy> = core
         .rets
@@ -423,32 +410,81 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     f
 }
 
-/// Lowering numbers parameter values `0..n`; use the region entry's params when
-/// available, otherwise the positional convention.
-fn core_param_value(_core: &CoreFn, name: &str) -> ValueId {
-    // Parameters were assigned 0..n in declaration order by `Lowerer`; the name is
-    // carried only for diagnostics, so the caller's map is fixed up by
-    // `remap_params`.
-    let _ = name;
-    0
-}
+/// Recover the Core value ids of the parameters and assign them LIR ids.
+///
+/// Lowering allocates a parameter's value before the `Ghost { note: "param …" }`
+/// note that documents it, so parameter ids are **not** `0..n`: they are
+/// interleaved with note nodes. Guessing positionally would silently drop any
+/// instruction whose operand happened to be a parameter, which is how an `add`
+/// once erased to `ret` with no arithmetic at all. Instead the graph is read:
+/// a parameter is a value used as an operand but defined by no instruction and
+/// by no region entry, and parameters are allocated in declaration order, so the
+/// sorted set of such values is the parameter list.
+///
+/// Hand-built Core that follows the positional convention lands on the same
+/// answer, so the two conventions agree.
+fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut Vec<(u32, LirTy)>) {
+    let mut defined: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+    let mut used: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+    for r in &core.regions {
+        for (v, _) in &r.params {
+            defined.insert(*v);
+        }
+        for ins in &r.instrs {
+            if let Some(v) = ins.result {
+                defined.insert(v);
+            }
+            for v in &ins.operands {
+                used.insert(*v);
+            }
+        }
+        match &r.term {
+            Terminator::Br {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                used.insert(*cond);
+                used.extend(then_args.iter().copied());
+                used.extend(else_args.iter().copied());
+            }
+            Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
+            Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+                used.extend(vs.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    let candidates: Vec<ValueId> = used.difference(&defined).copied().collect();
+    // A parameter nothing refers to cannot be found this way; give it a fresh id
+    // above every id the function mentions so it can never collide.
+    let mut spare = defined
+        .iter()
+        .chain(used.iter())
+        .copied()
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
 
-fn remap_params(core: &CoreFn, ctx: &mut Ctx, params: &mut Vec<(u32, LirTy)>) {
-    // Rebuild from scratch using the positional convention `value = index`.
-    ctx.map.retain(|v, _| *v >= core.params.len() as u32);
-    // The lowering convention is `value i == param i`; assign LIR ids densely in
-    // the same order.
     params.clear();
+    ctx.map.clear();
     let mut next = 0u32;
     for (i, p) in core.params.iter().enumerate() {
-        match lir_ty(&p.ty, &LayoutEnv::default()) {
+        let src = candidates.get(i).copied().unwrap_or_else(|| {
+            let v = spare;
+            spare += 1;
+            v
+        });
+        match lir_ty(&p.ty, &opts.layout) {
             Some(t) => {
                 params.push((next, t));
-                ctx.map.insert(i as ValueId, Some(next));
+                ctx.map.insert(src, Some(next));
                 next += 1;
             }
             None => {
-                ctx.map.insert(i as ValueId, None);
+                ctx.dropped_tokens += 1;
+                ctx.map.insert(src, None);
             }
         }
     }
