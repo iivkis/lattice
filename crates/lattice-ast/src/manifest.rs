@@ -159,6 +159,14 @@ impl Toml {
             .map(|s| s.to_string())
     }
 
+    pub fn int(&self, section: &str, key: &str) -> Option<i64> {
+        match self.get(section, key) {
+            Some(TomlValue::Int(i)) => Some(*i),
+            Some(TomlValue::Str(s)) => s.parse().ok(),
+            _ => None,
+        }
+    }
+
     pub fn bool_val(&self, section: &str, key: &str) -> Option<bool> {
         self.get(section, key).and_then(|v| v.as_bool())
     }
@@ -359,6 +367,15 @@ pub enum Executor {
     Single,
 }
 
+impl Executor {
+    pub fn name(self) -> &'static str {
+        match self {
+            Executor::Multi => "multi",
+            Executor::Single => "single",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Manifest {
     pub name: String,
@@ -372,6 +389,10 @@ pub struct Manifest {
     pub executor: Executor,
     pub deterministic: bool,
     pub capabilities: Vec<String>,
+    /// `[solver] budget_steps` (§6.3): solver iterations per obligation. A
+    /// deterministic step count, never wall-clock — an exhausted budget is
+    /// `E4002/SOLVER_BUDGET` with the residual goal.
+    pub budget_steps: u64,
     /// `[dependencies]` entries: (name, path, hash)
     pub dependencies: Vec<(String, String, Option<String>)>,
     pub raw: Toml,
@@ -391,6 +412,7 @@ impl Manifest {
             executor: Executor::Multi,
             deterministic: false,
             capabilities: vec!["stdio".to_string(), "env".to_string(), "clock".to_string()],
+            budget_steps: 20_000,
             dependencies: vec![],
             raw: Toml::default(),
         }
@@ -478,6 +500,15 @@ impl Manifest {
         }
         if let Some(v) = toml.bool_val("runtime", "deterministic") {
             m.deterministic = v;
+        }
+        if let Some(v) = toml.int("solver", "budget_steps") {
+            if v <= 0 {
+                return Err(TomlError {
+                    line: 0,
+                    message: format!("budget_steps must be positive, found {v}"),
+                });
+            }
+            m.budget_steps = v as u64;
         }
         if toml.get("capabilities", "allowed").is_some() {
             m.capabilities = toml.array("capabilities", "allowed");

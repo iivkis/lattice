@@ -9,9 +9,12 @@
 
 mod args;
 mod pipeline;
+mod settings;
 
 use args::{usage_error, Args, HELP};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::manifest::Executor;
+use lattice_expand::gates::CrateShape;
 use lattice_lir::erase::{erase_program, EraseOptions};
 use lattice_llvm::driver::{build, BuildTarget};
 use lattice_llvm::emit::EmitOptions;
@@ -73,24 +76,92 @@ fn run(argv: &[String]) -> i32 {
 // Loading and reporting
 // ---------------------------------------------------------------------------
 
-fn opts() -> Options {
-    Options::default()
-}
-
-/// The single input file a command was given.
+/// The single input a command was given: a `.lat` file or the `lat.toml` of a
+/// package (§15.2).
 fn input(args: &Args) -> Result<&str, String> {
     match args.positional.first() {
         Some(p) => Ok(p.as_str()),
         None => Err(usage_error(&format!(
-            "`{}` needs a source file",
+            "`{}` needs a source file or a lat.toml",
             args.command
         ))),
     }
 }
 
+/// Is this argument a manifest rather than a program?
+fn is_manifest(arg: &str) -> bool {
+    std::path::Path::new(arg)
+        .file_name()
+        .map(|f| f == "lat.toml")
+        .unwrap_or(false)
+}
+
+/// Resolve the manifest for the command's input (§1.2), searching upwards from
+/// the argument — whether that argument is a program or a `lat.toml`.
+fn settings_for(args: &Args) -> Result<settings::Settings, Diagnostic> {
+    settings::load(std::path::Path::new(
+        input(args).map_err(|e| tool_diagnostic(ErrorCode::Lex, "USAGE", e))?,
+    ))
+}
+
+/// The source file to compile: the argument itself, or the manifest's `entry`
+/// resolved next to the manifest.
+fn source_of(args: &Args, st: &settings::Settings) -> Result<String, String> {
+    let arg = input(args)?;
+    if is_manifest(arg) {
+        let dir = st
+            .source
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        return Ok(dir.join(&st.manifest.entry).to_string_lossy().to_string());
+    }
+    Ok(arg.to_string())
+}
+
+/// The crate shape the §8 gates see (§1.2: `kind`, `role`, `profile`).
+fn shape_of(st: &settings::Settings) -> CrateShape {
+    CrateShape {
+        kind: st.manifest.kind,
+        role: st.manifest.role,
+        profile: st.manifest.profile,
+        layer_is_core: false,
+        layer_is_std_facade: false,
+    }
+}
+
+/// Pipeline options resolved from the manifest instead of hard-coded defaults.
+fn opts_for(st: &settings::Settings) -> Options {
+    Options {
+        shape: shape_of(st),
+        budget_steps: st.manifest.budget_steps,
+        ..Options::default()
+    }
+}
+
 fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
-    let path = input(args)?;
-    Ok(analyze_file(path, &opts()).unwrap_or_else(|e| {
+    let st = match settings_for(args) {
+        Ok(st) => st,
+        // A broken manifest is a diagnostic about the manifest, not about the
+        // program: report it in the same channel instead of panicking (D-06).
+        Err(d) => {
+            let path = input(args).unwrap_or("lat.toml").to_string();
+            let src = std::fs::read_to_string(&path).unwrap_or_default();
+            return Ok(pipeline::Analyzed {
+                path,
+                src,
+                diagnostics: vec![d],
+                core: lattice_ast::core::CoreProgram {
+                    functions: Vec::new(),
+                },
+                expansion: None,
+            });
+        }
+    };
+    let path = source_of(args, &st)?;
+    let path = path.as_str();
+    Ok(analyze_file(path, &opts_for(&st)).unwrap_or_else(|e| {
         // A file that cannot be read is a lexical-level rejection, not a crash.
         let d = tool_diagnostic(ErrorCode::Lex, "IO", format!("cannot read `{path}`: {e}"));
         pipeline::Analyzed {
@@ -132,6 +203,11 @@ fn report(a: &pipeline::Analyzed, json: bool, first: bool) -> i32 {
 }
 
 /// Report a single tool-level rejection (a failed build, a missing flag value).
+/// Report a diagnostic that has no source file (manifest, capability grant).
+fn report_diagnostic(d: &Diagnostic, json: bool) -> i32 {
+    report_one("", "", d, json)
+}
+
 fn report_one(path: &str, src: &str, d: &Diagnostic, json: bool) -> i32 {
     if json {
         println!(
@@ -311,15 +387,45 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         };
         vals.push(v.map_err(|e| usage_error(&e))?);
     }
+    // §4.4: the runtime grant ⊆ manifest `[capabilities] allowed` (E8002).
+    // `--caps` narrows the grant; without it the manifest's allowance is granted.
+    let st = match settings_for(args) {
+        Ok(st) => st,
+        Err(d) => return Ok(report_diagnostic(&d, args.flag("json"))),
+    };
+    let allowed = st.manifest.capabilities.clone();
     let caps = match args.value("caps") {
         Some(csv) => csv
             .split(',')
             .filter(|s| !s.trim().is_empty())
             .map(|s| s.trim().to_string())
-            .collect(),
-        None => Vec::new(),
+            .collect::<Vec<_>>(),
+        None => allowed.clone(),
     };
-    let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(caps);
+    if let Some(bad) = caps.iter().find(|c| !allowed.contains(c)) {
+        let d = tool_diagnostic(
+            ErrorCode::RuntimeCap,
+            "CAP_GRANT",
+            format!(
+                "capability `{bad}` is not in the manifest's [capabilities] allowed {} (E8002)",
+                if allowed.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    format!("({})", allowed.join(", "))
+                }
+            ),
+        );
+        return Ok(report_diagnostic(&d, args.flag("json")));
+    }
+    // §1.2 `[runtime]`: `deterministic = true` means a single-thread schedule, so
+    // it implies the single executor (§12.6).
+    let deterministic = args.flag("deterministic") || st.manifest.deterministic;
+    let executor = if deterministic {
+        Executor::Single
+    } else {
+        st.manifest.executor
+    };
+    let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(caps.clone());
     match machine.run(&entry, vals) {
         Ok(outcome) => {
             let text = outcome
@@ -328,6 +434,29 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
                 .map(value_text)
                 .collect::<Vec<_>>()
                 .join(", ");
+            if args.flag("json") {
+                let settings = json_object(vec![
+                    ("executor", Json::Str(executor.name().to_string())),
+                    ("deterministic", Json::Bool(deterministic)),
+                    (
+                        "caps",
+                        json_array(caps.iter().map(|c| Json::Str(c.clone())).collect()),
+                    ),
+                    (
+                        "manifest",
+                        match &st.source {
+                            Some(p) => Json::Str(p.to_string_lossy().to_string()),
+                            None => Json::Null,
+                        },
+                    ),
+                ]);
+                let out = json_object(vec![
+                    ("value", Json::Str(text.clone())),
+                    ("settings", settings),
+                ]);
+                println!("{}", out.compact());
+                return Ok(OK);
+            }
             if !text.is_empty() {
                 println!("{text}");
             }

@@ -125,11 +125,12 @@ pub const HELP: &str = "\
 lat — the LATTICE reference toolchain (SPEC §15.2)
 
 USAGE
-  lat check <file.lat> [--json] [--first] [--triple T]
-  lat build <file.lat> --target <llvm|llvm-ir|c-lib|c-shared> -o <out>
+  lat check <file.lat|lat.toml> [--json] [--first] [--triple T]
+  lat build <file.lat|lat.toml> --target <llvm|llvm-ir|c-lib|c-shared> -o <out>
                      [--fp-mode strict|fast] [--triple T] [--freestanding]
-  lat run   <file.lat> [--entry NAME] [--caps csv] [--arg VALUE]...
-  lat test  <file.lat> [--suite <1..32|all>]
+  lat run   <file.lat|lat.toml> [--entry NAME] [--caps csv] [--deterministic]
+                     [--json] [--arg VALUE]...
+  lat test  <file.lat|lat.toml> [--suite <1..32|all>]
   lat view  <file.lat> [--ssmf|--human|--skel]
   lat stats <file.lat> [--json]
   lat mask  <file.lat|surface> [--stats]
@@ -138,6 +139,13 @@ USAGE
   lat audit-repo [--root <dir>] [--json]
 
 NOTES
+  * The manifest (`lat.toml`, §1.2) is found by walking up from the argument —
+    a program or the manifest itself. Without one, §1.2's defaults apply
+    (profile `strict`, executor `multi`, deterministic `false`, solver budget
+    20 000 steps). `[quality] profile`, `[solver] budget_steps`, `[runtime]` and
+    `[capabilities] allowed` are read by every command; the profile has no CLI
+    override and no off value.
+  * `run --caps` may narrow `[capabilities] allowed`, never exceed it (E8002).
   * There are no relaxation flags (§15.2): the profile is manifest-declared.
   * `check --json` emits the §13 diagnostic array in §15.1.1 precedence order.
   * A rejection is one CEGSS line: `◄ ⚠ REJECT <file>:<line> [CODE]: goal | CE: ce`.

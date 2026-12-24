@@ -8,6 +8,7 @@ use lattice_ast::core::CoreProgram;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_expand::check::{expand_module, ExpandConfig, Expansion};
+use lattice_expand::gates::CrateShape;
 use lattice_expand::lower::{ObligationKind, ObligationRequest};
 use lattice_solver::counterexample::Reject;
 use lattice_solver::tactics::{solve, Obligation, SolveOutcome, Tactic};
@@ -39,6 +40,11 @@ pub struct Options {
     pub policy: bool,
     /// Run the `clang` header preflight (§7).
     pub preflight: bool,
+    /// Crate shape from the manifest (`[package] kind`, `[arch] role`,
+    /// `[quality] profile`) — §1.2/§8. Resolved once by `settings`.
+    pub shape: CrateShape,
+    /// `[solver] budget_steps`: solver iterations per obligation (§6.3).
+    pub budget_steps: u64,
 }
 
 impl Default for Options {
@@ -46,6 +52,8 @@ impl Default for Options {
         Options {
             policy: true,
             preflight: false,
+            shape: CrateShape::default(),
+            budget_steps: 20_000,
         }
     }
 }
@@ -71,6 +79,7 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
         &ExpandConfig {
             policy: opts.policy,
             preflight: opts.preflight,
+            shape: opts.shape.clone(),
             ..ExpandConfig::default()
         },
     );
@@ -80,7 +89,7 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
     // becomes an E4002/E4003/E4004-family diagnostic carrying its CE (§15).
     for req in &ex.lowered.reqs {
         let mut ob = Obligation::new(req.goal.clone(), tactic_for(req.kind));
-        ob.budget_steps = 30_000;
+        ob.budget_steps = opts.budget_steps;
         if let SolveOutcome::Rejected(r) = solve(&ob) {
             diagnostics.push(reject_diagnostic(req, r));
         }
