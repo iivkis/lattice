@@ -3589,7 +3589,21 @@ impl<'a> Lowerer<'a> {
         if has_self {
             self.check_args(name, 1, args)?;
         }
-        let r = self.lower_expr(recv)?;
+        // A method that only borrows its receiver (`&self`) reads the binding
+        // without moving it, as indexing does (§4.3). Unknown names consume.
+        let borrows =
+            self.table.ref_methods.contains(name) && !self.table.own_methods.contains(name);
+        let r = match &recv.kind {
+            ExprKind::Path { path, args }
+                if borrows
+                    && args.is_empty()
+                    && path.segments.len() == 1
+                    && self.lookup(&path.segments[0].name).is_some() =>
+            {
+                self.use_binding(&path.segments[0].name, recv.span, false)?
+            }
+            _ => self.lower_expr(recv)?,
+        };
         let base = self.materialise(&r);
         let mut ops = vec![base];
         let mut label = r.label;

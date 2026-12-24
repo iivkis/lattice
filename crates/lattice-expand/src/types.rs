@@ -8,7 +8,7 @@ use lattice_ast::surface::{
     ImplItem, Item, ItemKind, ParamKind, RetTy, TraitItem, Type, TypeArg, TypeKind,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Parameter types of the functions (free, method, trait, extern) called
 /// `name`. A slot's type is known only if *every* declaration with that name
@@ -74,6 +74,21 @@ fn put_sig(t: &mut TypeTable, name: &str, ret: Type) {
     t.sigs.insert(name.to_string(), ret);
 }
 
+/// Record how a method takes its receiver (§4.3). A name is a borrowing
+/// method only if every declaration borrows; any `self` declaration makes it
+/// consuming.
+fn record_receiver(t: &mut TypeTable, name: &str, params: &[lattice_ast::surface::Param]) {
+    match params.first().map(|p| &p.kind) {
+        Some(ParamKind::SelfRef { .. }) => {
+            t.ref_methods.insert(name.to_string());
+        }
+        Some(ParamKind::SelfValue) => {
+            t.own_methods.insert(name.to_string());
+        }
+        _ => {}
+    }
+}
+
 fn record_unsigned(t: &mut TypeTable, name: &str, params: &[lattice_ast::surface::Param]) {
     let sig = UnsignedSig::of(params);
     match t.unsigned_params.get_mut(name) {
@@ -104,6 +119,12 @@ pub struct EnumInfo {
 
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
+    /// Method names declared with `&self`/`&mut self` (a borrow of the
+    /// receiver), and those declared with `self` (a move of it). A call of a
+    /// name in `ref_methods` but not in `own_methods` does not consume its
+    /// receiver (§4.3): `s.clone()` leaves `s` live.
+    pub ref_methods: BTreeSet<String>,
+    pub own_methods: BTreeSet<String>,
     pub structs: BTreeMap<String, StructInfo>,
     pub enums: BTreeMap<String, EnumInfo>,
     pub aliases: BTreeMap<String, Type>,
@@ -285,6 +306,7 @@ impl TypeTable {
                         if let TraitItem::Fn(f) = item {
                             put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
                             record_unsigned(&mut t, &f.name.name, &f.params);
+                            record_receiver(&mut t, &f.name.name, &f.params);
                         }
                     }
                 }
@@ -301,6 +323,7 @@ impl TypeTable {
                         if let ImplItem::Fn(f) = item {
                             put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
                             record_unsigned(&mut t, &f.name.name, &f.params);
+                            record_receiver(&mut t, &f.name.name, &f.params);
                         }
                     }
                 }
