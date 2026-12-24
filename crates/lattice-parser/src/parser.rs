@@ -234,10 +234,20 @@ impl Parser {
         while self.at(Punct::Hash) && self.nth(1).is_punct(Punct::LBracket) {
             self.bump();
             self.bump();
-            if self.at_kw("cfg") {
+            // `cfg` is not a hard keyword (§2.2), so it is recognised by its
+            // spelling — otherwise the full `CfgExpr` grammar of §3.1
+            // (`!`, `&&`, `||`, parentheses) is never reached and only the
+            // comma sugar of the general attribute form survives.
+            if self.at_soft("cfg") && self.nth(1).is_punct(Punct::LParen) {
                 self.bump();
                 self.expect(Punct::LParen);
-                let cfg = self.parse_cfg_expr();
+                let mut cfg = self.parse_cfg_expr();
+                // `#[cfg(a, b)]` is the general attribute form's sugar for a
+                // conjunction; keep accepting it.
+                while self.eat(Punct::Comma) {
+                    let rhs = self.parse_cfg_expr();
+                    cfg = CfgExpr::And(Box::new(cfg), Box::new(rhs));
+                }
                 self.expect(Punct::RParen);
                 self.expect(Punct::RBracket);
                 attrs.push(Attr::Cfg(cfg));
@@ -1066,7 +1076,10 @@ impl Parser {
                     tail = Some(Box::new(expr));
                     break;
                 } else if is_blocklike(&expr) {
-                    stmts.push(Stmt::Expr(expr));
+                    // §3.1 (a): a block-like expression without `;` is a
+                    // statement, and its type must be `()` or `!` — checked in
+                    // `lattice-expand`, which is the first place types exist.
+                    stmts.push(Stmt::Value(expr));
                 } else {
                     let sp = self.cur().span;
                     let found = self.cur().kind.describe();

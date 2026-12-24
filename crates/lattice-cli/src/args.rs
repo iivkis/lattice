@@ -121,7 +121,7 @@ impl Args {
         // silently accepting them would make "the command exists" look like
         // conformance. See `STATUS.md` §15.2 for the inventory.
         let allowed: &[&str] = match self.command.as_str() {
-            "check" => &["json", "first"],
+            "check" => &["json", "first", "triple"],
             "build" => &["target", "triple", "fp-mode", "freestanding", "o", "quiet"],
             "run" => &["entry", "caps", "arg", "deterministic"],
             "test" => &["suite"],
@@ -249,7 +249,6 @@ mod tests {
         // ignoring it would make "the command exists" look like conformance.
         for line in [
             "run f.lat --json",
-            "check f.lat --triple x86_64-unknown-linux-gnu",
             "format f.lat --surface",
             "build f.lat --target llvm-ir -o o.ll --emit-header h.h",
             "audit-repo --std-dir std/",

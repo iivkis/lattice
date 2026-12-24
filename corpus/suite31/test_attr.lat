@@ -1,0 +1,22 @@
+// §16 suite 31: `#[test]` functions are run by `lat test`.
+pub fn add(a: u64, b: u64) -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  a + b
+}
+
+#[test]
+pub fn t_add() -> bool
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  add(1, 2) == 3
+}
+
+#[test]
+pub fn t_wrong() -> bool
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  add(1, 2) == 4
+}

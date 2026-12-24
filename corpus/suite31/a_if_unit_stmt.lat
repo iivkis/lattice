@@ -1,0 +1,7 @@
+// The same shape with a unit body is legal: the statement's type is `()`.
+pub fn classify(n: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if n > 0 { () } else { () }
+  n
+}

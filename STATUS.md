@@ -28,7 +28,7 @@
 ```bash
 cargo fmt --all -- --check          # форматирование
 cargo build --workspace --all-targets   # 0 предупреждений
-cargo test --workspace --all-targets # 483 теста, 0 падений
+cargo test --workspace --all-targets # 486 тестов, 0 падений
 cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок, 0 падений
 .github/workflows/ci.yml           # то же самое на раннере GitHub: fmt, test, audit-repo, бэкенды
 scripts/native-check.sh             # что умеет тулчейн хоста (IR, clang, VM ≡ LLVM)
@@ -75,6 +75,17 @@ D-18 (типизация результата вызова), D-22 (EPP-инъе�
 эррата E-04. Пакетной сборки (`lat.lock`,
 `[dependencies]`) по-прежнему нет.
 
+Сьюты §16 начаты с 31 (грамматика/конфиг) — это первая измеренная часть
+матрицы: `corpus/suite31/` + `cargo test -p lattice-cli --test suite31`. Есть:
+три точки решения §3.1 (a)–(c), все 18 soft keywords как имена, полное
+`#[cfg]`-выражение с приоритетом `!` > `&&` > `||`, cross-target через
+`check --triple` (linux/windows дают разные вердикты на одном файле), `#[test]`
+запускается и падает. Заблокировано остатком D-06 (`lat.lock`, мультифайл) — и
+заблокировано громко: `[dependencies]` и `mod x;` отвергаются с диагностикой,
+называющей D-06. Открыто по сьюту: D-25 (макрос-выражение не раскрывается),
+D-26 (вызов необъявленной функции не диагностируется).
+`corpus/suite31/README.md` — таблица со вердиктом на каждый пункт.
+
 CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs/cli-inventory.md):
 **есть 2** команды (`check`, `view`), **частично 6** (`run`, `build`, `test`,
 `audit-repo`, `doc`, `format`), **нет 7** (`init`, `verify-bundle`,
@@ -92,7 +103,7 @@ CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs
 
 Снимок на момент написания:
 
-- **483 теста** в рабочем пространстве, 0 предупреждений сборки;
+- **486 тестов** в рабочем пространстве, 0 предупреждений сборки;
 - `lat audit-repo`: **9 проверок, 0 падений**;
 - LoC (§12.6, без тестов): `lattice-core` 2746 / 4000, `lattice-runtime` 471 /
   1200, `lattice-exec` 654 / 3000; всего по `crates/*/src` — **41 019** строк
@@ -119,7 +130,7 @@ CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs
 | 6 | `lattice-tool`, `lattice-cli` (`lat`) | готово |
 | 6 | `stdlib/core` (§12.1) — типы, трейты, чистые алгоритмы | частично: 4 файла, проверяются тестом `--test stdlib` |
 | 6 | `stdlib/std` (§12.2) — `search`, `sort`, `numeric` | частично: 3 файла, каждый `fold` с проверенной мерой; остальное → D-01 |
-| 6 | приёмочные сьюты §16 (32) | **не сделано** → D-02 |
+| 6 | приёмочные сьюты §16 (32) | 1 из 32 измерен: сьют 31 (грамматика/конфиг), см. `corpus/suite31/README.md`; остальные — D-02, сьют 20 заблокирован `conformance` |
 | 7 | `STATUS.md`, `DEVIATIONS.md`, трассируемость заявок | готово (этот файл) |
 
 ## Заявки (§Appendix C) — честный статус

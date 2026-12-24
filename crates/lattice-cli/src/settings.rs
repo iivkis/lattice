@@ -97,6 +97,28 @@ pub fn load(target: &Path) -> Result<Settings, Diagnostic> {
         .with_subcode("IO")
     })?;
     let manifest = Manifest::parse(&text).map_err(|e| manifest_diagnostic(&path, &e))?;
+    // `[dependencies]` is parsed and participates in `canonical_hash`, but
+    // nothing builds the crate graph or writes `lat.lock` yet (D-06). Accepting
+    // the section and compiling against an empty graph would make a package
+    // build look implemented, so it is refused here — at the layer that would
+    // have to do the work, not in the TOML parser, which stays a parser.
+    if !manifest.dependencies.is_empty() {
+        let names = manifest
+            .dependencies
+            .iter()
+            .map(|(n, _, _)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Diagnostic::new(
+            ErrorCode::Parse,
+            Span::dummy(),
+            format!(
+                "{}: `[dependencies]` ({names}) needs the crate graph and `lat.lock`, which are not implemented (D-06)",
+                path.display()
+            ),
+        )
+        .with_subcode("MANIFEST"));
+    }
     Ok(Settings {
         manifest,
         source: Some(path),

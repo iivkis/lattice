@@ -19,7 +19,7 @@
 | §15.2 | Статус | Чего не хватает | Проверка (`lat …`) |
 |---|---|---|---|
 | `init <dir> [--lib\|--bin]` | **нет** | всё: скелет пакета, `lat.toml`, `--lib`/`--bin` | `init /tmp/x` → 2, `unknown command `init`` |
-| `check <file\|lat.toml> [--triple] [--json] [--first]` | **есть** | `--triple` (см. ниже): cross-target `#[cfg]` не вычисляется | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]` |
+| `check <file\|lat.toml> [--triple] [--json] [--first]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьют 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic]` | **частично** | `.latb` как вход, `--fp-mode`, `--trusted-pubkey` | `run f.lat --entry main --caps sql` → 0; `run x.latb` → 1 `E1001/IO`; `run f.lat --fp-mode strict` → 2 |
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **нет** | всё; нет ни `.latb`-подписи, ни проверки сертификата коллаборатора | `verify-bundle x.latb` → 2 |
 | `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] -o` | **частично** | `--target lbc`, `--emit-header`, `--sign-key` (подпись артефакта) | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header` → 2; `--sign-key` → 2 |
@@ -47,7 +47,7 @@
 | Команда | Есть | Заглушка | Нет |
 |---|---|---|---|
 | `init` | — | — | `--lib`, `--bin` |
-| `check` | `--json`, `--first` | — | `--triple` (cross-target `#[cfg]` не вычисляется) |
+| `check` | `--json`, `--first`, `--triple` | — | — |
 | `run` | `--entry`, `--caps`, `--deterministic` | — | `--fp-mode`, `--trusted-pubkey` |
 | `verify-bundle` | — | — | `--trusted-pubkey` |
 | `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--fp-mode`, `-o` | — | `--target lbc`, `--emit-header`, `--sign-key` |
@@ -61,8 +61,8 @@
 | `view` | `--human`, `--skel` | — | — |
 | `hash` | — | — | `--domain`, `--regression` |
 
-Итог: **есть 14** (из них `test --suite` — заглушка, `-o` у `doc` —
-необязателен), **нет 20**.
+Итог: **есть 15** (из них `test --suite` — заглушка, `-o` у `doc` —
+необязателен), **нет 19**.
 
 ## Расхождения: что есть у нас, но не в §15.2
 
