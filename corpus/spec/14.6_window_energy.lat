@@ -1,0 +1,16 @@
+const SCALE: f64 = 0.5;
+
+fn window_energy[const n: Nat](xs: &Arr[f64, n], lo: u64, hi: u64)
+    -> Result[f64, u32]
+  requires n >= 1
+  eff() cost(time <= 512 * (n + 1) + 16, work <= 512 * (n + 1) + 16, mem = 0)
+{
+  if lo > hi || hi > xs.len() { return Err(400); }
+  let win = &xs[lo..hi];
+  let sum = for i in 0..win.len() with (acc = 0.0) {
+    let s = math::sigmoid(win[i]);
+    acc = acc + s * s;
+  };
+  let energy = if win.len() == 0 { 0.0 } else { (sum * SCALE) / (win.len() as f64) };
+  Ok(energy)
+}

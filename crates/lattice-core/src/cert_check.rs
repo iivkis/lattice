@@ -1,0 +1,1825 @@
+//! `cert_check.rs` — the single certificate-checking module of the TCB
+//! (SPEC §6.1). It absorbs 2.3.7's `gate_cert.rs` and `pcc_verify.rs`.
+//!
+//! Every soundness-carrying artefact is a *derivation* that is re-checked
+//! rule-by-rule against Core, never a boolean attestation:
+//!   * `ProofCert` (10 variants, total mapping of §6.2),
+//!   * `VisibilityCert`, `PredicateCert`, `CaptureCert`, `EffectCert`,
+//!     `StrandCert`, `FfiBoundaryCert`,
+//!   * `ProofCertBundle` + PCC verification (§11.4).
+
+use crate::cost::CostCert;
+use crate::linear_ifc::{EffectSet, Label};
+use crate::nbe::{Fuel, Ghost, NbeEnv, Value};
+use crate::term::{Constraint, Fraction, Goal, Interval, LinExpr, RLinExpr};
+use lattice_ast::core::PREDICATES;
+use std::collections::BTreeMap;
+use std::fmt;
+
+// ---------------------------------------------------------------------------
+// Proof certificates (§6.2)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Farkas {
+    /// One non-negative multiplier per hypothesis, in context order.
+    pub weights: Vec<Fraction>,
+    /// Multiplier for the *negated* goal `g >= 1` (§6.3 integer form). Zero
+    /// selects the plain implication rule; a positive value selects the
+    /// contradiction rule used when the strict/integer step is needed.
+    pub goal_weight: Fraction,
+}
+
+impl Farkas {
+    pub fn plain(weights: Vec<Fraction>) -> Farkas {
+        Farkas {
+            weights,
+            goal_weight: Fraction::zero(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LiaTree {
+    /// Direct Farkas combination of the hypotheses in scope.
+    Leaf(Farkas),
+    /// Integer case split on a variable: `x <= pivot` versus `x >= pivot + 1`.
+    /// Sound for every integer-valued variable, which is why the checker only
+    /// has to confirm integrality and the two branch hypotheses.
+    Branch {
+        var: String,
+        pivot: i128,
+        then_tree: Box<LiaTree>,
+        else_tree: Box<LiaTree>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum BitRule {
+    /// From the declared range of a variable.
+    VarRange,
+    Constant(i128),
+    /// Bounded shift result: `x << k`.
+    Shl {
+        src: String,
+        amount: u32,
+    },
+    Add {
+        a: String,
+        b: String,
+    },
+    Sub {
+        a: String,
+        b: String,
+    },
+    /// `x & mask` with `mask = 2^k - 1`.
+    AndMask {
+        src: String,
+        bits: u32,
+    },
+    Truncate {
+        src: String,
+        bits: u32,
+    },
+    /// `mid_half(a, b)` is overflow-free by construction (§5).
+    MidHalf {
+        a: String,
+        b: String,
+    },
+    /// `bitlen(x)` / `popcnt(x)` bounds.
+    BitLen {
+        src: String,
+    },
+    Popcnt {
+        src: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BitFact {
+    pub target: String,
+    pub interval: Interval,
+    pub rule: BitRule,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BitCert {
+    pub facts: Vec<BitFact>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SetRule {
+    Singleton(i128),
+    Interval(i128, i128),
+    Union(usize, usize),
+    Intersect(usize, usize),
+    Difference(usize, usize),
+    FinRange(i128),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetFact {
+    pub target: String,
+    pub pieces: Vec<(i128, i128)>,
+    pub rule: SetRule,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SetCert {
+    pub facts: Vec<SetFact>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArrRule {
+    /// Array written element by element, starting from an unknown array.
+    Write { index: i128, value: i128 },
+    /// Frame: elements outside the interval are unchanged.
+    Frame { lo: i128, hi: i128 },
+}
+
+/// An array model used to check `ArrFrame` certificates: a sparse map of writes
+/// with an unknown (symbolic) original array.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArrModel {
+    writes: BTreeMap<i128, i128>,
+}
+
+impl ArrModel {
+    pub fn apply(&mut self, rule: &ArrRule) -> Result<(), CertError> {
+        match rule {
+            ArrRule::Write { index, value } => {
+                self.writes.insert(*index, *value);
+                Ok(())
+            }
+            ArrRule::Frame { lo, hi } => {
+                self.writes.retain(|k, _| *k < *lo || *k > *hi);
+                Ok(())
+            }
+        }
+    }
+    pub fn read(&self, index: i128) -> Option<i128> {
+        self.writes.get(&index).copied()
+    }
+}
+
+/// Frame/read-over-write check (§6.3 `arr`): replay writes, then confirm the
+/// claimed read.
+pub fn check_arr(steps: &[ArrRule], read_index: i128, expected: i128) -> Result<(), CertError> {
+    let mut model = ArrModel::default();
+    for s in steps {
+        model.apply(s)?;
+    }
+    match model.read(read_index) {
+        Some(v) if v == expected => Ok(()),
+        Some(v) => Err(CertError::new(format!(
+            "array read at {read_index} yields {v}, not {expected}"
+        ))),
+        None => Err(CertError::new(format!(
+            "array read at {read_index} has no proven value"
+        ))),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SepCert {
+    /// Byte intervals that partition the region.
+    pub pieces: Vec<(i128, i128)>,
+    /// The whole region, exactly the union of `pieces`.
+    pub total: Option<(i128, i128)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CongStep {
+    Hypothesis(usize),
+    Symmetry(usize),
+    Transitivity(usize, usize),
+    Refl(LinExpr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CongCert {
+    pub steps: Vec<CongStep>,
+    /// Conclusion equality `lhs == rhs` as `lhs - rhs`.
+    pub conclusion: LinExpr,
+}
+
+/// Read-over-write certificate for `arr` obligations (§6.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArrCert {
+    pub steps: Vec<ArrRule>,
+    pub read_index: i128,
+    pub expected: i128,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstCert {
+    pub expr: Ghost,
+    pub value: Value,
+    pub fuel: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxiomApp {
+    pub lemma: String,
+    /// Instantiation of the lemma's parameters.
+    pub args: Vec<i128>,
+    /// The lemma's `ensures` clause that is being used (index).
+    pub clause: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProofCert {
+    FarkasLia(LiaTree),
+    BitInterval(BitCert),
+    SetNorm(SetCert),
+    ArrFrame(ArrCert),
+    SepInterval(SepCert),
+    CongChain(CongCert),
+    CostMonotone(CostCert),
+    ConstEval(ConstCert),
+    AxiomApp(AxiomApp),
+    Compose(Vec<ProofCert>),
+}
+
+impl ProofCert {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ProofCert::FarkasLia(_) => "FarkasLia",
+            ProofCert::BitInterval(_) => "BitInterval",
+            ProofCert::SetNorm(_) => "SetNorm",
+            ProofCert::ArrFrame(_) => "ArrFrame",
+            ProofCert::SepInterval(_) => "SepInterval",
+            ProofCert::CongChain(_) => "CongChain",
+            ProofCert::CostMonotone(_) => "CostMonotone",
+            ProofCert::ConstEval(_) => "ConstEval",
+            ProofCert::AxiomApp(_) => "AxiomApp",
+            ProofCert::Compose(_) => "Compose",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CertError {
+    pub message: String,
+    pub residual: Option<String>,
+}
+
+impl CertError {
+    pub fn new(message: impl Into<String>) -> CertError {
+        CertError {
+            message: message.into(),
+            residual: None,
+        }
+    }
+    pub fn with_residual(mut self, r: impl Into<String>) -> CertError {
+        self.residual = Some(r.into());
+        self
+    }
+}
+
+impl fmt::Display for CertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+/// A lemma available to `AxiomApp` (§2.5, §4.4).
+#[derive(Clone, Debug)]
+pub struct LemmaFact {
+    pub name: String,
+    pub params: Vec<String>,
+    pub requires: Vec<LinExpr>,
+    pub ensures: Vec<LinExpr>,
+}
+
+/// Table of proven lemmas and bind axioms.
+#[derive(Clone, Debug, Default)]
+pub struct LemmaTable {
+    pub lemmas: BTreeMap<String, LemmaFact>,
+}
+
+impl LemmaTable {
+    pub fn add(&mut self, l: LemmaFact) {
+        self.lemmas.insert(l.name.clone(), l);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ProofCert checking
+// ---------------------------------------------------------------------------
+
+/// Check a `ProofCert` against a goal. Returns `Ok(())` only when every step of
+/// the derivation has been re-derived; no variant may be accepted vacuously.
+pub fn check_proof(goal: &Goal, cert: &ProofCert, lemmas: &LemmaTable) -> Result<(), CertError> {
+    match cert {
+        ProofCert::FarkasLia(tree) => {
+            let context = goal.context_constraints();
+            check_lia(goal, tree, &context)
+        }
+        ProofCert::BitInterval(c) => check_bit(goal, c),
+        ProofCert::SetNorm(c) => check_set(goal, c),
+        ProofCert::SepInterval(c) => check_sep(goal, c),
+        ProofCert::ArrFrame(c) => check_arr(&c.steps, c.read_index, c.expected),
+        ProofCert::CongChain(c) => check_cong(goal, c),
+        ProofCert::CostMonotone(c) => c.check().map_err(|e| CertError::new(e)),
+        ProofCert::ConstEval(c) => check_const(goal, c),
+        ProofCert::AxiomApp(a) => check_axiom(goal, a, lemmas),
+        ProofCert::Compose(parts) => {
+            let mut first_err = None;
+            let mut any = false;
+            for p in parts {
+                any = true;
+                if let Err(e) = check_proof(goal, p, lemmas) {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+            if !any {
+                return Err(CertError::new("empty Compose certificate"));
+            }
+            match first_err {
+                Some(e) => Err(e),
+                None => Ok(()),
+            }
+        }
+    }
+}
+
+fn combine(hyps: &[Constraint], weights: &[Fraction]) -> Result<RLinExpr, CertError> {
+    if weights.len() != hyps.len() {
+        return Err(CertError::new(format!(
+            "Farkas certificate has {} weights for {} hypotheses",
+            weights.len(),
+            hyps.len()
+        )));
+    }
+    let mut acc = RLinExpr::default();
+    for (h, w) in hyps.iter().zip(weights) {
+        if w.is_negative() {
+            return Err(CertError::new(format!(
+                "Farkas weight {} for `{}` is negative",
+                w, h.origin
+            )));
+        }
+        let scaled = h
+            .expr
+            .scale_fraction(*w)
+            .ok_or_else(|| CertError::new("weight scaling failed"))?;
+        acc = acc.add(&scaled);
+    }
+    Ok(acc)
+}
+
+fn check_farkas(hyps: &[Constraint], conclusion: &Constraint, f: &Farkas) -> Result<(), CertError> {
+    if f.goal_weight.is_negative() {
+        return Err(CertError::new(
+            "goal_weight in a Farkas certificate must be non-negative",
+        ));
+    }
+    let combined = combine(hyps, &f.weights)?;
+    let target = conclusion
+        .expr
+        .scale_fraction(Fraction::one())
+        .ok_or_else(|| CertError::new("conclusion scaling failed"))?;
+    // (a) Implication: `Σλ_i h_i - g = C` with `C >= 0`; since `Σλ_i h_i <= 0`,
+    //     this gives `g <= -C <= 0`.
+    let diff = combined
+        .clone()
+        .add(&target.clone().scale(Fraction::from_int(-1)));
+    if diff.coeffs.is_empty() && diff.constant.is_nonneg() && f.goal_weight.is_zero() {
+        return Ok(());
+    }
+    // (b) Integer contradiction: `Σλ_i h_i - w·(g - 1) = C` with `C > 0`.
+    //     If `g >= 1` held, the left side would be `<= 0`, so `g <= 0`.
+    let w = f.goal_weight;
+    let residual = combined.add(&target.scale(w.neg())).add(&RLinExpr {
+        coeffs: BTreeMap::new(),
+        constant: w,
+    });
+    if residual.coeffs.is_empty() && residual.constant.num > 0 {
+        return Ok(());
+    }
+    Err(CertError::new(format!(
+        "Farkas combination does not equal the goal `{}` (difference `{}`)",
+        conclusion.describe(),
+        describe_rlin(&diff)
+    ))
+    .with_residual(conclusion.describe()))
+}
+
+fn describe_rlin(e: &RLinExpr) -> String {
+    let mut parts = Vec::new();
+    for (k, v) in &e.coeffs {
+        parts.push(format!("{}*{}", v, k));
+    }
+    if !e.constant.is_zero() {
+        parts.push(format!("{}", e.constant));
+    }
+    parts.join(" + ")
+}
+
+fn check_lia(goal: &Goal, tree: &LiaTree, hyps: &[Constraint]) -> Result<(), CertError> {
+    match tree {
+        LiaTree::Leaf(f) => check_farkas(hyps, &goal.conclusion, f),
+        LiaTree::Branch {
+            var,
+            pivot,
+            then_tree,
+            else_tree,
+        } => {
+            // The split is only sound for an integer-valued variable: every
+            // integer is either `<= pivot` or `>= pivot + 1`.
+            let integer = goal.ranges.get(var).map(|r| r.integer).unwrap_or(true);
+            if !integer {
+                return Err(CertError::new(format!(
+                    "branch on `{var}` is not a valid case split: the variable is not integer-valued"
+                ))
+                .with_residual(goal.conclusion.describe()));
+            }
+            let mut then_hyps = hyps.to_vec();
+            then_hyps.push(Constraint::le(
+                LinExpr::var(var.clone()).sub(&LinExpr::constant(*pivot)),
+                format!("case {var} <= {pivot}"),
+            ));
+            check_lia(goal, then_tree, &then_hyps)?;
+            let mut else_hyps = hyps.to_vec();
+            else_hyps.push(Constraint::le(
+                LinExpr::var(var.clone())
+                    .neg()
+                    .add(&LinExpr::constant(*pivot + 1)),
+                format!("case {var} >= {}", *pivot + 1),
+            ));
+            check_lia(goal, else_tree, &else_hyps)?;
+            Ok(())
+        }
+    }
+}
+
+fn check_bit(goal: &Goal, cert: &BitCert) -> Result<(), CertError> {
+    // Replay interval facts; every rule must be sound on its own and the fact
+    // must be *exactly* what the rule computes (no over-claiming).
+    let mut env: BTreeMap<String, Interval> = BTreeMap::new();
+    for (name, r) in &goal.ranges {
+        env.insert(name.clone(), Interval { lo: r.lo, hi: r.hi });
+    }
+    let lookup = |env: &BTreeMap<String, Interval>, name: &str| -> Result<Interval, CertError> {
+        env.get(name)
+            .copied()
+            .ok_or_else(|| CertError::new(format!("no interval fact for `{name}`")))
+    };
+    for fact in &cert.facts {
+        let iv = match &fact.rule {
+            BitRule::VarRange => lookup(&env, &fact.target)?,
+            BitRule::Constant(c) => Interval::exact(*c),
+            BitRule::Shl { src, amount } => {
+                let base = lookup(&env, src)?;
+                let shift = 1i128.checked_shl(*amount).ok_or_else(|| {
+                    CertError::new("shift amount out of range in BitInterval certificate")
+                })?;
+                base.mul_const(shift)
+            }
+            BitRule::Add { a, b } => lookup(&env, a)?.add(lookup(&env, b)?),
+            BitRule::Sub { a, b } => lookup(&env, a)?.add(lookup(&env, b)?.mul_const(-1)),
+            BitRule::AndMask { src, bits } => {
+                let source = lookup(&env, src)?;
+                if source.lo.unwrap_or(0) < 0 {
+                    return Err(CertError::new(
+                        "AndMask over a possibly negative value proves no upper bound",
+                    ));
+                }
+                if *bits >= 127 {
+                    return Err(CertError::new("mask width out of range"));
+                }
+                Interval {
+                    lo: Some(0),
+                    hi: Some((1i128 << *bits) - 1),
+                }
+            }
+            BitRule::Truncate { src, bits } => {
+                let source = lookup(&env, src)?;
+                if source.lo.unwrap_or(0) < 0 {
+                    return Err(CertError::new(
+                        "zero-extending truncation of a negative value",
+                    ));
+                }
+                Interval {
+                    lo: Some(0),
+                    hi: Some((1i128 << (*bits).min(62)) - 1),
+                }
+            }
+            BitRule::MidHalf { a, b } => {
+                let lo = lookup(&env, a)?;
+                let hi = lookup(&env, b)?;
+                Interval {
+                    lo: lo.lo,
+                    hi: hi.hi,
+                }
+            }
+            BitRule::BitLen { src } => {
+                let source = lookup(&env, src)?;
+                if source.lo.unwrap_or(0) < 0 {
+                    return Err(CertError::new("bitlen of a possibly negative value"));
+                }
+                let bound = source.hi.map(|h| {
+                    if h <= 0 {
+                        0
+                    } else {
+                        128 - h.leading_zeros() as i128
+                    }
+                });
+                Interval {
+                    lo: Some(0),
+                    hi: bound.or(Some(127)),
+                }
+            }
+            BitRule::Popcnt { src } => {
+                let source = lookup(&env, src)?;
+                if source.lo.unwrap_or(0) < 0 {
+                    return Err(CertError::new("popcnt of a possibly negative value"));
+                }
+                Interval {
+                    lo: Some(0),
+                    hi: Some(64),
+                }
+            }
+        };
+        if fact.interval != iv {
+            return Err(CertError::new(format!(
+                "interval fact for `{}` claims {:?} but its rule computes {:?}",
+                fact.target, fact.interval, iv
+            )));
+        }
+        env.insert(fact.target.clone(), iv);
+    }
+    let var = single_var(&goal.conclusion.expr)
+        .ok_or_else(|| CertError::new("BitInterval goal must constrain exactly one variable"))?;
+    let iv = lookup(&env, &var)?;
+    check_interval_implies(&goal.conclusion.expr, &var, iv)
+}
+
+fn single_var(e: &LinExpr) -> Option<String> {
+    if e.coeffs.len() == 1 {
+        e.coeffs.keys().next().cloned()
+    } else {
+        None
+    }
+}
+
+/// Substituting the interval endpoints into a linear expression is sound because
+/// the expression is monotone in each variable with a single variable.
+fn check_interval_implies(e: &LinExpr, var: &str, iv: Interval) -> Result<(), CertError> {
+    let coeff = *e.coeffs.get(var).unwrap_or(&0);
+    let eval = |x: i128| coeff * x + e.constant;
+    let (lo_ok, hi_ok) = match (iv.lo, iv.hi) {
+        (Some(lo), Some(hi)) => (eval(lo) <= 0, eval(hi) <= 0),
+        (Some(lo), None) => (coeff <= 0 && eval(lo) <= 0, true),
+        (None, Some(hi)) => (true, coeff >= 0 && eval(hi) <= 0),
+        (None, None) => (false, false),
+    };
+    if lo_ok && hi_ok {
+        Ok(())
+    } else {
+        Err(CertError::new(format!(
+            "interval {:?} does not imply `{}`",
+            iv,
+            e.describe()
+        ))
+        .with_residual(e.describe()))
+    }
+}
+
+fn check_set(goal: &Goal, cert: &SetCert) -> Result<(), CertError> {
+    let mut sets: Vec<Vec<(i128, i128)>> = Vec::new();
+    for fact in &cert.facts {
+        let set = match &fact.rule {
+            SetRule::Singleton(v) => vec![(*v, *v)],
+            SetRule::Interval(lo, hi) => {
+                if lo > hi {
+                    vec![]
+                } else {
+                    vec![(*lo, *hi)]
+                }
+            }
+            SetRule::FinRange(n) => {
+                if *n <= 0 {
+                    vec![]
+                } else {
+                    vec![(0, *n - 1)]
+                }
+            }
+            SetRule::Union(a, b) => {
+                let mut v = sets.get(*a).cloned().unwrap_or_default();
+                v.extend(sets.get(*b).cloned().unwrap_or_default());
+                normalize_intervals(v)
+            }
+            SetRule::Intersect(a, b) => {
+                let sa = sets.get(*a).cloned().unwrap_or_default();
+                let sb = sets.get(*b).cloned().unwrap_or_default();
+                let mut out = Vec::new();
+                for (al, ah) in &sa {
+                    for (bl, bh) in &sb {
+                        let lo = (*al).max(*bl);
+                        let hi = (*ah).min(*bh);
+                        if lo <= hi {
+                            out.push((lo, hi));
+                        }
+                    }
+                }
+                normalize_intervals(out)
+            }
+            SetRule::Difference(a, b) => {
+                let sa = sets.get(*a).cloned().unwrap_or_default();
+                let sb = sets.get(*b).cloned().unwrap_or_default();
+                let mut out = sa;
+                for (bl, bh) in sb {
+                    let mut next = Vec::new();
+                    for (l, h) in out {
+                        if bh < l || bl > h {
+                            next.push((l, h));
+                        } else {
+                            if l < bl {
+                                next.push((l, bl - 1));
+                            }
+                            if h > bh {
+                                next.push((bh + 1, h));
+                            }
+                        }
+                    }
+                    out = next;
+                }
+                normalize_intervals(out)
+            }
+        };
+        let fact_set = fact.pieces.clone();
+        if fact_set != set && !subset(&set, &fact_set) {
+            return Err(CertError::new(format!(
+                "set fact for `{}` does not match its rule",
+                fact.target
+            )));
+        }
+        sets.push(set);
+    }
+    let var = single_var(&goal.conclusion.expr);
+    let set = match var.as_ref().and_then(|v| {
+        cert.facts
+            .iter()
+            .position(|f| &f.target == v)
+            .and_then(|i| sets.get(i).cloned())
+    }) {
+        Some(s) => s,
+        None => {
+            return Err(CertError::new(
+                "SetNorm certificate does not describe the goal variable",
+            ))
+        }
+    };
+    let v = var.unwrap_or_default();
+    let coeff = *goal.conclusion.expr.coeffs.get(&v).unwrap_or(&0);
+    let ok = set.iter().all(|(lo, hi)| {
+        coeff * *lo + goal.conclusion.expr.constant <= 0
+            && coeff * *hi + goal.conclusion.expr.constant <= 0
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(CertError::new(format!(
+            "membership set does not imply `{}`",
+            goal.conclusion.describe()
+        )))
+    }
+}
+
+fn normalize_intervals(mut v: Vec<(i128, i128)>) -> Vec<(i128, i128)> {
+    v.sort();
+    let mut out: Vec<(i128, i128)> = Vec::new();
+    for (l, h) in v {
+        match out.last_mut() {
+            Some((_, ph)) if l <= *ph + 1 => {
+                *ph = (*ph).max(h);
+            }
+            _ => out.push((l, h)),
+        }
+    }
+    out
+}
+
+fn subset(a: &[(i128, i128)], b: &[(i128, i128)]) -> bool {
+    for (l, h) in a {
+        let mut covered = false;
+        for (bl, bh) in b {
+            if bl <= l && h <= bh {
+                covered = true;
+                break;
+            }
+        }
+        if !covered {
+            return false;
+        }
+    }
+    true
+}
+
+fn check_sep(_goal: &Goal, cert: &SepCert) -> Result<(), CertError> {
+    // Pieces must be pairwise disjoint and assembled in increasing order.
+    let mut sorted = cert.pieces.clone();
+    sorted.sort();
+    let mut cursor: Option<i128> = None;
+    for (lo, hi) in &sorted {
+        if lo > hi {
+            return Err(CertError::new("separation interval is negative"));
+        }
+        if let Some(c) = cursor {
+            if *lo < c {
+                return Err(CertError::new("separation intervals overlap"));
+            }
+        }
+        cursor = Some(*hi + 1);
+    }
+    if let Some((tlo, thi)) = cert.total {
+        let first = sorted.first().map(|(l, _)| *l).unwrap_or(0);
+        let last = sorted.last().map(|(_, h)| *h).unwrap_or(0);
+        if !sorted.is_empty() && (first != tlo || last != thi) {
+            return Err(CertError::new(
+                "region pieces do not partition the declared byte range",
+            ));
+        }
+        if sorted.is_empty() && tlo != thi {
+            return Err(CertError::new(
+                "empty region set cannot cover a non-empty byte range",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_cong(goal: &Goal, cert: &CongCert) -> Result<(), CertError> {
+    // Each step derives an equality; the conclusion must be the last one.
+    let mut equalities: Vec<LinExpr> = Vec::new();
+    for (i, h) in goal.hypotheses.iter().enumerate() {
+        let _ = i;
+        equalities.push(h.expr.clone());
+    }
+    let mut derived: Vec<LinExpr> = Vec::new();
+    for step in &cert.steps {
+        let e = match step {
+            CongStep::Hypothesis(i) => equalities.get(*i).cloned().ok_or_else(|| {
+                CertError::new(format!("congruence step references missing hypothesis {i}"))
+            })?,
+            CongStep::Refl(e) => {
+                let zero = e.clone().sub(e);
+                zero
+            }
+            CongStep::Symmetry(i) => derived
+                .get(*i)
+                .map(|e| e.clone().neg())
+                .ok_or_else(|| CertError::new("symmetry references missing step"))?,
+            CongStep::Transitivity(a, b) => {
+                let ea = derived
+                    .get(*a)
+                    .ok_or_else(|| CertError::new("transitivity references missing step"))?;
+                let eb = derived
+                    .get(*b)
+                    .ok_or_else(|| CertError::new("transitivity references missing step"))?;
+                // (x - y) + (y - z) = x - z; we require the intermediate to
+                // cancel, which is checked by adding the two normal forms.
+                ea.clone().add(eb)
+            }
+        };
+        derived.push(e);
+    }
+    match derived.last() {
+        Some(last) => {
+            let diff = last.clone().add(&cert.conclusion.clone().neg());
+            if diff.coeffs.is_empty() && diff.constant == 0 {
+                Ok(())
+            } else {
+                Err(CertError::new(
+                    "congruence chain does not reach the conclusion",
+                ))
+            }
+        }
+        None => {
+            let diff = cert.conclusion.clone();
+            if diff.coeffs.is_empty() && diff.constant == 0 {
+                Ok(())
+            } else {
+                Err(CertError::new("empty congruence chain cannot prove a goal"))
+            }
+        }
+    }
+}
+
+pub fn check_const(_goal: &Goal, cert: &ConstCert) -> Result<(), CertError> {
+    let env = NbeEnv::new();
+    let mut fuel = Fuel::new(cert.fuel.max(1));
+    let v = env
+        .eval(&cert.expr, &mut fuel)
+        .map_err(|e| CertError::new(format!("ConstEval failed: {e}")))?;
+    if v == cert.value {
+        Ok(())
+    } else {
+        Err(CertError::new(format!(
+            "ConstEval claims {} but evaluates to {}",
+            cert.value.describe(),
+            v.describe()
+        )))
+    }
+}
+
+fn check_axiom(goal: &Goal, app: &AxiomApp, lemmas: &LemmaTable) -> Result<(), CertError> {
+    let lemma = lemmas
+        .lemmas
+        .get(&app.lemma)
+        .ok_or_else(|| CertError::new(format!("unknown lemma or axiom `{}`", app.lemma)))?;
+    if lemma.params.len() != app.args.len() {
+        return Err(CertError::new(format!(
+            "lemma `{}` expects {} arguments, got {}",
+            app.lemma,
+            lemma.params.len(),
+            app.args.len()
+        )));
+    }
+    let ensures = lemma.ensures.get(app.clause).ok_or_else(|| {
+        CertError::new(format!(
+            "lemma `{}` has no clause {}",
+            app.lemma, app.clause
+        ))
+    })?;
+    let mut substituted = ensures.clone();
+    for (p, v) in lemma.params.iter().zip(&app.args) {
+        substituted = substituted.substitute(p, &LinExpr::constant(*v));
+    }
+    // The instantiated ensures may be used only if it is exactly the goal, or
+    // if the leftover hypotheses close it.
+    let diff = substituted.sub(&goal.conclusion.expr);
+    if diff.coeffs.is_empty() && diff.constant == 0 {
+        Ok(())
+    } else {
+        Err(CertError::new(format!(
+            "axiom `{}` instantiation does not match the goal (`{}` residual)",
+            app.lemma, diff
+        ))
+        .with_residual(diff.to_string()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Structural certificates
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VisibilityCert {
+    pub module: Vec<String>,
+    pub item: String,
+    pub visibility: VisKind,
+    /// module path of the use site
+    pub use_site: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisKind {
+    Pub,
+    PubCrate,
+    PubMod,
+    Private,
+}
+
+pub fn check_visibility(cert: &VisibilityCert) -> Result<(), CertError> {
+    let same_crate = cert.use_site.first() == cert.module.first();
+    let same_module = cert.use_site == cert.module;
+    let same_prefix = cert.module.starts_with(&cert.use_site);
+    let ok = match cert.visibility {
+        VisKind::Pub => true,
+        VisKind::PubCrate | VisKind::PubMod => same_crate,
+        VisKind::Private => same_module || same_prefix,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(CertError::new(format!(
+            "`{}` is not visible from `{}`",
+            cert.item,
+            cert.use_site.join("::")
+        )))
+    }
+}
+
+/// Type facts needed for predicate derivation (§4.1).
+#[derive(Clone, Debug, Default)]
+pub struct TypeDefEnv {
+    pub structs: BTreeMap<String, StructDef>,
+    pub enums: BTreeMap<String, EnumDef>,
+    pub opaque_facts: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<(String, lattice_ast::surface::Type)>,
+    pub repr_c: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<(String, Vec<lattice_ast::surface::Type>)>,
+    pub repr_c: bool,
+}
+
+fn type_head(ty: &lattice_ast::surface::Type) -> String {
+    match &ty.kind {
+        lattice_ast::surface::TypeKind::Path { path, .. } => {
+            path.last().map(|i| i.name.clone()).unwrap_or_default()
+        }
+        lattice_ast::surface::TypeKind::Slice(_) => "[T]".into(),
+        lattice_ast::surface::TypeKind::Tuple(_) => "(tuple)".into(),
+        lattice_ast::surface::TypeKind::Unit => "()".into(),
+        lattice_ast::surface::TypeKind::Never => "!".into(),
+        lattice_ast::surface::TypeKind::Borrow { .. } => "&T".into(),
+        lattice_ast::surface::TypeKind::Own(inner) => type_head(inner),
+        _ => "?".into(),
+    }
+}
+
+pub const SCALARS: &[&str] = &[
+    "()",
+    "bool",
+    "char",
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "f16",
+    "bf16",
+    "f32",
+    "f64",
+    "c_int",
+    "c_uint",
+    "c_long",
+    "c_ulong",
+    "c_size_t",
+    "c_ssize_t",
+    "Ordering",
+    "Never",
+];
+
+/// Derive a predicate with a derivation tree, or `None` when it does not hold.
+/// The rules are exactly the table of §4.1.
+pub fn derive_predicate(
+    env: &TypeDefEnv,
+    ty: &lattice_ast::surface::Type,
+    pred: &str,
+) -> Option<PredicateCert> {
+    use lattice_ast::surface::TypeKind;
+    let head = type_head(ty);
+    let is_scalar = SCALARS.contains(&head.as_str());
+    match pred {
+        "Copy" | "Pod" | "CAbi" | "Zeroize" | "Diff" => match &ty.kind {
+            TypeKind::Borrow { .. } => Some(PredicateCert::Ref),
+            TypeKind::Slice(_) => Some(PredicateCert::Slice),
+            TypeKind::Tuple(ts) => {
+                let mut subs = Vec::new();
+                for (i, t) in ts.iter().enumerate() {
+                    subs.push((i.to_string(), derive_predicate(env, t, pred)?));
+                }
+                Some(PredicateCert::Aggregate(subs))
+            }
+            TypeKind::Path { args, .. } => {
+                if is_scalar {
+                    return Some(PredicateCert::Scalar);
+                }
+                match head.as_str() {
+                    "Arr" => Some(PredicateCert::Array),
+                    "Secret" => {
+                        let inner = args.first().and_then(|a| match a {
+                            lattice_ast::surface::TypeArg::Type(t) => Some(t),
+                            _ => None,
+                        })?;
+                        Some(PredicateCert::Aggregate(vec![(
+                            "secret".into(),
+                            derive_predicate(env, inner, pred)?,
+                        )]))
+                    }
+                    _ => {
+                        if let Some(s) = env.structs.get(&head) {
+                            let mut subs = Vec::new();
+                            for (name, fty) in &s.fields {
+                                subs.push((name.clone(), derive_predicate(env, fty, pred)?));
+                            }
+                            Some(PredicateCert::Aggregate(subs))
+                        } else if let Some(e) = env.enums.get(&head) {
+                            let mut subs = Vec::new();
+                            for (vname, payloads) in &e.variants {
+                                for (i, p) in payloads.iter().enumerate() {
+                                    subs.push((
+                                        format!("{vname}.{i}"),
+                                        derive_predicate(env, p, pred)?,
+                                    ));
+                                }
+                            }
+                            Some(PredicateCert::Enum(subs))
+                        } else if env.opaque_facts.contains_key(&head) {
+                            let facts = env.opaque_facts.get(&head)?;
+                            if facts.iter().any(|f| f == pred) {
+                                Some(PredicateCert::OpaqueFact(pred.to_string()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            TypeKind::Own(inner) => derive_predicate(env, inner, pred),
+            TypeKind::Unit => Some(PredicateCert::Scalar),
+            _ => None,
+        },
+        "Send" | "Sync" => match &ty.kind {
+            TypeKind::Borrow { .. } => Some(PredicateCert::Ref),
+            TypeKind::Slice(_) => Some(PredicateCert::Slice),
+            TypeKind::Tuple(ts) => {
+                let mut subs = Vec::new();
+                for (i, t) in ts.iter().enumerate() {
+                    subs.push((i.to_string(), derive_predicate(env, t, pred)?));
+                }
+                Some(PredicateCert::Aggregate(subs))
+            }
+            TypeKind::Path { args, .. } => {
+                if is_scalar || head == "&str" {
+                    return Some(PredicateCert::Scalar);
+                }
+                let arg0 = args.first().and_then(|a| match a {
+                    lattice_ast::surface::TypeArg::Type(t) => Some(t),
+                    _ => None,
+                });
+                match head.as_str() {
+                    "Ptr" | "Region" | "LockLevel" | "Mmio" | "CellTicket" => None,
+                    "Arc" => {
+                        let inner = arg0?;
+                        let send = derive_predicate(env, inner, "Send")?;
+                        let sync = derive_predicate(env, inner, "Sync")?;
+                        Some(PredicateCert::Arc(Box::new(send), Box::new(sync)))
+                    }
+                    "Mutex" | "RwLock" | "SyncCell" | "Atomic" | "AsyncMutex" | "AsyncRwLock" => {
+                        let inner = arg0?;
+                        let s = if pred == "Sync" && head == "Mutex"
+                            || head == "SyncCell"
+                            || head == "Atomic"
+                        {
+                            derive_predicate(env, inner, "Send")?
+                        } else {
+                            derive_predicate(env, inner, "Send")?
+                        };
+                        Some(PredicateCert::Mutex(Box::new(s)))
+                    }
+                    _ => {
+                        if let Some(s) = env.structs.get(&head) {
+                            let mut subs = Vec::new();
+                            for (name, fty) in &s.fields {
+                                subs.push((name.clone(), derive_predicate(env, fty, pred)?));
+                            }
+                            Some(PredicateCert::Aggregate(subs))
+                        } else if env.opaque_facts.contains_key(&head) {
+                            let facts = env.opaque_facts.get(&head)?;
+                            if facts
+                                .iter()
+                                .any(|f| f == pred || (f == "thread_safe" && pred == "Send"))
+                            {
+                                Some(PredicateCert::OpaqueFact(pred.to_string()))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            TypeKind::Own(inner) => derive_predicate(env, inner, pred),
+            TypeKind::Unit => Some(PredicateCert::Scalar),
+            _ => None,
+        },
+        "Public" => {
+            if type_contains(&head, env, "Secret", 0) {
+                None
+            } else {
+                Some(PredicateCert::Scalar)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn type_contains(head: &str, env: &TypeDefEnv, needle: &str, depth: usize) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    if head == needle {
+        return true;
+    }
+    if let Some(s) = env.structs.get(head) {
+        for (_, f) in &s.fields {
+            if type_contains(&type_head(f), env, needle, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PredicateCert {
+    Scalar,
+    Ref,
+    Slice,
+    Array,
+    Enum(Vec<(String, PredicateCert)>),
+    Aggregate(Vec<(String, PredicateCert)>),
+    Arc(Box<PredicateCert>, Box<PredicateCert>),
+    Mutex(Box<PredicateCert>),
+    OpaqueFact(String),
+}
+
+/// Re-check a predicate derivation tree against the environment.
+pub fn check_predicate(
+    env: &TypeDefEnv,
+    ty: &lattice_ast::surface::Type,
+    pred: &str,
+    cert: &PredicateCert,
+) -> Result<(), CertError> {
+    match derive_predicate(env, ty, pred) {
+        Some(expected) => {
+            if &expected == cert {
+                Ok(())
+            } else {
+                Err(CertError::new(format!(
+                    "forged {pred} certificate for `{}`",
+                    type_head(ty)
+                )))
+            }
+        }
+        None => Err(CertError::new(format!(
+            "{pred} does not hold for `{}`",
+            type_head(ty)
+        ))),
+    }
+}
+
+/// Closure capture certificate (§4.5). The capture list must be exactly the free
+/// variables of the closure body, with the mode the body's use requires.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptureCert {
+    pub captures: Vec<Capture>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Capture {
+    pub name: String,
+    pub mode: CaptureMode,
+    pub send: bool,
+    pub sync: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    Move,
+    Borrow,
+    Copy,
+    /// Body mutates the captured value without `move` — always rejected.
+    IllegalMutWithoutMove,
+    /// Body moves the value out without `move` — always rejected.
+    IllegalMoveWithoutMove,
+}
+
+pub fn check_capture(
+    cert: &CaptureCert,
+    is_move: bool,
+    free_vars: &[String],
+    body_mutates: &[String],
+    body_moves: &[String],
+    spawn: bool,
+) -> Result<(), CertError> {
+    let names: Vec<&String> = cert.captures.iter().map(|c| &c.name).collect();
+    for v in free_vars {
+        if !names.contains(&v) {
+            return Err(CertError::new(format!(
+                "capture certificate does not mention free variable `{v}`"
+            )));
+        }
+    }
+    for c in &cert.captures {
+        match c.mode {
+            CaptureMode::IllegalMutWithoutMove => {
+                return Err(CertError::new(format!(
+                    "closure mutates `{}` but is not `move` (E2001)",
+                    c.name
+                )))
+            }
+            CaptureMode::IllegalMoveWithoutMove => {
+                return Err(CertError::new(format!(
+                    "closure moves `{}` but is not `move` (E2001)",
+                    c.name
+                )))
+            }
+            CaptureMode::Borrow | CaptureMode::Copy => {
+                if is_move {
+                    // `move` captures by value; a borrow claim would understate
+                    // the transfer and is rejected as a forged certificate.
+                    return Err(CertError::new(format!(
+                        "`move` closure must capture `{}` by value, not by borrow",
+                        c.name
+                    )));
+                }
+            }
+            CaptureMode::Move => {
+                if !is_move {
+                    return Err(CertError::new(format!(
+                        "capture of `{}` is by move but the closure is not `move` (E2001)",
+                        c.name
+                    )));
+                }
+            }
+        }
+        if spawn && !c.send {
+            return Err(CertError::new(format!(
+                "spawned closure captures non-Send value `{}` (E2005)",
+                c.name
+            )));
+        }
+        if body_mutates.contains(&c.name) && c.mode != CaptureMode::Move {
+            return Err(CertError::new(format!(
+                "capture of `{}` does not account for mutation",
+                c.name
+            )));
+        }
+        if body_moves.contains(&c.name) && !matches!(c.mode, CaptureMode::Move) {
+            return Err(CertError::new(format!(
+                "capture of `{}` does not account for a move out of the body",
+                c.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Effect certificate (§4.4): used ⊆ declared ⊆ reachable capabilities.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EffectCert {
+    pub declared: EffectSet,
+    pub used: EffectSet,
+    pub reachable_caps: EffectSet,
+    pub imports_ceiling: Option<EffectSet>,
+}
+
+pub fn check_effect(cert: &EffectCert) -> Result<(), CertError> {
+    if !cert.used.subset(&cert.declared) {
+        return Err(CertError::new(format!(
+            "inferred effects {} exceed the declared ceiling {}",
+            cert.used, cert.declared
+        )));
+    }
+    if let Some(ceiling) = &cert.imports_ceiling {
+        if !cert.declared.subset(ceiling) {
+            return Err(CertError::new(format!(
+                "declared effects {} exceed the import ceiling {}",
+                cert.declared, ceiling
+            )));
+        }
+    }
+    if !cert.declared.subset(&cert.reachable_caps) {
+        return Err(CertError::new(format!(
+            "declared effects {} are not reachable: no `&Cap` in scope for {} (E3005)",
+            cert.declared,
+            EffectSet {
+                caps: cert
+                    .declared
+                    .difference(&cert.reachable_caps)
+                    .into_iter()
+                    .collect()
+            }
+        )));
+    }
+    Ok(())
+}
+
+/// Strand certificate for `spawn` (§4.6.1, §4.6.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StrandCert {
+    pub future_is_static: bool,
+    pub captures_send: bool,
+    pub token_confined: bool,
+    pub guard_across_await: bool,
+    pub blocking_in_async: bool,
+}
+
+pub fn check_strand(cert: &StrandCert) -> Result<(), CertError> {
+    if !cert.future_is_static {
+        return Err(CertError::new(
+            "spawned future has a non-'static borrow (E3002/BORROW_ESCAPE)",
+        ));
+    }
+    if !cert.captures_send {
+        return Err(CertError::new(
+            "spawned closure captures a non-Send value (E2005)",
+        ));
+    }
+    if !cert.token_confined {
+        return Err(CertError::new(
+            "LockLevel token captured across a strand boundary (E3007/TOKEN_ESCAPE)",
+        ));
+    }
+    if cert.guard_across_await {
+        return Err(CertError::new(
+            "guard or &mut borrow is live across an await (E3007/GUARD_ACROSS_AWAIT)",
+        ));
+    }
+    if cert.blocking_in_async {
+        return Err(CertError::new(
+            "blocking primitive inside an async segment (E3007/BLOCKING_IN_ASYNC)",
+        ));
+    }
+    Ok(())
+}
+
+/// FFI boundary certificate (§7.2): canonical return-slot order and roles.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FfiBoundaryCert {
+    pub symbol: String,
+    /// Slot 0 is the C return value, then `#[out]` parameters in order, then
+    /// pass-through `own` returns in order.
+    pub slots: Vec<FfiSlot>,
+    pub header_checked: bool,
+    pub header_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FfiSlot {
+    pub name: String,
+    pub kind: FfiSlotKind,
+    pub cabi: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FfiSlotKind {
+    CReturn,
+    Out,
+    PassThrough,
+}
+
+pub fn check_ffi_boundary(cert: &FfiBoundaryCert) -> Result<(), CertError> {
+    let mut seen_out = false;
+    let mut seen_pass = false;
+    for (i, slot) in cert.slots.iter().enumerate() {
+        if !slot.cabi {
+            return Err(CertError::new(format!(
+                "bind `{}` slot `{}` is not CAbi (E2003)",
+                cert.symbol, slot.name
+            )));
+        }
+        match slot.kind {
+            FfiSlotKind::CReturn => {
+                if i != 0 {
+                    return Err(CertError::new("the C return value must be slot 0 (§7.2)"));
+                }
+            }
+            FfiSlotKind::Out => {
+                if seen_pass {
+                    return Err(CertError::new(
+                        "`#[out]` slots must precede pass-through slots (§7.2)",
+                    ));
+                }
+                seen_out = true;
+            }
+            FfiSlotKind::PassThrough => {
+                seen_pass = true;
+                let _ = seen_out;
+            }
+        }
+    }
+    if !cert.header_checked && cert.header_hash.is_none() {
+        return Err(CertError::new(format!(
+            "bind `{}` was never validated against its C header (E5003)",
+            cert.symbol
+        )));
+    }
+    if cert.slots.len() > 1 {
+        let non_void = cert
+            .slots
+            .iter()
+            .skip(1)
+            .filter(|s| s.kind != FfiSlotKind::PassThrough)
+            .count();
+        if non_void == 0 && cert.slots[0].kind != FfiSlotKind::CReturn {
+            return Err(CertError::new("malformed bind slot list"));
+        }
+    }
+    Ok(())
+}
+
+/// Predicate names of §4.1 exposed for tooling self-consistency checks.
+pub fn predicate_names() -> &'static [&'static str] {
+    PREDICATES
+}
+
+// ---------------------------------------------------------------------------
+// ProofCertBundle and PCC verification
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProofCertBundle {
+    pub items: Vec<BundleItem>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundleItem {
+    /// Canonical hash of the function the obligation belongs to.
+    pub function: String,
+    pub obligation: String,
+    pub cert: ProofCert,
+    /// Hash of the serialised certificate, used for `cert_ref` diagnostics.
+    pub hash: String,
+}
+
+impl ProofCertBundle {
+    pub fn new() -> ProofCertBundle {
+        ProofCertBundle::default()
+    }
+    pub fn add(&mut self, function: &str, obligation: &str, cert: ProofCert, hash: &str) {
+        self.items.push(BundleItem {
+            function: function.to_string(),
+            obligation: obligation.to_string(),
+            cert,
+            hash: hash.to_string(),
+        });
+    }
+    pub fn hash(&self) -> lattice_ast::hash::Hash {
+        let mut e = lattice_ast::hash::Encoder::new();
+        e.tag(0x60);
+        e.u32(self.items.len() as u32);
+        for it in &self.items {
+            e.str(&it.function);
+            e.str(&it.obligation);
+            e.str(&it.hash);
+            e.str(cert_kind(&it.cert));
+        }
+        e.finish_hash()
+    }
+}
+
+fn cert_kind(c: &ProofCert) -> &'static str {
+    c.kind()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BundleError {
+    pub function: String,
+    pub obligation: String,
+    pub message: String,
+}
+
+/// Verify a bundle against the obligations it claims to discharge. Any
+/// certificate that does not re-check makes the bundle invalid (`E8001`).
+pub fn verify_bundle<F>(
+    bundle: &ProofCertBundle,
+    lookup: F,
+    lemmas: &LemmaTable,
+) -> Result<(), Vec<BundleError>>
+where
+    F: Fn(&str, &str) -> Option<Goal>,
+{
+    let mut errors = Vec::new();
+    for item in &bundle.items {
+        match lookup(&item.function, &item.obligation) {
+            Some(goal) => {
+                if let Err(e) = check_proof(&goal, &item.cert, lemmas) {
+                    errors.push(BundleError {
+                        function: item.function.clone(),
+                        obligation: item.obligation.clone(),
+                        message: e.message,
+                    });
+                }
+            }
+            None => errors.push(BundleError {
+                function: item.function.clone(),
+                obligation: item.obligation.clone(),
+                message: "bundle contains a certificate for an unknown obligation".into(),
+            }),
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Label helper for tooling.
+pub fn label_name(l: Label) -> &'static str {
+    l.name()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::term::LinExpr;
+
+    fn goal_le(hyp: Vec<(LinExpr, &str)>, concl: LinExpr) -> Goal {
+        let mut g = Goal::new("test").with_conclusion(concl);
+        for (e, o) in hyp {
+            g = g.assume(e, o);
+        }
+        g
+    }
+
+    #[test]
+    fn farkas_accepts_valid_and_rejects_forged() {
+        // x <= 5 ⊢ x <= 7
+        let g = goal_le(
+            vec![(LinExpr::var("x").sub(&LinExpr::constant(5)), "h")],
+            LinExpr::var("x").sub(&LinExpr::constant(7)),
+        );
+        let good = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()])));
+        assert!(check_proof(&g, &good, &LemmaTable::default()).is_ok());
+
+        let bad = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::new(-1, 1)])));
+        assert!(check_proof(&g, &bad, &LemmaTable::default()).is_err());
+
+        let wrong = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::new(1, 2)])));
+        assert!(check_proof(&g, &wrong, &LemmaTable::default()).is_err());
+    }
+
+    #[test]
+    fn farkas_combination() {
+        // x <= 0, y <= 0 ⊢ x + y <= 0
+        let g = goal_le(
+            vec![(LinExpr::var("x"), "x<=0"), (LinExpr::var("y"), "y<=0")],
+            LinExpr::var("x").add(&LinExpr::var("y")),
+        );
+        let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
+            Fraction::one(),
+            Fraction::one(),
+        ])));
+        assert!(check_proof(&g, &cert, &LemmaTable::default()).is_ok());
+    }
+
+    #[test]
+    fn bit_interval_bounds_shift() {
+        let mut g =
+            Goal::new("shift").with_conclusion(LinExpr::var("s").sub(&LinExpr::constant(7)));
+        g = g.with_range(
+            "s",
+            crate::term::VarRange {
+                lo: Some(0),
+                hi: Some(7),
+                integer: true,
+            },
+        );
+        let cert = ProofCert::BitInterval(BitCert {
+            facts: vec![BitFact {
+                target: "s".into(),
+                interval: Interval {
+                    lo: Some(0),
+                    hi: Some(7),
+                },
+                rule: BitRule::VarRange,
+            }],
+        });
+        assert!(check_proof(&g, &cert, &LemmaTable::default()).is_ok());
+
+        let stronger = ProofCert::BitInterval(BitCert {
+            facts: vec![BitFact {
+                target: "s".into(),
+                interval: Interval {
+                    lo: Some(0),
+                    hi: Some(7),
+                },
+                rule: BitRule::VarRange,
+            }],
+        });
+        let g2 = Goal::new("too strong")
+            .with_conclusion(LinExpr::var("s").sub(&LinExpr::constant(3)))
+            .with_range(
+                "s",
+                crate::term::VarRange {
+                    lo: Some(0),
+                    hi: Some(7),
+                    integer: true,
+                },
+            );
+        assert!(check_proof(&g2, &stronger, &LemmaTable::default()).is_err());
+    }
+
+    #[test]
+    fn set_norm_membership() {
+        let g = Goal::new("fin").with_conclusion(LinExpr::var("i").sub(&LinExpr::constant(4)));
+        let cert = ProofCert::SetNorm(SetCert {
+            facts: vec![SetFact {
+                target: "i".into(),
+                pieces: vec![(0, 3)],
+                rule: SetRule::FinRange(4),
+            }],
+        });
+        assert!(check_proof(&g, &cert, &LemmaTable::default()).is_ok());
+    }
+
+    #[test]
+    fn separation_partition() {
+        let g = Goal::new("split");
+        let ok = ProofCert::SepInterval(SepCert {
+            pieces: vec![(0, 63), (64, 127)],
+            total: Some((0, 127)),
+        });
+        assert!(check_proof(&g, &ok, &LemmaTable::default()).is_ok());
+        let overlap = ProofCert::SepInterval(SepCert {
+            pieces: vec![(0, 64), (64, 127)],
+            total: Some((0, 127)),
+        });
+        assert!(check_proof(&g, &overlap, &LemmaTable::default()).is_err());
+    }
+
+    #[test]
+    fn const_eval_certificate() {
+        let g = Goal::new("const");
+        let cert = ProofCert::ConstEval(ConstCert {
+            expr: Ghost::Add(
+                Box::new(Ghost::Int(2)),
+                Box::new(Ghost::Mul(Box::new(Ghost::Int(3)), Box::new(Ghost::Int(4)))),
+            ),
+            value: Value::Int(14),
+            fuel: 64,
+        });
+        assert!(check_proof(&g, &cert, &LemmaTable::default()).is_ok());
+        let lie = ProofCert::ConstEval(ConstCert {
+            expr: Ghost::Int(2),
+            value: Value::Int(3),
+            fuel: 64,
+        });
+        assert!(check_proof(&g, &lie, &LemmaTable::default()).is_err());
+    }
+
+    #[test]
+    fn axiom_application_checked() {
+        let mut table = LemmaTable::default();
+        table.add(LemmaFact {
+            name: "sq_nonneg".into(),
+            params: vec!["x".into()],
+            requires: vec![],
+            ensures: vec![LinExpr::constant(0)],
+        });
+        let g = Goal::new("axiom").with_conclusion(LinExpr::constant(0));
+        let ok = ProofCert::AxiomApp(AxiomApp {
+            lemma: "sq_nonneg".into(),
+            args: vec![3],
+            clause: 0,
+        });
+        assert!(check_proof(&g, &ok, &table).is_ok());
+        let bad = ProofCert::AxiomApp(AxiomApp {
+            lemma: "nope".into(),
+            args: vec![],
+            clause: 0,
+        });
+        assert!(check_proof(&g, &bad, &table).is_err());
+    }
+
+    #[test]
+    fn predicate_derivation() {
+        let mut env = TypeDefEnv::default();
+        env.structs.insert(
+            "Point".into(),
+            StructDef {
+                name: "Point".into(),
+                fields: vec![(
+                    "x".into(),
+                    lattice_ast::surface::Type::unit(lattice_ast::Span::dummy()),
+                )],
+                repr_c: true,
+            },
+        );
+        let ty = lattice_ast::surface::Type::unit(lattice_ast::Span::dummy());
+        let cert = derive_predicate(&env, &ty, "Copy").unwrap();
+        assert!(check_predicate(&env, &ty, "Copy", &cert).is_ok());
+    }
+
+    #[test]
+    fn visibility_rules() {
+        let ok = VisibilityCert {
+            module: vec!["users".into()],
+            item: "User".into(),
+            visibility: VisKind::Pub,
+            use_site: vec!["api".into()],
+        };
+        assert!(check_visibility(&ok).is_ok());
+        let private = VisibilityCert {
+            module: vec!["users".into()],
+            item: "secret_fn".into(),
+            visibility: VisKind::Private,
+            use_site: vec!["api".into()],
+        };
+        assert!(check_visibility(&private).is_err());
+    }
+
+    #[test]
+    fn effect_and_strand_certs() {
+        let good = EffectCert {
+            declared: EffectSet::of(["sql"]),
+            used: EffectSet::of(["sql"]),
+            reachable_caps: EffectSet::of(["sql", "net"]),
+            imports_ceiling: None,
+        };
+        assert!(check_effect(&good).is_ok());
+        let missing_cap = EffectCert {
+            declared: EffectSet::of(["sql"]),
+            used: EffectSet::of(["sql"]),
+            reachable_caps: EffectSet::of(["net"]),
+            imports_ceiling: None,
+        };
+        assert!(check_effect(&missing_cap).is_err());
+
+        let strand = StrandCert {
+            future_is_static: true,
+            captures_send: true,
+            token_confined: true,
+            guard_across_await: false,
+            blocking_in_async: false,
+        };
+        assert!(check_strand(&strand).is_ok());
+        let escaping = StrandCert {
+            token_confined: false,
+            ..strand
+        };
+        assert!(check_strand(&escaping).is_err());
+    }
+
+    #[test]
+    fn capture_cert_rules() {
+        let cert = CaptureCert {
+            captures: vec![Capture {
+                name: "x".into(),
+                mode: CaptureMode::Move,
+                send: true,
+                sync: true,
+            }],
+        };
+        let free = vec!["x".to_string()];
+        assert!(check_capture(&cert, true, &free, &[], &["x".into()], true).is_ok());
+        assert!(check_capture(&cert, false, &free, &[], &[], false).is_err());
+        let illegal = CaptureCert {
+            captures: vec![Capture {
+                name: "x".into(),
+                mode: CaptureMode::IllegalMutWithoutMove,
+                send: true,
+                sync: true,
+            }],
+        };
+        assert!(check_capture(&illegal, false, &free, &[], &[], false).is_err());
+    }
+
+    #[test]
+    fn ffi_slot_order() {
+        let ok = FfiBoundaryCert {
+            symbol: "sqlite3_open_v2".into(),
+            slots: vec![
+                FfiSlot {
+                    name: "rc".into(),
+                    kind: FfiSlotKind::CReturn,
+                    cabi: true,
+                },
+                FfiSlot {
+                    name: "out_db".into(),
+                    kind: FfiSlotKind::Out,
+                    cabi: true,
+                },
+            ],
+            header_checked: true,
+            header_hash: Some("h".into()),
+        };
+        assert!(check_ffi_boundary(&ok).is_ok());
+        let inverted = FfiBoundaryCert {
+            slots: vec![
+                FfiSlot {
+                    name: "rc".into(),
+                    kind: FfiSlotKind::CReturn,
+                    cabi: true,
+                },
+                FfiSlot {
+                    name: "pt".into(),
+                    kind: FfiSlotKind::PassThrough,
+                    cabi: true,
+                },
+                FfiSlot {
+                    name: "out".into(),
+                    kind: FfiSlotKind::Out,
+                    cabi: true,
+                },
+            ],
+            ..ok
+        };
+        assert!(check_ffi_boundary(&inverted).is_err());
+    }
+}

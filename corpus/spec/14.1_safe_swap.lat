@@ -1,0 +1,14 @@
+fn safe_swap[T: Copy, const n: Nat](arr: own Arr[T, n], i: Fin[n], j: Fin[n])
+    -> ret: own Arr[T, n]
+  requires n >= 1
+  ensures ret[i] == arr[j] && ret[j] == arr[i]
+       && forall(k: Fin[n]) => k != i && k != j -> ret[k] == arr[k]
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if i == j { arr } else {
+    let vi = arr[i];
+    let vj = arr[j];
+    let arr = arr.with(i, vj);
+    arr.with(j, vi)
+  }
+}

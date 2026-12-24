@@ -1,0 +1,11 @@
+[package]
+name = "lattice-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "lat"
+path = "src/main.rs"
+
+[dependencies]

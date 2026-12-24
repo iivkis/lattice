@@ -1,0 +1,26 @@
+enum BotState { Idle, WaitName }
+
+trait BotApi eff(net) cost(time <= 300000, work <= 300000, mem <= 65536) {
+  fn send_text(&self, token: &Secret[Bytes[64]], chat_id: i64, text: &str) -> bool;
+}
+trait FsmStorage eff(net) cost(time <= 100000, work <= 100000, mem <= 16384) {
+  fn get_state(&self, chat_id: i64) -> BotState;
+  fn set_state(&self, chat_id: i64, st: BotState) -> bool;
+}
+
+stream fn bot_step[Api: BotApi, Fsm: FsmStorage](chat_id: i64, is_start: bool)
+    -> bool
+  state(api: own Api, fsm: own Fsm, bot_token: own Secret[Bytes[64]])
+  inv true
+  eff(net) cost(time <= 500000, work <= 500000, mem <= 131072)
+{
+  let st = fsm.get_state(chat_id);
+  let msg: &str = match st {
+    BotState::Idle => "Send /start to begin.",
+    BotState::WaitName => "Thanks! Profile saved.",
+  };
+  let reply: &str = if is_start { "Welcome! Send your name:" } else { msg };
+  let saved = fsm.set_state(chat_id, if is_start { BotState::WaitName } else { BotState::Idle });
+  let sent = api.send_text(&bot_token, chat_id, reply);
+  yield saved && sent;
+}

@@ -1,0 +1,25 @@
+//! `lattice-ast` — surface/Core ASTs, source map, diagnostics, content
+//! addressing, format constants and the project manifest (SPEC §1.1, §2, §3, §5,
+//! §15).
+#![forbid(unsafe_code)]
+
+pub mod core;
+pub mod diag;
+pub mod hash;
+pub mod manifest;
+pub mod span;
+pub mod surface;
+pub mod tok;
+
+pub use core::{
+    ArithKind, ArithMode, AtomicOp, BitKind, CallTarget, CastKind, CntKind, CoreFn, CoreInstr,
+    CoreParam, CoreProgram, CoreRegion, Decay, FArithKind, FloatTy, FnKind, LitVal, MemOrder, Op,
+    PrimTy, ReduceOrder, RegionId, Terminator, ValueId, ATTRIBUTES, DOMAIN_CANON, DOMAIN_SIG,
+    DOMAIN_WIRE, FORMAT_VERSION, OPCODE_FAMILIES, PREDICATES, TACTICS,
+};
+pub use diag::{Diagnostic, Diagnostics, ErrorCode};
+pub use hash::{canonical_fn, domain_hash, hash_bytes, hash_str, sha256, wire_hash, Hash};
+pub use manifest::{ArchRole, Executor, Manifest, PackageKind, QualityProfile, Toml};
+pub use span::{Loc, SourceFile, SourceMap, Span};
+pub use surface::*;
+pub use tok::{Punct, Token, TokenKind};

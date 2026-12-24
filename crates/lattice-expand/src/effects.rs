@@ -1,0 +1,406 @@
+//! Effect inference and capability attachment (SPEC §4.4, §6.1 `EffectCert`).
+//!
+//! `eff(…)` is an upper bound. Private functions may omit it (inferred);
+//! `pub` functions, trait methods, stream/chor steps, async fns and binds must
+//! declare it. Declaring an effect requires a reachable `&Cap[c]` — a function
+//! that claims `eff(c)` without a token is rejected wherever it sits.
+
+use crate::name::ItemEntry;
+use crate::types::{head_name, type_key};
+use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::surface::{Expr, ExprKind, FnDecl, Item, ParamKind};
+use lattice_ast::surface::{ItemKind, Type, TypeKind};
+use lattice_core::{check_effect, EffectCert, EffectSet};
+use std::collections::BTreeSet;
+
+/// Capability tokens reachable from a signature: `&Cap[c]` parameters, `self`
+/// fields, and state parameters (via their types).
+pub fn reachable_caps(decl: &FnDecl) -> EffectSet {
+    let mut caps = BTreeSet::new();
+    for p in &decl.params {
+        if let ParamKind::Named { ty, .. } = &p.kind {
+            collect_cap_from_type(ty, &mut caps);
+        }
+        for a in &p.attrs {
+            if a.name() == "cap" {
+                if let Some(v) = a.string_arg("cap") {
+                    caps.insert(v.to_string());
+                }
+            }
+        }
+    }
+    for st in state_params(decl) {
+        collect_cap_from_type(&st, &mut caps);
+    }
+    EffectSet { caps }
+}
+
+fn state_params(decl: &FnDecl) -> Vec<Type> {
+    let mut out = Vec::new();
+    if let Some(body) = Some(&decl.body) {
+        for stmt in &body.stmts {
+            if let lattice_ast::surface::Stmt::Let { ty: Some(t), .. } = stmt {
+                out.push(t.clone());
+            }
+        }
+    }
+    out
+}
+
+fn collect_cap_from_type(ty: &Type, caps: &mut BTreeSet<String>) {
+    if head_name(ty) == "Cap" {
+        if let lattice_ast::surface::TypeArg::Type(inner) = &crate::types::type_args(ty)
+            .first()
+            .cloned()
+            .unwrap_or(lattice_ast::surface::TypeArg::Lifetime(String::new()))
+        {
+            caps.insert(crate::types::head_name(inner));
+        }
+    }
+    match &ty.kind {
+        TypeKind::Tuple(ts) => {
+            for t in ts {
+                collect_cap_from_type(t, caps);
+            }
+        }
+        TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) => collect_cap_from_type(inner, caps),
+        _ => {}
+    }
+}
+
+/// Effects inferred from a body: callee declarations, binds, closure bodies and
+/// awaited futures.
+pub fn infer_effects(
+    decl: &FnDecl,
+    callee_effects: &std::collections::BTreeMap<String, Vec<String>>,
+    bind_effects: &std::collections::BTreeMap<String, Vec<String>>,
+) -> EffectSet {
+    let mut caps = BTreeSet::new();
+    walk_body(&decl.body, callee_effects, bind_effects, &mut caps);
+    EffectSet { caps }
+}
+
+fn walk_body(
+    block: &lattice_ast::surface::Block,
+    callees: &std::collections::BTreeMap<String, Vec<String>>,
+    binds: &std::collections::BTreeMap<String, Vec<String>>,
+    caps: &mut BTreeSet<String>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            lattice_ast::surface::Stmt::Let { value, .. }
+            | lattice_ast::surface::Stmt::Assign { value, .. }
+            | lattice_ast::surface::Stmt::Expr(value) => walk_expr(value, callees, binds, caps),
+            lattice_ast::surface::Stmt::Assert { cond, .. } => {
+                walk_expr(cond, callees, binds, caps)
+            }
+            lattice_ast::surface::Stmt::Return { values, .. } => {
+                for v in values {
+                    walk_expr(v, callees, binds, caps);
+                }
+            }
+            lattice_ast::surface::Stmt::Done { value, .. }
+            | lattice_ast::surface::Stmt::Yield { value, .. }
+            | lattice_ast::surface::Stmt::Stop { value, .. } => {
+                walk_expr(value, callees, binds, caps)
+            }
+            lattice_ast::surface::Stmt::Break { values, .. } => {
+                for v in values {
+                    walk_expr(v, callees, binds, caps);
+                }
+            }
+            lattice_ast::surface::Stmt::Next { assigns, .. } => {
+                for a in assigns {
+                    walk_expr(&a.value, callees, binds, caps);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &block.tail {
+        walk_expr(t, callees, binds, caps);
+    }
+}
+
+fn walk_expr(
+    e: &Expr,
+    callees: &std::collections::BTreeMap<String, Vec<String>>,
+    binds: &std::collections::BTreeMap<String, Vec<String>>,
+    caps: &mut BTreeSet<String>,
+) {
+    match &e.kind {
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Path { path, .. } = &callee.kind {
+                let name = path
+                    .segments
+                    .last()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                if let Some(cs) = callees.get(&name) {
+                    caps.extend(cs.iter().cloned());
+                }
+                if let Some(cs) = binds.get(&name) {
+                    caps.extend(cs.iter().cloned());
+                }
+            }
+            for a in args {
+                walk_expr(a, callees, binds, caps);
+            }
+        }
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => {
+            walk_expr(recv, callees, binds, caps);
+            for a in call_args {
+                walk_expr(a, callees, binds, caps);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => walk_body(b, callees, binds, caps),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            walk_expr(cond, callees, binds, caps);
+            walk_body(then_block, callees, binds, caps);
+            if let Some(e) = else_block {
+                walk_expr(e, callees, binds, caps);
+            }
+        }
+        ExprKind::Await(inner) | ExprKind::Propagate(inner) => {
+            walk_expr(inner, callees, binds, caps)
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            walk_expr(scrutinee, callees, binds, caps);
+            for a in arms {
+                walk_body(&a.body, callees, binds, caps);
+            }
+        }
+        ExprKind::For { lo, hi, body, .. } => {
+            walk_expr(lo, callees, binds, caps);
+            walk_expr(hi, callees, binds, caps);
+            walk_body(body, callees, binds, caps);
+        }
+        ExprKind::While {
+            cond,
+            body,
+            else_block,
+            ..
+        } => {
+            walk_expr(cond, callees, binds, caps);
+            walk_body(body, callees, binds, caps);
+            if let Some(eb) = else_block {
+                walk_body(eb, callees, binds, caps);
+            }
+        }
+        ExprKind::Fold { body, .. } => walk_body(body, callees, binds, caps),
+        ExprKind::Par { lanes, .. } => {
+            for l in lanes {
+                walk_expr(&l.value, callees, binds, caps);
+            }
+        }
+        ExprKind::Closure { body, .. } => walk_expr(body, callees, binds, caps),
+        ExprKind::Tuple(es) => {
+            for x in es {
+                walk_expr(x, callees, binds, caps);
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            walk_expr(lhs, callees, binds, caps);
+            walk_expr(rhs, callees, binds, caps);
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => {
+            walk_expr(expr, callees, binds, caps)
+        }
+        ExprKind::Index { recv, index, .. } => {
+            walk_expr(recv, callees, binds, caps);
+            walk_expr(index, callees, binds, caps);
+        }
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            walk_expr(recv, callees, binds, caps)
+        }
+        _ => {}
+    }
+}
+
+/// Decide whether a declaration must declare `eff`.
+pub fn must_declare(entry: &ItemEntry, decl: &FnDecl) -> bool {
+    if entry.vis.is_public() {
+        return true;
+    }
+    entry.is_export || decl.is_async || decl.is_stream || decl.chor.is_some()
+}
+
+/// Check the effect claim of one function, producing an `EffectCert`.
+pub fn check_fn_effects(
+    decl: &FnDecl,
+    inferred: &EffectSet,
+    reachable: &EffectSet,
+    imports_ceiling: Option<&EffectSet>,
+    must_declare_eff: bool,
+    span: lattice_ast::Span,
+) -> Result<Option<EffectCert>, Diagnostic> {
+    let declared = match &decl.clauses.eff {
+        Some(e) => EffectSet::of(e.caps.iter().map(|c| c.name.clone())),
+        None => {
+            if must_declare_eff && !inferred.is_empty() {
+                return Err(Diagnostic::new(
+                    ErrorCode::Capability,
+                    span,
+                    format!(
+                        "public/async/export function must declare `eff(…)`; inferred {}",
+                        inferred
+                    ),
+                )
+                .with_subcode("CAP_MISSING"));
+            }
+            // private function: the inferred set becomes the internal ceiling
+            inferred.clone()
+        }
+    };
+    // The certificate is always re-checked by the TCB.
+    let cert = EffectCert {
+        declared: declared.clone(),
+        used: inferred.clone(),
+        reachable_caps: reachable.clone(),
+        imports_ceiling: imports_ceiling.cloned(),
+    };
+    check_effect(&cert).map_err(|e| {
+        let missing = declared.difference(&reachable);
+        Diagnostic::new(
+            ErrorCode::Capability,
+            span,
+            if missing.is_empty() {
+                format!("{e}")
+            } else {
+                format!(
+                    "declared effect(s) {} have no reachable `&Cap` ({})",
+                    missing.join(", "),
+                    e
+                )
+            },
+        )
+        .with_subcode(if missing.is_empty() {
+            "EFFECT_INCLUSION"
+        } else {
+            "CAP_MISSING"
+        })
+    })?;
+    Ok(Some(cert))
+}
+
+/// Collect the declared effects of every top-level function (for inference).
+pub fn callee_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for item in items {
+        if let ItemKind::Fn(f) = &item.kind {
+            let eff = f
+                .clauses
+                .eff
+                .as_ref()
+                .map(|e| e.caps.iter().map(|c| c.name.clone()).collect())
+                .unwrap_or_default();
+            map.insert(f.name.name.clone(), eff);
+        }
+    }
+    map
+}
+
+/// Effects declared by an `extern "C"` block (`cap = "…"` or `eff(…)`).
+pub fn bind_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for item in items {
+        if let ItemKind::Extern(b) = &item.kind {
+            let caps: Vec<String> = b
+                .attrs
+                .iter()
+                .filter(|a| a.name() == "bind")
+                .filter_map(|a| a.string_arg("cap").map(|s| s.to_string()))
+                .collect();
+            for f in &b.items {
+                map.insert(f.name.name.clone(), caps.clone());
+            }
+        }
+    }
+    map
+}
+
+/// Type-level helper used by diagnostics: `&Cap[sql]` → `sql`.
+pub fn cap_name(ty: &Type) -> Option<String> {
+    if head_name(ty) != "Cap" {
+        return None;
+    }
+    match crate::types::type_args(ty).first() {
+        Some(lattice_ast::surface::TypeArg::Type(inner)) => Some(type_key(inner)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse_file;
+
+    fn fn_of(src: &str) -> FnDecl {
+        let file = parse_file(src);
+        assert!(
+            file.diagnostics.is_empty(),
+            "{:?}",
+            file.diagnostics
+                .iter()
+                .map(|d| d.message.clone())
+                .collect::<Vec<_>>()
+        );
+        match file.items.into_iter().next().unwrap().kind {
+            ItemKind::Fn(f) => f,
+            _ => panic!("not a fn"),
+        }
+    }
+
+    #[test]
+    fn reachable_caps_come_from_parameters() {
+        let f = fn_of("fn q(cap: &Cap[sql]) { }");
+        let caps = reachable_caps(&f);
+        assert!(caps.caps.contains("sql"));
+    }
+
+    #[test]
+    fn infer_effects_from_calls() {
+        let f = fn_of("fn q(cap: &Cap[sql]) { let db = open(cap); use_it(db); }");
+        let mut callees = std::collections::BTreeMap::new();
+        callees.insert("open".to_string(), vec!["sql".to_string()]);
+        let eff = infer_effects(&f, &callees, &std::collections::BTreeMap::new());
+        assert!(eff.caps.contains("sql"));
+    }
+
+    #[test]
+    fn missing_capability_token_is_rejected() {
+        let f = fn_of("fn q() eff(sql) { }");
+        let cert = check_fn_effects(
+            &f,
+            &EffectSet::of(["sql"]),
+            &EffectSet::empty(),
+            None,
+            true,
+            lattice_ast::Span::dummy(),
+        );
+        assert!(cert.is_err(), "eff(sql) without &Cap[sql] must reject");
+    }
+
+    #[test]
+    fn declared_upper_bound_is_enforced() {
+        let f = fn_of("fn q(cap: &Cap[sql]) eff() { }");
+        let cert = check_fn_effects(
+            &f,
+            &EffectSet::of(["net"]),
+            &reachable_caps(&f),
+            None,
+            true,
+            lattice_ast::Span::dummy(),
+        );
+        assert!(
+            cert.is_err(),
+            "inferred effects exceed the declared ceiling"
+        );
+    }
+}

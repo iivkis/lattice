@@ -1,0 +1,11 @@
+[package]
+name = "lattice-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lattice-ast.workspace = true
+
+[lib]
+doctest = false
