@@ -2121,6 +2121,29 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("PROPAGATE_CONTEXT"));
                 }
                 let t = self.lower_expr(inner)?;
+                // §3.3: `E2 == E`, or `E2: From[E]`. A `From` impl cannot be
+                // written in the surface grammar yet (`ImplDecl` takes a bare
+                // `Path` as trait, §3.1), so a mismatch between two known,
+                // distinct nominal error types has no conversion and is
+                // rejected. Aliases and generic parameters are not compared.
+                if let (Some(e1), Some(e2)) = (
+                    result_error_name(&t.ty),
+                    self.ret_ty.first().and_then(result_error_name),
+                ) {
+                    let nominal = |n: &str| {
+                        self.table.structs.contains_key(n) || self.table.enums.contains_key(n)
+                    };
+                    if e1 != e2 && nominal(&e1) && nominal(&e2) {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            e.span,
+                            format!(
+                                "`?` cannot propagate error `{e1}` as `{e2}`: the function's error type must equal it or implement `From[{e1}]` (SPEC §3.3)"
+                            ),
+                        )
+                        .with_subcode("PROPAGATE_ERROR"));
+                    }
+                }
                 let base = self.materialise(&t);
                 let okv = self.emit(
                     Op::Project {
@@ -4766,5 +4789,22 @@ fn tyname(t: &Type) -> String {
         }
         TypeKind::Tuple(ts) => format!("({})", ts.iter().map(tyname).collect::<Vec<_>>().join(",")),
         other => format!("{other:?}").chars().take(20).collect(),
+    }
+}
+
+/// The nominal name of a `Result[T, E]`'s error type `E`, when it is a plain
+/// path type (`None` for other types, aliases are resolved by the caller).
+fn result_error_name(ty: &Type) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Path { path, args } if path.segments.last()?.name == "Result" => {
+            match args.get(1)? {
+                TypeArg::Type(Type {
+                    kind: TypeKind::Path { path, .. },
+                    ..
+                }) if path.segments.len() == 1 => Some(path.segments[0].name.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }

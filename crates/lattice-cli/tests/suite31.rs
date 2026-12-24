@@ -221,11 +221,12 @@ fn the_multi_file_half_is_blocked_loudly() {
     let text = stdout(&o);
     assert_eq!(o.status.code(), Some(1), "{text}");
     // §1.3.12 order: manifest → lock → resolution. A path dependency with no
-    // lat.lock is stopped by the lock stage before any module is read.
-    assert!(
-        text.contains("E8004/LOCK_STALE") || text.contains("LOCK_STALE"),
-        "{text}"
-    );
+    // lat.lock is stopped by the lock stage before any module is read, so the
+    // answer is LOCK_STALE and MODULE_FILE must not appear at all. This is the
+    // stricter form of the earlier `LOCK_STALE`-or-nothing check: it proves the
+    // stage order, not merely that some error was printed.
+    assert!(text.contains("LOCK_STALE"), "{text}");
+    assert!(!text.contains("MODULE_FILE"), "{text}");
 
     // A manifest *without* dependencies still cannot follow `mod helper;`.
     std::fs::write(
