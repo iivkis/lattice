@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod audit;
 pub mod doc;
 pub mod format;
 pub mod json;
@@ -15,6 +16,7 @@ pub mod mask;
 pub mod stats;
 pub mod view;
 
+pub use audit::{audit_repo, AuditReport, Check};
 pub use json::{json_array, json_diagnostic, json_object, json_string, Json};
 pub use mask::{opcode_mask, OpcodeFamily};
 pub use stats::Stats;

@@ -31,6 +31,7 @@ const VALUE_FLAGS: &[&str] = &[
     "std-dir",
     "runtime-dir",
     "arg",
+    "root",
 ];
 
 /// Boolean flags the commands accept together, for validation.
@@ -134,11 +135,14 @@ USAGE
   lat mask  <file.lat|surface> [--stats]
   lat doc   <file.lat> [-o <dir>]
   lat format <file.lat> [--check] [--surface] [--write]
+  lat audit-repo [--root <dir>] [--json]
 
 NOTES
   * There are no relaxation flags (§15.2): the profile is manifest-declared.
   * `check --json` emits the §13 diagnostic array in §15.1.1 precedence order.
   * A rejection is one CEGSS line: `◄ ⚠ REJECT <file>:<line> [CODE]: goal | CE: ce`.
+  * `lat audit-repo` measures the §6.1/§12.6 budgets, the absence of `unsafe`
+    and of external dependencies, and the presence of the §14 corpus.
   * `lat test --suite N` runs the `#[test]` functions whose stable position
     modulo 32 is `N-1`; `all` (the default) runs every one of them.
 ";

@@ -5,6 +5,8 @@
 //! two ways, both from the same data: one CEGSS line per rejection for humans,
 //! and the §13 JSON array for tools.
 
+#![forbid(unsafe_code)]
+
 mod args;
 mod pipeline;
 
@@ -51,6 +53,7 @@ fn run(argv: &[String]) -> i32 {
         "mask" => cmd_mask(&args),
         "doc" => cmd_doc(&args),
         "format" => cmd_format(&args),
+        "audit-repo" => cmd_audit(&args),
         "version" | "--version" => {
             println!("lat {}", env!("CARGO_PKG_VERSION"));
             Ok(OK)
@@ -543,6 +546,27 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
     }
     print!("{}", formatted.text);
     Ok(OK)
+}
+
+/// `lat audit-repo` — the Iron Gate audit of the repository itself (§16 suite 30).
+fn cmd_audit(args: &Args) -> Result<i32, String> {
+    let root = match args.value("root") {
+        Some(r) => std::path::PathBuf::from(r),
+        None => std::env::current_dir().map_err(|e| format!("lat: no working directory: {e}"))?,
+    };
+    if !root.join("crates").is_dir() {
+        return Err(usage_error(&format!(
+            "`audit-repo` needs the workspace root (no `crates/` in {})",
+            root.display()
+        )));
+    }
+    let report = lattice_tool::audit::audit_repo(&root);
+    if args.flag("json") {
+        println!("{}", report.to_json().compact());
+    } else {
+        print!("{}", report.report());
+    }
+    Ok(if report.passed() { OK } else { REJECTED })
 }
 
 #[cfg(test)]

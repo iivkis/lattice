@@ -17,6 +17,13 @@ lattice-cli -- …`, `lat test --suite all`, `lat audit-repo`, `lat conformance`
 | 6 | `lattice-tool` (stats/mask, doc, format, view, LSP/MCP JSON-контракт §13), `lattice-cli` (`lat` §15.2), `stdlib/` (`core`/`std`/`stdx` §12), §14 reference programs, приёмочные сьюты §16 | 2 crate + stdlib + suites | покрытие сьютов, `lat audit-repo` |
 | 7 | Финальное ревью: полный локальный прогон, `STATUS.md`/`DEVIATIONS.md` с честными claim-статусами (Appendix C) | документация | трассируемость гарантий |
 
+## Текущее состояние
+
+Этапы 1–7 выполнены в объёме, описанном в `STATUS.md`: реализация, инструменты
+и трассируемость заявок есть; `stdlib/` (§12) и приёмочные сьюты §16 — нет,
+это зафиксировано в `DEVIATIONS.md` (D-01, D-02). Числа (тесты, LoC) — снимок,
+инвариант — команды из `STATUS.md` и `lat audit-repo`.
+
 ## Принципы
 
 1. **Reject-only.** Любая непроверенная обязательность — `REJECT` с CEGSS-строкой, не warning.

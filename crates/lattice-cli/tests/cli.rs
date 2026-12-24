@@ -212,6 +212,31 @@ fn build_emits_llvm_ir_without_a_toolchain() {
 }
 
 #[test]
+fn audit_repo_passes_on_this_workspace() {
+    // The workspace root is two levels above the crate manifest dir.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .to_path_buf();
+    let o = lat(&["audit-repo", "--root", root.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let out = stdout(&o);
+    assert!(out.contains("no-unsafe"), "{out}");
+    assert!(out.contains("0 failed"), "{out}");
+    let j = lat(&["audit-repo", "--root", root.to_str().unwrap(), "--json"]);
+    assert!(stdout(&j).contains(r#""passed":true"#), "{}", stdout(&j));
+}
+
+#[test]
+fn audit_repo_needs_a_workspace_root() {
+    let empty = std::env::temp_dir().join(format!("lat-audit-empty-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).unwrap();
+    let o = lat(&["audit-repo", "--root", empty.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
+}
+
+#[test]
 fn an_unknown_flag_is_a_usage_error_not_a_default() {
     let p = scratch("clean", OK);
     let o = lat(&["check", p.to_str().unwrap(), "--lenient"]);

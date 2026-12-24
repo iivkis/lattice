@@ -5,6 +5,8 @@
 //! that cannot close a goal returns a rejection carrying either a concrete
 //! counterexample (CEGSS) or the residual sub-goal (§0.1(1), §6.3).
 
+#![forbid(unsafe_code)]
+
 pub mod bmc;
 pub mod counterexample;
 pub mod interval;
