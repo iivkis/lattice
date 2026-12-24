@@ -45,6 +45,10 @@ pub struct Options {
     pub shape: CrateShape,
     /// `[solver] budget_steps`: solver iterations per obligation (§6.3).
     pub budget_steps: u64,
+    /// `--triple T`, already parsed: the target whose facts `#[cfg]` evaluates
+    /// against (§3.2). `None` means the host facts (`linux`/`x86_64`). The CLI
+    /// rejects a malformed triple as a usage error, so nothing here needs to.
+    pub facts: Option<lattice_expand::cfg::TargetFacts>,
 }
 
 impl Default for Options {
@@ -54,6 +58,7 @@ impl Default for Options {
             preflight: false,
             shape: CrateShape::default(),
             budget_steps: 20_000,
+            facts: None,
         }
     }
 }
@@ -74,12 +79,17 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
             expansion: None,
         };
     }
+    let facts = opts
+        .facts
+        .clone()
+        .unwrap_or_else(lattice_expand::cfg::TargetFacts::linux_x86_64);
     let ex = expand_module(
         &file.items,
         &ExpandConfig {
             policy: opts.policy,
             preflight: opts.preflight,
             shape: opts.shape.clone(),
+            facts,
             ..ExpandConfig::default()
         },
     );

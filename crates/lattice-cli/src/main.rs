@@ -143,6 +143,18 @@ fn opts_for(st: &settings::Settings) -> Options {
     }
 }
 
+/// `--triple T` → the facts `#[cfg]` evaluates against (§3.2). A malformed
+/// triple is a usage error: silently keeping the host facts would make
+/// `check --triple` a no-op, which is exactly what the inventory forbids.
+fn facts_of(args: &Args) -> Result<Option<lattice_expand::cfg::TargetFacts>, String> {
+    match args.value("triple") {
+        None => Ok(None),
+        Some(t) => lattice_expand::cfg::TargetFacts::from_triple(t)
+            .map(Some)
+            .map_err(|e| usage_error(&e)),
+    }
+}
+
 fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
     let st = match settings_for(args) {
         Ok(st) => st,
@@ -164,7 +176,9 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
     };
     let path = source_of(args, &st)?;
     let path = path.as_str();
-    Ok(analyze_file(path, &opts_for(&st)).unwrap_or_else(|e| {
+    let mut opts = opts_for(&st);
+    opts.facts = facts_of(args)?;
+    Ok(analyze_file(path, &opts).unwrap_or_else(|e| {
         // A file that cannot be read is a lexical-level rejection, not a crash.
         let d = tool_diagnostic(ErrorCode::Lex, "IO", format!("cannot read `{path}`: {e}"));
         pipeline::Analyzed {

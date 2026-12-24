@@ -72,7 +72,6 @@ fn absent_flags_are_usage_errors() {
     let out = std::env::temp_dir().join("lat-inventory-out.ll");
     let out = out.to_str().unwrap();
     for line in [
-        vec!["check", p, "--triple", "x86_64-unknown-linux-gnu"],
         vec![
             "run",
             p,

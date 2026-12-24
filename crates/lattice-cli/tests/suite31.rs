@@ -1,0 +1,248 @@
+//! §16 suite 31 — grammar/config, measured.
+//!
+//! The suite's own definition is a list, so the table below is that list:
+//! parser decision points §3.1 (a)–(c), soft keywords as names, `#[cfg]`
+//! cross-target, the `lat.toml`/`lat.lock` multi-file build and `#[test]` runs.
+//! Each row is a fixture in `corpus/suite31/` with the verdict it must produce;
+//! "blocked" rows assert today's refusal, so the row flips the day the blocked
+//! thing lands rather than the day someone remembers to check.
+//!
+//! What the suite does **not** claim: that the whole parser is LL(1)-conformant
+//! (only the three named decision points), and that packages build (they do not
+//! — the rest of D-06).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn corpus() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../corpus")
+        .canonicalize()
+        .unwrap_or_else(|_| PathBuf::from("../../corpus"))
+}
+
+/// One row: fixture, extra arguments, exit code, and a substring the output must
+/// contain (empty when silence is the point).
+struct Row {
+    file: &'static str,
+    args: &'static [&'static str],
+    exit: i32,
+    want: &'static str,
+    why: &'static str,
+}
+
+#[test]
+fn the_suite_31_table_holds() {
+    let rows = [
+        // §3.1 (a) — block items.
+        Row {
+            file: "a_if_value_stmt.lat",
+            args: &[],
+            exit: 1,
+            want: "E2001/VALUE_STMT",
+            why: "a block-like statement without `;` must have type `()` or `!`",
+        },
+        Row {
+            file: "a_if_unit_stmt.lat",
+            args: &[],
+            exit: 0,
+            want: "",
+            why: "the same shape with a unit body is legal",
+        },
+        Row {
+            file: "a_no_semi.lat",
+            args: &[],
+            exit: 1,
+            want: "E1002",
+            why: "a non-block expression without `;` or `}` is E1002",
+        },
+        Row {
+            file: "a_block_tail.lat",
+            args: &[],
+            exit: 0,
+            want: "",
+            why: "a block in value position keeps its tail",
+        },
+        // §3.1 (b) — generic arguments by declared kind.
+        Row {
+            file: "b_generic_args.lat",
+            args: &[],
+            exit: 0,
+            want: "",
+            why: "`Arr[T, n]` type/const arguments and `a[i]` index argument",
+        },
+        // §3.1 (c) — macro invocations.
+        Row {
+            file: "c_macro_item.lat",
+            args: &[],
+            exit: 0,
+            want: "",
+            why: "an item-level invocation expands",
+        },
+        Row {
+            file: "c_macro_expr.lat",
+            args: &[],
+            exit: 1,
+            want: "E1003/UNEXPANDED",
+            why: "an expression-level invocation is recognised but not expanded (D-25)",
+        },
+        // §2.1 — soft keywords as ordinary names.
+        Row {
+            file: "soft_keywords.lat",
+            args: &[],
+            exit: 0,
+            want: "",
+            why: "all eighteen soft keywords as functions, parameters and `let` names",
+        },
+        // §3.2 — `#[cfg]`.
+        Row {
+            file: "cfg_expr.lat",
+            args: &[],
+            exit: 0,
+            want: "",
+            why: "`!` > `&&` > `||`, parentheses, comma sugar",
+        },
+        Row {
+            file: "cfg_unknown_fact.lat",
+            args: &[],
+            exit: 1,
+            want: "E1005/CFG_UNKNOWN_FACT",
+            why: "an unknown fact is never silently false",
+        },
+        Row {
+            file: "cfg_target.lat",
+            args: &["--triple", "x86_64-unknown-linux-gnu"],
+            exit: 0,
+            want: "",
+            why: "the linux definitions are selected",
+        },
+        Row {
+            file: "cfg_target.lat",
+            args: &["--triple", "x86_64-pc-windows-msvc"],
+            exit: 0,
+            want: "",
+            why: "the windows definitions are selected",
+        },
+        Row {
+            file: "cfg_dead_root.lat",
+            args: &["--triple", "x86_64-unknown-linux-gnu"],
+            exit: 0,
+            want: "",
+            why: "a cfg-disabled item is not a dead-code root (§8)",
+        },
+        Row {
+            file: "cfg_dead_root.lat",
+            args: &["--triple", "x86_64-pc-windows-msvc"],
+            exit: 1,
+            want: "E7001/DEAD_DECL",
+            why: "…and is an ordinary unreachable private function when enabled",
+        },
+    ];
+    let dir = corpus().join("suite31");
+    let mut bad = Vec::new();
+    for r in rows {
+        let p = dir.join(r.file);
+        let mut args = vec!["check", p.to_str().unwrap()];
+        args.extend_from_slice(r.args);
+        let o = lat(&args);
+        let text = stdout(&o);
+        let code = o.status.code().unwrap_or(-1);
+        if code != r.exit {
+            bad.push(format!(
+                "{} {:?}: expected exit {}, got {code} ({})\n{text}",
+                r.file, r.args, r.exit, r.why
+            ));
+        } else if !r.want.is_empty() && !text.contains(r.want) {
+            bad.push(format!(
+                "{} {:?}: expected `{}` ({})\n{text}",
+                r.file, r.args, r.want, r.why
+            ));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "suite 31's table is out of date (corpus/suite31/README.md):\n{}",
+        bad.join("\n")
+    );
+}
+
+/// `#[test]` functions are run by `lat test`, and a failing one fails the
+/// command — otherwise "the suite runs" would mean "the binary exits 0".
+#[test]
+fn test_attributes_are_run_and_can_fail() {
+    let p = corpus().join("suite31/test_attr.lat");
+    let o = lat(&["test", p.to_str().unwrap()]);
+    let text = stdout(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("t_add") && text.contains("ok"), "{text}");
+    assert!(
+        text.contains("t_wrong") && text.contains("FAILED"),
+        "{text}"
+    );
+    assert!(text.contains("1 passed, 1 failed"), "{text}");
+}
+
+/// The multi-file half of suite 31 is blocked on the rest of D-06 — and it is
+/// blocked *loudly*: a `mod x;` or a `[dependencies]` section is refused with a
+/// diagnostic that names D-06, rather than compiling as an empty module.
+#[test]
+fn the_multi_file_half_is_blocked_loudly() {
+    let dir = std::env::temp_dir().join(format!("lat-suite31-pkg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"pkg\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n\n[dependencies]\nhelper = { path = \"helper\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "mod helper;\n\npub fn main() -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  helper::value() + 1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/helper.lat"),
+        "pub fn value() -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  1\n}\n",
+    )
+    .unwrap();
+
+    let manifest = dir.join("lat.toml");
+    let o = lat(&["check", manifest.to_str().unwrap()]);
+    let text = stdout(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("D-06"), "{text}");
+    assert!(text.contains("[dependencies]"), "{text}");
+
+    // A manifest *without* dependencies still cannot follow `mod helper;`.
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"pkg\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    let o = lat(&["check", manifest.to_str().unwrap()]);
+    let text = stdout(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("MODULE_FILE"), "{text}");
+    assert!(text.contains("D-06"), "{text}");
+
+    // An *inline* module is a single-file construct and does work.
+    let inline = dir.join("src/inline.lat");
+    std::fs::write(
+        &inline,
+        "mod helper {\n  pub fn value() -> u64\n    eff() cost(time <= 4, work <= 4, mem = 0)\n  {\n    1\n  }\n}\n\npub fn main() -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  helper::value() + 1\n}\n",
+    )
+    .unwrap();
+    let o = lat(&["check", inline.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let _ = std::fs::remove_dir_all(&dir);
+}

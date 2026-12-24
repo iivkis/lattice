@@ -40,6 +40,42 @@ impl TargetFacts {
         self.features.insert(f.to_string(), on);
     }
 
+    /// The facts a `--triple` denotes (§15.2: `check --triple`, `build --triple`).
+    ///
+    /// Only the four normative facts exist, so a triple is accepted when its
+    /// architecture is the first component and its OS is one of the spellings
+    /// §3.2 evaluates. `none` as the vendor/OS component means freestanding.
+    pub fn from_triple(triple: &str) -> Result<TargetFacts, String> {
+        let parts: Vec<&str> = triple.split('-').collect();
+        if parts.len() < 3 {
+            return Err(format!(
+                "`{triple}` is not a target triple (`<arch>-<vendor>-<os>[-env]`)"
+            ));
+        }
+        let arch = parts[0];
+        if !matches!(arch, "x86_64" | "aarch64" | "i686" | "riscv64") {
+            return Err(format!(
+                "unsupported architecture `{arch}` in `{triple}` (x86_64, aarch64, i686, riscv64)"
+            ));
+        }
+        let os = parts
+            .iter()
+            .find_map(|p| match *p {
+                "linux" => Some("linux"),
+                "windows" => Some("windows"),
+                "darwin" | "macos" | "apple" => Some("macos"),
+                _ => None,
+            })
+            .ok_or_else(|| format!("no known OS in `{triple}` (linux, windows, macos)"))?;
+        Ok(TargetFacts {
+            os: os.to_string(),
+            arch: arch.to_string(),
+            freestanding: parts.contains(&"none"),
+            test: false,
+            features: BTreeMap::new(),
+        })
+    }
+
     /// `Some(bool)` when the fact is known, `None` when it is not.
     pub fn lookup(&self, fact: &str, value: Option<&str>) -> Option<bool> {
         match fact {

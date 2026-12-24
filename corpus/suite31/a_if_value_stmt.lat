@@ -1,0 +1,8 @@
+// §3.1 (a): a block-like expression in statement position, without `;`, is a
+// statement whose type must be `()` or `!`. This `if` produces a `u64`.
+pub fn classify(n: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if n > 0 { 1 } else { 2 }
+  n
+}

@@ -1,0 +1,14 @@
+// §3.1 (b): `Arr[T, n]` parses `T` as a type and `n` as a constant expression,
+// and `a[i]` parses `i` as an expression — the declared kinds decide.
+pub fn first(a: &Arr[u64, 2]) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  a[0]
+}
+
+pub fn pick[const n: u64](a: &Arr[u64, n], i: Fin[n]) -> u64
+  requires n >= 1
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  a[i]
+}

@@ -1,0 +1,12 @@
+// §3.1 (c): `IDENT "!" BalancedDelimiter` at item level expands.
+macro seven {
+  () => { pub fn seven_impl() -> u64 { 7 } };
+}
+
+seven!();
+
+pub fn main() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  1
+}

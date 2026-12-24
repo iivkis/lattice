@@ -1,0 +1,15 @@
+// §3.2: cfg-disabled items do not participate in later stages and are not
+// dead-code roots (§8) — so on a non-Windows target `helper` is invisible,
+// and on Windows it is an ordinary unused private function.
+#[cfg(os = "windows")]
+fn helper() -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  1
+}
+
+pub fn main() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  2
+}

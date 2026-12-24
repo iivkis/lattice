@@ -1,0 +1,36 @@
+// A `SockAddrIn`-shaped pair: one definition per OS family, and a caller that
+// needs whichever one the target selects. The same source must check on either
+// side of `--triple` and must be rejected where neither definition applies.
+pub struct SockAddrIn {
+  pub family: u64,
+  pub port: u64,
+  pub addr: u64,
+}
+
+#[cfg(os = "linux")]
+pub fn fill(port: u64) -> SockAddrIn
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  SockAddrIn { family: 2, port: port, addr: 0 }
+}
+
+#[cfg(os = "windows")]
+pub fn fill(port: u64) -> SockAddrIn
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  SockAddrIn { family: 2, port: port, addr: 1 }
+}
+
+#[cfg(os = "linux")]
+pub fn describe(s: &SockAddrIn) -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  s.port + 1
+}
+
+#[cfg(os = "windows")]
+pub fn describe(s: &SockAddrIn) -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  s.port + 2
+}

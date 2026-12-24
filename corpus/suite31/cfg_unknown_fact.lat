@@ -1,0 +1,7 @@
+// §3.2: an unknown fact is E1005/CFG_UNKNOWN_FACT, never silently false.
+#[cfg(flavour = "vanilla")]
+pub fn f() -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  1
+}

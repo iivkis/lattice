@@ -485,6 +485,12 @@ pub enum Stmt {
         span: Span,
     },
     Expr(Expr),
+    /// A *block-like* expression in statement position **without** a `;`
+    /// (§3.1 decision point (a)). The parser cannot reject it — a block-like
+    /// expression is a legal statement — but its type must be `()` or `!`,
+    /// which only the checker can see. `Stmt::Expr` keeps the `;` case, where
+    /// any value type may be discarded.
+    Value(Expr),
 }
 
 impl Stmt {
@@ -501,7 +507,7 @@ impl Stmt {
             | Stmt::Yield { span, .. }
             | Stmt::Stop { span, .. }
             | Stmt::SendTag { span, .. } => *span,
-            Stmt::Expr(e) => e.span,
+            Stmt::Expr(e) | Stmt::Value(e) => e.span,
         }
     }
 }

@@ -1,0 +1,55 @@
+// §2.1: the eighteeen soft keywords are contextual — ordinary identifiers
+// everywhere the grammar does not give them a role.
+pub fn requires(ensures: u64, eff: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  ensures + eff
+}
+
+pub fn cost(state: u64, inv: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  state + inv
+}
+
+pub fn meas(init: u64, by: u64, with: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  init + by + with
+}
+
+pub fn cap(as_: u64, in_: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  as_ + in_
+}
+
+pub fn where_(ref: u64, own: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  ref + own
+}
+
+pub fn forall(exists: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let requires = 1;
+  let ensures = 2;
+  let eff = 3;
+  let cost = 4;
+  let state = 5;
+  let inv = 6;
+  let meas = 7;
+  let init = 8;
+  let by = 9;
+  let with = 10;
+  let cap = 11;
+  let as = 12;
+  let in = 13;
+  let where = 14;
+  let ref = 15;
+  let own = 16;
+  let forall = 17;
+  exists + requires + ensures + eff + cost + state + inv + meas + init + by + with
+  + cap + as + in + where + ref + own + forall
+}

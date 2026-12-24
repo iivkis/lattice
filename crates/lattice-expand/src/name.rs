@@ -332,8 +332,22 @@ fn collect_into(
                     item.span,
                     false,
                 );
-                if let Some(inner) = &m.items {
-                    collect_into(inner, &child, tree, out);
+                match &m.items {
+                    Some(inner) => collect_into(inner, &child, tree, out),
+                    // `mod x;` needs a module file. Loading one is the rest of
+                    // D-06; treating it as an empty module would let a call
+                    // through it resolve to nothing and still check.
+                    None => out.push(
+                        Diagnostic::new(
+                            ErrorCode::Parse,
+                            item.span,
+                            format!(
+                                "`mod {};` needs a module file: external modules are not loaded (D-06)",
+                                m.name.name
+                            ),
+                        )
+                        .with_subcode("MODULE_FILE"),
+                    ),
                 }
             }
         }

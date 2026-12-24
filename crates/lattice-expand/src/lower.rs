@@ -1592,6 +1592,26 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(v)
             }
+            Stmt::Value(e) => {
+                // §3.1 (a): a block-like expression in statement position
+                // without `;` is a statement whose type must be `()` or `!`.
+                // A value-producing `if`/`match`/block here is a mistake the
+                // spec names, so it is diagnosed rather than discarded: the
+                // author almost certainly meant the value to be used.
+                let v = self.lower_expr(e)?;
+                match v.ty.kind {
+                    TypeKind::Unit | TypeKind::Never => Ok(v),
+                    _ => Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        e.span,
+                        format!(
+                            "a block-like expression used as a statement must have type `()` or `!`, not `{}`",
+                            v.ty.describe()
+                        ),
+                    )
+                    .with_subcode("VALUE_STMT")),
+                }
+            }
         }
     }
 
