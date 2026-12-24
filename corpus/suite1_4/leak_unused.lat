@@ -1,0 +1,12 @@
+// The leak that §4.2 also forbids — an own parameter that is never consumed —
+// is *not* diagnosed yet (D-27). The row exists so the day it is, it flips.
+pub struct Handle {
+  pub fd: u64,
+}
+
+pub fn leak(h: own Handle) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let n = 1;
+  n
+}

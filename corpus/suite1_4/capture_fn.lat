@@ -1,0 +1,8 @@
+// A non-`move` closure that only reads its capture is `Fn`: it may be called
+// repeatedly, and no capture is taken by value.
+pub fn twice(n: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let f = |x: u64| x + n;
+  f(n) + f(n + 1)
+}

@@ -1,0 +1,13 @@
+// §16 suites 1–4, first row: §14.1's swap. The point is that a proven index
+// needs no runtime check — the IR must contain no comparison-and-branch guard.
+pub fn safe_swap(arr: own Arr[u64, 2], i: Fin[2], j: Fin[2]) -> own Arr[u64, 2]
+  requires i != j
+  ensures ret[i] == arr[j] && ret[j] == arr[i]
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let vi = arr[i];
+  let vj = arr[j];
+  let a1 = arr.set(i, vj);
+  let a2 = a1.set(j, vi);
+  a2
+}
