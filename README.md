@@ -104,6 +104,9 @@ clang driver — that is how this sandbox runs the checks above.
 
 - [`STATUS.md`](STATUS.md) — what works and on what evidence, claim by claim.
 - [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated.
+- [`docs/cli-inventory.md`](docs/cli-inventory.md) — the §15.2 contract row by
+  row: every command and flag, marked present / partial / stub / absent, with
+  the command that shows it (pinned by `tests/cli_inventory.rs`).
 - [`REVIEW.md`](REVIEW.md) — the stage-by-stage review log, including defects
   found and fixed by review.
 - [`PLAN.md`](PLAN.md) — the seven-stage plan.

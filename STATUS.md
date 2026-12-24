@@ -28,7 +28,7 @@
 ```bash
 cargo fmt --all -- --check          # форматирование
 cargo build --workspace --all-targets   # 0 предупреждений
-cargo test --workspace --all-targets # 478 тестов, 0 падений
+cargo test --workspace --all-targets # 483 теста, 0 падений
 cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок, 0 падений
 .github/workflows/ci.yml           # то же самое на раннере GitHub: fmt, test, audit-repo, бэкенды
 scripts/native-check.sh             # что умеет тулчейн хоста (IR, clang, VM ≡ LLVM)
@@ -75,6 +75,14 @@ D-18 (типизация результата вызова), D-22 (EPP-инъе�
 эррата E-04. Пакетной сборки (`lat.lock`,
 `[dependencies]`) по-прежнему нет.
 
+CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs/cli-inventory.md):
+**есть 2** команды (`check`, `view`), **частично 6** (`run`, `build`, `test`,
+`audit-repo`, `doc`, `format`), **нет 7** (`init`, `verify-bundle`,
+`conformance`, `mcp`, `lsp`, `replay`, `hash`); из 34 флагов §15.2 есть 14 (один
+из них — заглушка `test --suite`), нет 20. Таблица не текст, а тест: каждая
+строка — утверждение в `crates/lattice-cli/tests/cli_inventory.rs`, поэтому
+«команда есть» больше не выдаёт себя за «команда соответствует».
+
 Нативные цели (§11.2) требуют `clang`/`ar`; их отсутствие — `E5005/BACKEND`, а не
 тихий откат на VM. Тулчейн воспроизводим: `Containerfile` ставит
 `clang`/`lld`/`llvm`, стадия `test` прогоняет весь набор при сборке образа, а
@@ -84,7 +92,7 @@ D-18 (типизация результата вызова), D-22 (EPP-инъе�
 
 Снимок на момент написания:
 
-- **478 тестов** в рабочем пространстве, 0 предупреждений сборки;
+- **483 теста** в рабочем пространстве, 0 предупреждений сборки;
 - `lat audit-repo`: **9 проверок, 0 падений**;
 - LoC (§12.6, без тестов): `lattice-core` 2746 / 4000, `lattice-runtime` 471 /
   1200, `lattice-exec` 654 / 3000; всего по `crates/*/src` — **41 019** строк
