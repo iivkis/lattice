@@ -939,10 +939,11 @@ fn translate(
             },
             true,
         ),
+        // Enum values are `Agg([tag, payload...])`: payload `i` is at `i + 1`.
         Project { index, .. } => (
             LirInstr::Field {
                 base: a(ctx, 0)?,
-                index: *index,
+                index: *index + 1,
                 ty: LirTy::u64(),
             },
             true,

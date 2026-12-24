@@ -5,8 +5,7 @@
 //! yet (`ImplDecl` takes a bare `Path` as its trait, §3.1), so two distinct
 //! nominal error types are rejected with `E2001/PROPAGATE_ERROR`.
 //!
-//! Runtime results are not asserted: enum-variant construction is not lowered
-//! to the representation `match` reads (DEVIATIONS D-36).
+//! Run-time results are checked in `variants.rs`.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

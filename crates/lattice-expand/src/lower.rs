@@ -1228,6 +1228,92 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A symbol constant (variant tag) as a value.
+    fn sym_operand(&mut self, s: &str, span: Span) -> ValueId {
+        let t = Typed {
+            op: Operand::Lit(LitVal::Sym(s.to_string())),
+            ty: Type::unit(span),
+            label: Label::Public,
+        };
+        self.materialise(&t)
+    }
+
+    /// Resolve `E::V` (or a prelude `Some`/`None`/`Ok`/`Err`) to its enum and variant.
+    fn variant_of(&self, path: &Path) -> Option<(String, String)> {
+        let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
+        let v = segs.last()?.clone();
+        let candidates: Vec<String> = if segs.len() >= 2 {
+            vec![segs[segs.len() - 2].clone()]
+        } else {
+            vec!["Option".to_string(), "Result".to_string()]
+        };
+        candidates
+            .into_iter()
+            .find(|en| {
+                self.table
+                    .enums
+                    .get(en)
+                    .is_some_and(|e| e.variants.iter().any(|(n, _)| n == &v))
+            })
+            .map(|en| (en, v))
+    }
+
+    /// Build `Agg([tag, payload...])` for a variant of `en`.
+    fn construct_variant(
+        &mut self,
+        en: &str,
+        vn: &str,
+        payload: Vec<ValueId>,
+        label: Label,
+        span: Span,
+    ) -> Typed {
+        let mut ops = vec![self.sym_operand(vn, span)];
+        ops.extend(payload);
+        let v = self.emit(
+            Op::Construct {
+                ty: en.to_string(),
+                variant: None,
+                arity: ops.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        Typed {
+            op: Operand::Value(v),
+            ty: path_type(en, span),
+            label,
+        }
+    }
+
+    /// Branch to `then` when the variant tag of `scrut` equals `tag`.
+    fn tag_branch(&mut self, scrut: ValueId, tag: &str, span: Span, then: RegionId, els: RegionId) {
+        let tagv = self.emit(
+            Op::Field {
+                index: 0,
+                ty: "variant".to_string(),
+            },
+            vec![scrut],
+            vec![],
+        );
+        let symv = self.sym_operand(tag, span);
+        let cond = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Eq),
+            vec![tagv, symv],
+            vec![],
+        );
+        let cur = self.regions[self.cur].id;
+        self.set_term(
+            cur,
+            Terminator::Br {
+                cond,
+                then_args: vec![],
+                then_region: then,
+                else_args: vec![],
+                else_region: els,
+            },
+        );
+    }
+
     fn materialise(&mut self, v: &Typed) -> ValueId {
         match v.op.clone() {
             Operand::Value(x) => {
@@ -1676,31 +1762,64 @@ impl<'a> Lowerer<'a> {
                         ty: ty.clone(),
                         label,
                     });
-                    let projected = self.emit(
-                        Op::Project {
-                            index: 0,
-                            variants: 2,
-                        },
-                        vec![base],
-                        vec![LitVal::Sym(variant.clone())],
-                    );
                     // Enum payloads are typed by the variant's declaration
                     // (§4.1), not by the enum type: `Some(st)` binds a
                     // `SqliteStmt`, not an `Option[SqliteStmt]`.
                     let payload = head_name(&ty);
-                    let fields = self
+                    let (fields, generics) = self
                         .table
                         .enums
                         .get(&payload)
-                        .and_then(|e| {
-                            e.variants
+                        .map(|e| {
+                            let fs = e
+                                .variants
                                 .iter()
                                 .find(|(v, _)| v == &variant)
                                 .map(|(_, fs)| fs.clone())
+                                .unwrap_or_default();
+                            (fs, e.generics.clone())
                         })
                         .unwrap_or_default();
+                    // `Some(x)` on an `Option[i64]`: the payload's type is the
+                    // argument, not the declared `T` (§4.1).
+                    let args: Vec<Type> = match &ty.kind {
+                        TypeKind::Path { args, .. } => args
+                            .iter()
+                            .filter_map(|a| match a {
+                                TypeArg::Type(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let fields: Vec<Type> = fields
+                        .into_iter()
+                        .map(|f| {
+                            let generic = match &f.kind {
+                                TypeKind::Path { path, args }
+                                    if args.is_empty() && path.segments.len() == 1 =>
+                                {
+                                    generics.iter().position(|g| g == &path.segments[0].name)
+                                }
+                                _ => None,
+                            };
+                            match generic.and_then(|k| args.get(k)) {
+                                Some(a) => a.clone(),
+                                None => f,
+                            }
+                        })
+                        .collect();
+
                     for (i, p) in ps.iter().enumerate() {
                         let elem_ty = fields.get(i).cloned().unwrap_or_else(|| ty.clone());
+                        let projected = self.emit(
+                            Op::Project {
+                                index: i as u32,
+                                variants: 2,
+                            },
+                            vec![base],
+                            vec![],
+                        );
                         self.bind_pattern(p, elem_ty, Operand::Value(projected), label)?;
                     }
                 }
@@ -1790,7 +1909,10 @@ impl<'a> Lowerer<'a> {
                     let consumed = b.linear;
                     return self.use_binding(&name, e.span, consumed);
                 }
-                // A unit-like variant or constant item; resolve to a symbol.
+                if let Some((en, vn)) = self.variant_of(path) {
+                    return Ok(self.construct_variant(&en, &vn, vec![], Label::Public, e.span));
+                }
+                // A constant item; resolve to a symbol.
                 let _ = args;
                 Ok(Typed {
                     op: Operand::Lit(LitVal::Sym(
@@ -2145,29 +2267,27 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let base = self.materialise(&t);
-                let okv = self.emit(
-                    Op::Project {
+                let ok_tag = if head_name(&t.ty) == "Option" {
+                    "Some"
+                } else {
+                    "Ok"
+                };
+                let tagv = self.emit(
+                    Op::Field {
                         index: 0,
-                        variants: 2,
+                        ty: "variant".to_string(),
                     },
                     vec![base],
-                    vec![LitVal::Sym("Ok".into())],
+                    vec![],
                 );
-                let errv = self.emit(
-                    Op::Project {
-                        index: 1,
-                        variants: 2,
-                    },
-                    vec![base],
-                    vec![LitVal::Sym("Err".into())],
-                );
+                let okt = self.sym_operand(ok_tag, e.span);
                 let cont = self.new_region("prop.ok");
                 let err_reg = self.new_region("prop.err");
                 let cur = self.regions[self.cur].id;
                 let is_ok = self.emit_to(
                     cur,
                     Op::Cmp(lattice_ast::core::CmpPred::Eq),
-                    vec![okv, base],
+                    vec![tagv, okt],
                     vec![],
                 );
                 self.set_term(
@@ -2191,8 +2311,19 @@ impl<'a> Lowerer<'a> {
                     _ => Type::unit(e.span),
                 };
                 self.cur = self.index_of(err_reg);
-                self.set_term(err_reg, Terminator::Ret(vec![errv]));
+                // The failing value already has the function's return type
+                // (same enum and error type; no `From` conversion, §3.3).
+                self.set_term(err_reg, Terminator::Ret(vec![base]));
+                // The payload exists only on the success path (`None` has none).
                 self.cur = self.index_of(cont);
+                let okv = self.emit(
+                    Op::Project {
+                        index: 0,
+                        variants: 2,
+                    },
+                    vec![base],
+                    vec![],
+                );
                 Ok(Typed {
                     op: Operand::Value(okv),
                     ty: inner_ty,
@@ -2912,6 +3043,20 @@ impl<'a> Lowerer<'a> {
                 "#call".to_string()
             }
         };
+        if let ExprKind::Path { path, .. } = &callee.kind {
+            if self.lookup(&name).is_none() {
+                if let Some((en, vn)) = self.variant_of(path) {
+                    let mut payload = Vec::new();
+                    let mut label = Label::Public;
+                    for a in args {
+                        let t = self.lower_expr(a)?;
+                        label = label.join(t.label);
+                        payload.push(self.materialise(&t));
+                    }
+                    return Ok(self.construct_variant(&en, &vn, payload, label, span));
+                }
+            }
+        }
         let mut ops = Vec::new();
         let mut label = Label::Public;
         for a in args {
@@ -3374,6 +3519,10 @@ impl<'a> Lowerer<'a> {
         let sval = self.materialise(&s);
         let join = self.new_region("match.join");
         let saved_hyps = self.hyps.clone();
+        // Branch-local binding state, as in `lower_if`: a consume in one arm
+        // must not leak into a sibling arm. The arms' moves are merged after.
+        let saved_env = self.env.clone();
+        let mut arm_envs = Vec::new();
         let mut arm_args = Vec::new();
         let mut result_ty: Option<Type> = None;
         let mut label = Label::Public;
@@ -3384,6 +3533,7 @@ impl<'a> Lowerer<'a> {
             }
             let arm_reg = self.new_region(&format!("match.arm{i}"));
             let next_reg = self.new_region(&format!("match.test{i}"));
+            self.env = saved_env.clone();
             // test condition
             self.hyps = saved_hyps.clone();
             match &arm.pattern {
@@ -3407,31 +3557,17 @@ impl<'a> Lowerer<'a> {
                         },
                     );
                 }
-                Pattern::Path {
-                    path, args: None, ..
-                } => {
-                    // unit variant: compare the tag symbol
+                Pattern::Path { path, .. } => {
+                    // variant (unit or with payload): compare the tag
                     let tag = path
                         .segments
                         .last()
                         .map(|i| i.name.clone())
                         .unwrap_or_default();
-                    let cond = self.emit(
-                        Op::Cmp(lattice_ast::core::CmpPred::Eq),
-                        vec![sval],
-                        vec![LitVal::Sym(tag)],
-                    );
-                    let cur = self.regions[self.cur].id;
-                    self.set_term(
-                        cur,
-                        Terminator::Br {
-                            cond,
-                            then_args: vec![],
-                            then_region: arm_reg,
-                            else_args: vec![],
-                            else_region: next_reg,
-                        },
-                    );
+                    self.tag_branch(sval, &tag, span, arm_reg, next_reg);
+                }
+                Pattern::Bind(id) if id.name == "None" => {
+                    self.tag_branch(sval, "None", span, arm_reg, next_reg);
                 }
                 _ => {
                     any_unconditional = true;
@@ -3466,14 +3602,18 @@ impl<'a> Lowerer<'a> {
             ) {
                 let a = self.materialise(&body);
                 arm_args.push(a);
+                // The body may have ended in a nested region (an `if` join):
+                // the edge leaves from the region that is current now.
+                let end = self.regions[self.cur].id;
                 self.set_term(
-                    arm_reg,
+                    end,
                     Terminator::Jmp {
                         target: join,
                         args: vec![a],
                     },
                 );
             }
+            arm_envs.push(self.env.clone());
             self.cur = self.index_of(next_reg);
             if any_unconditional {
                 // fallthrough arm: the test region is unreachable
@@ -3481,6 +3621,20 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.hyps = saved_hyps;
+        // A binding consumed in any arm is consumed after the match.
+        let mut merged = saved_env.clone();
+        for arm_env in &arm_envs {
+            for (si, scope) in arm_env.iter().enumerate() {
+                for (name, b) in scope {
+                    if b.moved {
+                        if let Some(m) = merged.get_mut(si).and_then(|sc| sc.get_mut(name)) {
+                            m.moved = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.env = merged;
         self.cur = self.index_of(join);
         let ty = result_ty.unwrap_or_else(|| Type::unit(span));
         if arm_args.len() == arms.len() {

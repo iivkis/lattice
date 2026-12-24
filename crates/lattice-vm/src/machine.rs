@@ -604,9 +604,8 @@ fn lit_value(lit: &LitVal) -> Value {
         LitVal::Int(i) => Value::Int(*i),
         LitVal::Float(f) => Value::float(*f),
         LitVal::Bool(b) => Value::Bool(*b),
-        LitVal::Str(s) | LitVal::Hash(s) | LitVal::Sym(s) => {
-            Value::Agg(vec![Value::Int(s.len() as i128)])
-        }
+        LitVal::Sym(s) => Value::Sym(s.clone()),
+        LitVal::Str(s) | LitVal::Hash(s) => Value::Agg(vec![Value::Int(s.len() as i128)]),
         LitVal::Bytes(b) => Value::Agg(vec![Value::Int(b.len() as i128)]),
         LitVal::Char(c) => Value::Int(*c as i128),
         LitVal::Unit => Value::Unit,
@@ -671,9 +670,15 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
             "Ge" => CmpPred::Ge,
             other => return Err(Trap::Unsupported(format!("cmp:{other}"))),
         };
+        // Equality on non-integer values (symbols, aggregates, pointers) is
+        // structural; comparing them as integers made them all equal.
+        let eq = match (a.as_int(), b.as_int()) {
+            (Some(_), Some(_)) => x == y,
+            _ => a == b,
+        };
         let r = match p {
-            CmpPred::Eq => x == y,
-            CmpPred::Ne => x != y,
+            CmpPred::Eq => eq,
+            CmpPred::Ne => !eq,
             CmpPred::Lt => x < y,
             CmpPred::Le => x <= y,
             CmpPred::Gt => x > y,

@@ -6,7 +6,7 @@
 //! the aggregate padded to its strictest member.
 
 use lattice_ast::surface::{Type, TypeKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How a type may be laid out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,11 +71,18 @@ pub struct LayoutEnv {
     pub structs: BTreeMap<String, (Repr, Vec<Type>)>,
     /// Explicit layout overrides (`#[repr("C", size = 8)]`-style facts).
     pub fixed: BTreeMap<String, Layout>,
+    /// Enum names. An enum value is a tagged aggregate (§4.1) whose payload
+    /// lives in the value, so it has one opaque word here.
+    pub enums: BTreeSet<String>,
 }
 
 impl LayoutEnv {
     pub fn add_struct(&mut self, name: impl Into<String>, repr: Repr, fields: Vec<Type>) {
         self.structs.insert(name.into(), (repr, fields));
+    }
+
+    pub fn add_enum(&mut self, name: impl Into<String>) {
+        self.enums.insert(name.into());
     }
 
     /// The layout of `ty`, or `None` when it has no machine representation.
@@ -100,6 +107,9 @@ impl LayoutEnv {
                     other => {
                         if let Some(l) = self.fixed.get(other) {
                             return Some(*l);
+                        }
+                        if self.enums.contains(other) {
+                            return Some(Layout::new(8, 8));
                         }
                         let (repr, fields) = self.structs.get(other)?;
                         if *repr != Repr::C {

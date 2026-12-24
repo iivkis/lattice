@@ -388,7 +388,7 @@ fn build_with(
     out: &str,
     args: &Args,
 ) -> Result<i32, String> {
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
         strict_fp: args.value("fp-mode") != Some("fast"),
@@ -475,7 +475,7 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Some(e) => e.to_string(),
         None => default_entry(&a)?,
     };
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
     let params: Vec<lattice_lir::lir::LirTy> = lir
         .functions
         .iter()
@@ -537,6 +537,18 @@ fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
     )))
 }
 
+/// Erasure options for an analysed program: the enum names of its type table,
+/// so enum values keep a layout when they cross a region boundary (§11.1).
+fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
+    let mut layout = lattice_lir::LayoutEnv::default();
+    if let Some(x) = &a.expansion {
+        for name in x.types.enums.keys() {
+            layout.add_enum(name.clone());
+        }
+    }
+    EraseOptions::new(layout)
+}
+
 fn value_text(v: &lattice_vm::value::Value) -> String {
     use lattice_vm::value::Value;
     match v {
@@ -549,6 +561,7 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
             let inner = items.iter().map(value_text).collect::<Vec<_>>().join(", ");
             format!("({inner})")
         }
+        Value::Sym(s) => format!(":{s}"),
         Value::Poison => "poison".into(),
     }
 }
@@ -576,7 +589,7 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
         })
         .map(|(i, n)| (i, n.clone()))
         .collect();
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
     let mut passed = 0usize;
     let mut failed = 0usize;
     for (_, name) in &selected {
@@ -625,7 +638,7 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
         // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
         // layer in between except `LAT_DUMP_ERASE` on stderr.
-        let (lir, _report) = erase_program(&a.core, &EraseOptions::default());
+        let (lir, _report) = erase_program(&a.core, &erase_options(&a));
         for f in &lir.functions {
             let ps = f
                 .params

@@ -22,6 +22,8 @@ pub struct EnumInfo {
     pub name: String,
     pub variants: Vec<(String, Vec<Type>)>,
     pub repr_c: bool,
+    /// Generic parameter names, in declaration order (`Result[T, E]` → `T`, `E`).
+    pub generics: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -104,6 +106,7 @@ impl TypeTable {
                                 })
                                 .collect(),
                             repr_c: has_repr_c(&item.attrs),
+                            generics: e.generics.params.iter().map(|p| p.name()).collect(),
                         },
                     );
                 }
@@ -184,6 +187,41 @@ impl TypeTable {
                 }
                 _ => {}
             }
+        }
+        // §3.3 / §12.1: `Option` and `Result` are in the prelude; a program
+        // that declares its own of either name keeps it.
+        for (name, generics, variants) in [
+            (
+                "Option",
+                vec!["T"],
+                vec![("None", vec![]), ("Some", vec!["T"])],
+            ),
+            (
+                "Result",
+                vec!["T", "E"],
+                vec![("Ok", vec!["T"]), ("Err", vec!["E"])],
+            ),
+        ] {
+            if t.enums.contains_key(name) {
+                continue;
+            }
+            let ty = |n: &str| {
+                Type::path(lattice_ast::surface::Path::single(
+                    lattice_ast::surface::Ident::new(n, lattice_ast::Span::dummy()),
+                ))
+            };
+            t.enums.insert(
+                name.to_string(),
+                EnumInfo {
+                    name: name.to_string(),
+                    variants: variants
+                        .into_iter()
+                        .map(|(v, ps)| (v.to_string(), ps.into_iter().map(ty).collect()))
+                        .collect(),
+                    repr_c: false,
+                    generics: generics.into_iter().map(String::from).collect(),
+                },
+            );
         }
         t
     }

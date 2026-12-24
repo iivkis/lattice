@@ -39,6 +39,8 @@ pub enum Value {
     Ptr(u32),
     /// An aggregate.
     Agg(Vec<Value>),
+    /// A symbol (variant tag); compared by content.
+    Sym(String),
     /// An uninitialised slot (only ever observed by a check, never executed past).
     Poison,
 }
