@@ -28,7 +28,7 @@
 3. `lat replay` (§12.6, `.latr` v3): API есть в `lattice_runtime::replay`.
 4. `lat conformance --op-matrix all` (§11.4): VM-матрица строгого/быстрого режима; дифференциал VM ≡ LLVM требует clang.
 5. `lat lsp` (§13) — не начат.
-6. `lat mcp`: запросы `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` — не реализованы (в `tools/list` не объявлены).
+6. `lat mcp`: `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` реализованы по `stdlib/` (D-37). Индекс покрывает только написанный stdlib; `#[example]`-программ пока нет.
 7. `lat init` (§1.2) — не реализован (код 3).
 8. Флаги, которых нет (15): `init --lib/--bin`, `run --fp-mode/--trusted-pubkey`, `verify-bundle --trusted-pubkey`, `build --emit-header/--sign-key`, `test --caps`, `conformance --op-matrix/--fp-mode`, `audit-repo --std-dir/--runtime-dir`, `replay --entry`, `format --surface/--ssmf`.
 9. Коды диагностик, которые не выдаются (14 names-only), см. `lat audit-repo`.

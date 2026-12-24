@@ -1,9 +1,9 @@
 //! `lat mcp` (§13): one machine-readable JSON-RPC 2.0 contract over stdio.
 //!
 //! Only queries that are actually implemented are advertised by `tools/list`.
-//! Anything else in §13 (`LIST_STDLIB`, `GET_SIGNATURE`, `GET_EXAMPLE`, …) is
-//! absent from the list and answers with a JSON-RPC error — never with
-//! invented data.
+//! Anything else answers with a JSON-RPC error — never with invented data.
+//! The stdlib queries (`LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`,
+//! `GET_EXAMPLE`) read the sources under `root` (default `stdlib`).
 
 use crate::pipeline::{self, Options};
 use lattice_tool::json::{json_array, json_diagnostic, json_object, Json};
@@ -20,7 +20,78 @@ const TOOLS: &[(&str, &str)] = &[
         "GET_MASK",
         "opcode-family mask of `path`, or of the whole surface when omitted",
     ),
+    (
+        "LIST_STDLIB",
+        "the core/std/stdx module tree with item counts (`root`, default `stdlib`)",
+    ),
+    (
+        "LIST_TRAITS",
+        "every public trait of the stdlib with its method names",
+    ),
+    (
+        "GET_SIGNATURE",
+        "the header text of a public stdlib item (`path`: `Name` or `module::Name`)",
+    ),
+    (
+        "GET_EXAMPLE",
+        "the `#[example]` program of a stdlib item; an error when it has none",
+    ),
 ];
+
+/// The stdlib index of §13, read from `root` (default `stdlib`, relative to
+/// the working directory).
+fn stdlib_index(args: Option<&Json>) -> Result<lattice_tool::stdlib_index::Index, String> {
+    let root = args
+        .and_then(|a| get(a, "root"))
+        .and_then(text_of)
+        .unwrap_or("stdlib");
+    lattice_tool::stdlib_index::build(std::path::Path::new(root))
+}
+
+fn stdlib_query(name: &str, args: Option<&Json>) -> Result<Json, String> {
+    let idx = stdlib_index(args)?;
+    match name {
+        "LIST_STDLIB" => Ok(json_object(vec![(
+            "modules",
+            json_array(
+                idx.modules
+                    .iter()
+                    .map(|m| {
+                        json_object(vec![
+                            ("layer", Json::Str(m.layer.clone())),
+                            ("module", Json::Str(m.module.clone())),
+                            ("items", Json::Int(m.items as i64)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        )])),
+        "LIST_TRAITS" => Ok(json_array(
+            idx.entries
+                .iter()
+                .filter(|e| e.kind == "trait")
+                .map(|e| {
+                    json_object(vec![
+                        ("module", Json::Str(e.module.clone())),
+                        ("name", Json::Str(e.name.clone())),
+                        (
+                            "methods",
+                            json_array(e.methods.iter().map(|m| Json::Str(m.clone())).collect()),
+                        ),
+                    ])
+                })
+                .collect(),
+        )),
+        _ => unreachable!("stdlib_query is only called for its own tools"),
+    }
+}
+
+fn item_path_arg(args: Option<&Json>) -> Result<String, String> {
+    args.and_then(|a| get(a, "path"))
+        .and_then(text_of)
+        .map(str::to_string)
+        .ok_or_else(|| "needs `path`".to_string())
+}
 
 /// `--mask <file|surface>`: the opcode mask and its family names, once, on stdout.
 pub fn mask_json(source: &str) -> Result<Json, String> {
@@ -119,6 +190,39 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
         }
         ("CHECK", None) => Err("CHECK needs `path`".into()),
         ("GET_MASK", p) => mask_json(p.unwrap_or("surface")),
+        ("LIST_STDLIB", _) | ("LIST_TRAITS", _) => stdlib_query(name, args),
+        ("GET_SIGNATURE", _) => {
+            let path = item_path_arg(args)?;
+            let idx = stdlib_index(args)?;
+            let e = idx
+                .find(&path)
+                .ok_or_else(|| format!("no public stdlib item `{path}`"))?;
+            Ok(json_object(vec![
+                (
+                    "path",
+                    Json::Str(format!("{}::{}", e.module.replace('/', "::"), e.name)),
+                ),
+                ("kind", Json::Str(e.kind.into())),
+                ("signature", Json::Str(e.signature.clone())),
+            ]))
+        }
+        ("GET_EXAMPLE", _) => {
+            let path = item_path_arg(args)?;
+            let idx = stdlib_index(args)?;
+            let e = idx
+                .find(&path)
+                .ok_or_else(|| format!("no public stdlib item `{path}`"))?;
+            match &e.example {
+                Some(code) => Ok(json_object(vec![
+                    (
+                        "path",
+                        Json::Str(format!("{}::{}", e.module.replace('/', "::"), e.name)),
+                    ),
+                    ("example", Json::Str(code.clone())),
+                ])),
+                None => Err(format!("no #[example] for `{path}`")),
+            }
+        }
         (other, _) => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -215,8 +319,8 @@ mod tests {
             "{list}"
         );
         assert!(
-            !list.contains("LIST_STDLIB"),
-            "unimplemented query advertised: {list}"
+            list.contains("LIST_STDLIB") && list.contains("GET_EXAMPLE"),
+            "implemented stdlib queries not advertised: {list}"
         );
     }
 
@@ -243,10 +347,68 @@ mod tests {
         assert!(j.contains("\"source\":\"surface\""), "{j}");
     }
 
+    fn stdlib_root() -> String {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../stdlib")
+            .to_string_lossy()
+            .to_string()
+    }
+
+    /// One `tools/call` against the repository's stdlib; `extra` is either
+    /// empty or a `"key":value` pair appended to the arguments.
+    fn call(name: &str, extra: &str) -> String {
+        let root = stdlib_root();
+        let args = if extra.is_empty() {
+            format!(r#""root":"{root}""#)
+        } else {
+            format!(r#""root":"{root}",{extra}"#)
+        };
+        handle(&format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{name}","arguments":{{{args}}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn list_stdlib_reports_every_layer_module() {
+        let r = call("LIST_STDLIB", "");
+        assert!(r.contains(r#"\"module\":\"core/traits\""#), "{r}");
+        assert!(r.contains(r#"\"module\":\"std/sort\""#), "{r}");
+        assert!(r.contains(r#"\"layer\":\"core\""#), "{r}");
+    }
+
+    #[test]
+    fn list_traits_names_the_fundamental_traits_with_methods() {
+        let r = call("LIST_TRAITS", "");
+        assert!(r.contains(r#"\"name\":\"Clone\""#), "{r}");
+        assert!(r.contains(r#"\"methods\":[\"clone\"]"#), "{r}");
+    }
+
+    #[test]
+    fn get_signature_returns_the_header_text_of_a_public_item() {
+        let r = call("GET_SIGNATURE", r#""path":"Clone""#);
+        assert!(r.contains(r#"\"signature\":\"pub trait Clone\""#), "{r}");
+    }
+
+    #[test]
+    fn get_signature_unknown_item_is_an_error() {
+        let r = call("GET_SIGNATURE", r#""path":"NoSuchThing""#);
+        assert!(
+            r.contains("-32602") && r.contains("no public stdlib item"),
+            "{r}"
+        );
+    }
+
+    #[test]
+    fn get_example_without_an_example_attribute_is_an_error_not_data() {
+        let r = call("GET_EXAMPLE", r#""path":"Clone""#);
+        assert!(r.contains("-32602") && r.contains("no #[example]"), "{r}");
+    }
+
     #[test]
     fn unimplemented_tool_is_an_error_not_data() {
         let r = handle(
-            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"LIST_STDLIB","arguments":{}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"NOT_A_QUERY","arguments":{}}}"#,
         )
         .unwrap();
         assert!(r.contains("-32602") && r.contains("unknown tool"), "{r}");
