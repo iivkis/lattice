@@ -420,14 +420,14 @@ impl Diagnostic {
         let (line, col) = match sm.file(self.file) {
             Some(f) => {
                 let l = f.loc(self.span.start);
-                (l.line, l.col as u32)
+                (l.line, l.col)
             }
             None => (0, 0),
         };
         let (end_line, end_col) = match sm.file(self.file) {
             Some(f) => {
                 let l = f.loc(self.span.end);
-                (l.line, l.col as u32)
+                (l.line, l.col)
             }
             None => (0, 0),
         };
@@ -537,14 +537,14 @@ impl Diagnostics {
 
     pub fn render(&self, sm: &SourceMap) -> String {
         let mut v = self.items.clone();
-        v.sort_by(|a, b| a.code.precedence().cmp(&b.code.precedence()));
+        v.sort_by_key(|d| d.code.precedence());
         v.iter().map(|d| d.cegss(sm)).collect::<Vec<_>>().join("\n")
     }
 
     pub fn render_with_source(&self, sm: &SourceMap) -> String {
         let mut out = String::new();
         let mut v = self.items.clone();
-        v.sort_by(|a, b| a.code.precedence().cmp(&b.code.precedence()));
+        v.sort_by_key(|d| d.code.precedence());
         for d in &v {
             out.push_str(&d.cegss(sm));
             out.push('\n');
@@ -561,7 +561,7 @@ impl Diagnostics {
 
     pub fn to_json(&self, sm: &SourceMap) -> String {
         let mut v = self.items.clone();
-        v.sort_by(|a, b| a.code.precedence().cmp(&b.code.precedence()));
+        v.sort_by_key(|d| d.code.precedence());
         let body = v
             .iter()
             .map(|d| d.to_json(sm))
