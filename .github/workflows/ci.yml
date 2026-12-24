@@ -64,7 +64,14 @@ jobs:
 
       # ~1 s: a formatting failure should not wait for a build.
       - name: format
-        run: cargo fmt --all -- --check
+        run: |
+          # Print each mismatch as an annotation (file:line) so the check-run
+          # API shows where rustfmt differs, not just the exit code.
+          if ! cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1; then
+            grep -E '^Diff in ' "$RUNNER_TEMP/fmt.txt" | head -20 \
+              | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+            exit 1
+          fi
 
       # Lints every target with warnings as errors (RUSTFLAGS already sets -D
       # warnings for the build; clippy needs the same bar). Runs after `fmt` and
