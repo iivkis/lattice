@@ -25,7 +25,7 @@
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | шаг доверия (подпись по ключу или TCB-проверка); нет шага «caps ⊆ манифест» — команда не принимает манифест (D-38); TCB-верификатора нет, поэтому без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
 | `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] -o` | **частично** | `--target lbc`, `--emit-header`, `--sign-key` (подпись артефакта) | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header` → 2; `--sign-key` → 2 |
 | `test [<file\|lat.toml>] [--suite <1..32\|all>] [--caps]` | **частично** | `--suite N` — **заглушка** (отбор `#[test]` по позиции mod 32, не семантические сьюты §16); `--caps`; файл обязателен (в §15.2 — нет) | `test f.lat --suite 3` → 0, `no #[test] functions`; `test` без файла → 1 `E1001/USAGE`; `--caps sql` → 2 |
-| `conformance --op-matrix all [--fp-mode]` | **нет** | всё; сьют 20 §16 заблокирован | `conformance --op-matrix all` → 2 |
+| `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | матрица VM по семействам × типам × граничным операндам §11.4 со сверкой с IEEE/точной арифметикой (`lattice-vm::conformance`, 6354 случая). **Не сделано:** сторона LLVM `VM ≡ LLVM` (нет clang на хосте, отмечается как `unchecked`), γ-выборка `fast` (§11.3) — `fast` всегда `unchecked`. Код 0 только при полностью проверенном прогоне; 3 — без расхождений, но не проверено; 1 — расхождение. Сьют 20 §16 не закрыт | `conformance --op-matrix all` → 3 (`unchecked`, 6354 passed); `--op-matrix some` → 2 |
 | `audit-repo [--std-dir] [--runtime-dir]` | **частично** | оба флага; корень берётся из cwd (наше `--root` — расширение, см. ниже) | `audit-repo` → 0, `9 checks, 0 failed`; `--std-dir std/` → 2 |
 | `doc <file\|std/> -o <dir>` | **частично** | каталог (`std/`) как аргумент; `-o` необязателен (без него — markdown в stdout) | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc stdlib/std` → 1 `E1001/IO` |
 | `mcp [--mask] [--stats]` | **частично** | JSON-RPC по stdio: `CHECK`, `GET_MASK`, `--stats`, `--mask`; нет `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` (не в `tools/list`, ошибка JSON-RPC) | `mcp --mask surface` → JSON |
@@ -41,8 +41,8 @@
 | Категория | Сколько | Какие |
 |---|---|---|
 | есть | **3** | `check`, `view`, `hash` |
-| частично | **11** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`, `replay` |
-| нет | **2** | `conformance`, `lsp` |
+| частично | **12** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`, `replay`, `conformance` |
+| нет | **1** | `lsp` |
 | **сумма** | **16** | = числу команд §15.2 |
 
 «Заглушка» — категория *флага*, а не команды: `test` остаётся «частично», потому
@@ -57,7 +57,7 @@
 ## Флаги §15.2
 
 В §15.2 упомянуты **34** пары «команда + флаг». Разложение по трём состояниям:
-**есть 22**, **заглушка 1** (`test --suite`), **нет 11**; сумма 34. Флаг, которого
+**есть 24**, **заглушка 1** (`test --suite`), **нет 9**; сумма 34. Флаг, которого
 нет в столбце «Есть», отвергается кодом 2 и не игнорируется молча.
 
 Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`,
@@ -73,7 +73,7 @@
 | `verify-bundle` | `--trusted-pubkey` | — | — |
 | `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--fp-mode`, `-o` | — | `--target lbc`, `--emit-header`, `--sign-key` |
 | `test` | — | `--suite` | `--caps` |
-| `conformance` | — | — | `--op-matrix`, `--fp-mode` |
+| `conformance` | `--op-matrix`, `--fp-mode`, `--json` | — | — |
 | `audit-repo` | — | — | `--std-dir`, `--runtime-dir` |
 | `doc` | `-o` (необязателен) | — | — |
 | `mcp` | `--mask`, `--stats` | — | — |

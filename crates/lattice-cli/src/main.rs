@@ -89,7 +89,8 @@ fn run(argv: &[String]) -> i32 {
         "init" => pkg::cmd::run_init(&args),
         "mod" => pkg::cmd::run_mod(&args),
         "replay" => cmd_replay(&args),
-        "conformance" | "lsp" => Err(format!(
+        "conformance" => cmd_conformance(&args),
+        "lsp" => Err(format!(
             "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
             args.command
         )),
@@ -935,6 +936,106 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
 /// field. A v2 trace verifies but carries no determinism claim (`E8003`, a
 /// warning). The library's prefix rule is stricter here: a length difference
 /// fails, because the trace names events the program did not produce.
+/// `lat conformance --op-matrix all [--fp-mode strict|fast] [--json]` (§11.4).
+/// Exit 0: every case agrees with the reference and the native side was
+/// checked. Exit 1: a VM case disagrees. Exit 3: nothing disagrees, but a
+/// required side (LLVM, or fast-mode γ sampling) was not checked, so the gate
+/// cannot be claimed green.
+fn cmd_conformance(args: &Args) -> Result<i32, String> {
+    let matrix = args
+        .value("op-matrix")
+        .ok_or_else(|| usage_error("`conformance` needs --op-matrix all"))?;
+    let mode_name = args.value("fp-mode").unwrap_or("strict");
+    let mode = lattice_vm::conformance::FpMode::parse(mode_name).ok_or_else(|| {
+        usage_error(&format!(
+            "--fp-mode takes strict or fast, got `{mode_name}`"
+        ))
+    })?;
+    let report = lattice_vm::conformance::run(matrix, mode).map_err(|e| usage_error(&e))?;
+    let failures: Vec<&lattice_vm::conformance::Case> =
+        report.cases.iter().filter(|c| !c.ok).collect();
+    let code = if !failures.is_empty() {
+        1
+    } else if report.green() {
+        0
+    } else {
+        UNAVAILABLE
+    };
+    let status = if code == 0 {
+        "green"
+    } else if code == 1 {
+        "red"
+    } else {
+        "unchecked"
+    };
+    let unchecked: Vec<String> = [report.native_skipped.clone(), report.gamma_skipped.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if args.flag("json") {
+        let doc = json_object(vec![
+            ("command", Json::Str("conformance".into())),
+            ("op_matrix", Json::Str(matrix.into())),
+            ("fp_mode", Json::Str(report.mode.into())),
+            ("status", Json::Str(status.into())),
+            ("passed", Json::Int(report.passed() as i64)),
+            ("failed", Json::Int(report.failed() as i64)),
+            (
+                "unchecked",
+                json_array(unchecked.iter().map(|u| Json::Str(u.clone())).collect()),
+            ),
+            (
+                "failures",
+                json_array(
+                    failures
+                        .iter()
+                        .take(200)
+                        .map(|c| {
+                            json_object(vec![
+                                ("family", Json::Str(c.family.into())),
+                                ("type", Json::Str(c.ty.clone())),
+                                (
+                                    "operands",
+                                    json_array(
+                                        c.operands.iter().map(|o| Json::Str(o.clone())).collect(),
+                                    ),
+                                ),
+                                ("expected", Json::Str(c.expected.clone())),
+                                ("actual", Json::Str(c.actual.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]);
+        println!("{}", doc.compact());
+    } else {
+        println!(
+            "conformance --op-matrix {matrix} --fp-mode {}: {} passed, {} failed",
+            report.mode,
+            report.passed(),
+            report.failed()
+        );
+        for c in failures.iter().take(20) {
+            println!(
+                "  FAIL {} {} {:?}: expected {}, got {}",
+                c.family, c.ty, c.operands, c.expected, c.actual
+            );
+        }
+        for u in &unchecked {
+            println!("  unchecked: {u}");
+        }
+        println!("status: {status}");
+    }
+    if code == UNAVAILABLE {
+        eprintln!(
+            "lat conformance: gate not claimed green; unchecked: {}",
+            unchecked.join("; ")
+        );
+    }
+    Ok(code)
+}
+
 fn cmd_replay(args: &Args) -> Result<i32, String> {
     let latr = args
         .positional

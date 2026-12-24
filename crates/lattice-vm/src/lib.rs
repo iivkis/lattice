@@ -7,6 +7,7 @@
 //! semantics, driven by `lattice-exec` and traced through `lattice-runtime`.
 #![forbid(unsafe_code)]
 
+pub mod conformance;
 pub mod container;
 pub mod ed25519;
 pub mod machine;

@@ -1141,3 +1141,55 @@ native-check зелёные на последнем прогоне ветки.
 
 Тесты: `tests/replay.rs` (7), `machine::tests::capability_checks_are_recorded_in_order`.
 Инвентарь: `replay` — «частично» (`tests/cli_inventory.rs`, `docs/cli-inventory.md`).
+
+## D-49 — `lat conformance --op-matrix all [--fp-mode strict|fast] [--json]` (§11.4, §15.2) — **частично сделано**
+
+Реализовано:
+
+- `lattice-vm::conformance`: матрица семейств VM (`fadd fsub fmul fdiv fmin fmax`,
+  `fneg fabs fsqrt ffloor fceil ftrunc`, `fcmp`, целочисленные `add/sub/mul/div/mod`
+  и `*Wrap` для `i8/u8/i32/i64/u64`, касты `f→i64`) × типы (`f32`, `f64`) ×
+  граничные операнды §11.4 (`0, ±0, ±1, ±∞, MIN, MAX, qNaN, sNaN, subnormal`,
+  отфильтрованные по применимости). Всего 6354 случая; эталон — IEEE-754 и точная
+  арифметика хоста, `f32` округляется через `f32`.
+- `lat conformance`: код 0 — только при полностью проверенном прогоне; 1 — есть
+  расхождение; 3 — расхождений нет, но обязательная сторона не проверена
+  (`unchecked`). `--json` печатает `{command, op_matrix, fp_mode, status, passed,
+  failed, unchecked[], failures[]}`.
+- Тесты: `lattice-vm` (`conformance::tests`, 4), `tests/conformance.rs` (4).
+
+Найдено и исправлено (расхождения VM с §11.3 / §5, ловятся матрицей или пробой):
+
+- **`f32` не округлялся.** `f32` `1/3` давал `0.3333333333333333` вместо
+  `0.3333333432674408`. Исправлено: результат float-операции округляется до ширины
+  типа (`round_to_width` в `machine.rs`), включая унарные. Тест
+  `f32_results_are_rounded_to_single_precision`.
+- **`fmin/fmax` не распространяли NaN и путали знак нуля.** Использовались
+  `f64::min/max`, которые отбрасывают NaN; спека (§5, таблица Float) требует
+  `minimum`/`maximum`. Исправлено: NaN распространяется, `fmin(+0,-0) = -0`.
+  Тест `fmin_fmax_propagate_nan_and_order_signed_zeros`.
+- **Касты float→int.** Ошибочный эталон ожидал trap; спека (§5, `cast(float→int,
+  sat)` = LLVM `fptosi.sat`) задаёт насыщение, NaN → 0. VM соответствует спеке;
+  эталон исправлен, не VM.
+
+Отступления (честно):
+
+- **Сторона LLVM не проверена.** `VM ≡ LLVM` требует clang/opt/llc; на этом хосте
+  их нет (`unchecked`, exit 3). Гейт поэтому не заявляется зелёным ни в одном
+  режиме. Проверка должна идти в CI с тулчейном (`native-check`).
+- **`fast` не выполняет γ-выборку** (§11.3). Режим всегда `unchecked`.
+- **`ffma` (латентно).** LIR кодирует `FFma` как `Bin` с двумя операндами, аддендо
+  теряется, VM считает `x*y + 0.0`. Из исходников `fma` не достижима (нет в
+  stdlib и корпусе), поэтому не исправлено: нужен LIR-вариант с тремя операндами.
+- **`floor/ceil/trunc` из исходников не доступны.** В stdlib нет поверхностной
+  функции, `a.floor()` даёт `E5005/VM` с текстом «field of a non-aggregate», что
+  вводит в заблуждение. Диагностика и поверхность — отдельная задача.
+- **Касты int→float и float→int для `i8/i32`** в матрице не проверены (только
+  `f→i64`); расширение списка — следующий шаг.
+- **Операнд-заглушка (по чтению кода, не воспроизведено).** `erase.rs` для унарных `ffloor/fceil/ftrunc`
+  подставляет `rhs = a(ctx, 1).unwrap_or(0)`, то есть значение с id 0. Матрица
+  вызывает VM с двумя одинаковыми float-операндами, поэтому эта часть erase не
+  покрыта; пометка для отдельного исправления.
+
+Инвентарь: `conformance` — «частично» (`tests/cli_inventory.rs`,
+`docs/cli-inventory.md`); флаги `--op-matrix`, `--fp-mode` — «есть».

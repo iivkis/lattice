@@ -460,7 +460,7 @@ impl<'p> Machine<'p> {
             }
             LirInstr::Un { op, operand, ty } => {
                 let a = self.value(env, *operand)?;
-                Some(un(op, ty, &a)?)
+                Some(round_to_width(un(op, ty, &a)?, ty))
             }
             LirInstr::Cast { from, to, value } => {
                 let v = self.value(env, *value)?;
@@ -674,10 +674,32 @@ fn fit(i: i128, ty: &LirTy) -> Result<i128, Trap> {
     }
 }
 
+/// Float results are rounded to the operation's width: an `f32` operation
+/// yields the nearest `f32`, not the `f64` intermediate (§11.3, strict mode).
+/// Public entry points for the conformance matrix (`conformance.rs`).
+pub(crate) fn bin_op(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
+    bin(op, ty, a, b).map(|v| round_to_width(v, ty))
+}
+
+pub(crate) fn un_op(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
+    un(op, ty, a).map(|v| round_to_width(v, ty))
+}
+
+pub(crate) fn cast_op(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
+    cast(from, to, v)
+}
+
+fn round_to_width(v: Value, ty: &LirTy) -> Value {
+    if let (Value::Float(_), LirTy::Float { bits: 32 }) = (&v, ty) {
+        return Value::float(v.as_float().unwrap_or(0.0) as f32 as f64);
+    }
+    v
+}
+
 fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
     if let (Some(x), Some(y)) = (a.as_float(), b.as_float()) {
         if op.starts_with('f') || ty_is_float(ty) {
-            return fbin(op, x, y);
+            return Ok(round_to_width(fbin(op, x, y)?, ty));
         }
     }
     let x = a.as_int().unwrap_or(0);
@@ -797,8 +819,9 @@ fn fbin(op: &str, x: f64, y: f64) -> Result<Value, Trap> {
         "fSub" | "fsub" => x - y,
         "fMul" | "fmul" => x * y,
         "fDiv" | "fdiv" => x / y,
-        "fmin" => x.min(y),
-        "fmax" => x.max(y),
+        // NaN-propagating, with -0 below +0 (IEEE 754-2019 minimum/maximum).
+        "fmin" => fmin_ieee(x, y),
+        "fmax" => fmax_ieee(x, y),
         "ffloor" => x.floor(),
         "fceil" => x.ceil(),
         "ftrunc" => x.trunc(),
@@ -818,6 +841,34 @@ fn fbin(op: &str, x: f64, y: f64) -> Result<Value, Trap> {
         other => return Err(Trap::Unsupported(other.to_string())),
     };
     Ok(Value::Float(canonicalize_nan(v.to_bits())))
+}
+
+fn fmin_ieee(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        f64::NAN
+    } else if x == 0.0 && y == 0.0 {
+        if x.is_sign_negative() {
+            x
+        } else {
+            y
+        }
+    } else {
+        x.min(y)
+    }
+}
+
+fn fmax_ieee(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        f64::NAN
+    } else if x == 0.0 && y == 0.0 {
+        if x.is_sign_positive() {
+            x
+        } else {
+            y
+        }
+    } else {
+        x.max(y)
+    }
 }
 
 fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
@@ -1195,6 +1246,31 @@ mod tests {
         assert_eq!(d.code, ErrorCode::RuntimeCap);
         let mut m = Machine::new(&prog).with_caps(vec!["sql".into()]);
         m.run("main", vec![Value::Int(0)]).expect("allowed");
+    }
+
+    #[test]
+    fn f32_results_are_rounded_to_single_precision() {
+        // 1/3 in f32 is 0.3333333432674408 (the nearest f32), not the f64 quotient.
+        let t = LirTy::Float { bits: 32 };
+        let r = bin("fDiv", &t, &Value::float(1.0), &Value::float(3.0)).expect("divides");
+        assert_eq!(r.as_float(), Some((1.0f32 / 3.0f32) as f64));
+        let s = round_to_width(un("fsqrt", &t, &Value::float(2.0)).expect("roots"), &t);
+        assert_eq!(s.as_float(), Some(2.0f32.sqrt() as f64));
+    }
+
+    #[test]
+    fn fmin_fmax_propagate_nan_and_order_signed_zeros() {
+        let t = LirTy::Float { bits: 64 };
+        let nan = bin("fmin", &t, &Value::float(f64::NAN), &Value::float(1.0)).unwrap();
+        assert!(nan.as_float().unwrap().is_nan());
+        let nan = bin("fmax", &t, &Value::float(2.0), &Value::float(f64::NAN)).unwrap();
+        assert!(nan.as_float().unwrap().is_nan());
+        let z = bin("fmin", &t, &Value::float(0.0), &Value::float(-0.0)).unwrap();
+        assert!(z.as_float().unwrap().is_sign_negative());
+        let z = bin("fmax", &t, &Value::float(-0.0), &Value::float(0.0)).unwrap();
+        assert!(z.as_float().unwrap().is_sign_positive());
+        let m = bin("fmin", &t, &Value::float(3.0), &Value::float(-1.0)).unwrap();
+        assert_eq!(m.as_float(), Some(-1.0));
     }
 
     #[test]
