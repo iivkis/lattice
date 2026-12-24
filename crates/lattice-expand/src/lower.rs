@@ -681,6 +681,11 @@ pub struct Lowerer<'a> {
     state_slots: u32,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
+    /// Types of the values the lowering created, keyed by value id. The SSA
+    /// threading pass needs them to type the parameters it captures: a captured
+    /// value typed `()` is a ghost and is erased, which would silently drop the
+    /// operand of the instruction that uses it.
+    value_ty: BTreeMap<ValueId, Type>,
     /// Names that may not be assigned: a `for` loop's index (§3.3).
     fixed: Vec<String>,
 }
@@ -715,6 +720,7 @@ impl<'a> Lowerer<'a> {
             ret_ty: Vec::new(),
             state_slots: 0,
             fold_specs: Vec::new(),
+            value_ty: BTreeMap::new(),
             fixed: Vec::new(),
         }
     }
@@ -804,6 +810,9 @@ impl<'a> Lowerer<'a> {
     }
 
     fn declare(&mut self, name: &str, ty: Type, op: Operand, label: Label, is_state: bool) {
+        if let Operand::Value(v) = &op {
+            self.value_ty.entry(*v).or_insert_with(|| ty.clone());
+        }
         let linear = self.table.is_linear(&ty);
         if let Some(last) = self.env.last_mut() {
             last.insert(
@@ -1148,6 +1157,59 @@ impl<'a> Lowerer<'a> {
                 .map(|c| (format!("{:?}", c.dim).to_lowercase(), expr_text(&c.expr)))
                 .collect(),
         };
+        if std::env::var_os("LAT_DUMP_PRE").is_some() {
+            for r in &f.regions {
+                eprintln!(
+                    "PRE R{} params {:?}",
+                    r.id,
+                    r.params
+                        .iter()
+                        .map(|(v, t)| (*v, tyname(t)))
+                        .collect::<Vec<_>>()
+                );
+                for ins in &r.instrs {
+                    eprintln!(
+                        "  {:?} = {:?} {:?} lits {}",
+                        ins.result,
+                        ins.op,
+                        ins.operands,
+                        ins.lits.len()
+                    );
+                }
+                eprintln!("  term {:?}", r.term);
+            }
+        }
+        crate::sew::thread_region_params(&mut f, &self.value_ty);
+        if std::env::var_os("LAT_DUMP_CORE").is_some() {
+            eprintln!(
+                "fn {} params {:?}",
+                f.name,
+                f.params
+                    .iter()
+                    .map(|p| (p.name.clone(), tyname(&p.ty)))
+                    .collect::<Vec<_>>()
+            );
+            for r in &f.regions {
+                eprintln!(
+                    "  R{} params {:?}",
+                    r.id,
+                    r.params
+                        .iter()
+                        .map(|(v, t)| (*v, tyname(t)))
+                        .collect::<Vec<_>>()
+                );
+                for ins in &r.instrs {
+                    eprintln!(
+                        "    {:?} = {:?} {:?} lits {}",
+                        ins.result,
+                        ins.op,
+                        ins.operands,
+                        ins.lits.len()
+                    );
+                }
+                eprintln!("    term {:?}", r.term);
+            }
+        }
         f.hash = lattice_ast::hash::canonical_fn(&f);
         Some(f)
     }
@@ -1167,14 +1229,23 @@ impl<'a> Lowerer<'a> {
 
     fn materialise(&mut self, v: &Typed) -> ValueId {
         match v.op.clone() {
-            Operand::Value(x) => x,
-            Operand::Lit(l) => self.emit(
-                Op::Ghost {
-                    note: format!("const {}", l.describe()),
-                },
-                vec![],
-                vec![l],
-            ),
+            Operand::Value(x) => {
+                // The threading pass needs the type of a captured value; this is
+                // the one point where every value passes through with its type.
+                self.value_ty.entry(x).or_insert_with(|| v.ty.clone());
+                x
+            }
+            Operand::Lit(l) => {
+                let x = self.emit(
+                    Op::Ghost {
+                        note: format!("const {}", l.describe()),
+                    },
+                    vec![],
+                    vec![l],
+                );
+                self.value_ty.insert(x, v.ty.clone());
+                x
+            }
         }
     }
 
@@ -2859,8 +2930,6 @@ impl<'a> Lowerer<'a> {
         let saved_env = self.env.clone();
         let then_val: Option<Typed>;
         let else_val: Option<Typed>;
-        let mut then_args = Vec::new();
-        let mut else_args = Vec::new();
         // then-branch
         self.hyps = saved_hyps.clone();
         if let Some(cs) = constraints_of(cond, true) {
@@ -2868,23 +2937,20 @@ impl<'a> Lowerer<'a> {
         }
         self.cur = self.index_of(then_r);
         let t = self.lower_block(then_block)?;
-        // `then_r` may already be terminated — a nested `if`/`match` in the
-        // block installs its own `Br` in it, and overwriting that with a jump to
-        // the outer join used to make `else if` chains loop forever.
-        if matches!(
-            self.regions[self.index_of(then_r)].term,
-            Terminator::Unreachable
-        ) {
-            let a = self.materialise(&t);
-            then_args.push(a);
-            self.set_term(
-                then_r,
-                Terminator::Jmp {
-                    target: join,
-                    args: vec![a],
-                },
-            );
-        }
+        self.materialise_arm_literals(&saved_env);
+        // Control may have moved on: a nested `if`/`match` at the end of the
+        // block installs its own terminator and leaves `self.cur` pointing at
+        // *its* join region. The jump to this `if`'s join therefore belongs in
+        // the region control actually sits in — writing it into `then_r` both
+        // clobbered the nested branch and left the nested join dangling
+        // (`reached unreachable` for `if a { if b { … } else { … } } else { … }`).
+        let then_end = self.regions[self.cur].id;
+        let then_open = matches!(self.regions[self.cur].term, Terminator::Unreachable);
+        let then_v = if then_open {
+            Some(self.materialise(&t))
+        } else {
+            None
+        };
         then_val = Some(t);
         let then_env = self.env.clone();
         // else-branch
@@ -2902,20 +2968,14 @@ impl<'a> Lowerer<'a> {
             Some(other) => self.lower_expr(other)?,
             None => Typed::unit(span),
         };
-        if matches!(
-            self.regions[self.index_of(else_r)].term,
-            Terminator::Unreachable
-        ) {
-            let a = self.materialise(&e);
-            else_args.push(a);
-            self.set_term(
-                else_r,
-                Terminator::Jmp {
-                    target: join,
-                    args: vec![a],
-                },
-            );
-        }
+        self.materialise_arm_literals(&saved_env);
+        let else_end = self.regions[self.cur].id;
+        let else_open = matches!(self.regions[self.cur].term, Terminator::Unreachable);
+        let else_v = if else_open {
+            Some(self.materialise(&e))
+        } else {
+            None
+        };
         else_val = Some(e);
         // join: a binding consumed in either arm is consumed after the join.
         self.env = merge_branch_envs(&saved_env, &then_env, &self.env);
@@ -2926,21 +2986,96 @@ impl<'a> Lowerer<'a> {
             (Some(a), None) => (a.ty.clone(), a.label),
             _ => (Type::unit(span), Label::Public),
         };
-        let has_value = !then_args.is_empty() && !else_args.is_empty();
-        let op = if has_value {
+        let mut then_args: Vec<ValueId> = Vec::new();
+        let mut else_args: Vec<ValueId> = Vec::new();
+        let mut params: Vec<(ValueId, Type)> = Vec::new();
+        let mut op = Operand::Lit(LitVal::Unit);
+        // The `if`'s own value: one join parameter, fed by whichever arms fall
+        // through (one arm alone when the other `return`s or traps).
+        match (then_v, else_v) {
+            (Some(a), Some(b)) => {
+                let pv = self.fresh_value();
+                params.push((pv, ty.clone()));
+                then_args.push(a);
+                else_args.push(b);
+                op = Operand::Value(pv);
+            }
+            (Some(a), None) => {
+                let pv = self.fresh_value();
+                params.push((pv, ty.clone()));
+                then_args.push(a);
+                op = Operand::Value(pv);
+            }
+            (None, Some(b)) => {
+                let pv = self.fresh_value();
+                params.push((pv, ty.clone()));
+                else_args.push(b);
+                op = Operand::Value(pv);
+            }
+            (None, None) => {}
+        }
+        // Variables the arms disagree about become join parameters as well.
+        //
+        // Without this an assignment inside an arm died at the join: the merged
+        // environment kept the *old* binding, so `for i in 0..n with (acc = 0) {
+        // if i % 2 == 0 { acc = acc + i; } }` re-entered the loop head with the
+        // pre-branch `acc` and returned 0 for any input. The join parameter is a
+        // phi: each arm passes the value it bound.
+        let mut merged_bindings: Vec<(String, Type, ValueId, ValueId)> = Vec::new();
+        for (i, scope) in saved_env.iter().enumerate() {
+            for (name, bind) in scope {
+                let arm = |env: &Vec<BTreeMap<String, Bind>>| {
+                    env.get(i)
+                        .and_then(|s| s.get(name))
+                        .and_then(|b| match b.op {
+                            Operand::Value(v) => Some(v),
+                            Operand::Lit(_) => None,
+                        })
+                };
+                let before = match bind.op {
+                    Operand::Value(v) => Some(v),
+                    Operand::Lit(_) => None,
+                };
+                if let (Some(x), Some(y)) = (arm(&then_env), arm(&self.env)) {
+                    if x != y && (Some(x) != before || Some(y) != before) {
+                        merged_bindings.push((name.clone(), bind.ty.clone(), x, y));
+                    }
+                }
+            }
+        }
+        merged_bindings.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, bty, x, y) in &merged_bindings {
             let pv = self.fresh_value();
-            self.regions[self.cur].params.push((pv, ty.clone()));
-            Operand::Value(pv)
-        } else if let Some(a) = then_args.first().or_else(|| else_args.first()) {
-            // only one branch falls through: the join value is that argument
-            // carried as a block parameter too (single-predecessor join).
-            let pv = self.fresh_value();
-            self.regions[self.cur].params.push((pv, ty.clone()));
-            let _ = a;
-            Operand::Value(pv)
-        } else {
-            Operand::Lit(LitVal::Unit)
-        };
+            params.push((pv, bty.clone()));
+            then_args.push(*x);
+            else_args.push(*y);
+            for scope in self.env.iter_mut() {
+                if let Some(b) = scope.get_mut(name) {
+                    b.op = Operand::Value(pv);
+                }
+            }
+        }
+        for (pv, pt) in params {
+            self.regions[self.cur].params.push((pv, pt));
+        }
+        if then_open {
+            self.set_term(
+                then_end,
+                Terminator::Jmp {
+                    target: join,
+                    args: then_args,
+                },
+            );
+        }
+        if else_open {
+            self.set_term(
+                else_end,
+                Terminator::Jmp {
+                    target: join,
+                    args: else_args,
+                },
+            );
+        }
         Ok(Typed { op, ty, label })
     }
 
@@ -3274,15 +3409,37 @@ impl<'a> Lowerer<'a> {
         self.fixed.pop();
         self.pop_scope();
         let _ = body_result?;
-        // back edge: `i + 1` and the current values of the state slots
+        // back edge: `i + 1` and the current values of the state slots.
+        //
+        // The constant is materialised as its own value: erasure reads operands only
+        // (`Arith` is translated from `operands[0]` and `operands[1]`), so a literal
+        // in `lits` silently dropped the instruction — `i` never advanced and the
+        // loop ran on garbage.
+        let one = self.emit(
+            Op::Ghost {
+                note: "const 1".into(),
+            },
+            vec![],
+            vec![LitVal::Int(1)],
+        );
+        self.value_ty.insert(
+            one,
+            Type::new(
+                TypeKind::Path {
+                    path: Path::single(Ident::new("u64", span)),
+                    args: Vec::new(),
+                },
+                span,
+            ),
+        );
         let one = self.emit(
             Op::Arith {
                 kind: ArithKind::Add,
                 ty: PrimTy::U64,
                 mode: ArithMode::Wrap,
             },
-            vec![iv],
-            vec![LitVal::Int(1)],
+            vec![iv, one],
+            vec![],
         );
         let mut next_args = vec![one];
         next_args.extend(state_after.iter().copied());
@@ -3792,6 +3949,39 @@ impl<'a> Lowerer<'a> {
 
     /// The current SSA values of a loop's state slots, as the back edge needs
     /// them. Must be called while the body scope is still open.
+    /// Literal-valued bindings an arm changed have to become values *inside that
+    /// arm*, before control leaves it: the join merges values, not literals, and
+    /// materialising afterwards would put the constant in the wrong region.
+    fn materialise_arm_literals(&mut self, base: &[BTreeMap<String, Bind>]) {
+        let mut updates: Vec<(usize, String, ValueId)> = Vec::new();
+        for (i, scope) in base.iter().enumerate() {
+            for (name, before) in scope {
+                let Some(now) = self.env.get(i).and_then(|s| s.get(name)).cloned() else {
+                    continue;
+                };
+                if now.op == before.op || !matches!(now.op, Operand::Lit(_)) {
+                    continue;
+                }
+                if matches!(now.op, Operand::Lit(LitVal::Unit)) {
+                    continue;
+                }
+                let t = Typed {
+                    op: now.op.clone(),
+                    ty: now.ty.clone(),
+                    label: now.label,
+                };
+                let v = self.materialise(&t);
+                updates.push((i, name.clone(), v));
+            }
+        }
+        for (i, name, v) in updates {
+            if let Some(b) = self.env.get_mut(i).and_then(|s| s.get_mut(&name)) {
+                b.op = Operand::Value(v);
+                b.moved = false;
+            }
+        }
+    }
+
     fn snapshot_state(&mut self, slots: &[(String, Type)]) -> Vec<ValueId> {
         let mut out = Vec::new();
         for (name, _) in slots {
@@ -4282,4 +4472,32 @@ fn bound_of(ty: &Type) -> Option<LinExpr> {
 /// underlying binding when it is a plain path.
 fn lin_of_expr(_recv: &Expr, index: &Expr) -> Option<LinExpr> {
     lin_of(index)
+}
+
+/// Short type name for debug dumps / diagnostics.
+fn tyname(t: &Type) -> String {
+    match &t.kind {
+        TypeKind::Unit => "()".to_string(),
+        TypeKind::Path { path, args } => {
+            let head = path
+                .segments
+                .last()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            if args.is_empty() {
+                head
+            } else {
+                let a: Vec<String> = args
+                    .iter()
+                    .map(|t| match t {
+                        lattice_ast::TypeArg::Type(t) => tyname(t),
+                        other => format!("{other:?}").chars().take(12).collect(),
+                    })
+                    .collect();
+                format!("{head}<{}>", a.join(","))
+            }
+        }
+        TypeKind::Tuple(ts) => format!("({})", ts.iter().map(tyname).collect::<Vec<_>>().join(",")),
+        other => format!("{other:?}").chars().take(20).collect(),
+    }
 }

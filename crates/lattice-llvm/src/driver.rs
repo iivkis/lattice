@@ -69,6 +69,9 @@ pub fn build(
     out: &str,
 ) -> Result<Artifacts, Diagnostic> {
     let ir = emit_module(program, opts);
+    if std::env::var("LAT_DUMP_IR").is_ok() {
+        eprintln!("{}", ir);
+    }
     if let Err(errs) = verify_ir(&ir) {
         return Err(backend_error(format!(
             "emitted IR failed structural verification: {} (line {})",

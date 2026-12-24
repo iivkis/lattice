@@ -303,6 +303,20 @@ impl<'p> Machine<'p> {
             let Some(r) = f.region(region_id) else {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
+            if std::env::var("LAT_TRACE_VM").is_ok() {
+                let bound: Vec<String> = r
+                    .params
+                    .iter()
+                    .map(|(p, _)| match env.get(p) {
+                        Some(Value::Int(i)) => format!("{p}={i}"),
+                        Some(Value::Bool(b)) => format!("{p}={b}"),
+                        Some(Value::Unit) => format!("{p}=()"),
+                        Some(_) => format!("{p}=<other>"),
+                        None => format!("{p}=<unbound>"),
+                    })
+                    .collect();
+                eprintln!("R{region_id} [{}] {:?}", bound.join(" "), r.term);
+            }
             let mut failed = None;
             for (i, ins) in r.instrs.iter().enumerate() {
                 self.steps += 1;

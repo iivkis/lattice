@@ -78,9 +78,11 @@ scripts/native-check.sh
 # IR compiler                  clang
 # emit IR (single region)      ok
 # compile IR (clang)           ok
-# emit IR (two regions)        rejected (known gap, D-15)
+# emit IR (two regions)        ok
+# emit IR (loop)               ok
 # native exe (clang)           ok — built and exits 0
 # vm == llvm (clang)           ok (7)
+# vm run pow10(3)              ok (1000)
 ```
 
 Without a container runtime or a package manager there is still a way to get a
