@@ -1093,4 +1093,21 @@ lock/replace», «module import cycle → PACKAGE_CYCLE», «REPLACE_SYSLIB»,
 
 Тесты: `tests/type_checks.rs` (7).
 
-Не проверено локально: `cargo clippy` (нет в песочнице; проверяет CI).
+Открытый пробел (найден clippy, не исправлен): `TypeTable::build` принимает
+`out: &mut Vec<Diagnostic>`, но ничего в него не пишет (параметр используется
+только в рекурсии). Ошибки построения таблицы типов (например, повторные
+объявления) поэтому не доходят до пользователя. Помечено
+`#[allow(clippy::only_used_in_recursion)]` с этим комментарием.
+
+Clippy: до этой ветки в `ci.yml` его не было. Шаг добавлен; `-D warnings`,
+`--all-targets`, `--keep-going`. Находки видны через check-run API по 30 на шаг
+(артефакты и логи в песочнице не читаются). Общие отступления от lint'ов, все
+с обоснованием в коде:
+- `result_large_err` разрешён на уровне workspace (`Cargo.toml`
+  `[workspace.lints.clippy]`): `Diagnostic` — общий тип ошибки (§15);
+- `should_implement_trait` точечно у методов `add/sub/mul/div/neg` (API по имени
+  метода, а не операторы std);
+- `too_many_arguments` у четырёх функций (три в лоуэринге `lattice-expand`, `name.rs::add`).
+
+Статус: CI на ветке `arena/e6c2d1f3-lattice` — clippy, test, audit-repo и
+native-check зелёные на последнем прогоне ветки.
