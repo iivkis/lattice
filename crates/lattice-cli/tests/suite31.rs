@@ -202,7 +202,7 @@ fn the_multi_file_half_is_blocked_loudly() {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(
         dir.join("lat.toml"),
-        "[package]\nname = \"pkg\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n\n[dependencies]\nhelper = { path = \"helper\" }\n",
+        "[package]\nname = \"pkg\"\nedition = \"3.0.6\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n\n[dependencies]\nhelper = { path = \"helper\" }\n",
     )
     .unwrap();
     std::fs::write(
@@ -221,12 +221,12 @@ fn the_multi_file_half_is_blocked_loudly() {
     let text = stdout(&o);
     assert_eq!(o.status.code(), Some(1), "{text}");
     assert!(text.contains("D-06"), "{text}");
-    assert!(text.contains("[dependencies]"), "{text}");
+    assert!(text.contains("MODULE_FILE"), "{text}");
 
     // A manifest *without* dependencies still cannot follow `mod helper;`.
     std::fs::write(
         dir.join("lat.toml"),
-        "[package]\nname = \"pkg\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n",
+        "[package]\nname = \"pkg\"\nedition = \"3.0.6\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n",
     )
     .unwrap();
     let o = lat(&["check", manifest.to_str().unwrap()]);

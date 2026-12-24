@@ -11,7 +11,7 @@ mod args;
 mod pipeline;
 mod settings;
 
-use args::{usage_error, Args, HELP};
+use args::{usage_error, Args};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_expand::gates::CrateShape;
 use lattice_lir::erase::{erase_program, EraseOptions};
@@ -27,6 +27,8 @@ use pipeline::{analyze_file, tool_diagnostic, Options};
 const OK: i32 = 0;
 const REJECTED: i32 = 1;
 const USAGE: i32 = 2;
+/// Command not available in this build (§15.2 exit 3).
+const UNAVAILABLE: i32 = 3;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -41,9 +43,14 @@ fn run(argv: &[String]) -> i32 {
             return USAGE;
         }
     };
+    // §15.2: `lat --help --json` prints the machine inventory and exits 0.
+    if args.flag("help") && args.flag("json") && args.command.is_empty() {
+        println!("{}", Args::inventory_json().compact());
+        return OK;
+    }
     if args.command.is_empty() || args.command == "help" || args.flag("help") {
-        print!("{HELP}");
-        return if args.command.is_empty() { USAGE } else { OK };
+        print!("{}", Args::help_text());
+        return if args.command.is_empty() && !args.flag("help") { USAGE } else { OK };
     }
     if let Err(e) = args.validate() {
         eprintln!("{e}");
@@ -64,10 +71,22 @@ fn run(argv: &[String]) -> i32 {
             println!("lat {}", env!("CARGO_PKG_VERSION"));
             Ok(OK)
         }
+        // §15.2 commands whose implementation has not landed yet. They are
+        // named explicitly (exit 3 = unavailable) rather than treated as typos.
+        "mod" | "replay" | "verify-bundle" | "conformance" | "hash" | "mcp" | "lsp" | "init" => {
+            Err(format!(
+                "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
+                args.command
+            ))
+        }
         other => Err(usage_error(&format!("unknown command `{other}`"))),
     };
     match result {
         Ok(code) => code,
+        Err(msg) if msg.contains("not implemented in this build") => {
+            eprintln!("{msg}");
+            UNAVAILABLE
+        }
         Err(msg) => {
             eprintln!("{msg}");
             USAGE
@@ -536,7 +555,7 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
     }
     if args.flag("lir") {
         // The middle layer, made observable: Core → LIR is where ghost erasure
-        // can drop a value the backend still needs (D-28). `view --ssmf` shows
+        // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
         // layer in between except `LAT_DUMP_ERASE` on stderr.
         let (lir, _report) = erase_program(&a.core, &EraseOptions::default());
@@ -558,7 +577,7 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
         }
         return Ok(OK);
     }
-    if args.flag("ssmf") || args.flag("skel") {
+    if args.flag("skel") {
         print!("{}", ssmf_view(&a.core));
         return Ok(OK);
     }
@@ -702,6 +721,15 @@ fn cmd_doc(args: &Args) -> Result<i32, String> {
 
 fn cmd_format(args: &Args) -> Result<i32, String> {
     let path = input(args)?.to_string();
+    if args.flag("ssmf") {
+        // §15.2: `--ssmf` is a `format` flag; it prints the SSMF (Core) view.
+        let a = load(args)?;
+        if a.failed() {
+            return Ok(report(&a, args.flag("json"), args.flag("first")));
+        }
+        print!("{}", ssmf_view(&a.core));
+        return Ok(OK);
+    }
     let src =
         std::fs::read_to_string(&path).map_err(|e| format!("lat: cannot read `{path}`: {e}"))?;
     let formatted = format::format_source(&src);
@@ -752,6 +780,16 @@ fn cmd_audit(args: &Args) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_json_is_the_inventory_and_exits_zero() {
+        assert_eq!(run(&argv("--help --json")), OK);
+    }
+
+    #[test]
+    fn unimplemented_sec_15_2_commands_exit_three() {
+        assert_eq!(run(&argv("hash x.lat")), 3);
+    }
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(|x| x.to_string()).collect()

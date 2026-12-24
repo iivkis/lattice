@@ -67,7 +67,7 @@ fn pick(x: u64) -> u64
 fn the_manifest_is_found_upwards_from_the_program() {
     let dir = project(
         "upwards",
-        Some("[package]\nname = \"demo\"\nkind = \"lib\"\n\n[quality]\nprofile = \"standard\"\n"),
+        Some("[package]\nname = \"demo\"\nedition = \"3.0.6\"\nkind = \"lib\"\n\n[quality]\nprofile = \"standard\"\n"),
         LIB_PROGRAM,
     );
     let o = check(&dir.join("src/main.lat"));
@@ -93,7 +93,7 @@ fn the_manifest_is_found_upwards_from_the_program() {
 fn a_manifest_argument_names_its_entry() {
     let dir = project(
         "entry",
-        Some("[package]\nname = \"demo\"\nentry = \"src/main.lat\"\n"),
+        Some("[package]\nname = \"demo\"\nedition = \"3.0.6\"\nentry = \"src/main.lat\"\n"),
         LIB_PROGRAM,
     );
     let o = check(&dir.join("lat.toml"));
@@ -125,7 +125,7 @@ fn without_a_manifest_the_spec_defaults_apply() {
 fn profile_off_is_rejected_by_the_parser() {
     let dir = project(
         "profile-off",
-        Some("[package]\nname = \"d\"\n\n[quality]\nprofile = \"off\"\n"),
+        Some("[package]\nname = \"d\"\nedition = \"3.0.6\"\n\n[quality]\nprofile = \"off\"\n"),
         LIB_PROGRAM,
     );
     let o = check(&dir.join("src/main.lat"));
@@ -167,7 +167,7 @@ pub fn sum_to(n: u64) -> u64
 /// into `E4002/SOLVER_BUDGET` — and the same input gives the same verdict twice.
 #[test]
 fn budget_steps_is_a_deterministic_step_budget() {
-    let tight = project("budget-tight", Some("[solver]\nbudget_steps = 1\n"), FOLD);
+    let tight = project("budget-tight", Some("[package]\nname = \"tight\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 1\n"), FOLD);
     let o = check(&tight.join("src/main.lat"));
     let first = stdout(&o);
     assert_eq!(o.status.code(), Some(1), "{first}");
@@ -178,7 +178,7 @@ fn budget_steps_is_a_deterministic_step_budget() {
 
     let roomy = project(
         "budget-roomy",
-        Some("[solver]\nbudget_steps = 20000\n"),
+        Some("[package]\nname = \"roomy\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 20000\n"),
         FOLD,
     );
     let o = check(&roomy.join("src/main.lat"));
@@ -212,7 +212,7 @@ fn run_rejects_a_flag_it_does_not_implement() {
 /// rejected with `E8002` and prints no result, while `--caps sql` executes.
 #[test]
 fn capabilities_allowed_bounds_the_runtime_grant() {
-    let manifest = "[package]\nname = \"c\"\n\n[capabilities]\nallowed = [\"sql\"]\n";
+    let manifest = "[package]\nname = \"c\"\nedition = \"3.0.6\"\n\n[capabilities]\nallowed = [\"sql\"]\n";
     let program = r#"
 pub fn use_sql(cap: &Cap[sql], x: u64) -> u64
   eff(sql) cost(time <= 4, work <= 4, mem = 0)
@@ -255,9 +255,9 @@ pub fn seven() -> u64
 fn a_broken_manifest_is_a_diagnostic_not_a_panic() {
     for (tag, body) in [
         ("garbage", "this is not toml\n"),
-        ("zero-budget", "[solver]\nbudget_steps = 0\n"),
+        ("zero-budget", "[package]\nname = \"z\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 0\n"),
         ("bad-executor", "[runtime]\nexecutor = \"threads\"\n"),
-        ("bad-kind", "[package]\nkind = \"library\"\n"),
+        ("bad-kind", "[package]\nname = \"bad\"\nedition = \"3.0.6\"\nkind = \"library\"\n"),
     ] {
         let dir = project(tag, Some(body), LIB_PROGRAM);
         let o = check(&dir.join("src/main.lat"));

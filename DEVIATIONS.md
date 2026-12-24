@@ -644,3 +644,58 @@ ret i64 %v1
 отбрасывается), метаданные определяются, а сам вызов покрыт unit-тестами
 `the_main_shim_matches_the_entry_signature_and_defines_its_metadata` и
 `a_void_entry_is_still_called_as_void`.
+
+## D-33 — спецификация v3.0.6: расхождения реализации и открытые пункты — **частично сделано**
+
+Ревизия v3.0.6 (2030 строк) заменяет 3.0.5…2.3.7. Ниже — что сделано в этой
+итерации и что остаётся. Ничего не помечено «готово», если тест на это не
+проверяет.
+
+**Сделано (зелёно: `cargo test --workspace --all-targets --no-fail-fast`, 36 бинарников):**
+- §15.1 таксономия: `ErrorCode` = 57 кодов (+`E1006 PACKAGE`, `E2008 DERIVE`,
+  `E4008 COST_UNDERIVABLE`, `E7013 TRAP_SITE`, `E8004 LOCK`, `E8005 VENDOR`,
+  `E8006 FETCH`); `pipeline::error_code` их отображает.
+- §15.2 CLI: `args.rs` — 16 команд, 5 непересекающихся категорий (3+1+5+6+1),
+  одна таблица `COMMANDS` для `--help`, `--help --json` и `validate()`;
+  `--json` только у `check/test/conformance/audit-repo/mod`; `view` без
+  `--ssmf` (он теперь у `format`); `lat --help --json` → инвентарь, exit 0.
+- §15.2 exit codes: команды, которых нет в этой сборке (`init`, `mod`,
+  `verify-bundle`, `replay`, `conformance`, `hash`, `mcp`, `lsp`), явно
+  отвечают `not implemented in this build`, exit 3 (не «неизвестная команда»).
+- §1.3 манифест/лок: обязательны `[package] name` и `edition`; `edition` ∈
+  {3.0…3.0.6}; `role="std"` запрещён; `lat.lock` (`format=1`, `[requirements]`,
+  `[[modules]]`); `DOMAIN_PKG_TREE`/`DOMAIN_LOCK_REQ`; `pkg_tree_hash`
+  (симлинк → `E1006/PACKAGE_SYMLINK`); `check_lock` даёт `E8004/LOCK_STALE`,
+  `E8005/VENDOR_MISMATCH` (`vendor/modules.txt`).
+- §16: сьюты 15/31 обновлены под v3.0.6 (`cli_inventory.rs`, `suite31.rs`,
+  `manifest.rs`); suite 33 (`lat mod` offline) — **не сделано**.
+- Appendix I / §7.x: `docs/constants.md` + проверка `domain-constants` в
+  `audit-repo`; `diagnostic-reachability` учитывает 11 names-only кодов.
+
+**Не сделано (расхождения, которые остаются):**
+1. **`lat mod` (§1.3, 14 подкоманд, MVS, pseudo-версии, fetch, vendor)** —
+   отсутствует; команда отвечает exit 3. Коды `E8005`/`E8006`/`E1006/PACKAGE` в
+   `NAMES_ONLY`. Suite 33 не написан.
+2. **`verify-bundle`, `replay`, `hash`, `conformance --op-matrix all`, `mcp`,
+   `lsp`** — не реализованы (exit 3). API для них уже есть в крейтах
+   (`lattice_vm::container`, `lattice_runtime::replay`, `lattice_lir::LirProgram::hash`,
+   `lattice_tool::mask`, `lattice_llvm::toolchain`) — следующий шаг.
+3. **`mod foo;` (§3.3)** — внешние модули не загружаются (D-06 сохраняется):
+   `E1002/MODULE_FILE`. Тест `suite31::the_multi_file_half_is_blocked_loudly`
+   фиксирует это поведение явно.
+4. **`build --target lbc`** — §15.1 перечисляет `lbc`; в `target_of` не
+   принимается (exit 2).
+5. **Реализационные флаги сверх §15.2** (`run --arg`, `build --quiet`,
+   `format --check/--write`, `audit-repo --root`, `doc --json`, `format --json`)
+   принимаются `validate()` через `EXTRA_FLAGS`, хотя §15.2 требует «ровно те
+   флаги, что в строке команды». Сохранены, чтобы не сломать существующие
+   пути; подлежат удалению, после чего `audit-repo` сможет требовать точного
+   соответствия.
+6. **Остальные разделы v3.0.6** (§3.3 `while`/`TRAP_OP`/raw strings, §12
+   derive/`format!`/`scope`/for-in/`?`, §14.10a/§14.11/§14.12, Appendix I-1…I-3,
+   §11.1 L1–L6) — не сверены по коду в этой итерации; перечень в
+   `docs/constants.md` и `ErrorCode::ALL` — только таксономия и константы.
+7. Прочие документы (`README.md`, `PLAN.md`, `STATUS.md`, `REVIEW.md`,
+   `docs/cli-inventory.md`) ещё описывают v3.0.1 (15 команд, 32 сьюты).
+8. `cargo` в этой среде ставится из PyPI (`rustc-bin`), `RUSTFLAGS` с
+   `-fuse-ld=bfd` — среда, а не спецификация.

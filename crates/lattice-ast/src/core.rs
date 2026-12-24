@@ -1102,11 +1102,19 @@ pub const PREDICATES: &[&str] = &[
     "Copy", "Pod", "Send", "Sync", "Public", "CAbi", "Zeroize", "Diff",
 ];
 
-/// The `#H`/wire/signature domain constants (§2.4).
+/// The `#H`/wire/signature/package domain constants (§2.4, §1.3.7).
 pub const DOMAIN_CANON: &[u8] = b"LATTICE_V3_CANON";
 pub const DOMAIN_WIRE: &[u8] = b"LATTICE_WIRE_V3";
 pub const DOMAIN_SIG: &[u8] = b"LATTICE_LATB_SIG_V3";
+pub const DOMAIN_PKG_TREE: &[u8] = b"LATTICE_PKG_TREE_V3";
+pub const DOMAIN_LOCK_REQ: &[u8] = b"LATTICE_LOCK_REQ_V3";
 pub const FORMAT_VERSION: u32 = 3;
+pub const LOCK_FORMAT: u32 = 1;
+
+/// Editions accepted by a 3.0.6 toolchain (§1.2 normative defaults).
+pub const SUPPORTED_EDITIONS: &[&str] = &[
+    "3.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4", "3.0.5", "3.0.6",
+];
 
 /// Punctuation helper used by the SSAF view.
 pub fn delimiter_close(p: Punct) -> Punct {

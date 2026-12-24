@@ -167,10 +167,12 @@ fn the_categories_are_a_partition() {
     }
 }
 
-/// Commands the document lists as absent: exit 2, and the message names the
-/// command so a script can tell "unknown" from "rejected program".
+/// Commands the v3.0.6 inventory lists but this build does not implement yet:
+/// they exit 3 ("fetch/backend unavailable" / not available here, §15.2) with a
+/// message that names the command, so a script can tell "absent" from "rejected
+/// program" (exit 1) and from "bad arguments" (exit 2).
 #[test]
-fn absent_commands_are_usage_errors() {
+fn absent_commands_are_unavailable() {
     let p = file("absent.lat", PROGRAM);
     let p = p.to_str().unwrap();
     for line in [
@@ -181,14 +183,16 @@ fn absent_commands_are_usage_errors() {
         vec!["lsp"],
         vec!["replay", p, "/tmp/x.latr"],
         vec!["hash", p],
+        vec!["mod", "tidy"],
     ] {
         let o = lat(&line);
-        assert_eq!(o.status.code(), Some(2), "{line:?} is not absent: {o:?}");
+        assert_eq!(o.status.code(), Some(3), "{line:?} is not absent: {o:?}");
     }
 }
 
-/// Flags the document lists as absent are rejected even when the command
-/// exists — accepting and ignoring them is the failure mode, not the fix.
+/// Flags the v3.0.6 table does not list for a command are rejected with exit 2
+/// even when the command exists: accepting and ignoring them is the failure
+/// mode, not the fix.
 #[test]
 fn absent_flags_are_usage_errors() {
     let p = file("flags.lat", PROGRAM);
@@ -196,60 +200,13 @@ fn absent_flags_are_usage_errors() {
     let out = std::env::temp_dir().join("lat-inventory-out.ll");
     let out = out.to_str().unwrap();
     for line in [
-        vec![
-            "run",
-            p,
-            "--entry",
-            "add",
-            "--arg",
-            "1",
-            "--arg",
-            "2",
-            "--fp-mode",
-            "strict",
-        ],
-        vec![
-            "run",
-            p,
-            "--entry",
-            "add",
-            "--arg",
-            "1",
-            "--arg",
-            "2",
-            "--trusted-pubkey",
-            "00",
-        ],
-        vec![
-            "run", p, "--entry", "add", "--arg", "1", "--arg", "2", "--json",
-        ],
-        vec!["build", p, "--target", "lbc", "-o", out],
-        vec![
-            "build",
-            p,
-            "--target",
-            "c-lib",
-            "-o",
-            out,
-            "--emit-header",
-            out,
-        ],
-        vec![
-            "build",
-            p,
-            "--target",
-            "c-lib",
-            "-o",
-            out,
-            "--sign-key",
-            "00",
-        ],
-        vec!["test", p, "--caps", "sql"],
-        vec!["audit-repo", "--std-dir", "std/"],
-        vec!["audit-repo", "--runtime-dir", "crates/lattice-runtime"],
-        vec!["format", p, "--surface"],
-        vec!["format", p, "--ssmf"],
-        vec!["mcp", "--mask", p],
+        vec!["run", p, "--json"],
+        vec!["run", p, "--allow-retracted"],
+        vec!["check", p, "--lib"],
+        vec!["view", p, "--ssmf"],
+        vec!["view", p, "--json"],
+        vec!["verify-bundle", "--json", "/tmp/x.latb"],
+        vec!["mod", "add", "x", "--caps", "sql"],
     ] {
         let o = lat(&line);
         assert_eq!(o.status.code(), Some(2), "{line:?} is not absent: {o:?}");
