@@ -2814,6 +2814,22 @@ fn float_name(bits: u32) -> &'static str {
     }
 }
 
+/// The element type of an indexable type, looking through `own` and `&`.
+/// Indexing reads *through* a borrow and does not consume an `own` array
+/// (§4.3), so neither wrapper changes what one element is.
+fn elem_of(ty: &Type) -> Option<Type> {
+    match &ty.kind {
+        TypeKind::Own(inner) => elem_of(inner),
+        TypeKind::Borrow { inner, .. } => elem_of(inner),
+        TypeKind::Slice(inner) => Some((**inner).clone()),
+        TypeKind::Path { args, .. } => args.iter().find_map(|a| match a {
+            TypeArg::Type(t) => Some(t.clone()),
+            _ => None,
+        }),
+        _ => None,
+    }
+}
+
 fn path_type(name: &str, span: Span) -> Type {
     Type::new(
         TypeKind::Path {
@@ -3054,17 +3070,14 @@ impl<'a> Lowerer<'a> {
         let base = self.materialise(&r);
         let idx = self.lower_expr(index)?;
         let idx_op = self.materialise(&idx);
-        let elem_ty = ty_arg.clone().unwrap_or_else(|| match &r.ty.kind {
-            TypeKind::Path { args, .. } => args
-                .first()
-                .and_then(|a| match a {
-                    TypeArg::Type(t) => Some(t.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| path_type("u8", span)),
-            TypeKind::Slice(inner) => (**inner).clone(),
-            _ => path_type("u8", span),
-        });
+        // The element type comes from the *array*, seen through `own` and `&`:
+        // `arr[i]` on an `own Arr[u64, 2]` used to fall through to `u8`, which
+        // made the backend load one byte per element and mismatch the result
+        // type (D-29). Indexing never looks at the wrapper, only at the shape.
+        let elem_ty = ty_arg
+            .clone()
+            .or_else(|| elem_of(&r.ty))
+            .unwrap_or_else(|| path_type("u8", span));
         // Length: from `Arr[T, n]` when known, else the `.len()` ghost variable.
         let (len_lin, len_name) = match bound_of(&r.ty) {
             Some(n) => (n.clone(), format!("#len({})", expr_text(recv))),

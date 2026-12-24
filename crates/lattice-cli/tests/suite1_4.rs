@@ -141,7 +141,7 @@ fn an_unconsumed_own_binding_is_not_diagnosed_yet() {
 /// vanish from the signature — so the claim today is "no guard is emitted", not
 /// "the guarded program runs".
 #[test]
-fn the_swap_emits_no_bounds_guard_and_the_ir_is_not_yet_valid() {
+fn the_swap_emits_no_bounds_guard_and_its_indices_are_parameters() {
     let dir = corpus().join("suite1_4");
     let p = dir.join("swap.lat");
     let out = std::env::temp_dir().join(format!("lat-suite14-swap-{}.ll", std::process::id()));
@@ -179,15 +179,31 @@ fn the_swap_emits_no_bounds_guard_and_the_ir_is_not_yet_valid() {
         "a trap reached the IR:\n{body}"
     );
 
-    // D-28: the same IR is invalid — the signature has one parameter where the
-    // source has three (`own Arr`, `Fin`, `Fin`), and the value that indexes the
-    // array is that pointer, not an index.
-    let one_param = body.contains("define ptr @lat_safe_swap(ptr %v0)");
-    let pointer_is_the_index = body.contains("mul i64 %v0, 8");
-    let has_index_param_bug = one_param && pointer_is_the_index;
+    // D-28, the erase half: the source has three parameters (`own Arr[u64,2]`,
+    // `Fin[2]`, `Fin[2]`), and the signature now has three — the two `Fin`s
+    // survive as `i64` because they are used as indices (§4.1). The stride is
+    // the element size and the index registers are the `Fin` parameters, not
+    // the array's own base pointer.
     assert!(
-        has_index_param_bug,
-        "D-28 looks fixed: the swap IR now names its index values. \
-         Update corpus/suite1_4/README.md and remove this half.\n{body}"
+        body.contains("define ptr @lat_safe_swap(ptr %v0, i64 %v1, i64 %v2)"),
+        "D-28's erasure half regressed — the `Fin` parameters are gone again:\n{body}"
+    );
+    assert!(
+        body.contains("mul i64 %v1, 8") && body.contains("mul i64 %v2, 8"),
+        "both indices scale by the element size:\n{body}"
+    );
+    assert!(
+        !body.contains("mul i64 %v0, 8"),
+        "the array's base pointer is being used as an index (D-28):\n{body}"
+    );
+
+    // The module is still not valid, and this test says so instead of pretending
+    // otherwise: `arr.set` reaches the backend as a call whose aggregate
+    // argument is typed `i64` while the value is a `ptr`, and whose result is
+    // `i64` while the function returns `ptr`. LIR calls carry no types (D-30).
+    assert!(
+        body.contains("@lat_Arr__set(i64 %v0"),
+        "D-30 may be fixed: check whether `lat build --target llvm` now succeeds \
+         for corpus/suite1_4/swap.lat and update corpus/suite1_4/README.md.\n{body}"
     );
 }

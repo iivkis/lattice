@@ -36,14 +36,15 @@ backend, clang actually runs). "Class" is the defect family, not the symptom.
 
 **check-only: 3 of 10** (14.1, 14.4, 14.10). **build: 0 of 10** — the three that
 pass the checker fail in codegen: 14.1 emits a `br i1 %v0` whose condition is a
-pointer (D-28), 14.4 and 14.10 emit `add ptr 0, 0` (a constant typed as a
-pointer — 14.4 has no Core for a `chor fn`, D-09; 14.10's is the same codegen
-family, not yet recorded separately). "3/10" without the word *check* would
-claim the backend half.
+pointer (D-28 was the index; the base pointer as index is fixed, and 14.1 now
+fails on D-29 — LIR calls pass an aggregate as `i64`), 14.4 and 14.10 emit
+`add ptr 0, 0` (a constant typed as a pointer — 14.4 has no Core for a `chor fn`,
+D-09; 14.10's is the same codegen family, not yet recorded separately). "3/10"
+without the word *check* would claim the backend half.
 
 | § | `check` | `build` | First diagnostic | Class | Isolated by | Status |
 |---|---|---|---|---|---|---|
-| 14.1 | clean | **`E5005` clang** | — | codegen: array argument used as index, `Fin` params dropped — **D-28** | `corpus/suite1_4/swap.lat` | check closed; build open (D-28) |
+| 14.1 | clean | **`E5005` clang** | — | D-28 fixed (the `Fin` params survive, the index is a parameter); what remains is D-29: `arr.set` reaches the backend as `call i64 @lat_Arr__set(i64 %v0, …)` with `%v0` a `ptr` | `corpus/suite1_4/swap.lat`, `corpus/d28/` | check closed; build open (D-29) |
 | 14.2 | `E2002` | (check) | loop invariant holds at entry | checker gap: `a.len()` has no axiom; `mid` has no bounds | `arr_len_axiom`, `mid_bounds` | open |
 | 14.3 | `E3001` | (check) | `mask` is used after it was consumed | compiler bug: an unknown (builtin) callee's result is typed by the callee's name — D-18 closed *declared* signatures, not builtins | `unknown_callee_type` | open (D-21) |
 | 14.4 | clean | **`E5005` clang** | — | D-22 fixed at source level; the `chor fn` still produces no Core projection, so the IR contains `add ptr 0, 0` — **D-09** | `effect_without_cap` | check closed; build open (D-09) |

@@ -147,6 +147,65 @@ fn float_ty(f: FloatTy) -> LirTy {
     }
 }
 
+/// The LIR type of a Core type *key* (`Op::Read { ty }` carries
+/// `type_key(&elem_ty)`, a string, not a `Type`).
+///
+/// A primitive key is a machine scalar: `u64` must be `i64` in the IR, because
+/// `load ptr` for a `u64` element is not merely ugly — clang rejects the module
+/// (`ret i64 %v` where `%v` is `ptr`). Keys that are not primitives (aggregates,
+/// `own`/`&` forms) keep the 8-byte opaque slot they had, which the backend
+/// passes as `ptr`.
+fn elem_lir_ty(key: &str) -> LirTy {
+    const PRIMS: &[&str] = &[
+        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "bf16",
+        "f32", "f64", "bool",
+    ];
+    if PRIMS.contains(&key) {
+        ty_name(key)
+    } else {
+        LirTy::Struct {
+            name: key.to_string(),
+            size: 8,
+            align: 8,
+        }
+    }
+}
+
+/// The runtime representation of a type that erases *unless a value is used*:
+/// §4.1 gives `Fin[n]` and `Nat` a `u64` representation, and §11.1 erases them
+/// only when nothing observes the value. `None` here means "no runtime
+/// representation at all", which is the case for capabilities, proofs and
+/// regions — those never survive, whatever they are used in.
+fn runtime_ty(ty: &Type) -> Option<LirTy> {
+    match &ty.kind {
+        TypeKind::Path { path, .. } => {
+            let name = path.segments.last()?.name.as_str();
+            match name {
+                "Fin" | "Nat" => Some(LirTy::int(64, false)),
+                _ => None,
+            }
+        }
+        TypeKind::Own(inner) => runtime_ty(inner),
+        _ => None,
+    }
+}
+
+/// Ops whose instruction (and therefore whose result value) does not exist in
+/// LIR. Their operands are proof- or placement-level uses, so they do not make
+/// an otherwise-ghost value runtime-observable.
+fn vanishes(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Ghost { .. }
+            | Op::Assert { .. }
+            | Op::CapCheck { .. }
+            | Op::Unreachable
+            | Op::Send { .. }
+            | Op::SendTag { .. }
+            | Op::FoldDone
+    )
+}
+
 /// The LIR type of a Core type, or `None` when it is erased.
 pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     if is_erased_type(ty) {
@@ -261,6 +320,7 @@ struct Ctx {
     map: BTreeMap<ValueId, Option<u32>>,
     next: u32,
     dropped_ghost: usize,
+    dropped_indices: usize,
     dropped_tokens: usize,
     token_ops: usize,
     runtime: usize,
@@ -288,6 +348,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         map: BTreeMap::new(),
         next: 0,
         dropped_ghost: 0,
+        dropped_indices: 0,
         dropped_tokens: 0,
         token_ops: 0,
         runtime: 0,
@@ -406,6 +467,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     report.dropped_ghost_ops += ctx.dropped_ghost;
     report.dropped_token_params += ctx.dropped_tokens;
     report.dropped_token_ops += ctx.token_ops;
+    report.dropped_indices += ctx.dropped_indices;
     report.runtime_primitives += ctx.runtime;
     report.promoted_arrays += ctx.promoted;
     report.zeroized += ctx.zeroized;
@@ -436,6 +498,11 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
 fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut Vec<(u32, LirTy)>) {
     let mut defined: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
     let mut used: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
+    // Uses that survive erasure. A `Fin`/`Nat` value used only by a proof, a
+    // capability check or a `Ghost` note is not observable at runtime and still
+    // erases; used as an *index* — which is what `Fin` exists for — it is a
+    // `u64` in LIR (§4.1). D-28 was the missing half of that rule.
+    let mut runtime_used: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
     for r in &core.regions {
         for (v, _) in &r.params {
             defined.insert(*v);
@@ -446,6 +513,9 @@ fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut 
             }
             for v in &ins.operands {
                 used.insert(*v);
+                if !vanishes(&ins.op) {
+                    runtime_used.insert(*v);
+                }
             }
         }
         match &r.term {
@@ -486,7 +556,17 @@ fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut 
             spare += 1;
             v
         });
-        match lir_ty(&p.ty, &opts.layout) {
+        // Erasure is occurrence-based for the types that *have* a runtime
+        // representation: `lir_ty` says "erased", but if the value is used by
+        // an instruction that survives, the parameter stays, typed as §4.1
+        // says. Erasing it here used to drop the operand of every `arr[i]`
+        // instead, and the backend then indexed the array by its own pointer.
+        let kept = match lir_ty(&p.ty, &opts.layout) {
+            Some(t) => Some(t),
+            None if runtime_used.contains(&src) => runtime_ty(&p.ty),
+            None => None,
+        };
+        match kept {
             Some(t) => {
                 params.push((next, t));
                 ctx.map.insert(src, Some(next));
@@ -499,6 +579,27 @@ fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut 
         }
     }
     ctx.next = next;
+}
+
+/// The index operand of a `Read`/`Write`.
+///
+/// A one-operand access (`PtrLoad`, `*p`) has no index and uses 0. A
+/// *two*-operand access must resolve its index: substituting 0 there is how an
+/// erased `Fin` turned into "index the array by its own base pointer", which the
+/// backend faithfully emitted as `mul i64 %v0, 8` with `%v0` a `ptr`. A missing
+/// index is counted and the access is dropped, so the failure is visible in
+/// `EraseReport::dropped_indices` instead of in the IR.
+fn index_of(ctx: &mut Ctx, ins: &CoreInstr) -> Option<u32> {
+    if ins.operands.len() < 2 {
+        return Some(0);
+    }
+    match ctx.map.get(&ins.operands[1]).copied().flatten() {
+        Some(v) => Some(v),
+        None => {
+            ctx.dropped_indices += 1;
+            None
+        }
+    }
 }
 
 fn translate(
@@ -781,25 +882,21 @@ fn translate(
         Read { ty } | PtrLoad { ty } | VolatileLoad { ty } => (
             LirInstr::Load {
                 ptr: a(ctx, 0)?,
-                index: a(ctx, 1).unwrap_or(0),
-                ty: LirTy::Struct {
-                    name: ty.clone(),
-                    size: 8,
-                    align: 8,
-                },
+                index: index_of(ctx, ins)?,
+                ty: elem_lir_ty(ty),
             },
             true,
         ),
         Write { ty } | PtrStore { ty } | VolatileStore { ty } => (
             LirInstr::Store {
                 ptr: a(ctx, 0)?,
-                index: a(ctx, 1).unwrap_or(0),
-                value: a(ctx, 2).or_else(|| a(ctx, 1)).unwrap_or(0),
-                ty: LirTy::Struct {
-                    name: ty.clone(),
-                    size: 8,
-                    align: 8,
+                index: index_of(ctx, ins)?,
+                value: if ins.operands.len() >= 3 {
+                    a(ctx, 2)?
+                } else {
+                    a(ctx, 1)?
                 },
+                ty: elem_lir_ty(ty),
             },
             false,
         ),

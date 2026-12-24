@@ -1,0 +1,6 @@
+// D-28 case 4: `len()` of a constant array is a compile-time constant.
+pub fn len4(a: &Arr[u64, 4]) -> u64
+  eff() cost(work <= 4)
+{
+  a.len()
+}
