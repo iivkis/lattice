@@ -4,9 +4,10 @@
 for two documented normalisations. `corpus/min/` holds one minimal reproduction
 per *distinct cause*, so a row in the table below can be re-checked in isolation.
 
-The number that matters is not "how many of the ten pass" — it is **how many
-causes are still unexplained**. Every row is classified, so the count of open
-defects is a measurement and not a score.
+**Status: the harness is ready; the corpus is not green.** The number that
+matters is not "how many of the ten pass" — it is **how many causes are still
+unexplained**, and those are listed by name at the end of this file. Every row is
+classified, so the count of open defects is a measurement and not a score.
 
 ```bash
 lat check corpus/spec/14.2_bin_search.lat      # first diagnostic, one line
@@ -35,19 +36,30 @@ family, not the symptom.
 |---|---|---|---|---|
 | 14.1 | — (clean) | fixture defect: no root | `corpus/spec/14.1` | **closed** |
 | 14.2 | `E2002` loop invariant holds at entry | checker gap: `a.len()` has no axiom; `mid` has no bounds | `arr_len_axiom`, `mid_bounds` | open |
-| 14.3 | `E3001` `mask` is used after it was consumed | compiler bug: an unknown callee's result is typed by the callee's name | `unknown_callee_type` | open |
-| 14.4 | `E3005` effect `net` has no reachable `&Cap` | **errata E-01**: the example declares `eff(net)` and no `&Cap[net]` | `effect_without_cap` | blocked on spec |
+| 14.3 | `E3001` `mask` is used after it was consumed | compiler bug: an unknown (builtin) callee's result is typed by the callee's name — D-18 closed *declared* signatures, not builtins | `unknown_callee_type` | open (D-21) |
+| 14.4 | `E3005` effect `net` has no reachable `&Cap` | **checker defect D-22**: §9 discharges `eff(net)` by EPP injection; `EffectCert` has no injected-cap notion | `effect_without_cap` (the rule), `14.9` (state) | open |
 | 14.5 | `E3001` `bearer` is used after it was consumed | checker gap: a `return` path consumes for the fall-through path too | `divergent_free` | open |
 | 14.6 | `E2002` slice bounds within the array | compiler bug: the goal names `#v<id>`, not the source `hi` | `slice_bounds_goal` | open |
-| 14.7 | `E3001` `st` is used after it was consumed | compiler bug (same family as 14.3): builtin method result typed by name | `unknown_callee_type` | open |
+| 14.7 | `E3001` `st` is used after it was consumed | same as 14.3: `mmio.read[u32]` has no declared signature to resolve | `unknown_callee_type` | open (D-21) |
 | 14.8 | `E3001` `dto` is used after it was consumed | checker gap (same as 14.5) | `divergent_free` | open |
-| 14.9 | `E3005` effect `net` has no reachable `&Cap` | **errata E-02** (no capability at all) **and** checker gap (`&Cap` in `state` is not a capability) | `cap_in_stream_state` | blocked on spec + open |
-| 14.10 | — (clean) | compiler bug: call results typed by callee name (fixed) | `copy_let_bound`, `copy_tuple_bound` | **closed** |
+| 14.9 | `E3005` effect `net` has no reachable `&Cap` | **(a) implementation defect D-21**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4 — confirmed by experiment; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | (a) open, (b) blocked on spec |
+| 14.10 | — (**check-pass on the fixture**) | compiler bug: call results typed by callee name (fixed) | `copy_let_bound`, `copy_tuple_bound` | **closed for `lat check`** |
 
-Closed: 2. Open with a named cause: 8 — four compiler bugs/checker gaps in the
-front end (14.3/14.7 one cause, 14.6 another), two checker gaps in ownership
-(14.5/14.8 one cause), two in the ghost model (14.2), one capability reachability
-gap (14.9), and two rows that cannot be honest until the spec is amended.
+Two programs check cleanly (14.1, 14.10); eight do not, for **seven named
+causes** — five of which account for more than one row:
+
+| # | Cause | Where | Rows |
+|---|---|---|---|
+| 1 | D-19a `a.len()` has no axiom tying it to `n` | ghost model | 14.2, 14.6 |
+| 2 | D-19b the slice goal names `#v<id>`, not the source `hi` | ghost model / goal naming | 14.6 |
+| 3 | D-19c `mid(lo,hi)` has no bounds lemma (§6.3 `mid_half`) | ghost model | 14.2 |
+| 4 | D-20 ownership is not divergence-sensitive | ownership | 14.5, 14.8 |
+| 5 | D-21a no signature table for builtin operations | front end | 14.3, 14.7 |
+| 6 | D-21b `&Cap` in `stream fn state(…)` is not a capability | effects (§4.4) | 14.9(a) |
+| 7 | D-22 EPP injection of `net` at chor level is not implemented | effects (§9) | 14.4 |
+
+Plus errata E-02 (§14.9(b)): no implementation change can make the spec's own
+example pass without contradicting §4.4.
 
 ## Minimal reproductions
 
@@ -64,31 +76,45 @@ Each file states its expectation in its header comment.
 | `mid_bounds.lat` | `E2002` (open) | `mid(lo,hi)` needs `lo <= mid < hi` (§6.3 `mid_half`) |
 | `unknown_callee_type.lat` | `E3001` (open) | builtin results (`read[u32]`, `vec_splat`) typed by name |
 | `cap_in_stream_state.lat` | `E3005` (open) | a `&Cap` carried in `stream fn state(…)` |
-| `effect_without_cap.lat` | `E3005` (**correct**) | the rule that makes E-01/E-02 errata |
+| `effect_without_cap.lat` | `E3005` (**correct**) | the §4.4 rule; shows E-02 is a spec contradiction, not a checker gap |
 
 ## Errata
 
-**E-01 (§14.4).** `chor fn atomic_transfer` declares `eff(sql, net)` with
-capabilities `&Cap[sql]` only. §4.4 requires every effect to be backed by a
-reachable `&Cap`, and `corpus/min/effect_without_cap.lat` shows the checker
-enforces exactly that. Proposed fix: add `net_cap@bank_a: &Cap[net]` (and, if
-the second endpoint needs it, `net_cap@bank_b: &Cap[net]`) to the parameter list.
-Verified: with the capability added the program reaches the next diagnostic only.
+**E-01 (§14.4) — withdrawn.** This was filed as an errata on the strength of
+§4.4 alone. It is not one: §9 states that "*`eff(net)` at chor level is
+discharged by EPP injection; other caps are per-node parameters*", so a
+`chor fn` needs no `&Cap[net]` parameter. The diagnostic is raised on the
+function itself — `E3005` at `14.4_atomic_transfer.lat:9:5`, the `chor fn`
+declaration, not on a helper (the fixture has no helper bodies at all, only the
+signatures in a comment) — and `EffectCert`/`check_effect` in the TCB have no
+notion of an injected capability. That is an implementation defect, D-22.
 
 **E-02 (§14.9).** `stream fn bot_step` declares `eff(net)` and its `state(…)`
-carries no capability at all — the same contradiction as E-01, but here it
-cannot even be repaired by the user, because the implementation does not look
-for `&Cap` in `state(…)`. Proposed fix (two parts): the example adds
-`net_cap: &Cap[net]` to `state(…)`, and the checker treats state bindings as
-being in scope for capability reachability (§4.5/§4.6 make state part of the
-function's parameters).
+carries no capability at all, so §4.4's requirement has nothing to attach to.
+This one is *not* discharged by EPP injection (§9 speaks only about `chor fn`),
+which is why it stays an errata and E-01 does not. Proposed fix: the example adds
+`net_cap: &Cap[net]` to `state(…)`; the implementation-side half (state bindings
+must count as reachable, §4.4 "async/stream state") is D-21(b), and the canonical
+fixture is left as the spec wrote it until the errata is accepted.
 
 **E-03 (§14.8).** The trait method is written
 `Result<Option[Self::Id], u32>`; §3.1 spells generic arguments `[…]`
 everywhere else, and the parser rejects the angle form. Proposed fix: use
 `Result[Option[Self::Id], u32]` (the fixture's normalisation).
 
-None of the three is "fixed in the checker to make the example pass": two are
-statements about the *specification*, and the one implementation change they
-imply (`&Cap` in `state(…)`) is recorded as a checker gap with its own
-reproduction.
+Only E-02 and E-03 remain: both are statements about the *specification*. The
+implementation change E-02 implies (`&Cap` in `state(…)`) is D-21(b) with its own
+reproduction, and the canonical fixture keeps the spec's text until the errata is
+accepted — `corpus/min/cap_in_stream_state.lat` is the isolated variant, not a
+patch to §14.9.
+
+## 14.10 is a check-pass, nothing more
+
+`lat check corpus/spec/14.10_sqlite_zero_unsafe_basis.lat --json` → `[]`. That
+verdict covers the front end only: the six `bind` signatures, the two
+`#[foreign]` opaque types, the sealed `Tx` alias, and the `try`-recovery bodies.
+It says **nothing about FFI**: §7.2's header validation (`clang -fsyntax-only`
+against a real `sqlite3.h`) is not implemented and `E5003/HEADER_MISMATCH` is not
+raised by anything (D-08). The fixture has no header at all — the binds declare
+`header = "sqlite3.h"` but no preflight runs, so this is neither a stub nor a
+real header check.
