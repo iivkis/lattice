@@ -255,3 +255,152 @@ pub fn f() -> u64
         "E3001",
     );
 }
+
+/// A trait method's result is typed by its signature, not by the method's name:
+/// trait and `impl` declarations feed `TypeTable.sigs` too.
+#[test]
+fn a_trait_method_result_is_not_consumed() {
+    assert_accepted(
+        "trait_method",
+        r#"
+pub trait Counter {
+  fn total(&self) -> u64;
+}
+
+pub struct C { n: u64 }
+
+impl Counter for C {
+  fn total(&self) -> u64
+    eff() cost(time <= 2, work <= 2, mem = 0)
+  {
+    self.n
+  }
+}
+
+pub fn twice(c: &C) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let v = c.total();
+  v + v
+}
+"#,
+    );
+}
+
+/// Builtin results carry the table's type (§5 `abs`/`mid`/`min`/`max`), so they
+/// are `Copy` like any other scalar.
+#[test]
+fn a_builtin_result_is_not_consumed() {
+    assert_accepted(
+        "builtin_result",
+        r#"
+pub fn twice(a: u64, b: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let m = mid(a, b);
+  let d = m - a;
+  m + d
+}
+"#,
+    );
+}
+
+/// A pattern binds the *payload* type (`Some(v)` gives a `u64`, not an
+/// `Option[u64]`), so the payload may be read twice in its arm.
+#[test]
+fn an_option_payload_is_typed_by_the_variant() {
+    assert_accepted(
+        "option_payload",
+        r#"
+pub fn maybe(n: u64) -> Option[u64]
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  if n > 0 { Some(n) } else { None }
+}
+
+pub fn use_it(n: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  match maybe(n) {
+    Some(v) => v + v,
+    None => 0,
+  }
+}
+"#,
+    );
+}
+
+#[test]
+fn an_either_payload_is_typed_by_the_variant() {
+    assert_accepted(
+        "either_payload",
+        r#"
+pub fn pick(n: u64) -> Either[u64, u64]
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  if n > 0 { Left(n) } else { Right(n) }
+}
+
+pub fn use_it(n: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  match pick(n) {
+    Left(v) => v + v,
+    Right(e) => e + e,
+  }
+}
+"#,
+    );
+}
+
+/// Overwriting a binding is a `Copy` rebind, not a dropped obligation: only an
+/// owned value loses something when replaced (§4.2, `E3003`).
+#[test]
+fn overwriting_a_copy_binding_is_allowed() {
+    assert_accepted(
+        "copy_overwrite",
+        r#"
+pub fn g(n: u64) -> u64
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  n + 1
+}
+
+pub fn f(n: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let mut x = g(n);
+  x = g(x);
+  x + x
+}
+"#,
+    );
+}
+
+/// A struct with an owned field is not `Copy`, so reading it twice is a double
+/// consume — the `Copy` derivation is not "structs are fine".
+#[test]
+fn a_struct_with_an_owned_field_is_consumed_on_use() {
+    assert_rejected(
+        "own_field_struct",
+        r#"
+pub struct Holder { buf: own StringBuf[16], n: u64 }
+
+pub fn mk() -> own Holder
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  Holder { buf: StringBuf::new(), n: 1 }
+}
+
+pub fn f() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let h = mk();
+  let a = h.n;
+  let b = h.n;
+  a + b
+}
+"#,
+        "E3001",
+    );
+}
