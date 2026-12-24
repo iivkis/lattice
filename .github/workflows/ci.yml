@@ -60,10 +60,17 @@ jobs:
           rustc --version --verbose
           cargo --version
           cargo fmt --version
+          cargo clippy --version
 
       # ~1 s: a formatting failure should not wait for a build.
       - name: format
         run: cargo fmt --all -- --check
+
+      # Lints every target with warnings as errors (RUSTFLAGS already sets -D
+      # warnings for the build; clippy needs the same bar). Runs after `fmt` and
+      # before `test`, so a lint failure is reported before the 15 s test build.
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
       - name: test
