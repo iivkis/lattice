@@ -281,8 +281,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 let _ = writeln!(e.out, "  {v} = icmp {p} {it} %v{lhs}, %v{rhs}");
                 return;
             }
-            if op.starts_with("fcmp:") {
-                let p = match &op[5..] {
+            if let Some(rest) = op.strip_prefix("fcmp:") {
+                let p = match rest {
                     "Eq" => "oeq",
                     "Ne" => "une",
                     "Lt" => "olt",
@@ -683,6 +683,85 @@ fn emit_term(e: &mut Emitter, t: &LirTerm, rets: &[LirTy]) {
     }
 }
 
+/// The `main` wrapper a native target needs (§11.2).
+///
+/// It must match the entry function's own signature: the first version emitted
+/// `call void @f()` for every entry and attached a `!lat.entry !0` metadata node
+/// it never defined, so clang rejected every native build with "use of undefined
+/// metadata '!0'" — a path no test covered. Arguments are zero values, because a
+/// native `main` has no way to supply them; the entry's result is discarded and
+/// the process exits 0. A program that wants a real exit code takes it up with
+/// the runtime, not with the C ABI.
+fn main_shim(program: &LirProgram, symbol: &str) -> Option<String> {
+    let entry_symbol = program
+        .exports
+        .entries
+        .first()
+        .map(|x| x.symbol.clone())
+        .or_else(|| program.functions.first().map(|f| mangle(&f.name)))?;
+    let f = program
+        .functions
+        .iter()
+        .find(|f| mangle(&f.name) == entry_symbol || f.name == entry_symbol)?;
+    let ret = match f.rets.len() {
+        0 => "void".to_string(),
+        1 => ir_ty(&f.rets[0]),
+        _ => "ptr".to_string(),
+    };
+    let args: Vec<String> = f
+        .params
+        .iter()
+        .map(|(_, t)| format!("{} {}", ir_ty(t), zero_value(t)))
+        .collect();
+    let call = if ret == "void" {
+        format!("call void @{}({})", entry_symbol, args.join(", "))
+    } else {
+        format!(
+            "{} = call {} @{}({})",
+            "%lat.ret",
+            ret,
+            entry_symbol,
+            args.join(", ")
+        )
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "define i32 @{symbol}() {{");
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  {call}, !lat.entry !0");
+    let _ = writeln!(out, "  ret i32 0");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "!0 = !{{!\"lat.entry: {entry_symbol}\"}}");
+    Some(out)
+}
+
+/// The zero value of a type, for an argument the wrapper cannot know.
+fn zero_value(t: &LirTy) -> &'static str {
+    match t {
+        LirTy::Bool | LirTy::Int { .. } => "0",
+        LirTy::Float { .. } => "0.0",
+        _ => "null",
+    }
+}
+
+/// The outgoing edges of a terminator: `(target, arguments)`.
+fn edges(term: &LirTerm) -> Vec<(u32, Vec<u32>)> {
+    match term {
+        LirTerm::Br {
+            then_region,
+            then_args,
+            else_region,
+            else_args,
+            ..
+        } => vec![
+            (*then_region, then_args.clone()),
+            (*else_region, else_args.clone()),
+        ],
+        LirTerm::Jmp { target, args } => vec![(*target, args.clone())],
+        _ => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,84 +969,5 @@ mod tests {
         let ir = emit_module(&p, &opts);
         assert!(ir.contains("call void @lat_main()"), "{ir}");
         assert!(ir.contains("!0 = !{!\"lat.entry: lat_main\"}"), "{ir}");
-    }
-}
-
-/// The `main` wrapper a native target needs (§11.2).
-///
-/// It must match the entry function's own signature: the first version emitted
-/// `call void @f()` for every entry and attached a `!lat.entry !0` metadata node
-/// it never defined, so clang rejected every native build with "use of undefined
-/// metadata '!0'" — a path no test covered. Arguments are zero values, because a
-/// native `main` has no way to supply them; the entry's result is discarded and
-/// the process exits 0. A program that wants a real exit code takes it up with
-/// the runtime, not with the C ABI.
-fn main_shim(program: &LirProgram, symbol: &str) -> Option<String> {
-    let entry_symbol = program
-        .exports
-        .entries
-        .first()
-        .map(|x| x.symbol.clone())
-        .or_else(|| program.functions.first().map(|f| mangle(&f.name)))?;
-    let f = program
-        .functions
-        .iter()
-        .find(|f| mangle(&f.name) == entry_symbol || f.name == entry_symbol)?;
-    let ret = match f.rets.len() {
-        0 => "void".to_string(),
-        1 => ir_ty(&f.rets[0]),
-        _ => "ptr".to_string(),
-    };
-    let args: Vec<String> = f
-        .params
-        .iter()
-        .map(|(_, t)| format!("{} {}", ir_ty(t), zero_value(t)))
-        .collect();
-    let call = if ret == "void" {
-        format!("call void @{}({})", entry_symbol, args.join(", "))
-    } else {
-        format!(
-            "{} = call {} @{}({})",
-            "%lat.ret",
-            ret,
-            entry_symbol,
-            args.join(", ")
-        )
-    };
-    let mut out = String::new();
-    let _ = writeln!(out, "define i32 @{symbol}() {{");
-    let _ = writeln!(out, "entry:");
-    let _ = writeln!(out, "  {call}, !lat.entry !0");
-    let _ = writeln!(out, "  ret i32 0");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "!0 = !{{!\"lat.entry: {entry_symbol}\"}}");
-    Some(out)
-}
-
-/// The zero value of a type, for an argument the wrapper cannot know.
-fn zero_value(t: &LirTy) -> &'static str {
-    match t {
-        LirTy::Bool | LirTy::Int { .. } => "0",
-        LirTy::Float { .. } => "0.0",
-        _ => "null",
-    }
-}
-
-/// The outgoing edges of a terminator: `(target, arguments)`.
-fn edges(term: &LirTerm) -> Vec<(u32, Vec<u32>)> {
-    match term {
-        LirTerm::Br {
-            then_region,
-            then_args,
-            else_region,
-            else_args,
-            ..
-        } => vec![
-            (*then_region, then_args.clone()),
-            (*else_region, else_args.clone()),
-        ],
-        LirTerm::Jmp { target, args } => vec![(*target, args.clone())],
-        _ => Vec::new(),
     }
 }

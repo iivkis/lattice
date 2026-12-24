@@ -270,7 +270,7 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
             }
             for (value, label) in phi_pairs(line) {
                 let Some(f) = &current else { continue };
-                if !f.blocks.iter().any(|b| *b == label) {
+                if !f.blocks.contains(&label) {
                     errors.push(IrError::new(
                         i + 1,
                         format!("phi names undefined block %{label}"),
@@ -290,9 +290,9 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
                 let known = f
                     .defs
                     .get(&label)
-                    .map(|d| d.iter().any(|x| *x == value))
+                    .map(|d| d.contains(&value))
                     .unwrap_or(false)
-                    || f.params.iter().any(|p| *p == value);
+                    || f.params.contains(&value);
                 if !known {
                     errors.push(IrError::new(
                         i + 1,

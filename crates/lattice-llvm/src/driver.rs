@@ -225,16 +225,14 @@ mod tests {
         .expect_err("no clang");
         assert_eq!(d.code, ErrorCode::Backend);
         assert_eq!(d.code.code(), "E5005");
-        assert!(!matches!(
-            build(
-                &program(),
-                &EmitOptions::default(),
-                BuildTarget::Exe,
-                &empty_toolchain(),
-                out.to_str().unwrap()
-            ),
-            Ok(_)
-        ));
+        assert!(build(
+            &program(),
+            &EmitOptions::default(),
+            BuildTarget::Exe,
+            &empty_toolchain(),
+            out.to_str().unwrap()
+        )
+        .is_err());
         let _ = std::fs::remove_file(format!("{}.ll", out.display()));
     }
 

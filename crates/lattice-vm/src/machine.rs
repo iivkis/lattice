@@ -134,7 +134,7 @@ impl Arena {
 
     /// Allocate `len` bytes, 64-byte aligned. The offset is the pointer value.
     pub fn alloc(&mut self, len: usize) -> Result<u32, Trap> {
-        let start = (self.bump + ARENA_ALIGN - 1) / ARENA_ALIGN * ARENA_ALIGN;
+        let start = self.bump.div_ceil(ARENA_ALIGN) * ARENA_ALIGN;
         let end = start.saturating_add(len.max(1));
         if end > self.limit {
             return Err(Trap::ArenaFull { wanted: end });
@@ -530,8 +530,7 @@ impl<'p> Machine<'p> {
                 }
             }
             LirInstr::Call { target, args } => {
-                if target.starts_with("cap:") {
-                    let cap = &target[4..];
+                if let Some(cap) = target.strip_prefix("cap:") {
                     if !self.caps.iter().any(|c| c == cap) {
                         return Err(Trap::CapDenied(cap.to_string()));
                     }

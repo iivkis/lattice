@@ -16,7 +16,6 @@ pub struct HeldRanks(pub Vec<u32>);
 impl HeldRanks {
     /// Acquire `rank`: ranks must strictly decrease in acquisition order, so a
     /// held rank must always be greater than the one being taken (§4.6.3).
-    #[allow(clippy::result_large_err)] // Diagnostic is the crate-wide error type (§15)
     pub fn acquire(&mut self, rank: u32) -> Result<(), Diagnostic> {
         if let Some(&top) = self.0.last() {
             if rank >= top {
@@ -58,7 +57,6 @@ impl<T> RankedMutex<T> {
         self.rank
     }
     /// Lock, checking the rank against what the caller already holds.
-    #[allow(clippy::result_large_err)] // Diagnostic is the crate-wide error type (§15)
     pub fn lock(&self, held: &mut HeldRanks) -> Result<RankedGuard<'_, T>, Diagnostic> {
         held.acquire(self.rank)?;
         match self.inner.lock() {
