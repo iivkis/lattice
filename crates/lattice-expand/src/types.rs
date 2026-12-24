@@ -193,9 +193,10 @@ fn ret_type_of(ret: &Option<RetTy>) -> Type {
 }
 
 impl TypeTable {
-    // `out` receives no diagnostics yet (recorded as an open gap in DEVIATIONS.md).
-    #[allow(clippy::only_used_in_recursion)]
-    pub fn build(items: &[Item], out: &mut Vec<Diagnostic>) -> TypeTable {
+    /// Builds the table from already-resolved items. Duplicate definitions are
+    /// reported by name resolution (`E1004/DUPLICATE_ITEM`) before this runs, so
+    /// the first definition wins here and nothing is diagnosed a second time.
+    pub fn build(items: &[Item]) -> TypeTable {
         let mut t = TypeTable::default();
         for item in items {
             match &item.kind {
@@ -294,7 +295,7 @@ impl TypeTable {
                 }
                 ItemKind::Mod(m) => {
                     if let Some(inner) = &m.items {
-                        let sub = TypeTable::build(inner, out);
+                        let sub = TypeTable::build(inner);
                         for (k, v) in sub.structs {
                             t.structs.entry(k).or_insert(v);
                         }
@@ -822,8 +823,7 @@ mod tests {
                 .map(|d| d.message.clone())
                 .collect::<Vec<_>>()
         );
-        let mut diags = Vec::new();
-        TypeTable::build(&file.items, &mut diags)
+        TypeTable::build(&file.items)
     }
 
     #[test]

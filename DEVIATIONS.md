@@ -1093,11 +1093,10 @@ lock/replace», «module import cycle → PACKAGE_CYCLE», «REPLACE_SYSLIB»,
 
 Тесты: `tests/type_checks.rs` (7).
 
-Открытый пробел (найден clippy, не исправлен): `TypeTable::build` принимает
-`out: &mut Vec<Diagnostic>`, но ничего в него не пишет (параметр используется
-только в рекурсии). Ошибки построения таблицы типов (например, повторные
-объявления) поэтому не доходят до пользователя. Помечено
-`#[allow(clippy::only_used_in_recursion)]` с этим комментарием.
+`TypeTable::build` больше не принимает диагностики: параметр `out` не использовался
+(clippy: `only_used_in_recursion`). Повторные объявления отчитывает имена
+(`E1004/DUPLICATE_ITEM`, проверено `lat check`), поэтому дубликатов `build` не
+касается. Лишний `allow` удалён.
 
 Clippy: до этой ветки в `ci.yml` его не было. Шаг добавлен; `-D warnings`,
 `--all-targets`, `--keep-going`. Находки видны через check-run API по 30 на шаг

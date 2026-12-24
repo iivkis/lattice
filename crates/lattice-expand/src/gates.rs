@@ -1578,7 +1578,7 @@ mod tests {
         );
         let mut diags = Vec::new();
         let tree = name::collect(&f.items, &[], &mut diags);
-        let table = TypeTable::build(&f.items, &mut diags);
+        let table = TypeTable::build(&f.items);
         run(&f.items, &tree, &table, &shape)
     }
 

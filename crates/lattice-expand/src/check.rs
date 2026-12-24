@@ -147,9 +147,7 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     ex.diagnostics.append(&mut name_diags);
 
     // 4. Types, predicates and layout.
-    let mut type_diags = Vec::new();
-    let types = TypeTable::build(&expanded, &mut type_diags);
-    ex.diagnostics.append(&mut type_diags);
+    let types = TypeTable::build(&expanded);
 
     // 5. Binds.
     let mut bind_diags = Vec::new();
