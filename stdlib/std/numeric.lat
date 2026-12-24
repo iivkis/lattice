@@ -1,0 +1,57 @@
+//! §12.2 `std::numeric` — the arithmetic loops whose termination we check.
+//!
+//! Each is a `fold` with a measure the verifier discharges: `n - i` for a
+//! counting loop, `a + b` for the subtraction form of Euclid.
+
+/// `10^n` for `n <= 19` (the range where `u64` does not overflow).
+pub fn pow10(n: u32) -> u64
+  requires n <= 19
+  eff() cost(time <= 2 * (n + 1), work <= 2 * (n + 1), mem = 0)
+{
+  fold (acc = 1, i = 0) meas(n - i, LINEAR) inv(i <= n) init by lia {
+    if i < n { next acc = acc * 10, i = i + 1; }
+    else { done acc; }
+  }
+}
+
+// `base^exp` by repeated squaring is *not* here: its measure halves, but the
+// state is not integral beyond the loop counter, so the decrease obligation
+// cannot be stated for it yet (see stdlib/README.md).
+
+/// `0 + 1 + … + n`, as the running example of a counting loop's invariant.
+pub fn sum_to(n: u32) -> u64
+  eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
+{
+  fold (acc = 0, i = 0) meas(n - i, LINEAR) inv(i <= n) init by lia {
+    if i < n { next acc = acc + i, i = i + 1; }
+    else { done acc; }
+  }
+}
+
+/// Greatest common divisor by subtraction.
+///
+/// The measure is `a + b`: each step replaces the larger of the two by its
+/// difference, so the sum strictly decreases while both stay below the
+/// invariant's floor of 1.
+pub fn gcd(x: u64, y: u64) -> u64
+  requires x >= 1
+  requires y >= 1
+  eff() cost(time <= 8 * (x + y), work <= 8 * (x + y), mem = 0)
+{
+  fold (a = x, b = y) meas(a + b, LINEAR) inv(a >= 1 && b >= 1) init by lia {
+    if a > b { next a = a - b, b = b; }
+    else if b > a { next a = a, b = b - a; }
+    else { done a; }
+  }
+}
+
+/// `n!` for `n <= 12`, by the same counting loop with a product in the state.
+pub fn factorial(n: u32) -> u64
+  requires n <= 12
+  eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
+{
+  fold (acc = 1, i = 0) meas(n - i, LINEAR) inv(i <= n && acc >= 1) init by lia {
+    if i < n { next acc = acc * (i + 1), i = i + 1; }
+    else { done acc; }
+  }
+}

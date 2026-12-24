@@ -1,0 +1,38 @@
+//! §12.2 `std::search` — searching a sorted array.
+//!
+//! Every function here is a `fold` whose measure the verifier checks: the
+//! halving keeps `hi - lo` from growing, so termination is a *proof*, not an
+//! argument in a comment.
+
+/// Index of `key` in a non-decreasing array, or `n` when absent.
+///
+/// Linear (not binary) search: every element is read at most once, which the
+/// `Arr::get` contract makes a single read per step.
+pub fn linear_search(a: Arr[u32, n], key: u32, n: usize) -> usize
+  eff() cost(time <= 6 * (n + 1), work <= 6 * (n + 1), mem = 0)
+{
+  fold (i = 0) meas(n - i, LINEAR) inv(i <= n) init by lia {
+    if i < n {
+      if a[i] == key { done i; } else { next i = i + 1; }
+    } else { done n; }
+  }
+}
+
+/// Index of `key` in a non-decreasing array, or `n` when absent.
+///
+/// The interval `[lo, hi)` halves each step (`meas(hi - lo, HALF)`), so at most
+/// `log2(n) + 1` iterations happen. The invariant is the classic
+/// `lo <= hi && hi <= n`; `a` is only read at `mid`, which the loop bounds keep
+/// inside the array.
+pub fn binary_search(a: Arr[u32, n], key: u32, n: usize) -> usize
+  eff() cost(time <= 8 * (n + 1), work <= 8 * (n + 1), mem = 0)
+{
+  fold (lo = 0, hi = n) meas(hi - lo, HALF) inv(lo <= hi && hi <= n) init by lia {
+    if lo < hi {
+      let m = lo + (hi - lo) / 2;
+      if a[m] < key { next lo = m + 1, hi = hi; }
+      else if key < a[m] { next lo = lo, hi = m; }
+      else { done m; }
+    } else { done n; }
+  }
+}

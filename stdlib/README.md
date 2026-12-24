@@ -6,12 +6,12 @@ The spec defines three layers with a strict dependency rule
 | Layer | Path | State in this repository |
 |---|---|---|
 | `core` (Layer 0 — types, fundamental traits, pure algorithms, `eff ∅`) | `stdlib/core/` | **partially written** — the type universe, the fundamental traits and the pure numeric helpers |
-| `std` (Layer 1 — collections, text, iterators, sync, tasks, OS services behind traits) | `stdlib/std/` | not written (DEVIATIONS D-01) |
+| `std` (Layer 1 — collections, text, iterators, sync, tasks, OS services behind traits) | `stdlib/std/` | **partially written** — the pure `fold` algorithms whose termination the verifier proves (`search`, `sort`, `numeric`) |
 | `stdx` (Layer 2 — databases, protocols, drivers, chor transport) | `stdlib/stdx/` | not written (DEVIATIONS D-01) |
 
-Files are ordinary `.lat` units; `lat check stdlib/core/*.lat` must stay green,
-and `cargo test -p lattice-cli --test stdlib` enforces exactly that, so a library
-file that stops checking cannot be merged.
+Files are ordinary `.lat` units; `lat check stdlib/*/*.lat` must stay green, and
+`cargo test -p lattice-cli --test stdlib` enforces exactly that, so a library file
+that stops checking cannot be merged.
 
 ## What `core` contains today
 
@@ -22,15 +22,36 @@ file that stops checking cannot be merged.
 | `core/traits.lat` | `Copy`, `Send`, `Sync`, `Public`, `CAbi`, `Diff`, `Zeroize` (derived markers, §4.1) and `Clone`, `Free`, `Default`, `Eq`, `Ord`, `From`, `Into` |
 | `core/numeric.lat` | `is_even`, `is_odd`, `half`, `last_digit`, `abs_diff`, `mid`, `min_u64`, `max_u64` |
 
+## What `std` contains today
+
+| File | Contents |
+|---|---|
+| `std/search.lat` | `linear_search`, `binary_search` — the halving loop is `meas(hi - lo, HALF)` over `inv(lo <= hi && hi <= n)` |
+| `std/sort.lat` | `swap_at`, `argmin`, `selection_sort` — two nested counting `fold`s, the inner one carrying the `m < n` fact that keeps `a[k]` in bounds |
+| `std/numeric.lat` | `pow10`, `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` |
+
+Every loop in this layer is verified: the invariant is proved at entry and
+proved inductive at each `next`, and the measure is proved non-negative at entry
+and proved decreasing (strictly for `LINEAR`, by half for `HALF`). A loop whose
+measure cannot be shown to decrease is rejected (`E4002`), so none of these
+files can be "fixed" by relaxing the obligation.
+
 ## What is deliberately missing
 
-Algorithms that need `fold`/recursion with a decreasing measure (`sort`,
-`search`, `gcd`, `egcd`, `sha256`, formatting primitives) are not written yet:
-the fold-measure obligations for these shapes still reject
-(`E4002`, "fold measure non-negative"), which is tracked in `DEVIATIONS.md`.
-Writing them before the obligation shapes are right would mean either weakening
-the measure or shipping library code that does not check — both worse than an
-honest gap.
+- `sha256` and the other bit-twiddling algorithms: they need word operations the
+  verifier has no model for yet, so their obligations could not be stated.
+- `egcd` and division-based `gcd`: `%` on a variable is not linear, and the
+  measure `b` decreasing under `a % b` needs a remainder axiom that does not
+  exist yet.
+- Recursive (non-`fold`) definitions: the measure machinery is attached to
+  `fold`; a `fn` that calls itself has no decreasing-measure obligation at all,
+  and shipping one would be unverified code in a verified library.
+- `stdx` (Layer 2) and the `std` parts that are not arithmetic: they are tracked
+  in `DEVIATIONS.md` D-01.
+
+Writing any of these before the obligation shapes are right would mean either
+weakening the measure or shipping library code that does not check — both worse
+than an honest gap.
 
 Conformance (§12.4, suite 26) requires every public item to have a reachable
 signature, an `#[example]` program and validated `cost`/`eff`. Of those three,

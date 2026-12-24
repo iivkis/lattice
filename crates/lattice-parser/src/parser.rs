@@ -1804,16 +1804,32 @@ impl Parser {
             }
             if self.at(Punct::LBracket) {
                 self.bump();
-                // `xs[u32]`-style type argument for builtin ops (vec_load[64])
+                // `xs[u32]`-style type argument for builtin ops (vec_load[64]).
+                // Only a *function-like* receiver takes one: `ptr.vec_load[64]`
+                // is a type argument, while `a[mid]` is an index — `mid` parses
+                // as a type path too, so the receiver decides, not the contents.
                 let save = self.pos;
-                let attempt = self.eval_silent(|p| {
-                    let t = p.parse_type();
-                    if p.at(Punct::RBracket) {
-                        Some(t)
-                    } else {
-                        None
-                    }
-                });
+                let value_like = matches!(
+                    e.kind,
+                    ExprKind::Path { .. }
+                        | ExprKind::Index { .. }
+                        | ExprKind::TupleIndex { .. }
+                        | ExprKind::Field { .. }
+                        | ExprKind::Lit(_)
+                        | ExprKind::Tuple(_)
+                );
+                let attempt = if value_like {
+                    None
+                } else {
+                    self.eval_silent(|p| {
+                        let t = p.parse_type();
+                        if p.at(Punct::RBracket) {
+                            Some(t)
+                        } else {
+                            None
+                        }
+                    })
+                };
                 if let Some(Some(t)) = attempt {
                     self.bump();
                     let span = e.span.join(self.cur().span);

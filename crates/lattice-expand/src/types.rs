@@ -236,6 +236,16 @@ impl TypeTable {
         if matches!(ty.kind, TypeKind::Own(_)) {
             return true;
         }
+        // `Fin[n]`, `Nat[..]` and `Int` are integer scalars: Copy, never linear.
+        // Missing this made a `Fin[n]` parameter look like an owned capability,
+        // so a second use of `i` in a body was reported as a double consume.
+        if let TypeKind::Path { path, .. } = &ty.kind {
+            if let Some(last) = path.segments.last() {
+                if matches!(last.name.as_str(), "Fin" | "Nat" | "Int") {
+                    return false;
+                }
+            }
+        }
         let head = type_key(ty);
         let simple = head.trim_start_matches("own ").to_string();
         if matches!(
@@ -525,16 +535,38 @@ pub fn type_args(ty: &Type) -> &[TypeArg] {
     }
 }
 
+/// A type argument written as a bare name (`Fin[n]`, `Arr[T, n]`) read as the
+/// surface expression it stands for.
+///
+/// The parser produces `TypeArg::Type(Path { n })` for `Fin[n]` and only
+/// `TypeArg::Const` for a literal, so matching `Const` alone silently dropped
+/// every symbolic bound — which made `a[i]` with `i: Fin[n]` unprovable.
+pub fn type_arg_expr(arg: &TypeArg) -> Option<lattice_ast::surface::Expr> {
+    match arg {
+        TypeArg::Const(e) => Some(e.clone()),
+        TypeArg::Type(t) => match &t.kind {
+            TypeKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+                Some(lattice_ast::surface::Expr::new(
+                    lattice_ast::surface::ExprKind::Path {
+                        path: path.clone(),
+                        args: Vec::new(),
+                    },
+                    t.span,
+                ))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// `Fin[n]` / `Nat[lo..hi]` bounds as surface expressions.
 pub fn index_bound(ty: &Type) -> Option<IndexRange> {
     let head = head_name(ty);
     let args = type_args(ty);
     match head.as_str() {
         "Fin" => {
-            let n = args.first().and_then(|a| match a {
-                TypeArg::Const(e) => Some(e.clone()),
-                _ => None,
-            });
+            let n = args.first().and_then(type_arg_expr);
             n.map(|n| IndexRange {
                 lo: None,
                 hi_exclusive: Some(n),

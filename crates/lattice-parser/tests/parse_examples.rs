@@ -361,3 +361,46 @@ fn use_it(x: u64) -> u64 {
 "#,
     );
 }
+
+#[test]
+fn an_index_with_a_name_is_an_index_not_a_type_argument() {
+    // `a[mid]` reads `mid` from the environment. Parsing it as a type argument
+    // (as `ptr.vec_load[64]` legitimately is) turned every such read into a
+    // unit index, which no amount of arithmetic could prove in bounds.
+    let out = parse_program(
+        0,
+        r#"
+pub fn at(a: Arr[u32, n], mid: usize, n: usize) -> u32
+  eff() cost(time <= 2, work <= 4, mem = 0)
+{
+  a[mid]
+}
+"#,
+    );
+    assert!(out.diagnostics.is_empty(), "{:?}", out.diagnostics);
+    let text = format!("{:?}", out.program);
+    assert!(
+        text.contains("Index") && text.contains("\"mid\""),
+        "the index expression should be the path `mid`: {text}"
+    );
+    assert!(
+        !text.contains("ty_arg: Some"),
+        "no type argument should be inferred from `[mid]`: {text}"
+    );
+}
+
+#[test]
+fn a_builtin_still_takes_its_type_argument() {
+    // The receiver decides: `ptr.vec_load[64]` is a method call on a pointer,
+    // so `[64]` stays a type argument.
+    parse_ok(
+        "vec_load",
+        r#"
+pub fn load(ptr: own Ptr, i: u32) -> u32
+  eff() cost(time <= 2, work <= 4, mem = 0)
+{
+  ptr.vec_load[64](&i, 0)
+}
+"#,
+    );
+}
