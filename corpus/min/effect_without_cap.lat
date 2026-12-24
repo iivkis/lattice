@@ -1,0 +1,10 @@
+// MIN §4.4 — an effect with no reachable capability must be rejected.
+// Expected: E3005 CAP_MISSING, and this one is *correct*: it is the rule that
+// §14.4 and §14.9 break (they declare `eff(net)` while no `&Cap[net]` is in
+// scope anywhere), which is why both are recorded as errata candidates rather
+// than as checker gaps.
+pub fn ping(x: u64) -> u64
+  eff(net) cost(time <= 4, work <= 4, mem = 0)
+{
+  x
+}

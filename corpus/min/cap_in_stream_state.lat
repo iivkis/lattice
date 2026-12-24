@@ -1,0 +1,17 @@
+// MIN §4.6 / 14.9 — a `stream fn` state binding of type `&Cap[net]`.
+// Open: E3005. `&Cap` is looked for among the *parameters* only; capabilities
+// carried in `state(…)` are ignored, so no `stream fn` can declare a non-empty
+// effect set. The spec's §14.9 example has no capability at all (see
+// `effect_without_cap.lat`), so it fails for both reasons at once.
+trait BotApi eff(net) cost(time <= 300000, work <= 300000, mem <= 65536) {
+  fn send_text(&self, chat_id: i64, text: &str) -> bool;
+}
+
+pub stream fn step[Api: BotApi](chat_id: i64, is_start: bool) -> bool
+  state(api: own Api, net_cap: &Cap[net])
+  inv true
+  eff(net) cost(time <= 500000, work <= 500000, mem <= 131072)
+{
+  let sent = api.send_text(chat_id, "hi");
+  yield sent && is_start;
+}

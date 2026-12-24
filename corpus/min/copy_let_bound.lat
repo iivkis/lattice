@@ -1,0 +1,17 @@
+// MIN §4.2 / 14.10 — `let` of a `Copy` scalar used twice.
+// Was: E3001 DOUBLE_CONSUME, because a call's result was typed by the callee's
+// name ("g" does not hold Copy, so the binding looked linear). Fixed by typing
+// call results from their signature (types.rs `sigs`, lower.rs
+// `call_result_type`). Expected now: clean.
+pub fn g() -> u64
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  7
+}
+
+pub fn twice() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let x = g();
+  x + x
+}

@@ -1,3 +1,9 @@
+// SPEC §14.10 normative reference program — see corpus/CASES.md.
+// Root: `pub` — the item is a library entry point, so it must not be
+// reported as E7001/DEAD_DECL. Once the manifest is read (§1.2, D-06)
+// `kind = "lib"` makes `pub` functions policy roots by itself.
+// Normalised: line wrapping only (the spec breaks argument lists differently).
+
 mod sql {
   #[foreign(c_type = "sqlite3*", null = "null", drop = "sqlite3_close_v2", thread_safe)]
   pub opaque type SqliteDb;

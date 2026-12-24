@@ -1,4 +1,10 @@
-fn handle_delete_note[const cap: Nat](
+// SPEC §14.5 normative reference program — see corpus/CASES.md.
+// Root: `pub` — the item is a library entry point, so it must not be
+// reported as E7001/DEAD_DECL. Once the manifest is read (§1.2, D-06)
+// `kind = "lib"` makes `pub` functions policy roots by itself.
+// Verbatim from the specification.
+
+pub fn handle_delete_note[const cap: Nat](
     jwt_key: &Secret[Bytes[32]], db: own sql::VerifiedDb, req: own http::HttpReq,
     cap_sql: &Cap[sql], cap_c: &Cap[crypto])
   -> (own sql::VerifiedDb, own http::HttpResp)

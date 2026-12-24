@@ -1,3 +1,9 @@
+// SPEC §14.9 normative reference program — see corpus/CASES.md.
+// Root: `pub` — the item is a library entry point, so it must not be
+// reported as E7001/DEAD_DECL. Once the manifest is read (§1.2, D-06)
+// `kind = "lib"` makes `pub` functions policy roots by itself.
+// Verbatim from the specification.
+
 enum BotState { Idle, WaitName }
 
 trait BotApi eff(net) cost(time <= 300000, work <= 300000, mem <= 65536) {
@@ -8,7 +14,7 @@ trait FsmStorage eff(net) cost(time <= 100000, work <= 100000, mem <= 16384) {
   fn set_state(&self, chat_id: i64, st: BotState) -> bool;
 }
 
-stream fn bot_step[Api: BotApi, Fsm: FsmStorage](chat_id: i64, is_start: bool)
+pub stream fn bot_step[Api: BotApi, Fsm: FsmStorage](chat_id: i64, is_start: bool)
     -> bool
   state(api: own Api, fsm: own Fsm, bot_token: own Secret[Bytes[64]])
   inv true

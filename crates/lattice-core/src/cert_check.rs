@@ -996,6 +996,20 @@ pub fn derive_predicate(
                     return Some(PredicateCert::Scalar);
                 }
                 match head.as_str() {
+                    // §4.2: `Result[T,E]` is linear exactly when `T` or `E` is;
+                    // the same payload rule decides `Option[T]` and
+                    // `Either[L,R]`. Without it a `Result[u64,u64]` binding was
+                    // treated as an owned capability and its second use was
+                    // reported as a double consume.
+                    "Option" | "Result" | "Either" => {
+                        let mut subs = Vec::new();
+                        for (i, a) in args.iter().enumerate() {
+                            if let lattice_ast::surface::TypeArg::Type(t) = a {
+                                subs.push((i.to_string(), derive_predicate(env, t, pred)?));
+                            }
+                        }
+                        Some(PredicateCert::Aggregate(subs))
+                    }
                     "Arr" => Some(PredicateCert::Array),
                     "Secret" => {
                         let inner = args.first().and_then(|a| match a {
