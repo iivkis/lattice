@@ -1,0 +1,1119 @@
+//! Core SSMF: the SSA region-graph interchange IR (SPEC §5).
+//!
+//! Regions are labelled basic blocks; values are unbounded `u32` SSA ids (§2.3);
+//! loop state lives in named state slots; instructions carry the proof
+//! obligations they generated together with the certificate that discharged
+//! them (`CertRef`), or nothing when the obligation is checked structurally.
+
+use crate::hash::Hash;
+use crate::surface::{Mode, Type};
+use crate::tok::Punct;
+use std::fmt;
+
+pub type ValueId = u32;
+pub type RegionId = u32;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum LitVal {
+    Int(i128),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Bytes(Vec<u8>),
+    Char(char),
+    Hash(String),
+    Unit,
+    /// symbolic reference (field names, node names, capability names)
+    Sym(String),
+}
+
+impl LitVal {
+    pub fn describe(&self) -> String {
+        match self {
+            LitVal::Int(i) => i.to_string(),
+            LitVal::Float(f) => format!("{:?}", f),
+            LitVal::Bool(b) => b.to_string(),
+            LitVal::Str(s) => format!("{:?}", s),
+            LitVal::Bytes(b) => format!("b{:?}", b),
+            LitVal::Char(c) => format!("{:?}", c),
+            LitVal::Hash(h) => format!("#{}", h),
+            LitVal::Unit => "()".into(),
+            LitVal::Sym(s) => s.clone(),
+        }
+    }
+}
+
+/// Reference to a discharged obligation: the certificate hash plus its kind.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CertRef {
+    pub id: u32,
+    pub hash: String,
+    pub kind: String,
+}
+
+impl CertRef {
+    pub fn new(id: u32, kind: impl Into<String>, hash: impl Into<String>) -> CertRef {
+        CertRef {
+            id,
+            hash: hash.into(),
+            kind: kind.into(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar / opcode parameter types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum PrimTy {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    Isize,
+    Bool,
+    Char,
+}
+
+impl PrimTy {
+    pub fn name(self) -> &'static str {
+        match self {
+            PrimTy::I8 => "i8",
+            PrimTy::I16 => "i16",
+            PrimTy::I32 => "i32",
+            PrimTy::I64 => "i64",
+            PrimTy::U8 => "u8",
+            PrimTy::U16 => "u16",
+            PrimTy::U32 => "u32",
+            PrimTy::U64 => "u64",
+            PrimTy::Usize => "usize",
+            PrimTy::Isize => "isize",
+            PrimTy::Bool => "bool",
+            PrimTy::Char => "char",
+        }
+    }
+    pub fn signed(self) -> bool {
+        matches!(
+            self,
+            PrimTy::I8 | PrimTy::I16 | PrimTy::I32 | PrimTy::I64 | PrimTy::Isize
+        )
+    }
+    pub fn bits(self) -> u32 {
+        match self {
+            PrimTy::I8 | PrimTy::U8 => 8,
+            PrimTy::I16 | PrimTy::U16 => 16,
+            PrimTy::I32 | PrimTy::U32 | PrimTy::Char => 32,
+            PrimTy::I64 | PrimTy::U64 | PrimTy::Usize | PrimTy::Isize => 64,
+            PrimTy::Bool => 1,
+        }
+    }
+    pub fn min(self) -> i128 {
+        if self.signed() {
+            -(1i128 << (self.bits() - 1))
+        } else {
+            0
+        }
+    }
+    pub fn max(self) -> i128 {
+        if self.signed() {
+            (1i128 << (self.bits() - 1)) - 1
+        } else {
+            match self.bits() {
+                64 => u64::MAX as i128,
+                b => (1i128 << b) - 1,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FloatTy {
+    F16,
+    BF16,
+    F32,
+    F64,
+}
+
+impl FloatTy {
+    pub fn name(self) -> &'static str {
+        match self {
+            FloatTy::F16 => "f16",
+            FloatTy::BF16 => "bf16",
+            FloatTy::F32 => "f32",
+            FloatTy::F64 => "f64",
+        }
+    }
+    pub fn bits(self) -> u32 {
+        match self {
+            FloatTy::F16 | FloatTy::BF16 => 16,
+            FloatTy::F32 => 32,
+            FloatTy::F64 => 64,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ArithKind {
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ArithMode {
+    Checked,
+    Wrap,
+    Sat,
+    OverflowFlag,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum FArithKind {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CmpPred {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CastKind {
+    IntToInt,
+    FloatToIntSat,
+    IntToFloat,
+    Bitcast,
+    IntToPtr,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum BitKind {
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+    Not,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum CntKind {
+    Clz,
+    Ctz,
+    Popcnt,
+    Rotl,
+    Rotr,
+    Bswap,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum MemOrder {
+    Relaxed,
+    Acquire,
+    Release,
+    AcqRel,
+    SeqCst,
+}
+
+impl MemOrder {
+    pub fn name(self) -> &'static str {
+        match self {
+            MemOrder::Relaxed => "relaxed",
+            MemOrder::Acquire => "acquire",
+            MemOrder::Release => "release",
+            MemOrder::AcqRel => "acq_rel",
+            MemOrder::SeqCst => "seq_cst",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum AtomicOp {
+    Load,
+    Store,
+    Swap,
+    FetchAdd,
+    FetchSub,
+    FetchAnd,
+    FetchOr,
+    FetchXor,
+    Cas,
+    Fence,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum ReduceOrder {
+    Seq,
+    Tree,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Decay {
+    Linear,
+    Half,
+}
+
+impl Decay {
+    pub fn name(self) -> &'static str {
+        match self {
+            Decay::Linear => "LINEAR",
+            Decay::Half => "HALF",
+        }
+    }
+    /// `Iter_LINEAR(μ₀)=μ₀`, `Iter_HALF(μ₀)=bitlen(μ₀)` (§4.6.6).
+    pub fn iterations(self, mu: u64) -> u64 {
+        match self {
+            Decay::Linear => mu,
+            Decay::Half => {
+                if mu == 0 {
+                    0
+                } else {
+                    64 - mu.leading_zeros() as u64
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CallTarget {
+    /// direct call to a function known by canonical hash (Core `call #H`)
+    Hash(String),
+    /// VM/runtime-provided std implementation (documented deviation, see DEVIATIONS.md)
+    Builtin(String),
+    /// extern "C" bind symbol
+    Bind(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    // --- arithmetic ---
+    Arith {
+        kind: ArithKind,
+        ty: PrimTy,
+        mode: ArithMode,
+    },
+    Div {
+        ty: PrimTy,
+    },
+    Mod {
+        ty: PrimTy,
+    },
+    Neg {
+        ty: PrimTy,
+    },
+    Mid {
+        ty: PrimTy,
+    },
+    Min {
+        ty: PrimTy,
+    },
+    Max {
+        ty: PrimTy,
+    },
+    /// boolean negation
+    Not,
+    Bit(BitKind, PrimTy),
+    Cnt(CntKind, PrimTy),
+    /// integer comparison producing `bool`
+    Cmp(CmpPred),
+    // --- float ---
+    FArith {
+        kind: FArithKind,
+        ty: FloatTy,
+    },
+    FNeg(FloatTy),
+    FAbs(FloatTy),
+    FSqrt(FloatTy),
+    FMin(FloatTy),
+    FMax(FloatTy),
+    FFloor(FloatTy),
+    FCeil(FloatTy),
+    FTrunc(FloatTy),
+    FFma(FloatTy),
+    FCmp {
+        pred: CmpPred,
+        ty: FloatTy,
+    },
+    IsNan(FloatTy),
+    IsFinite(FloatTy),
+    // --- casts ---
+    Cast {
+        kind: CastKind,
+        from: String,
+        to: String,
+    },
+    // --- memory ---
+    Alloc {
+        ty: String,
+        count: u32,
+    },
+    TryAlloc {
+        ty: String,
+        count: u32,
+    },
+    AllocFill {
+        ty: String,
+        count: u32,
+    },
+    Free,
+    Len,
+    Read {
+        ty: String,
+    },
+    Write {
+        ty: String,
+    },
+    SliceView,
+    CopySlice,
+    ArrLenSet,
+    CrispArr,
+    // --- tensor / vector ---
+    TensorShape,
+    Reshape,
+    SliceTensor,
+    MatMul {
+        model: ReduceOrder,
+    },
+    Reduce {
+        op: String,
+        order: ReduceOrder,
+    },
+    Scan {
+        op: String,
+        order: ReduceOrder,
+    },
+    VecSplat,
+    VecLoad {
+        width: u32,
+    },
+    VecStore {
+        width: u32,
+    },
+    VecExtract,
+    VecInsert,
+    VecArith {
+        kind: ArithKind,
+    },
+    // --- raw / atomics ---
+    PtrLoad {
+        ty: String,
+    },
+    PtrStore {
+        ty: String,
+    },
+    PtrOffset,
+    PtrIsNull,
+    VolatileLoad {
+        ty: String,
+    },
+    VolatileStore {
+        ty: String,
+    },
+    Atomic {
+        op: AtomicOp,
+        order: MemOrder,
+        ty: String,
+    },
+    // --- concurrency ---
+    ArcNew,
+    ArcClone,
+    ArcBorrow,
+    ArcDropLast,
+    CellNew,
+    CellTryAcquire,
+    CellRelease,
+    CellIntoInner,
+    BoxNew,
+    BoxIntoInner,
+    ChanSend,
+    ChanRecv,
+    MutexLock,
+    MutexUnlock,
+    // --- algebraic ---
+    Construct {
+        ty: String,
+        variant: Option<String>,
+        arity: u32,
+    },
+    Field {
+        index: u32,
+        ty: String,
+    },
+    Project {
+        index: u32,
+        variants: u32,
+    },
+    Inject {
+        variant: u32,
+    },
+    Tuple(u32),
+    Pack,
+    Unpack,
+    // --- control ---
+    Call {
+        target: CallTarget,
+        nargs: u32,
+    },
+    FoldBegin {
+        decay: Decay,
+        state_slots: u32,
+    },
+    FoldNext {
+        state_slots: u32,
+    },
+    FoldDone,
+    ParJoin {
+        lanes: u32,
+    },
+    FutureNew {
+        target: CallTarget,
+    },
+    Poll,
+    Spawn,
+    Join,
+    Cancel,
+    Send {
+        src: String,
+        dst: String,
+    },
+    SendTag {
+        tag: String,
+        src: String,
+        dst: String,
+    },
+    // --- system / diff ---
+    FfiCall {
+        symbol: String,
+        nargs: u32,
+    },
+    CapCheck {
+        cap: String,
+    },
+    Grad {
+        target: CallTarget,
+    },
+    Assert {
+        tactic: String,
+    },
+    /// zero-size ghost marker (proofs, erased tokens)
+    Ghost {
+        note: String,
+    },
+    Unreachable,
+}
+
+impl Op {
+    /// The opcode family name used by `lat mcp --mask --stats` and the
+    /// conformance matrix (§5, §11.4).
+    pub fn family(&self) -> &'static str {
+        use Op::*;
+        match self {
+            Arith { .. } => "arith",
+            Div { .. } => "div",
+            Mod { .. } => "mod",
+            Neg { .. } => "neg",
+            Mid { .. } => "mid",
+            Min { .. } => "min",
+            Max { .. } => "max",
+            Bit(..) => "bit",
+            Cmp(..) => "cmp",
+            Not => "not",
+            Cnt(..) => "count",
+            FArith { .. } => "farith",
+            FNeg(_) => "fneg",
+            FAbs(_) => "fabs",
+            FSqrt(_) => "fsqrt",
+            FMin(_) => "fmin",
+            FMax(_) => "fmax",
+            FFloor(_) => "ffloor",
+            FCeil(_) => "fceil",
+            FTrunc(_) => "ftrunc",
+            FFma(_) => "ffma",
+            FCmp { .. } => "fcmp",
+            IsNan(_) => "is_nan",
+            IsFinite(_) => "is_finite",
+            Cast { .. } => "cast",
+            Alloc { .. } => "alloc",
+            TryAlloc { .. } => "try_alloc",
+            AllocFill { .. } => "alloc_fill",
+            Free => "free",
+            Len => "len",
+            Read { .. } => "read",
+            Write { .. } => "write",
+            SliceView => "slice_view",
+            CopySlice => "copy_slice",
+            ArrLenSet => "arr_len_set",
+            CrispArr => "crisp_arr",
+            TensorShape => "tensor_shape",
+            Reshape => "reshape",
+            SliceTensor => "slice_tensor",
+            MatMul { .. } => "matmul",
+            Reduce { .. } => "reduce",
+            Scan { .. } => "scan",
+            VecSplat => "vec_splat",
+            VecLoad { .. } => "vec_load",
+            VecStore { .. } => "vec_store",
+            VecExtract => "vec_extract",
+            VecInsert => "vec_insert",
+            VecArith { .. } => "vec_arith",
+            PtrLoad { .. } => "ptr_load",
+            PtrStore { .. } => "ptr_store",
+            PtrOffset => "ptr_offset",
+            PtrIsNull => "ptr_is_null",
+            VolatileLoad { .. } => "volatile_load",
+            VolatileStore { .. } => "volatile_store",
+            Atomic { .. } => "atomic",
+            ArcNew => "arc_new",
+            ArcClone => "arc_clone",
+            ArcBorrow => "arc_borrow",
+            ArcDropLast => "arc_drop",
+            CellNew => "cell_new",
+            CellTryAcquire => "cell_try_acquire",
+            CellRelease => "cell_release",
+            CellIntoInner => "cell_into_inner",
+            BoxNew => "box_new",
+            BoxIntoInner => "box_into_inner",
+            ChanSend => "chan_send",
+            ChanRecv => "chan_recv",
+            MutexLock => "mutex_lock",
+            MutexUnlock => "mutex_unlock",
+            Construct { .. } => "construct",
+            Field { .. } => "field",
+            Project { .. } => "project",
+            Inject { .. } => "inject",
+            Tuple(_) => "tuple",
+            Pack => "pack",
+            Unpack => "unpack",
+            Call { .. } => "call",
+            FoldBegin { .. } => "fold",
+            FoldNext { .. } => "fold_next",
+            FoldDone => "fold_done",
+            ParJoin { .. } => "par_join",
+            FutureNew { .. } => "future_new",
+            Poll => "poll",
+            Spawn => "spawn",
+            Join => "join",
+            Cancel => "cancel",
+            Send { .. } => "send",
+            SendTag { .. } => "send_tag",
+            FfiCall { .. } => "ffi_call",
+            CapCheck { .. } => "cap_check",
+            Grad { .. } => "grad",
+            Assert { .. } => "assert",
+            Ghost { .. } => "ghost",
+            Unreachable => "unreachable",
+        }
+    }
+
+    /// Whether this instruction is a ghost (0-byte) operation erased by LIR.
+    pub fn is_ghost(&self) -> bool {
+        matches!(
+            self,
+            Op::Ghost { .. } | Op::CapCheck { .. } | Op::Assert { .. }
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Functions, regions, terminators
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreParam {
+    pub name: String,
+    pub ty: Type,
+    pub mode: Mode,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Terminator {
+    /// `br %c(%args) -> T(%targs), F(%fargs)`
+    Br {
+        cond: ValueId,
+        then_args: Vec<ValueId>,
+        then_region: RegionId,
+        else_args: Vec<ValueId>,
+        else_region: RegionId,
+    },
+    /// `jmp R(%args)` — unconditional edge carrying block parameters.
+    Jmp {
+        target: RegionId,
+        args: Vec<ValueId>,
+    },
+    /// `ret %v*`
+    Ret(Vec<ValueId>),
+    /// `fold.brk R`
+    FoldBrk(RegionId),
+    /// `par.join R`
+    ParJoin(RegionId),
+    /// `suspend R`
+    Suspend(RegionId),
+    Yield(Vec<ValueId>),
+    Stop(Vec<ValueId>),
+    Unreachable,
+}
+
+impl Terminator {
+    pub fn successors(&self) -> Vec<RegionId> {
+        match self {
+            Terminator::Br {
+                then_region,
+                else_region,
+                ..
+            } => vec![*then_region, *else_region],
+            Terminator::Jmp { target, .. } => vec![*target],
+            Terminator::FoldBrk(r) | Terminator::ParJoin(r) | Terminator::Suspend(r) => vec![*r],
+            _ => vec![],
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Terminator::Br { .. } => "br",
+            Terminator::Jmp { .. } => "jmp",
+            Terminator::Ret(_) => "ret",
+            Terminator::FoldBrk(_) => "fold.brk",
+            Terminator::ParJoin(_) => "par.join",
+            Terminator::Suspend(_) => "suspend",
+            Terminator::Yield(_) => "yield",
+            Terminator::Stop(_) => "stop",
+            Terminator::Unreachable => "unreachable",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreInstr {
+    pub result: Option<ValueId>,
+    pub op: Op,
+    pub operands: Vec<ValueId>,
+    pub lits: Vec<LitVal>,
+    pub cert: Option<CertRef>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreRegion {
+    pub id: RegionId,
+    pub label: String,
+    /// Block parameters: SSA values defined at region entry by predecessors.
+    pub params: Vec<(ValueId, Type)>,
+    pub instrs: Vec<CoreInstr>,
+    pub term: Terminator,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FnKind {
+    Sync,
+    Async,
+    Stream,
+    Chor,
+    Extern,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreFn {
+    pub hash: Hash,
+    pub name: String,
+    pub params: Vec<CoreParam>,
+    pub rets: Vec<Type>,
+    pub entry: RegionId,
+    pub regions: Vec<CoreRegion>,
+    pub kind: FnKind,
+    /// declared/derived effect set (capability names)
+    pub eff: Vec<String>,
+    /// canonical cost triple (time, work, mem) as serialised expressions
+    pub cost: Vec<(String, String)>,
+}
+
+impl CoreFn {
+    pub fn region(&self, id: RegionId) -> Option<&CoreRegion> {
+        self.regions.iter().find(|r| r.id == id)
+    }
+    pub fn region_mut(&mut self, id: RegionId) -> Option<&mut CoreRegion> {
+        self.regions.iter_mut().find(|r| r.id == id)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CoreProgram {
+    pub functions: Vec<CoreFn>,
+}
+
+impl CoreProgram {
+    pub fn find(&self, hash: &str) -> Option<&CoreFn> {
+        self.functions.iter().find(|f| f.hash.hex == hash)
+    }
+    pub fn find_hash(&self, hash: &Hash) -> Option<&CoreFn> {
+        self.functions.iter().find(|f| &f.hash == hash)
+    }
+}
+
+impl fmt::Display for CoreFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "corefn #{} {} {{", self.hash.short(), self.name)?;
+        for r in &self.regions {
+            writeln!(f, "  {}:", r.label)?;
+            if !r.params.is_empty() {
+                let ps = r
+                    .params
+                    .iter()
+                    .map(|(v, t)| format!("%v{v}: {:?}", t.kind))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(f, "    (params {ps})")?;
+            }
+            for i in &r.instrs {
+                let res = i.result.map(|v| format!("%v{} = ", v)).unwrap_or_default();
+                let ops = i
+                    .operands
+                    .iter()
+                    .map(|v| format!("%v{}", v))
+                    .chain(i.lits.iter().map(|l| l.describe()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let cert = i
+                    .cert
+                    .as_ref()
+                    .map(|c| format!(" [proof {}]", c.hash))
+                    .unwrap_or_default();
+                writeln!(f, "    {}{}({}){}", res, i.op.family(), ops, cert)?;
+            }
+            match &r.term {
+                Terminator::Br {
+                    cond,
+                    then_args,
+                    then_region,
+                    else_args,
+                    else_region,
+                } => writeln!(
+                    f,
+                    "    br %v{} -> y{}{:?}, y{}{:?}",
+                    cond, then_region, then_args, else_region, else_args
+                )?,
+                Terminator::Jmp { target, args } => writeln!(f, "    jmp y{target}{args:?}")?,
+                Terminator::Ret(vs) => writeln!(
+                    f,
+                    "    ret {}",
+                    vs.iter()
+                        .map(|v| format!("%v{}", v))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )?,
+                Terminator::FoldBrk(r) => writeln!(f, "    fold.brk y{}", r)?,
+                Terminator::ParJoin(r) => writeln!(f, "    par.join y{}", r)?,
+                Terminator::Suspend(r) => writeln!(f, "    suspend y{}", r)?,
+                Terminator::Yield(vs) => writeln!(
+                    f,
+                    "    yield {}",
+                    vs.iter()
+                        .map(|v| format!("%v{}", v))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )?,
+                Terminator::Stop(vs) => writeln!(
+                    f,
+                    "    stop {}",
+                    vs.iter()
+                        .map(|v| format!("%v{}", v))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )?,
+                Terminator::Unreachable => writeln!(f, "    unreachable")?,
+            }
+        }
+        write!(f, "}}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Opcode registry (generated-artifact equivalent for --mask --stats)
+// ---------------------------------------------------------------------------
+
+pub struct OpcodeFamilyInfo {
+    pub family: &'static str,
+    pub obligations: &'static str,
+    pub llvm: &'static str,
+}
+
+/// Normative opcode-family registry (§5 table) used by tooling and conformance.
+pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
+    OpcodeFamilyInfo {
+        family: "arith",
+        obligations: "checked: no overflow (lia)",
+        llvm: "add/sub/mul",
+    },
+    OpcodeFamilyInfo {
+        family: "div",
+        obligations: "b!=0; signed !(a=MIN && b=-1)",
+        llvm: "sdiv/udiv",
+    },
+    OpcodeFamilyInfo {
+        family: "mod",
+        obligations: "b!=0; signed !(a=MIN && b=-1)",
+        llvm: "srem/urem",
+    },
+    OpcodeFamilyInfo {
+        family: "neg",
+        obligations: "checked: no overflow",
+        llvm: "sub 0, x",
+    },
+    OpcodeFamilyInfo {
+        family: "mid",
+        obligations: "a<=b (mid = (a&b)+((a^b)>>1))",
+        llvm: "and/xor/lshr/ashr/add",
+    },
+    OpcodeFamilyInfo {
+        family: "min",
+        obligations: "none",
+        llvm: "icmp/select",
+    },
+    OpcodeFamilyInfo {
+        family: "max",
+        obligations: "none",
+        llvm: "icmp/select",
+    },
+    OpcodeFamilyInfo {
+        family: "bit",
+        obligations: "shift < width, Public(shift)",
+        llvm: "and/or/xor/shl/lshr/ashr",
+    },
+    OpcodeFamilyInfo {
+        family: "count",
+        obligations: "none",
+        llvm: "ctlz/cttz/ctpop/fshl/bswap",
+    },
+    OpcodeFamilyInfo {
+        family: "farith",
+        obligations: "IEEE-754-2019",
+        llvm: "fadd/fsub/fmul/fdiv",
+    },
+    OpcodeFamilyInfo {
+        family: "fmin",
+        obligations: "NaN-propagating minimum",
+        llvm: "llvm.minimum",
+    },
+    OpcodeFamilyInfo {
+        family: "fmax",
+        obligations: "NaN-propagating maximum",
+        llvm: "llvm.maximum",
+    },
+    OpcodeFamilyInfo {
+        family: "fcmp",
+        obligations: "ordered/unordered as selected",
+        llvm: "fcmp",
+    },
+    OpcodeFamilyInfo {
+        family: "cast",
+        obligations: "narrowing range; float->int saturating",
+        llvm: "trunc/zext/sext/fptosi.sat",
+    },
+    OpcodeFamilyInfo {
+        family: "alloc",
+        obligations: "round_up_64(n*sizeof) <= 2^64-1",
+        llvm: "calloc align 64 / alloca",
+    },
+    OpcodeFamilyInfo {
+        family: "try_alloc",
+        obligations: "same; returns Err(OutOfMemory)",
+        llvm: "malloc + null check",
+    },
+    OpcodeFamilyInfo {
+        family: "free",
+        obligations: "region live",
+        llvm: "free",
+    },
+    OpcodeFamilyInfo {
+        family: "read",
+        obligations: "Fin index, Public index",
+        llvm: "load",
+    },
+    OpcodeFamilyInfo {
+        family: "write",
+        obligations: "Fin index, Public index",
+        llvm: "store",
+    },
+    OpcodeFamilyInfo {
+        family: "slice_view",
+        obligations: "lo<=hi<=len",
+        llvm: "getelementptr",
+    },
+    OpcodeFamilyInfo {
+        family: "copy_slice",
+        obligations: "non-overlap or move semantics",
+        llvm: "llvm.memcpy",
+    },
+    OpcodeFamilyInfo {
+        family: "matmul",
+        obligations: "shape equality (NbE); model admissibility",
+        llvm: "loops (seq) / blocked (span)",
+    },
+    OpcodeFamilyInfo {
+        family: "reduce",
+        obligations: "order specified; fast-mode monoid lemma",
+        llvm: "tree/seq reduction",
+    },
+    OpcodeFamilyInfo {
+        family: "ptr_load",
+        obligations: "unsafe region, offset within bytes",
+        llvm: "load",
+    },
+    OpcodeFamilyInfo {
+        family: "ptr_store",
+        obligations: "unsafe region, offset within bytes",
+        llvm: "store",
+    },
+    OpcodeFamilyInfo {
+        family: "volatile_load",
+        obligations: "region + alignment",
+        llvm: "load volatile",
+    },
+    OpcodeFamilyInfo {
+        family: "atomic",
+        obligations: "valid MemOrder",
+        llvm: "atomicrmw/cmpxchg",
+    },
+    OpcodeFamilyInfo {
+        family: "arc_new",
+        obligations: "Send/Sync of T",
+        llvm: "call __lat_arc_new",
+    },
+    OpcodeFamilyInfo {
+        family: "chan_send",
+        obligations: "Send(T)",
+        llvm: "call __lat_chan_send",
+    },
+    OpcodeFamilyInfo {
+        family: "construct",
+        obligations: "visibility",
+        llvm: "insertvalue/aggregate",
+    },
+    OpcodeFamilyInfo {
+        family: "field",
+        obligations: "visibility",
+        llvm: "extractvalue/gep",
+    },
+    OpcodeFamilyInfo {
+        family: "call",
+        obligations: "effect/cost inclusion, residual equality",
+        llvm: "call",
+    },
+    OpcodeFamilyInfo {
+        family: "fold",
+        obligations: "progress, invariant, cost",
+        llvm: "loops with injected asserts removed",
+    },
+    OpcodeFamilyInfo {
+        family: "par_join",
+        obligations: "disjoint footprints, residual equality",
+        llvm: "join (threads/tasks/sequential)",
+    },
+    OpcodeFamilyInfo {
+        family: "future_new",
+        obligations: "capture certs only (no execution)",
+        llvm: "state struct construction",
+    },
+    OpcodeFamilyInfo {
+        family: "poll",
+        obligations: "segment totality",
+        llvm: "state machine dispatch",
+    },
+    OpcodeFamilyInfo {
+        family: "suspend",
+        obligations: "waker registration",
+        llvm: "return Pending",
+    },
+    OpcodeFamilyInfo {
+        family: "spawn",
+        obligations: "StrandCert: 'static + Send, token confinement",
+        llvm: "call __lat_spawn",
+    },
+    OpcodeFamilyInfo {
+        family: "send",
+        obligations: "chor locality, escrow linearity",
+        llvm: "call transport",
+    },
+    OpcodeFamilyInfo {
+        family: "ffi_call",
+        obligations: "FfiBoundaryCert",
+        llvm: "declare + call",
+    },
+    OpcodeFamilyInfo {
+        family: "grad",
+        obligations: "diff target purity + Diff types",
+        llvm: "generated VJP",
+    },
+    OpcodeFamilyInfo {
+        family: "cap_check",
+        obligations: "EffectCert (erased)",
+        llvm: "(erased)",
+    },
+    OpcodeFamilyInfo {
+        family: "assert",
+        obligations: "ProofCert",
+        llvm: "(erased)",
+    },
+];
+
+pub fn opcode_family_names() -> Vec<&'static str> {
+    OPCODE_FAMILIES.iter().map(|f| f.family).collect()
+}
+
+/// The 8-tactic closed set (§2.5).
+pub const TACTICS: &[&str] = &["auto", "lia", "bit", "set", "arr", "sep", "cong", "cost"];
+
+/// Attributes of §2.1 (validated per-attribute by the parser).
+pub const ATTRIBUTES: &[&str] = &[
+    "cfg",
+    "test",
+    "export",
+    "foreign",
+    "bind",
+    "blocking",
+    "nonblocking",
+    "replayable",
+    "accepts_secret",
+    "repr",
+    "diff",
+    "header_sentinel",
+    "null_ptr",
+    "c_len",
+    "out",
+    "example",
+    "builtin",
+];
+
+/// Derived predicates of §4.1.
+pub const PREDICATES: &[&str] = &[
+    "Copy", "Pod", "Send", "Sync", "Public", "CAbi", "Zeroize", "Diff",
+];
+
+/// The `#H`/wire/signature domain constants (§2.4).
+pub const DOMAIN_CANON: &[u8] = b"LATTICE_V3_CANON";
+pub const DOMAIN_WIRE: &[u8] = b"LATTICE_WIRE_V3";
+pub const DOMAIN_SIG: &[u8] = b"LATTICE_LATB_SIG_V3";
+pub const FORMAT_VERSION: u32 = 3;
+
+/// Punctuation helper used by the SSAF view.
+pub fn delimiter_close(p: Punct) -> Punct {
+    match p {
+        Punct::LParen => Punct::RParen,
+        Punct::LBracket => Punct::RBracket,
+        Punct::LBrace => Punct::RBrace,
+        other => other,
+    }
+}

@@ -1,0 +1,16 @@
+#[repr("C")]
+struct UartTxResult { status_raw: u32, sent: u8 }
+
+#[export("uart_try_tx_byte")]
+fn uart_try_tx_byte(mmio: own Mmio[0x10000000, 64, 4], byte: u8)
+    -> UartTxResult
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let st = unsafe { mmio.read[u32](0x04) };
+  if st & 0x20 == 0 {
+    UartTxResult { status_raw: st, sent: 0 }
+  } else {
+    unsafe { mmio.write[u8](0x00, byte); }
+    UartTxResult { status_raw: st, sent: 1 }
+  }
+}

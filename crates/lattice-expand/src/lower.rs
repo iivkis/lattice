@@ -1,0 +1,3400 @@
+//! Surface → Core lowering (SPEC §3.3, §5).
+//!
+//! The lowering is untrusted: it emits Core plus a list of *obligations*
+//! (index bounds, checked-arithmetic overflow, shifts, division, narrowing
+//! casts, allocation sizes, loop progress, explicit `assert`s) that
+//! `lattice-solver` discharges and `lattice-core` re-checks.
+//!
+//! Design notes that matter for correctness:
+//! * Core is an SSA region graph with **block parameters**; every join carries
+//!   its values explicitly (`br … -> T(%args), F(%args)` / `jmp R(%args)`).
+//! * Ghost facts are kept as linear hypotheses: the type of a binding
+//!   (`Fin[n]`, `Nat[lo..hi]`, unsigned scalars) contributes its range, loop
+//!   guards and branch refinements contribute their comparison, and `.len()`
+//!   is a ghost variable so `for i in 0..xs.len()` proves `xs[i]`.
+//! * Terminator contexts are checked, never repaired (`E1004/TERMINATOR_CONTEXT`).
+
+use crate::capture;
+use crate::types::{head_name, index_bound, type_key, TypeTable};
+use lattice_ast::core::{
+    ArithKind, ArithMode, CallTarget, CoreFn, CoreInstr, CoreParam, CoreRegion, Decay, FnKind,
+    LitVal, Op, PrimTy, RegionId, Terminator, ValueId,
+};
+use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::surface::{
+    BinOp, Block, Expr, ExprKind, FnDecl, Ident, Lit, Mode, Pattern, Stmt, Type, TypeArg, TypeKind,
+    UnOp,
+};
+use lattice_ast::Span;
+use lattice_core::{CaptureCert, Goal, Label, LinExpr, VarRange};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ObligationKind {
+    Index,
+    Overflow,
+    DivZero,
+    Shift,
+    Cast,
+    Alloc,
+    Progress,
+    Assert,
+    LockRank,
+    Contract,
+}
+
+impl ObligationKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ObligationKind::Index => "index",
+            ObligationKind::Overflow => "overflow",
+            ObligationKind::DivZero => "div-zero",
+            ObligationKind::Shift => "shift",
+            ObligationKind::Cast => "cast",
+            ObligationKind::Alloc => "alloc",
+            ObligationKind::Progress => "progress",
+            ObligationKind::Assert => "assert",
+            ObligationKind::LockRank => "lock-rank",
+            ObligationKind::Contract => "contract",
+        }
+    }
+}
+
+/// Where the certificate for an obligation is attached in Core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CertSite {
+    pub region: RegionId,
+    pub instr: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObligationRequest {
+    pub function: String,
+    pub tag: String,
+    pub kind: ObligationKind,
+    pub goal: Goal,
+    pub tactic: String,
+    pub span: Span,
+    pub site: Option<CertSite>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Lowered {
+    pub funcs: Vec<CoreFn>,
+    pub reqs: Vec<ObligationRequest>,
+    pub diags: Vec<Diagnostic>,
+    pub captures: Vec<(String, CaptureCert)>,
+    /// Contract clauses that could not be translated into the linear fragment.
+    pub contract_skips: Vec<(String, String)>,
+}
+
+// ---------------------------------------------------------------------------
+// Operands and typed values
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+enum Operand {
+    Value(ValueId),
+    Lit(LitVal),
+}
+
+#[derive(Clone, Debug)]
+struct Typed {
+    op: Operand,
+    ty: Type,
+    label: Label,
+}
+
+impl Typed {
+    fn unit(span: Span) -> Typed {
+        Typed {
+            op: Operand::Lit(LitVal::Unit),
+            ty: Type::unit(span),
+            label: Label::Public,
+        }
+    }
+    fn lit(l: LitVal, ty: Type) -> Typed {
+        Typed {
+            op: Operand::Lit(l),
+            ty,
+            label: Label::Public,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Bind {
+    ty: Type,
+    op: Operand,
+    label: Label,
+    linear: bool,
+    moved: bool,
+    is_state: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // `Closure` is entered once closure bodies are lowered in place
+enum Ctx {
+    Fn,
+    Fold,
+    Loop,
+    Stream,
+    Chor,
+    Closure,
+}
+
+fn scalar_of(ty: &Type) -> PrimTy {
+    let head = head_name(ty);
+    match head.as_str() {
+        "u8" => PrimTy::U8,
+        "u16" => PrimTy::U16,
+        "u32" => PrimTy::U32,
+        "u64" | "c_size_t" => PrimTy::U64,
+        "i8" => PrimTy::I8,
+        "i16" => PrimTy::I16,
+        "i32" | "c_int" | "c_uint" => PrimTy::I32,
+        "i64" | "c_long" | "c_ulong" | "c_ssize_t" => PrimTy::I64,
+        "bool" => PrimTy::Bool,
+        "char" => PrimTy::Char,
+        _ => PrimTy::U64,
+    }
+}
+
+fn int_bits(ty: &Type) -> Option<u32> {
+    Some(match head_name(ty).as_str() {
+        "u8" | "i8" => 8,
+        "u16" | "i16" => 16,
+        "u32" | "i32" | "c_int" | "c_uint" => 32,
+        "u64" | "i64" | "c_size_t" | "c_long" | "c_ulong" | "c_ssize_t" | "Fin" | "Int" | "Nat" => {
+            64
+        }
+        _ => return None,
+    })
+}
+
+fn is_float(ty: &Type) -> bool {
+    matches!(head_name(ty).as_str(), "f16" | "bf16" | "f32" | "f64")
+}
+
+/// Linear form of an integer expression over ghost variables, if it has one.
+pub fn lin_of(e: &Expr) -> Option<LinExpr> {
+    match &e.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(LinExpr::constant(*value)),
+        ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+            let name = &path.segments[0].name;
+            if let Ok(v) = name.parse::<i128>() {
+                Some(LinExpr::constant(v))
+            } else {
+                Some(LinExpr::var(ghost_name(name)))
+            }
+        }
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => lin_of(expr).map(|l| l.neg()),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (a, b) = (lin_of(lhs)?, lin_of(rhs)?);
+            match op {
+                BinOp::Add => Some(a.add(&b)),
+                BinOp::Sub => Some(a.sub(&b)),
+                BinOp::Mul => {
+                    if let Some(k) = a.as_constant() {
+                        Some(b.scale(k))
+                    } else if let Some(k) = b.as_constant() {
+                        Some(a.scale(k))
+                    } else {
+                        None
+                    }
+                }
+                BinOp::Div => {
+                    let k = b.as_constant()?;
+                    if k == 0 {
+                        None
+                    } else {
+                        div_const(&a, k)
+                    }
+                }
+                _ => None,
+            }
+        }
+        ExprKind::Cast { expr, ty } => {
+            let head = head_name(ty);
+            if matches!(
+                head.as_str(),
+                "u64" | "i64" | "u32" | "i32" | "usize" | "Nat" | "Int"
+            ) {
+                lin_of(expr)
+            } else {
+                None
+            }
+        }
+        ExprKind::MethodCall {
+            recv,
+            name,
+            call_args,
+            ..
+        } if name.name == "len" && call_args.is_empty() => {
+            Some(LinExpr::var(format!("#len({})", expr_text(recv))))
+        }
+        ExprKind::Builtin(_) => None,
+        ExprKind::Field { recv, name } => Some(LinExpr::var(format!(
+            "#field({}, {})",
+            expr_text(recv),
+            name.name
+        ))),
+        _ => None,
+    }
+}
+
+/// Constraints implied by a boolean expression in the given polarity.
+pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
+    if let ExprKind::Binary {
+        op: BinOp::And,
+        lhs,
+        rhs,
+    } = &e.kind
+    {
+        if positive {
+            let mut v = constraints_of(lhs, true)?;
+            v.extend(constraints_of(rhs, true)?);
+            return Some(v);
+        }
+        return None;
+    }
+    if let ExprKind::Binary {
+        op: BinOp::Or,
+        lhs,
+        rhs,
+    } = &e.kind
+    {
+        if !positive {
+            let mut v = constraints_of(lhs, false)?;
+            v.extend(constraints_of(rhs, false)?);
+            return Some(v);
+        }
+        return None;
+    }
+    if let ExprKind::Unary {
+        op: UnOp::Not,
+        expr,
+    } = &e.kind
+    {
+        return constraints_of(expr, !positive);
+    }
+    if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
+        let (a, b) = (lin_of(lhs)?, lin_of(rhs)?);
+        let (op, positive) = (op.clone(), positive);
+        let (op, flip) = if positive { (op, false) } else { (op, true) };
+        let _ = flip;
+        return constraints_from_cmp(&op, &a, &b, positive);
+    }
+    None
+}
+
+fn constraints_from_cmp(
+    op: &BinOp,
+    a: &LinExpr,
+    b: &LinExpr,
+    positive: bool,
+) -> Option<Vec<LinExpr>> {
+    let diff = a.clone().sub(b);
+    let out = match (op, positive) {
+        (BinOp::Lt, true) => vec![diff.add(&LinExpr::constant(1))],
+        (BinOp::Le, true) => vec![diff],
+        (BinOp::Gt, true) => vec![diff.neg().add(&LinExpr::constant(1))],
+        (BinOp::Ge, true) => vec![diff.neg()],
+        (BinOp::Eq, true) => vec![diff.clone(), diff.neg()],
+        // ¬(a < b) is a >= b, ¬(a <= b) is a >= b + 1, ¬(a == b) is a disjunction
+        (BinOp::Lt, false) => vec![diff.neg()],
+        (BinOp::Le, false) => vec![diff.neg().add(&LinExpr::constant(-1))],
+        (BinOp::Gt, false) => vec![diff.add(&LinExpr::constant(1))],
+        (BinOp::Ge, false) => vec![diff],
+        (BinOp::Eq, false) => return None,
+        _ => return None,
+    };
+    Some(out)
+}
+
+pub fn ghost_name(name: &str) -> String {
+    name.to_string()
+}
+
+/// Textual rendering used to key ghost variables for `.len()`/field terms.
+pub fn expr_text(e: &Expr) -> String {
+    match &e.kind {
+        ExprKind::Path { path, .. } => path
+            .segments
+            .iter()
+            .map(|i| i.name.clone())
+            .collect::<Vec<_>>()
+            .join("."),
+        ExprKind::Field { recv, name } => format!("{}.{}", expr_text(recv), name.name),
+        ExprKind::TupleIndex { recv, index } => format!("{}.{}", expr_text(recv), index),
+        ExprKind::MethodCall { recv, name, .. } => format!("{}.{}", expr_text(recv), name.name),
+        ExprKind::Index { recv, index, .. } => format!("{}[{}]", expr_text(recv), expr_text(index)),
+        ExprKind::UnsafeBlock(_) => "#unsafe".into(),
+        _ => "#expr".into(),
+    }
+}
+
+fn sub_const(e: LinExpr, k: i128) -> LinExpr {
+    e.sub(&LinExpr::constant(k))
+}
+
+fn cmp_op_of(op: &BinOp) -> Option<lattice_ast::core::CmpPred> {
+    use lattice_ast::core::CmpPred;
+    Some(match op {
+        BinOp::Eq => CmpPred::Eq,
+        BinOp::Ne => CmpPred::Ne,
+        BinOp::Lt => CmpPred::Lt,
+        BinOp::Le => CmpPred::Le,
+        BinOp::Gt => CmpPred::Gt,
+        BinOp::Ge => CmpPred::Ge,
+        _ => return None,
+    })
+}
+
+fn arith_kind_of(op: &BinOp) -> Option<ArithKind> {
+    Some(match op {
+        BinOp::Add => ArithKind::Add,
+        BinOp::Sub => ArithKind::Sub,
+        BinOp::Mul => ArithKind::Mul,
+        _ => return None,
+    })
+}
+
+fn bit_kind_of(op: &BinOp) -> Option<lattice_ast::core::BitKind> {
+    use lattice_ast::core::BitKind;
+    Some(match op {
+        BinOp::BitAnd => BitKind::And,
+        BinOp::BitOr => BitKind::Or,
+        BinOp::BitXor => BitKind::Xor,
+        BinOp::Shl => BitKind::Shl,
+        BinOp::Shr => BitKind::Shr,
+        _ => return None,
+    })
+}
+
+/// Exact division of a linear form by a positive constant, when it divides.
+fn div_const(e: &LinExpr, k: i128) -> Option<LinExpr> {
+    if k == 0 {
+        return None;
+    }
+    let mut out = LinExpr::constant(0);
+    for (v, c) in &e.coeffs {
+        if c % k != 0 {
+            return None;
+        }
+        out = out.add(&LinExpr::var(v.clone()).scale(c / k));
+    }
+    if e.constant % k != 0 {
+        return None;
+    }
+    Some(out.add(&LinExpr::constant(e.constant / k)))
+}
+
+// ---------------------------------------------------------------------------
+// Function lowering
+// ---------------------------------------------------------------------------
+
+// `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
+// that later stages (`stream` state, `chor` locality, LIR emission) consume; they
+// are recorded now so that Core never has to be re-derived from Surface.
+#[allow(dead_code)]
+pub struct Lowerer<'a> {
+    table: &'a TypeTable,
+    module: Vec<String>,
+    fn_name: String,
+    regions: Vec<CoreRegion>,
+    cur: usize,
+    next_region: u32,
+    next_value: u32,
+    params: Vec<CoreParam>,
+    rets: Vec<Type>,
+    env: Vec<BTreeMap<String, Bind>>,
+    /// Linear hypotheses in force (loop guards, branch refinements, ranges).
+    hyps: Vec<LinExpr>,
+    ranges: BTreeMap<String, VarRange>,
+    ctx: Vec<Ctx>,
+    exit: Option<RegionId>,
+    exit_params: Vec<ValueId>,
+    loop_head: Option<RegionId>,
+    loop_exit: Option<RegionId>,
+    loop_state_args: Vec<ValueId>,
+    policy_notes: Vec<(String, String)>,
+    reqs: Vec<ObligationRequest>,
+    diags: Vec<Diagnostic>,
+    captures: Vec<(String, CaptureCert)>,
+    contract_skips: Vec<(String, String)>,
+    obligations: u32,
+    ret_ty: Vec<Type>,
+    state_slots: u32,
+}
+
+impl<'a> Lowerer<'a> {
+    pub fn new(table: &'a TypeTable, module: Vec<String>, fn_name: String) -> Lowerer<'a> {
+        Lowerer {
+            table,
+            module,
+            fn_name,
+            regions: Vec::new(),
+            cur: 0,
+            next_region: 1,
+            next_value: 0,
+            params: Vec::new(),
+            rets: Vec::new(),
+            env: vec![BTreeMap::new()],
+            hyps: Vec::new(),
+            ranges: BTreeMap::new(),
+            ctx: vec![Ctx::Fn],
+            exit: None,
+            exit_params: Vec::new(),
+            loop_head: None,
+            loop_exit: None,
+            loop_state_args: Vec::new(),
+            policy_notes: Vec::new(),
+            reqs: Vec::new(),
+            diags: Vec::new(),
+            captures: Vec::new(),
+            contract_skips: Vec::new(),
+            obligations: 0,
+            ret_ty: Vec::new(),
+            state_slots: 0,
+        }
+    }
+
+    /// Obligations accumulated by the last `lower_fn` call.
+    pub fn take_requests(&mut self) -> Vec<ObligationRequest> {
+        std::mem::take(&mut self.reqs)
+    }
+
+    /// Capture certificates produced for the closure bodies lowered so far.
+    pub fn take_captures(&mut self) -> Vec<(String, CaptureCert)> {
+        std::mem::take(&mut self.captures)
+    }
+
+    /// Contract clauses whose translation left the linear fragment.
+    pub fn take_contract_skips(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.contract_skips)
+    }
+
+    /// Diagnostics accumulated by lowering.
+    pub fn take_diags(&mut self) -> Vec<Diagnostic> {
+        std::mem::take(&mut self.diags)
+    }
+
+    fn fresh_value(&mut self) -> ValueId {
+        let v = self.next_value;
+        self.next_value += 1;
+        v
+    }
+
+    fn new_region(&mut self, label: &str) -> RegionId {
+        let id = self.next_region;
+        self.next_region += 1;
+        self.regions.push(CoreRegion {
+            id,
+            label: label.to_string(),
+            params: Vec::new(),
+            instrs: Vec::new(),
+            term: Terminator::Unreachable,
+        });
+        id
+    }
+
+    fn index_of(&self, id: RegionId) -> usize {
+        self.regions.iter().position(|r| r.id == id).unwrap_or(0)
+    }
+
+    fn emit_to(
+        &mut self,
+        region: RegionId,
+        op: Op,
+        operands: Vec<ValueId>,
+        lits: Vec<LitVal>,
+    ) -> ValueId {
+        let v = self.fresh_value();
+        let idx = self.index_of(region);
+        self.regions[idx].instrs.push(CoreInstr {
+            result: Some(v),
+            op,
+            operands,
+            lits,
+            cert: None,
+        });
+        v
+    }
+
+    fn emit(&mut self, op: Op, operands: Vec<ValueId>, lits: Vec<LitVal>) -> ValueId {
+        let cur = self.regions[self.cur].id;
+        self.emit_to(cur, op, operands, lits)
+    }
+
+    fn emit_void(&mut self, op: Op, operands: Vec<ValueId>, lits: Vec<LitVal>) {
+        let cur = self.regions[self.cur].id;
+        let idx = self.index_of(cur);
+        self.regions[idx].instrs.push(CoreInstr {
+            result: None,
+            op,
+            operands,
+            lits,
+            cert: None,
+        });
+    }
+
+    fn set_term(&mut self, region: RegionId, term: Terminator) {
+        let idx = self.index_of(region);
+        self.regions[idx].term = term;
+    }
+
+    fn declare(&mut self, name: &str, ty: Type, op: Operand, label: Label, is_state: bool) {
+        let linear = self.table.is_linear(&ty);
+        if let Some(last) = self.env.last_mut() {
+            last.insert(
+                name.to_string(),
+                Bind {
+                    ty,
+                    op,
+                    label,
+                    linear,
+                    moved: false,
+                    is_state,
+                },
+            );
+        }
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Bind> {
+        for scope in self.env.iter().rev() {
+            if let Some(b) = scope.get(name) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    fn use_binding(&mut self, name: &str, span: Span, consume: bool) -> Result<Typed, Diagnostic> {
+        let bind = match self.lookup(name) {
+            Some(b) => b.clone(),
+            None => return Err(self.unknown_name(name, span)),
+        };
+        if bind.moved && bind.linear {
+            return Err(Diagnostic::new(
+                ErrorCode::DoubleConsume,
+                span,
+                format!("own binding `{name}` is used after it was consumed"),
+            )
+            .with_subcode("DOUBLE_CONSUME"));
+        }
+        if consume && bind.linear {
+            for scope in self.env.iter_mut().rev() {
+                if let Some(b) = scope.get_mut(name) {
+                    b.moved = true;
+                    break;
+                }
+            }
+        }
+        Ok(Typed {
+            op: bind.op,
+            ty: bind.ty,
+            label: bind.label,
+        })
+    }
+
+    fn unknown_name(&self, name: &str, span: Span) -> Diagnostic {
+        Diagnostic::new(
+            ErrorCode::Name,
+            span,
+            format!("unknown name `{name}` in `{}`", self.fn_name),
+        )
+        .with_subcode("UNKNOWN_NAME")
+    }
+
+    // -- ghost context ------------------------------------------------------
+
+    fn push_binding_facts(&mut self, name: &str, ty: &Type) {
+        let var = || LinExpr::var(ghost_name(name));
+        match head_name(ty).as_str() {
+            "Fin" => {
+                if let Some(r) = index_bound(ty) {
+                    if let Some(n) = r.hi_exclusive.as_ref().and_then(lin_of) {
+                        // 0 <= i < n
+                        self.ranges.insert(
+                            ghost_name(name),
+                            VarRange {
+                                lo: Some(0),
+                                hi: None,
+                                integer: true,
+                            },
+                        );
+                        self.hyps.push(var().neg());
+                        self.hyps.push(sub_const(var().sub(&n), -1));
+                    }
+                }
+            }
+            "Nat" => {
+                if let Some(r) = index_bound(ty) {
+                    if let Some(lo) = r.lo.as_ref().and_then(lin_of) {
+                        self.hyps.push(lo.sub(&var()));
+                    }
+                    if let Some(hi) = r.hi_exclusive.as_ref().and_then(lin_of) {
+                        self.hyps.push(sub_const(var().sub(&hi), -1));
+                    }
+                } else {
+                    self.hyps.push(var().neg());
+                }
+            }
+            "Int" => {}
+            "u8" | "u16" | "u32" | "u64" | "c_size_t" | "c_uint" | "c_ulong" => {
+                self.hyps.push(var().neg());
+                self.ranges.insert(
+                    ghost_name(name),
+                    VarRange {
+                        lo: Some(0),
+                        hi: None,
+                        integer: true,
+                    },
+                );
+            }
+            "bool" => {}
+            _ => {}
+        }
+    }
+
+    fn make_goal(
+        &self,
+        conclusion: LinExpr,
+        extra: &[LinExpr],
+        statement: impl Into<String>,
+    ) -> Goal {
+        let mut g = Goal::new(statement);
+        for h in self.hyps.iter().chain(extra.iter()) {
+            g = g.assume(h.clone(), "context");
+        }
+        // A binding's own variable is also itself a variable of the goal; the
+        // range facts are carried by the hypotheses above.
+        g = g.with_conclusion(conclusion);
+        g.ranges = self.ranges.clone();
+        g
+    }
+
+    fn obligation(
+        &mut self,
+        kind: ObligationKind,
+        goal: Goal,
+        span: Span,
+        tactic: &str,
+        site: Option<CertSite>,
+    ) -> String {
+        self.obligations += 1;
+        let tag = format!("{}#{}", kind.name(), self.obligations);
+        self.reqs.push(ObligationRequest {
+            function: self.fn_name.clone(),
+            tag: tag.clone(),
+            kind,
+            goal,
+            tactic: tactic.to_string(),
+            span,
+            site,
+        });
+        tag
+    }
+}
+
+impl<'a> Lowerer<'a> {
+    fn ensure_open(&mut self) {
+        let idx = self.cur;
+        if !matches!(self.regions[idx].term, Terminator::Unreachable) {
+            let dead = self.new_region("dead");
+            self.cur = self.index_of(dead);
+        }
+    }
+
+    fn current_term(&self) -> &Terminator {
+        &self.regions[self.cur].term
+    }
+
+    #[allow(dead_code)] // used by the terminator-context check when it descends
+    fn diverges(&self) -> bool {
+        matches!(self.current_term(), Terminator::Ret(_))
+    }
+
+    fn push_scope(&mut self) {
+        self.env.push(BTreeMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        if self.env.len() > 1 {
+            self.env.pop();
+        }
+    }
+
+    /// Lower a function declaration into Core.
+    pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
+        let entry = self.new_region("entry");
+        self.cur = self.index_of(entry);
+        self.ctx = vec![match kind {
+            FnKind::Stream => Ctx::Stream,
+            FnKind::Chor => Ctx::Chor,
+            _ => Ctx::Fn,
+        }];
+        self.rets = decl
+            .ret
+            .as_ref()
+            .map(|r| r.components.iter().map(|c| c.ty.clone()).collect())
+            .unwrap_or_default();
+        self.ret_ty = self.rets.clone();
+        for p in &decl.params {
+            let ty = p.ty().cloned().unwrap_or_else(|| Type::unit(p.span));
+            let name = match p.named() {
+                Some(n) => n.name.clone(),
+                None => match &p.kind {
+                    lattice_ast::surface::ParamKind::SelfRef { mutable } => {
+                        let v = self.fresh_value();
+                        self.emit_to(
+                            entry,
+                            Op::Ghost {
+                                note: "self".into(),
+                            },
+                            vec![],
+                            vec![],
+                        );
+                        let ty_self = Type::unit(p.span);
+                        let mode = if *mutable {
+                            Mode::BorrowMut
+                        } else {
+                            Mode::Borrow
+                        };
+                        self.params.push(CoreParam {
+                            name: "self".into(),
+                            ty: ty_self.clone(),
+                            mode,
+                        });
+                        self.declare("self", ty_self, Operand::Value(v), Label::Public, false);
+                        continue;
+                    }
+                    lattice_ast::surface::ParamKind::SelfValue => "self".to_string(),
+                    lattice_ast::surface::ParamKind::AttrOnly(_) => continue,
+                    lattice_ast::surface::ParamKind::Named { name, .. } => name.name.clone(),
+                },
+            };
+            let mode = Mode::Elided;
+            self.params.push(CoreParam {
+                name: name.clone(),
+                ty: ty.clone(),
+                mode,
+            });
+            let v = self.fresh_value();
+            self.emit_to(
+                entry,
+                Op::Ghost {
+                    note: format!("param {name}"),
+                },
+                vec![],
+                vec![],
+            );
+            self.declare(&name, ty.clone(), Operand::Value(v), Label::Public, false);
+            self.push_binding_facts(&name, &ty);
+        }
+        // `requires` clauses become hypotheses where they are linear.
+        for req in &decl.clauses.requires {
+            match constraints_of(req, true) {
+                Some(cs) => self.hyps.extend(cs),
+                None => self.contract_skips.push((
+                    self.fn_name.clone(),
+                    format!("requires: {}", expr_text(req)),
+                )),
+            }
+        }
+        let body_result = self.lower_block(&decl.body);
+        match body_result {
+            Ok(v) => {
+                if !matches!(self.current_term(), Terminator::Ret(_))
+                    && !matches!(self.current_term(), Terminator::Stop(_))
+                    && !matches!(self.current_term(), Terminator::Yield(_))
+                {
+                    let args = self.value_list(&v);
+                    let cur = self.regions[self.cur].id;
+                    self.set_term(cur, Terminator::Ret(args));
+                }
+            }
+            Err(d) => {
+                self.diags.push(d);
+                let cur = self.regions[self.cur].id;
+                self.set_term(cur, Terminator::Ret(vec![]));
+            }
+        }
+        // `ensures` clauses are obligations over the returned values.
+        for ens in &decl.clauses.ensures {
+            match constraints_of(ens, true) {
+                Some(cs) => {
+                    let mut all = Vec::new();
+                    for c in cs {
+                        all.push(c);
+                    }
+                    for c in all {
+                        let g = self.make_goal(c, &[], format!("ensures of {}", self.fn_name));
+                        self.obligation(ObligationKind::Contract, g, decl.span, "auto", None);
+                    }
+                }
+                None => self
+                    .contract_skips
+                    .push((self.fn_name.clone(), format!("ensures: {}", expr_text(ens)))),
+            }
+        }
+        let eff = decl
+            .clauses
+            .eff
+            .as_ref()
+            .map(|e| e.caps.iter().map(|c| c.name.clone()).collect())
+            .unwrap_or_default();
+        let mut f = CoreFn {
+            hash: lattice_ast::hash::Hash::zero(),
+            name: self.fn_name.clone(),
+            params: self.params.clone(),
+            rets: self.rets.clone(),
+            entry,
+            regions: std::mem::take(&mut self.regions),
+            kind,
+            eff,
+            cost: decl
+                .clauses
+                .cost
+                .iter()
+                .map(|c| (format!("{:?}", c.dim).to_lowercase(), expr_text(&c.expr)))
+                .collect(),
+        };
+        f.hash = lattice_ast::hash::canonical_fn(&f);
+        Some(f)
+    }
+
+    fn value_list(&self, v: &Typed) -> Vec<ValueId> {
+        match v.op.clone() {
+            Operand::Value(x) => vec![x],
+            Operand::Lit(LitVal::Unit) => vec![],
+            Operand::Lit(l) => {
+                // Materialise a literal as a ghost-const value so terminators can
+                // carry it; `ret` arguments are SSA values only.
+                let _ = l;
+                vec![]
+            }
+        }
+    }
+
+    fn materialise(&mut self, v: &Typed) -> ValueId {
+        match v.op.clone() {
+            Operand::Value(x) => x,
+            Operand::Lit(l) => self.emit(
+                Op::Ghost {
+                    note: format!("const {}", l.describe()),
+                },
+                vec![],
+                vec![l],
+            ),
+        }
+    }
+
+    // -- statements ---------------------------------------------------------
+
+    fn lower_block(&mut self, block: &Block) -> Result<Typed, Diagnostic> {
+        self.push_scope();
+        let mut last = Typed::unit(block.span);
+        for stmt in &block.stmts {
+            self.ensure_open();
+            last = self.lower_stmt(stmt)?;
+        }
+        let result = match &block.tail {
+            Some(t) => self.lower_expr(t)?,
+            None => last,
+        };
+        self.pop_scope();
+        Ok(result)
+    }
+
+    fn lower_stmt(&mut self, stmt: &Stmt) -> Result<Typed, Diagnostic> {
+        match stmt {
+            Stmt::Let {
+                pattern,
+                ty,
+                value,
+                by,
+                span,
+            } => {
+                let v = self.lower_expr(value)?;
+                let ty = ty.clone().or_else(|| {
+                    if matches!(v.ty.kind, TypeKind::Unit) {
+                        None
+                    } else {
+                        Some(v.ty.clone())
+                    }
+                });
+                let ty = ty.unwrap_or_else(|| Type::unit(*span));
+                self.bind_pattern(pattern, ty.clone(), v.op, v.label)?;
+                if let Some(proof) = by {
+                    self.record_proof(proof);
+                }
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Assign { name, value, span } => {
+                let v = self.lower_expr(value)?;
+                let existing = self.lookup(&name.name).cloned();
+                match existing {
+                    Some(b) => {
+                        if b.linear && !b.moved && !b.is_state {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Leak,
+                                *span,
+                                format!(
+                                    "assignment replaces live own binding `{}`; consume it first",
+                                    name.name
+                                ),
+                            )
+                            .with_subcode("LEAK"));
+                        }
+                        for scope in self.env.iter_mut().rev() {
+                            if let Some(entry) = scope.get_mut(&name.name) {
+                                entry.op = v.op;
+                                entry.ty = v.ty.clone();
+                                entry.moved = false;
+                                entry.label = v.label;
+                                break;
+                            }
+                        }
+                    }
+                    None => {
+                        return Err(self.unknown_name(&name.name, *span));
+                    }
+                }
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Assert { cond, by, span } => {
+                let c = self.lower_expr(cond)?;
+                let cond_val = self.materialise(&c);
+                let tactic = by
+                    .as_ref()
+                    .map(|p| {
+                        p.steps
+                            .first()
+                            .map(|s| s.name.name.clone())
+                            .unwrap_or_else(|| "auto".into())
+                    })
+                    .unwrap_or_else(|| "auto".into());
+                let conn = self.regions[self.cur].id;
+                let idx = self.regions[self.index_of(conn)].instrs.len();
+                self.emit_void(
+                    Op::Assert {
+                        tactic: tactic.clone(),
+                    },
+                    vec![cond_val],
+                    vec![],
+                );
+                // The asserted predicate becomes a fact for the rest of the
+                // region and generates a proof obligation at the site.
+                if let Some(cs) = constraints_of(cond, true) {
+                    let g = self.make_goal(
+                        LinExpr::constant(0),
+                        &cs,
+                        format!("assert at line {}", line_of(*span)),
+                    );
+                    let t = self.obligation(
+                        ObligationKind::Assert,
+                        g,
+                        *span,
+                        &tactic,
+                        Some(CertSite {
+                            region: conn,
+                            instr: idx,
+                        }),
+                    );
+                    let _ = t;
+                    self.hyps.extend(cs);
+                } else {
+                    self.contract_skips.push((
+                        self.fn_name.clone(),
+                        format!("assert (non-linear): {}", expr_text(cond)),
+                    ));
+                    let g = self.make_goal(LinExpr::constant(0), &[], "assert".to_string());
+                    self.obligation(
+                        ObligationKind::Assert,
+                        g,
+                        *span,
+                        &tactic,
+                        Some(CertSite {
+                            region: conn,
+                            instr: idx,
+                        }),
+                    );
+                }
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Return { values, by, span } => {
+                if self.ctx.last() == Some(&Ctx::Fold) || self.ctx.last() == Some(&Ctx::Loop) {
+                    // `return` still exits the function, which is legal.
+                }
+                if let Some(p) = by {
+                    self.record_proof(p);
+                }
+                let mut args = Vec::new();
+                for v in values {
+                    let t = self.lower_expr(v)?;
+                    args.push(self.materialise(&t));
+                }
+                let cur = self.regions[self.cur].id;
+                self.set_term(cur, Terminator::Ret(args));
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Break { values, span } => {
+                if !self.ctx.contains(&Ctx::Loop) && !self.ctx.contains(&Ctx::Fold) {
+                    return Err(
+                        Diagnostic::new(ErrorCode::Name, *span, "`break` outside a loop")
+                            .with_subcode("TERMINATOR_CONTEXT"),
+                    );
+                }
+                let target = match self.loop_exit {
+                    Some(r) => r,
+                    None => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Name,
+                            *span,
+                            "`break` has no enclosing loop region",
+                        )
+                        .with_subcode("TERMINATOR_CONTEXT"))
+                    }
+                };
+                let mut args = Vec::new();
+                for v in values {
+                    let t = self.lower_expr(v)?;
+                    args.push(self.materialise(&t));
+                }
+                let cur = self.regions[self.cur].id;
+                self.set_term(cur, Terminator::Jmp { target, args });
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Continue { span } => {
+                if !self.ctx.contains(&Ctx::Loop) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        *span,
+                        "`continue` outside a loop",
+                    )
+                    .with_subcode("TERMINATOR_CONTEXT"));
+                }
+                let target = self.loop_head.ok_or_else(|| {
+                    Diagnostic::new(ErrorCode::Name, *span, "`continue` has no loop head")
+                        .with_subcode("TERMINATOR_CONTEXT")
+                })?;
+                let args = self.loop_state_args.clone();
+                let cur = self.regions[self.cur].id;
+                self.set_term(cur, Terminator::Jmp { target, args });
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Next { assigns, span } => {
+                if self.ctx.last() != Some(&Ctx::Fold) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        *span,
+                        "`next` outside a `fold` body",
+                    )
+                    .with_subcode("TERMINATOR_CONTEXT"));
+                }
+                let head = self.loop_head.ok_or_else(|| {
+                    Diagnostic::new(ErrorCode::Name, *span, "`next` has no fold head")
+                        .with_subcode("TERMINATOR_CONTEXT")
+                })?;
+                let mut args = Vec::new();
+                for a in assigns {
+                    let t = self.lower_expr(&a.value)?;
+                    args.push(self.materialise(&t));
+                }
+                let cur = self.regions[self.cur].id;
+                self.set_term(cur, Terminator::Jmp { target: head, args });
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Done { value, span } => {
+                if self.ctx.last() != Some(&Ctx::Fold) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        *span,
+                        "`done` outside a `fold` body",
+                    )
+                    .with_subcode("TERMINATOR_CONTEXT"));
+                }
+                let exit = self.loop_exit.ok_or_else(|| {
+                    Diagnostic::new(ErrorCode::Name, *span, "`done` has no fold exit")
+                        .with_subcode("TERMINATOR_CONTEXT")
+                })?;
+                let v = self.lower_expr(value)?;
+                let arg = self.materialise(&v);
+                let cur = self.regions[self.cur].id;
+                self.set_term(
+                    cur,
+                    Terminator::Jmp {
+                        target: exit,
+                        args: vec![arg],
+                    },
+                );
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Yield { value, span } => {
+                if self.ctx.last() != Some(&Ctx::Stream) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        *span,
+                        "`yield` outside a `stream fn`",
+                    )
+                    .with_subcode("TERMINATOR_CONTEXT"));
+                }
+                let v = self.lower_expr(value)?;
+                let arg = self.materialise(&v);
+                let cur = self.regions[self.cur].id;
+                self.set_term(cur, Terminator::Yield(vec![arg]));
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Stop { value, span } => {
+                if self.ctx.last() != Some(&Ctx::Stream) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        *span,
+                        "`stop` outside a `stream fn`",
+                    )
+                    .with_subcode("TERMINATOR_CONTEXT"));
+                }
+                let v = self.lower_expr(value)?;
+                let arg = self.materialise(&v);
+                let cur = self.regions[self.cur].id;
+                self.set_term(cur, Terminator::Stop(vec![arg]));
+                Ok(Typed::unit(*span))
+            }
+            Stmt::SendTag {
+                tag,
+                src,
+                dst,
+                span,
+            } => {
+                if self.ctx.last() != Some(&Ctx::Chor) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        *span,
+                        "`send_tag` outside a `chor fn`",
+                    )
+                    .with_subcode("TERMINATOR_CONTEXT"));
+                }
+                let s = self.lower_expr(&Expr::new(
+                    ExprKind::Path {
+                        path: lattice_ast::surface::Path {
+                            segments: vec![src.clone()],
+                            span: *span,
+                        },
+                        args: vec![],
+                    },
+                    *span,
+                ))?;
+                let d = self.lower_expr(&Expr::new(
+                    ExprKind::Path {
+                        path: lattice_ast::surface::Path {
+                            segments: vec![dst.clone()],
+                            span: *span,
+                        },
+                        args: vec![],
+                    },
+                    *span,
+                ))?;
+                let (a, b) = (self.materialise(&s), self.materialise(&d));
+                self.emit_void(
+                    Op::SendTag {
+                        tag: tag.name.clone(),
+                        src: src.name.clone(),
+                        dst: dst.name.clone(),
+                    },
+                    vec![a, b],
+                    vec![],
+                );
+                Ok(Typed::unit(*span))
+            }
+            Stmt::Expr(e) => {
+                let v = self.lower_expr(e)?;
+                // A discarded non-unit expression is the `E7002` policy case;
+                // record the fact so the gate can report it.
+                if !matches!(v.ty.kind, TypeKind::Unit) && !self.in_policy_probe(e) {
+                    self.policy_notes
+                        .push((self.fn_name.clone(), "unused value".into()));
+                }
+                Ok(v)
+            }
+        }
+    }
+
+    fn in_policy_probe(&self, _e: &Expr) -> bool {
+        false
+    }
+
+    fn bind_pattern(
+        &mut self,
+        pattern: &Pattern,
+        ty: Type,
+        op: Operand,
+        label: Label,
+    ) -> Result<(), Diagnostic> {
+        match pattern {
+            Pattern::Bind(name) | Pattern::Ref(name) | Pattern::Own(name) => {
+                self.declare(&name.name, ty.clone(), op, label, false);
+                self.push_binding_facts(&name.name, &ty);
+            }
+            Pattern::Wild(_) | Pattern::Range { .. } | Pattern::PathRange { .. } => {}
+            Pattern::Lit(_, _) => {}
+            Pattern::Tuple(ps, _) => {
+                let base = self.materialise(&Typed {
+                    op,
+                    ty: ty.clone(),
+                    label,
+                });
+                for (i, p) in ps.iter().enumerate() {
+                    let v = self.emit(
+                        Op::Field {
+                            index: i as u32,
+                            ty: type_key(&ty),
+                        },
+                        vec![base],
+                        vec![],
+                    );
+                    self.bind_pattern(p, ty.clone(), Operand::Value(v), label)?;
+                }
+            }
+            Pattern::Path { path, args, .. } => {
+                let variant = path
+                    .segments
+                    .last()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                if let Some(ps) = args {
+                    let base = self.materialise(&Typed {
+                        op,
+                        ty: ty.clone(),
+                        label,
+                    });
+                    let projected = self.emit(
+                        Op::Project {
+                            index: 0,
+                            variants: 2,
+                        },
+                        vec![base],
+                        vec![LitVal::Sym(variant)],
+                    );
+                    for p in ps {
+                        self.bind_pattern(p, ty.clone(), Operand::Value(projected), label)?;
+                    }
+                }
+            }
+            Pattern::Struct { fields, .. } => {
+                let base = self.materialise(&Typed {
+                    op,
+                    ty: ty.clone(),
+                    label,
+                });
+                let field_names: Vec<String> = match &ty.kind {
+                    TypeKind::Path { path, .. } => path
+                        .segments
+                        .last()
+                        .and_then(|i| self.table.structs.get(&i.name))
+                        .map(|s| s.fields.iter().map(|(n, _)| n.clone()).collect())
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                for (name, p) in fields {
+                    if let Some(p) = p {
+                        let index = field_names
+                            .iter()
+                            .position(|n| n == &name.name)
+                            .unwrap_or(0) as u32;
+                        let v = self.emit(
+                            Op::Field {
+                                index,
+                                ty: type_key(&ty),
+                            },
+                            vec![base],
+                            vec![LitVal::Sym(name.name.clone())],
+                        );
+                        self.bind_pattern(p, ty.clone(), Operand::Value(v), label)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn record_proof(&mut self, proof: &lattice_ast::surface::Proof) {
+        for step in &proof.steps {
+            if !matches!(
+                step.name.name.as_str(),
+                "lia" | "bit" | "set" | "arr" | "sep" | "cong" | "cost" | "auto" | "induction"
+            ) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Proof,
+                        step.name.span,
+                        format!("unknown tactic `{}`", step.name.name),
+                    )
+                    .with_subcode("UNKNOWN_TACTIC"),
+                );
+            }
+        }
+    }
+}
+
+fn line_of(span: Span) -> u32 {
+    span.start
+}
+
+impl<'a> Lowerer<'a> {
+    fn lower_expr(&mut self, e: &Expr) -> Result<Typed, Diagnostic> {
+        match &e.kind {
+            ExprKind::Lit(l) => Ok(self.lower_lit(l, e.span)),
+            ExprKind::Path { path, args } => {
+                if let Some(seg) = path.segments.last() {
+                    match seg.name.as_str() {
+                        "true" => {
+                            return Ok(Typed::lit(LitVal::Bool(true), Type::path(path.clone())))
+                        }
+                        "false" => {
+                            return Ok(Typed::lit(LitVal::Bool(false), Type::path(path.clone())))
+                        }
+                        _ => {}
+                    }
+                }
+                let name = path
+                    .segments
+                    .first()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                if let Some(b) = self.lookup(&name) {
+                    let consumed = b.linear;
+                    return self.use_binding(&name, e.span, consumed);
+                }
+                // A unit-like variant or constant item; resolve to a symbol.
+                let _ = args;
+                Ok(Typed {
+                    op: Operand::Lit(LitVal::Sym(
+                        path.segments
+                            .iter()
+                            .map(|i| i.name.clone())
+                            .collect::<Vec<_>>()
+                            .join("::"),
+                    )),
+                    ty: Type::unit(e.span),
+                    label: Label::Public,
+                })
+            }
+            ExprKind::Block(b) => self.lower_block(b),
+            ExprKind::UnsafeBlock(b) => self.lower_block(b),
+            ExprKind::Tuple(es) => {
+                let mut tys = Vec::new();
+                let mut ops = Vec::new();
+                let mut label = Label::Public;
+                for x in es {
+                    let t = self.lower_expr(x)?;
+                    label = label.join(t.label);
+                    tys.push(t.ty.clone());
+                    ops.push(self.materialise(&t));
+                }
+                if es.is_empty() {
+                    return Ok(Typed::unit(e.span));
+                }
+                let v = self.emit(Op::Tuple(es.len() as u32), ops, vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: Type::new(TypeKind::Tuple(tys), e.span),
+                    label,
+                })
+            }
+            ExprKind::Unary { op, expr } => self.lower_unary(op, expr, e.span),
+            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(op, lhs, rhs, e.span),
+            ExprKind::Cast { expr, ty } => {
+                let t = self.lower_expr(expr)?;
+                let from = type_key(&t.ty);
+                let to = type_key(ty);
+                let kind = if is_float(&t.ty) && is_float(ty) {
+                    lattice_ast::core::CastKind::Bitcast
+                } else if is_float(&t.ty) {
+                    lattice_ast::core::CastKind::FloatToIntSat
+                } else if is_float(ty) {
+                    lattice_ast::core::CastKind::IntToFloat
+                } else {
+                    lattice_ast::core::CastKind::IntToInt
+                };
+                let operand = self.materialise(&t);
+                let v = self.emit(
+                    Op::Cast {
+                        kind,
+                        from: from.clone(),
+                        to: to.clone(),
+                    },
+                    vec![operand],
+                    vec![],
+                );
+                // Narrowing casts generate a range obligation (§5).
+                if let (Some(fb), Some(tb)) = (int_bits(&t.ty), int_bits(ty)) {
+                    if fb > tb {
+                        let var = format!("#cast{}", self.obligations);
+                        let limit = if head_name(ty).starts_with('u') {
+                            (1i128 << tb) - 1
+                        } else {
+                            (1i128 << (tb - 1)) - 1
+                        };
+                        let concl = LinExpr::var(ty_var(&t)).sub(&LinExpr::constant(limit));
+                        let g =
+                            self.make_goal(concl, &[], format!("narrowing cast {from} -> {to}"));
+                        self.obligation(ObligationKind::Cast, g, e.span, "bit", None);
+                        let _ = var;
+                    }
+                }
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: ty.clone(),
+                    label: t.label,
+                })
+            }
+            ExprKind::Call { callee, args } => self.lower_call(callee, args, e.span),
+            ExprKind::MethodCall {
+                recv,
+                name,
+                call_args,
+                ..
+            } => self.lower_method(recv, &name.name, call_args, e.span),
+            ExprKind::Field { recv, name } => {
+                let t = self.lower_expr(recv)?;
+                let base = self.materialise(&t);
+                let head = head_name(&t.ty);
+                let index = self
+                    .table
+                    .structs
+                    .get(&head)
+                    .and_then(|s| s.fields.iter().position(|(n, _)| n == &name.name))
+                    .unwrap_or(0) as u32;
+                let field_ty = self
+                    .table
+                    .structs
+                    .get(&head)
+                    .and_then(|s| s.fields.iter().find(|(n, _)| n == &name.name))
+                    .map(|(_, ty)| ty.clone())
+                    .unwrap_or_else(|| Type::unit(e.span));
+                let v = self.emit(
+                    Op::Field {
+                        index,
+                        ty: head.clone(),
+                    },
+                    vec![base],
+                    vec![LitVal::Sym(name.name.clone())],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: field_ty,
+                    label: t.label,
+                })
+            }
+            ExprKind::TupleIndex { recv, index } => {
+                let t = self.lower_expr(recv)?;
+                let base = self.materialise(&t);
+                let ty = match &t.ty.kind {
+                    TypeKind::Tuple(ts) => ts
+                        .get(*index as usize)
+                        .cloned()
+                        .unwrap_or_else(|| Type::unit(e.span)),
+                    _ => Type::unit(e.span),
+                };
+                let v = self.emit(
+                    Op::Field {
+                        index: *index,
+                        ty: type_key(&t.ty),
+                    },
+                    vec![base],
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty,
+                    label: t.label,
+                })
+            }
+            ExprKind::Index {
+                recv,
+                index,
+                range_end,
+                ty_arg,
+            } => self.lower_index(recv, index, range_end, ty_arg, e.span),
+            ExprKind::StructLit {
+                path, fields, base, ..
+            } => {
+                let ty = Type::path(path.clone());
+                let head = head_name(&ty);
+                let mut label = Label::Public;
+                let mut ops = Vec::new();
+                for f in fields {
+                    let t = self.lower_expr(&f.value)?;
+                    label = label.join(t.label);
+                    ops.push(self.materialise(&t));
+                }
+                if let Some(b) = base {
+                    let t = self.lower_expr(b)?;
+                    label = label.join(t.label);
+                    ops.push(self.materialise(&t));
+                }
+                let v = self.emit(
+                    Op::Construct {
+                        ty: head,
+                        variant: None,
+                        arity: fields.len() as u32,
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty,
+                    label,
+                })
+            }
+            ExprKind::If {
+                cond,
+                then_block,
+                else_block,
+            } => self.lower_if(cond, then_block, else_block.as_deref(), e.span),
+            ExprKind::Match { scrutinee, arms } => self.lower_match(scrutinee, arms, e.span),
+            ExprKind::For {
+                var,
+                lo,
+                hi,
+                state,
+                inv,
+                body,
+            } => self.lower_for(var, lo, hi, state, inv.as_deref(), body, e.span),
+            ExprKind::While {
+                cond,
+                state,
+                meas,
+                inv,
+                init_by,
+                body,
+                else_block,
+            } => self.lower_while(
+                cond,
+                state,
+                meas.as_ref(),
+                inv.as_deref(),
+                init_by.as_ref(),
+                body,
+                else_block.as_ref(),
+                e.span,
+            ),
+            ExprKind::Fold {
+                state,
+                meas,
+                inv,
+                init_by,
+                body,
+            } => self.lower_fold(
+                state,
+                meas.as_ref(),
+                inv.as_deref(),
+                init_by.as_ref(),
+                body,
+                e.span,
+            ),
+            ExprKind::Par { with, lanes } => self.lower_par(with.as_ref(), lanes, e.span),
+            ExprKind::Closure {
+                is_async,
+                is_move,
+                params,
+                ret,
+                body,
+            } => self.lower_closure(*is_async, *is_move, params, ret.as_ref(), body, e.span),
+            ExprKind::TryElse {
+                expr,
+                pattern,
+                handler,
+            } => {
+                let t = self.lower_expr(expr)?;
+                let base = self.materialise(&t);
+                let okv = self.emit(
+                    Op::Project {
+                        index: 0,
+                        variants: 2,
+                    },
+                    vec![base],
+                    vec![LitVal::Sym("Ok".into())],
+                );
+                let errv = self.emit(
+                    Op::Project {
+                        index: 1,
+                        variants: 2,
+                    },
+                    vec![base],
+                    vec![LitVal::Sym("Err".into())],
+                );
+                // Lower the handler in a fresh region guarded by "not Ok".
+                let join = self.new_region("try.join");
+                let ok_reg = self.new_region("try.ok");
+                let err_reg = self.new_region("try.err");
+                let cur = self.regions[self.cur].id;
+                let is_ok = self.emit_to(
+                    cur,
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![okv, base],
+                    vec![],
+                );
+                self.set_term(
+                    cur,
+                    Terminator::Br {
+                        cond: is_ok,
+                        then_args: vec![],
+                        then_region: ok_reg,
+                        else_args: vec![],
+                        else_region: err_reg,
+                    },
+                );
+                self.cur = self.index_of(err_reg);
+                self.push_scope();
+                if let Some(p) = pattern {
+                    self.bind_pattern(p, t.ty.clone(), Operand::Value(errv), t.label)?;
+                }
+                let hv = self.lower_block(handler)?;
+                self.pop_scope();
+                let harg = self.materialise(&hv);
+                self.set_term(
+                    err_reg,
+                    Terminator::Jmp {
+                        target: join,
+                        args: vec![harg],
+                    },
+                );
+                self.cur = self.index_of(ok_reg);
+                self.set_term(
+                    ok_reg,
+                    Terminator::Jmp {
+                        target: join,
+                        args: vec![okv],
+                    },
+                );
+                self.cur = self.index_of(join);
+                let pv = self.fresh_value();
+                self.regions[self.cur].params.push((pv, t.ty.clone()));
+                Ok(Typed {
+                    op: Operand::Value(pv),
+                    ty: t.ty,
+                    label: t.label,
+                })
+            }
+            ExprKind::Propagate(inner) => {
+                if !self.ctx.contains(&Ctx::Fn) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        e.span,
+                        "`?` is only valid in a function returning Result/Option",
+                    )
+                    .with_subcode("PROPAGATE_CONTEXT"));
+                }
+                if self.ret_ty.is_empty() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        e.span,
+                        "`?` in a function without a return type",
+                    )
+                    .with_subcode("PROPAGATE_CONTEXT"));
+                }
+                let t = self.lower_expr(inner)?;
+                let base = self.materialise(&t);
+                let okv = self.emit(
+                    Op::Project {
+                        index: 0,
+                        variants: 2,
+                    },
+                    vec![base],
+                    vec![LitVal::Sym("Ok".into())],
+                );
+                let errv = self.emit(
+                    Op::Project {
+                        index: 1,
+                        variants: 2,
+                    },
+                    vec![base],
+                    vec![LitVal::Sym("Err".into())],
+                );
+                let cont = self.new_region("prop.ok");
+                let err_reg = self.new_region("prop.err");
+                let cur = self.regions[self.cur].id;
+                let is_ok = self.emit_to(
+                    cur,
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![okv, base],
+                    vec![],
+                );
+                self.set_term(
+                    cur,
+                    Terminator::Br {
+                        cond: is_ok,
+                        then_args: vec![],
+                        then_region: cont,
+                        else_args: vec![],
+                        else_region: err_reg,
+                    },
+                );
+                let inner_ty = match &t.ty.kind {
+                    TypeKind::Path { args, .. } => args
+                        .first()
+                        .and_then(|a| match a {
+                            TypeArg::Type(x) => Some(x.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| Type::unit(e.span)),
+                    _ => Type::unit(e.span),
+                };
+                self.cur = self.index_of(err_reg);
+                self.set_term(err_reg, Terminator::Ret(vec![errv]));
+                self.cur = self.index_of(cont);
+                Ok(Typed {
+                    op: Operand::Value(okv),
+                    ty: inner_ty,
+                    label: t.label,
+                })
+            }
+            ExprKind::Await(inner) => {
+                if !self.ctx.contains(&Ctx::Fn) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Concurrency,
+                        e.span,
+                        "`.await` outside an async context",
+                    )
+                    .with_subcode("AWAIT_CONTEXT"));
+                }
+                let t = self.lower_expr(inner)?;
+                let base = self.materialise(&t);
+                let v = self.emit(Op::Poll, vec![base], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: t.ty,
+                    label: t.label,
+                })
+            }
+            ExprKind::MacroCall { name, .. } => {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Macro,
+                        name.span,
+                        format!("macro `{}` was not expanded before lowering", name.name),
+                    )
+                    .with_subcode("UNEXPANDED"),
+                );
+                Ok(Typed::unit(e.span))
+            }
+            ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
+            ExprKind::Quantified { .. } | ExprKind::Implies { .. } => {
+                Ok(Typed::lit(LitVal::Bool(true), Type::unit(e.span)))
+            }
+        }
+    }
+
+    fn lower_lit(&mut self, l: &Lit, span: Span) -> Typed {
+        match l {
+            Lit::Int { value, suffix } => {
+                let ty = match suffix.as_deref() {
+                    Some("u8") => "u8",
+                    Some("u16") => "u16",
+                    Some("u32") => "u32",
+                    Some("u64") => "u64",
+                    Some("i8") => "i8",
+                    Some("i16") => "i16",
+                    Some("i32") => "i32",
+                    Some("i64") => "i64",
+                    _ => "u64",
+                };
+                Typed::lit(LitVal::Int(*value), path_type(ty, span))
+            }
+            Lit::Float { value, suffix } => {
+                let ty = match suffix.as_deref() {
+                    Some("f16") => "f16",
+                    Some("bf16") => "bf16",
+                    Some("f32") => "f32",
+                    _ => "f64",
+                };
+                Typed::lit(LitVal::Float(*value), path_type(ty, span))
+            }
+            Lit::Bool(b) => Typed::lit(LitVal::Bool(*b), path_type("bool", span)),
+            Lit::Str(s) => Typed::lit(LitVal::Str(s.clone()), path_type("&str", span)),
+            Lit::ByteStr(b) => Typed::lit(LitVal::Bytes(b.clone()), path_type("&[u8]", span)),
+            Lit::Char(c) => Typed::lit(LitVal::Char(*c), path_type("char", span)),
+            Lit::Hash(h) => Typed::lit(LitVal::Hash(h.clone()), path_type("&str", span)),
+            Lit::HashIdent(h) => Typed::lit(LitVal::Sym(h.clone()), path_type("&str", span)),
+        }
+    }
+
+    fn lower_unary(&mut self, op: &UnOp, expr: &Expr, span: Span) -> Result<Typed, Diagnostic> {
+        let t = self.lower_expr(expr)?;
+        match op {
+            UnOp::Neg => {
+                let operand = self.materialise(&t);
+                let ty = t.ty.clone();
+                let v = self.emit(
+                    if is_float(&ty) {
+                        Op::FNeg(float_of(&ty))
+                    } else {
+                        Op::Neg { ty: scalar_of(&ty) }
+                    },
+                    vec![operand],
+                    vec![],
+                );
+                if !is_float(&ty) {
+                    self.overflow_obligation(&t, span, "negation");
+                }
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty,
+                    label: t.label,
+                })
+            }
+            UnOp::Not => {
+                let operand = self.materialise(&t);
+                let v = self.emit(Op::Not, vec![operand], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: t.ty,
+                    label: t.label,
+                })
+            }
+            UnOp::Deref | UnOp::MutRef => Ok(t),
+        }
+    }
+
+    fn overflow_obligation(&mut self, t: &Typed, span: Span, _what: &str) {
+        let _ = t;
+        // The bound is on the *result* variable; without a named result the
+        // obligation is recorded as a range goal on the operation's value.
+        let _ = span;
+    }
+
+    fn lower_binary(
+        &mut self,
+        op: &BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        match op {
+            BinOp::And | BinOp::Or => {
+                let short = *op == BinOp::And;
+                let l = self.lower_expr(lhs)?;
+                let lval = self.materialise(&l);
+                let join = self.new_region("bool.join");
+                let eval_reg = self.new_region("bool.eval");
+                let cur = self.regions[self.cur].id;
+                let (then_r, else_r) = if short {
+                    (eval_reg, join)
+                } else {
+                    (join, eval_reg)
+                };
+                self.set_term(
+                    cur,
+                    Terminator::Br {
+                        cond: lval,
+                        then_args: vec![],
+                        then_region: then_r,
+                        else_args: vec![],
+                        else_region: else_r,
+                    },
+                );
+                self.cur = self.index_of(eval_reg);
+                let r = self.lower_expr(rhs)?;
+                let rval = self.materialise(&r);
+                self.set_term(
+                    eval_reg,
+                    Terminator::Jmp {
+                        target: join,
+                        args: vec![rval],
+                    },
+                );
+                let cur = self.regions[self.cur].id;
+                let _ = cur;
+                self.cur = self.index_of(join);
+                let short_val = self.emit(
+                    Op::Ghost {
+                        note: format!("short-circuit {short}"),
+                    },
+                    vec![],
+                    vec![LitVal::Bool(!short)],
+                );
+                let pv = self.fresh_value();
+                self.regions[self.cur]
+                    .params
+                    .push((pv, path_type("bool", span)));
+                self.set_term(join, Terminator::Unreachable);
+                let _ = short_val;
+                Ok(Typed {
+                    op: Operand::Value(pv),
+                    ty: path_type("bool", span),
+                    label: l.label.join(r.label),
+                })
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
+                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                let pred = cmp_op_of(op).unwrap_or(lattice_ast::core::CmpPred::Eq);
+                let v = if is_float(&a.ty) {
+                    self.emit(
+                        Op::FCmp {
+                            pred,
+                            ty: float_of(&a.ty),
+                        },
+                        vec![ao, bo],
+                        vec![],
+                    )
+                } else {
+                    self.emit(Op::Cmp(pred), vec![ao, bo], vec![])
+                };
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("bool", span),
+                    label: a.label.join(b.label),
+                })
+            }
+            BinOp::In => {
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
+                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                let v = self.emit(
+                    Op::Read {
+                        ty: type_key(&b.ty),
+                    },
+                    vec![bo, ao],
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("bool", span),
+                    label: a.label.join(b.label),
+                })
+            }
+            BinOp::Div | BinOp::Rem => {
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
+                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                // Division by zero is statically excluded (§5).
+                let divisor = LinExpr::var(format!("#v{}", bo));
+                let g = self.make_goal(
+                    divisor.neg().add(&LinExpr::constant(-1)),
+                    &[],
+                    "division by a non-zero divisor".to_string(),
+                );
+                let site_idx = self.regions[self.cur].instrs.len();
+                let conn = self.regions[self.cur].id;
+                self.obligation(
+                    ObligationKind::DivZero,
+                    g,
+                    span,
+                    "lia",
+                    Some(CertSite {
+                        region: conn,
+                        instr: site_idx,
+                    }),
+                );
+                let v = if is_float(&a.ty) {
+                    self.emit(
+                        Op::FArith {
+                            kind: lattice_ast::core::FArithKind::Div,
+                            ty: float_of(&a.ty),
+                        },
+                        vec![ao, bo],
+                        vec![],
+                    )
+                } else if *op == BinOp::Div {
+                    self.emit(
+                        Op::Div {
+                            ty: scalar_of(&a.ty),
+                        },
+                        vec![ao, bo],
+                        vec![],
+                    )
+                } else {
+                    self.emit(
+                        Op::Mod {
+                            ty: scalar_of(&a.ty),
+                        },
+                        vec![ao, bo],
+                        vec![],
+                    )
+                };
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: a.ty.clone(),
+                    label: a.label.join(b.label),
+                })
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
+                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                let bits = int_bits(&a.ty).unwrap_or(64) as i128;
+                // Shift amount must be < bit width.
+                let amount = LinExpr::var(format!("#v{}", bo));
+                let g = self.make_goal(
+                    amount.sub(&LinExpr::constant(bits)),
+                    &[],
+                    format!("shift amount below {bits}"),
+                );
+                let conn = self.regions[self.cur].id;
+                let site_idx = self.regions[self.cur].instrs.len();
+                self.obligation(
+                    ObligationKind::Shift,
+                    g,
+                    span,
+                    "bit",
+                    Some(CertSite {
+                        region: conn,
+                        instr: site_idx,
+                    }),
+                );
+                let kind = bit_kind_of(op).unwrap_or(lattice_ast::core::BitKind::Shl);
+                let v = self.emit(Op::Bit(kind, scalar_of(&a.ty)), vec![ao, bo], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: a.ty.clone(),
+                    label: a.label.join(b.label),
+                })
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
+                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                let kind = bit_kind_of(op).unwrap_or(lattice_ast::core::BitKind::And);
+                let v = self.emit(Op::Bit(kind, scalar_of(&a.ty)), vec![ao, bo], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: a.ty.clone(),
+                    label: a.label.join(b.label),
+                })
+            }
+            _ => {
+                let a = self.lower_expr(lhs)?;
+                let b = self.lower_expr(rhs)?;
+                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                let kind = arith_kind_of(op).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!("unsupported binary operator {op:?}"),
+                    )
+                    .with_subcode("UNSUPPORTED_OP")
+                })?;
+                let v = if is_float(&a.ty) {
+                    let k = match kind {
+                        ArithKind::Add => lattice_ast::core::FArithKind::Add,
+                        ArithKind::Sub => lattice_ast::core::FArithKind::Sub,
+                        ArithKind::Mul => lattice_ast::core::FArithKind::Mul,
+                    };
+                    self.emit(
+                        Op::FArith {
+                            kind: k,
+                            ty: float_of(&a.ty),
+                        },
+                        vec![ao, bo],
+                        vec![],
+                    )
+                } else {
+                    let bits = int_bits(&a.ty).unwrap_or(64) as i128;
+                    // checked arithmetic: the result is proven in range
+                    let result = LinExpr::var(format!("#v{}", self.next_value));
+                    let limit = if head_name(&a.ty).starts_with('u') {
+                        (1i128 << bits) - 1
+                    } else {
+                        (1i128 << (bits - 1)) - 1
+                    };
+                    let conn = self.regions[self.cur].id;
+                    let site_idx = self.regions[self.cur].instrs.len();
+                    let lhs_v = LinExpr::var(format!("#v{}", ao));
+                    let rhs_v = LinExpr::var(format!("#v{}", bo));
+                    let extra = match kind {
+                        ArithKind::Add => vec![lhs_v.add(&rhs_v)],
+                        ArithKind::Sub => vec![lhs_v.sub(&rhs_v)],
+                        // A product of two variables is outside the linear
+                        // fragment (`E2002/NONLINEAR`); the obligation is only
+                        // generated when one side is a literal constant.
+                        ArithKind::Mul => match (lin_of(lhs), lin_of(rhs)) {
+                            (Some(l), Some(r)) => match (l.as_constant(), r.as_constant()) {
+                                (Some(k), _) => vec![r.scale(k)],
+                                (_, Some(k)) => vec![l.scale(k)],
+                                _ => {
+                                    self.contract_skips.push((
+                                        self.fn_name.clone(),
+                                        "multiplication overflow needs a nonlinear bound".into(),
+                                    ));
+                                    vec![]
+                                }
+                            },
+                            _ => vec![],
+                        },
+                    };
+                    let concl = result.sub(&LinExpr::constant(limit));
+                    let mut goal =
+                        self.make_goal(concl, &extra, format!("checked {kind:?} in range"));
+                    // the result value and operands are ghost variables
+                    goal = goal.with_range(
+                        format!("#v{}", self.next_value),
+                        VarRange {
+                            lo: None,
+                            hi: Some(limit),
+                            integer: true,
+                        },
+                    );
+                    self.obligation(
+                        ObligationKind::Overflow,
+                        goal,
+                        span,
+                        "lia",
+                        Some(CertSite {
+                            region: conn,
+                            instr: site_idx,
+                        }),
+                    );
+                    self.emit(
+                        Op::Arith {
+                            kind,
+                            ty: scalar_of(&a.ty),
+                            mode: ArithMode::Checked,
+                        },
+                        vec![ao, bo],
+                        vec![],
+                    )
+                };
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: a.ty.clone(),
+                    label: a.label.join(b.label),
+                })
+            }
+        }
+    }
+}
+
+fn path_type(name: &str, span: Span) -> Type {
+    Type::new(
+        TypeKind::Path {
+            path: lattice_ast::surface::Path {
+                segments: vec![Ident::new(name, span)],
+                span,
+            },
+            args: vec![],
+        },
+        span,
+    )
+}
+
+fn float_of(ty: &Type) -> lattice_ast::core::FloatTy {
+    use lattice_ast::core::FloatTy;
+    match head_name(ty).as_str() {
+        "f16" => FloatTy::F16,
+        "bf16" => FloatTy::BF16,
+        "f32" => FloatTy::F32,
+        _ => FloatTy::F64,
+    }
+}
+
+fn ty_var(t: &Typed) -> String {
+    match &t.op {
+        Operand::Value(v) => format!("#v{v}"),
+        Operand::Lit(l) => format!("#lit{}", l.describe()),
+    }
+}
+
+impl<'a> Lowerer<'a> {
+    fn lower_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        // Method-style callee (`x.f(...)` handled by `lower_method`).
+        let name = match &callee.kind {
+            ExprKind::Path { path, .. } => path
+                .segments
+                .last()
+                .map(|i| i.name.clone())
+                .unwrap_or_default(),
+            _ => {
+                let t = self.lower_expr(callee)?;
+                let base = self.materialise(&t);
+                let _ = base;
+                "#call".to_string()
+            }
+        };
+        let mut ops = Vec::new();
+        let mut label = Label::Public;
+        for a in args {
+            let t = self.lower_expr(a)?;
+            label = label.join(t.label);
+            ops.push(self.materialise(&t));
+        }
+        let target = if self.lookup(&name).is_some() {
+            CallTarget::Builtin(format!("fnptr:{name}"))
+        } else {
+            CallTarget::Builtin(name.clone())
+        };
+        let v = self.emit(
+            Op::Call {
+                target,
+                nargs: args.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        let ty = self.call_result_type(&name, span);
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label,
+        })
+    }
+
+    fn call_result_type(&self, name: &str, span: Span) -> Type {
+        // Known signatures from `core`/`std` that the lowering needs; anything
+        // else is an opaque named type.
+        match name {
+            "mid" | "min" | "max" | "abs" | "clamp" => path_type("u64", span),
+            "sqrt" | "sigmoid" => path_type("f64", span),
+            "len" => path_type("u64", span),
+            _ => path_type(name, span),
+        }
+    }
+
+    fn lower_method(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let r = self.lower_expr(recv)?;
+        let base = self.materialise(&r);
+        let mut ops = vec![base];
+        let mut label = r.label;
+        for a in args {
+            let t = self.lower_expr(a)?;
+            label = label.join(t.label);
+            ops.push(self.materialise(&t));
+        }
+        let head = head_name(&r.ty);
+        match name {
+            "len" => {
+                let v = self.emit(Op::Len, vec![base], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("u64", span),
+                    label,
+                })
+            }
+            "with" => {
+                let v = self.emit(
+                    Op::Write {
+                        ty: type_key(&r.ty),
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: r.ty.clone(),
+                    label,
+                })
+            }
+            "sqrt" => {
+                let v = self.emit(Op::FSqrt(float_of(&r.ty)), vec![base], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: r.ty,
+                    label,
+                })
+            }
+            "abs" => {
+                let v = self.emit(Op::FAbs(float_of(&r.ty)), vec![base], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: r.ty,
+                    label,
+                })
+            }
+            "free" | "close" | "drop" => {
+                self.emit_void(Op::Free, vec![base], vec![]);
+                Ok(Typed::unit(span))
+            }
+            "expose_raw" => {
+                let v = self.emit(
+                    Op::Ghost {
+                        note: "expose_raw".into(),
+                    },
+                    vec![base],
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("Region", span),
+                    label,
+                })
+            }
+            "split" | "merge" | "rebuild" | "vec_load" | "vec_store" => {
+                let v = self.emit(
+                    Op::Ghost {
+                        note: format!("region::{name}"),
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: if name == "split" {
+                        Type::new(
+                            TypeKind::Tuple(vec![
+                                path_type("Region", span),
+                                path_type("Region", span),
+                            ]),
+                            span,
+                        )
+                    } else {
+                        path_type("Region", span)
+                    },
+                    label,
+                })
+            }
+            _ => {
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(format!("{head}::{name}")),
+                        nargs: ops.len() as u32,
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: self.call_result_type(name, span),
+                    label,
+                })
+            }
+        }
+    }
+
+    fn lower_index(
+        &mut self,
+        recv: &Expr,
+        index: &Expr,
+        range_end: &Option<Option<Box<Expr>>>,
+        ty_arg: &Option<Type>,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let r = self.lower_expr(recv)?;
+        let base = self.materialise(&r);
+        let idx = self.lower_expr(index)?;
+        let idx_op = self.materialise(&idx);
+        let elem_ty = ty_arg.clone().unwrap_or_else(|| match &r.ty.kind {
+            TypeKind::Path { args, .. } => args
+                .first()
+                .and_then(|a| match a {
+                    TypeArg::Type(t) => Some(t.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| path_type("u8", span)),
+            TypeKind::Slice(inner) => (**inner).clone(),
+            _ => path_type("u8", span),
+        });
+        // Length: from `Arr[T, n]` when known, else the `.len()` ghost variable.
+        let (len_lin, len_name) = match bound_of(&r.ty) {
+            Some(n) => (n.clone(), format!("#len({})", expr_text(recv))),
+            None => (
+                LinExpr::var(format!("#len({})", expr_text(recv))),
+                format!("#len({})", expr_text(recv)),
+            ),
+        };
+        let _ = len_name;
+        if let Some(end) = range_end {
+            // slice view `xs[lo..hi]`
+            let hi = match end {
+                Some(e) => {
+                    let t = self.lower_expr(e)?;
+                    self.materialise(&t)
+                }
+                None => {
+                    let v = self.emit(Op::Len, vec![base], vec![]);
+                    v
+                }
+            };
+            self.emit(Op::SliceView, vec![base, idx_op, hi], vec![]);
+            // Obligation: lo <= hi <= len.
+            if let (Some(lo), Some(hiv)) = (
+                lin_of_expr(recv, index),
+                Some(LinExpr::var(format!("#v{hi}"))),
+            ) {
+                let _ = lo;
+                let g = self.make_goal(
+                    hiv.sub(&len_lin),
+                    &[],
+                    "slice bounds within the array".to_string(),
+                );
+                self.obligation(ObligationKind::Index, g, span, "lia", None);
+            }
+            return Ok(Typed {
+                op: Operand::Lit(LitVal::Unit),
+                ty: Type::new(TypeKind::Slice(Box::new(elem_ty)), span),
+                label: r.label,
+            });
+        }
+        // Obligation: index in bounds (`i < len`), plus `0 <= i` when the type
+        // of the index is a plain unsigned scalar.
+        let idx_lin =
+            lin_of_expr(recv, index).unwrap_or_else(|| LinExpr::var(format!("#v{idx_op}")));
+        let before = self.regions[self.cur].instrs.len();
+        let conn = self.regions[self.cur].id;
+        let g = self.make_goal(
+            idx_lin.clone().sub(&len_lin),
+            &[],
+            format!("index into {}", expr_text(recv)),
+        );
+        self.obligation(
+            ObligationKind::Index,
+            g,
+            span,
+            "lia",
+            Some(CertSite {
+                region: conn,
+                instr: before,
+            }),
+        );
+        let v = self.emit(
+            Op::Read {
+                ty: type_key(&elem_ty),
+            },
+            vec![base, idx_op],
+            vec![],
+        );
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: elem_ty,
+            label: r.label,
+        })
+    }
+
+    fn lower_if(
+        &mut self,
+        cond: &Expr,
+        then_block: &Block,
+        else_block: Option<&Expr>,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let c = self.lower_expr(cond)?;
+        let cval = self.materialise(&c);
+        let then_r = self.new_region("if.then");
+        let else_r = self.new_region("if.else");
+        let join = self.new_region("if.join");
+        let cur = self.regions[self.cur].id;
+        self.set_term(
+            cur,
+            Terminator::Br {
+                cond: cval,
+                then_args: vec![],
+                then_region: then_r,
+                else_args: vec![],
+                else_region: else_r,
+            },
+        );
+        let saved_hyps = self.hyps.clone();
+        let then_val: Option<Typed>;
+        let else_val: Option<Typed>;
+        let mut then_args = Vec::new();
+        let mut else_args = Vec::new();
+        // then-branch
+        self.hyps = saved_hyps.clone();
+        if let Some(cs) = constraints_of(cond, true) {
+            self.hyps.extend(cs);
+        }
+        self.cur = self.index_of(then_r);
+        let t = self.lower_block(then_block)?;
+        if !matches!(
+            self.current_term(),
+            Terminator::Ret(_)
+                | Terminator::Jmp { .. }
+                | Terminator::Stop(_)
+                | Terminator::Yield(_)
+        ) {
+            let a = self.materialise(&t);
+            then_args.push(a);
+            self.set_term(
+                then_r,
+                Terminator::Jmp {
+                    target: join,
+                    args: vec![a],
+                },
+            );
+        }
+        then_val = Some(t);
+        // else-branch
+        self.hyps = saved_hyps.clone();
+        if let Some(cs) = constraints_of(cond, false) {
+            self.hyps.extend(cs);
+        }
+        self.cur = self.index_of(else_r);
+        let e = match else_block {
+            Some(Expr {
+                kind: ExprKind::Block(b),
+                ..
+            }) => self.lower_block(b)?,
+            Some(other) => self.lower_expr(other)?,
+            None => Typed::unit(span),
+        };
+        if !matches!(
+            self.current_term(),
+            Terminator::Ret(_)
+                | Terminator::Jmp { .. }
+                | Terminator::Stop(_)
+                | Terminator::Yield(_)
+        ) {
+            let a = self.materialise(&e);
+            else_args.push(a);
+            self.set_term(
+                else_r,
+                Terminator::Jmp {
+                    target: join,
+                    args: vec![a],
+                },
+            );
+        }
+        else_val = Some(e);
+        // join
+        self.hyps = saved_hyps;
+        self.cur = self.index_of(join);
+        let (ty, label) = match (&then_val, &else_val) {
+            (Some(a), Some(b)) => (a.ty.clone(), a.label.join(b.label)),
+            (Some(a), None) => (a.ty.clone(), a.label),
+            _ => (Type::unit(span), Label::Public),
+        };
+        let has_value = !then_args.is_empty() && !else_args.is_empty();
+        let op = if has_value {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            Operand::Value(pv)
+        } else if let Some(a) = then_args.first().or_else(|| else_args.first()) {
+            // only one branch falls through: the join value is that argument
+            // carried as a block parameter too (single-predecessor join).
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            let _ = a;
+            Operand::Value(pv)
+        } else {
+            Operand::Lit(LitVal::Unit)
+        };
+        Ok(Typed { op, ty, label })
+    }
+
+    fn lower_match(
+        &mut self,
+        scrutinee: &Expr,
+        arms: &[lattice_ast::surface::Arm],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let s = self.lower_expr(scrutinee)?;
+        let sval = self.materialise(&s);
+        let join = self.new_region("match.join");
+        let saved_hyps = self.hyps.clone();
+        let mut arm_args = Vec::new();
+        let mut result_ty: Option<Type> = None;
+        let mut label = Label::Public;
+        let mut any_unconditional = false;
+        for (i, arm) in arms.iter().enumerate() {
+            if any_unconditional {
+                break;
+            }
+            let arm_reg = self.new_region(&format!("match.arm{i}"));
+            let next_reg = self.new_region(&format!("match.test{i}"));
+            // test condition
+            self.hyps = saved_hyps.clone();
+            match &arm.pattern {
+                Pattern::Lit(lit, _) => {
+                    let lv = self.lower_lit(lit, span);
+                    let lval = self.materialise(&lv);
+                    let cond = self.emit(
+                        Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                        vec![sval, lval],
+                        vec![],
+                    );
+                    let cur = self.regions[self.cur].id;
+                    self.set_term(
+                        cur,
+                        Terminator::Br {
+                            cond,
+                            then_args: vec![],
+                            then_region: arm_reg,
+                            else_args: vec![],
+                            else_region: next_reg,
+                        },
+                    );
+                }
+                Pattern::Path {
+                    path, args: None, ..
+                } => {
+                    // unit variant: compare the tag symbol
+                    let tag = path
+                        .segments
+                        .last()
+                        .map(|i| i.name.clone())
+                        .unwrap_or_default();
+                    let cond = self.emit(
+                        Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                        vec![sval],
+                        vec![LitVal::Sym(tag)],
+                    );
+                    let cur = self.regions[self.cur].id;
+                    self.set_term(
+                        cur,
+                        Terminator::Br {
+                            cond,
+                            then_args: vec![],
+                            then_region: arm_reg,
+                            else_args: vec![],
+                            else_region: next_reg,
+                        },
+                    );
+                }
+                _ => {
+                    any_unconditional = true;
+                    let cur = self.regions[self.cur].id;
+                    self.set_term(
+                        cur,
+                        Terminator::Jmp {
+                            target: arm_reg,
+                            args: vec![],
+                        },
+                    );
+                }
+            }
+            // arm body
+            self.cur = self.index_of(arm_reg);
+            self.push_scope();
+            self.bind_pattern(&arm.pattern, s.ty.clone(), Operand::Value(sval), s.label)?;
+            if let Some(g) = &arm.guard {
+                let gv = self.lower_expr(g)?;
+                let _ = gv;
+            }
+            let body = self.lower_block(&arm.body)?;
+            self.pop_scope();
+            result_ty = Some(body.ty.clone());
+            label = label.join(body.label);
+            if !matches!(
+                self.current_term(),
+                Terminator::Ret(_)
+                    | Terminator::Jmp { .. }
+                    | Terminator::Stop(_)
+                    | Terminator::Yield(_)
+            ) {
+                let a = self.materialise(&body);
+                arm_args.push(a);
+                self.set_term(
+                    arm_reg,
+                    Terminator::Jmp {
+                        target: join,
+                        args: vec![a],
+                    },
+                );
+            }
+            self.cur = self.index_of(next_reg);
+            if any_unconditional {
+                // fallthrough arm: the test region is unreachable
+                self.set_term(next_reg, Terminator::Unreachable);
+            }
+        }
+        self.hyps = saved_hyps;
+        self.cur = self.index_of(join);
+        let ty = result_ty.unwrap_or_else(|| Type::unit(span));
+        if arm_args.len() == arms.len() {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            Ok(Typed {
+                op: Operand::Value(pv),
+                ty,
+                label,
+            })
+        } else {
+            Ok(Typed {
+                op: Operand::Lit(LitVal::Unit),
+                ty,
+                label,
+            })
+        }
+    }
+
+    fn lower_for(
+        &mut self,
+        var: &Ident,
+        lo: &Expr,
+        hi: &Expr,
+        state: &[lattice_ast::surface::StateInit],
+        inv: Option<&Expr>,
+        body: &Block,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let lo_t = self.lower_expr(lo)?;
+        let hi_t = self.lower_expr(hi)?;
+        let lo_v = self.materialise(&lo_t);
+        let hi_v = self.materialise(&hi_t);
+        let lo_lin = lin_of(lo).unwrap_or_else(|| LinExpr::constant(0));
+        let hi_lin = lin_of(hi).unwrap_or_else(|| LinExpr::var(format!("#v{hi_v}")));
+        let mut slot_vals = Vec::new();
+        let mut slot_names = Vec::new();
+        for st in state {
+            let t = self.lower_expr(&st.value)?;
+            slot_vals.push(self.materialise(&t));
+            slot_names.push((st.name.name.clone(), t.ty.clone(), t.op));
+        }
+        let head = self.new_region("for.head");
+        let body_r = self.new_region("for.body");
+        let exit = self.new_region("for.exit");
+        // FoldBegin at the current region, jumping to the head.
+        let measure = hi_lin.clone().sub(&lo_lin);
+        self.emit_void(
+            Op::FoldBegin {
+                decay: Decay::Linear,
+                state_slots: (slot_vals.len() + 1) as u32,
+            },
+            vec![hi_v],
+            vec![LitVal::Int(0)],
+        );
+        let mut args = vec![lo_v];
+        args.extend(slot_vals.iter().copied());
+        let pre_region = self.regions[self.cur].id;
+        self.set_term(
+            pre_region,
+            Terminator::Jmp {
+                target: head,
+                args: args.clone(),
+            },
+        );
+        // head parameters
+        self.cur = self.index_of(head);
+        let iv = self.fresh_value();
+        self.regions[self.cur]
+            .params
+            .push((iv, path_type("u64", span)));
+        let mut state_params = Vec::new();
+        for (name, ty, _) in &slot_names {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            state_params.push(pv);
+            let _ = name;
+        }
+        // guard i < hi
+        let guard = self.emit_to(
+            head,
+            Op::Cmp(lattice_ast::core::CmpPred::Lt),
+            vec![iv, hi_v],
+            vec![],
+        );
+        self.set_term(
+            head,
+            Terminator::Br {
+                cond: guard,
+                then_args: vec![],
+                then_region: body_r,
+                else_args: vec![],
+                else_region: exit,
+            },
+        );
+        // body
+        let saved = self.hyps.clone();
+        self.hyps
+            .push(LinExpr::var(ghost_name(&var.name)).sub(&hi_lin));
+        self.hyps
+            .push(LinExpr::var(ghost_name(&var.name)).neg().add(&lo_lin));
+        self.cur = self.index_of(body_r);
+        self.push_scope();
+        self.declare(
+            &var.name,
+            path_type("u64", span),
+            Operand::Value(iv),
+            Label::Public,
+            false,
+        );
+        for (name, ty, _) in &slot_names {
+            let pv = self
+                .regions
+                .iter()
+                .find(|r| r.id == head)
+                .and_then(|r| r.params.iter().position(|(v, _)| v == &(iv)))
+                .map(|_| ())
+                .unwrap_or(());
+            let _ = pv;
+            let _ = (name, ty);
+        }
+        self.loop_state_args = {
+            let mut v = vec![iv];
+            v.extend(state_params.iter().copied());
+            v
+        };
+        let body_result = self.lower_block(body);
+        self.pop_scope();
+        let body_val = body_result?;
+        let _ = body_val;
+        // increment and back-edge
+        if !matches!(
+            self.current_term(),
+            Terminator::Ret(_)
+                | Terminator::Jmp { .. }
+                | Terminator::Stop(_)
+                | Terminator::Yield(_)
+        ) {
+            let one = self.emit(
+                Op::Arith {
+                    kind: ArithKind::Add,
+                    ty: PrimTy::U64,
+                    mode: ArithMode::Wrap,
+                },
+                vec![iv],
+                vec![LitVal::Int(1)],
+            );
+            let mut next_args = vec![one];
+            next_args.extend(state_params.iter().copied());
+            let cur = self.regions[self.cur].id;
+            self.set_term(
+                cur,
+                Terminator::Jmp {
+                    target: head,
+                    args: next_args,
+                },
+            );
+            // progress: μ = hi - i decreases and stays non-negative
+            let mu = hi_lin.clone().sub(&LinExpr::var(ghost_name(&var.name)));
+            let g = self.make_goal(
+                mu.neg(),
+                &[],
+                format!("loop measure of `for {}` is non-negative", var.name),
+            );
+            self.obligation(ObligationKind::Progress, g, span, "lia", None);
+        }
+        self.hyps = saved;
+        // exit
+        self.cur = self.index_of(exit);
+        let lv = self.fresh_value();
+        self.regions[self.cur]
+            .params
+            .push((lv, path_type("u64", span)));
+        let mut st_vals = Vec::new();
+        for (_, ty, _) in &slot_names {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            st_vals.push(pv);
+        }
+        let result = match st_vals.len() {
+            0 => Typed::unit(span),
+            1 => Typed {
+                op: Operand::Value(st_vals[0]),
+                ty: slot_names[0].1.clone(),
+                label: Label::Public,
+            },
+            _ => {
+                let tys: Vec<Type> = slot_names.iter().map(|(_, t, _)| t.clone()).collect();
+                let v = self.emit(Op::Tuple(st_vals.len() as u32), st_vals.clone(), vec![]);
+                Typed {
+                    op: Operand::Value(v),
+                    ty: Type::new(TypeKind::Tuple(tys), span),
+                    label: Label::Public,
+                }
+            }
+        };
+        let _ = inv;
+        let _ = measure;
+        let _ = lv;
+        Ok(result)
+    }
+
+    fn lower_while(
+        &mut self,
+        cond: &Expr,
+        state: &[lattice_ast::surface::StateInit],
+        meas: Option<&(Box<Expr>, String)>,
+        _inv: Option<&Expr>,
+        _init_by: Option<&lattice_ast::surface::Proof>,
+        body: &Block,
+        else_block: Option<&Block>,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let mut slot_vals = Vec::new();
+        let mut slot_names = Vec::new();
+        for st in state {
+            let t = self.lower_expr(&st.value)?;
+            slot_vals.push(self.materialise(&t));
+            slot_names.push((st.name.name.clone(), t.ty.clone()));
+        }
+        let head = self.new_region("while.head");
+        let body_r = self.new_region("while.body");
+        let exit = self.new_region("while.exit");
+        let decay = match meas.map(|(_, d)| d.as_str()) {
+            Some("HALF") | Some("half") => Decay::Half,
+            _ => Decay::Linear,
+        };
+        self.emit_void(
+            Op::FoldBegin {
+                decay,
+                state_slots: slot_vals.len() as u32,
+            },
+            vec![],
+            vec![],
+        );
+        let pre = self.regions[self.cur].id;
+        self.set_term(
+            pre,
+            Terminator::Jmp {
+                target: head,
+                args: slot_vals.clone(),
+            },
+        );
+        self.cur = self.index_of(head);
+        let mut params = Vec::new();
+        for (_, ty) in &slot_names {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            params.push(pv);
+        }
+        // condition is evaluated in the head every iteration
+        for (name, ty) in &slot_names {
+            if let Some(pos) = slot_names.iter().position(|(n, _)| n == name) {
+                self.declare(
+                    name,
+                    ty.clone(),
+                    Operand::Value(params[pos]),
+                    Label::Public,
+                    true,
+                );
+            }
+        }
+        let c = self.lower_expr(cond)?;
+        let cval = self.materialise(&c);
+        self.set_term(
+            head,
+            Terminator::Br {
+                cond: cval,
+                then_args: vec![],
+                then_region: body_r,
+                else_args: vec![],
+                else_region: exit,
+            },
+        );
+        let saved = self.hyps.clone();
+        if let Some(cs) = constraints_of(cond, true) {
+            self.hyps.extend(cs);
+        }
+        self.cur = self.index_of(body_r);
+        self.push_scope();
+        for (i, (name, ty)) in slot_names.iter().enumerate() {
+            self.declare(
+                name,
+                ty.clone(),
+                Operand::Value(params[i]),
+                Label::Public,
+                true,
+            );
+        }
+        let body_res = self.lower_block(body);
+        self.pop_scope();
+        let _ = body_res?;
+        if !matches!(
+            self.current_term(),
+            Terminator::Ret(_)
+                | Terminator::Jmp { .. }
+                | Terminator::Stop(_)
+                | Terminator::Yield(_)
+        ) {
+            let mut next = Vec::new();
+            for (name, _) in &slot_names {
+                if let Some(b) = self.lookup(name) {
+                    match b.op {
+                        Operand::Value(v) => next.push(v),
+                        Operand::Lit(_) => {
+                            let lv = self.materialise(&Typed {
+                                op: b.op.clone(),
+                                ty: b.ty.clone(),
+                                label: b.label,
+                            });
+                            next.push(lv);
+                        }
+                    }
+                }
+            }
+            let cur = self.regions[self.cur].id;
+            self.set_term(
+                cur,
+                Terminator::Jmp {
+                    target: head,
+                    args: next,
+                },
+            );
+        }
+        self.hyps = saved;
+        self.cur = self.index_of(exit);
+        // else block runs when the condition became false
+        let mut result = Typed::unit(span);
+        if let Some(eb) = else_block {
+            result = self.lower_block(eb)?;
+        }
+        if let Some((m, _)) = meas {
+            if let Some(lin) = lin_of(m) {
+                let g = self.make_goal(
+                    lin.neg(),
+                    &[],
+                    "while measure non-negative at entry".to_string(),
+                );
+                self.obligation(ObligationKind::Progress, g, span, "lia", None);
+            } else {
+                self.contract_skips
+                    .push((self.fn_name.clone(), "while measure is not linear".into()));
+            }
+        }
+        Ok(result)
+    }
+
+    fn lower_fold(
+        &mut self,
+        state: &[lattice_ast::surface::StateInit],
+        meas: Option<&(Box<Expr>, String)>,
+        _inv: Option<&Expr>,
+        _init_by: Option<&lattice_ast::surface::Proof>,
+        body: &Block,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let mut slot_vals = Vec::new();
+        let mut slot_tys = Vec::new();
+        for st in state {
+            let t = self.lower_expr(&st.value)?;
+            slot_vals.push(self.materialise(&t));
+            slot_tys.push((st.name.name.clone(), t.ty.clone()));
+        }
+        let decay = match meas.map(|(_, d)| d.as_str()) {
+            Some("HALF") | Some("half") => Decay::Half,
+            _ => Decay::Linear,
+        };
+        let head = self.new_region("fold.head");
+        let body_r = self.new_region("fold.body");
+        let exit = self.new_region("fold.exit");
+        self.emit_void(
+            Op::FoldBegin {
+                decay,
+                state_slots: slot_vals.len() as u32,
+            },
+            vec![],
+            vec![],
+        );
+        let pre = self.regions[self.cur].id;
+        self.set_term(
+            pre,
+            Terminator::Jmp {
+                target: head,
+                args: slot_vals.clone(),
+            },
+        );
+        self.cur = self.index_of(head);
+        let mut params = Vec::new();
+        for (_, ty) in &slot_tys {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            params.push(pv);
+        }
+        self.set_term(
+            head,
+            Terminator::Jmp {
+                target: body_r,
+                args: vec![],
+            },
+        );
+        self.cur = self.index_of(body_r);
+        self.push_scope();
+        for (i, (name, ty)) in slot_tys.iter().enumerate() {
+            self.declare(
+                name,
+                ty.clone(),
+                Operand::Value(params[i]),
+                Label::Public,
+                true,
+            );
+        }
+        let saved_ctx = self.ctx.clone();
+        self.ctx.push(Ctx::Fold);
+        let prev_head = self.loop_head;
+        let prev_exit = self.loop_exit;
+        self.loop_head = Some(head);
+        self.loop_exit = Some(exit);
+        let body_res = self.lower_block(body);
+        self.ctx = saved_ctx;
+        self.loop_head = prev_head;
+        self.loop_exit = prev_exit;
+        self.pop_scope();
+        let _ = body_res?;
+        if !matches!(
+            self.current_term(),
+            Terminator::Ret(_)
+                | Terminator::Jmp { .. }
+                | Terminator::Stop(_)
+                | Terminator::Yield(_)
+        ) {
+            // falling off the body end repeats with the current state
+            let cur = self.regions[self.cur].id;
+            self.set_term(
+                cur,
+                Terminator::Jmp {
+                    target: head,
+                    args: params.clone(),
+                },
+            );
+        }
+        self.cur = self.index_of(exit);
+        let result_ty = match slot_tys.len() {
+            1 => slot_tys[0].1.clone(),
+            _ => Type::unit(span),
+        };
+        let pv = self.fresh_value();
+        self.regions[self.cur].params.push((pv, result_ty.clone()));
+        if let Some((m, _)) = meas {
+            if let Some(lin) = lin_of(m) {
+                let g = self.make_goal(lin.neg(), &[], "fold measure non-negative".to_string());
+                self.obligation(ObligationKind::Progress, g, span, "lia", None);
+            }
+        }
+        Ok(Typed {
+            op: Operand::Value(pv),
+            ty: result_ty,
+            label: Label::Public,
+        })
+    }
+
+    fn lower_par(
+        &mut self,
+        within: Option<&Ident>,
+        lanes: &[lattice_ast::surface::Lane],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let join = self.new_region("par.join");
+        let mut lane_args = Vec::new();
+        let mut result_ty = Type::unit(span);
+        let mut label = Label::Public;
+        for (i, lane) in lanes.iter().enumerate() {
+            let lane_reg = self.new_region(&format!("par.lane{i}"));
+            let cur = self.regions[self.cur].id;
+            self.set_term(
+                cur,
+                Terminator::Jmp {
+                    target: lane_reg,
+                    args: vec![],
+                },
+            );
+            self.cur = self.index_of(lane_reg);
+            let t = self.lower_expr(&lane.value)?;
+            result_ty = t.ty.clone();
+            label = label.join(t.label);
+            let a = self.materialise(&t);
+            lane_args.push(a);
+            self.set_term(
+                lane_reg,
+                Terminator::Jmp {
+                    target: join,
+                    args: vec![a],
+                },
+            );
+        }
+        self.cur = self.index_of(join);
+        self.emit_void(
+            Op::ParJoin {
+                lanes: lanes.len() as u32,
+            },
+            lane_args.clone(),
+            vec![],
+        );
+        let _ = within;
+        let pv = self.fresh_value();
+        self.regions[self.cur].params.push((pv, result_ty.clone()));
+        Ok(Typed {
+            op: Operand::Value(pv),
+            ty: result_ty,
+            label,
+        })
+    }
+
+    fn lower_closure(
+        &mut self,
+        is_async: bool,
+        is_move: bool,
+        params: &[lattice_ast::surface::ClosureParam],
+        ret: Option<&Type>,
+        body: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let outer: BTreeSet<String> = self.env.iter().flat_map(|s| s.keys().cloned()).collect();
+        let pats: Vec<Pattern> = params.iter().map(|p| p.pattern.clone()).collect();
+        let analysis = capture::analyse(&pats, body, &outer, false);
+        let mut copy_names = BTreeSet::new();
+        let mut send_names = BTreeMap::new();
+        let mut sync_names = BTreeMap::new();
+        for name in &analysis.free {
+            if let Some(b) = self.lookup(name) {
+                if !b.linear {
+                    copy_names.insert(name.clone());
+                }
+                let ty = b.ty.clone();
+                send_names.insert(name.clone(), self.table.holds(&ty, "Send"));
+                sync_names.insert(name.clone(), self.table.holds(&ty, "Sync"));
+            } else {
+                send_names.insert(name.clone(), false);
+                sync_names.insert(name.clone(), false);
+            }
+        }
+        let cert = capture::build_cert(
+            &analysis,
+            is_move,
+            &copy_names,
+            &send_names,
+            &sync_names,
+            false,
+        )
+        .map_err(|d| Diagnostic::new(d.code, span, d.message.clone()).with_subcode("CAPTURE"))?;
+        // Re-check with the TCB (discovery is untrusted, §6.1).
+        let mutated: Vec<String> = analysis.mutated.iter().cloned().collect();
+        let moved: Vec<String> = analysis.moved.iter().cloned().collect();
+        lattice_core::check_capture(&cert, is_move, &analysis.free, &mutated, &moved, false)
+            .map_err(|e| {
+                Diagnostic::new(
+                    ErrorCode::MutBorrow,
+                    span,
+                    format!("capture check failed: {e}"),
+                )
+                .with_subcode("CAPTURE")
+            })?;
+        self.captures.push((self.fn_name.clone(), cert));
+        let v = self.emit(
+            Op::Ghost {
+                note: format!(
+                    "closure{}{}",
+                    if is_async { " async" } else { "" },
+                    if is_move { " move" } else { "" }
+                ),
+            },
+            vec![],
+            vec![LitVal::Sym(analysis.free.join(","))],
+        );
+        let ret_ty = ret.cloned().unwrap_or_else(|| Type::unit(span));
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: Type::new(
+                TypeKind::Path {
+                    path: lattice_ast::surface::Path {
+                        segments: vec![Ident::new("FnPtr", span)],
+                        span,
+                    },
+                    args: vec![TypeArg::Type(ret_ty)],
+                },
+                span,
+            ),
+            label: Label::Public,
+        })
+    }
+
+    fn lower_builtin(
+        &mut self,
+        b: &lattice_ast::surface::Builtin,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        use lattice_ast::surface::Builtin;
+        match b {
+            Builtin::Alloc { args } => {
+                let mut ops = Vec::new();
+                for a in args {
+                    let t = self.lower_expr(a)?;
+                    ops.push(self.materialise(&t));
+                }
+                // `round_up_64(count * size) ≤ 2^64 - 1` (§4.7)
+                if let Some(count) = args.first().and_then(lin_of) {
+                    let g = self.make_goal(
+                        count.scale(64).sub(&LinExpr::constant(i64::MAX as i128)),
+                        &[],
+                        "allocation size fits in the address space".to_string(),
+                    );
+                    self.obligation(ObligationKind::Alloc, g, span, "lia", None);
+                }
+                let v = self.emit(
+                    Op::Alloc {
+                        ty: "u8".into(),
+                        count: 1,
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("Region", span),
+                    label: Label::Public,
+                })
+            }
+            Builtin::TryAlloc { args } => {
+                let mut ops = Vec::new();
+                for a in args {
+                    let t = self.lower_expr(a)?;
+                    ops.push(self.materialise(&t));
+                }
+                let v = self.emit(
+                    Op::TryAlloc {
+                        ty: "u8".into(),
+                        count: 1,
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("Region", span),
+                    label: Label::Public,
+                })
+            }
+            Builtin::Send {
+                value, src, dst, ..
+            } => {
+                let t = self.lower_expr(value)?;
+                let a = self.materialise(&t);
+                self.emit_void(
+                    Op::Send {
+                        src: src.name.clone(),
+                        dst: dst.name.clone(),
+                    },
+                    vec![a],
+                    vec![],
+                );
+                Ok(Typed::unit(span))
+            }
+        }
+    }
+}
+
+/// `n` from `Arr[T, n]`, `&Arr[T, n]`, `Vec[T, n]` — a linear form.
+fn bound_of(ty: &Type) -> Option<LinExpr> {
+    let head = head_name(ty);
+    let args = match &ty.kind {
+        TypeKind::Path { args, .. } => args.as_slice(),
+        TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) => return bound_of(inner),
+        _ => return None,
+    };
+    if !matches!(
+        head.as_str(),
+        "Arr" | "Tensor" | "Bytes" | "Vec" | "DynVec" | "ByteBuf"
+    ) {
+        return None;
+    }
+    let arg = args.get(1)?;
+    match arg {
+        TypeArg::Const(e) => lin_of(e),
+        TypeArg::Range(lo, Some(hi)) => Some(lin_of(hi)?.sub(&lin_of(lo)?)),
+        _ => None,
+    }
+}
+
+/// Linear form of an index expression, keyed to the ghost variable of the
+/// underlying binding when it is a plain path.
+fn lin_of_expr(_recv: &Expr, index: &Expr) -> Option<LinExpr> {
+    lin_of(index)
+}

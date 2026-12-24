@@ -1,0 +1,296 @@
+//! Exact rational simplex (Phase I only) — used *solely* to construct
+//! certificates. Nothing here is trusted: the TCB re-checks every weight
+//! (`lattice_core::cert_check`), so an error in this module can only cost a
+//! missed proof, never a wrong acceptance.
+//!
+//! Determinism: Bland's rule (lowest-index entering variable and lowest-index
+//! leaving variable on ties), so identical inputs give identical certificates.
+//! `Budget` counts pivot steps, never wall-clock time (SPEC §6.3).
+
+use lattice_core::{Fraction, LinExpr};
+
+/// Deterministic solver budget (`[solver] budget_steps`, §6.3).
+#[derive(Clone, Debug)]
+pub struct Budget {
+    pub limit: u64,
+    pub used: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BudgetExceeded;
+
+impl Budget {
+    pub fn new(limit: u64) -> Budget {
+        Budget { limit, used: 0 }
+    }
+    pub fn default_budget() -> Budget {
+        Budget::new(20_000)
+    }
+    pub fn step(&mut self) -> Result<(), BudgetExceeded> {
+        if self.used >= self.limit {
+            Err(BudgetExceeded)
+        } else {
+            self.used += 1;
+            Ok(())
+        }
+    }
+    pub fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.used)
+    }
+}
+
+/// `Σ aⱼ xⱼ ≤ b` over non-negative variables `x ≥ 0`.
+#[derive(Clone, Debug, Default)]
+pub struct Lp {
+    pub nvars: usize,
+    pub rows: Vec<(Vec<Fraction>, Fraction)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Feasible(Vec<Fraction>),
+    Infeasible,
+    BudgetExceeded,
+}
+
+impl Lp {
+    pub fn new(nvars: usize) -> Lp {
+        Lp {
+            nvars,
+            rows: Vec::new(),
+        }
+    }
+    pub fn leq(&mut self, coeffs: Vec<Fraction>, rhs: Fraction) {
+        debug_assert_eq!(coeffs.len(), self.nvars);
+        self.rows.push((coeffs, rhs));
+    }
+    pub fn eq(&mut self, coeffs: Vec<Fraction>, rhs: Fraction) {
+        self.leq(coeffs.clone(), rhs);
+        self.leq(coeffs.iter().map(|c| c.neg()).collect(), rhs.neg());
+    }
+    pub fn geq(&mut self, coeffs: Vec<Fraction>, rhs: Fraction) {
+        self.leq(coeffs.iter().map(|c| c.neg()).collect(), rhs.neg());
+    }
+}
+
+/// Phase I simplex: return a feasible point of `lp`, or prove infeasibility.
+///
+/// Rows are turned into equalities with a slack variable (`≤` gives `+s`,
+/// and a negated row gives `-s`), then each row gets an artificial basic
+/// variable so the initial basis is the identity. Phase I minimises the sum of
+/// artificials; optimum zero means feasible.
+pub fn phase_one(lp: &Lp, budget: &mut Budget) -> Outcome {
+    let m = lp.rows.len();
+    let n = lp.nvars;
+    if m == 0 {
+        return Outcome::Feasible(vec![Fraction::zero(); n]);
+    }
+    // (coefficients, slack sign, rhs) with rhs >= 0 so the artificials start
+    // non-negative.
+    let mut rows: Vec<(Vec<Fraction>, i128, Fraction)> = Vec::with_capacity(m);
+    for (coeffs, rhs) in &lp.rows {
+        if rhs.is_negative() {
+            rows.push((coeffs.iter().map(|c| c.neg()).collect(), -1, rhs.neg()));
+        } else {
+            rows.push((coeffs.clone(), 1, *rhs));
+        }
+    }
+    let total = n + 2 * m;
+    let mut tab: Vec<Vec<Fraction>> = Vec::with_capacity(m);
+    for (i, (coeffs, slack_sign, rhs)) in rows.iter().enumerate() {
+        let mut row = vec![Fraction::zero(); total + 1];
+        row[..n].copy_from_slice(coeffs);
+        row[n + i] = Fraction::from_int(*slack_sign);
+        row[n + m + i] = Fraction::one();
+        row[total] = *rhs;
+        tab.push(row);
+    }
+    let mut basis: Vec<usize> = (0..m).map(|i| n + m + i).collect();
+
+    loop {
+        if budget.step().is_err() {
+            return Outcome::BudgetExceeded;
+        }
+        // Reduced costs: `z_j = c_j - Σ_{i: artificial basic} a_ij`, where the
+        // artificial columns carry cost 1.
+        let mut z: Vec<Fraction> = (0..total)
+            .map(|j| {
+                if j >= n + m {
+                    Fraction::one()
+                } else {
+                    Fraction::zero()
+                }
+            })
+            .collect();
+        let mut objective = Fraction::zero();
+        for (i, row) in tab.iter().enumerate() {
+            if basis[i] >= n + m {
+                for j in 0..total {
+                    z[j] = z[j].sub(row[j]);
+                }
+                objective = objective.add(row[total]);
+            }
+        }
+        let entering = (0..total).find(|j| z[*j].is_negative());
+        match entering {
+            Some(entering) => {
+                let mut best: Option<(usize, Fraction)> = None;
+                for i in 0..m {
+                    let a = tab[i][entering];
+                    if a.num > 0 {
+                        let ratio = match tab[i][total].div(a) {
+                            Some(r) => r,
+                            None => continue,
+                        };
+                        match &best {
+                            None => best = Some((i, ratio)),
+                            Some((_, r)) if ratio < *r => best = Some((i, ratio)),
+                            _ => {}
+                        }
+                    }
+                }
+                match best {
+                    Some((i, _)) => pivot(&mut tab, &mut basis, i, entering),
+                    None => {
+                        // The Phase I objective is bounded below by zero, so an
+                        // unbounded ray means the current point is optimal.
+                        if objective.num > 0 {
+                            return Outcome::Infeasible;
+                        }
+                        return feasible_point(&tab, &basis, n, &mut *budget);
+                    }
+                }
+            }
+            None => {
+                if objective.num > 0 {
+                    return Outcome::Infeasible;
+                }
+                return feasible_point(&tab, &basis, n, &mut *budget);
+            }
+        }
+    }
+}
+
+/// Read `x` out of a finished tableau, driving any remaining artificials (all
+/// zero-valued at this point) out of the basis first.
+fn feasible_point(
+    tab: &[Vec<Fraction>],
+    basis: &[usize],
+    n: usize,
+    budget: &mut Budget,
+) -> Outcome {
+    let mut tab = tab.to_vec();
+    let mut basis = basis.to_vec();
+    let m = tab.len();
+    let total = tab[0].len() - 1;
+    for i in 0..m {
+        if basis[i] >= n + m {
+            if let Some(j) = (0..total)
+                .find(|j| *j < n + m && !tab[i][*j].is_zero() && basis.iter().all(|b| b != j))
+            {
+                pivot(&mut tab, &mut basis, i, j);
+            }
+        }
+    }
+    let mut solution = vec![Fraction::zero(); n];
+    for (i, b) in basis.iter().enumerate() {
+        if *b < n {
+            solution[*b] = tab[i][total];
+        }
+    }
+    let _ = budget;
+    Outcome::Feasible(solution)
+}
+
+fn pivot(tab: &mut [Vec<Fraction>], basis: &mut [usize], row: usize, col: usize) {
+    let p = tab[row][col];
+    if p.is_zero() {
+        return;
+    }
+    let len = tab[row].len();
+    for j in 0..len {
+        if let Some(v) = tab[row][j].div(p) {
+            tab[row][j] = v;
+        }
+    }
+    for i in 0..tab.len() {
+        if i == row {
+            continue;
+        }
+        let f = tab[i][col];
+        if f.is_zero() {
+            continue;
+        }
+        for j in 0..len {
+            let sub = f.mul(tab[row][j]);
+            tab[i][j] = tab[i][j].sub(sub);
+        }
+    }
+    basis[row] = col;
+}
+
+/// Encode a free integer variable as the difference of two non-negative ones.
+pub fn free_vars(e: &LinExpr, vars: &mut Vec<String>) {
+    for v in e.coeffs.keys() {
+        if !vars.contains(v) {
+            vars.push(v.clone());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lattice_core::Fraction;
+
+    fn f(n: i128) -> Fraction {
+        Fraction::from_int(n)
+    }
+
+    #[test]
+    fn feasible_point() {
+        // x <= 4, y <= 3, x + y >= 5  → feasible
+        let mut lp = Lp::new(2);
+        lp.leq(vec![f(1), f(0)], f(4));
+        lp.leq(vec![f(0), f(1)], f(3));
+        lp.geq(vec![f(1), f(1)], f(5));
+        let mut b = Budget::new(1000);
+        match phase_one(&lp, &mut b) {
+            Outcome::Feasible(x) => {
+                assert!(x[0] <= f(4) && x[1] <= f(3) && x[0].add(x[1]).num >= 5);
+            }
+            other => panic!("expected feasible, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn infeasible_system() {
+        // x <= 1, x >= 2
+        let mut lp = Lp::new(1);
+        lp.leq(vec![f(1)], f(1));
+        lp.geq(vec![f(1)], f(2));
+        let mut b = Budget::new(1000);
+        assert_eq!(phase_one(&lp, &mut b), Outcome::Infeasible);
+    }
+
+    #[test]
+    fn budget_is_deterministic() {
+        let mut lp = Lp::new(2);
+        lp.leq(vec![f(1), f(1)], f(1));
+        let mut b = Budget::new(0);
+        assert_eq!(phase_one(&lp, &mut b), Outcome::BudgetExceeded);
+        assert_eq!(b.used, 0);
+    }
+
+    #[test]
+    fn fractional_optimum_is_exact() {
+        // 3x <= 1  → x = 1/3
+        let mut lp = Lp::new(1);
+        lp.leq(vec![f(3)], f(1));
+        let mut b = Budget::new(1000);
+        match phase_one(&lp, &mut b) {
+            Outcome::Feasible(x) => assert_eq!(x[0], Fraction::new(1, 3)),
+            other => panic!("expected feasible, got {other:?}"),
+        }
+    }
+}

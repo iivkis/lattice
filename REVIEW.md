@@ -1,0 +1,313 @@
+# Review log
+
+## Этап 1 — фундамент (`lattice-ast`, `lattice-parser`)
+
+Проверено:
+
+* **Грамматика (§3.1).** Реализованы все продукции `Item`/`ItemBody`, `Clauses`,
+  `Block`/`Stmt`, `Expr` (включая `try … else`, `?`, `.await`, замыкания,
+  `for`/`while`/`fold`/`par`, `alloc`/`try_alloc`/`send`, `send_tag`),
+  `Pattern`, `Type` (моды `own`/`&`/`&mut`, лайфтаймы, `impl`/`exists`),
+  `ContractExpr` с кванторами и связками, `Proof`, `syntax`/`macro` с захватом
+  token-tree. Три точки принятия решений (§3.1 (a)–(c)) реализованы явно и
+  задокументированы в шапке `parser.rs`.
+* **Согласованность со спекой на её же примерах.** Все §14-программы
+  (14.1, 14.2, 14.4, 14.6, 14.7, 14.8, 14.9, 14.10) парсятся без диагностик
+  (`tests/parse_examples.rs`).
+* **Лексер (§2.1).** XID-идентификаторы, maximal-munch для `'a'`/`'a`, числа с
+  разделителями/суффиксами/экспонентой, `E1001/LEX_FLOAT_FORM` для `1.` и `.5`,
+  `E1001/INT_LIT_RANGE|FLOAT_LIT_RANGE`, UTF-8 строки/байт-строки, `#<64hex>` и
+  `#ident`, Unicode-алиасы только в контрактах (флаг токена), `//`-комментарии.
+* **Ошибки (§15.1).** Полный каталог `E1001…E8003` с именами, подкодами,
+  порядком приоритета §15.1.1 и JSON/CEGSS-рендерингом.
+* **Адресация (§2.4/§5).** `DOMAIN_CANON/WIRE/SIG`, `FORMAT_VERSION=3`,
+  SHA-256 (проверен на векторах FIPS), каноническое кодирование Core
+  (DFS-порядок регионов, de Bruijn-перенумерация значений, `call #H`).
+* **Манифест (§1.2).** `lat.toml`/`lat.lock`, отказ от `profile = "off"`,
+  участие `[arch]/[quality]/[runtime]` в `canonical_hash`.
+
+Найдено и исправлено в ходе ревью:
+
+1. `1.` / `.5` давали 0 диагностик — добавлено в лексер (позже `.5` перенесён в
+   парсер, чтобы не ломать легальный доступ `tx.0`; см. `DEVIATIONS.md`).
+2. Зависание парсера на `#[a, b]` внутри `extern`-блока (нет гарантии прогресса
+   в `skip_to_sync` при закрывающей скобке) — исправлено, добавлены проверки
+   прогресса во всех циклах по элементам.
+3. `const n: Nat` в generic-параметрах и `impl Fn(..)` в типах не парсились
+   (`const`/`impl` — жёсткие ключевые слова).
+4. `self: own Self` трактовался как `self`-приёмник — исправлено (только если
+   следующий токен `,`/`)`).
+5. Секвенция `&& forall(k: …) => …` (спека §14.1) не парсилась: квантор
+   разрешён в операндах контракта.
+6. `#[blocking, replayable]` из §7.2 не соответствовал EBNF (требовались
+   скобки); принят как шорткат «одна директива на имя», отмечено в
+   `DEVIATIONS.md`.
+7. `inv <ContractExpr>` у `stream fn` без скобок (§3.1 `StreamClauses`).
+8. `eval_silent` не восстанавливал позицию при «успешном, но отвергнутом»
+   разборе — приводило к ошибкам на `xs[lo..hi]`.
+
+Остаётся на следующие этапы: семантическое разрешение `TypeArg` по таблице
+символов (сейчас эвристика парсера), проверка арностей атрибутов сверх схемы.
+
+---
+
+# Stage 2 review — TCB-Core (`lattice-core`) and certifying solvers (`lattice-solver`)
+
+Scope of this stage: SPEC §6 in full (§6.1 TCB-Core, §6.2 `ProofCert` variants,
+§6.3 solver completeness boundaries and budgets), plus the exact arithmetic IR
+in `lattice-core::term` that every certificate is expressed in.
+
+## Delivered
+
+`lattice-core` (`#![forbid(unsafe_code)]`, no I/O, no JSON, no solver or
+backend dependency; **2 701 LoC excluding tests**, budget 4 000):
+
+| module | contents |
+|---|---|
+| `term.rs` | exact `Fraction` (i128, normalised, `Ord`), `LinExpr`, `RLinExpr`, `Constraint` (`expr ≤ 0`), `VarRange`, `Goal` + `context_constraints()`, `Interval` |
+| `linear_ifc.rs` | `Label` (Public/Secret join), `EffectSet` (inclusion, difference), `Residual` (declare/consume/borrow/join/`finish`/`disjoint_with`), `BindState`, `BorrowGraph`, `check_flow`, `check_control_label` |
+| `nbe.rs` | `Fuel` (deterministic step budget), `Ghost` expression IR, `Value`, `Shape` with C11 `size`/`align`/`offset_of`, `round_up`, `NbeEnv::eval`/`eval_index`, `NbeError` |
+| `cost.rs` | `Monomial`, multivariate `Poly` (add/sub/mul/scale/substitute), `Cost` (time/work/peak-mem, `seq`, `branch_max`), `Iter_*` facts (`iter_count`, `body_runs`), `Progress`, `CostCert` (expanded difference, coefficient-nonnegativity check) |
+| `cert_check.rs` | all ten `ProofCert` variants (`FarkasLia` with branch tree, `BitInterval`, `SetNorm`, `ArrFrame`, `SepInterval`, `CongChain`, `CostMonotone`, `ConstEval`, `AxiomApp`, `Compose`) plus `VisibilityCert`, `PredicateCert` (§4.1 rules), `CaptureCert`, `EffectCert`, `StrandCert`, `FfiBoundaryCert`, `ProofCertBundle` + `verify_bundle` (PCC) |
+
+`lattice-solver` (untrusted; every certificate is re-checked before it leaves
+the crate):
+
+| module | contents |
+|---|---|
+| `simplex.rs` | exact Phase-I simplex with Bland's rule, slack/surplus + artificial basis, deterministic `Budget` (steps, never wall-clock) |
+| `linarith.rs` | λ-space LP for Farkas weights, contradiction weights, rational models with free-variable encoding, integer counterexample search |
+| `omega.rs` | branch-and-cut `LiaTree` construction (`lia`), bounded exhaustive branching (`smt`/`bv` integer core), self-check before emission |
+| `interval.rs` | interval propagation from ranges and single-variable hypotheses, `BitInterval` construction for masks/truncation/shifts/`mid_half`/`bitlen`/`popcnt` |
+| `bmc.rs` | bit-vector unrolling: interval facts first, then bounded branching; refuses widths outside 1..=64 |
+| `tactics.rs` | `auto` cascade (lia → bit → bv → sep/cost/set/cong), per-tactic entry points, `E2002/UNPROVABLE` vs `E4002/SOLVER_BUDGET` |
+| `counterexample.rs` | `Reject` with `E-code/SUB` label, CEGSS line formatting (`◄ ⚠ REJECT file:line [CODE/SUB]: goal \| CE: …`) |
+
+## Defects found and fixed during this stage
+
+1. `Fraction::new` normalised the numerator sign onto the *denominator*
+   (`den: sign.abs() * den / g`), producing `1/-1` — every rational comparison
+   and `Ord` was therefore wrong. Fixed to `den.abs()/g` with the sign carried
+   by the numerator.
+2. `LinExpr::scale_fraction` ignored the numerator whenever `den == 1`, so
+   integer Farkas weights produced unscaled combinations (silently wrong
+   certificates). Replaced with an unconditional exact multiply.
+3. Simplex normalisation negated rows to make the right-hand side positive
+   without flipping the slack sign, turning `x + y ≥ 5` into `x + y ≤ 5`. Rows
+   now carry a `±1` surplus/slack coefficient, and the artificial basis starts
+   feasible.
+4. The Phase-I reduced-cost row was accumulated with the wrong sign (and
+   without the `c_j` term), so every LP was reported infeasible. Rebuilt as
+   `z_j = c_j − Σ_{artificial basic} a_ij`.
+5. The integer negation of a goal was encoded as `−g − 1 ≤ 0` (i.e. `g ≥ −1`)
+   instead of `−g + 1 ≤ 0` (`g ≥ 1`), which produced bogus counterexamples.
+6. `LiaTree::Branch` originally demanded that the cut be derivable by a
+   non-negative scaling of the hypotheses; that is *not* how integer case splits
+   work and made every genuine branch unprovable. The rule is now the honest
+   one: a split is only accepted on a variable declared integer-valued.
+7. `Farkas` could not express the strict/integer step (`2x ≤ 1 ⊢ x ≤ 0`).
+   Added `goal_weight`, the multiplier of the negated goal `g ≥ 1`, with the
+   contradiction rule `Σλh − w(g−1) = C > 0`.
+8. `Goal::context_constraints()` was introduced so that declared range facts are
+   part of the certificate context in a normative order shared by solver and
+   TCB; previously solver and checker could index different hypothesis lists.
+9. `CaptureCert` accepted a `move` capture for a closure without `move`;
+   now rejected (`E2001`).
+10. `BitRule` used positional indices into an environment map, which made
+    certificates ambiguous. Replaced with named sources and exact interval
+    equality (over-claiming rejects).
+
+## Verification
+
+```
+cargo test -p lattice-ast                            7 passed
+cargo test -p lattice-parser                         9 passed (lexer)
+cargo test -p lattice-parser --test parse_examples  10 passed
+cargo test -p lattice-core                          28 passed
+cargo test -p lattice-solver                        25 passed
+cargo test -p lattice-solver --test certificates    10 passed
+cargo build --workspace                              0 warnings, 0 errors
+```
+
+Negative tests are part of the suite on purpose: forged Farkas weights,
+over-strong bit bounds, overlapping separation intervals, unsound cost claims,
+fake predicate derivations, inverted FFI slot order and off-by-one index bounds
+must all reject, and each does.
+
+## Deliberate boundaries (matching §6.3, not papered over)
+
+- `lia` is complete for the Presburger fragment via Farkas + integer case
+  splits; nonlinear goals reject with the residual (`E2002/NONLINEAR` is
+  reserved for the expansion-side detection).
+- `bit` proves the *generated* fragment (intervals, masks, truncation, shifts,
+  `bitlen`, `popcnt`, `mid_half`); arbitrary 64-bit tautologies reject.
+- `cost` proves `declared ≥ inferred` by coefficient-wise non-negativity of the
+  expanded difference — sound, not complete for goals needing variable
+  non-negativity reasoning.
+- `arr` certificates model read-over-write with an unknown base array; aliasing
+  of `unsafe` regions is delegated to `sep` (§6.3).
+- Cuts are integer case splits; full Chvátal–Gomory cut generation is *not*
+  claimed (the boundary is documented in `crates/lattice-solver/src/omega.rs`).
+
+## Open items carried forward
+
+- `ProofCertBundle` serialisation (binary `.latb` section layout) is deferred to
+  the LIR/VM stage, where the bundle format is fixed (§11.4).
+- `AxiomApp` currently checks instantiation against the goal exactly; polymorphic
+  lemma schemas will be needed once `std` lemmas exist (§12.3).
+
+---
+
+# Stage 3 review — `lattice-expand` (SPEC §3.2–§3.4, §4.4–§4.5, §7.2, §8)
+
+Scope of this stage: the whole expansion pipeline — `#[cfg]` elision, sandboxed
+macros, item/visibility/coherence collection, type facts and predicate
+certificates, bind blocks with their C-ABI boundary certificates, capture
+analysis, effect inference and attachment, Surface → Core lowering, and the
+policy gates `E7001`–`E7012`.
+
+## Delivered
+
+* **`cfg.rs` — `#[cfg]` (§3.2).** `TargetFacts` (os, arch, freestanding, test,
+  features); `#[cfg]` is recognised both as the parser's generic `#[cfg(...)]`
+  attribute and as `Attr::Cfg`, with `#[cfg(a, b)]` read as `a && b`. Unknown
+  facts are `E1005/CFG_UNKNOWN_FACT`, never silently false. `item_enabled`
+  reports "no cfg at all" distinctly from "cfg false", so elision is countable.
+* **`macros.rs` — sandboxed macros (§3.4).** Rule matching over token trees with
+  typed holes (`ident`, `ty`, `expr`, `path`, `pat`, `tt`, `block`, `group`,
+  `literal`), separators (`$( … ),*`), depth bound 64
+  (`E1003/MACRO_DEPTH`), token and item budgets (`E1003/MACRO_BUDGET`), and
+  hygiene for template binders (`fn`/`let`/`for`/`own` positions). Expansion
+  re-parses with the real parser, so expanded code is subject to every later
+  gate — macros cannot smuggle `unsafe`, binds or terminators.
+* **`name.rs` — items, modules, visibility, coherence (§3.2).** Duplicate items
+  (`E1004/DUPLICATE_ITEM`); `impl` coherence keyed by `(trait, self_ty)` so an
+  inherent `impl` in another module is `E1004/COHERENCE`; glob imports carry the
+  `E1004` obligation rather than being resolved by guesswork; visibility
+  certificates are minted per use site and re-checked by
+  `lattice_core::check_visibility`.
+* **`types.rs` — type facts (§4.1).** Struct/enum/opaque tables, alias
+  expansion, `Fin[n]`/`Nat[lo..hi)` index bounds, C11 layout (`size`/`align`/
+  offsets) for `#[repr("C")]`, the derived predicates `Copy/Pod/CAbi/Send/Sync/
+  Zeroize/Diff` through `lattice_core::derive_predicate`, and derived linearity
+  (linear unless `Copy`; `own T` and the token types are always linear).
+* **`bind.rs` — bind blocks (§7.2).** Logical `lib=` names only
+  (`E5002/FFI_BOUNDARY`); `header=` required unless `"none"`; `#[blocking]`
+  demands `cost(time ≥ 100, work ≥ 100)` (`E5004/BLOCKING_COST`); the canonical
+  return-slot order (C return, then `#[out]` parameters, then pass-through `own`
+  returns) is emitted as an `FfiBoundaryCert` and re-checked by the TCB; inputs
+  are admitted only when C-ABI clean, with nullable-pointer forms
+  (`Option[&CStr]`, `Option[own T]`) and `Secret[T]` exclusively under
+  `#[accepts_secret]`. The `clang -fsyntax-only` preflight generates the
+  prototype/sentinel unit and reports `Unavailable` honestly when no C compiler
+  is installed.
+* **`capture.rs` — closure capture (§4.5).** Free variables, moves, mutations and
+  borrows; `CaptureMode` distinguishes the legal `Move`/`Copy`/`Borrow` from the
+  illegal `IllegalMoveWithoutMove`/`IllegalMutWithoutMove`; spawns additionally
+  require `Send` (`E3002/NOT_SEND`). The TCB re-checks every certificate via
+  `lattice_core::check_capture`.
+* **`effects.rs` — effect inference and attachment (§4.4).** `eff(…)` is an upper
+  bound; the reachable capability set comes from `&Cap[c]` parameters, `self`
+  and state parameters. Public, async, export, stream and chor functions must
+  declare; private ones infer. Every claim becomes an `EffectCert` that the TCB
+  re-checks (`E3002`).
+* **`lower.rs` — Surface → Core (§3.3, §6.1).** Real SSA: `CoreRegion.params`,
+  `Jmp { target, args }` and `Br { cond, then_args, then_region, else_args,
+  else_region }`; every function is hashed with `canonical_fn`. Ghost facts are
+  kept as linear hypotheses (index ranges `0 ≤ i < n`, unsigned `≥ 0`,
+  `Nat[lo..hi)`, guard refinements, and `.len()` as `#len(expr)`), so a
+  `for i in 0..xs.len()` loop discharges `xs[i]` without user help. Obligations
+  are `Index, Overflow, DivZero, Shift, Cast, Alloc, Progress, Assert, LockRank,
+  Contract`, each tagged `<kind>#<n>` with its tactic and (when applicable) its
+  `CertSite`. Terminator-context violations are diagnosed, never repaired.
+* **`gates.rs` — policy (§8).** `strict` (default) enables `E7001`–`E7010` and
+  `E7012`; `standard` enables only `E7001`–`E7003` and `E7005`. Findings are
+  filtered by profile and stable-sorted by (code precedence, span, message), so
+  two conforming implementations report identical verdicts.
+* **`check.rs` — the driver (§3.3).** One deterministic pass: cfg elision →
+  macro expansion → item/visibility/coherence → type facts → binds → effects →
+  lowering (which performs capture analysis) → policy. Nested modules are
+  flattened for effects and lowering, so a whole crate is covered from its root.
+
+## Defects found and fixed during this stage
+
+1. `Op` had no integer comparison or boolean negation, while lowering needs both
+   — `Op::Cmp(CmpPred)` and `Op::Not` added to Core with their family names.
+2. `#[cfg]` attributes arrive from the parser as `Attr::Plain { name: "cfg" }`,
+   so the elision stage silently kept every item. Fixed by interpreting the
+   argument list as the `&&`-conjunction in `cfg::attr_cfg`.
+3. `#[bind(...)]` sits on the `Item`, not on the `ExternBlock`, so every block
+   looked unattributed and was rejected. Fixed by merging the item's attributes.
+4. Macro expansion forced every nested group's delimiter to `{`, turning `fn f()`
+   into `fn f{}`. Fixed by preserving each group's own delimiter.
+5. Item-level `name!(…)` invocations required a missing `;` production from the
+   parser; `ITEM!(…) ;` now parses.
+6. Rule hygiene renamed *every* template identifier (`u32` → `u32__m0`), changing
+   meaning instead of protecting it. Now only template binders are marked.
+7. Capture analysis counted parameters and `let`-bound locals as captures. Fixed
+   by skipping names already in scope.
+8. `let _ = e;` parses `_` as `Pattern::Bind`, not `Pattern::Wild`, so `E7002`
+   never fired. Both spellings are now treated as a discard.
+9. `Lowerer`'s diagnostics were dropped: lowering errors were collected on the
+   lowerer and never harvested by the driver. Fixed via `take_diags`.
+10. `is_linear` reported `own SqliteDb` as `Copy`; `own T` is now linear by
+    construction.
+11. Two §14 fixtures used `Option<T>`/`Result<T, E>` angle brackets, which §3.1
+    does not admit; the fixtures now use the normative `[…]` form.
+12. A product of two variables cannot be expressed in the linear fragment, so the
+    multiplication-overflow obligation is generated only when one side is a
+    literal constant; otherwise the skip is recorded instead of pretending.
+
+## Verification
+
+```
+cargo test -p lattice-ast                            7 passed
+cargo test -p lattice-parser                         9 passed (lexer)
+cargo test -p lattice-parser --test parse_examples  10 passed
+cargo test -p lattice-core                          28 passed
+cargo test -p lattice-solver                        25 passed
+cargo test -p lattice-solver --test certificates    10 passed
+cargo test -p lattice-expand                        46 passed
+cargo test -p lattice-expand --test corpus           2 passed  (10 §14 fixtures)
+cargo test --workspace                              137 passed
+cargo build --workspace                             0 warnings, 0 errors
+```
+
+The corpus driver is the acceptance test for this stage: all ten §14 fixtures
+parse, expand and lower, each producing Core functions with canonical hashes and
+a reachable entry region, and every obligation tag is unique per function.
+Negative tests are part of the suite: unknown cfg facts, macro depth, duplicate
+items, out-of-module `impl` coherence, non-`pub(crate)` visibility, non-CAbi
+bind slots, `#[blocking]` without axiom cost, mutation captures without `move`,
+non-`Send` spawn captures, undeclared effects, missing capability tokens, dead
+declarations, discarded `Result`s, vacuous wrappers and seven-scalar signatures
+must all reject, and each does.
+
+## Deliberate boundaries (documented, not papered over)
+
+- **Macro holes are single tokens.** `$x:expr`/`$x:ty` capture one token tree
+  rather than a full parse; repetitions are supported on the pattern side, not
+  in rule bodies. This keeps the expander inside its budget and is recorded in
+  `macros.rs`.
+- **Policy gates are syntactic** where a dataflow question would be needed:
+  `E7006` compares normalised skeletons, `E7008` compares constant images without
+  running `lia`, `E7012` uses signature dataflow only. They are policy, and the
+  spec's traceability table (§8) assigns exactly this granularity.
+- **`E7004` isomorphism** is judged without cross-unit callee signatures; the
+  gate fires on one-call bodies with no contract plus the raw-`c_int` shape.
+- **The clang preflight is skipped** when no C compiler is present (`lat check`),
+  and is reported as `Unavailable` rather than silently passing. `lat build` runs
+  it unconditionally (§7.2).
+- **Nonlinear obligations** beyond literal-constant products (above) are not
+  generated; `E2002/NONLINEAR` remains the solver-side rejection.
+
+## Open items carried forward
+
+- Trait resolution and monomorphisation (§3.2 stage 5) are not implemented:
+  generic instantiations lower as calls with their type arguments recorded.
+- `stream fn` state and `chor fn` locality are lowered structurally (state
+  parameters become region parameters) but the §9 locality certificates
+  (`E6001`–`E6003`) are not yet minted.
+- Obligation *solving* is wired to `lattice-solver` but the driver currently
+  emits requests; bundling them into `ProofCertBundle`s belongs to stage 4 with
+  LIR.
