@@ -44,7 +44,6 @@ pub const NAMES_ONLY: &[&str] = &[
     "E4006", // SEPARATION — region split/merge not implemented
     "E4007", // COST — cost model checks are partial
     "E5001", // RAW_ESCAPE — `unsafe` blocks are rejected by the language itself
-    "E2008", // DERIVE — closed derive family synthesis not implemented
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented
     "E1006", // PACKAGE — `lat mod` manifest/lock checks not wired into `lat check`

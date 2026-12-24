@@ -9,6 +9,7 @@
 pub mod bind;
 pub mod capture;
 pub mod cfg;
+pub mod derive;
 pub mod check;
 pub mod effects;
 pub mod gates;

@@ -11,6 +11,10 @@
 
 use crate::lexer::lex;
 use lattice_ast::core::ATTRIBUTES;
+
+/// Closed derive family (SPEC §2.1, §12.2): validated by `lattice-expand`,
+/// so misuse is `E2008`, never the generic `E1002`.
+const DERIVE_FAMILY: &[&str] = &["derive", "ser", "dbg", "default"];
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::span::Span;
 use lattice_ast::surface::*;
@@ -22,7 +26,23 @@ pub struct ParseOutput {
 }
 
 pub fn parse_program(file: usize, src: &str) -> ParseOutput {
-    let (toks, mut diagnostics) = lex(src);
+    parse_with(file, src, None)
+}
+
+/// Parse compiler-generated source (SPEC §12.2 derived impls). Every token
+/// span is collapsed to `at`, so generated nodes point at the attribute that
+/// requested them instead of at unrelated offsets of the generated text.
+pub fn parse_program_at(src: &str, at: Span) -> ParseOutput {
+    parse_with(0, src, Some(at))
+}
+
+fn parse_with(file: usize, src: &str, collapse: Option<Span>) -> ParseOutput {
+    let (mut toks, mut diagnostics) = lex(src);
+    if let Some(at) = collapse {
+        for t in toks.iter_mut() {
+            t.span = at;
+        }
+    }
     let mut p = Parser {
         toks,
         pos: 0,
@@ -264,7 +284,9 @@ impl Parser {
                         break;
                     }
                 };
-                if !ATTRIBUTES.contains(&name.name.as_str()) {
+                if !ATTRIBUTES.contains(&name.name.as_str())
+                    && !DERIVE_FAMILY.contains(&name.name.as_str())
+                {
                     self.diags.push(
                         Diagnostic::new(
                             ErrorCode::Parse,

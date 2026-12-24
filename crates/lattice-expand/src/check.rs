@@ -19,6 +19,7 @@
 use crate::bind::{self, BindTable, Preflight};
 use crate::capture;
 use crate::cfg::{self, TargetFacts};
+use crate::derive;
 use crate::effects;
 use crate::gates::{self, CrateShape};
 use crate::lower::{self, Lowered};
@@ -127,6 +128,9 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
             }
         }
     }
+
+    // 1b. `#[derive]` synthesis (§12.2): generated impls are ordinary items.
+    let kept = derive::expand_derives(&kept, &mut ex.diagnostics);
 
     // 2. Macro expansion (bounded, hygienic).
     let (macro_table, macro_diags) = MacroTable::collect(&kept);
