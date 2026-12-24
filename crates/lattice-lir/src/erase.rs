@@ -344,7 +344,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
                 None => {}
             }
         }
-        let term = translate_term(&r.term, &ctx, core.entry);
+        let term = translate_term(&r.term, &ctx, core.entry, core, opts);
         // `ExplicitZeroize`: every Secret temporary that is not returned dies
         // here (§11.1). The VM's arena honours this instruction.
         if opts.zeroize_secrets {
@@ -357,6 +357,16 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
                 results.push(None);
                 ctx.zeroized += 1;
             }
+        }
+        if std::env::var("LAT_DUMP_ERASE").is_ok() {
+            eprintln!(
+                "erase {}.R{} core_params={} lir_params={:?} term={:?}",
+                core.name,
+                r.id,
+                r.params.len(),
+                lparams,
+                term
+            );
         }
         regions.push(LirRegion {
             id: r.id,
@@ -1009,7 +1019,35 @@ fn op_primitive(op: &Op) -> String {
     }
 }
 
-fn translate_term(t: &Terminator, ctx: &Ctx, entry: RegionId) -> LirTerm {
+fn translate_term(
+    t: &Terminator,
+    ctx: &Ctx,
+    entry: RegionId,
+    core: &CoreFn,
+    opts: &EraseOptions,
+) -> LirTerm {
+    // Arguments are positional, so an argument whose parameter was erased (a
+    // `()` block parameter, a token) must go too. Keeping it shifted every later
+    // argument by one slot: `for i in 0..n with (acc = 0) { if i < 2 { acc = acc
+    // + 1; } }` bound `()` to the accumulator and returned unit.
+    let args_to = |target: RegionId, args: &[ValueId]| -> Vec<u32> {
+        let params = core
+            .regions
+            .iter()
+            .find(|r| r.id == target)
+            .map(|r| r.params.clone())
+            .unwrap_or_default();
+        args.iter()
+            .enumerate()
+            .filter(|(k, _)| match params.get(*k) {
+                // `()` and token parameters have no runtime representation, so
+                // the argument that would fill them is dropped as well.
+                Some((_, ty)) => lir_ty(ty, &opts.layout).is_some(),
+                None => true,
+            })
+            .filter_map(|(_, a)| ctx.value(*a))
+            .collect()
+    };
     match t {
         Terminator::Br {
             cond,
@@ -1019,14 +1057,14 @@ fn translate_term(t: &Terminator, ctx: &Ctx, entry: RegionId) -> LirTerm {
             else_region,
         } => LirTerm::Br {
             cond: ctx.value(*cond).unwrap_or(0),
-            then_args: ctx.values(then_args),
+            then_args: args_to(*then_region, then_args),
             then_region: *then_region,
-            else_args: ctx.values(else_args),
+            else_args: args_to(*else_region, else_args),
             else_region: *else_region,
         },
         Terminator::Jmp { target, args } => LirTerm::Jmp {
             target: *target,
-            args: ctx.values(args),
+            args: args_to(*target, args),
         },
         Terminator::Ret(vs) => LirTerm::Ret(ctx.values(vs)),
         Terminator::Unreachable => LirTerm::Unreachable,

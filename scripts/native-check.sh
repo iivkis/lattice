@@ -53,13 +53,21 @@ else
     fail=1
 fi
 
-# 2. A branch: emitted IR is structurally invalid today (undefined block value).
-#    That is a known backend gap (D-15), so it is reported, not counted as a
-#    regression — but the day it starts working this line says so.
+# 2. Branches and loops: region parameters become `phi`s over the real incoming
+#    edges, and a loop's back edge is a forward reference — legal SSA, and a
+#    structural check that assumed "defined earlier in the text" used to reject
+#    it. Both now build, so a regression here is a regression.
 if "$LAT" build "$root/scripts/branchy.lat" --target llvm-ir -o "$tmp/branchy.ll" >"$tmp/br.log" 2>&1; then
-    say "emit IR (two regions)" "ok — D-15 appears fixed, update DEVIATIONS.md"
+    say "emit IR (two regions)" "ok"
 else
-    say "emit IR (two regions)" "rejected (known gap, D-15)"
+    say "emit IR (two regions)" "FAILED — see $tmp/br.log"
+    fail=1
+fi
+if "$LAT" build "$root/scripts/loopy.lat" --target llvm -o "$tmp/loopy" >"$tmp/loop.log" 2>&1; then
+    say "emit IR (loop)" "ok"
+else
+    say "emit IR (loop)" "FAILED — see $tmp/loop.log"
+    fail=1
 fi
 
 # 3. Native executable: this needs `clang` on PATH by name, because the backend

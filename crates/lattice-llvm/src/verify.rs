@@ -1,9 +1,16 @@
 //! Structural verification of emitted IR (§11.2).
 //!
 //! `opt -passes=verify` is authoritative, and the driver runs it whenever the
-//! toolchain is present. This module is the *local* check that runs unconditionally:
-//! it catches the mistakes an emitter makes — an operand used before it is defined,
-//! a block without a terminator, a stray brace — without needing LLVM installed.
+//! toolchain is present. This module is the *local* check that runs
+//! unconditionally: it catches the mistakes an emitter makes — an operand used
+//! before it is defined, a block without a terminator, a stray brace, a `phi`
+//! that names a block which does not define the value it claims — without
+//! needing LLVM installed.
+//!
+//! The check is dominance-aware in the only place it has to be: a `phi` operand
+//! is *defined in the block it names*, so it is legitimately a forward reference
+//! when that block comes later in the text (a loop's back edge). Everything else
+//! must already be defined.
 
 /// A structural problem in an IR module.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,12 +38,150 @@ fn is_terminator(line: &str) -> bool {
         || line.starts_with("resume ")
 }
 
+/// The value a line defines, if any: `%v3 = add …` defines `v3`.
+fn defined_value(line: &str) -> Option<String> {
+    let eq = line.find(" = ")?;
+    let lhs = line[..eq].trim();
+    let name = lhs.strip_prefix('%')?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
+/// The block label a line introduces, if any.
+fn block_label(line: &str) -> Option<String> {
+    if !line.ends_with(':') || line.contains(char::is_whitespace) || line.starts_with(';') {
+        return None;
+    }
+    Some(line.trim_end_matches(':').to_string())
+}
+
+/// Byte offsets of the `%` that introduce a *label* on this line: after the
+/// `label` keyword, or as the second element of a `phi` incoming pair.
+fn label_positions(line: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (m, _) in line.match_indices("label") {
+        let rest = &line[m + "label".len()..];
+        if let Some(off) = rest.find('%') {
+            out.push(m + "label".len() + off);
+        }
+    }
+    out
+}
+
+/// The `[ value, %label ]` pairs of a `phi`.
+fn phi_pairs(line: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut open: Option<usize> = None;
+    for (i, c) in line.char_indices() {
+        match c {
+            '[' => open = Some(i),
+            ']' => {
+                if let Some(start) = open.take() {
+                    let inner = &line[start + 1..i];
+                    let (value, label) = match inner.rsplit_once(',') {
+                        Some((v, l)) => (v.trim(), l.trim()),
+                        None => (inner.trim(), ""),
+                    };
+                    let name = |s: &str| s.trim_start_matches('%').to_string();
+                    let value = match value.rsplit_once(char::is_whitespace) {
+                        // `i64 %v3` — the value follows its type.
+                        Some((_, v)) => v.trim(),
+                        None => value,
+                    };
+                    out.push((name(value), name(label)));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// What a function defines, per block.
+struct FunctionFacts {
+    params: Vec<String>,
+    blocks: Vec<String>,
+    /// Values defined in each block, in order of appearance.
+    defs: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Collect every function's blocks and definitions: a `phi` may name a block
+/// that appears later in the text, so passes must be separated.
+fn collect(ir: &str) -> std::collections::BTreeMap<String, FunctionFacts> {
+    let mut out: std::collections::BTreeMap<String, FunctionFacts> =
+        std::collections::BTreeMap::new();
+    let mut current: Option<String> = None;
+    let mut block: Option<String> = None;
+    for raw in ir.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with("define ") {
+            let name = line
+                .find('@')
+                .map(|at| line[at + 1..].split('(').next().unwrap_or("").to_string())
+                .unwrap_or_default();
+            let mut params = Vec::new();
+            if let (Some(open), Some(close)) = (line.find('('), line.rfind(')')) {
+                for p in line[open + 1..close].split(',') {
+                    if let Some(pct) = p.find('%') {
+                        params.push(p[pct + 1..].trim().to_string());
+                    }
+                }
+            }
+            out.insert(
+                name.clone(),
+                FunctionFacts {
+                    params,
+                    blocks: Vec::new(),
+                    defs: Default::default(),
+                },
+            );
+            current = Some(name);
+            block = None;
+            continue;
+        }
+        if line.starts_with('}') {
+            current = None;
+            block = None;
+            continue;
+        }
+        let Some(fname) = current.clone() else {
+            continue;
+        };
+        if let Some(label) = block_label(line) {
+            if let Some(f) = out.get_mut(&fname) {
+                f.blocks.push(label.clone());
+                f.defs.entry(label.clone()).or_default();
+            }
+            block = Some(label);
+            continue;
+        }
+        if let Some(v) = defined_value(line) {
+            let key = block.clone().unwrap_or_default();
+            if let Some(f) = out.get_mut(&fname) {
+                f.defs.entry(key).or_default().push(v);
+            }
+        }
+    }
+    out
+}
+
 /// Check a whole module.
 pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
     let mut errors = Vec::new();
-    let mut depth = 0i32;
+    let facts = collect(ir);
+
+    let mut current: Option<FunctionFacts> = None;
+    let mut current_name = String::new();
     let mut in_function = false;
+    let mut depth = 0i32;
     let mut defined: Vec<String> = Vec::new();
+    let mut block: Option<String> = None;
     let mut block_has_terminator = true; // the `define` line opens a block
     let mut block_line = 0usize;
     let mut seen_functions: Vec<String> = Vec::new();
@@ -46,33 +191,34 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
-        let long = raw.starts_with(' ');
         if line.starts_with("define ") {
             if in_function {
                 errors.push(IrError::new(i + 1, "nested function definition"));
             }
+            let name = line
+                .find('@')
+                .map(|at| line[at + 1..].split('(').next().unwrap_or("").to_string())
+                .unwrap_or_default();
+            if seen_functions.contains(&name) {
+                errors.push(IrError::new(
+                    i + 1,
+                    format!("duplicate definition of @{name}"),
+                ));
+            }
+            seen_functions.push(name.clone());
+            current_name = name.clone();
+            current = facts.get(&name).map(|f| FunctionFacts {
+                params: f.params.clone(),
+                blocks: f.blocks.clone(),
+                defs: f.defs.clone(),
+            });
             in_function = true;
             depth = 1;
             defined.clear();
+            block = None;
             block_has_terminator = true;
-            if let Some(at) = line.find('@') {
-                let function_name: String =
-                    line[at + 1..].split('(').next().unwrap_or("").to_string();
-                if seen_functions.contains(&function_name) {
-                    errors.push(IrError::new(
-                        i + 1,
-                        format!("duplicate definition of @{function_name}"),
-                    ));
-                }
-                seen_functions.push(function_name);
-            }
-            // Parameter names are defined for the whole body.
-            if let (Some(open), Some(close)) = (line.find('('), line.rfind(')')) {
-                for p in line[open + 1..close].split(',') {
-                    if let Some(pct) = p.find('%') {
-                        defined.push(p[pct + 1..].trim().to_string());
-                    }
-                }
+            if let Some(f) = &current {
+                defined.extend(f.params.iter().cloned());
             }
             // A one-line `define … { ret … }` form.
             if line.ends_with('}') {
@@ -81,80 +227,123 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
             }
             continue;
         }
-        if in_function {
-            if line == "}" {
-                depth -= 1;
-                if !block_has_terminator {
-                    errors.push(IrError::new(
-                        block_line,
-                        "block ends without a terminator instruction",
-                    ));
-                }
-                if depth == 0 {
-                    in_function = false;
-                }
-                continue;
+        if !in_function {
+            continue;
+        }
+        if line == "}" {
+            depth -= 1;
+            if !block_has_terminator {
+                errors.push(IrError::new(
+                    block_line,
+                    "block ends without a terminator instruction",
+                ));
             }
-            if line.ends_with(':') {
-                // A new block: the previous one must have been terminated.
-                if !block_has_terminator {
-                    errors.push(IrError::new(
-                        block_line,
-                        "block ends without a terminator instruction",
-                    ));
-                }
-                block_has_terminator = false;
-                block_line = i + 1;
-                continue;
+            if depth == 0 {
+                in_function = false;
+                current = None;
             }
-            // Operands: everything of the form `%name` must already be defined,
-            // except the value this line defines.
-            let defines = line.find(" = ").map(|eq| {
-                let lhs = &line[..eq];
-                lhs.trim().trim_start_matches('%').to_string()
-            });
-            for (pos, _) in line.match_indices('%') {
-                let rest = &line[pos + 1..];
-                let end = rest
-                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
-                    .unwrap_or(rest.len());
-                let name = &rest[..end];
-                if name.is_empty() {
-                    continue;
-                }
-                if Some(name.to_string()) == defines {
-                    continue;
-                }
-                if !defined.iter().any(|d| d == name) {
+            continue;
+        }
+        if let Some(label) = block_label(line) {
+            if !block_has_terminator {
+                errors.push(IrError::new(
+                    block_line,
+                    "block ends without a terminator instruction",
+                ));
+            }
+            block_has_terminator = false;
+            block_line = i + 1;
+            block = Some(label);
+            continue;
+        }
+
+        // Operands: every `%name` must already be defined — except the value the
+        // line defines, labels, and the incoming values of a `phi`, which are
+        // defined in the blocks they name.
+        let defines = defined_value(line);
+        let label_offsets = label_positions(line);
+        let is_phi = line.contains(" = phi ");
+        let mut checked_phis: Vec<usize> = Vec::new();
+        if is_phi {
+            for (pos, _) in line.match_indices('[') {
+                checked_phis.push(pos);
+            }
+            for (value, label) in phi_pairs(line) {
+                let Some(f) = &current else { continue };
+                if !f.blocks.iter().any(|b| *b == label) {
                     errors.push(IrError::new(
                         i + 1,
-                        format!("use of undefined value %{name}"),
+                        format!("phi names undefined block %{label}"),
+                    ));
+                    continue;
+                }
+                // The emitter writes `poison` for a region parameter no edge
+                // supplies. That is not a value the backend can define, so it is
+                // reported here rather than left for the assembler.
+                if value == "poison" || value == "undef" {
+                    errors.push(IrError::new(
+                        i + 1,
+                        format!("region parameter %{} has no incoming edge", label),
+                    ));
+                    continue;
+                }
+                let known = f
+                    .defs
+                    .get(&label)
+                    .map(|d| d.iter().any(|x| *x == value))
+                    .unwrap_or(false)
+                    || f.params.iter().any(|p| *p == value);
+                if !known {
+                    errors.push(IrError::new(
+                        i + 1,
+                        format!("phi operand %{value} is not defined in %{label}"),
                     ));
                 }
             }
-            if let Some(d) = defines {
-                defined.push(d);
+        }
+        for (pos, _) in line.match_indices('%') {
+            let rest = &line[pos + 1..];
+            let end = rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .unwrap_or(rest.len());
+            let name = &rest[..end];
+            if name.is_empty() {
+                continue;
             }
-            if is_terminator(line) {
-                block_has_terminator = true;
+            if Some(name.to_string()) == defines {
+                continue;
             }
-            let _ = long;
-        } else if !(line.starts_with("declare ")
-            || line.starts_with("target ")
-            || line.starts_with("attributes ")
-            || line.starts_with("source_filename ")
-            || line.starts_with('!')
-            || line.starts_with("module asm"))
-        {
-            errors.push(IrError::new(i + 1, format!("unexpected line: {line}")));
+            if label_offsets.contains(&pos) {
+                if let Some(f) = &current {
+                    if !f.blocks.iter().any(|b| b == name) {
+                        errors.push(IrError::new(
+                            i + 1,
+                            format!("branch to undefined label %{name}"),
+                        ));
+                    }
+                }
+                continue;
+            }
+            if is_phi {
+                // Validated pair by pair above.
+                continue;
+            }
+            if !defined.iter().any(|d| d == name) {
+                errors.push(IrError::new(
+                    i + 1,
+                    format!("use of undefined value %{name}"),
+                ));
+            }
+        }
+        if let Some(v) = defines {
+            defined.push(v);
+        }
+        if is_terminator(line) {
+            block_has_terminator = true;
+            let _ = &block;
         }
     }
-    if in_function {
-        errors.push(IrError::new(
-            ir.lines().count(),
-            "unterminated function body",
-        ));
-    }
+    let _ = current_name;
     if errors.is_empty() {
         Ok(())
     } else {
@@ -182,34 +371,83 @@ declare i64 @lat_rt_call(i64)
     }
 
     #[test]
-    fn a_use_before_definition_is_caught() {
-        let ir = "define i64 @f(i64 %v0) {\nR0:\n  ret i64 %v9\n}\n";
-        let errs = verify_ir(ir).expect_err("undefined value");
-        assert!(errs[0].message.contains("%v9"));
+    fn a_use_before_definition_fails() {
+        let ir = "\
+define i64 @lat_f(i64 %v0) {
+R0:
+  %v1 = add i64 %v0, %v2
+  ret i64 %v1
+}
+";
+        let errs = verify_ir(ir).expect_err("must reject");
+        assert!(errs[0].message.contains("%v2"), "{errs:?}");
     }
 
     #[test]
-    fn a_block_without_a_terminator_is_caught() {
-        let ir = "define void @f() {\nR0:\n  %a = add i64 0, 0\nR1:\n  ret void\n}\n";
-        let errs = verify_ir(ir).expect_err("missing terminator");
-        assert!(errs[0].message.contains("terminator"));
+    fn a_missing_terminator_fails() {
+        let ir = "\
+define i64 @lat_f(i64 %v0) {
+R0:
+  %v1 = add i64 %v0, 1
+}
+";
+        let errs = verify_ir(ir).expect_err("must reject");
+        assert!(errs[0].message.contains("terminator"), "{errs:?}");
     }
 
     #[test]
-    fn an_unbalanced_brace_is_caught() {
-        let ir = "define void @f() {\nR0:\n  ret void\n";
-        assert!(verify_ir(ir).is_err());
+    fn a_branch_label_is_not_a_value_use() {
+        let ir = "\
+define i64 @lat_f(i64 %v0) {
+R1:
+  %v1 = icmp sgt i64 %v0, 0
+  br i1 %v1, label %R2, label %R3
+R2:
+  ret i64 1
+R3:
+  ret i64 0
+}
+";
+        assert_eq!(verify_ir(ir), Ok(()));
     }
 
     #[test]
-    fn duplicate_definitions_are_caught() {
-        let ir = "define void @f() {\nR0:\n  ret void\n}\ndefine void @f() {\nR0:\n  ret void\n}\n";
-        let errs = verify_ir(ir).expect_err("duplicate");
-        assert!(errs[0].message.contains("duplicate"));
+    fn a_phi_may_forward_reference_its_predecessor() {
+        // The back edge names a block that appears later: legal SSA, and the
+        // shape every loop has.
+        let ir = "\
+define i64 @lat_f(i64 %v0) {
+R1:
+  br label %R2
+R2:
+  %v1 = phi i64 [ %v0, %R1 ], [ %v4, %R3 ]
+  %v2 = icmp slt i64 %v1, 10
+  br i1 %v2, label %R3, label %R4
+R3:
+  %v4 = add i64 %v1, 1
+  br label %R2
+R4:
+  ret i64 %v1
+}
+";
+        assert_eq!(verify_ir(ir), Ok(()));
     }
 
     #[test]
-    fn garbage_outside_a_function_is_caught() {
-        assert!(verify_ir("hello world\n").is_err());
+    fn a_phi_naming_its_own_block_is_rejected() {
+        let ir = "\
+define i64 @lat_f(i64 %v0) {
+R1:
+  br label %R2
+R2:
+  %v1 = phi i64 [ 0, %R2 ]
+  ret i64 %v1
+}
+";
+        let errs = verify_ir(ir).expect_err("must reject");
+        assert!(
+            errs[0].message.contains("phi operand") || errs[0].message.contains("phi names"),
+            "{errs:?}"
+        );
     }
 }

@@ -15,6 +15,7 @@ pub mod gates;
 pub mod lower;
 pub mod macros;
 pub mod name;
+pub mod sew;
 pub mod types;
 
 pub use cfg::TargetFacts;

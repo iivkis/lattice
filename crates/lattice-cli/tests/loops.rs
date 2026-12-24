@@ -4,10 +4,10 @@
 //! tuple, an invariant that must hold at entry and survive every assignment, and
 //! an index that the body may not assign. Second that the loop *runs*.
 //!
-//! The verifier half is complete; the execution half is not (see `DEVIATIONS.md`
-//! D-15), so the tests that run a program use `fold`, which executes end to end.
-//! Nothing here asserts a wrong answer: the obligations below are checked, and
-//! the programs that do run must produce the value the arithmetic says.
+//! Both halves are now exercised: region capture is threaded by
+//! `lattice_expand::sew` (see `DEVIATIONS.md` D-15 and `tests/regions.rs`), so a
+//! loop that reads an outer value runs and must produce the value the arithmetic
+//! says. Nothing here asserts a wrong answer.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

@@ -1,0 +1,9 @@
+// A loop that has to thread its state through a region parameter: the backend
+// emits a `phi` whose back edge is a forward reference, and the structural
+// check has to accept it. `scripts/native-check.sh` builds this natively.
+pub fn sum4() -> u64
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  let s = for i in 0..4 with (acc = 0) { acc = acc + i; };
+  s
+}
