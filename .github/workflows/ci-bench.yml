@@ -2,6 +2,9 @@
 # Step durations are the output; `workflow_dispatch` only.
 name: ci-bench
 on:
+  push:
+    paths:
+      - ".github/workflows/ci-bench.yml"
   workflow_dispatch:
 permissions:
   contents: read
