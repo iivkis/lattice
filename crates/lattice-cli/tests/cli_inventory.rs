@@ -64,7 +64,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("init", Cmd::Absent),
     ("check", Cmd::Present),
     ("run", Cmd::Partial),
-    ("verify-bundle", Cmd::Absent),
+    ("verify-bundle", Cmd::Partial),
     ("build", Cmd::Partial),
     ("test", Cmd::Partial),
     ("conformance", Cmd::Absent),
@@ -92,7 +92,7 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("run", "--fp-mode", Flag::Absent),
     ("run", "--trusted-pubkey", Flag::Absent),
     ("run", "--deterministic", Flag::Present),
-    ("verify-bundle", "--trusted-pubkey", Flag::Absent),
+    ("verify-bundle", "--trusted-pubkey", Flag::Present),
     ("build", "--target", Flag::Present),
     ("build", "--triple", Flag::Present),
     ("build", "--freestanding", Flag::Present),
@@ -136,14 +136,14 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (3, 7, 6), "command partition");
+    assert_eq!((present, partial, absent), (3, 8, 5), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (18, 1, 15), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (19, 1, 14), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -157,8 +157,8 @@ fn the_categories_are_a_partition() {
     // The prose states exactly these numbers.
     for line in [
         format!("| есть | **{present}** | `check`, `view`, `hash` |"),
-        format!("| частично | **{partial}** | `run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |"),
-        format!("| нет | **{absent}** | `init`, `mod`, `verify-bundle`, `conformance`, `lsp`, `replay` |"),
+        format!("| частично | **{partial}** | `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |"),
+        format!("| нет | **{absent}** | `init`, `mod`, `conformance`, `lsp`, `replay` |"),
         format!("**есть {f_present}**, **заглушка {f_stub}** (`test --suite`), **нет {f_absent}**"),
     ] {
         assert!(
@@ -168,7 +168,8 @@ fn the_categories_are_a_partition() {
     }
 }
 
-/// Commands the v3.0.6 inventory lists but this build does not implement yet:
+/// Commands the v3.0.6 inventory lists but this build does not implement yet
+/// (`verify-bundle` is partial and is covered by `tests/verify_bundle.rs`):
 /// they exit 3 ("fetch/backend unavailable" / not available here, §15.2) with a
 /// message that names the command, so a script can tell "absent" from "rejected
 /// program" (exit 1) and from "bad arguments" (exit 2).
@@ -178,7 +179,6 @@ fn absent_commands_are_unavailable() {
     let p = p.to_str().unwrap();
     for line in [
         vec!["init", "/tmp/lat-inventory-init"],
-        vec!["verify-bundle", "/tmp/x.latb"],
         vec!["conformance", "--op-matrix", "all"],
         vec!["lsp"],
         vec!["replay", p, "/tmp/x.latr"],

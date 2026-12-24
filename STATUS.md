@@ -9,8 +9,8 @@
 
 | Что | Сделано | Из | Где проверяется |
 |---|---|---|---|
-| Команды CLI (§15.2) | 3 полностью (`check`, `view`, `hash`), 7 частично (`run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`), 6 нет (`init`, `mod`, `verify-bundle`, `conformance`, `lsp`, `replay`) | 16 | `tests/cli_inventory.rs`, `docs/cli-inventory.md` |
-| Флаги CLI | 18 есть, 1 заглушка (`test --suite`), 15 нет | 34 | `tests/cli_inventory.rs` |
+| Команды CLI (§15.2) | 3 полностью (`check`, `view`, `hash`), 8 частично (`run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`), 5 нет (`init`, `mod`, `conformance`, `lsp`, `replay`) | 16 | `tests/cli_inventory.rs`, `docs/cli-inventory.md` |
+| Флаги CLI | 19 есть, 1 заглушка (`test --suite`), 14 нет | 34 | `tests/cli_inventory.rs` |
 | Коды диагностик (§15.1) | 43 поднимаются, 14 только names-only (объявлены, но не выдаются) | 57 | `lat audit-repo`, проверка `diagnostic-reachability` |
 | Тесты | 36 тестовых бинарников, ~520 тестовых функций | — | CI, job `test` |
 | Константы формата (§2.4, §1.3.7) | 7 констант, совпадают с `docs/constants.md` | 7 | `lat hash --domain constants`, проверка `domain-constants` |
@@ -24,13 +24,13 @@
 **Что осталось** (детали и обоснования — `DEVIATIONS.md`, запись D-33):
 
 1. `lat mod` (§1.3): 14 подкоманд, MVS, pseudo-версии, fetch, vendor, `release-check`; сьюта 33. Не начато.
-2. `lat verify-bundle` (§11.4): проверка `.latb` с `--trusted-pubkey`. API есть в `lattice_vm::container`.
+2. `lat verify-bundle` (§11.4): шаг доверия реализован (D-38). Не сделано: шаг «caps ⊆ манифест» (команда не принимает манифест — решение по спецификации) и TCB-верификатор (`NoTcb`).
 3. `lat replay` (§12.6, `.latr` v3): API есть в `lattice_runtime::replay`.
 4. `lat conformance --op-matrix all` (§11.4): VM-матрица строгого/быстрого режима; дифференциал VM ≡ LLVM требует clang.
 5. `lat lsp` (§13) — не начат.
 6. `lat mcp`: `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` реализованы по `stdlib/` (D-37). Индекс покрывает только написанный stdlib; `#[example]`-программ пока нет.
 7. `lat init` (§1.2) — не реализован (код 3).
-8. Флаги, которых нет (15): `init --lib/--bin`, `run --fp-mode/--trusted-pubkey`, `verify-bundle --trusted-pubkey`, `build --emit-header/--sign-key`, `test --caps`, `conformance --op-matrix/--fp-mode`, `audit-repo --std-dir/--runtime-dir`, `replay --entry`, `format --surface/--ssmf`.
+8. Флаги, которых нет (14): `init --lib/--bin`, `run --fp-mode/--trusted-pubkey`, `build --emit-header/--sign-key`, `test --caps`, `conformance --op-matrix/--fp-mode`, `audit-repo --std-dir/--runtime-dir`, `replay --entry`, `format --surface/--ssmf`.
 9. Коды диагностик, которые не выдаются (14 names-only), см. `lat audit-repo`.
 10. **Языковые разделы v3.0.6 по коду не сверены полностью**: §3.3 (`mod foo;`, `TRAP_OP`), §12 (`format!`, `scope`, `for-in`, `?`), §14.10a/§14.11/§14.12, Appendix I-1…I-3. Сделано: сырые строки и `while` (§2, §3.3); `#[derive]` частично — `Clone`/`Eq`/`Ord`/`Default` (D-34), `Debug`/`Hash`/`Free`/`Serialize`/`Deserialize` отвергаются `E2008/DERIVE_NOT_IMPLEMENTED`; builtin `format!`/`print!` проверяются (`FMT_SPEC`/`FMT_ARITY`/`SHADOW_BUILTIN`), раскрытие не сделано (`E1003/BUILTIN_UNLOWERED`, D-35). `?` на `Result` проверяется (`E2001/PROPAGATE_ERROR`, D-36); исполнение конструкторов вариантов не работает в VM (D-36). Процент по языку неизвестен.
 11. `lat build --target lbc` не принимается (§15.1).

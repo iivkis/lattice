@@ -22,7 +22,7 @@
 | `mod <подкоманда>` (14 подкоманд, §1.3) | **нет** | всё: MVS, `lat.lock`, fetch, vendor, `release-check` (сьюта 33) | `mod tidy` → 3 (`not implemented in this build`) |
 | `check <file\|lat.toml> [--triple] [--json] [--first]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьют 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic]` | **частично** | `.latb` как вход, `--fp-mode`, `--trusted-pubkey` | `run f.lat --entry main --caps sql` → 0; `run x.latb` → 1 `E1001/IO`; `run f.lat --fp-mode strict` → 2 |
-| `verify-bundle <file.latb> [--trusted-pubkey]` | **нет** | всё; нет ни `.latb`-подписи, ни проверки сертификата коллаборатора | `verify-bundle x.latb` → 2 |
+| `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | шаг доверия (подпись по ключу или TCB-проверка); нет шага «caps ⊆ манифест» — команда не принимает манифест (D-38); TCB-верификатора нет, поэтому без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
 | `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] -o` | **частично** | `--target lbc`, `--emit-header`, `--sign-key` (подпись артефакта) | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header` → 2; `--sign-key` → 2 |
 | `test [<file\|lat.toml>] [--suite <1..32\|all>] [--caps]` | **частично** | `--suite N` — **заглушка** (отбор `#[test]` по позиции mod 32, не семантические сьюты §16); `--caps`; файл обязателен (в §15.2 — нет) | `test f.lat --suite 3` → 0, `no #[test] functions`; `test` без файла → 1 `E1001/USAGE`; `--caps sql` → 2 |
 | `conformance --op-matrix all [--fp-mode]` | **нет** | всё; сьют 20 §16 заблокирован | `conformance --op-matrix all` → 2 |
@@ -41,8 +41,8 @@
 | Категория | Сколько | Какие |
 |---|---|---|
 | есть | **3** | `check`, `view`, `hash` |
-| частично | **7** | `run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |
-| нет | **6** | `init`, `mod`, `verify-bundle`, `conformance`, `lsp`, `replay` |
+| частично | **8** | `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |
+| нет | **5** | `init`, `mod`, `conformance`, `lsp`, `replay` |
 | **сумма** | **16** | = числу команд §15.2 |
 
 «Заглушка» — категория *флага*, а не команды: `test` остаётся «частично», потому
@@ -57,7 +57,7 @@
 ## Флаги §15.2
 
 В §15.2 упомянуты **34** пары «команда + флаг». Разложение по трём состояниям:
-**есть 18**, **заглушка 1** (`test --suite`), **нет 15**; сумма 34. Флаг, которого
+**есть 19**, **заглушка 1** (`test --suite`), **нет 14**; сумма 34. Флаг, которого
 нет в столбце «Есть», отвергается кодом 2 и не игнорируется молча.
 
 Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`,
@@ -70,7 +70,7 @@
 | `init` | — | — | `--lib`, `--bin` |
 | `check` | `--json`, `--first`, `--triple` | — | — |
 | `run` | `--entry`, `--caps`, `--deterministic` | — | `--fp-mode`, `--trusted-pubkey` |
-| `verify-bundle` | — | — | `--trusted-pubkey` |
+| `verify-bundle` | `--trusted-pubkey` | — | — |
 | `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--fp-mode`, `-o` | — | `--target lbc`, `--emit-header`, `--sign-key` |
 | `test` | — | `--suite` | `--caps` |
 | `conformance` | — | — | `--op-matrix`, `--fp-mode` |
@@ -84,9 +84,9 @@
 
 | | Сколько |
 |---|---|
-| есть | **18** |
+| есть | **19** |
 | заглушка | **1** (`test --suite`) |
-| нет | **15** |
+| нет | **14** |
 | **сумма** | **34** |
 
 ## Расхождения: что есть у нас, но не в §15.2

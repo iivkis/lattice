@@ -80,7 +80,8 @@ fn run(argv: &[String]) -> i32 {
         }
         // §15.2 commands whose implementation has not landed yet. They are
         // named explicitly (exit 3 = unavailable) rather than treated as typos.
-        "mod" | "replay" | "verify-bundle" | "conformance" | "lsp" | "init" => Err(format!(
+        "verify-bundle" => cmd_verify_bundle(&args),
+        "mod" | "replay" | "conformance" | "lsp" | "init" => Err(format!(
             "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
             args.command
         )),
@@ -864,6 +865,53 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
 
 /// `lat mcp` (§13): `--stats <file>` and `--mask <file|surface>` print one
 /// JSON object and exit; with neither, serve JSON-RPC 2.0 on stdin/stdout.
+/// `lat verify-bundle <file.latb> [--trusted-pubkey hex]` (§11.4, §15.2).
+///
+/// Establishes the trust step only: the signature against the given key, or
+/// the TCB check when no key is given. The capability-against-manifest step
+/// needs a manifest, which this command does not take, so it is not performed
+/// here (DEVIATIONS D-38). With no key and no TCB verifier wired in, the
+/// bundle is refused (`PCC_UNAVAILABLE`), never run.
+fn cmd_verify_bundle(args: &Args) -> Result<i32, String> {
+    let path = args
+        .positional
+        .first()
+        .ok_or_else(|| usage_error("`verify-bundle` needs a .latb file"))?;
+    let key = match args.value("trusted-pubkey") {
+        Some(h) => Some(parse_pubkey_hex(h).map_err(|e| usage_error(&e))?),
+        None => None,
+    };
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("lat verify-bundle: cannot read `{path}`: {e}"))?;
+    let container = match lattice_vm::container::Container::parse(&bytes) {
+        Ok(c) => c,
+        Err(d) => return Ok(report_diagnostic(&d, false)),
+    };
+    let trust = match key {
+        Some(pk) => lattice_vm::container::Trust::Pubkey(pk),
+        None => lattice_vm::container::Trust::Tcb(&lattice_vm::container::NoTcb),
+    };
+    match lattice_vm::container::establish_trust(&container, trust) {
+        Ok(by) => {
+            println!("{path}: bundle trust established ({by:?})");
+            Ok(OK)
+        }
+        Err(d) => Ok(report_diagnostic(&d, false)),
+    }
+}
+
+/// A 32-byte Ed25519 public key as 64 hex digits.
+fn parse_pubkey_hex(h: &str) -> Result<lattice_vm::ed25519::PublicKey, String> {
+    if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("--trusted-pubkey must be 64 hex digits (a 32-byte Ed25519 key)".into());
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
+    }
+    Ok(lattice_vm::ed25519::PublicKey(out))
+}
+
 fn cmd_mcp(args: &Args) -> Result<i32, String> {
     if args.flag("stats") {
         let path = args

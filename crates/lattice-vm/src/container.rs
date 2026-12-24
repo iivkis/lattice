@@ -280,15 +280,11 @@ impl Verified {
     }
 }
 
-/// The PCC gate. `granted` is the `--caps` set from the command line (empty means
-/// "whatever the bundle declares").
-pub fn verify(
-    container: &Container,
-    trust: Trust<'_>,
-    manifest: &Manifest,
-    granted: &[String],
-) -> Result<Verified, Diagnostic> {
-    let by = match trust {
+/// The trust step alone (§11.4): the signature against `--trusted-pubkey`, or
+/// the TCB check when no key is given. It does not look at capabilities, so it
+/// is what `lat verify-bundle` can establish without a manifest.
+pub fn establish_trust(container: &Container, trust: Trust<'_>) -> Result<VerifiedBy, Diagnostic> {
+    Ok(match trust {
         Trust::Pubkey(pk) => {
             let Some(sig) = &container.sig else {
                 return Err(
@@ -318,7 +314,18 @@ pub fn verify(
             tcb.check(&container.claim, &container.payload)?;
             VerifiedBy::Tcb
         }
-    };
+    })
+}
+
+/// The PCC gate. `granted` is the `--caps` set from the command line (empty means
+/// "whatever the bundle declares").
+pub fn verify(
+    container: &Container,
+    trust: Trust<'_>,
+    manifest: &Manifest,
+    granted: &[String],
+) -> Result<Verified, Diagnostic> {
+    let by = establish_trust(container, trust)?;
 
     // Capability mask ⊆ manifest, then --caps ⊆ mask.
     for cap in &container.claim.caps {
