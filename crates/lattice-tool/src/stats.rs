@@ -65,11 +65,7 @@ impl Stats {
             ("capabilities", Json::Int(self.caps as i64)),
             (
                 "families",
-                Json::Obj(
-                    fams.into_iter()
-                        .map(|(k, v)| (k, v))
-                        .collect::<Vec<(String, Json)>>(),
-                ),
+                Json::Obj(fams.into_iter().collect::<Vec<(String, Json)>>()),
             ),
         ])
     }

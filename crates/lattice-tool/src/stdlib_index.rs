@@ -159,6 +159,6 @@ impl Index {
         };
         self.entries
             .iter()
-            .find(|e| e.name == name && module.as_ref().map_or(true, |m| &e.module == m))
+            .find(|e| e.name == name && module.as_ref().is_none_or(|m| &e.module == m))
     }
 }
