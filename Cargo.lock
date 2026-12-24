@@ -18,9 +18,7 @@ name = "lattice-cli"
 version = "3.0.1"
 dependencies = [
  "lattice-ast",
- "lattice-chor",
  "lattice-core",
- "lattice-diff",
  "lattice-exec",
  "lattice-expand",
  "lattice-lir",

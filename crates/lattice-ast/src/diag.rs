@@ -299,8 +299,8 @@ impl ErrorCode {
             Type | NotCopy | NotPodCabi | Exhaustive | NotSend | NotSync | MutBorrow | Derive => 3,
             DoubleConsume | Borrow | Leak | SecretLeak | Capability | LockOrder | Concurrency
             | Cleanup => 4,
-            Contract | Proof | Assert | Bounds | Termination | Separation | Cost | CostUnderivable
-            | RawEscape => 5,
+            Contract | Proof | Assert | Bounds | Termination | Separation | Cost
+            | CostUnderivable | RawEscape => 5,
             ChorLocality | ChorKoc | ChorShape | DiffTarget => 6,
             DeadDecl | UselessValue | Hollow | VacuousWrapper | ExternInApp | Clone
             | SchemaCoupling | LossyError | PrimitiveObsession | UnreachableArm | Disconnected

@@ -50,7 +50,11 @@ fn run(argv: &[String]) -> i32 {
     }
     if args.command.is_empty() || args.command == "help" || args.flag("help") {
         print!("{}", Args::help_text());
-        return if args.command.is_empty() && !args.flag("help") { USAGE } else { OK };
+        return if args.command.is_empty() && !args.flag("help") {
+            USAGE
+        } else {
+            OK
+        };
     }
     if let Err(e) = args.validate() {
         eprintln!("{e}");
@@ -193,6 +197,36 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
             });
         }
     };
+    // §1.3.11: lock consistency runs before compilation for check/build/run/test,
+    // and is whole-run fatal. Other commands (view, format, doc, …) do not build.
+    if matches!(args.command.as_str(), "check" | "build" | "run" | "test") {
+        let mode = match args.value("mod") {
+            None => None,
+            Some("cache") => Some(lattice_ast::manifest::BuildMod::Cache),
+            Some("vendor") => Some(lattice_ast::manifest::BuildMod::Vendor),
+            Some(other) => {
+                return Err(usage_error(&format!(
+                    "`--mod` takes cache|vendor, got `{other}`"
+                )))
+            }
+        };
+        if let Err(d) = settings::check_lock(&st, mode) {
+            let path = st
+                .source
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            return Ok(pipeline::Analyzed {
+                path,
+                src: String::new(),
+                diagnostics: vec![d],
+                core: lattice_ast::core::CoreProgram {
+                    functions: Vec::new(),
+                },
+                expansion: None,
+            });
+        }
+    }
     let path = source_of(args, &st)?;
     let path = path.as_str();
     let mut opts = opts_for(&st);

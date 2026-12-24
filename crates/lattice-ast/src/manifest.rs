@@ -1,7 +1,9 @@
 //! `lat.toml` / `lat.lock` (SPEC §1.2). A self-contained parser for the TOML
 //! subset the manifest needs; no external crates.
 
-use crate::core::{DOMAIN_CANON, DOMAIN_LOCK_REQ, DOMAIN_PKG_TREE, LOCK_FORMAT, SUPPORTED_EDITIONS};
+use crate::core::{
+    DOMAIN_CANON, DOMAIN_LOCK_REQ, DOMAIN_PKG_TREE, LOCK_FORMAT, SUPPORTED_EDITIONS,
+};
 use crate::hash::{domain_hash, Encoder, Hash};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -433,11 +435,22 @@ pub struct Manifest {
 
 /// §1.2 closed manifest schemas; an unknown field is `E1002/MANIFEST_UNKNOWN_FIELD`.
 const SECTIONS: &[&str] = &[
-    "package", "arch", "quality", "runtime", "solver", "capabilities", "build",
-    "dependencies", "replace", "retract",
+    "package",
+    "arch",
+    "quality",
+    "runtime",
+    "solver",
+    "capabilities",
+    "build",
+    "dependencies",
+    "replace",
+    "retract",
 ];
 const FIELDS: &[(&str, &[&str])] = &[
-    ("package", &["module", "name", "version", "edition", "kind", "entry"]),
+    (
+        "package",
+        &["module", "name", "version", "edition", "kind", "entry"],
+    ),
     ("arch", &["role", "layers"]),
     ("quality", &["profile"]),
     ("runtime", &["executor", "deterministic"]),
@@ -447,7 +460,10 @@ const FIELDS: &[(&str, &[&str])] = &[
 ];
 
 fn err(line: usize, msg: impl Into<String>) -> TomlError {
-    TomlError { line, message: msg.into() }
+    TomlError {
+        line,
+        message: msg.into(),
+    }
 }
 
 /// §1.3.1 module path grammar: lowercase ASCII segments, no empty/`.`/`..`,
@@ -466,7 +482,9 @@ pub fn valid_module_path(path: &str) -> bool {
             Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() => {}
             _ => return false,
         }
-        if !chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '~' | '-')) {
+        if !chars.all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '~' | '-')
+        }) {
             return false;
         }
         if i + 1 == parts.len() && seg.starts_with('v') && seg.len() >= 2 {
@@ -487,15 +505,25 @@ pub fn valid_module_path(path: &str) -> bool {
 pub fn valid_version(v: &str) -> bool {
     let core = v.split('+').next().unwrap_or(v);
     let core = core.split('-').next().unwrap_or(core);
-    let Some(rest) = core.strip_prefix('v') else { return false };
+    let Some(rest) = core.strip_prefix('v') else {
+        return false;
+    };
     let mut parts = rest.split('.');
-    let Some(maj) = parts.next() else { return false };
-    let Some(min) = parts.next() else { return false };
-    let Some(pat) = parts.next() else { return false };
+    let Some(maj) = parts.next() else {
+        return false;
+    };
+    let Some(min) = parts.next() else {
+        return false;
+    };
+    let Some(pat) = parts.next() else {
+        return false;
+    };
     if parts.next().is_some() {
         return false;
     }
-    [maj, min, pat].iter().all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+    [maj, min, pat]
+        .iter()
+        .all(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
 }
 
 impl Manifest {
@@ -531,45 +559,72 @@ impl Manifest {
         let toml = Toml::parse(text)?;
         for sec in toml.root.keys() {
             if !SECTIONS.contains(&sec.as_str()) {
-                return Err(err(0, format!("unknown manifest section `[{sec}]` (MANIFEST_UNKNOWN_FIELD)")));
+                return Err(err(
+                    0,
+                    format!("unknown manifest section `[{sec}]` (MANIFEST_UNKNOWN_FIELD)"),
+                ));
             }
         }
         for (sec, allowed) in FIELDS {
             if let Some(table) = toml.section(sec) {
                 for key in table.keys() {
                     if !allowed.contains(&key.as_str()) {
-                        return Err(err(0, format!("unknown field `{sec}.{key}` (MANIFEST_UNKNOWN_FIELD)")));
+                        return Err(err(
+                            0,
+                            format!("unknown field `{sec}.{key}` (MANIFEST_UNKNOWN_FIELD)"),
+                        ));
                     }
                 }
             }
         }
         let Some(name) = toml.str("package", "name") else {
-            return Err(err(0, "required field `package.name` is missing (MANIFEST_FIELD)"));
+            return Err(err(
+                0,
+                "required field `package.name` is missing (MANIFEST_FIELD)",
+            ));
         };
         if name.is_empty() {
             return Err(err(0, "`package.name` must not be empty (MANIFEST_FIELD)"));
         }
         let Some(edition) = toml.str("package", "edition") else {
-            return Err(err(0, "required field `package.edition` is missing (MANIFEST_FIELD)"));
+            return Err(err(
+                0,
+                "required field `package.edition` is missing (MANIFEST_FIELD)",
+            ));
         };
         if !SUPPORTED_EDITIONS.contains(&edition.as_str()) {
-            return Err(err(0, format!(
-                "unsupported edition `{edition}` (expected one of {}) (MANIFEST_FIELD)",
-                SUPPORTED_EDITIONS.join(", ")
-            )));
+            return Err(err(
+                0,
+                format!(
+                    "unsupported edition `{edition}` (expected one of {}) (MANIFEST_FIELD)",
+                    SUPPORTED_EDITIONS.join(", ")
+                ),
+            ));
         }
         // `kind` defaults to `bin` if `package.entry` is present, else `lib` (§1.2).
         let has_entry = toml.str("package", "entry").is_some();
         let mut m = Manifest::default_for(&name);
         m.edition = edition;
-        m.kind = if has_entry { PackageKind::Bin } else { PackageKind::Lib };
-        m.module = toml.str("package", "module").unwrap_or_else(|| name.clone());
+        m.kind = if has_entry {
+            PackageKind::Bin
+        } else {
+            PackageKind::Lib
+        };
+        m.module = toml
+            .str("package", "module")
+            .unwrap_or_else(|| name.clone());
         if !valid_module_path(&m.module) {
-            return Err(err(0, format!("invalid module path `{}` (MANIFEST_FIELD)", m.module)));
+            return Err(err(
+                0,
+                format!("invalid module path `{}` (MANIFEST_FIELD)", m.module),
+            ));
         }
         if let Some(v) = toml.str("package", "version") {
             if !valid_version(&v) && !valid_version(&format!("v{v}")) {
-                return Err(err(0, format!("invalid semver version `{v}` (MANIFEST_FIELD)")));
+                return Err(err(
+                    0,
+                    format!("invalid semver version `{v}` (MANIFEST_FIELD)"),
+                ));
             }
             m.version = v;
         }
@@ -577,34 +632,57 @@ impl Manifest {
             m.kind = match v.as_str() {
                 "bin" => PackageKind::Bin,
                 "lib" => PackageKind::Lib,
-                other => return Err(err(0, format!("kind must be \"bin\" or \"lib\", found \"{other}\""))),
+                other => {
+                    return Err(err(
+                        0,
+                        format!("kind must be \"bin\" or \"lib\", found \"{other}\""),
+                    ))
+                }
             };
         }
         if let Some(v) = toml.str("package", "entry") {
             m.entry = v;
         }
         if let Some(v) = toml.str("arch", "role") {
-            m.role = match v.as_str() {
-                "app" => ArchRole::App,
-                "driver" => ArchRole::Driver,
-                "std" => return Err(err(0, "arch.role \"std\" is reserved for the bundled toolchain (MANIFEST_FIELD)")),
-                other => return Err(err(0, format!("role must be app|driver, found \"{other}\""))),
-            };
+            m.role =
+                match v.as_str() {
+                    "app" => ArchRole::App,
+                    "driver" => ArchRole::Driver,
+                    "std" => return Err(err(
+                        0,
+                        "arch.role \"std\" is reserved for the bundled toolchain (MANIFEST_FIELD)",
+                    )),
+                    other => {
+                        return Err(err(
+                            0,
+                            format!("role must be app|driver, found \"{other}\""),
+                        ))
+                    }
+                };
         }
         m.layers = toml.array("arch", "layers");
         if let Some(v) = toml.str("quality", "profile") {
-            m.profile = match v.as_str() {
-                "strict" => QualityProfile::Strict,
-                "standard" => QualityProfile::Standard,
-                "off" => return Err(err(0, "profile \"off\" is not valid (§8, R-11); use \"strict\" or \"standard\"")),
-                other => return Err(err(0, format!("unknown profile \"{other}\""))),
-            };
+            m.profile =
+                match v.as_str() {
+                    "strict" => QualityProfile::Strict,
+                    "standard" => QualityProfile::Standard,
+                    "off" => return Err(err(
+                        0,
+                        "profile \"off\" is not valid (§8, R-11); use \"strict\" or \"standard\"",
+                    )),
+                    other => return Err(err(0, format!("unknown profile \"{other}\""))),
+                };
         }
         if let Some(v) = toml.str("runtime", "executor") {
             m.executor = match v.as_str() {
                 "multi" => Executor::Multi,
                 "single" => Executor::Single,
-                other => return Err(err(0, format!("executor must be multi|single, found \"{other}\""))),
+                other => {
+                    return Err(err(
+                        0,
+                        format!("executor must be multi|single, found \"{other}\""),
+                    ))
+                }
             };
         }
         if let Some(v) = toml.bool_val("runtime", "deterministic") {
@@ -623,13 +701,21 @@ impl Manifest {
             m.build_mod = match v.as_str() {
                 "cache" => BuildMod::Cache,
                 "vendor" => BuildMod::Vendor,
-                other => return Err(err(0, format!("build.mod must be cache|vendor, found \"{other}\""))),
+                other => {
+                    return Err(err(
+                        0,
+                        format!("build.mod must be cache|vendor, found \"{other}\""),
+                    ))
+                }
             };
         }
         if let Some(deps) = toml.section("dependencies") {
             for (k, v) in deps {
                 if !valid_module_path(k) {
-                    return Err(err(0, format!("invalid dependency module path `{k}` (MANIFEST_FIELD)")));
+                    return Err(err(
+                        0,
+                        format!("invalid dependency module path `{k}` (MANIFEST_FIELD)"),
+                    ));
                 }
                 match v {
                     TomlValue::Str(s) => {
@@ -642,8 +728,13 @@ impl Manifest {
                         let Some(path) = t.get("path").and_then(|x| x.as_str()) else {
                             return Err(err(0, format!("dependency `{k}` needs an exact version or a root path override (MANIFEST_FIELD)")));
                         };
-                        let ver = t.get("version").and_then(|x| x.as_str()).unwrap_or("v0.0.0").to_string();
-                        m.dependencies.push((k.clone(), ver, Some(path.to_string())));
+                        let ver = t
+                            .get("version")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("v0.0.0")
+                            .to_string();
+                        m.dependencies
+                            .push((k.clone(), ver, Some(path.to_string())));
                     }
                     _ => return Err(err(0, format!("invalid dependency `{k}` (MANIFEST_FIELD)"))),
                 }
@@ -653,11 +744,24 @@ impl Manifest {
             for (k, v) in rep {
                 let target = match v {
                     TomlValue::Str(s) => s.clone(),
-                    TomlValue::Table(t) => t.get("path").and_then(|x| x.as_str()).unwrap_or_default().to_string(),
+                    TomlValue::Table(t) => t
+                        .get("path")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
                     _ => return Err(err(0, format!("invalid replace `{k}` (MANIFEST_FIELD)"))),
                 };
-                if target.is_empty() || (!target.starts_with('/') && !target.starts_with('.') && !target.contains('@')) {
-                    return Err(err(0, format!("replace `{k}` must be a path or `module@version` (MANIFEST_FIELD)")));
+                if target.is_empty()
+                    || (!target.starts_with('/')
+                        && !target.starts_with('.')
+                        && !target.contains('@'))
+                {
+                    return Err(err(
+                        0,
+                        format!(
+                            "replace `{k}` must be a path or `module@version` (MANIFEST_FIELD)"
+                        ),
+                    ));
                 }
                 m.replace.push((k.clone(), target));
             }
@@ -665,9 +769,13 @@ impl Manifest {
         if let Some(ret) = toml.section("retract") {
             for (k, v) in ret {
                 if !valid_version(k) {
-                    return Err(err(0, format!("invalid retracted version `{k}` (MANIFEST_FIELD)")));
+                    return Err(err(
+                        0,
+                        format!("invalid retracted version `{k}` (MANIFEST_FIELD)"),
+                    ));
                 }
-                m.retract.push((k.clone(), v.as_str().unwrap_or("").to_string()));
+                m.retract
+                    .push((k.clone(), v.as_str().unwrap_or("").to_string()));
             }
         }
         m.raw = toml;
@@ -745,7 +853,10 @@ impl Manifest {
         out.push_str(&format!("edition = \"{}\"\n", self.edition));
         out.push_str("stdlib_tree = \"#0000000000000000000000000000000000000000000000000000000000000000\"\n\n");
         out.push_str("[requirements]\n");
-        out.push_str(&format!("fingerprint = \"#{}\"\n", self.requirements_fingerprint().hex));
+        out.push_str(&format!(
+            "fingerprint = \"#{}\"\n",
+            self.requirements_fingerprint().hex
+        ));
         out
     }
 }
@@ -780,14 +891,27 @@ impl Lock {
     pub fn parse(text: &str) -> Result<Lock, TomlError> {
         let t = Toml::parse(text)?;
         let mut l = Lock {
-            format: t.root.get("format").and_then(|v| match v { TomlValue::Int(i) => Some(*i as u32), _ => None }).unwrap_or(0),
+            format: t
+                .root
+                .get("format")
+                .and_then(|v| match v {
+                    TomlValue::Int(i) => Some(*i as u32),
+                    _ => None,
+                })
+                .unwrap_or(0),
             edition: t.str("toolchain", "edition").unwrap_or_default(),
             stdlib_tree: t.str("toolchain", "stdlib_tree").unwrap_or_default(),
             fingerprint: t.str("requirements", "fingerprint").unwrap_or_default(),
             modules: Vec::new(),
         };
         if l.format != LOCK_FORMAT {
-            return Err(err(0, format!("unsupported lock format {} (expected {LOCK_FORMAT})", l.format)));
+            return Err(err(
+                0,
+                format!(
+                    "unsupported lock format {} (expected {LOCK_FORMAT})",
+                    l.format
+                ),
+            ));
         }
         // `[[modules]]` / `[[modules.requires]]` blocks, in order.
         let mut cur: Option<usize> = None;
@@ -890,7 +1014,8 @@ pub fn pkg_tree_hash(root: &std::path::Path) -> Result<Hash, String> {
     let mut e = Encoder::new();
     e.u64(files.len() as u64);
     for (rel, full) in &files {
-        let bytes = std::fs::read(full).map_err(|x| format!("cannot read `{}`: {x}", full.display()))?;
+        let bytes =
+            std::fs::read(full).map_err(|x| format!("cannot read `{}`: {x}", full.display()))?;
         e.u64(rel.len() as u64);
         e.str(rel);
         e.u64(bytes.len() as u64);
@@ -899,7 +1024,10 @@ pub fn pkg_tree_hash(root: &std::path::Path) -> Result<Hash, String> {
         #[cfg(unix)]
         let mode = {
             use std::os::unix::fs::PermissionsExt;
-            if std::fs::metadata(full).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false) {
+            if std::fs::metadata(full)
+                .map(|m| m.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+            {
                 0x78u8
             } else {
                 0x66u8
@@ -927,7 +1055,10 @@ fn collect_tree(
         let meta = std::fs::symlink_metadata(&path)
             .map_err(|e| format!("cannot stat `{}`: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
-            return Err(format!("symlink in package tree: `{}` (PACKAGE_SYMLINK)", path.display()));
+            return Err(format!(
+                "symlink in package tree: `{}` (PACKAGE_SYMLINK)",
+                path.display()
+            ));
         }
         if name.starts_with('.') || name == "target" || name == "vendor" {
             continue;
@@ -1013,22 +1144,76 @@ mod = "cache"
 
     #[test]
     fn required_fields_and_closed_schema() {
-        assert!(Manifest::parse("[package]\nname = \"d\"\n").unwrap_err().message.contains("edition"));
-        assert!(Manifest::parse("[package]\nedition = \"3.0.6\"\n").unwrap_err().message.contains("name"));
-        assert!(Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.9\"\n").unwrap_err().message.contains("unsupported edition"));
-        assert!(Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n[arch]\nrole = \"std\"\n").unwrap_err().message.contains("reserved"));
-        assert!(Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nprofile = \"off\"\n").unwrap_err().message.contains("off"));
-        assert!(Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n[mystery]\nx = 1\n").unwrap_err().message.contains("UNKNOWN_FIELD"));
-        assert!(Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\nedition = \"3.0.5\"\n").unwrap_err().message.contains("duplicate"));
-        assert_eq!(Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n").unwrap().kind, PackageKind::Lib);
-        assert_eq!(Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\nentry = \"src/main.lat\"\n").unwrap().kind, PackageKind::Bin);
-        assert!(Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n").unwrap().capabilities.is_empty());
+        assert!(Manifest::parse("[package]\nname = \"d\"\n")
+            .unwrap_err()
+            .message
+            .contains("edition"));
+        assert!(Manifest::parse("[package]\nedition = \"3.0.6\"\n")
+            .unwrap_err()
+            .message
+            .contains("name"));
+        assert!(
+            Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.9\"\n")
+                .unwrap_err()
+                .message
+                .contains("unsupported edition")
+        );
+        assert!(Manifest::parse(
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[arch]\nrole = \"std\"\n"
+        )
+        .unwrap_err()
+        .message
+        .contains("reserved"));
+        assert!(Manifest::parse(
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nprofile = \"off\"\n"
+        )
+        .unwrap_err()
+        .message
+        .contains("off"));
+        assert!(Manifest::parse(
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[mystery]\nx = 1\n"
+        )
+        .unwrap_err()
+        .message
+        .contains("UNKNOWN_FIELD"));
+        assert!(Manifest::parse(
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\nedition = \"3.0.5\"\n"
+        )
+        .unwrap_err()
+        .message
+        .contains("duplicate"));
+        assert_eq!(
+            Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n")
+                .unwrap()
+                .kind,
+            PackageKind::Lib
+        );
+        assert_eq!(
+            Manifest::parse(
+                "[package]\nname = \"d\"\nedition = \"3.0.6\"\nentry = \"src/main.lat\"\n"
+            )
+            .unwrap()
+            .kind,
+            PackageKind::Bin
+        );
+        assert!(
+            Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n")
+                .unwrap()
+                .capabilities
+                .is_empty()
+        );
     }
 
     #[test]
     fn hash_changes_with_quality() {
-        let a = Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nprofile = \"strict\"\n").unwrap();
-        let b = Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nprofile = \"standard\"\n").unwrap();
+        let a = Manifest::parse(
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nprofile = \"strict\"\n",
+        )
+        .unwrap();
+        let b = Manifest::parse(
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nprofile = \"standard\"\n",
+        )
+        .unwrap();
         assert_ne!(a.canonical_hash(), b.canonical_hash());
     }
 
@@ -1058,7 +1243,10 @@ version = "v2.1.0"
 "##;
         let l = Lock::parse(src).unwrap();
         assert_eq!(l.modules.len(), 1);
-        assert_eq!(l.modules[0].requires, vec![("github.com/acme/verifier/v2".into(), "v2.1.0".into())]);
+        assert_eq!(
+            l.modules[0].requires,
+            vec![("github.com/acme/verifier/v2".into(), "v2.1.0".into())]
+        );
         assert_eq!(Lock::parse(&l.to_string()).unwrap(), l);
         let h = pkg_tree_hash(std::path::Path::new("../../stdlib")).unwrap();
         assert_eq!(h.hex.len(), 64);

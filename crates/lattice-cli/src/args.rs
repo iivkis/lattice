@@ -106,8 +106,14 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "Project & build",
         summary: "emit llvm/llvm-ir/lbc/c-lib/c-shared artifacts",
         flags: &[
-            "--target", "--triple", "--freestanding", "--emit-header",
-            "--fp-mode", "--sign-key", "--mod", "-o",
+            "--target",
+            "--triple",
+            "--freestanding",
+            "--emit-header",
+            "--fp-mode",
+            "--sign-key",
+            "--mod",
+            "-o",
         ],
     },
     CommandSpec {
@@ -121,8 +127,12 @@ pub const COMMANDS: &[CommandSpec] = &[
         category: "Run & test",
         summary: "execute a .lat or .latb program in the VM",
         flags: &[
-            "--entry", "--caps", "--fp-mode", "--trusted-pubkey",
-            "--deterministic", "--mod",
+            "--entry",
+            "--caps",
+            "--fp-mode",
+            "--trusted-pubkey",
+            "--deterministic",
+            "--mod",
         ],
     },
     CommandSpec {
@@ -360,14 +370,22 @@ impl Args {
             })
             .collect::<Vec<_>>();
         json_object(vec![
-            ("format_version", Json::Int(lattice_ast::FORMAT_VERSION as i64)),
+            (
+                "format_version",
+                Json::Int(lattice_ast::FORMAT_VERSION as i64),
+            ),
             ("edition", Json::Str("3.0.6".into())),
             ("commands", json_array(commands)),
             ("categories", json_array(categories)),
             ("total_commands", Json::Int(COMMANDS.len() as i64)),
             (
                 "json_whitelist",
-                json_array(JSON_WHITELIST.iter().map(|s| Json::Str((*s).into())).collect()),
+                json_array(
+                    JSON_WHITELIST
+                        .iter()
+                        .map(|s| Json::Str((*s).into()))
+                        .collect(),
+                ),
             ),
             (
                 "schemas",
@@ -400,13 +418,13 @@ impl Args {
         out.push_str("NOTES\n  * 16 commands, 5 disjoint categories (§15.2).\n");
         out.push_str("  * --help --json emits this exact inventory; --json is accepted only by\n");
         out.push_str("    check, test, conformance, audit-repo, mod *, and --help.\n");
-        out.push_str("  * There are no relaxation flags: the profile is manifest-declared (§1.2).\n");
+        out.push_str(
+            "  * There are no relaxation flags: the profile is manifest-declared (§1.2).\n",
+        );
         out.push_str("  * A flag a command does not read is a usage error, never a quiet no-op.\n");
         out
     }
 }
-
-pub const HELP: &str = "lat — LATTICE v3.0.6 reference toolchain (SPEC §15.2); run `lat --help`";
 
 pub fn usage_error(msg: &str) -> String {
     format!("lat: {msg}\n\n{}", Args::help_text())
@@ -428,7 +446,10 @@ mod tests {
         names.dedup();
         assert_eq!(names.len(), 16);
         assert_eq!(
-            CATEGORIES.iter().map(|c| COMMANDS.iter().filter(|x| x.category == *c).count()).sum::<usize>(),
+            CATEGORIES
+                .iter()
+                .map(|c| COMMANDS.iter().filter(|x| x.category == *c).count())
+                .sum::<usize>(),
             16
         );
     }
@@ -479,9 +500,18 @@ mod tests {
             "audit-repo --std-dir std/",
         ] {
             let a = Args::parse(&argv(line)).unwrap();
-            assert!(a.validate().is_ok(), "{line}: {} (should be allowed in 3.0.6)", a.validate().unwrap_err());
+            assert!(
+                a.validate().is_ok(),
+                "{line}: {} (should be allowed in 3.0.6)",
+                a.validate().unwrap_err()
+            );
         }
-        for line in ["check f.lat --lib", "run f.lat --allow-retracted", "view f.lat --json", "run f.lat --json"] {
+        for line in [
+            "check f.lat --lib",
+            "run f.lat --allow-retracted",
+            "view f.lat --json",
+            "run f.lat --json",
+        ] {
             let a = Args::parse(&argv(line)).unwrap();
             let err = a.validate().expect_err(line);
             assert!(err.contains("has no flag"), "{line}: {err}");
@@ -490,7 +520,10 @@ mod tests {
 
     #[test]
     fn mod_subcommand_flags_are_validated() {
-        let a = Args::parse(&argv("mod add github.com/acme/httpie --allow-retracted --json")).unwrap();
+        let a = Args::parse(&argv(
+            "mod add github.com/acme/httpie --allow-retracted --json",
+        ))
+        .unwrap();
         assert!(a.validate().is_ok(), "{:?}", a.validate());
         // An unknown flag is rejected while parsing, before any command runs.
         assert!(Args::parse(&argv("mod tidy --bogus")).is_err());

@@ -1112,9 +1112,8 @@ pub const FORMAT_VERSION: u32 = 3;
 pub const LOCK_FORMAT: u32 = 1;
 
 /// Editions accepted by a 3.0.6 toolchain (§1.2 normative defaults).
-pub const SUPPORTED_EDITIONS: &[&str] = &[
-    "3.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4", "3.0.5", "3.0.6",
-];
+pub const SUPPORTED_EDITIONS: &[&str] =
+    &["3.0", "3.0.1", "3.0.2", "3.0.3", "3.0.4", "3.0.5", "3.0.6"];
 
 /// Punctuation helper used by the SSAF view.
 pub fn delimiter_close(p: Punct) -> Punct {

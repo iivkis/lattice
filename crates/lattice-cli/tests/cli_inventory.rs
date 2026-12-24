@@ -197,8 +197,6 @@ fn absent_commands_are_unavailable() {
 fn absent_flags_are_usage_errors() {
     let p = file("flags.lat", PROGRAM);
     let p = p.to_str().unwrap();
-    let out = std::env::temp_dir().join("lat-inventory-out.ll");
-    let out = out.to_str().unwrap();
     for line in [
         vec!["run", p, "--json"],
         vec!["run", p, "--allow-retracted"],

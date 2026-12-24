@@ -28,12 +28,9 @@ lattice-parser = { path = "crates/lattice-parser" }
 lattice-core = { path = "crates/lattice-core" }
 lattice-solver = { path = "crates/lattice-solver" }
 lattice-expand = { path = "crates/lattice-expand" }
-lattice-chor = { path = "crates/lattice-chor" }
-lattice-diff = { path = "crates/lattice-diff" }
 lattice-lir = { path = "crates/lattice-lir" }
 lattice-runtime = { path = "crates/lattice-runtime" }
 lattice-exec = { path = "crates/lattice-exec" }
 lattice-vm = { path = "crates/lattice-vm" }
 lattice-llvm = { path = "crates/lattice-llvm" }
 lattice-tool = { path = "crates/lattice-tool" }
-lattice-cli = { path = "crates/lattice-cli" }

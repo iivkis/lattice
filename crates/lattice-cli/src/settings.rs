@@ -102,16 +102,22 @@ pub fn load(target: &Path) -> Result<Settings, Diagnostic> {
     let manifest = Manifest::parse(&text).map_err(|e| manifest_diagnostic(&path, &e))?;
     let lock_path = path.parent().unwrap_or(Path::new(".")).join("lat.lock");
     let lock = if lock_path.is_file() {
-        let text = std::fs::read_to_string(&lock_path).map_err(|e| Diagnostic::new(
-            ErrorCode::Lock,
-            Span::dummy(),
-            format!("cannot read `{}`: {e}", lock_path.display()),
-        ).with_subcode("SOURCE_MISSING"))?;
-        Some(Lock::parse(&text).map_err(|e| Diagnostic::new(
-            ErrorCode::Lock,
-            Span::dummy(),
-            format!("{}: {}", lock_path.display(), e.message),
-        ).with_subcode("LOCK_STALE"))?)
+        let text = std::fs::read_to_string(&lock_path).map_err(|e| {
+            Diagnostic::new(
+                ErrorCode::Lock,
+                Span::dummy(),
+                format!("cannot read `{}`: {e}", lock_path.display()),
+            )
+            .with_subcode("SOURCE_MISSING")
+        })?;
+        Some(Lock::parse(&text).map_err(|e| {
+            Diagnostic::new(
+                ErrorCode::Lock,
+                Span::dummy(),
+                format!("{}: {}", lock_path.display(), e.message),
+            )
+            .with_subcode("LOCK_STALE")
+        })?)
     } else {
         None
     };
@@ -143,7 +149,11 @@ pub fn check_lock(st: &Settings, mode: Option<BuildMod>) -> Result<(), Diagnosti
             if lm.origin == "path" {
                 // Path-replaced modules are hashed from the local tree at every
                 // build (§1.3.7).
-                let base = st.source.as_ref().and_then(|p| p.parent()).unwrap_or(Path::new("."));
+                let base = st
+                    .source
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .unwrap_or(Path::new("."));
                 let root = base.join(&lm.path);
                 if root.is_dir() {
                     let have = pkg_tree_hash(&root)
@@ -153,7 +163,10 @@ pub fn check_lock(st: &Settings, mode: Option<BuildMod>) -> Result<(), Diagnosti
                         return Err(Diagnostic::new(
                             ErrorCode::Lock,
                             Span::dummy(),
-                            format!("path-replaced `{}` changed since lat.lock; run `lat mod tidy`", lm.path),
+                            format!(
+                                "path-replaced `{}` changed since lat.lock; run `lat mod tidy`",
+                                lm.path
+                            ),
                         )
                         .with_subcode("LOCK_STALE"));
                     }
@@ -169,7 +182,11 @@ pub fn check_lock(st: &Settings, mode: Option<BuildMod>) -> Result<(), Diagnosti
         .with_subcode("LOCK_STALE"));
     }
     if effective == BuildMod::Vendor {
-        let base = st.source.as_ref().and_then(|p| p.parent()).unwrap_or(Path::new("."));
+        let base = st
+            .source
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or(Path::new("."));
         let txt = base.join("vendor/modules.txt");
         let want = st.lock.as_ref().map(|l| l.to_string()).unwrap_or_default();
         let got = std::fs::read_to_string(&txt).unwrap_or_default();

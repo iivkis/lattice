@@ -167,7 +167,11 @@ pub fn sum_to(n: u64) -> u64
 /// into `E4002/SOLVER_BUDGET` — and the same input gives the same verdict twice.
 #[test]
 fn budget_steps_is_a_deterministic_step_budget() {
-    let tight = project("budget-tight", Some("[package]\nname = \"tight\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 1\n"), FOLD);
+    let tight = project(
+        "budget-tight",
+        Some("[package]\nname = \"tight\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 1\n"),
+        FOLD,
+    );
     let o = check(&tight.join("src/main.lat"));
     let first = stdout(&o);
     assert_eq!(o.status.code(), Some(1), "{first}");
@@ -178,7 +182,9 @@ fn budget_steps_is_a_deterministic_step_budget() {
 
     let roomy = project(
         "budget-roomy",
-        Some("[package]\nname = \"roomy\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 20000\n"),
+        Some(
+            "[package]\nname = \"roomy\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 20000\n",
+        ),
         FOLD,
     );
     let o = check(&roomy.join("src/main.lat"));
@@ -212,7 +218,8 @@ fn run_rejects_a_flag_it_does_not_implement() {
 /// rejected with `E8002` and prints no result, while `--caps sql` executes.
 #[test]
 fn capabilities_allowed_bounds_the_runtime_grant() {
-    let manifest = "[package]\nname = \"c\"\nedition = \"3.0.6\"\n\n[capabilities]\nallowed = [\"sql\"]\n";
+    let manifest =
+        "[package]\nname = \"c\"\nedition = \"3.0.6\"\n\n[capabilities]\nallowed = [\"sql\"]\n";
     let program = r#"
 pub fn use_sql(cap: &Cap[sql], x: u64) -> u64
   eff(sql) cost(time <= 4, work <= 4, mem = 0)
@@ -255,9 +262,15 @@ pub fn seven() -> u64
 fn a_broken_manifest_is_a_diagnostic_not_a_panic() {
     for (tag, body) in [
         ("garbage", "this is not toml\n"),
-        ("zero-budget", "[package]\nname = \"z\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 0\n"),
+        (
+            "zero-budget",
+            "[package]\nname = \"z\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 0\n",
+        ),
         ("bad-executor", "[runtime]\nexecutor = \"threads\"\n"),
-        ("bad-kind", "[package]\nname = \"bad\"\nedition = \"3.0.6\"\nkind = \"library\"\n"),
+        (
+            "bad-kind",
+            "[package]\nname = \"bad\"\nedition = \"3.0.6\"\nkind = \"library\"\n",
+        ),
     ] {
         let dir = project(tag, Some(body), LIB_PROGRAM);
         let o = check(&dir.join("src/main.lat"));

@@ -58,11 +58,26 @@ pub fn constants_table() -> Vec<(&'static str, String)> {
     vec![
         ("FORMAT_VERSION", lattice_ast::FORMAT_VERSION.to_string()),
         ("LOCK_FORMAT", lattice_ast::LOCK_FORMAT.to_string()),
-        ("DOMAIN_CANON", String::from_utf8_lossy(lattice_ast::DOMAIN_CANON).to_string()),
-        ("DOMAIN_WIRE", String::from_utf8_lossy(lattice_ast::DOMAIN_WIRE).to_string()),
-        ("DOMAIN_SIG", String::from_utf8_lossy(lattice_ast::DOMAIN_SIG).to_string()),
-        ("DOMAIN_PKG_TREE", String::from_utf8_lossy(lattice_ast::DOMAIN_PKG_TREE).to_string()),
-        ("DOMAIN_LOCK_REQ", String::from_utf8_lossy(lattice_ast::DOMAIN_LOCK_REQ).to_string()),
+        (
+            "DOMAIN_CANON",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_CANON).to_string(),
+        ),
+        (
+            "DOMAIN_WIRE",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_WIRE).to_string(),
+        ),
+        (
+            "DOMAIN_SIG",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_SIG).to_string(),
+        ),
+        (
+            "DOMAIN_PKG_TREE",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_PKG_TREE).to_string(),
+        ),
+        (
+            "DOMAIN_LOCK_REQ",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_LOCK_REQ).to_string(),
+        ),
     ]
 }
 

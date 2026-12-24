@@ -379,7 +379,6 @@ mod tests {
         assert_eq!(Json::parse("{broken"), None);
         assert_eq!(Json::parse(""), None);
     }
-    use super::*;
     use lattice_ast::diag::{Diagnostic, ErrorCode};
     use lattice_ast::Span;
 
@@ -449,4 +448,3 @@ mod tests {
         assert!(!line.contains('\n'), "{line}");
     }
 }
-
