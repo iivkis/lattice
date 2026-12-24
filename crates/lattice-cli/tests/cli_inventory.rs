@@ -175,10 +175,8 @@ fn the_categories_are_a_partition() {
 /// program" (exit 1) and from "bad arguments" (exit 2).
 #[test]
 fn absent_commands_are_unavailable() {
-    for line in [vec!["lsp"]] {
-        let o = lat(&line);
-        assert_eq!(o.status.code(), Some(3), "{line:?} is not absent: {o:?}");
-    }
+    let o = lat(&["lsp"]);
+    assert_eq!(o.status.code(), Some(3), "lsp is not absent: {o:?}");
 }
 
 /// Flags the v3.0.6 table does not list for a command are rejected with exit 2
