@@ -75,7 +75,7 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo clippy --workspace --all-targets --color never --message-format=short -- -D warnings 2>&1 \
+          cargo clippy --workspace --all-targets --keep-going --color never --message-format=short -- -D warnings 2>&1 \
             | tee /tmp/clippy.txt
           status=$?
           # Findings as annotations (readable through the check-run API).
