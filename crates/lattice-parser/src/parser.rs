@@ -1786,6 +1786,8 @@ impl Parser {
                     args = self.parse_type_args();
                 }
                 let mut call_args = Vec::new();
+                // `x.f()` is a call even with no arguments; only `x.f` is a field.
+                let parens = self.at(Punct::LParen);
                 if self.at(Punct::LParen) {
                     self.bump();
                     if !self.at(Punct::RParen) {
@@ -1799,7 +1801,7 @@ impl Parser {
                     self.expect(Punct::RParen);
                 }
                 let span = e.span.join(self.cur().span);
-                if args.is_empty() && call_args.is_empty() {
+                if args.is_empty() && call_args.is_empty() && !parens {
                     e = Expr::new(
                         ExprKind::Field {
                             recv: Box::new(e),
