@@ -29,8 +29,12 @@ fn text(o: &Output) -> String {
 
 const HOLDER: &str = "pub struct Holder { buf: own StringBuf[16], n: u64 }
 
-impl Holder {
-  pub fn size(&self) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {
+pub trait Size eff() cost(time <= 2, work <= 2, mem = 0) {
+  fn size(&self) -> u64;
+}
+
+impl Size for Holder {
+  fn size(&self) -> u64 {
     self.n
   }
 }
