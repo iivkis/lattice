@@ -1316,11 +1316,7 @@ impl Parser {
         let start = self.cur().span;
         self.bump();
         let mut steps = Vec::new();
-        loop {
-            let name = match self.ident() {
-                Some(n) => n,
-                None => break,
-            };
+        while let Some(name) = self.ident() {
             let mut args = Vec::new();
             if self.eat(Punct::LParen) {
                 if !self.at(Punct::RParen) {
@@ -2106,19 +2102,19 @@ impl Parser {
     }
 
     fn starts_atom(&self) -> bool {
-        match &self.cur().kind {
+        matches!(
+            &self.cur().kind,
             TokenKind::Ident(_)
-            | TokenKind::Int { .. }
-            | TokenKind::Float { .. }
-            | TokenKind::Str(_)
-            | TokenKind::ByteStr(_)
-            | TokenKind::Char(_)
-            | TokenKind::Bool(_) => true,
-            TokenKind::P(Punct::LParen)
-            | TokenKind::P(Punct::LBrace)
-            | TokenKind::P(Punct::LBracket) => true,
-            _ => false,
-        }
+                | TokenKind::Int { .. }
+                | TokenKind::Float { .. }
+                | TokenKind::Str(_)
+                | TokenKind::ByteStr(_)
+                | TokenKind::Char(_)
+                | TokenKind::Bool(_)
+                | TokenKind::P(Punct::LParen)
+                | TokenKind::P(Punct::LBrace)
+                | TokenKind::P(Punct::LBracket)
+        )
     }
 
     fn parse_path_expr(&mut self) -> Expr {

@@ -321,7 +321,7 @@ pub fn check_proof(goal: &Goal, cert: &ProofCert, lemmas: &LemmaTable) -> Result
         ProofCert::SepInterval(c) => check_sep(goal, c),
         ProofCert::ArrFrame(c) => check_arr(&c.steps, c.read_index, c.expected),
         ProofCert::CongChain(c) => check_cong(goal, c),
-        ProofCert::CostMonotone(c) => c.check().map_err(|e| CertError::new(e)),
+        ProofCert::CostMonotone(c) => c.check().map_err(CertError::new),
         ProofCert::ConstEval(c) => check_const(goal, c),
         ProofCert::AxiomApp(a) => check_axiom(goal, a, lemmas),
         ProofCert::Compose(parts) => {
@@ -766,10 +766,7 @@ fn check_cong(goal: &Goal, cert: &CongCert) -> Result<(), CertError> {
             CongStep::Hypothesis(i) => equalities.get(*i).cloned().ok_or_else(|| {
                 CertError::new(format!("congruence step references missing hypothesis {i}"))
             })?,
-            CongStep::Refl(e) => {
-                let zero = e.clone().sub(e);
-                zero
-            }
+            CongStep::Refl(e) => e.clone().sub(e),
             CongStep::Symmetry(i) => derived
                 .get(*i)
                 .map(|e| e.clone().neg())
@@ -1084,14 +1081,7 @@ pub fn derive_predicate(
                     }
                     "Mutex" | "RwLock" | "SyncCell" | "Atomic" | "AsyncMutex" | "AsyncRwLock" => {
                         let inner = arg0?;
-                        let s = if pred == "Sync" && head == "Mutex"
-                            || head == "SyncCell"
-                            || head == "Atomic"
-                        {
-                            derive_predicate(env, inner, "Send")?
-                        } else {
-                            derive_predicate(env, inner, "Send")?
-                        };
+                        let s = derive_predicate(env, inner, "Send")?;
                         Some(PredicateCert::Mutex(Box::new(s)))
                     }
                     _ => {
