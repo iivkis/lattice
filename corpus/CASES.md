@@ -4,7 +4,7 @@
 for two documented normalisations. `corpus/min/` holds one minimal reproduction
 per *distinct cause*, so a row in the table below can be re-checked in isolation.
 
-**Status: the harness is ready; the corpus is not green.** The number that
+**Status: the harness is ready; the corpus is not green (3 of 10 check clean).** The number that
 matters is not "how many of the ten pass" — it is **how many causes are still
 unexplained**, and those are listed by name at the end of this file. Every row is
 classified, so the count of open defects is a measurement and not a score.
@@ -37,16 +37,19 @@ family, not the symptom.
 | 14.1 | — (clean) | fixture defect: no root | `corpus/spec/14.1` | **closed** |
 | 14.2 | `E2002` loop invariant holds at entry | checker gap: `a.len()` has no axiom; `mid` has no bounds | `arr_len_axiom`, `mid_bounds` | open |
 | 14.3 | `E3001` `mask` is used after it was consumed | compiler bug: an unknown (builtin) callee's result is typed by the callee's name — D-18 closed *declared* signatures, not builtins | `unknown_callee_type` | open (D-21) |
-| 14.4 | `E3005` effect `net` has no reachable `&Cap` | **checker defect D-22**: §9 discharges `eff(net)` by EPP injection; `EffectCert` has no injected-cap notion | `effect_without_cap` (the rule), `14.9` (state) | open |
+| 14.4 | — (clean) | D-22 **fixed at source level**: §9 discharges `eff(net)` on `chor fn` by EPP injection, and `lattice-expand` now injects `net` into the reachable set for a `chor` declaration only | `effect_without_cap` (the rule still fires without a `chor`) | **closed for `lat check`** (Core projection still D-09) |
 | 14.5 | `E3001` `bearer` is used after it was consumed | checker gap: a `return` path consumes for the fall-through path too | `divergent_free` | open |
 | 14.6 | `E2002` slice bounds within the array | compiler bug: the goal names `#v<id>`, not the source `hi` | `slice_bounds_goal` | open |
 | 14.7 | `E3001` `st` is used after it was consumed | same as 14.3: `mmio.read[u32]` has no declared signature to resolve | `unknown_callee_type` | open (D-21) |
 | 14.8 | `E3001` `dto` is used after it was consumed | checker gap (same as 14.5) | `divergent_free` | open |
-| 14.9 | `E3005` effect `net` has no reachable `&Cap` | **(a) implementation defect D-21**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4 — confirmed by experiment; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | (a) open, (b) blocked on spec |
+| 14.9 | `E3005` effect `net` has no reachable `&Cap` | **(a) implementation defect D-21b**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4 — confirmed by experiment; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | **(a) counter 1, (b) counter 2** |
 | 14.10 | — (**check-pass on the fixture**) | compiler bug: call results typed by callee name (fixed) | `copy_let_bound`, `copy_tuple_bound` | **closed for `lat check`** |
 
-Two programs check cleanly (14.1, 14.10); eight do not, for **seven named
-causes** — five of which account for more than one row:
+Three programs check cleanly (14.1, 14.4, 14.10); seven do not. The seven are
+counted in **two separate counters**, because only one of them can be closed by
+writing code:
+
+**Counter 1 — implementation defects: 6 causes, 7 rows.**
 
 | # | Cause | Where | Rows |
 |---|---|---|---|
@@ -56,10 +59,23 @@ causes** — five of which account for more than one row:
 | 4 | D-20 ownership is not divergence-sensitive | ownership | 14.5, 14.8 |
 | 5 | D-21a no signature table for builtin operations | front end | 14.3, 14.7 |
 | 6 | D-21b `&Cap` in `stream fn state(…)` is not a capability | effects (§4.4) | 14.9(a) |
-| 7 | D-22 EPP injection of `net` at chor level is not implemented | effects (§9) | 14.4 |
 
-Plus errata E-02 (§14.9(b)): no implementation change can make the spec's own
-example pass without contradicting §4.4.
+**Counter 2 — pending spec decisions: 1 errata, 1 row.**
+
+| # | Erratum | Question | Rows |
+|---|---|---|---|
+| 1 | E-02 (§14.9) | the spec's `stream fn` declares `eff(net)` with no capability anywhere in `state(…)`; §4.4 requires one | 14.9(b) |
+
+**14.9 is the only program in both counters**, and it stays there until E-02 is
+accepted: 14.9(a) is a defect in this implementation (a `&Cap` that *is* in
+`state(…)` must be reachable — `corpus/min/cap_in_stream_state.lat` isolates it),
+14.9(b) is a hole in the spec's own example, which no amount of code can close.
+Closing counter 1 does not close 14.9; accepting E-02 does not either.
+
+D-22 was closed at source level (see the row below) and D-23 — a literal tail
+expression was dropped on the way out of a function, so `pub fn seven() -> u64
+{ 7 }` returned nothing — was found while writing the `E8002` end-to-end test and
+is fixed. Neither moved any row off counter 1 by itself.
 
 ## Minimal reproductions
 
