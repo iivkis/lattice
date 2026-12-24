@@ -1,0 +1,20 @@
+//! `core::option` — the optional type (SPEC §12.1).
+//!
+//! `Option` is the language's way to say "a `T`, or nothing". It carries no
+//! allocation and no effects: constructing, matching and discarding one is pure.
+
+/// A value that may be absent.
+pub enum Option[T] {
+    Some(T),
+    None,
+}
+
+/// The value if present, otherwise `fallback`.
+pub fn unwrap_or[T](v: Option[T], fallback: T) -> T
+  eff() cost(time <= 1, work <= 1, mem = 0)
+{
+  match v {
+    Option::Some(x) => x,
+    Option::None => fallback,
+  }
+}

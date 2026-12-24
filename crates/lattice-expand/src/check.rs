@@ -330,6 +330,7 @@ pub fn first_error_span(diags: &[Diagnostic]) -> Option<Span> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lower::ObligationKind;
     use crate::parse_file;
 
     fn run(src: &str) -> Expansion {
@@ -349,6 +350,49 @@ mod tests {
                 ..ExpandConfig::default()
             },
         )
+    }
+
+    #[test]
+    fn a_literal_divisor_needs_no_obligation_but_a_zero_literal_does() {
+        // `x / 2` is decided at lowering; `x / 0` is statically false and must
+        // carry an unsatisfiable goal rather than silently pass.
+        let ok =
+            run("pub fn half(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x / 2 }\n");
+        assert!(
+            !ok.lowered
+                .reqs
+                .iter()
+                .any(|r| r.kind == ObligationKind::DivZero),
+            "a literal divisor is not an obligation"
+        );
+        let bad =
+            run("pub fn boom(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x / 0 }\n");
+        let dz: Vec<_> = bad
+            .lowered
+            .reqs
+            .iter()
+            .filter(|r| r.kind == ObligationKind::DivZero)
+            .collect();
+        assert_eq!(dz.len(), 1, "one div-zero obligation");
+        assert!(
+            dz[0].goal.statement.contains("non-zero divisor"),
+            "{}",
+            dz[0].goal.statement
+        );
+    }
+
+    #[test]
+    fn an_unsigned_divisor_gets_a_non_zero_goal() {
+        let ex = run("pub fn ratio(x: u64, d: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x / d }\n");
+        let dz = ex
+            .lowered
+            .reqs
+            .iter()
+            .find(|r| r.kind == ObligationKind::DivZero)
+            .expect("a runtime divisor is an obligation");
+        // `d >= 1`, not the vacuous `d >= -1`: the goal has to mean "non-zero".
+        let stmt = &dz.goal.statement;
+        assert!(stmt.contains("non-zero"), "{stmt}");
     }
 
     #[test]

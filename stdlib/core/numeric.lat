@@ -1,0 +1,64 @@
+//! `core::numeric` — total arithmetic helpers on the primitive integers
+//! (SPEC §12.1, §12.2 `std::num` facade materialised here where it is pure).
+//!
+//! Every function is total, effect-free and allocation-free: the cost triple is
+//! the straight-line count of the operations in the body. Division by a literal
+//! is decided at lowering, so no runtime check remains (§5).
+
+/// Whether `n` is even.
+pub fn is_even(n: u64) -> bool
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  n % 2 == 0
+}
+
+/// Whether `n` is odd.
+pub fn is_odd(n: u64) -> bool
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  n % 2 == 1
+}
+
+/// `n` divided by two, rounded down.
+pub fn half(n: u64) -> u64
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  n / 2
+}
+
+/// The last decimal digit of `n`.
+pub fn last_digit(n: u64) -> u64
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  n % 10
+}
+
+/// The absolute difference of two naturals.
+pub fn abs_diff(a: u64, b: u64) -> u64
+  ensures ret + (if a < b { a } else { b }) == (if a < b { b } else { a })
+  eff() cost(time <= 3, work <= 3, mem = 0)
+{
+  if a < b { b - a } else { a - b }
+}
+
+/// The midpoint of `[lo, hi]`, rounded down (the `bin_search` step, §14.2).
+pub fn mid(lo: usize, hi: usize) -> usize
+  requires lo <= hi
+  eff() cost(time <= 3, work <= 3, mem = 0)
+{
+  lo + (hi - lo) / 2
+}
+
+/// The smaller of two naturals.
+pub fn min_u64(a: u64, b: u64) -> u64
+  eff() cost(time <= 1, work <= 1, mem = 0)
+{
+  if a < b { a } else { b }
+}
+
+/// The larger of two naturals.
+pub fn max_u64(a: u64, b: u64) -> u64
+  eff() cost(time <= 1, work <= 1, mem = 0)
+{
+  if a > b { a } else { b }
+}

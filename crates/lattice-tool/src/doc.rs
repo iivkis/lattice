@@ -62,38 +62,40 @@ fn name_of(item: &Item) -> String {
 /// requires for the grammar — so the tool reads them from the source using the
 /// item's start offset. A doc comment must be contiguous: one blank line between
 /// the comment and the item detaches it.
+///
+/// `start` is a **byte** offset, as spans are, so the walk happens on bytes.
+/// Treating it as a character index silently detaches the documentation of every
+/// item that follows a non-ASCII character — which is how `Option` in
+/// `stdlib/core/option.lat` (after an em dash in the module header) lost its
+/// doc comment.
 pub fn docs_before(src: &str, start: usize) -> Vec<String> {
-    let chars: Vec<char> = src.chars().collect();
-    let upto = start.min(chars.len());
-    // Walk back over the whitespace that precedes the item.
-    let mut i = upto;
-    while i > 0 && chars[i - 1].is_whitespace() {
-        i -= 1;
+    // Clamp to a character boundary without walking back into the item.
+    let mut upto = start.min(src.len());
+    while upto > 0 && !src.is_char_boundary(upto) {
+        upto -= 1;
     }
-    // A blank line (two newlines in the whitespace run) detaches the docs.
-    let gap: String = chars[i..upto].iter().collect();
+    let head = &src[..upto];
+    // Walk back over the whitespace that precedes the item.
+    let body = head.trim_end();
+    let gap = &head[body.len()..];
+    // A blank line detaches the docs: the whitespace run then holds two newlines.
     if gap.matches('\n').count() > 1 {
         return Vec::new();
     }
+    let mut rest = body;
     let mut lines = Vec::new();
     loop {
-        // Find the start of the current line.
-        let mut ls = i;
-        while ls > 0 && chars[ls - 1] != '\n' {
-            ls -= 1;
-        }
-        let line: String = chars[ls..i].iter().collect();
-        let trimmed = line.trim_end();
-        if let Some(rest) = trimmed.strip_prefix("///") {
-            lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-            i = ls;
-            if i == 0 {
-                break;
+        let line_start = rest.rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line = rest[line_start..].trim_end();
+        match line.strip_prefix("///") {
+            Some(text) => {
+                lines.push(text.strip_prefix(' ').unwrap_or(text).to_string());
+                if line_start == 0 {
+                    break;
+                }
+                rest = &rest[..line_start - 1];
             }
-            // Skip the newline before this line.
-            i -= 1;
-        } else {
-            break;
+            None => break,
         }
     }
     lines.reverse();
@@ -203,6 +205,15 @@ mod tests {
         let e = parse("mod inner { pub fn f(x: u32) -> u32 { x } }");
         assert!(e.iter().any(|x| x.name == "inner"));
         assert!(e.iter().any(|x| x.name == "f"));
+    }
+
+    #[test]
+    fn documentation_survives_non_ascii_text_above_the_item() {
+        // Spans are byte offsets; an em dash earlier in the file must not shift
+        // where the doc block is looked for.
+        let src = "//! Module — with a dash §12.1.\n\n/// A value.\npub enum Option[T] { Some(T), None }\n";
+        let e = parse(src);
+        assert_eq!(e[0].docs, vec!["A value.".to_string()], "{:?}", e[0].docs);
     }
 
     #[test]
