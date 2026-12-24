@@ -253,6 +253,40 @@ fn value_of(text: &str) -> Result<lattice_vm::value::Value, String> {
     ))
 }
 
+/// Read a command-line value as the *parameter's* type.
+///
+/// `--arg 3` for an `f64` parameter means `3.0`: the entry signature is known, so
+/// the conversion belongs here. Passing an integer where the program expects a
+/// float made every float operation on it fail with `unsupported LIR op fMul`,
+/// which is a property of the reader, not of the program.
+fn value_for(ty: &lattice_lir::lir::LirTy, text: &str) -> Result<lattice_vm::value::Value, String> {
+    use lattice_lir::lir::LirTy;
+    use lattice_vm::value::Value;
+    match ty {
+        LirTy::Float { bits } => {
+            let f = text
+                .parse::<f64>()
+                .map_err(|_| format!("cannot read `{text}` as `f{bits}`"))?;
+            Ok(Value::float(f))
+        }
+        LirTy::Bool => match text {
+            "true" | "1" => Ok(Value::Bool(true)),
+            "false" | "0" => Ok(Value::Bool(false)),
+            _ => Err(format!("cannot read `{text}` as `bool`")),
+        },
+        LirTy::Unit => Ok(Value::Unit),
+        LirTy::Int { .. } => match text.parse::<i128>() {
+            Ok(i) => Ok(Value::Int(i)),
+            // `--arg 3.0` for an integer parameter: accept it when it is integral.
+            Err(_) => match text.parse::<f64>() {
+                Ok(f) if f.fract() == 0.0 && f.is_finite() => Ok(Value::Int(f as i128)),
+                _ => Err(format!("cannot read `{text}` as an integer")),
+            },
+        },
+        _ => value_of(text),
+    }
+}
+
 fn cmd_run(args: &Args) -> Result<i32, String> {
     let a = load(args)?;
     if a.failed() {
@@ -262,9 +296,20 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Some(e) => e.to_string(),
         None => default_entry(&a)?,
     };
+    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let params: Vec<lattice_lir::lir::LirTy> = lir
+        .functions
+        .iter()
+        .find(|f| f.name == entry)
+        .map(|f| f.params.iter().map(|(_, t)| t.clone()).collect())
+        .unwrap_or_default();
     let mut vals = Vec::new();
-    for raw in args.values("arg") {
-        vals.push(value_of(&raw).map_err(|e| usage_error(&e))?);
+    for (i, raw) in args.values("arg").iter().enumerate() {
+        let v = match params.get(i) {
+            Some(ty) => value_for(ty, raw),
+            None => value_of(raw),
+        };
+        vals.push(v.map_err(|e| usage_error(&e))?);
     }
     let caps = match args.value("caps") {
         Some(csv) => csv
@@ -274,7 +319,6 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
             .collect(),
         None => Vec::new(),
     };
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
     let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(caps);
     match machine.run(&entry, vals) {
         Ok(outcome) => {

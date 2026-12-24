@@ -2240,6 +2240,105 @@ impl<'a> Lowerer<'a> {
         let _ = span;
     }
 
+    /// The two operands of a binary operator, converted to a common type.
+    ///
+    /// A conversion is an explicit `Op::Cast` in Core, so every consumer sees the
+    /// same widths: erasure types the instruction, the VM truncates/extends, and
+    /// the backend emits `zext`/`sext`/`trunc` instead of an ill-typed `add`.
+    fn unify_operands(&mut self, a: &Typed, b: &Typed, span: Span) -> (ValueId, ValueId, Type) {
+        // §2: an unsuffixed literal is a typing variable solved by its context.
+        // `a + 1` with `a: u32` therefore runs at `u32` — taking the literal's
+        // default `i64` as the common type would widen the whole expression and
+        // return `i64` from a function declared `-> u32`.
+        //
+        // A *float* literal is not an integer context: `a < 2.5` with `a: u64`
+        // must compare at `f64`, or `2.5` becomes `2` and the answer is wrong.
+        let literal = |t: &Typed| -> Option<bool> {
+            match &t.op {
+                Operand::Lit(LitVal::Int(_)) => Some(false),
+                Operand::Lit(LitVal::Float(_)) => Some(true),
+                _ => None,
+            }
+        };
+        let (la, lb) = (literal(a), literal(b));
+        if la.is_some() || lb.is_some() {
+            // Literal against literal keeps the defaults; otherwise the target is
+            // the non-literal side's type, or a float when either side is one.
+            let target = if la == Some(true) || lb == Some(true) {
+                if is_float(&a.ty) {
+                    a.ty.clone()
+                } else if is_float(&b.ty) {
+                    b.ty.clone()
+                } else {
+                    path_type("f64", span)
+                }
+            } else if la.is_some() {
+                b.ty.clone()
+            } else {
+                a.ty.clone()
+            };
+            if !(la.is_some() && lb.is_some() && !is_float(&target)) {
+                let ao = self.coerce_to(a, &target);
+                let bo = self.coerce_to(b, &target);
+                return (ao, bo, target);
+            }
+        }
+        match common_numeric(&a.ty, &b.ty, span) {
+            Some(t) if type_key(&t) != type_key(&a.ty) || type_key(&t) != type_key(&b.ty) => {
+                let ao = self.coerce_to(a, &t);
+                let bo = self.coerce_to(b, &t);
+                (ao, bo, t)
+            }
+            _ => (self.materialise(a), self.materialise(b), a.ty.clone()),
+        }
+    }
+
+    /// The value an obligation should talk about.
+    ///
+    /// A widening cast is the identity on values, and the hypotheses a proof has
+    /// (`requires b < 64`, the loop bounds) are stated about the *operand*.
+    /// Referring to the cast's result instead would leave the goal without its
+    /// hypotheses: `a << b` with `b: u32` and `requires b < 64` became
+    /// unprovable the moment the widened operand was named in the goal.
+    fn obligation_var(&self, t: &Typed, unified: ValueId) -> ValueId {
+        match t.op {
+            Operand::Value(v) => v,
+            _ => unified,
+        }
+    }
+
+    /// Materialise `t` as a value of type `to`, inserting a cast when the type
+    /// differs. Literals get the cast too: an unsuffixed literal is typed by its
+    /// context (§2), and erasure types a bare constant `i64` by default.
+    fn coerce_to(&mut self, t: &Typed, to: &Type) -> ValueId {
+        let from = type_key(&t.ty);
+        let target = type_key(to);
+        let op = self.materialise(t);
+        if from == target {
+            return op;
+        }
+        let kind = if is_float(&t.ty) && is_float(to) {
+            lattice_ast::core::CastKind::Bitcast
+        } else if is_float(&t.ty) {
+            lattice_ast::core::CastKind::FloatToIntSat
+        } else if is_float(to) {
+            lattice_ast::core::CastKind::IntToFloat
+        } else {
+            lattice_ast::core::CastKind::IntToInt
+        };
+        let v = self.emit(
+            Op::Cast {
+                kind,
+                from,
+                to: target,
+            },
+            vec![op],
+            vec![],
+        );
+        self.value_ty.insert(v, to.clone());
+        v
+    }
+
     fn lower_binary(
         &mut self,
         op: &BinOp,
@@ -2305,13 +2404,15 @@ impl<'a> Lowerer<'a> {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
-                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                // `i < n` with `i: u64`, `n: u32`: the comparison runs at one
+                // width, so the narrow side is widened here (§4).
+                let (ao, bo, oty) = self.unify_operands(&a, &b, span);
                 let pred = cmp_op_of(op).unwrap_or(lattice_ast::core::CmpPred::Eq);
-                let v = if is_float(&a.ty) {
+                let v = if is_float(&oty) {
                     self.emit(
                         Op::FCmp {
                             pred,
-                            ty: float_of(&a.ty),
+                            ty: float_of(&oty),
                         },
                         vec![ao, bo],
                         vec![],
@@ -2345,19 +2446,23 @@ impl<'a> Lowerer<'a> {
             BinOp::Div | BinOp::Rem => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
-                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                // The literal-divisor decision below reads the operand *before*
+                // unification turns a literal into a cast constant (§2: an
+                // unsuffixed literal is typed by its context).
+                let divisor_is_literal = !matches!(b.op, Operand::Value(_));
+                let (ao, bo, oty) = self.unify_operands(&a, &b, span);
                 // Division by zero is statically excluded (§5). Three cases, and
                 // they must be told apart: a literal divisor is decided here, an
                 // unsigned divisor has a meaningful goal (`d >= 1`), and a signed
                 // divisor needs `d != 0`, which no single linear inequality
                 // expresses — that one is rejected rather than approximated.
-                let divisor_ty = type_key(&b.ty);
-                let float_div = is_float(&a.ty) || is_float(&b.ty);
-                match &b.op {
+                let divisor_ty = type_key(&oty);
+                let float_div = is_float(&oty);
+                match (&b.op, divisor_is_literal) {
                     // `x / 2`: the divisor is known, so no obligation exists.
-                    Operand::Lit(LitVal::Int(k)) if *k != 0 => {}
+                    (Operand::Lit(LitVal::Int(k)), _) if *k != 0 => {}
                     // `x / 0`: statically false, proved by an unsatisfiable goal.
-                    Operand::Lit(LitVal::Int(_)) => {
+                    (Operand::Lit(LitVal::Int(_)), _) => {
                         // The goal is `expr <= 0`; `1 <= 0` is false, so this
                         // obligation can never be discharged (and says why).
                         let g = self.make_goal(
@@ -2368,14 +2473,20 @@ impl<'a> Lowerer<'a> {
                         self.obligation(ObligationKind::DivZero, g, span, "lia", None);
                     }
                     // IEEE division by zero is a well-defined value, not a trap.
-                    Operand::Lit(LitVal::Float(_)) => {}
+                    (Operand::Lit(LitVal::Float(_)), _) => {}
                     _ if float_div => {}
                     _ if divisor_ty.starts_with('u') || divisor_ty.starts_with("usize") => {
                         // Unsigned: non-zero is exactly `d >= 1`.
-                        let divisor = LinExpr::var(format!("#v{}", bo));
+                        // Same as the shift amount: name the divisor the way the
+                        // hypotheses name it.
+                        let divisor = match lin_of(rhs) {
+                            Some(d) => d,
+                            None => LinExpr::var(format!("#v{}", self.obligation_var(&b, bo))),
+                        };
+                        let extra = divisor.clone().neg();
                         let g = self.make_goal(
                             LinExpr::constant(1).add(&divisor.neg()),
-                            &[LinExpr::var(format!("#v{}", bo)).neg()],
+                            &[extra],
                             "division by a non-zero divisor".to_string(),
                         );
                         let site_idx = self.regions[self.cur].instrs.len();
@@ -2404,11 +2515,11 @@ impl<'a> Lowerer<'a> {
                         self.obligation(ObligationKind::DivZero, g, span, "lia", None);
                     }
                 }
-                let v = if is_float(&a.ty) {
+                let v = if is_float(&oty) {
                     self.emit(
                         Op::FArith {
                             kind: lattice_ast::core::FArithKind::Div,
-                            ty: float_of(&a.ty),
+                            ty: float_of(&oty),
                         },
                         vec![ao, bo],
                         vec![],
@@ -2416,7 +2527,7 @@ impl<'a> Lowerer<'a> {
                 } else if *op == BinOp::Div {
                     self.emit(
                         Op::Div {
-                            ty: scalar_of(&a.ty),
+                            ty: scalar_of(&oty),
                         },
                         vec![ao, bo],
                         vec![],
@@ -2424,7 +2535,7 @@ impl<'a> Lowerer<'a> {
                 } else {
                     self.emit(
                         Op::Mod {
-                            ty: scalar_of(&a.ty),
+                            ty: scalar_of(&oty),
                         },
                         vec![ao, bo],
                         vec![],
@@ -2432,17 +2543,24 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: a.ty.clone(),
+                    ty: oty,
                     label: a.label.join(b.label),
                 })
             }
             BinOp::Shl | BinOp::Shr => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
-                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
-                let bits = int_bits(&a.ty).unwrap_or(64) as i128;
+                // Both sides of a shift are the shifted type in LLVM; the value's
+                // width decides.
+                let (ao, bo, oty) = self.unify_operands(&a, &b, span);
+                let bits = int_bits(&oty).unwrap_or(64) as i128;
                 // Shift amount must be < bit width.
-                let amount = LinExpr::var(format!("#v{}", bo));
+                // The goal is stated over the *source* expression when it has a
+                // linear form: `requires n < 64` is a hypothesis about `n`, and a
+                // goal about `#v17` could never use it (`a << n` with the guard
+                // was rejected as unprovable).
+                let amount = lin_of(rhs)
+                    .unwrap_or_else(|| LinExpr::var(format!("#v{}", self.obligation_var(&b, bo))));
                 let g = self.make_goal(
                     amount.sub(&LinExpr::constant(bits)),
                     &[],
@@ -2450,40 +2568,47 @@ impl<'a> Lowerer<'a> {
                 );
                 let conn = self.regions[self.cur].id;
                 let site_idx = self.regions[self.cur].instrs.len();
+                // The goal is the linear inequality `amount < bits`, so it goes
+                // to LIA: the bit-vector tactic reported it as "outside the
+                // generated fragment" and every shift was rejected, including
+                // `a << 3`.
                 self.obligation(
                     ObligationKind::Shift,
                     g,
                     span,
-                    "bit",
+                    "lia",
                     Some(CertSite {
                         region: conn,
                         instr: site_idx,
                     }),
                 );
                 let kind = bit_kind_of(op).unwrap_or(lattice_ast::core::BitKind::Shl);
-                let v = self.emit(Op::Bit(kind, scalar_of(&a.ty)), vec![ao, bo], vec![]);
+                let v = self.emit(Op::Bit(kind, scalar_of(&oty)), vec![ao, bo], vec![]);
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: a.ty.clone(),
+                    ty: oty,
                     label: a.label.join(b.label),
                 })
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
-                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                let (ao, bo, oty) = self.unify_operands(&a, &b, span);
                 let kind = bit_kind_of(op).unwrap_or(lattice_ast::core::BitKind::And);
-                let v = self.emit(Op::Bit(kind, scalar_of(&a.ty)), vec![ao, bo], vec![]);
+                let v = self.emit(Op::Bit(kind, scalar_of(&oty)), vec![ao, bo], vec![]);
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: a.ty.clone(),
+                    ty: oty,
                     label: a.label.join(b.label),
                 })
             }
             _ => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
-                let (ao, bo) = (self.materialise(&a), self.materialise(&b));
+                // Arithmetic runs at one width (§4): `b + a` with `b: u64`,
+                // `a: u32` widens `a` here instead of reaching the backend as a
+                // mixed `add`.
+                let (ao, bo, oty) = self.unify_operands(&a, &b, span);
                 let kind = arith_kind_of(op).ok_or_else(|| {
                     Diagnostic::new(
                         ErrorCode::Type,
@@ -2492,7 +2617,7 @@ impl<'a> Lowerer<'a> {
                     )
                     .with_subcode("UNSUPPORTED_OP")
                 })?;
-                let v = if is_float(&a.ty) {
+                let v = if is_float(&oty) {
                     let k = match kind {
                         ArithKind::Add => lattice_ast::core::FArithKind::Add,
                         ArithKind::Sub => lattice_ast::core::FArithKind::Sub,
@@ -2501,24 +2626,28 @@ impl<'a> Lowerer<'a> {
                     self.emit(
                         Op::FArith {
                             kind: k,
-                            ty: float_of(&a.ty),
+                            ty: float_of(&oty),
                         },
                         vec![ao, bo],
                         vec![],
                     )
                 } else {
-                    let bits = int_bits(&a.ty).unwrap_or(64) as i128;
+                    let bits = int_bits(&oty).unwrap_or(64) as i128;
                     // checked arithmetic: the result is proven in range
                     let result = LinExpr::var(format!("#v{}", self.next_value));
-                    let limit = if head_name(&a.ty).starts_with('u') {
+                    let limit = if head_name(&oty).starts_with('u') {
                         (1i128 << bits) - 1
                     } else {
                         (1i128 << (bits - 1)) - 1
                     };
                     let conn = self.regions[self.cur].id;
                     let site_idx = self.regions[self.cur].instrs.len();
-                    let lhs_v = LinExpr::var(format!("#v{}", ao));
-                    let rhs_v = LinExpr::var(format!("#v{}", bo));
+                    let lhs_v = lin_of(lhs).unwrap_or_else(|| {
+                        LinExpr::var(format!("#v{}", self.obligation_var(&a, ao)))
+                    });
+                    let rhs_v = lin_of(rhs).unwrap_or_else(|| {
+                        LinExpr::var(format!("#v{}", self.obligation_var(&b, bo)))
+                    });
                     let extra = match kind {
                         ArithKind::Add => vec![lhs_v.add(&rhs_v)],
                         ArithKind::Sub => vec![lhs_v.sub(&rhs_v)],
@@ -2565,7 +2694,7 @@ impl<'a> Lowerer<'a> {
                     self.emit(
                         Op::Arith {
                             kind,
-                            ty: scalar_of(&a.ty),
+                            ty: scalar_of(&oty),
                             mode: ArithMode::Checked,
                         },
                         vec![ao, bo],
@@ -2574,11 +2703,64 @@ impl<'a> Lowerer<'a> {
                 };
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: a.ty.clone(),
+                    ty: oty,
                     label: a.label.join(b.label),
                 })
             }
         }
+    }
+}
+
+/// The common type of two numeric operands, if the language unifies them.
+///
+/// Surface types are checked, but an *operation* still has to be told what width
+/// it runs at: LLVM has no implicit conversions, so `b + a` with `b: u64` and
+/// `a: u32` used to reach the backend as `add i64 %v1, %v0` with `%v0: i32` and
+/// be rejected by clang (D-17). Widening happens here, at lowering, as an
+/// explicit `Op::Cast` — visible in Core, checkable, and the same value the VM
+/// computes.
+///
+/// The rules are the widening ones: integer widths unify to the wider, equal
+/// widths with mixed signedness to the next signed width (so no value changes),
+/// and an integer against a float unifies at the float.
+fn common_numeric(a: &Type, b: &Type, span: Span) -> Option<Type> {
+    let (fa, fb) = (is_float(a), is_float(b));
+    if fa && fb {
+        let bits = float_bits(a).max(float_bits(b));
+        return Some(path_type(float_name(bits), span));
+    }
+    if fa != fb {
+        let (f, _) = if fa { (a, b) } else { (b, a) };
+        return Some(path_type(float_name(float_bits(f)), span));
+    }
+    let (ba, bb) = (int_bits(a)?, int_bits(b)?);
+    let sa = !head_name(a).starts_with('u');
+    let sb = !head_name(b).starts_with('u');
+    let (bits, signed) = match ba.cmp(&bb) {
+        std::cmp::Ordering::Greater => (ba, sa),
+        std::cmp::Ordering::Less => (bb, sb),
+        // Equal widths with mixed signedness: go one step wider signed, which
+        // represents both ranges. At 64 bits there is nothing wider, so stay.
+        std::cmp::Ordering::Equal if sa == sb => (ba, sa),
+        std::cmp::Ordering::Equal => ((ba * 2).min(64), true),
+    };
+    let name = format!("{}{bits}", if signed { "i" } else { "u" });
+    Some(path_type(&name, span))
+}
+
+fn float_bits(ty: &Type) -> u32 {
+    match head_name(ty).as_str() {
+        "f16" | "bf16" => 16,
+        "f32" => 32,
+        _ => 64,
+    }
+}
+
+fn float_name(bits: u32) -> &'static str {
+    match bits {
+        16 => "f32",
+        32 => "f32",
+        _ => "f64",
     }
 }
 
@@ -3227,8 +3409,13 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Typed, Diagnostic> {
         let lo_t = self.lower_expr(lo)?;
         let hi_t = self.lower_expr(hi)?;
-        let lo_v = self.materialise(&lo_t);
-        let hi_v = self.materialise(&hi_t);
+        // §3.3: the induction variable is a `u64` index, and the head's guard is
+        // `i < hi`. The bounds are converted once, before the head, so the guard
+        // compares like with like — `for i in 0..n` with `n: u32` used to declare
+        // a `u64` parameter and feed it an `i32`.
+        let index_ty = path_type("u64", span);
+        let lo_v = self.coerce_to(&lo_t, &index_ty);
+        let hi_v = self.coerce_to(&hi_t, &index_ty);
         let lo_lin = lin_of(lo).unwrap_or_else(|| LinExpr::constant(0));
         let hi_lin = lin_of(hi).unwrap_or_else(|| LinExpr::var(format!("#v{hi_v}")));
         let mut slot_vals = Vec::new();

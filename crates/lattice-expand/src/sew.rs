@@ -327,24 +327,29 @@ fn value_types(f: &CoreFn, known: &BTreeMap<ValueId, Type>) -> BTreeMap<ValueId,
             for ins in &r.instrs {
                 let op_ty = op_type(&ins.op);
                 if let (Some(v), Some(t)) = (ins.result, op_ty.clone()) {
-                    grew |= types.insert(v, t).is_none();
+                    if !types.contains_key(&v) {
+                        types.insert(v, t);
+                        grew = true;
+                    }
                 }
                 // Operands of a typed op share its type; a comparison takes the
                 // type of whichever operand is already known.
-                match &ins.op {
-                    Op::Cmp(_) => {
-                        let found = ins.operands.iter().find_map(|v| types.get(v).cloned());
-                        if let Some(t) = found {
-                            for v in &ins.operands {
-                                grew |= types.insert(*v, t.clone()).is_none();
-                            }
-                        }
-                    }
-                    _ => {
-                        if let Some(t) = &op_ty {
-                            for v in &ins.operands {
-                                grew |= types.insert(*v, t.clone()).is_none();
-                            }
+                //
+                // Filling only *unknown* types matters: a known type is what the
+                // lowering recorded, and overwriting it from an operation is how
+                // a `u32` parameter became a `u64` region parameter — the
+                // mismatch clang then rejected (D-17).
+                let share = match &ins.op {
+                    Op::Cmp(_) => ins.operands.iter().find_map(|v| types.get(v).cloned()),
+                    // A cast's operand does not have the result's type.
+                    Op::Cast { .. } => None,
+                    _ => op_ty.clone(),
+                };
+                if let Some(t) = share {
+                    for v in &ins.operands {
+                        if !types.contains_key(v) {
+                            types.insert(*v, t.clone());
+                            grew = true;
                         }
                     }
                 }
