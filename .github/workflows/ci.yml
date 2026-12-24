@@ -1,0 +1,75 @@
+# The gate: one job, fail-fast, cached.
+#
+# Why one job and not a matrix: the workspace has no external crates, so a single
+# `cargo build` compiles everything once (~20 s warm, ~1 min cold); splitting it
+# would pay the checkout and toolchain cost per job for no parallelism win. The
+# steps are ordered by cost so the cheapest failure comes first — `fmt` takes a
+# second, the whole suite a minute.
+#
+# Third-party actions are pinned to a major tag: `actions/*` are GitHub's own,
+# `dtolnay/rust-toolchain` tracks stable Rust (the runner's preinstalled one can
+# lag the code), `Swatinem/rust-cache@v2` restores `target/` and the registry.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# A force-push or a fast follow-up commit cancels the run it supersedes: the only
+# result that matters is the one for the newest commit.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental artefacts are useless on a throwaway runner and make the cache
+  # bigger and slower to restore.
+  CARGO_INCREMENTAL: 0
+  # The repository claims zero warnings; CI is where that claim is enforced.
+  RUSTFLAGS: -D warnings
+  RUST_BACKTRACE: 1
+
+jobs:
+  ci:
+    name: fmt · build · test · audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # One shared cache across branches: the workspace is dependency-free, so
+          # the only thing cached is the compiled output of these very sources.
+          shared-key: workspace
+
+      # Cheapest first: a formatting failure should not wait for a build.
+      - name: format
+        run: cargo fmt --all -- --check
+
+      - name: build
+        run: cargo build --workspace --all-targets
+
+      - name: test
+        run: cargo test --workspace
+
+      # The repository's own contract check: LoC budgets (§6.1/§12.6), no
+      # `unsafe`, no relaxation flags, the §15 taxonomy, the reference corpus.
+      - name: audit-repo
+        run: cargo run -q -p lattice-cli --bin lat -- audit-repo --root .
+
+      # What the runner's clang can actually do (§11.2/§11.4). Prints one line per
+      # capability and fails only on a claimed one — a missing tool is `skipped`,
+      # not a green line.
+      - name: backend capabilities
+        run: scripts/native-check.sh
