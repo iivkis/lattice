@@ -1759,7 +1759,12 @@ impl Parser {
                     args = self.parse_type_args();
                 }
                 let mut call_args = Vec::new();
-                if self.at(Punct::LParen) {
+                // `s.f` is a field projection, while `s.f()` is a call even when
+                // the argument list is empty. Tracking the parentheses rather
+                // than `call_args.is_empty()` keeps `s.clone()` and `s.default()`
+                // distinct from field access.
+                let called = self.at(Punct::LParen);
+                if called {
                     self.bump();
                     if !self.at(Punct::RParen) {
                         loop {
@@ -1772,7 +1777,7 @@ impl Parser {
                     self.expect(Punct::RParen);
                 }
                 let span = e.span.join(self.cur().span);
-                if args.is_empty() && call_args.is_empty() {
+                if !called && args.is_empty() {
                     e = Expr::new(
                         ExprKind::Field {
                             recv: Box::new(e),

@@ -14,7 +14,7 @@ mod settings;
 use args::{usage_error, Args, HELP};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_expand::gates::CrateShape;
-use lattice_lir::erase::{erase_program, EraseOptions};
+use lattice_lir::erase::erase_program;
 use lattice_llvm::driver::{build, BuildTarget};
 use lattice_llvm::emit::EmitOptions;
 use lattice_llvm::toolchain::Toolchain;
@@ -302,7 +302,7 @@ fn build_with(
     out: &str,
     args: &Args,
 ) -> Result<i32, String> {
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &a.erase_options());
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
         strict_fp: args.value("fp-mode") != Some("fast"),
@@ -389,7 +389,7 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Some(e) => e.to_string(),
         None => default_entry(&a)?,
     };
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &a.erase_options());
     let params: Vec<lattice_lir::lir::LirTy> = lir
         .functions
         .iter()
@@ -490,7 +490,7 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
         })
         .map(|(i, n)| (i, n.clone()))
         .collect();
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &a.erase_options());
     let mut passed = 0usize;
     let mut failed = 0usize;
     for (_, name) in &selected {
@@ -539,7 +539,7 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
         // can drop a value the backend still needs (D-28). `view --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
         // layer in between except `LAT_DUMP_ERASE` on stderr.
-        let (lir, _report) = erase_program(&a.core, &EraseOptions::default());
+        let (lir, _report) = erase_program(&a.core, &a.erase_options());
         for f in &lir.functions {
             let ps = f
                 .params

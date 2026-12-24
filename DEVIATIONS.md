@@ -644,3 +644,51 @@ ret i64 %v1
 отбрасывается), метаданные определяются, а сам вызов покрыт unit-тестами
 `the_main_shim_matches_the_entry_signature_and_defines_its_metadata` и
 `a_void_entry_is_still_called_as_void`.
+
+## D-49 — `#[derive(Clone, Eq)]` на полях `i64` падал в VM с `E5005` — **исправлено**
+
+Воспроизведение: `#[derive(Clone, Eq, Ord, Default)] pub struct S { x: i64 }`
+(`/tmp/bug/d1.lat`, `crates/lattice-cli/tests/derive.rs`). генерируемый код
+`derive` компилировался (`lat check` чистый), но `lat run` давал
+`E5005/BACKEND` из VM (`LIR value %v is undefined` /checked overflow); тот же
+класс потерь в пробе давал `E4005/TERMINATION` (`Trap::CallDepth`/`Budget`),
+когда поиск несуществующего метода получателя не сходился. Отдельно ломались
+`derive(Clone)` и `derive(Eq)`; на полях без `i64` дефект маскировался, потому
+что в них не встречались отрицательные литералы.
+
+Локализация по дампам `LAT_DUMP_CORE=1 LAT_DUMP_ERASE=1` показала три
+независимые потери значения до VM (не в `derive`):
+
+1. **Lowering `&self` (`crates/lattice-expand/src/lower.rs`).** `SelfRef`
+   объявлялся как `()` + `Op::Ghost { note: "self" }`, поэтому стирание
+   выбрасывало параметр получателя, а `self.x` терял операнд (`E5005`).
+   Теперь `&self` получает тип enclosing `impl` (`self_ty`) и живёт как
+   значение в Core/LIR.
+2. **Пустой `LayoutEnv` при стирании (`crates/lattice-cli/src/pipeline.rs`,
+   `crates/lattice-lir/src/layout.rs`).** `lat run`/`test`/`build` вызывали
+   `erase_program(&core, &EraseOptions::default())` с пустой таблицей раскладок,
+   так что любая пользовательская структура имела `lir_ty == None` и её
+   параметры/результаты исчезали. Добавлен `LayoutEnv::from_items`, который
+   строит раскладки по объявлениям структур; CLI использует
+   `Analyzed::erase_options()` во всех трёх командах.
+3. **Отрицательные литералы (`crates/lattice-expand/src/lower.rs`).**
+   Несуффиксованный литерал получает тип `u64`, поэтому `-7` в поле `i64`
+   lowering выдавал `Neg { ty: U64 }`, а VM отклонял `-7` проверкой
+   `fit` (`E5005`: `` `-7` does not fit in u64 ``). Знак теперь сворачивается в
+   сам литерал как `i64`. Это же исправляет `derive` на `u64` и `i64::MIN`.
+
+Кроме того, парсер (`crates/lattice-parser/src/parser.rs`) различал `s.f` и
+`s.f()` только по непустоте списка аргументов, поэтому `s.clone()` и
+`S::default()` разбирались как обращение к полю, а не вызов; теперь учитывается
+само наличие `()`. Побочный эффект: `a.len()` в `corpus/d28/len_const.lat`
+доходит до `Op::Len`/`lat_alloc_len` вместо `load ptr` (D-33 остаётся красным:
+к константе 4 по-прежнему не сворачивается, ожидание в `d28_layers.rs`
+обновлено).
+
+`#[derive(...)]` раскрывается в `crates/lattice-expand/src/derive.rs` в
+обычные `impl` с квалифицированными именами методов (`S::clone`, `S::eq`,
+`S::cmp`, `S::default`), которые проходят те же проверки, сертификацию и
+стирание, что и пользовательский код; обходов в VM/LIR нет. Покрыто тестами
+`crates/lattice-cli/tests/derive.rs` (отдельно `Clone`, отдельно `Eq`, все
+четыре трейта на `i64`/`u64`/`bool`, `u64::MAX`, `i64::MIN`, `lat test`, две
+структуры в одном модуле).

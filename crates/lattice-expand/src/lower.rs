@@ -688,6 +688,9 @@ pub struct Lowerer<'a> {
     value_ty: BTreeMap<ValueId, Type>,
     /// Names that may not be assigned: a `for` loop's index (§3.3).
     fixed: Vec<String>,
+    /// The `Self` type of the enclosing `impl`, used to type `&self`/`self`
+    /// receivers so they survive erasure instead of becoming ghost values.
+    self_ty: Option<Type>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -722,7 +725,13 @@ impl<'a> Lowerer<'a> {
             fold_specs: Vec::new(),
             value_ty: BTreeMap::new(),
             fixed: Vec::new(),
+            self_ty: None,
         }
+    }
+
+    /// Set the `Self` type for methods lowered inside an `impl` block.
+    pub fn set_self_ty(&mut self, ty: Type) {
+        self.self_ty = Some(ty);
     }
 
     /// Obligations accumulated by the last `lower_fn` call.
@@ -1043,16 +1052,17 @@ impl<'a> Lowerer<'a> {
                 Some(n) => n.name.clone(),
                 None => match &p.kind {
                     lattice_ast::surface::ParamKind::SelfRef { mutable } => {
+                        // `&self` is a value receiver in the erased IR: a
+                        // `Ghost` note plus `()` used to erase the parameter
+                        // entirely, dropping every `self.field` in the body
+                        // (the E5005 on derived `Clone`/`Eq` methods). Bind the
+                        // enclosing impl's self type by value instead so the
+                        // receiver survives into LIR.
                         let v = self.fresh_value();
-                        self.emit_to(
-                            entry,
-                            Op::Ghost {
-                                note: "self".into(),
-                            },
-                            vec![],
-                            vec![],
-                        );
-                        let ty_self = Type::unit(p.span);
+                        let ty_self = self
+                            .self_ty
+                            .clone()
+                            .unwrap_or_else(|| Type::unit(p.span));
                         let mode = if *mutable {
                             Mode::BorrowMut
                         } else {
@@ -1063,7 +1073,15 @@ impl<'a> Lowerer<'a> {
                             ty: ty_self.clone(),
                             mode,
                         });
-                        self.declare("self", ty_self, Operand::Value(v), Label::Public, false);
+                        self.value_ty.insert(v, ty_self.clone());
+                        self.declare(
+                            "self",
+                            ty_self.clone(),
+                            Operand::Value(v),
+                            Label::Public,
+                            false,
+                        );
+                        self.push_binding_facts("self", &ty_self);
                         continue;
                     }
                     lattice_ast::surface::ParamKind::SelfValue => "self".to_string(),
@@ -2250,6 +2268,22 @@ impl<'a> Lowerer<'a> {
         let t = self.lower_expr(expr)?;
         match op {
             UnOp::Neg => {
+                // An unsuffixed integer literal defaults to `u64` in
+                // `lower_lit`, so `-7` lowered as `Neg { ty: U64 }` and the VM
+                // rejected it with `E5005`: `-7` does not fit in u64. Fold the
+                // sign into the literal at signed `i64` instead; the context
+                // still casts/coerces it if the target field is unsigned or
+                // narrower (numeric.rs pins literal adoption).
+                if let ExprKind::Lit(lattice_ast::surface::Lit::Int {
+                    value,
+                    suffix: None,
+                }) = &expr.kind
+                {
+                    return Ok(Typed::lit(
+                        LitVal::Int(-*value),
+                        path_type("i64", span),
+                    ));
+                }
                 let operand = self.materialise(&t);
                 let ty = t.ty.clone();
                 let v = self.emit(
@@ -2868,17 +2902,25 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<Typed, Diagnostic> {
         // Method-style callee (`x.f(...)` handled by `lower_method`).
-        let name = match &callee.kind {
-            ExprKind::Path { path, .. } => path
-                .segments
-                .last()
-                .map(|i| i.name.clone())
-                .unwrap_or_default(),
+        let (name, qualified) = match &callee.kind {
+            ExprKind::Path { path, .. } => {
+                let name = path
+                    .segments
+                    .last()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                let qualified = if path.segments.len() > 1 {
+                    Some(path.text())
+                } else {
+                    None
+                };
+                (name, qualified)
+            }
             _ => {
                 let t = self.lower_expr(callee)?;
                 let base = self.materialise(&t);
                 let _ = base;
-                "#call".to_string()
+                ("#call".to_string(), None)
             }
         };
         let mut ops = Vec::new();
@@ -2888,8 +2930,11 @@ impl<'a> Lowerer<'a> {
             label = label.join(t.label);
             ops.push(self.materialise(&t));
         }
+        let qualified = qualified.filter(|q| self.table.sigs.contains_key(q));
         let target = if self.lookup(&name).is_some() {
             CallTarget::Builtin(format!("fnptr:{name}"))
+        } else if let Some(q) = &qualified {
+            CallTarget::Builtin(q.clone())
         } else {
             CallTarget::Builtin(name.clone())
         };
@@ -2901,7 +2946,10 @@ impl<'a> Lowerer<'a> {
             ops,
             vec![],
         );
-        let ty = self.call_result_type(&name, span);
+        let ty = qualified
+            .as_deref()
+            .map(|q| self.call_result_type(q, span))
+            .unwrap_or_else(|| self.call_result_type(&name, span));
         Ok(Typed {
             op: Operand::Value(v),
             ty,
@@ -3036,9 +3084,15 @@ impl<'a> Lowerer<'a> {
                     ops,
                     vec![],
                 );
+                let qualified = format!("{head}::{name}");
+                let ty = if self.table.sigs.contains_key(&qualified) {
+                    self.call_result_type(&qualified, span)
+                } else {
+                    self.call_result_type(name, span)
+                };
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: self.call_result_type(name, span),
+                    ty,
                     label,
                 })
             }
