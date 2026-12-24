@@ -452,11 +452,7 @@ fn int_to_float_family(report: &mut Report) {
         for &i in &int_edges(ib, signed) {
             for fb in [32u8, 64] {
                 let fty = if fb == 32 { F32 } else { F64 };
-                let want = if fb == 32 {
-                    i as f32 as f64
-                } else {
-                    i as f64
-                };
+                let want = if fb == 32 { i as f32 as f64 } else { i as f64 };
                 let got = cast_op(&int(ib, signed), &fty, &Value::Int(i)).ok();
                 let ok = got
                     .as_ref()
@@ -510,12 +506,7 @@ fn fast_bound_family(report: &mut Report, bits: u8) {
     };
     for &x in &edges {
         for &y in &edges {
-            let ops = [
-                ("fadd", x + y),
-                ("fsub", x - y),
-                ("fmul", x * y),
-                ("fdiv", x / y),
-            ];
+            let ops = [("fadd", x + y), ("fsub", x - y), ("fmul", x * y), ("fdiv", x / y)];
             for (name, exact) in ops {
                 let got = bin_op(name, &ty, &Value::float(x), &Value::float(y)).ok();
                 push(
