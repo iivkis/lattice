@@ -16,6 +16,21 @@ dependencies = [
 [[package]]
 name = "lattice-cli"
 version = "3.0.1"
+dependencies = [
+ "lattice-ast",
+ "lattice-chor",
+ "lattice-core",
+ "lattice-diff",
+ "lattice-exec",
+ "lattice-expand",
+ "lattice-lir",
+ "lattice-llvm",
+ "lattice-parser",
+ "lattice-runtime",
+ "lattice-solver",
+ "lattice-tool",
+ "lattice-vm",
+]
 
 [[package]]
 name = "lattice-core"
@@ -93,6 +108,13 @@ dependencies = [
 [[package]]
 name = "lattice-tool"
 version = "3.0.1"
+dependencies = [
+ "lattice-ast",
+ "lattice-core",
+ "lattice-expand",
+ "lattice-parser",
+ "lattice-solver",
+]
 
 [[package]]
 name = "lattice-vm"

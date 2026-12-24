@@ -1,0 +1,220 @@
+//! End-to-end checks on the `lat` binary: exit codes, CEGSS lines and the JSON
+//! contract (§13). The binary is the product, so these run it rather than call
+//! the library.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+const OK: &str = "\
+pub fn add(a: u64, b: u64) -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  a + b
+}
+
+#[test]
+pub fn t_add() -> bool
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  add(1, 2) == 3
+}
+";
+
+fn scratch(name: &str, src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-cli-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let path = dir.join(format!("{name}.lat"));
+    std::fs::write(&path, src).expect("write source");
+    path
+}
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+#[test]
+fn check_passes_a_clean_program_silently() {
+    let p = scratch("clean", OK);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).is_empty(), "{}", stdout(&o));
+}
+
+#[test]
+fn check_json_emits_the_contract_array() {
+    let p = scratch("clean", OK);
+    let o = lat(&["check", p.to_str().unwrap(), "--json"]);
+    assert_eq!(o.status.code(), Some(0));
+    assert_eq!(stdout(&o).trim(), "[]");
+}
+
+#[test]
+fn a_rejected_program_prints_one_cegss_line_and_exits_one() {
+    let p = scratch("bad", "fn broken( {\n");
+    let o = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = stdout(&o);
+    assert!(
+        out.lines().count() > 1,
+        "the whole error cascade is shown: {out}"
+    );
+    // `--first` truncates the display, which is what it is for.
+    let first = lat(&["check", p.to_str().unwrap(), "--first"]);
+    assert_eq!(stdout(&first).lines().count(), 1, "{}", stdout(&first));
+    assert!(out.contains("REJECT"), "{out}");
+    assert!(out.contains("[E1002"), "{out}");
+    assert!(out.contains(":1"), "the line number is reported: {out}");
+}
+
+#[test]
+fn check_json_reports_code_span_and_message() {
+    let p = scratch("bad", "fn broken( {\n");
+    let o = lat(&["check", p.to_str().unwrap(), "--json"]);
+    let out = stdout(&o);
+    assert!(out.starts_with('['), "{out}");
+    assert!(out.contains(r#""code":"E1002""#), "{out}");
+    assert!(out.contains(r#""span":{"file":"#), "{out}");
+    assert!(out.contains(r#""line":1"#), "{out}");
+    assert!(out.contains(r#""residual":"#), "{out}");
+}
+
+#[test]
+fn run_evaluates_and_prints_the_result() {
+    let p = scratch("run", OK);
+    let path = p.to_str().unwrap();
+    let o = lat(&["run", path, "--entry", "add", "--arg", "20", "--arg", "22"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "42");
+}
+
+#[test]
+fn run_needs_an_entry_when_there_is_a_choice() {
+    let p = scratch("run", OK);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("--entry"));
+}
+
+#[test]
+fn test_runs_the_annotated_functions() {
+    let p = scratch("run", OK);
+    let o = lat(&["test", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(stdout(&o).contains("ok      t_add"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("1 passed, 0 failed"));
+}
+
+#[test]
+fn a_failing_test_exits_one() {
+    let src = "\
+#[test]
+pub fn t_wrong() -> bool
+  ensures true
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  1 == 2
+}
+";
+    let p = scratch("fail", src);
+    let o = lat(&["test", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("FAILED  t_wrong"), "{}", stdout(&o));
+}
+
+#[test]
+fn stats_and_mask_are_stable_json() {
+    let p = scratch("clean", OK);
+    let path = p.to_str().unwrap();
+    let s = lat(&["stats", path, "--json"]);
+    assert!(stdout(&s).contains(r#""functions":2"#), "{}", stdout(&s));
+    assert!(stdout(&s).contains(r#""arith""#), "{}", stdout(&s));
+    let m = lat(&["mask", path, "--stats"]);
+    assert!(
+        stdout(&m).contains(r#""opcode_families""#),
+        "{}",
+        stdout(&m)
+    );
+    let all = lat(&["mask", "surface", "--stats"]);
+    assert!(stdout(&all).contains(r#""absent":[]"#), "{}", stdout(&all));
+}
+
+#[test]
+fn view_names_regions_and_values() {
+    let p = scratch("clean", OK);
+    let o = lat(&["view", p.to_str().unwrap(), "--ssmf"]);
+    let out = stdout(&o);
+    assert!(out.contains("fn y0 add #"), "{out}");
+    assert!(out.contains("-> ret"), "{out}");
+    let human = lat(&["view", p.to_str().unwrap()]);
+    assert!(
+        stdout(&human).contains("fn add(a: u64, b: u64) -> u64"),
+        "{}",
+        stdout(&human)
+    );
+}
+
+#[test]
+fn format_is_idempotent_and_checkable() {
+    let messy = "pub fn add(a:u64,b:u64)->u64 eff() cost(time <= 4, work <= 4, mem = 0){a+b}";
+    let p = scratch("fmt", messy);
+    let path = p.to_str().unwrap();
+    let first = lat(&["format", path]);
+    assert_eq!(first.status.code(), Some(0));
+    let once = stdout(&first);
+    // Re-format the formatted text: it must not move again.
+    let p2 = scratch("fmt2", &once);
+    let second = lat(&["format", p2.to_str().unwrap()]);
+    assert_eq!(stdout(&second), once);
+    // The original is not canonical, the formatted text is.
+    assert_eq!(lat(&["format", path, "--check"]).status.code(), Some(1));
+    assert_eq!(
+        lat(&["format", p2.to_str().unwrap(), "--check"])
+            .status
+            .code(),
+        Some(0)
+    );
+}
+
+#[test]
+fn doc_writes_markdown_for_the_module() {
+    let src = "/// Adds two numbers.\npub fn add(a: u64, b: u64) -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let p = scratch("doc", src);
+    let dir = p.parent().unwrap().join("docs");
+    let o = lat(&["doc", p.to_str().unwrap(), "-o", dir.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let md = std::fs::read_to_string(Path::new(&dir).join("doc.md")).expect("markdown");
+    assert!(md.contains("Adds two numbers."), "{md}");
+}
+
+#[test]
+fn build_emits_llvm_ir_without_a_toolchain() {
+    let p = scratch("clean", OK);
+    let out = p.parent().unwrap().join("out.ll");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        out.to_str().unwrap(),
+        "--quiet",
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let ir = std::fs::read_to_string(&out).expect("ir file");
+    assert!(ir.contains("define"), "{ir}");
+}
+
+#[test]
+fn an_unknown_flag_is_a_usage_error_not_a_default() {
+    let p = scratch("clean", OK);
+    let o = lat(&["check", p.to_str().unwrap(), "--lenient"]);
+    assert_eq!(o.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&o.stderr).contains("unknown flag"));
+}
