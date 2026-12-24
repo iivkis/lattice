@@ -69,8 +69,14 @@ jobs:
       # Lints every target with warnings as errors (RUSTFLAGS already sets -D
       # warnings for the build; clippy needs the same bar). Runs after `fmt` and
       # before `test`, so a lint failure is reported before the 15 s test build.
+      # Every diagnostic is also printed as a workflow annotation, so the
+      # findings are readable from the check-run API without the raw log.
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          set -o pipefail
+          cargo clippy --workspace --all-targets --message-format=short -- -D warnings 2>&1 \
+            | tee /tmp/clippy.txt \
+            | sed -E 's#^([^:]+):([0-9]+):([0-9]+): (error|warning)(\[[A-Z0-9]+\])?: (.*)$#::error file=\1,line=\2,col=\3::\6#'
 
       # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
       - name: test
