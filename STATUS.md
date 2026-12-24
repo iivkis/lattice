@@ -28,7 +28,7 @@
 ```bash
 cargo fmt --all -- --check          # форматирование
 cargo build --workspace --all-targets   # 0 предупреждений
-cargo test --workspace --all-targets # 450 тестов, 0 падений
+cargo test --workspace --all-targets # 469 тестов, 0 падений
 cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок, 0 падений
 .github/workflows/ci.yml           # то же самое на раннере GitHub: fmt, test, audit-repo, бэкенды
 scripts/native-check.sh             # что умеет тулчейн хоста (IR, clang, VM ≡ LLVM)
@@ -63,6 +63,12 @@ scripts/test-in-container.sh        # то же самое, но в образе
 `cargo test -p lattice-cli --test corpus14`, поэтому изменение вердикта на
 нормативной программе не может пройти незаметно.
 
+Манифест (§1.2) читается единым загрузчиком для `check`/`build`/`run`/`test`
+(D-06 сузился): профиль, `kind`, `[solver] budget_steps`, `[runtime]` и
+`[capabilities] allowed` применяются, `lat check lat.toml` компилирует `entry`,
+без манифеста действуют умолчания §1.2. Пакетной сборки (`lat.lock`,
+`[dependencies]`) по-прежнему нет.
+
 Нативные цели (§11.2) требуют `clang`/`ar`; их отсутствие — `E5005/BACKEND`, а не
 тихий откат на VM. Тулчейн воспроизводим: `Containerfile` ставит
 `clang`/`lld`/`llvm`, стадия `test` прогоняет весь набор при сборке образа, а
@@ -72,7 +78,7 @@ scripts/test-in-container.sh        # то же самое, но в образе
 
 Снимок на момент написания:
 
-- **450 тестов** в рабочем пространстве, 0 предупреждений сборки;
+- **469 тестов** в рабочем пространстве, 0 предупреждений сборки;
 - `lat audit-repo`: **9 проверок, 0 падений**;
 - LoC (§12.6, без тестов): `lattice-core` 2746 / 4000, `lattice-runtime` 471 /
   1200, `lattice-exec` 654 / 3000; всего по `crates/*/src` — около 30 500;
