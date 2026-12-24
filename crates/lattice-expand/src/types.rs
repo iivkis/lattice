@@ -4,7 +4,9 @@
 //! this module only builds the environment and reports `E2005`/`E2006` etc.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{ImplItem, Item, ItemKind, RetTy, TraitItem, Type, TypeArg, TypeKind};
+use lattice_ast::surface::{
+    ImplItem, Item, ItemKind, ParamKind, RetTy, TraitItem, Type, TypeArg, TypeKind,
+};
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::BTreeMap;
 
@@ -38,6 +40,9 @@ pub struct TypeTable {
     /// Declared return types of functions and trait methods, by name (§3.1).
     /// A call's result is typed by its signature, never by the callee's name.
     pub sigs: BTreeMap<String, Type>,
+    /// Free functions by name: which parameters have an unsigned integer type
+    /// (D-44: a negative constant argument is rejected for these).
+    pub unsigned_params: BTreeMap<String, Vec<bool>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -50,6 +55,14 @@ pub struct ForeignInfo {
 
 /// Declared result type of a signature: the single component's type, a tuple
 /// for several components (`-> (a: A, b: B)`), or `()` when there is none.
+/// `true` for an unsigned integer type (`u8`..`u64`, `c_uint`, `c_size_t`).
+pub fn unsigned_int_name(ty: &Type) -> bool {
+    matches!(
+        head_name(ty).as_str(),
+        "u8" | "u16" | "u32" | "u64" | "c_uint" | "c_size_t"
+    )
+}
+
 fn ret_type_of(ret: &Option<RetTy>) -> Type {
     match ret {
         None => Type::unit(lattice_ast::span::Span::dummy()),
@@ -139,6 +152,15 @@ impl TypeTable {
                 }
                 ItemKind::Fn(f) => {
                     t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                    let flags = f
+                        .params
+                        .iter()
+                        .filter_map(|p| match &p.kind {
+                            ParamKind::Named { ty, .. } => Some(unsigned_int_name(ty)),
+                            _ => None,
+                        })
+                        .collect();
+                    t.unsigned_params.insert(f.name.name.clone(), flags);
                 }
                 ItemKind::Extern(blk) => {
                     // A `bind` block declares ordinary signatures (§7.2): its

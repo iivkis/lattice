@@ -143,6 +143,51 @@ enum Ctx {
     Closure,
 }
 
+/// Value of an unsuffixed integer constant expression built from literals with
+/// unary `-` and binary `+ - *`. `None` for anything else, for suffixed
+/// literals, or when the arithmetic leaves `i128`.
+fn const_int(e: &Expr) -> Option<i128> {
+    match &e.kind {
+        ExprKind::Lit(Lit::Int {
+            value,
+            suffix: None,
+        }) => Some(*value),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => const_int(expr)?.checked_neg(),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (a, b) = (const_int(lhs)?, const_int(rhs)?);
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `E2001/NEGATIVE_UNSIGNED` (D-44): a negative constant where an unsigned
+/// integer is required (annotated `let`, unsigned return, unsigned argument).
+fn negative_unsigned(span: Span, ty: &Type) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Type,
+        span,
+        format!(
+            "negative constant cannot be a `{}` (unsigned) value",
+            head_name(ty)
+        ),
+    )
+    .with_subcode("NEGATIVE_UNSIGNED")
+}
+
+/// `true` for the unsigned integer types (`u8`..`u64`, C unsigned aliases).
+fn is_unsigned_int(ty: &Type) -> bool {
+    crate::types::unsigned_int_name(ty)
+}
+
 fn scalar_of(ty: &Type) -> PrimTy {
     let head = head_name(ty);
     match head.as_str() {
@@ -1099,6 +1144,17 @@ impl<'a> Lowerer<'a> {
                 )),
             }
         }
+        // D-44: a negative constant tail for an unsigned result is rejected.
+        if let Some(tail) = &decl.body.tail {
+            if let Some(ret) = self.rets.first().cloned() {
+                if self.rets.len() == 1
+                    && is_unsigned_int(&ret)
+                    && matches!(const_int(tail), Some(v) if v < 0)
+                {
+                    self.diags.push(negative_unsigned(tail.span, &ret));
+                }
+            }
+        }
         let body_result = self.lower_block(&decl.body);
         match body_result {
             Ok(v) => {
@@ -1362,6 +1418,11 @@ impl<'a> Lowerer<'a> {
                 by,
                 span,
             } => {
+                if let Some(t) = ty {
+                    if is_unsigned_int(t) && matches!(const_int(value), Some(v) if v < 0) {
+                        return Err(negative_unsigned(value.span, t));
+                    }
+                }
                 let v = self.lower_expr(value)?;
                 let ty = ty.clone().or_else(|| {
                     if matches!(v.ty.kind, TypeKind::Unit) {
@@ -1488,7 +1549,12 @@ impl<'a> Lowerer<'a> {
                     self.record_proof(p);
                 }
                 let mut args = Vec::new();
-                for v in values {
+                for (i, v) in values.iter().enumerate() {
+                    if let Some(ret) = self.rets.get(i).cloned() {
+                        if is_unsigned_int(&ret) && matches!(const_int(v), Some(x) if x < 0) {
+                            return Err(negative_unsigned(v.span, &ret));
+                        }
+                    }
                     let t = self.lower_expr(v)?;
                     args.push(self.materialise(&t));
                 }
@@ -1947,6 +2013,14 @@ impl<'a> Lowerer<'a> {
                     ty: Type::new(TypeKind::Tuple(tys), e.span),
                     label,
                 })
+            }
+            // D-44: an unsuffixed integer constant expression whose value is
+            // negative is an `i64` constant. Unsuffixed literals default to
+            // `u64`, so `-1` would otherwise be a checked `u64` negation and trap.
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } if matches!(const_int(e), Some(v) if v < 0) =>
+            {
+                let v = const_int(e).unwrap_or(0);
+                Ok(Typed::lit(LitVal::Int(v), path_type("i64", e.span)))
             }
             ExprKind::Unary { op, expr } => self.lower_unary(op, expr, e.span),
             ExprKind::Binary { op, lhs, rhs } => self.lower_binary(op, lhs, rhs, e.span),
@@ -3054,6 +3128,23 @@ impl<'a> Lowerer<'a> {
                         payload.push(self.materialise(&t));
                     }
                     return Ok(self.construct_variant(&en, &vn, payload, label, span));
+                }
+            }
+        }
+        // D-44: a negative constant cannot be passed for an unsigned parameter.
+        if self.lookup(&name).is_none() {
+            if let Some(flags) = self.table.unsigned_params.get(&name) {
+                for (i, a) in args.iter().enumerate() {
+                    if flags.get(i) == Some(&true) && matches!(const_int(a), Some(v) if v < 0) {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            a.span,
+                            format!(
+                                "negative constant passed for an unsigned parameter of `{name}`"
+                            ),
+                        )
+                        .with_subcode("NEGATIVE_UNSIGNED"));
+                    }
                 }
             }
         }
