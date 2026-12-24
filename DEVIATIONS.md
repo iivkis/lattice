@@ -676,10 +676,15 @@ ret i64 %v1
 1. **`lat mod` (§1.3, 14 подкоманд, MVS, pseudo-версии, fetch, vendor)** —
    отсутствует; команда отвечает exit 3. Коды `E8005`/`E8006`/`E1006/PACKAGE` в
    `NAMES_ONLY`. Suite 33 не написан.
-2. **`verify-bundle`, `replay`, `hash`, `conformance --op-matrix all`, `mcp`,
-   `lsp`** — не реализованы (exit 3). API для них уже есть в крейтах
-   (`lattice_vm::container`, `lattice_runtime::replay`, `lattice_lir::LirProgram::hash`,
+2. **`verify-bundle`, `replay`, `conformance --op-matrix all`, `mcp`, `lsp`** —
+   не реализованы (exit 3). API для них уже есть в крейтах
+   (`lattice_vm::container`, `lattice_runtime::replay`,
    `lattice_tool::mask`, `lattice_llvm::toolchain`) — следующий шаг.
+   `lat hash` реализован: `<file>` печатает `name #H` по функциям
+   (`CoreFn.hash` = `canonical_fn`, §2.4), `--domain constants` печатает
+   `docs/constants.md`-формат, `--regression <prev>` выходит с 1 при
+   `HASH_REGRESSION`/`HASH_NEW`/`HASH_REMOVED`. Интерпретация «#H по элементу»
+   — per-function; §2.4 задаёт `canonical_hash(item)` без явного формата вывода.
 3. **`mod foo;` (§3.3)** — внешние модули не загружаются (D-06 сохраняется):
    `E1002/MODULE_FILE`. Тест `suite31::the_multi_file_half_is_blocked_loudly`
    фиксирует это поведение явно.

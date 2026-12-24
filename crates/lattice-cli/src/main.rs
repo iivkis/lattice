@@ -71,13 +71,14 @@ fn run(argv: &[String]) -> i32 {
         "doc" => cmd_doc(&args),
         "format" => cmd_format(&args),
         "audit-repo" => cmd_audit(&args),
+        "hash" => cmd_hash(&args),
         "version" | "--version" => {
             println!("lat {}", env!("CARGO_PKG_VERSION"));
             Ok(OK)
         }
         // §15.2 commands whose implementation has not landed yet. They are
         // named explicitly (exit 3 = unavailable) rather than treated as typos.
-        "mod" | "replay" | "verify-bundle" | "conformance" | "hash" | "mcp" | "lsp" | "init" => {
+        "mod" | "replay" | "verify-bundle" | "conformance" | "mcp" | "lsp" | "init" => {
             Err(format!(
                 "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
                 args.command
@@ -791,6 +792,76 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
 }
 
 /// `lat audit-repo` — the Iron Gate audit of the repository itself (§16 suite 30).
+/// `lat hash <file>` / `lat hash --domain constants` / `lat hash <file> --regression <prev>`
+/// (§2.4, §15.2). Prints the canonical content address of every function, one
+/// `name #hex` per line, sorted by name. `--regression` compares against a
+/// previous output and exits 1 on any changed, added or removed item.
+fn cmd_hash(args: &Args) -> Result<i32, String> {
+    if let Some(dom) = args.value("domain") {
+        if dom != "constants" {
+            return Err(usage_error(&format!(
+                "`hash --domain` takes `constants`, got `{dom}`"
+            )));
+        }
+        for (name, value) in lattice_tool::audit::constants_table() {
+            println!("{name} = {value}");
+        }
+        return Ok(OK);
+    }
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, false, args.flag("first")));
+    }
+    let current: std::collections::BTreeMap<String, String> = a
+        .core
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.hash.hex.clone()))
+        .collect();
+    let Some(prev) = args.value("regression") else {
+        for (name, hex) in &current {
+            println!("{name} #{hex}");
+        }
+        return Ok(OK);
+    };
+    let text = std::fs::read_to_string(prev)
+        .map_err(|e| format!("lat hash: cannot read `{prev}`: {e}"))?;
+    let mut want = std::collections::BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut it = line.split_whitespace();
+        match (it.next(), it.next()) {
+            (Some(name), Some(h)) => {
+                want.insert(name.to_string(), h.trim_start_matches('#').to_string());
+            }
+            _ => return Err(format!("lat hash: malformed line in `{prev}`: `{line}`")),
+        }
+    }
+    let mut changed = 0usize;
+    for (name, hex) in &current {
+        match want.get(name) {
+            Some(w) if w == hex => {}
+            Some(w) => {
+                println!("HASH_REGRESSION {name} #{w} -> #{hex}");
+                changed += 1;
+            }
+            None => {
+                println!("HASH_NEW {name} #{hex}");
+                changed += 1;
+            }
+        }
+    }
+    for name in want.keys().filter(|n| !current.contains_key(*n)) {
+        println!("HASH_REMOVED {name}");
+        changed += 1;
+    }
+    if changed == 0 {
+        println!("hashes stable: {} items", current.len());
+        Ok(OK)
+    } else {
+        Ok(REJECTED)
+    }
+}
+
 fn cmd_audit(args: &Args) -> Result<i32, String> {
     let root = match args.value("root") {
         Some(r) => std::path::PathBuf::from(r),

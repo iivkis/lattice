@@ -75,7 +75,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("replay", Cmd::Absent),
     ("format", Cmd::Partial),
     ("view", Cmd::Present),
-    ("hash", Cmd::Absent),
+    ("hash", Cmd::Present),
 ];
 
 /// The 34 §15.2 command+flag pairs. `--target lbc` is a missing *value* of a
@@ -113,8 +113,8 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("format", "--ssmf", Flag::Absent),
     ("view", "--human", Flag::Present),
     ("view", "--skel", Flag::Present),
-    ("hash", "--domain", Flag::Absent),
-    ("hash", "--regression", Flag::Absent),
+    ("hash", "--domain", Flag::Present),
+    ("hash", "--regression", Flag::Present),
 ];
 
 /// The categories are a **partition**, and the document's totals are the same
@@ -135,14 +135,14 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (2, 6, 7), "command partition");
+    assert_eq!((present, partial, absent), (3, 6, 6), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (14, 1, 19), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (16, 1, 17), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -155,9 +155,9 @@ fn the_categories_are_a_partition() {
 
     // The prose states exactly these numbers.
     for line in [
-        format!("| есть | **{present}** | `check`, `view` |"),
+        format!("| есть | **{present}** | `check`, `view`, `hash` |"),
         format!("| частично | **{partial}** | `run`, `build`, `test`, `audit-repo`, `doc`, `format` |"),
-        format!("| нет | **{absent}** | `init`, `verify-bundle`, `conformance`, `mcp`, `lsp`, `replay`, `hash` |"),
+        format!("| нет | **{absent}** | `init`, `verify-bundle`, `conformance`, `mcp`, `lsp`, `replay` |"),
         format!("**есть {f_present}**, **заглушка {f_stub}** (`test --suite`), **нет {f_absent}**"),
     ] {
         assert!(
@@ -182,7 +182,6 @@ fn absent_commands_are_unavailable() {
         vec!["mcp"],
         vec!["lsp"],
         vec!["replay", p, "/tmp/x.latr"],
-        vec!["hash", p],
         vec!["mod", "tidy"],
     ] {
         let o = lat(&line);
@@ -280,4 +279,29 @@ fn suite_selection_is_positional_not_semantic() {
         text.contains("passed") || text.contains("no #[test]"),
         "{text}"
     );
+}
+
+/// `lat hash` is implemented (§2.4, §15.2): constants, per-item content
+/// addresses, and `--regression` that exits 1 on any changed item.
+#[test]
+fn hash_is_present_and_checks_regressions() {
+    let src = "pub fn add(a: u64, b: u64) -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let p = file("hashed.lat", src);
+    let p = p.to_str().unwrap();
+    let c = lat(&["hash", "--domain", "constants"]);
+    assert_eq!(c.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&c.stdout).contains("FORMAT_VERSION = 3"));
+
+    let h = lat(&["hash", p]);
+    assert_eq!(h.status.code(), Some(0), "{h:?}");
+    let prev = file("hashed.prev", &String::from_utf8_lossy(&h.stdout));
+    let prev = prev.to_str().unwrap();
+    let same = lat(&["hash", p, "--regression", prev]);
+    assert_eq!(same.status.code(), Some(0), "{same:?}");
+
+    let changed_src = src.replace("a + b", "a + a");
+    let other = file("hashed2.lat", &changed_src);
+    let changed = lat(&["hash", other.to_str().unwrap(), "--regression", prev]);
+    assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+    assert!(String::from_utf8_lossy(&changed.stdout).contains("HASH_REGRESSION add"));
 }
