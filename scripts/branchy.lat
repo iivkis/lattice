@@ -1,0 +1,8 @@
+// A branchy function: two regions and a block parameter. The LLVM backend is
+// expected to *reject* this today (`IR_INVALID`, DEVIATIONS D-15), which is what
+// `scripts/native-check.sh` reports rather than hides.
+pub fn pick(x: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if x > 3 { x + 1 } else { x }
+}

@@ -97,18 +97,8 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> String {
         let _ = writeln!(e.out);
     }
     if opts.emit_main {
-        let entry = program
-            .exports
-            .entries
-            .first()
-            .map(|x| x.symbol.clone())
-            .or_else(|| program.functions.first().map(|f| mangle(&f.name)));
-        if let Some(entry) = entry {
-            let _ = writeln!(e.out, "define i32 @main() {{");
-            let _ = writeln!(e.out, "entry:");
-            let _ = writeln!(e.out, "  call void @{}(), !lat.entry !0", entry);
-            let _ = writeln!(e.out, "  ret i32 0");
-            let _ = writeln!(e.out, "}}");
+        if let Some(shim) = main_shim(program, "main") {
+            let _ = write!(e.out, "{shim}");
         }
     }
     e.out
@@ -743,5 +733,105 @@ mod tests {
             emit_module(&p, &EmitOptions::default()),
             emit_module(&p, &EmitOptions::default())
         );
+    }
+    #[test]
+    fn the_main_shim_matches_the_entry_signature_and_defines_its_metadata() {
+        // Regression: the shim used to emit `call void @lat_main()` for every
+        // entry and reference `!0` without defining it, so clang rejected every
+        // `--target llvm` build with "use of undefined metadata '!0'".
+        let p = program(
+            vec![LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty())],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        let opts = EmitOptions {
+            emit_main: true,
+            ..EmitOptions::default()
+        };
+        let ir = emit_module(&p, &opts);
+        assert!(
+            ir.contains("%lat.ret = call i64 @lat_main(i64 0)"),
+            "call must use the entry's own return type and arguments:\n{ir}"
+        );
+        assert!(
+            ir.contains("!0 = !{!\"lat.entry: lat_main\"}"),
+            "the metadata node the call attaches must be defined:\n{ir}"
+        );
+        assert!(!ir.contains("call void @lat_main()"), "{ir}");
+    }
+
+    #[test]
+    fn a_void_entry_is_still_called_as_void() {
+        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        p.functions[0].rets.clear();
+        p.functions[0].params.clear();
+        let opts = EmitOptions {
+            emit_main: true,
+            ..EmitOptions::default()
+        };
+        let ir = emit_module(&p, &opts);
+        assert!(ir.contains("call void @lat_main()"), "{ir}");
+        assert!(ir.contains("!0 = !{!\"lat.entry: lat_main\"}"), "{ir}");
+    }
+}
+
+/// The `main` wrapper a native target needs (§11.2).
+///
+/// It must match the entry function's own signature: the first version emitted
+/// `call void @f()` for every entry and attached a `!lat.entry !0` metadata node
+/// it never defined, so clang rejected every native build with "use of undefined
+/// metadata '!0'" — a path no test covered. Arguments are zero values, because a
+/// native `main` has no way to supply them; the entry's result is discarded and
+/// the process exits 0. A program that wants a real exit code takes it up with
+/// the runtime, not with the C ABI.
+fn main_shim(program: &LirProgram, symbol: &str) -> Option<String> {
+    let entry_symbol = program
+        .exports
+        .entries
+        .first()
+        .map(|x| x.symbol.clone())
+        .or_else(|| program.functions.first().map(|f| mangle(&f.name)))?;
+    let f = program
+        .functions
+        .iter()
+        .find(|f| mangle(&f.name) == entry_symbol || f.name == entry_symbol)?;
+    let ret = match f.rets.len() {
+        0 => "void".to_string(),
+        1 => ir_ty(&f.rets[0]),
+        _ => "ptr".to_string(),
+    };
+    let args: Vec<String> = f
+        .params
+        .iter()
+        .map(|(_, t)| format!("{} {}", ir_ty(t), zero_value(t)))
+        .collect();
+    let call = if ret == "void" {
+        format!("call void @{}({})", entry_symbol, args.join(", "))
+    } else {
+        format!(
+            "{} = call {} @{}({})",
+            "%lat.ret",
+            ret,
+            entry_symbol,
+            args.join(", ")
+        )
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "define i32 @{symbol}() {{");
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(out, "  {call}, !lat.entry !0");
+    let _ = writeln!(out, "  ret i32 0");
+    let _ = writeln!(out, "}}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "!0 = !{{!\"lat.entry: {entry_symbol}\"}}");
+    Some(out)
+}
+
+/// The zero value of a type, for an argument the wrapper cannot know.
+fn zero_value(t: &LirTy) -> &'static str {
+    match t {
+        LirTy::Bool | LirTy::Int { .. } => "0",
+        LirTy::Float { .. } => "0.0",
+        _ => "null",
     }
 }

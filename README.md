@@ -33,6 +33,38 @@ Exit codes: `0` clean, `1` the program was rejected (or a test failed), `2` the
 command line itself was wrong. There are no relaxation flags: the profile is
 manifest-declared (§15.2), never a command-line mood.
 
+## Container
+
+The workspace needs only cargo, but the native targets (§11.2) need clang and
+lld, and the VM/LLVM differential (§11.4) needs both. The image pins them:
+
+```bash
+scripts/test-in-container.sh          # podman or docker: fmt + build + test + audit
+scripts/test-in-container.sh image    # the runtime image (`lat` as ENTRYPOINT)
+scripts/test-in-container.sh run run stdlib/std/numeric.lat --entry pow10 --arg 3
+scripts/test-in-container.sh shell    # interactive, the sources mounted at /src
+```
+
+The `test` stage of the `Containerfile` runs the pipeline at image build time, so
+an image that builds has passed the suite. `CONTAINER_RUNTIME=…` overrides the
+runtime, `RUST_IMAGE=…` the base.
+
+What the host toolchain can do — and cannot — is measured, not assumed:
+
+```bash
+scripts/native-check.sh
+# IR compiler                  clang
+# emit IR (single region)      ok
+# compile IR (clang)           ok
+# emit IR (two regions)        rejected (known gap, D-15)
+# native exe (clang)           ok — built and exits 0
+# vm == llvm (clang)           ok (7)
+```
+
+Without a container runtime or a package manager there is still a way to get a
+C/LLVM compiler: `pip install --user ziglang` ships `zig`, whose `zig cc` is a
+clang driver — that is how this sandbox runs the checks above.
+
 ## Layout
 
 | Crate | Role |

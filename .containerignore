@@ -1,0 +1,7 @@
+# Keep the image build to the sources: no build artefacts, no VCS history.
+target/
+.git/
+.gitignore
+.containerignore
+Containerfile
+**/*.rs.bk
