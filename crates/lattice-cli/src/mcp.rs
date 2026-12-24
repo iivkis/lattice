@@ -272,21 +272,15 @@ pub fn handle(line: &str) -> Option<String> {
                 .unwrap_or("");
             match call_tool(name, params.and_then(|p| get(p, "arguments"))) {
                 Ok(payload) => reply(tool_result(payload, false)),
-                Err(msg) => match id.clone() {
-                    Some(i) => Some(rpc_error(i, -32602, &msg).compact()),
-                    None => None,
-                },
+                Err(msg) => id.clone().map(|i| rpc_error(i, -32602, &msg).compact()),
             }
         }
         // Lifecycle notifications and shutdown carry no result to send back.
         "notifications/initialized" | "exit" => None,
         "shutdown" => reply(Json::Null),
-        other => match id {
-            Some(i) => {
-                Some(rpc_error(i, -32601, &format!("method not found: `{other}`")).compact())
-            }
-            None => None,
-        },
+        other => {
+            id.map(|i| rpc_error(i, -32601, &format!("method not found: `{other}`")).compact())
+        }
     }
 }
 

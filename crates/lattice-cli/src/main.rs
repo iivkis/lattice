@@ -388,7 +388,7 @@ fn build_with(
     out: &str,
     args: &Args,
 ) -> Result<i32, String> {
-    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
+    let (lir, _erase) = erase_program(&a.core, &erase_options(a));
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
         strict_fp: args.value("fp-mode") != Some("fast"),

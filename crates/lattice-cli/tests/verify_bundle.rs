@@ -43,7 +43,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn run(path: &PathBuf, extra: &[String]) -> (i32, String) {
+fn run(path: &std::path::Path, extra: &[String]) -> (i32, String) {
     let mut args = vec![
         "verify-bundle".to_string(),
         path.to_string_lossy().to_string(),

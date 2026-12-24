@@ -21,7 +21,7 @@
 //! a constant, a struct field, a const generic) — those have their own entries
 //! and their expected failure is asserted, not hidden.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
@@ -75,8 +75,7 @@ fn llvm_ir(file: &str) -> Result<String, String> {
         .next()
         .unwrap_or(file)
         .trim_end_matches(".lat");
-    let p = PathBuf::from(std::env::temp_dir())
-        .join(format!("lat-d28-{}-{stem}.ll", std::process::id()));
+    let p = std::env::temp_dir().join(format!("lat-d28-{}-{stem}.ll", std::process::id()));
     let o = lat(&[
         "build",
         &corpus(file),

@@ -95,7 +95,7 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
         &ExpandConfig {
             policy: opts.policy,
             preflight: opts.preflight,
-            shape: opts.shape.clone(),
+            shape: opts.shape,
             facts,
             ..ExpandConfig::default()
         },
