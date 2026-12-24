@@ -18,7 +18,8 @@
 
 | §15.2 | Статус | Чего не хватает | Проверка (`lat …`) |
 |---|---|---|---|
-| `init <dir> [--lib\|--bin]` | **нет** | всё: скелет пакета, `lat.toml`, `--lib`/`--bin` | `init /tmp/x` → 2, `unknown command `init`` |
+| `init <dir> [--lib\|--bin]` | **нет** | всё: скелет пакета, `lat.toml`, `--lib`/`--bin` | `init /tmp/x` → 3 (`not implemented in this build`) |
+| `mod <подкоманда>` (14 подкоманд, §1.3) | **нет** | всё: MVS, `lat.lock`, fetch, vendor, `release-check` (сьюта 33) | `mod tidy` → 3 (`not implemented in this build`) |
 | `check <file\|lat.toml> [--triple] [--json] [--first]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьют 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic]` | **частично** | `.latb` как вход, `--fp-mode`, `--trusted-pubkey` | `run f.lat --entry main --caps sql` → 0; `run x.latb` → 1 `E1001/IO`; `run f.lat --fp-mode strict` → 2 |
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **нет** | всё; нет ни `.latb`-подписи, ни проверки сертификата коллаборатора | `verify-bundle x.latb` → 2 |
@@ -34,15 +35,15 @@
 | `view <file> [--human\|--skel]` | **есть** | — (плюс `--ssmf`, который §2.3 и обещает) | `view f.lat --human` → 0; `--skel` → 0; `--ssmf` → 0 |
 | `hash <file>` / `--domain constants` / `--regression <prev>` | **есть** | `#H` по функциям (§2.4), константы, проверка регрессии (exit 1) | `hash --domain bogus` → 2 |
 
-**Команды — это разбиение, а не пересечение категорий.** 15 строк §15.2,
+**Команды — это разбиение, а не пересечение категорий.** 16 команд §15.2,
 каждая ровно в одной категории:
 
 | Категория | Сколько | Какие |
 |---|---|---|
 | есть | **3** | `check`, `view`, `hash` |
 | частично | **7** | `run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |
-| нет | **5** | `init`, `verify-bundle`, `conformance`, `lsp`, `replay` |
-| **сумма** | **15** | = числу строк §15.2 |
+| нет | **6** | `init`, `mod`, `verify-bundle`, `conformance`, `lsp`, `replay` |
+| **сумма** | **16** | = числу команд §15.2 |
 
 «Заглушка» — категория *флага*, а не команды: `test` остаётся «частично», потому
 что внутри него один флаг-заглушка (`--suite N`) и один отсутствующий (`--caps`).

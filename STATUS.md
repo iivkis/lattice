@@ -1,4 +1,53 @@
-# Состояние реализации LATTICE v3.0.1
+# Состояние реализации LATTICE (спека v3.0.6)
+
+## Актуально: v3.0.6 (ветка `arena/e6c2d1f3-lattice`)
+
+Проверяемо командами: `cargo fmt --all -- --check`, `cargo test --workspace
+--all-targets` (с `RUSTFLAGS=-D warnings`), `cargo run -p lattice-cli --bin lat
+-- audit-repo --root .`, `scripts/native-check.sh`. Полный прогон — в CI
+(`.github/workflows/ci.yml`), он зелёный на последнем коммите ветки.
+
+| Что | Сделано | Из | Где проверяется |
+|---|---|---|---|
+| Команды CLI (§15.2) | 3 полностью (`check`, `view`, `hash`), 7 частично (`run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`), 6 нет (`init`, `mod`, `verify-bundle`, `conformance`, `lsp`, `replay`) | 16 | `tests/cli_inventory.rs`, `docs/cli-inventory.md` |
+| Флаги CLI | 18 есть, 1 заглушка (`test --suite`), 15 нет | 34 | `tests/cli_inventory.rs` |
+| Коды диагностик (§15.1) | 43 поднимаются, 14 только names-only (объявлены, но не выдаются) | 57 | `lat audit-repo`, проверка `diagnostic-reachability` |
+| Тесты | 36 тестовых бинарников, ~520 тестовых функций | — | CI, job `test` |
+| Константы формата (§2.4, §1.3.7) | 7 констант, совпадают с `docs/constants.md` | 7 | `lat hash --domain constants`, проверка `domain-constants` |
+| Сьюты §16 | 33 по спеке; полностью не покрыта ни одна, сьюта 33 (`lat mod`) отсутствует | 33 | `tests/` |
+
+Что реализовано в этой версии: таксономия ошибок и константы; `lat.lock` и
+манифест (обязательные `name`/`edition`, `E8004/LOCK_STALE` до компиляции);
+`lat hash` (`#H` по функциям, `--regression`); `lat mcp` (JSON-RPC 2.0 по stdio:
+`CHECK`, `GET_MASK`); аудит `audit-repo` с проверкой констант.
+
+**Что осталось** (детали и обоснования — `DEVIATIONS.md`, запись D-33):
+
+1. `lat mod` (§1.3): 14 подкоманд, MVS, pseudo-версии, fetch, vendor, `release-check`; сьюта 33.
+2. `lat verify-bundle` (§11.4): проверка `.latb` с `--trusted-pubkey`. API есть в `lattice_vm::container`.
+3. `lat replay` (§12.6, `.latr` v3): API есть в `lattice_runtime::replay`.
+4. `lat conformance --op-matrix all` (§11.4): VM-матрица строгого/быстрого режима; дифференциал VM ≡ LLVM требует clang.
+5. `lat lsp` (§13) — не начат.
+6. `lat mcp`: запросы `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` — не реализованы (в `tools/list` не объявлены).
+7. `lat init` (§1.2) — не реализован (код 3).
+8. Флаги, которых нет (15): `init --lib/--bin`, `run --fp-mode/--trusted-pubkey`, `verify-bundle --trusted-pubkey`, `build --emit-header/--sign-key`, `test --caps`, `conformance --op-matrix/--fp-mode`, `audit-repo --std-dir/--runtime-dir`, `replay --entry`, `format --surface/--ssmf`.
+9. Коды диагностик, которые не выдаются (14 names-only), см. `lat audit-repo`.
+10. **Языковые разделы v3.0.6 по коду не сверены**: §3.3 (`while`, `TRAP_OP`, raw-строки, `mod foo;`), §12 (`derive`, `format!`, `scope`, `for-in`, `?`), §14.10a/§14.11/§14.12, Appendix I-1…I-3. Процент по языку неизвестен.
+11. `lat build --target lbc` не принимается (§15.1).
+12. Версия сервера и `lat --version` берутся из крейта (3.0.1), а не из редакции спеки (3.0.6).
+13. Нативная сборка проверена только в CI: локально нет clang, поэтому `scripts/native-check.sh` падает на `emit IR (loop)` (нужен `--target llvm`, который требует clang, `E5005`).
+
+Оценка: по измеримым признакам поверхность v3.0.6 реализована примерно на
+35–50%; точный процент по языку (§3–§14) не посчитан.
+
+---
+
+## Исторический снимок: v3.0.1
+
+Разделы ниже описывают состояние на v3.0.1 (490 тестов, 42/50 кодов, 30 934
+LoC). Они сохранены как история и **не актуализированы**; текущие числа — в
+разделе выше.
+
 
 Этот файл — единственное место, где заявлены гарантии. Он отвечает на два
 вопроса: **что работает** и **на каком основании** это утверждается. Там, где

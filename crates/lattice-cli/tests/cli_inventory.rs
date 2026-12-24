@@ -76,6 +76,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("format", Cmd::Partial),
     ("view", Cmd::Present),
     ("hash", Cmd::Present),
+    ("mod", Cmd::Absent),
 ];
 
 /// The 34 §15.2 command+flag pairs. `--target lbc` is a missing *value* of a
@@ -126,7 +127,7 @@ const FLAGS: &[(&str, &str, Flag)] = &[
 #[test]
 fn the_categories_are_a_partition() {
     let cmds = COMMANDS.len();
-    assert_eq!(cmds, 15, "§15.2 has 15 command lines");
+    assert_eq!(cmds, 16, "§15.2 has 16 commands");
     let mut names: Vec<&str> = COMMANDS.iter().map(|(n, _)| *n).collect();
     names.sort_unstable();
     names.dedup();
@@ -135,7 +136,7 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (3, 7, 5), "command partition");
+    assert_eq!((present, partial, absent), (3, 7, 6), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
@@ -157,7 +158,7 @@ fn the_categories_are_a_partition() {
     for line in [
         format!("| есть | **{present}** | `check`, `view`, `hash` |"),
         format!("| частично | **{partial}** | `run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |"),
-        format!("| нет | **{absent}** | `init`, `verify-bundle`, `conformance`, `lsp`, `replay` |"),
+        format!("| нет | **{absent}** | `init`, `mod`, `verify-bundle`, `conformance`, `lsp`, `replay` |"),
         format!("**есть {f_present}**, **заглушка {f_stub}** (`test --suite`), **нет {f_absent}**"),
     ] {
         assert!(
