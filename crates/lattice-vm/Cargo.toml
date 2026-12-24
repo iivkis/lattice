@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lattice-ast.workspace = true
+lattice-lir.workspace = true
+lattice-core.workspace = true
+lattice-exec.workspace = true
+lattice-runtime.workspace = true
+
+[dev-dependencies]
+lattice-parser.workspace = true
 
 [lib]
 doctest = false

@@ -1,0 +1,346 @@
+//! The LIR datatypes: an SSA region graph like Core, minus everything erased.
+
+use lattice_ast::core::{Decay, LitVal, RegionId};
+use lattice_ast::Hash;
+
+/// A LIR value: Core's `ValueId` renumbered after erasure.
+pub type LirValue = u32;
+
+/// The types that survive erasure.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LirTy {
+    Unit,
+    Bool,
+    /// Machine integer; `bits ∈ {8,16,32,64,128}`.
+    Int {
+        bits: u8,
+        signed: bool,
+    },
+    /// IEEE-754 binary format.
+    Float {
+        bits: u8,
+    },
+    /// Pointer to a LIR type (opaque pointee is `Box<LirTy>`).
+    Ptr {
+        to: Box<LirTy>,
+        mutable: bool,
+    },
+    /// `Arr[T, n]` — length is part of the type, as in Core.
+    Arr {
+        elem: Box<LirTy>,
+        len: u32,
+    },
+    /// A `#[repr("C")]` aggregate with a computed layout.
+    Struct {
+        name: String,
+        size: u32,
+        align: u32,
+    },
+    /// A first-class function value (closure or fn pointer).
+    Fn {
+        sig: u32,
+    },
+    /// Nothing to store: this value was erased and must not appear in LIR.
+    Erased,
+}
+
+impl LirTy {
+    pub fn int(bits: u8, signed: bool) -> LirTy {
+        LirTy::Int { bits, signed }
+    }
+    pub fn u64() -> LirTy {
+        LirTy::Int {
+            bits: 64,
+            signed: false,
+        }
+    }
+    pub fn bool() -> LirTy {
+        LirTy::Bool
+    }
+    pub fn is_erased(&self) -> bool {
+        matches!(self, LirTy::Erased)
+    }
+    /// The size in bytes when the type is stored (`None` for erased types).
+    pub fn size(&self) -> Option<u32> {
+        Some(match self {
+            LirTy::Unit => 0,
+            LirTy::Bool => 1,
+            LirTy::Int { bits, .. } => (*bits as u32) / 8,
+            LirTy::Float { bits } => (*bits as u32) / 8,
+            LirTy::Ptr { .. } => 8,
+            LirTy::Arr { elem, len } => elem.size()? * *len,
+            LirTy::Struct { size, .. } => *size,
+            LirTy::Fn { .. } => 8,
+            LirTy::Erased => return None,
+        })
+    }
+    pub fn align(&self) -> Option<u32> {
+        Some(match self {
+            LirTy::Unit => 1,
+            LirTy::Bool => 1,
+            LirTy::Int { bits, .. } => std::cmp::max(1, (*bits as u32) / 8),
+            LirTy::Float { bits } => (*bits as u32) / 8,
+            LirTy::Ptr { .. } | LirTy::Fn { .. } => 8,
+            LirTy::Arr { elem, .. } => elem.align()?,
+            LirTy::Struct { align, .. } => *align,
+            LirTy::Erased => return None,
+        })
+    }
+    /// The C spelling used in generated trampolines and export tables.
+    pub fn c_name(&self) -> String {
+        match self {
+            LirTy::Unit => "void".into(),
+            LirTy::Bool => "bool".into(),
+            LirTy::Int {
+                bits: 64,
+                signed: false,
+            } => "uint64_t".into(),
+            LirTy::Int {
+                bits: 128,
+                signed: false,
+            } => "__uint128_t".into(),
+            LirTy::Int { bits, signed: true } => match bits {
+                8 => "int8_t".into(),
+                16 => "int16_t".into(),
+                32 => "int32_t".into(),
+                _ => "int64_t".into(),
+            },
+            LirTy::Int {
+                bits,
+                signed: false,
+            } => match bits {
+                16 => "uint16_t".into(),
+                32 => "uint32_t".into(),
+                64 => "uint64_t".into(),
+                _ => "uint8_t".into(),
+            },
+            LirTy::Float { bits: 32 } => "float".into(),
+            LirTy::Float { .. } => "double".into(),
+            LirTy::Ptr { to, .. } => format!("{}*", to.c_name()),
+            LirTy::Arr { elem, .. } => format!("{}*", elem.c_name()),
+            LirTy::Struct { name, .. } => name.clone(),
+            LirTy::Fn { .. } => "void*".into(),
+            LirTy::Erased => "void".into(),
+        }
+    }
+}
+
+/// The arithmetic and memory operations LIR keeps.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LirInstr {
+    /// A literal, or a reference to another value (erasure's `copy`).
+    Const(LitVal, LirTy),
+    Copy(LirValue),
+    /// `a op b`, where the payload names the Core opcode that generated it.
+    Bin {
+        op: String,
+        lhs: LirValue,
+        rhs: LirValue,
+        ty: LirTy,
+    },
+    Un {
+        op: String,
+        operand: LirValue,
+        ty: LirTy,
+    },
+    /// `itof`/`ftoi`/`trunc`/`bitcast`: the target type is explicit.
+    Cast {
+        from: LirTy,
+        to: LirTy,
+        value: LirValue,
+    },
+    /// Stack slot: `Arr ≤ 4096 B`, 64-byte aligned (§11.1).
+    Alloca {
+        ty: LirTy,
+        align: u32,
+    },
+    /// Heap block of `count` elements, 64-byte aligned.
+    Alloc {
+        ty: LirTy,
+        count: u32,
+    },
+    Free(LirValue),
+    /// `*p[i]` with an explicit element type.
+    Load {
+        ptr: LirValue,
+        index: LirValue,
+        ty: LirTy,
+    },
+    Store {
+        ptr: LirValue,
+        index: LirValue,
+        value: LirValue,
+        ty: LirTy,
+    },
+    Len(LirValue),
+    /// Aggregate construction from `nargs` values.
+    Construct {
+        ty: LirTy,
+        variant: Option<String>,
+        nargs: u32,
+        args: Vec<LirValue>,
+    },
+    Field {
+        base: LirValue,
+        index: u32,
+        ty: LirTy,
+    },
+    /// Direct call by canonical hash, a runtime builtin, or a bind symbol.
+    Call {
+        target: String,
+        args: Vec<LirValue>,
+    },
+    /// `ExplicitZeroize`: overwrite a `Secret` temporary before it dies.
+    Zeroize(LirValue),
+    /// A call into the runtime recorder (binds, channels, atomics).
+    Runtime {
+        primitive: String,
+        args: Vec<LirValue>,
+    },
+    /// Fold bookkeeping that survived erasure (decay and state width matter).
+    FoldBegin {
+        decay: Decay,
+        state_slots: u32,
+    },
+    FoldNext {
+        state_slots: u32,
+    },
+    /// `par` lane join: the executor runs lanes, LIR only observes the join.
+    ParJoin {
+        lanes: u32,
+    },
+}
+
+impl LirInstr {
+    /// The Core opcode family this instruction came from, for the opcode matrix.
+    pub fn family(&self) -> &'static str {
+        match self {
+            LirInstr::Const(..) | LirInstr::Copy(_) => "move",
+            LirInstr::Bin { .. } | LirInstr::Un { .. } => "arith",
+            LirInstr::Cast { .. } => "cast",
+            LirInstr::Alloca { .. } | LirInstr::Alloc { .. } | LirInstr::Free(_) => "alloc",
+            LirInstr::Load { .. } | LirInstr::Store { .. } => "mem",
+            LirInstr::Len(_) => "len",
+            LirInstr::Construct { .. } | LirInstr::Field { .. } => "aggregate",
+            LirInstr::Call { .. } => "call",
+            LirInstr::Zeroize(_) => "zeroize",
+            LirInstr::Runtime { .. } => "runtime",
+            LirInstr::FoldBegin { .. } | LirInstr::FoldNext { .. } => "fold",
+            LirInstr::ParJoin { .. } => "join",
+        }
+    }
+}
+
+/// LIR terminators: `Suspend` survives only inside a `poll` function's state.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LirTerm {
+    Br {
+        cond: LirValue,
+        then_args: Vec<LirValue>,
+        then_region: RegionId,
+        else_args: Vec<LirValue>,
+        else_region: RegionId,
+    },
+    Jmp {
+        target: RegionId,
+        args: Vec<LirValue>,
+    },
+    Ret(Vec<LirValue>),
+    /// Return a suspended future's state id (§11.1 async lowering).
+    PollPending(u32),
+    Unreachable,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LirRegion {
+    pub id: RegionId,
+    pub label: String,
+    pub params: Vec<(LirValue, LirTy)>,
+    pub instrs: Vec<LirInstr>,
+    /// The SSA value each instruction defines, index-aligned with `instrs`.
+    pub results: Vec<Option<LirValue>>,
+    pub term: LirTerm,
+}
+
+impl LirRegion {
+    pub fn result_of(&self, i: usize) -> Option<LirValue> {
+        self.results.get(i).copied().flatten()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LirFn {
+    pub name: String,
+    /// Hash of the Core function this was erased from.
+    pub core_hash: Hash,
+    /// Hash of this LIR function (`erase(core)` content address, §11.4).
+    pub hash: Hash,
+    pub params: Vec<(LirValue, LirTy)>,
+    pub rets: Vec<LirTy>,
+    pub entry: RegionId,
+    pub regions: Vec<LirRegion>,
+    /// True when this function is a generated `poll` for an async fn.
+    pub is_poll: bool,
+    /// Byte offsets of the live-across-await locals in the future state struct.
+    pub state_slots: Vec<(String, u32, LirTy)>,
+    /// Symbols this function calls, for the export/link table.
+    pub calls: Vec<String>,
+}
+
+impl LirFn {
+    pub fn region(&self, id: RegionId) -> Option<&LirRegion> {
+        self.regions.iter().find(|r| r.id == id)
+    }
+    /// A stable textual form used for `erase(core) == lir` comparison (§11.4).
+    pub fn canonical(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!("fn {}(", self.name));
+        for (v, t) in &self.params {
+            s.push_str(&format!("%{v}:{};", t.c_name()));
+        }
+        s.push_str(")->(");
+        for t in &self.rets {
+            s.push_str(&format!("{};", t.c_name()));
+        }
+        s.push_str(")\n");
+        let mut regions = self.regions.clone();
+        regions.sort_by_key(|r| r.id);
+        for r in &regions {
+            s.push_str(&format!("R{}:\n", r.id));
+            for (v, t) in &r.params {
+                s.push_str(&format!("  param %{v}:{}\n", t.c_name()));
+            }
+            for (i, ins) in r.instrs.iter().enumerate() {
+                s.push_str(&format!("  {:?} => {:?}\n", ins, r.result_of(i)));
+            }
+            s.push_str(&format!("  {:?}\n", r.term));
+        }
+        s
+    }
+    /// Content address of the erased function.
+    pub fn compute_hash(&mut self) -> Hash {
+        self.hash =
+            lattice_ast::hash::domain_hash(lattice_ast::DOMAIN_CANON, self.canonical().as_bytes());
+        self.hash.clone()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LirProgram {
+    pub functions: Vec<LirFn>,
+    pub exports: crate::exports::ExportTable,
+}
+
+impl LirProgram {
+    pub fn find(&self, hash: &str) -> Option<&LirFn> {
+        self.functions.iter().find(|f| f.hash.hex == hash)
+    }
+    pub fn by_name(&self, name: &str) -> Option<&LirFn> {
+        self.functions.iter().find(|f| f.name == name)
+    }
+    pub fn hash(&self) -> Hash {
+        let mut strs: Vec<String> = self.functions.iter().map(|f| f.hash.hex.clone()).collect();
+        strs.sort();
+        lattice_ast::hash::domain_hash(lattice_ast::DOMAIN_CANON, strs.join("|").as_bytes())
+    }
+}

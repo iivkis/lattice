@@ -1,0 +1,1200 @@
+//! The LIR interpreter (SPEC §11.1).
+//!
+//! Values live in SSA slots, aggregates are copied by value, and every allocation
+//! comes out of a 64-byte-aligned arena so a `Load`/`Store` can never be
+//! misaligned. Nothing here panics on a malformed program: a bad opcode, a missing
+//! value, a double free or an exhausted budget all become a [`Trap`], which the
+//! caller turns into a diagnostic.
+
+use crate::value::{canonicalize_nan, Value};
+use crate::ARENA_ALIGN;
+use lattice_ast::core::{CmpPred, LitVal};
+use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::Span;
+use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use std::collections::BTreeMap;
+
+/// What stopped execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trap {
+    /// A value that no instruction defined.
+    UnboundValue(LirValue),
+    /// `*p` where `p` is not a live allocation.
+    BadPointer(u32),
+    /// A read past the end of an allocation.
+    OutOfBounds { offset: usize, len: usize },
+    /// A free of an already-freed or never-allocated block.
+    BadFree(u32),
+    /// The arena is exhausted.
+    ArenaFull { wanted: usize },
+    /// Integer division or remainder by zero.
+    DivisionByZero,
+    /// An opcode the VM does not implement.
+    Unsupported(String),
+    /// A call to a function that is not in the program.
+    NoSuchFunction(String),
+    /// Recursion deeper than the frame limit.
+    CallDepth,
+    /// The step budget ran out.
+    Budget,
+    /// Reading an uninitialised value, or a value that was zeroised.
+    Poison,
+    /// The runtime primitive failed.
+    Runtime(String),
+    /// A capability the verified mask does not contain.
+    CapDenied(String),
+}
+
+impl Trap {
+    pub fn diagnostic(&self) -> Diagnostic {
+        let (code, msg) = match self {
+            Trap::UnboundValue(v) => (ErrorCode::Backend, format!("LIR value %{v} is undefined")),
+            Trap::BadPointer(p) => (ErrorCode::Backend, format!("pointer {p} is not live")),
+            Trap::OutOfBounds { offset, len } => (
+                ErrorCode::Bounds,
+                format!("access at {offset} is outside a {len}-byte block"),
+            ),
+            Trap::BadFree(p) => (ErrorCode::Backend, format!("free of non-live block {p}")),
+            Trap::ArenaFull { wanted } => (
+                ErrorCode::Backend,
+                format!("arena exhausted at {wanted} bytes"),
+            ),
+            Trap::DivisionByZero => (ErrorCode::Backend, "division by zero".to_string()),
+            Trap::Unsupported(op) => (ErrorCode::Backend, format!("unsupported LIR op `{op}`")),
+            Trap::NoSuchFunction(f) => (ErrorCode::Backend, format!("no such function `{f}`")),
+            Trap::CallDepth => (
+                ErrorCode::Termination,
+                "call depth limit exceeded".to_string(),
+            ),
+            Trap::Budget => (ErrorCode::Termination, "step budget exhausted".to_string()),
+            Trap::Poison => (
+                ErrorCode::Backend,
+                "read of an uninitialised value".to_string(),
+            ),
+            Trap::Runtime(m) => (ErrorCode::Concurrency, m.clone()),
+            Trap::CapDenied(c) => (
+                ErrorCode::RuntimeCap,
+                format!("capability `{c}` is not in the verified mask"),
+            ),
+        };
+        Diagnostic::new(code, Span::dummy(), msg).with_subcode("VM")
+    }
+}
+
+/// The arena: bump allocation, 64-byte aligned, with liveness tracking so a double
+/// free or a use-after-free is a trap rather than undefined behaviour.
+pub struct Arena {
+    data: Vec<u8>,
+    blocks: BTreeMap<u32, Block>,
+    limit: usize,
+    bump: usize,
+}
+
+struct Block {
+    len: usize,
+    live: bool,
+}
+
+impl Arena {
+    pub fn new(limit: usize) -> Arena {
+        Arena {
+            data: vec![0; limit.min(1 << 20)],
+            blocks: BTreeMap::new(),
+            limit,
+            bump: 0,
+        }
+    }
+
+    pub fn allocated(&self) -> usize {
+        self.bump
+    }
+
+    pub fn live_blocks(&self) -> usize {
+        self.blocks.values().filter(|b| b.live).count()
+    }
+
+    /// Allocate `len` bytes, 64-byte aligned. The offset is the pointer value.
+    pub fn alloc(&mut self, len: usize) -> Result<u32, Trap> {
+        let start = (self.bump + ARENA_ALIGN - 1) / ARENA_ALIGN * ARENA_ALIGN;
+        let end = start.saturating_add(len.max(1));
+        if end > self.limit {
+            return Err(Trap::ArenaFull { wanted: end });
+        }
+        if end > self.data.len() {
+            self.data.resize(end, 0);
+        }
+        // Fresh memory is zeroed, so a read of unwritten bytes is deterministic.
+        for b in &mut self.data[start..end] {
+            *b = 0;
+        }
+        self.bump = end;
+        self.blocks.insert(
+            start as u32,
+            Block {
+                len: len.max(1),
+                live: true,
+            },
+        );
+        Ok(start as u32)
+    }
+
+    pub fn free(&mut self, ptr: u32) -> Result<(), Trap> {
+        match self.blocks.get_mut(&ptr) {
+            Some(b) if b.live => {
+                b.live = false;
+                Ok(())
+            }
+            Some(_) => Err(Trap::BadFree(ptr)),
+            None => Err(Trap::BadFree(ptr)),
+        }
+    }
+
+    fn block(&self, ptr: u32) -> Result<&Block, Trap> {
+        match self.blocks.get(&ptr) {
+            Some(b) if b.live => Ok(b),
+            _ => Err(Trap::BadPointer(ptr)),
+        }
+    }
+
+    pub fn len_at(&self, ptr: u32) -> Result<usize, Trap> {
+        Ok(self.block(ptr)?.len)
+    }
+
+    pub fn read(&self, ptr: u32, offset: usize, len: usize) -> Result<&[u8], Trap> {
+        let b = self.block(ptr)?;
+        if offset + len > b.len {
+            return Err(Trap::OutOfBounds { offset, len: b.len });
+        }
+        let start = ptr as usize + offset;
+        Ok(&self.data[start..start + len])
+    }
+
+    pub fn write(&mut self, ptr: u32, offset: usize, bytes: &[u8]) -> Result<(), Trap> {
+        let blen = self.block(ptr)?.len;
+        if offset + bytes.len() > blen {
+            return Err(Trap::OutOfBounds { offset, len: blen });
+        }
+        let start = ptr as usize + offset;
+        self.data[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    /// `ExplicitZeroize`: overwrite the whole block with zeros.
+    pub fn zeroize(&mut self, ptr: u32) -> Result<(), Trap> {
+        let len = self.block(ptr)?.len;
+        let start = ptr as usize;
+        for b in &mut self.data[start..start + len] {
+            *b = 0;
+        }
+        Ok(())
+    }
+}
+
+/// The runtime primitives the VM dispatches to (`lattice-runtime` owns the real
+/// ones; the VM only needs the shape).
+pub trait RuntimeHook {
+    fn call(&mut self, primitive: &str, args: &[Value]) -> Result<Value, Trap>;
+}
+
+/// A runtime that refuses every primitive: the honest default.
+pub struct NoRuntime;
+
+impl RuntimeHook for NoRuntime {
+    fn call(&mut self, primitive: &str, _args: &[Value]) -> Result<Value, Trap> {
+        Err(Trap::Runtime(format!(
+            "{primitive} requires the runtime, which is not attached"
+        )))
+    }
+}
+
+/// A runtime that accepts every primitive and records it. Used by the conformance
+/// harness and by replay tests.
+#[derive(Default)]
+pub struct RecordingRuntime {
+    pub calls: Vec<String>,
+}
+
+impl RuntimeHook for RecordingRuntime {
+    fn call(&mut self, primitive: &str, _args: &[Value]) -> Result<Value, Trap> {
+        self.calls.push(primitive.to_string());
+        Ok(match primitive {
+            p if p.starts_with("chan.") || p.starts_with("mutex.") => Value::Unit,
+            p if p.starts_with("task.") => Value::Int(0),
+            _ => Value::Unit,
+        })
+    }
+}
+
+/// What a run produced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunOutcome {
+    pub rets: Vec<Value>,
+    pub steps: u64,
+    pub zeroized: usize,
+    /// True when the function suspended instead of returning (async `$poll`).
+    pub pending: Option<u32>,
+}
+
+/// The interpreter.
+pub struct Machine<'p> {
+    program: &'p LirProgram,
+    pub arena: Arena,
+    budget: u64,
+    steps: u64,
+    depth: usize,
+    runtime: Box<dyn RuntimeHook>,
+    caps: Vec<String>,
+}
+
+const MAX_DEPTH: usize = 256;
+
+impl<'p> Machine<'p> {
+    pub fn new(program: &'p LirProgram) -> Machine<'p> {
+        Machine {
+            program,
+            arena: Arena::new(crate::ARENA_BYTES),
+            budget: 10_000_000,
+            steps: 0,
+            depth: 0,
+            runtime: Box::new(NoRuntime),
+            caps: Vec::new(),
+        }
+    }
+
+    pub fn with_runtime(mut self, runtime: Box<dyn RuntimeHook>) -> Machine<'p> {
+        self.runtime = runtime;
+        self
+    }
+
+    pub fn with_budget(mut self, budget: u64) -> Machine<'p> {
+        self.budget = budget;
+        self
+    }
+
+    pub fn with_caps(mut self, caps: Vec<String>) -> Machine<'p> {
+        self.caps = caps;
+        self
+    }
+
+    /// Run `entry` with the given arguments.
+    pub fn run(&mut self, entry: &str, args: Vec<Value>) -> Result<RunOutcome, Diagnostic> {
+        // Copying the program reference out of `self` keeps the borrow of `*program`
+        // (lifetime `'p`) separate from the `&mut self` the interpreter needs.
+        let program = self.program;
+        let f = program
+            .by_name(entry)
+            .ok_or_else(|| Trap::NoSuchFunction(entry.to_string()).diagnostic())?;
+        self.call(f, args).map_err(|t| t.diagnostic())
+    }
+
+    fn call(&mut self, f: &'p LirFn, args: Vec<Value>) -> Result<RunOutcome, Trap> {
+        if self.depth >= MAX_DEPTH {
+            return Err(Trap::CallDepth);
+        }
+        self.depth += 1;
+        let mut env: BTreeMap<LirValue, Value> = BTreeMap::new();
+        for (i, (v, _ty)) in f.params.iter().enumerate() {
+            let val = args.get(i).cloned().unwrap_or(Value::Unit);
+            env.insert(*v, val);
+        }
+        let mut region_id = f.entry;
+        let mut zeroized = 0usize;
+        let outcome = loop {
+            let Some(r) = f.region(region_id) else {
+                break Err(Trap::Unsupported(format!("region {region_id} missing")));
+            };
+            let mut failed = None;
+            for (i, ins) in r.instrs.iter().enumerate() {
+                self.steps += 1;
+                if self.steps > self.budget {
+                    failed = Some(Trap::Budget);
+                    break;
+                }
+                let res = self.exec(ins, &mut env);
+                match res {
+                    Ok(Some(v)) => {
+                        if let Some(dst) = r.result_of(i) {
+                            env.insert(dst, v);
+                        }
+                    }
+                    Ok(None) => {
+                        if matches!(ins, LirInstr::Zeroize(_)) {
+                            zeroized += 1;
+                        }
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(e) = failed {
+                break Err(e);
+            }
+            match &r.term {
+                LirTerm::Ret(vs) => {
+                    let mut rets = Vec::new();
+                    for v in vs {
+                        rets.push(self.value(&env, *v)?);
+                    }
+                    break Ok(RunOutcome {
+                        rets,
+                        steps: self.steps,
+                        zeroized,
+                        pending: None,
+                    });
+                }
+                LirTerm::PollPending(state) => {
+                    break Ok(RunOutcome {
+                        rets: Vec::new(),
+                        steps: self.steps,
+                        zeroized,
+                        pending: Some(*state),
+                    })
+                }
+                LirTerm::Jmp { target, args } => {
+                    let vals: Result<Vec<Value>, Trap> =
+                        args.iter().map(|v| self.value(&env, *v)).collect();
+                    let vals = vals?;
+                    let Some(next) = f.region(*target) else {
+                        break Err(Trap::Unsupported(format!("region {target} missing")));
+                    };
+                    let mut next_env = BTreeMap::new();
+                    for (i, (p, _)) in next.params.iter().enumerate() {
+                        next_env.insert(*p, vals.get(i).cloned().unwrap_or(Value::Unit));
+                    }
+                    env = next_env;
+                    region_id = *target;
+                }
+                LirTerm::Br {
+                    cond,
+                    then_args,
+                    then_region,
+                    else_args,
+                    else_region,
+                } => {
+                    let c = self.value(&env, *cond)?;
+                    let take = matches!(c, Value::Bool(true))
+                        || c.as_int().map(|i| i != 0).unwrap_or(false);
+                    let (target, argvals) = if take {
+                        (*then_region, then_args)
+                    } else {
+                        (*else_region, else_args)
+                    };
+                    let vals: Result<Vec<Value>, Trap> =
+                        argvals.iter().map(|v| self.value(&env, *v)).collect();
+                    let vals = vals?;
+                    let Some(next) = f.region(target) else {
+                        break Err(Trap::Unsupported(format!("region {target} missing")));
+                    };
+                    let mut next_env = BTreeMap::new();
+                    for (i, (p, _)) in next.params.iter().enumerate() {
+                        next_env.insert(*p, vals.get(i).cloned().unwrap_or(Value::Unit));
+                    }
+                    env = next_env;
+                    region_id = target;
+                }
+                LirTerm::Unreachable => break Err(Trap::Unsupported("reached unreachable".into())),
+            }
+        };
+        self.depth -= 1;
+        outcome
+    }
+
+    fn value(&self, env: &BTreeMap<LirValue, Value>, v: LirValue) -> Result<Value, Trap> {
+        match env.get(&v) {
+            Some(Value::Poison) | None => Err(Trap::UnboundValue(v)),
+            Some(x) => Ok(x.clone()),
+        }
+    }
+
+    fn exec(
+        &mut self,
+        ins: &LirInstr,
+        env: &mut BTreeMap<LirValue, Value>,
+    ) -> Result<Option<Value>, Trap> {
+        Ok(match ins {
+            LirInstr::Const(lit, _ty) => Some(lit_value(lit)),
+            LirInstr::Copy(v) => Some(self.value(env, *v)?),
+            LirInstr::Bin { op, lhs, rhs, ty } => {
+                let a = self.value(env, *lhs)?;
+                let b = self.value(env, *rhs)?;
+                Some(bin(op, ty, &a, &b)?)
+            }
+            LirInstr::Un { op, operand, ty } => {
+                let a = self.value(env, *operand)?;
+                Some(un(op, ty, &a)?)
+            }
+            LirInstr::Cast { from, to, value } => {
+                let v = self.value(env, *value)?;
+                Some(cast(from, to, &v)?)
+            }
+            LirInstr::Alloca { ty, .. } | LirInstr::Alloc { ty, count: _ } => {
+                let size = ty.size().unwrap_or(0) as usize;
+                let n = match ins {
+                    LirInstr::Alloc { count, .. } => (*count as usize).max(1),
+                    _ => 1,
+                };
+                Some(Value::Ptr(self.arena.alloc(size.saturating_mul(n).max(1))?))
+            }
+            LirInstr::Free(v) => {
+                let p = self.value(env, *v)?;
+                match p {
+                    Value::Ptr(p) => self.arena.free(p)?,
+                    _ => return Err(Trap::Unsupported("free of a non-pointer".into())),
+                }
+                None
+            }
+            LirInstr::Load { ptr, index, ty } => {
+                let p = self.value(env, *ptr)?;
+                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
+                let Value::Ptr(p) = p else {
+                    return Err(Trap::Unsupported("load through a non-pointer".into()));
+                };
+                let size = ty.size().unwrap_or(8) as usize;
+                let off = i.saturating_mul(size);
+                let bytes = self.arena.read(p, off, size)?;
+                Some(read_scalar(bytes, ty))
+            }
+            LirInstr::Store {
+                ptr,
+                index,
+                value,
+                ty,
+            } => {
+                let p = self.value(env, *ptr)?;
+                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
+                let v = self.value(env, *value)?;
+                let Value::Ptr(p) = p else {
+                    return Err(Trap::Unsupported("store through a non-pointer".into()));
+                };
+                let size = ty.size().unwrap_or(8) as usize;
+                let off = i.saturating_mul(size);
+                let bytes = write_scalar(&v, ty, size);
+                self.arena.write(p, off, &bytes)?;
+                None
+            }
+            LirInstr::Len(v) => {
+                let p = self.value(env, *v)?;
+                match p {
+                    Value::Ptr(p) => Some(Value::Int(self.arena.len_at(p)? as i128)),
+                    _ => Some(Value::Int(0)),
+                }
+            }
+            LirInstr::Construct { nargs, args, .. } => {
+                let mut vals = Vec::with_capacity(*nargs as usize);
+                for a in args.iter().take(*nargs as usize) {
+                    vals.push(self.value(env, *a)?);
+                }
+                Some(Value::Agg(vals))
+            }
+            LirInstr::Field { base, index, ty } => {
+                let b = self.value(env, *base)?;
+                match b {
+                    Value::Agg(vs) => vs
+                        .get(*index as usize)
+                        .cloned()
+                        .ok_or(Trap::Unsupported("field index out of range".into()))
+                        .map(Some)?,
+                    Value::Ptr(p) => {
+                        let size = ty.size().unwrap_or(1) as usize;
+                        let bytes = self.arena.read(p, *index as usize * size, size)?;
+                        Some(read_scalar(bytes, ty))
+                    }
+                    _ => return Err(Trap::Unsupported("field of a non-aggregate".into())),
+                }
+            }
+            LirInstr::Call { target, args } => {
+                if target.starts_with("cap:") {
+                    let cap = &target[4..];
+                    if !self.caps.iter().any(|c| c == cap) {
+                        return Err(Trap::CapDenied(cap.to_string()));
+                    }
+                    return Ok(Some(Value::Unit));
+                }
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.value(env, *a)?);
+                }
+                let program = self.program;
+                let Some(callee) = program.by_name(target) else {
+                    return Err(Trap::NoSuchFunction(target.clone()));
+                };
+                let out = self.call(callee, vals)?;
+                Some(out.rets.first().cloned().unwrap_or(Value::Unit))
+            }
+            LirInstr::Zeroize(v) => {
+                let p = self.value(env, *v)?;
+                if let Value::Ptr(p) = p {
+                    self.arena.zeroize(p)?;
+                }
+                None
+            }
+            LirInstr::Runtime { primitive, args } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.value(env, *a)?);
+                }
+                Some(self.runtime.call(primitive, &vals)?)
+            }
+            LirInstr::FoldBegin { decay, state_slots } => {
+                // The decay is a proof obligation discharged at compile time; the
+                // VM only records that the fold started.
+                let _ = (decay, state_slots);
+                None
+            }
+            LirInstr::FoldNext { state_slots } => {
+                let _ = state_slots;
+                None
+            }
+            LirInstr::ParJoin { lanes } => {
+                // Lanes already ran in the executor; the join is a barrier.
+                let _ = lanes;
+                None
+            }
+        })
+    }
+}
+
+fn lit_value(lit: &LitVal) -> Value {
+    match lit {
+        LitVal::Int(i) => Value::Int(*i),
+        LitVal::Float(f) => Value::float(*f),
+        LitVal::Bool(b) => Value::Bool(*b),
+        LitVal::Str(s) | LitVal::Hash(s) | LitVal::Sym(s) => {
+            Value::Agg(vec![Value::Int(s.len() as i128)])
+        }
+        LitVal::Bytes(b) => Value::Agg(vec![Value::Int(b.len() as i128)]),
+        LitVal::Char(c) => Value::Int(*c as i128),
+        LitVal::Unit => Value::Unit,
+    }
+}
+
+fn bits_of(ty: &LirTy) -> Option<(u8, bool)> {
+    match ty {
+        LirTy::Int { bits, signed } => Some((*bits, *signed)),
+        _ => None,
+    }
+}
+
+/// Truncate/sign-extend an integer to the width of `ty`, and trap a checked
+/// overflow rather than wrapping silently.
+fn fit(i: i128, ty: &LirTy) -> Result<i128, Trap> {
+    let Some((bits, signed)) = bits_of(ty) else {
+        return Ok(i);
+    };
+    if bits >= 128 {
+        return Ok(i);
+    }
+    if signed {
+        let min = -(1i128 << (bits - 1));
+        let max = (1i128 << (bits - 1)) - 1;
+        if i < min || i > max {
+            return Err(Trap::Unsupported(format!("{i} does not fit in i{bits}")));
+        }
+        Ok(i)
+    } else {
+        let max = (1i128 << bits) - 1;
+        if i < 0 || i > max {
+            return Err(Trap::Unsupported(format!("{i} does not fit in u{bits}")));
+        }
+        Ok(i)
+    }
+}
+
+fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
+    if let (Some(x), Some(y)) = (a.as_float(), b.as_float()) {
+        if op.starts_with('f') || ty_is_float(ty) {
+            return fbin(op, x, y);
+        }
+    }
+    let x = a.as_int().unwrap_or(0);
+    let y = b.as_int().unwrap_or(0);
+    if let Some(pred) = op.strip_prefix("cmp:") {
+        let p = match pred {
+            "Eq" => CmpPred::Eq,
+            "Ne" => CmpPred::Ne,
+            "Lt" => CmpPred::Lt,
+            "Le" => CmpPred::Le,
+            "Gt" => CmpPred::Gt,
+            "Ge" => CmpPred::Ge,
+            other => return Err(Trap::Unsupported(format!("cmp:{other}"))),
+        };
+        let r = match p {
+            CmpPred::Eq => x == y,
+            CmpPred::Ne => x != y,
+            CmpPred::Lt => x < y,
+            CmpPred::Le => x <= y,
+            CmpPred::Gt => x > y,
+            CmpPred::Ge => x >= y,
+        };
+        return Ok(Value::Bool(r));
+    }
+    let v = if let Some(kind) = op.strip_prefix("bit:") {
+        match kind {
+            "And" => x & y,
+            "Or" => x | y,
+            "Xor" => x ^ y,
+            "Shl" => {
+                if !(0..128).contains(&y) {
+                    return Err(Trap::Unsupported("shift out of range".into()));
+                }
+                x << y
+            }
+            "Shr" => {
+                if !(0..128).contains(&y) {
+                    return Err(Trap::Unsupported("shift out of range".into()));
+                }
+                x >> y
+            }
+            other => return Err(Trap::Unsupported(format!("bit:{other}"))),
+        }
+    } else if op.starts_with("add") {
+        // `addWrap` wraps at the type width, `addChecked` traps.
+        let wide = x.wrapping_add(y);
+        if op.contains("Wrap") {
+            return Ok(Value::Int(wrap_to(wide, ty)));
+        }
+        wide
+    } else if op.starts_with("sub") {
+        let wide = x.wrapping_sub(y);
+        if op.contains("Wrap") {
+            return Ok(Value::Int(wrap_to(wide, ty)));
+        }
+        wide
+    } else if op.starts_with("mul") {
+        let wide = x.wrapping_mul(y);
+        if op.contains("Wrap") {
+            return Ok(Value::Int(wrap_to(wide, ty)));
+        }
+        wide
+    } else if op == "div" {
+        if y == 0 {
+            return Err(Trap::DivisionByZero);
+        }
+        x / y
+    } else if op == "mod" {
+        if y == 0 {
+            return Err(Trap::DivisionByZero);
+        }
+        x % y
+    } else if op == "min" {
+        x.min(y)
+    } else if op == "max" {
+        x.max(y)
+    } else if op == "mid" {
+        if x <= y {
+            x
+        } else {
+            y
+        }
+    } else {
+        return Err(Trap::Unsupported(op.to_string()));
+    };
+    Ok(Value::Int(fit(v, ty)?))
+}
+
+fn ty_is_float(ty: &LirTy) -> bool {
+    matches!(ty, LirTy::Float { .. })
+}
+
+fn wrap_to(i: i128, ty: &LirTy) -> i128 {
+    match bits_of(ty) {
+        Some((bits, signed)) if bits < 128 => {
+            let mask = (1i128 << bits) - 1;
+            let m = i & mask;
+            if signed && (m >> (bits - 1)) & 1 == 1 {
+                m - (1i128 << bits)
+            } else {
+                m
+            }
+        }
+        _ => i,
+    }
+}
+
+fn fbin(op: &str, x: f64, y: f64) -> Result<Value, Trap> {
+    let v = match op {
+        "fAdd" | "fadd" => x + y,
+        "fSub" | "fsub" => x - y,
+        "fMul" | "fmul" => x * y,
+        "fDiv" | "fdiv" => x / y,
+        "fmin" => x.min(y),
+        "fmax" => x.max(y),
+        "ffloor" => x.floor(),
+        "fceil" => x.ceil(),
+        "ftrunc" => x.trunc(),
+        "ffma" => x.mul_add(y, 0.0),
+        other if other.starts_with("fcmp:") => {
+            let r = match &other[5..] {
+                "Eq" => x == y,
+                "Ne" => x != y,
+                "Lt" => x < y,
+                "Le" => x <= y,
+                "Gt" => x > y,
+                "Ge" => x >= y,
+                p => return Err(Trap::Unsupported(format!("fcmp:{p}"))),
+            };
+            return Ok(Value::Bool(r));
+        }
+        other => return Err(Trap::Unsupported(other.to_string())),
+    };
+    Ok(Value::Float(canonicalize_nan(v.to_bits())))
+}
+
+fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
+    match op {
+        "neg" => match a {
+            Value::Float(_) => {
+                let f = a.as_float().unwrap_or(0.0);
+                Ok(Value::float(-f))
+            }
+            _ => Ok(Value::Int(fit(-a.as_int().unwrap_or(0), ty)?)),
+        },
+        "not" => match a {
+            Value::Bool(b) => Ok(Value::Bool(!b)),
+            _ => Ok(Value::Int(!a.as_int().unwrap_or(0))),
+        },
+        "fneg" => Ok(Value::float(-a.as_float().unwrap_or(0.0))),
+        "fabs" => Ok(Value::float(a.as_float().unwrap_or(0.0).abs())),
+        "fsqrt" => Ok(Value::float(a.as_float().unwrap_or(0.0).sqrt())),
+        "isnan" => Ok(Value::Bool(a.as_float().unwrap_or(0.0).is_nan())),
+        "isfinite" => Ok(Value::Bool(a.as_float().unwrap_or(0.0).is_finite())),
+        o if o.starts_with("cnt:") => {
+            let x = a.as_int().unwrap_or(0) as u64;
+            Ok(Value::Int(match &o[4..] {
+                "Clz" => x.leading_zeros() as i128,
+                "Ctz" => x.trailing_zeros() as i128,
+                "Popcnt" => x.count_ones() as i128,
+                "Bswap" => x.swap_bytes() as i128,
+                other => return Err(Trap::Unsupported(format!("cnt:{other}"))),
+            }))
+        }
+        other => Err(Trap::Unsupported(other.to_string())),
+    }
+}
+
+fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
+    match (from, to) {
+        (LirTy::Int { .. }, LirTy::Int { .. }) => {
+            let i = v.as_int().unwrap_or(0);
+            Ok(Value::Int(
+                if bits_of(to).map(|(b, _)| b >= 128).unwrap_or(true) {
+                    i
+                } else {
+                    // A cast is a truncation, never a check: that is what makes it
+                    // distinguishable from an arithmetic overflow.
+                    wrap_to(i, to)
+                },
+            ))
+        }
+        (LirTy::Int { .. }, LirTy::Float { .. }) => {
+            Ok(Value::float(v.as_int().unwrap_or(0) as f64))
+        }
+        (LirTy::Float { .. }, LirTy::Int { .. }) => {
+            let f = v.as_float().unwrap_or(0.0);
+            // Saturating float→int, as §7.3 requires.
+            let i = if f.is_nan() {
+                0
+            } else if f >= i64::MAX as f64 {
+                i64::MAX as i128
+            } else if f <= i64::MIN as f64 {
+                i64::MIN as i128
+            } else {
+                f as i128
+            };
+            Ok(Value::Int(wrap_to(i, to)))
+        }
+        (LirTy::Float { .. }, LirTy::Float { .. }) => {
+            let f = v.as_float().unwrap_or(0.0);
+            // Narrowing rounds, and a NaN stays canonical.
+            let narrowed = match to {
+                LirTy::Float { bits: 32 } => (f as f32) as f64,
+                _ => f,
+            };
+            Ok(Value::float(narrowed))
+        }
+        _ => Ok(v.clone()),
+    }
+}
+
+fn read_scalar(bytes: &[u8], ty: &LirTy) -> Value {
+    match ty {
+        LirTy::Bool => Value::Bool(bytes.first().map(|b| *b != 0).unwrap_or(false)),
+        LirTy::Float { bits: 64 } => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&bytes[..8]);
+            Value::Float(canonicalize_nan(u64::from_le_bytes(b)))
+        }
+        LirTy::Int { bits, signed } => {
+            let n = (*bits as usize / 8).min(16).min(bytes.len());
+            let mut v: i128 = 0;
+            for (i, byte) in bytes[..n].iter().enumerate() {
+                v |= (*byte as i128) << (8 * i);
+            }
+            if *signed && n > 0 && n < 16 {
+                let sign = 1i128 << (8 * n - 1);
+                if v & sign != 0 {
+                    v -= 1i128 << (8 * n);
+                }
+            }
+            Value::Int(v)
+        }
+        _ => Value::Int(0),
+    }
+}
+
+fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Vec<u8> {
+    let mut out = vec![0u8; size];
+    match ty {
+        LirTy::Float { .. } => {
+            let bits = v.as_float().unwrap_or(0.0).to_bits();
+            let n = size.min(8);
+            out[..n].copy_from_slice(&bits.to_le_bytes()[..n]);
+        }
+        _ => {
+            let i = v.as_int().unwrap_or(0);
+            for (k, b) in out.iter_mut().enumerate().take(size.min(16)) {
+                *b = ((i >> (8 * k)) & 0xff) as u8;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lattice_ast::Hash;
+    use lattice_lir::lir::LirRegion;
+
+    fn ty() -> LirTy {
+        LirTy::int(64, true)
+    }
+
+    fn fn_with(body: Vec<LirInstr>, results: Vec<Option<LirValue>>, term: LirTerm) -> LirProgram {
+        let f = LirFn {
+            name: "main".into(),
+            core_hash: Hash::zero(),
+            hash: Hash::zero(),
+            params: vec![(0, ty())],
+            rets: vec![ty()],
+            entry: 0,
+            regions: vec![LirRegion {
+                id: 0,
+                label: "entry".into(),
+                params: vec![(0, ty())],
+                instrs: body,
+                results,
+                term,
+            }],
+            is_poll: false,
+            state_slots: Vec::new(),
+            calls: Vec::new(),
+        };
+        LirProgram {
+            functions: vec![f],
+            exports: Default::default(),
+        }
+    }
+
+    #[test]
+    fn arithmetic_runs() {
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(2), ty()),
+                LirInstr::Bin {
+                    op: "addWrap".into(),
+                    lhs: 0,
+                    rhs: 1,
+                    ty: ty(),
+                },
+            ],
+            vec![Some(1), Some(2)],
+            LirTerm::Ret(vec![2]),
+        );
+        let mut m = Machine::new(&prog);
+        let out = m.run("main", vec![Value::Int(40)]).expect("run");
+        assert_eq!(out.rets, vec![Value::Int(42)]);
+    }
+
+    #[test]
+    fn division_by_zero_is_a_trap() {
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(0), ty()),
+                LirInstr::Bin {
+                    op: "div".into(),
+                    lhs: 0,
+                    rhs: 1,
+                    ty: ty(),
+                },
+            ],
+            vec![Some(1), Some(2)],
+            LirTerm::Ret(vec![2]),
+        );
+        let mut m = Machine::new(&prog);
+        let d = m.run("main", vec![Value::Int(1)]).expect_err("trap");
+        assert_eq!(d.subcode, Some("VM"));
+        assert!(d.message.contains("division by zero"));
+    }
+
+    #[test]
+    fn a_branch_picks_the_right_region() {
+        let f = LirFn {
+            name: "pick".into(),
+            core_hash: Hash::zero(),
+            hash: Hash::zero(),
+            params: vec![(0, LirTy::Bool)],
+            rets: vec![ty()],
+            entry: 0,
+            regions: vec![
+                LirRegion {
+                    id: 0,
+                    label: "entry".into(),
+                    params: vec![(0, LirTy::Bool)],
+                    instrs: vec![LirInstr::Const(LitVal::Int(1), ty())],
+                    results: vec![Some(1)],
+                    term: LirTerm::Br {
+                        cond: 0,
+                        then_args: vec![1],
+                        then_region: 1,
+                        else_args: vec![],
+                        else_region: 2,
+                    },
+                },
+                LirRegion {
+                    id: 1,
+                    label: "then".into(),
+                    params: vec![(2, ty())],
+                    instrs: Vec::new(),
+                    results: Vec::new(),
+                    term: LirTerm::Ret(vec![2]),
+                },
+                LirRegion {
+                    id: 2,
+                    label: "else".into(),
+                    params: vec![],
+                    instrs: vec![LirInstr::Const(LitVal::Int(0), ty())],
+                    results: vec![Some(3)],
+                    term: LirTerm::Ret(vec![3]),
+                },
+            ],
+            is_poll: false,
+            state_slots: Vec::new(),
+            calls: Vec::new(),
+        };
+        let prog = LirProgram {
+            functions: vec![f],
+            exports: Default::default(),
+        };
+        let mut m = Machine::new(&prog);
+        assert_eq!(
+            m.run("pick", vec![Value::Bool(true)]).unwrap().rets,
+            vec![Value::Int(1)]
+        );
+        assert_eq!(
+            m.run("pick", vec![Value::Bool(false)]).unwrap().rets,
+            vec![Value::Int(0)]
+        );
+    }
+
+    #[test]
+    fn the_arena_aligns_and_tracks_liveness() {
+        let mut a = Arena::new(4096);
+        let p1 = a.alloc(3).expect("alloc");
+        let p2 = a.alloc(9).expect("alloc");
+        assert_eq!(p1 % 64, 0);
+        assert_eq!(p2 % 64, 0);
+        a.write(p2, 0, b"hi").expect("write");
+        assert_eq!(a.read(p2, 0, 2).expect("read"), b"hi");
+        a.free(p1).expect("free");
+        assert!(a.free(p1).is_err(), "double free");
+        assert!(a.read(p1, 0, 1).is_err(), "use after free");
+        assert!(a.write(p2, 8, &[0; 4]).is_err(), "overrun");
+        assert_eq!(a.live_blocks(), 1);
+    }
+
+    #[test]
+    fn a_tiny_arena_refuses_rather_than_overruns() {
+        let mut a = Arena::new(64);
+        assert!(a.alloc(64).is_ok());
+        assert!(matches!(a.alloc(1), Err(Trap::ArenaFull { .. })));
+    }
+
+    #[test]
+    fn zeroize_clears_a_block() {
+        let mut a = Arena::new(256);
+        let p = a.alloc(8).expect("alloc");
+        a.write(p, 0, b"secret!!").expect("write");
+        a.zeroize(p).expect("zeroize");
+        assert_eq!(a.read(p, 0, 8).expect("read"), &[0u8; 8]);
+    }
+
+    #[test]
+    fn calls_recurse() {
+        let callee = LirFn {
+            name: "add1".into(),
+            core_hash: Hash::zero(),
+            hash: Hash::zero(),
+            params: vec![(0, ty())],
+            rets: vec![ty()],
+            entry: 0,
+            regions: vec![LirRegion {
+                id: 0,
+                label: "entry".into(),
+                params: vec![(0, ty())],
+                instrs: vec![
+                    LirInstr::Const(LitVal::Int(1), ty()),
+                    LirInstr::Bin {
+                        op: "addWrap".into(),
+                        lhs: 0,
+                        rhs: 1,
+                        ty: ty(),
+                    },
+                ],
+                results: vec![Some(1), Some(2)],
+                term: LirTerm::Ret(vec![2]),
+            }],
+            is_poll: false,
+            state_slots: Vec::new(),
+            calls: Vec::new(),
+        };
+        let mut main = fn_with(
+            vec![LirInstr::Call {
+                target: "add1".into(),
+                args: vec![0],
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        main.functions.push(callee);
+        let mut m = Machine::new(&main);
+        assert_eq!(
+            m.run("main", vec![Value::Int(41)]).unwrap().rets,
+            vec![Value::Int(42)]
+        );
+    }
+
+    #[test]
+    fn an_unknown_function_is_a_diagnostic() {
+        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![]));
+        let mut m = Machine::new(&prog);
+        let d = m.run("nope", vec![]).expect_err("missing");
+        assert!(d.message.contains("no such function"));
+    }
+
+    #[test]
+    fn the_runtime_hook_is_used_for_primitives() {
+        let prog = fn_with(
+            vec![LirInstr::Runtime {
+                primitive: "task.spawn".into(),
+                args: vec![0],
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        let mut m = Machine::new(&prog).with_runtime(Box::new(RecordingRuntime::default()));
+        let out = m.run("main", vec![Value::Int(0)]).expect("run");
+        assert_eq!(out.rets, vec![Value::Int(0)]);
+        let mut m2 = Machine::new(&prog);
+        let d = m2.run("main", vec![Value::Int(0)]).expect_err("no runtime");
+        assert!(d.message.contains("task.spawn"));
+    }
+
+    #[test]
+    fn a_capability_call_without_the_cap_is_denied() {
+        let prog = fn_with(
+            vec![LirInstr::Call {
+                target: "cap:sql".into(),
+                args: vec![],
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![]),
+        );
+        let mut m = Machine::new(&prog);
+        let d = m.run("main", vec![Value::Int(0)]).expect_err("denied");
+        assert_eq!(d.code, ErrorCode::RuntimeCap);
+        let mut m = Machine::new(&prog).with_caps(vec!["sql".into()]);
+        m.run("main", vec![Value::Int(0)]).expect("allowed");
+    }
+
+    #[test]
+    fn an_exhausted_budget_is_reported() {
+        // A region that jumps to itself forever.
+        let f = LirFn {
+            name: "spin".into(),
+            core_hash: Hash::zero(),
+            hash: Hash::zero(),
+            params: vec![],
+            rets: vec![],
+            entry: 0,
+            regions: vec![LirRegion {
+                id: 0,
+                label: "loop".into(),
+                params: vec![],
+                instrs: vec![LirInstr::Const(LitVal::Int(1), ty())],
+                results: vec![Some(1)],
+                term: LirTerm::Jmp {
+                    target: 0,
+                    args: vec![],
+                },
+            }],
+            is_poll: false,
+            state_slots: Vec::new(),
+            calls: Vec::new(),
+        };
+        let prog = LirProgram {
+            functions: vec![f],
+            exports: Default::default(),
+        };
+        let mut m = Machine::new(&prog).with_budget(1000);
+        let d = m.run("spin", vec![]).expect_err("budget");
+        assert_eq!(d.code, ErrorCode::Termination);
+    }
+
+    #[test]
+    fn floats_canonicalise_nan_and_keep_signed_zero() {
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Float(0.0), LirTy::Float { bits: 64 }),
+                LirInstr::Const(LitVal::Float(-0.0), LirTy::Float { bits: 64 }),
+                LirInstr::Bin {
+                    op: "fDiv".into(),
+                    lhs: 1,
+                    rhs: 1,
+                    ty: LirTy::Float { bits: 64 },
+                },
+            ],
+            vec![Some(1), Some(2), Some(3)],
+            LirTerm::Ret(vec![2, 3]),
+        );
+        let mut m = Machine::new(&prog);
+        let out = m.run("main", vec![Value::Int(0)]).expect("run");
+        // −0.0 / −0.0 is a NaN, and it is the canonical quiet NaN.
+        assert_eq!(out.rets[1], Value::Float(crate::value::QNAN_BITS));
+        assert_ne!(out.rets[0], out.rets[1]);
+    }
+
+    #[test]
+    fn overflow_beyond_the_type_width_is_rejected() {
+        let t8 = LirTy::int(8, true);
+        let mut env = BTreeMap::new();
+        env.insert(0u32, Value::Int(100));
+        env.insert(1u32, Value::Int(100));
+        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![]));
+        let mut m = Machine::new(&prog);
+        let err = m
+            .exec(
+                &LirInstr::Bin {
+                    op: "addChecked".into(),
+                    lhs: 0,
+                    rhs: 1,
+                    ty: t8,
+                },
+                &mut env,
+            )
+            .expect_err("overflow");
+        assert!(matches!(err, Trap::Unsupported(_)));
+    }
+}
