@@ -29,6 +29,14 @@ pub enum Trap {
     ArenaFull { wanted: usize },
     /// Integer division or remainder by zero.
     DivisionByZero,
+    /// Checked arithmetic left its width. §5 makes overflow a rejected program,
+    /// so this is unreachable in verified code; when a proof was skipped it is
+    /// the value that says so, not an "unsupported opcode".
+    Overflow {
+        value: i128,
+        bits: u32,
+        signed: bool,
+    },
     /// An opcode the VM does not implement.
     Unsupported(String),
     /// A call to a function that is not in the program.
@@ -60,6 +68,17 @@ impl Trap {
                 format!("arena exhausted at {wanted} bytes"),
             ),
             Trap::DivisionByZero => (ErrorCode::Backend, "division by zero".to_string()),
+            Trap::Overflow {
+                value,
+                bits,
+                signed,
+            } => (
+                ErrorCode::Backend,
+                format!(
+                    "`{value}` does not fit in {}{bits} (checked arithmetic)",
+                    if *signed { "i" } else { "u" }
+                ),
+            ),
             Trap::Unsupported(op) => (ErrorCode::Backend, format!("unsupported LIR op `{op}`")),
             Trap::NoSuchFunction(f) => (ErrorCode::Backend, format!("no such function `{f}`")),
             Trap::CallDepth => (
@@ -614,13 +633,21 @@ fn fit(i: i128, ty: &LirTy) -> Result<i128, Trap> {
         let min = -(1i128 << (bits - 1));
         let max = (1i128 << (bits - 1)) - 1;
         if i < min || i > max {
-            return Err(Trap::Unsupported(format!("{i} does not fit in i{bits}")));
+            return Err(Trap::Overflow {
+                value: i,
+                bits: bits as u32,
+                signed: true,
+            });
         }
         Ok(i)
     } else {
         let max = (1i128 << bits) - 1;
         if i < 0 || i > max {
-            return Err(Trap::Unsupported(format!("{i} does not fit in u{bits}")));
+            return Err(Trap::Overflow {
+                value: i,
+                bits: bits as u32,
+                signed: false,
+            });
         }
         Ok(i)
     }
@@ -1219,6 +1246,18 @@ mod tests {
                 &mut env,
             )
             .expect_err("overflow");
-        assert!(matches!(err, Trap::Unsupported(_)));
+        // A dedicated trap, not an "unsupported opcode": the instruction is
+        // supported, the value does not fit.
+        assert!(
+            matches!(
+                err,
+                Trap::Overflow {
+                    value: 200,
+                    bits: 8,
+                    signed: true
+                }
+            ),
+            "{err:?}"
+        );
     }
 }

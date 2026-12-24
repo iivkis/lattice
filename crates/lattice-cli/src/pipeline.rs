@@ -107,7 +107,9 @@ pub fn analyze_file(path: &str, opts: &Options) -> std::io::Result<Analyzed> {
 fn tactic_for(kind: ObligationKind) -> Tactic {
     match kind {
         ObligationKind::Index => Tactic::Arr,
-        ObligationKind::Shift => Tactic::Bit,
+        // A shift's obligation is `amount < bit width`: a linear inequality over
+        // the shift amount. Sending it to the bit-vector tactic rejected every
+        // shift — including `a << 3` — as "outside the generated fragment".
         _ => Tactic::Lia,
     }
 }

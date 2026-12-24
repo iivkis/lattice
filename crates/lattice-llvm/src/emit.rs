@@ -239,7 +239,12 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 (lattice_ast::core::LitVal::Unit, _) => "0".to_string(),
                 _ => "0".to_string(),
             };
-            let _ = writeln!(e.out, "  {v} = add {} {}, 0", ir_ty(ty), text);
+            // `add` on a double is not an instruction: a float constant is
+            // introduced with `fadd … 0.0` (an integer one with `add … 0`).
+            let _ = match ty {
+                LirTy::Float { .. } => writeln!(e.out, "  {v} = fadd {} {}, 0.0", ir_ty(ty), text),
+                _ => writeln!(e.out, "  {v} = add {} {}, 0", ir_ty(ty), text),
+            };
         }
         LirInstr::Copy(v) => {
             if let Some(dst) = dst {
@@ -389,6 +394,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
         }
         LirInstr::Un { op, operand, ty } => {
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
             let v = d("un");
             let it = ir_ty(ty);
             match op.as_str() {
@@ -451,10 +459,35 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Cast { from, to, value } => {
             let v = d("cast");
+            // The result has the target type; comparisons look operand types up
+            // here, and an unrecorded cast made `fcmp olt i64` for two doubles.
+            if let Some(dst) = dst {
+                e.types.insert(dst, to.clone());
+            }
             let (fi, ti) = (ir_ty(from), ir_ty(to));
             let body = match (from, to) {
-                (LirTy::Float { .. }, LirTy::Float { .. }) => {
-                    format!("fptrunc {fi} %v{value} to {ti}")
+                // Widening vs narrowing is decided by width and signedness: every
+                // cast used to be emitted as `trunc`, so `u32 -> u64` produced
+                // `trunc i32 %v0 to i64`, which is not a cast opcode at all.
+                (LirTy::Int { bits: fb, signed }, LirTy::Int { bits: tb, .. }) => {
+                    if tb < fb {
+                        format!("trunc {fi} %v{value} to {ti}")
+                    } else if tb > fb {
+                        let op = if *signed { "sext" } else { "zext" };
+                        format!("{op} {fi} %v{value} to {ti}")
+                    } else {
+                        // Same width, different signedness: no-op conversion.
+                        format!("add {ti} %v{value}, 0")
+                    }
+                }
+                (LirTy::Float { bits: fb }, LirTy::Float { bits: tb }) => {
+                    if tb < fb {
+                        format!("fptrunc {fi} %v{value} to {ti}")
+                    } else if tb > fb {
+                        format!("fpext {fi} %v{value} to {ti}")
+                    } else {
+                        format!("bitcast {fi} %v{value} to {ti}")
+                    }
                 }
                 (LirTy::Float { .. }, LirTy::Int { .. }) => {
                     // Saturating, as §11.2 requires.
@@ -469,7 +502,13 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 (LirTy::Int { .. }, LirTy::Float { .. }) => {
                     format!("sitofp {fi} %v{value} to {ti}")
                 }
-                _ => format!("trunc {fi} %v{value} to {ti}"),
+                (LirTy::Ptr { .. }, LirTy::Int { .. }) => {
+                    format!("ptrtoint {fi} %v{value} to {ti}")
+                }
+                (LirTy::Int { .. }, LirTy::Ptr { .. }) => {
+                    format!("inttoptr {fi} %v{value} to {ti}")
+                }
+                _ => format!("bitcast {fi} %v{value} to {ti}"),
             };
             let _ = writeln!(e.out, "  {v} = {body}");
         }
