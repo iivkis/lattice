@@ -129,6 +129,9 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
         }
     }
 
+    // The items as the programmer wrote them, before `#[derive]` synthesis.
+    let user_items = kept.clone();
+
     // 1b. `#[derive]` synthesis (§12.2): generated impls are ordinary items.
     let kept = derive::expand_derives(&kept, &mut ex.diagnostics);
 
@@ -148,6 +151,7 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
 
     // 4. Types, predicates and layout.
     let types = TypeTable::build(&expanded);
+    copy_clone_overlap(&user_items, &types, &mut ex.diagnostics);
 
     // 5. Binds.
     let mut bind_diags = Vec::new();
@@ -285,6 +289,36 @@ fn synth_entry(decl: &FnDecl) -> name::ItemEntry {
 }
 
 /// The head name of an impl's self type, as method calls spell it.
+/// §3.2: a `Copy` type MUST NOT have a manual `Clone` impl; `Clone` for it is
+/// compiler-provided. Only the programmer's own impls are checked (derived ones
+/// are generated, not written).
+fn copy_clone_overlap(items: &[Item], types: &TypeTable, out: &mut Vec<Diagnostic>) {
+    for item in items {
+        let ItemKind::Impl(imp) = &item.kind else {
+            continue;
+        };
+        let Some((path, _, _)) = &imp.trait_ref else {
+            continue;
+        };
+        if path.segments.last().map(|s| s.name.as_str()) != Some("Clone") {
+            continue;
+        }
+        if types.holds(&imp.self_ty, "Copy") {
+            out.push(
+                Diagnostic::new(
+                    lattice_ast::diag::ErrorCode::Name,
+                    imp.span,
+                    format!(
+                        "`{}` is Copy and must not implement Clone manually: Clone is compiler-provided (SPEC §3.2)",
+                        lattice_expand_head(&imp.self_ty)
+                    ),
+                )
+                .with_subcode("COPY_CLONE_OVERLAP"),
+            );
+        }
+    }
+}
+
 fn lattice_expand_head(ty: &lattice_ast::surface::Type) -> String {
     crate::types::head_name(ty)
 }
