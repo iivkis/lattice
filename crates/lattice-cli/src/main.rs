@@ -20,6 +20,9 @@ use lattice_lir::erase::{erase_program, EraseOptions};
 use lattice_llvm::driver::{build, BuildTarget};
 use lattice_llvm::emit::EmitOptions;
 use lattice_llvm::toolchain::Toolchain;
+use lattice_runtime::replay::Replay;
+use lattice_runtime::verify::{check_replay, ReplayVerdict};
+use lattice_runtime::LATR_VERSION;
 use lattice_tool::json::{cegss, json_array, json_diagnostic, json_object, Json};
 use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
 use pipeline::{analyze_file, tool_diagnostic, Options};
@@ -85,7 +88,8 @@ fn run(argv: &[String]) -> i32 {
         "verify-bundle" => cmd_verify_bundle(&args),
         "init" => pkg::cmd::run_init(&args),
         "mod" => pkg::cmd::run_mod(&args),
-        "replay" | "conformance" | "lsp" => Err(format!(
+        "replay" => cmd_replay(&args),
+        "conformance" | "lsp" => Err(format!(
             "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
             args.command
         )),
@@ -924,6 +928,80 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
 /// needs a manifest, which this command does not take, so it is not performed
 /// here (DEVIATIONS D-38). With no key and no TCB verifier wired in, the
 /// bundle is refused (`PCC_UNAVAILABLE`), never run.
+/// `lat replay <file.lat> <file.latr> [--entry n]` (§12.6, §15.2).
+///
+/// The trace is verified (framing, record count, dense sequence), the program is
+/// re-run in deterministic mode, and the two event streams must agree field for
+/// field. A v2 trace verifies but carries no determinism claim (`E8003`, a
+/// warning). The library's prefix rule is stricter here: a length difference
+/// fails, because the trace names events the program did not produce.
+fn cmd_replay(args: &Args) -> Result<i32, String> {
+    let latr = args
+        .positional
+        .get(1)
+        .ok_or_else(|| usage_error("`replay` needs a .lat file and a .latr trace"))?;
+    let bytes =
+        std::fs::read(latr).map_err(|e| format!("lat replay: cannot read `{latr}`: {e}"))?;
+    let recorded = match Replay::read_v2(&bytes) {
+        Ok(r) => r,
+        Err(e) => return Ok(report_diagnostic(&e.diagnostic(), false)),
+    };
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, false, false));
+    }
+    let entry = match args.value("entry") {
+        Some(e) => e.to_string(),
+        None => default_entry(&a)?,
+    };
+    let st = match settings_for(args) {
+        Ok(st) => st,
+        Err(d) => return Ok(report_diagnostic(&d, false)),
+    };
+    // Replay is always deterministic (§12.6); the grant set is the manifest's.
+    let rs = match settings::resolve_run(&st, None, true) {
+        Ok(rs) => rs,
+        Err(d) => return Ok(report_diagnostic(&d, false)),
+    };
+    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
+    let trace = std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(recorded.seed));
+    let mut machine = lattice_vm::machine::Machine::new(&lir)
+        .with_caps(rs.caps.clone())
+        .with_trace(trace.clone());
+    if let Err(d) = machine.run(&entry, Vec::new()) {
+        return Ok(report_one(&a.path, &a.src, &d, false));
+    }
+    let replayed = Replay {
+        version: LATR_VERSION,
+        seed: recorded.seed,
+        records: trace.records(),
+        declared_version: LATR_VERSION,
+    };
+    let verdict = match check_replay(&recorded, &replayed) {
+        Ok(v) => v,
+        Err(e) => return Ok(report_diagnostic(&e.diagnostic(), false)),
+    };
+    match verdict {
+        ReplayVerdict::Identical { records } => {
+            println!("replay identical over {records} records");
+            Ok(OK)
+        }
+        ReplayVerdict::VerifiedWithoutClaim { records } => {
+            eprintln!(
+                "warning[E8003/LATR_TOO_OLD]: trace is version {}; version {LATR_VERSION} is required for a determinism claim",
+                recorded.declared_version
+            );
+            println!("trace verified over {records} records; no determinism claim");
+            Ok(OK)
+        }
+        ReplayVerdict::Diverged(d) => Ok(report_diagnostic(&d.diagnostic(), false)),
+        ReplayVerdict::LengthMismatch { recorded, replayed } => {
+            eprintln!("replay length differs: {recorded} recorded, {replayed} replayed");
+            Ok(REJECTED)
+        }
+    }
+}
+
 fn cmd_verify_bundle(args: &Args) -> Result<i32, String> {
     let path = args
         .positional

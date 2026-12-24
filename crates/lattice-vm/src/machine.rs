@@ -12,7 +12,10 @@ use lattice_ast::core::{CmpPred, LitVal};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use lattice_runtime::record::{RecordKind, TraceRecord};
+use lattice_runtime::recorder::Recorder;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// What stopped execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -263,6 +266,8 @@ pub struct Machine<'p> {
     depth: usize,
     runtime: Box<dyn RuntimeHook>,
     caps: Vec<String>,
+    /// The trace sink (§12.6): capability checks are recorded when present.
+    trace: Option<Arc<Recorder>>,
 }
 
 const MAX_DEPTH: usize = 256;
@@ -277,6 +282,7 @@ impl<'p> Machine<'p> {
             depth: 0,
             runtime: Box::new(NoRuntime),
             caps: Vec::new(),
+            trace: None,
         }
     }
 
@@ -292,6 +298,12 @@ impl<'p> Machine<'p> {
 
     pub fn with_caps(mut self, caps: Vec<String>) -> Machine<'p> {
         self.caps = caps;
+        self
+    }
+
+    /// Record the observable events of this run (§12.6) into `trace`.
+    pub fn with_trace(mut self, trace: Arc<Recorder>) -> Machine<'p> {
+        self.trace = Some(trace);
         self
     }
 
@@ -531,7 +543,18 @@ impl<'p> Machine<'p> {
             }
             LirInstr::Call { target, args } => {
                 if let Some(cap) = target.strip_prefix("cap:") {
-                    if !self.caps.iter().any(|c| c == cap) {
+                    let granted = self.caps.iter().any(|c| c == cap);
+                    if let Some(t) = &self.trace {
+                        // ret 0 = granted, 1 = denied; the payload is the cap's hash.
+                        let payload = lattice_ast::hash::hash_bytes(cap.as_bytes()).to_string();
+                        let ret = if granted { 0 } else { 1 };
+                        t.record(
+                            TraceRecord::new(0, RecordKind::CapCheck, payload)
+                                .with_cap(cap)
+                                .with_ret(ret),
+                        );
+                    }
+                    if !granted {
                         return Err(Trap::CapDenied(cap.to_string()));
                     }
                     return Ok(Some(Value::Unit));
@@ -1172,6 +1195,33 @@ mod tests {
         assert_eq!(d.code, ErrorCode::RuntimeCap);
         let mut m = Machine::new(&prog).with_caps(vec!["sql".into()]);
         m.run("main", vec![Value::Int(0)]).expect("allowed");
+    }
+
+    #[test]
+    fn capability_checks_are_recorded_in_order() {
+        let prog = fn_with(
+            vec![LirInstr::Call {
+                target: "cap:sql".into(),
+                args: vec![],
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![]),
+        );
+        let rec = Arc::new(Recorder::new(9));
+        let mut m = Machine::new(&prog)
+            .with_caps(vec!["sql".into()])
+            .with_trace(rec.clone());
+        m.run("main", vec![Value::Int(0)]).expect("allowed");
+        let recs = rec.records();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].kind, RecordKind::CapCheck);
+        assert_eq!(recs[0].cap.as_deref(), Some("sql"));
+        assert_eq!((recs[0].seq, recs[0].ret), (1, 0));
+        // A denied check is recorded too, then trapped.
+        let rec = Arc::new(Recorder::new(9));
+        let mut m = Machine::new(&prog).with_trace(rec.clone());
+        assert!(m.run("main", vec![Value::Int(0)]).is_err());
+        assert_eq!(rec.records()[0].ret, 1);
     }
 
     #[test]
