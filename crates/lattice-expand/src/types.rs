@@ -229,7 +229,7 @@ impl TypeTable {
                             variants: e
                                 .variants
                                 .iter()
-                                .map(|v| (v.name.name.clone(), v.payload.iter().cloned().collect()))
+                                .map(|v| (v.name.name.clone(), v.payload.to_vec()))
                                 .collect(),
                             repr_c: has_repr_c(&item.attrs),
                             generics: e.generics.params.iter().map(|p| p.name()).collect(),

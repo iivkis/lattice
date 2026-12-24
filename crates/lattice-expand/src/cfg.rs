@@ -234,7 +234,7 @@ mod tests {
             ),
             &facts,
         );
-        assert_eq!(m.unwrap(), true, "short-circuit must not query `nope`");
+        assert!(m.unwrap(), "short-circuit must not query `nope`");
     }
 
     #[test]
