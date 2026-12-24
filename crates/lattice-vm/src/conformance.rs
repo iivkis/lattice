@@ -409,32 +409,128 @@ fn wrap(raw: i128, bits: u8, signed: bool) -> i128 {
     }
 }
 
-/// Float→int and int→float casts over the edge operands (§11.4).
+/// Inclusive bounds of an integer type.
+fn int_bounds(bits: u8, signed: bool) -> (i128, i128) {
+    if signed {
+        (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    }
+}
+
+/// The integer types the cast matrix covers (`(bits, signed)`).
+const CAST_INTS: [(u8, bool); 4] = [(8, true), (32, true), (64, true), (64, false)];
+
+/// Float→int and int→float casts over the edge operands (§11.4, §5).
+///
+/// Reference for float→int (`fptosi.sat`/`fptoui.sat`): NaN becomes 0,
+/// otherwise truncate toward zero and saturate at the bounds of the TARGET
+/// type. The reference uses exact `f64` truncation and an `i128` clamp, not the
+/// VM's code path.
 fn cast_family(report: &mut Report, bits: u8) {
     let ft = if bits == 32 { F32 } else { F64 };
-    for &x in &float_edges(bits) {
-        let to = int(64, true);
-        let got = cast_op(&ft, &to, &Value::float(x));
-        // Reference (§5 operations table, `cast(float→int, sat)` = LLVM `fptosi.sat`):
-        // truncate toward zero, saturate at the i64 bounds, NaN becomes 0.
-        let want = if x.is_nan() {
-            0
-        } else if x >= 2f64.powi(63) {
-            i64::MAX as i128
-        } else if x <= -(2f64.powi(63)) {
-            i64::MIN as i128
-        } else {
-            x.trunc() as i128
-        };
-        let want = Some(want);
-        record_int(
-            report,
-            "cast",
-            format!("f{bits}->i64"),
-            vec![],
-            want,
-            got.ok(),
-        );
+    for (ib, signed) in CAST_INTS {
+        let (lo, hi) = int_bounds(ib, signed);
+        let name = format!("f{bits}->{}{ib}", if signed { "i" } else { "u" });
+        for &x in &float_edges(bits) {
+            let want = if x.is_nan() {
+                0
+            } else {
+                (x.trunc() as i128).clamp(lo, hi)
+            };
+            let got = cast_op(&ft, &int(ib, signed), &Value::float(x));
+            record_int(report, "cast", name.clone(), vec![], Some(want), got.ok());
+        }
+    }
+}
+
+/// int→float: the reference is the host's correctly rounded conversion to the
+/// target width (`i as f32` / `i as f64`).
+fn int_to_float_family(report: &mut Report) {
+    for (ib, signed) in CAST_INTS {
+        let src = if signed { "i" } else { "u" };
+        for &i in &int_edges(ib, signed) {
+            for fb in [32u8, 64] {
+                let fty = if fb == 32 { F32 } else { F64 };
+                let want = if fb == 32 {
+                    i as f32 as f64
+                } else {
+                    i as f64
+                };
+                let got = cast_op(&int(ib, signed), &fty, &Value::Int(i)).ok();
+                let ok = got
+                    .as_ref()
+                    .and_then(|v| v.as_float())
+                    .is_some_and(|g| same_float(g, want));
+                report.cases.push(Case {
+                    family: "cast",
+                    ty: format!("{src}{ib}->f{fb}"),
+                    operands: vec![i.to_string()],
+                    expected: format!("{want:?}"),
+                    actual: got.as_ref().map_or("trap".into(), show_value),
+                    ok,
+                });
+            }
+        }
+    }
+}
+
+/// `fast` mode, per-op error (§11.3): for `fadd fsub fmul fdiv fsqrt` the
+/// result must satisfy `|got − exact| ≤ 2u·|exact|`, sampled on the edge
+/// operands. Exact values are taken in `f64`, which is itself exact for the
+/// product of two `f32`s and carries far less error than the `2u` budget.
+/// Results that are non-finite or subnormal are outside the bound's hypotheses
+/// (§11.3: no intermediate underflow) and are not sampled.
+fn fast_bound_family(report: &mut Report, bits: u8) {
+    let ty = if bits == 32 { F32 } else { F64 };
+    let (u, min_normal) = if bits == 32 {
+        (2f64.powi(-24), f32::MIN_POSITIVE as f64)
+    } else {
+        (2f64.powi(-53), f64::MIN_POSITIVE)
+    };
+    let edges = float_edges(bits);
+    let push = |report: &mut Report,
+                name: &'static str,
+                shown: Vec<String>,
+                exact: f64,
+                got: Option<Value>| {
+        if !exact.is_finite() || exact.abs() < min_normal {
+            return;
+        }
+        let g = got.as_ref().and_then(|v| v.as_float());
+        let ok = g.is_some_and(|g| g.is_finite() && (g - exact).abs() <= 2.0 * u * exact.abs());
+        report.cases.push(Case {
+            family: "fast-bound",
+            ty: format!("f{bits}"),
+            operands: shown,
+            expected: format!("{name} exact {exact:?} within 2u"),
+            actual: got.as_ref().map_or("trap".into(), show_value),
+            ok,
+        });
+    };
+    for &x in &edges {
+        for &y in &edges {
+            let ops = [
+                ("fadd", x + y),
+                ("fsub", x - y),
+                ("fmul", x * y),
+                ("fdiv", x / y),
+            ];
+            for (name, exact) in ops {
+                let got = bin_op(name, &ty, &Value::float(x), &Value::float(y)).ok();
+                push(
+                    report,
+                    family_name(name),
+                    vec![format!("{x:?}"), format!("{y:?}")],
+                    exact,
+                    got,
+                );
+            }
+        }
+        if x >= 0.0 {
+            let got = un_op("fsqrt", &ty, &Value::float(x)).ok();
+            push(report, "fsqrt", vec![format!("{x:?}")], x.sqrt(), got);
+        }
     }
 }
 
@@ -456,9 +552,17 @@ pub fn run(op_matrix: &str, mode: FpMode) -> Result<Report, String> {
     int_family(&mut report, 64, false);
     cast_family(&mut report, 64);
     cast_family(&mut report, 32);
+    int_to_float_family(&mut report);
     report.native_skipped = Some(native_unavailable());
     if mode == FpMode::Fast {
-        report.gamma_skipped = Some("fast-mode γ-bound sampling (§11.3) not implemented".into());
+        fast_bound_family(&mut report, 64);
+        fast_bound_family(&mut report, 32);
+        // Reductions carry the γ_n bound (§11.3); the matrix has no reduce
+        // family, so that part is not sampled and `fast` stays red.
+        report.gamma_skipped = Some(
+            "fast-mode reduction γ-bound sampling (§11.3) not run: no reduce family"
+                .into(),
+        );
     }
     Ok(report)
 }
@@ -496,6 +600,37 @@ mod tests {
         }
         assert_eq!(r.failed(), 0, "{} cases disagree", r.failed());
         assert!(r.passed() > 1000, "matrix too small: {}", r.passed());
+    }
+
+    #[test]
+    fn float_to_int_saturates_at_the_target_width() {
+        let f64t = F64;
+        let i32t = int(32, true);
+        let u64t = int(64, false);
+        let got = |ft: &LirTy, to: &LirTy, x: f64| {
+            cast_op(ft, to, &Value::float(x))
+                .ok()
+                .and_then(|v| v.as_int())
+        };
+        // Above i32::MAX the result is i32::MAX, not a wrapped value.
+        assert_eq!(got(&f64t, &i32t, 3.0e9), Some(i32::MAX as i128));
+        assert_eq!(got(&f64t, &i32t, -3.0e9), Some(i32::MIN as i128));
+        // Unsigned targets saturate at 0 below zero.
+        assert_eq!(got(&f64t, &u64t, -1.0), Some(0));
+        assert_eq!(got(&f64t, &u64t, 1.0e30), Some(u64::MAX as i128));
+        // NaN is 0 for every target.
+        assert_eq!(got(&f64t, &i32t, f64::NAN), Some(0));
+    }
+
+    #[test]
+    fn int_to_f32_rounds_to_single_precision() {
+        let i64t = int(64, true);
+        let f32t = F32;
+        // 2^24 + 1 is not representable in f32; it rounds to 2^24.
+        let v = cast_op(&i64t, &f32t, &Value::Int(16_777_217))
+            .ok()
+            .and_then(|v| v.as_float());
+        assert_eq!(v, Some(16_777_216.0));
     }
 
     #[test]

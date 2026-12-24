@@ -917,22 +917,36 @@ fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
                 },
             ))
         }
-        (LirTy::Int { .. }, LirTy::Float { .. }) => {
-            Ok(Value::float(v.as_int().unwrap_or(0) as f64))
+        (LirTy::Int { .. }, LirTy::Float { bits }) => {
+            // Correctly rounded to the target width (§5: `cast(int→float)`).
+            let i = v.as_int().unwrap_or(0);
+            let f = if *bits == 32 {
+                (i as f32) as f64
+            } else {
+                i as f64
+            };
+            Ok(Value::float(f))
         }
         (LirTy::Float { .. }, LirTy::Int { .. }) => {
             let f = v.as_float().unwrap_or(0.0);
-            // Saturating float→int, as §7.3 requires.
+            // `cast(float→int, sat)` = LLVM `fptosi.sat`/`fptoui.sat` (§5): the
+            // result saturates at the bounds of the TARGET type, NaN becomes 0.
+            let (bits, signed) = bits_of(to).unwrap_or((64, true));
+            let (lo, hi): (i128, i128) = if signed {
+                (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+            } else {
+                (0, (1i128 << bits) - 1)
+            };
             let i = if f.is_nan() {
                 0
-            } else if f >= i64::MAX as f64 {
-                i64::MAX as i128
-            } else if f <= i64::MIN as f64 {
-                i64::MIN as i128
+            } else if f >= hi as f64 {
+                hi
+            } else if f <= lo as f64 {
+                lo
             } else {
-                f as i128
+                f.trunc() as i128
             };
-            Ok(Value::Int(wrap_to(i, to)))
+            Ok(Value::Int(i))
         }
         (LirTy::Float { .. }, LirTy::Float { .. }) => {
             let f = v.as_float().unwrap_or(0.0);
