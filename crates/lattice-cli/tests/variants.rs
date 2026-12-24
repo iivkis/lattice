@@ -59,3 +59,10 @@ pub fn main() -> i64 {\n    code(twice(4)) + code(twice(0)) * 1000 + getor(first
     // twice(4) = 9; twice(0) = Err(Bad(0)) -> 100; first(9) = 90; first(2) = None -> 77.
     assert_eq!(run("question", src), (0, "870099".to_string()));
 }
+
+#[test]
+fn struct_values_cross_region_boundaries() {
+    let src = "pub struct P {\n    x: i64,\n    y: i64,\n}\n\n\
+pub fn main() -> i64 {\n    let p = P { x: 4, y: 5 };\n    let v = if p.x > 3 { p.x + p.y } else { 0 };\n    v\n}\n";
+    assert_eq!(run("struct_region", src), (0, "9".to_string()));
+}

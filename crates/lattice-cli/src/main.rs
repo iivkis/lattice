@@ -543,7 +543,15 @@ fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
     let mut layout = lattice_lir::LayoutEnv::default();
     if let Some(x) = &a.expansion {
         for name in x.types.enums.keys() {
-            layout.add_enum(name.clone());
+            layout.add_aggregate(name.clone());
+        }
+        for (name, s) in &x.types.structs {
+            if s.repr_c {
+                let fields = s.fields.iter().map(|(_, t)| t.clone()).collect();
+                layout.add_struct(name.clone(), lattice_lir::Repr::C, fields);
+            } else {
+                layout.add_aggregate(name.clone());
+            }
         }
     }
     EraseOptions::new(layout)

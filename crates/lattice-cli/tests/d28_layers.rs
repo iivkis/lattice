@@ -143,8 +143,8 @@ fn the_matrix_reads_the_same_at_the_core_and_lir_layers() {
             "fin_field.lat",
             "get",
             "fn get(s: Slot) -> u64",
-            "fn get() -> u64",
-            "a struct-typed parameter is erased — field access is D-32, not D-28",
+            "fn get(%0: Slot) -> u64",
+            "a struct-typed parameter is carried as one opaque word (D-41); field access is D-32",
         ),
     ];
     for (file, name, core, lir, why) in rows {

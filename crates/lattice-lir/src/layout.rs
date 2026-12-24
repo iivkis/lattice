@@ -71,9 +71,11 @@ pub struct LayoutEnv {
     pub structs: BTreeMap<String, (Repr, Vec<Type>)>,
     /// Explicit layout overrides (`#[repr("C", size = 8)]`-style facts).
     pub fixed: BTreeMap<String, Layout>,
-    /// Enum names. An enum value is a tagged aggregate (§4.1) whose payload
-    /// lives in the value, so it has one opaque word here.
-    pub enums: BTreeSet<String>,
+    /// Aggregates whose fields live in the value rather than in a layout
+    /// (enums, and structs without `repr(C)`): carried as one opaque word
+    /// when they cross a region (§4.1). `layout()` still reports them as
+    /// having no layout.
+    pub aggregates: BTreeSet<String>,
 }
 
 impl LayoutEnv {
@@ -81,8 +83,8 @@ impl LayoutEnv {
         self.structs.insert(name.into(), (repr, fields));
     }
 
-    pub fn add_enum(&mut self, name: impl Into<String>) {
-        self.enums.insert(name.into());
+    pub fn add_aggregate(&mut self, name: impl Into<String>) {
+        self.aggregates.insert(name.into());
     }
 
     /// The layout of `ty`, or `None` when it has no machine representation.
@@ -107,9 +109,6 @@ impl LayoutEnv {
                     other => {
                         if let Some(l) = self.fixed.get(other) {
                             return Some(*l);
-                        }
-                        if self.enums.contains(other) {
-                            return Some(Layout::new(8, 8));
                         }
                         let (repr, fields) = self.structs.get(other)?;
                         if *repr != Repr::C {

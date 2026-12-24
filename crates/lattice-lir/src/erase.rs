@@ -255,11 +255,17 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                     _ => return None,
                 },
                 other => {
-                    let l = env.layout(ty)?;
+                    // A value-carried aggregate has one opaque word when it has
+                    // no layout of its own (§4.1).
+                    let (size, align) = match env.layout(ty) {
+                        Some(l) => (l.size, l.align),
+                        None if env.aggregates.contains(other) => (8, 8),
+                        None => return None,
+                    };
                     LirTy::Struct {
                         name: other.to_string(),
-                        size: l.size,
-                        align: l.align,
+                        size,
+                        align,
                     }
                 }
             })
