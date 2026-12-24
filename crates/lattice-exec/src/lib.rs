@@ -6,7 +6,6 @@
 //! *only* mode in which replay determinism is claimed) and `Multi` (work-stealing
 //! workers). Everything here is safe Rust: a bug can lose progress, never forge a
 //! certificate, because every accepted program was checked before execution.
-
 #![forbid(unsafe_code)]
 
 pub mod clock;

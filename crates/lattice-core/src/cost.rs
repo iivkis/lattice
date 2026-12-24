@@ -70,6 +70,7 @@ impl Poly {
         terms.insert(Monomial::var(name), 1);
         Poly { terms }
     }
+    #[allow(clippy::should_implement_trait)] // takes &Poly; not the std operator signature
     pub fn add(mut self, o: &Poly) -> Poly {
         for (m, c) in &o.terms {
             *self.terms.entry(m.clone()).or_insert(0) += *c;
@@ -77,6 +78,7 @@ impl Poly {
         self.normalize();
         self
     }
+    #[allow(clippy::should_implement_trait)]
     pub fn sub(mut self, o: &Poly) -> Poly {
         for (m, c) in &o.terms {
             *self.terms.entry(m.clone()).or_insert(0) -= *c;
@@ -84,6 +86,7 @@ impl Poly {
         self.normalize();
         self
     }
+    #[allow(clippy::should_implement_trait)]
     pub fn mul(mut self, o: &Poly) -> Poly {
         let mut out: BTreeMap<Monomial, i128> = BTreeMap::new();
         for (m1, c1) in &self.terms {

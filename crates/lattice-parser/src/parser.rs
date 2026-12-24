@@ -9,8 +9,13 @@
 //!       completed by `lattice-expand`);
 //!   (c) macro invocations — two-token lookahead (`IDENT "!" Delim`).
 
+use crate::builtin_fmt;
 use crate::lexer::lex;
 use lattice_ast::core::ATTRIBUTES;
+
+/// Closed derive family (SPEC §2.1, §12.2): validated by `lattice-expand`,
+/// so misuse is `E2008`, never the generic `E1002`.
+const DERIVE_FAMILY: &[&str] = &["derive", "ser", "dbg", "default"];
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::span::Span;
 use lattice_ast::surface::*;
@@ -22,7 +27,23 @@ pub struct ParseOutput {
 }
 
 pub fn parse_program(file: usize, src: &str) -> ParseOutput {
-    let (toks, mut diagnostics) = lex(src);
+    parse_with(file, src, None)
+}
+
+/// Parse compiler-generated source (SPEC §12.2 derived impls). Every token
+/// span is collapsed to `at`, so generated nodes point at the attribute that
+/// requested them instead of at unrelated offsets of the generated text.
+pub fn parse_program_at(src: &str, at: Span) -> ParseOutput {
+    parse_with(0, src, Some(at))
+}
+
+fn parse_with(file: usize, src: &str, collapse: Option<Span>) -> ParseOutput {
+    let (mut toks, mut diagnostics) = lex(src);
+    if let Some(at) = collapse {
+        for t in toks.iter_mut() {
+            t.span = at;
+        }
+    }
     let mut p = Parser {
         toks,
         pos: 0,
@@ -264,7 +285,9 @@ impl Parser {
                         break;
                     }
                 };
-                if !ATTRIBUTES.contains(&name.name.as_str()) {
+                if !ATTRIBUTES.contains(&name.name.as_str())
+                    && !DERIVE_FAMILY.contains(&name.name.as_str())
+                {
                     self.diags.push(
                         Diagnostic::new(
                             ErrorCode::Parse,
@@ -494,8 +517,16 @@ impl Parser {
             TokenKind::Kw("chor") => ItemKind::Fn(self.parse_chor()?),
             TokenKind::Kw("lemma") => ItemKind::Lemma(self.parse_lemma()?),
             TokenKind::Kw("extern") => ItemKind::Extern(self.parse_extern()?),
-            TokenKind::Kw("syntax") => ItemKind::Syntax(self.parse_syntax()?),
-            TokenKind::Kw("macro") => ItemKind::Macro(self.parse_macro()?),
+            TokenKind::Kw("syntax") => {
+                let d = self.parse_syntax()?;
+                self.shadow_check(&d.name);
+                ItemKind::Syntax(d)
+            }
+            TokenKind::Kw("macro") => {
+                let d = self.parse_macro()?;
+                self.shadow_check(&d.name);
+                ItemKind::Macro(d)
+            }
             TokenKind::Ident(s) if s == "opaque" => ItemKind::Opaque(self.parse_opaque()?),
             TokenKind::Ident(_) if self.at_macro_invocation() => {
                 let name = self.ident()?;
@@ -1285,11 +1316,7 @@ impl Parser {
         let start = self.cur().span;
         self.bump();
         let mut steps = Vec::new();
-        loop {
-            let name = match self.ident() {
-                Some(n) => n,
-                None => break,
-            };
+        while let Some(name) = self.ident() {
             let mut args = Vec::new();
             if self.eat(Punct::LParen) {
                 if !self.at(Punct::RParen) {
@@ -1759,6 +1786,8 @@ impl Parser {
                     args = self.parse_type_args();
                 }
                 let mut call_args = Vec::new();
+                // `x.f()` is a call even with no arguments; only `x.f` is a field.
+                let parens = self.at(Punct::LParen);
                 if self.at(Punct::LParen) {
                     self.bump();
                     if !self.at(Punct::RParen) {
@@ -1772,7 +1801,7 @@ impl Parser {
                     self.expect(Punct::RParen);
                 }
                 let span = e.span.join(self.cur().span);
-                if args.is_empty() && call_args.is_empty() {
+                if args.is_empty() && call_args.is_empty() && !parens {
                     e = Expr::new(
                         ExprKind::Field {
                             recv: Box::new(e),
@@ -2045,6 +2074,10 @@ impl Parser {
                     self.expect(Punct::Bang);
                     if let Some((delim, tokens)) = self.parse_token_tree_delimited() {
                         let span = start.join(self.cur().span);
+                        if builtin_fmt::is_builtin(&name.name) {
+                            let d = builtin_fmt::check_call(&name.name, &tokens, span);
+                            self.diags.extend(d);
+                        }
                         return Expr::new(
                             ExprKind::MacroCall {
                                 name,
@@ -2071,19 +2104,19 @@ impl Parser {
     }
 
     fn starts_atom(&self) -> bool {
-        match &self.cur().kind {
+        matches!(
+            &self.cur().kind,
             TokenKind::Ident(_)
-            | TokenKind::Int { .. }
-            | TokenKind::Float { .. }
-            | TokenKind::Str(_)
-            | TokenKind::ByteStr(_)
-            | TokenKind::Char(_)
-            | TokenKind::Bool(_) => true,
-            TokenKind::P(Punct::LParen)
-            | TokenKind::P(Punct::LBrace)
-            | TokenKind::P(Punct::LBracket) => true,
-            _ => false,
-        }
+                | TokenKind::Int { .. }
+                | TokenKind::Float { .. }
+                | TokenKind::Str(_)
+                | TokenKind::ByteStr(_)
+                | TokenKind::Char(_)
+                | TokenKind::Bool(_)
+                | TokenKind::P(Punct::LParen)
+                | TokenKind::P(Punct::LBrace)
+                | TokenKind::P(Punct::LBracket)
+        )
     }
 
     fn parse_path_expr(&mut self) -> Expr {
@@ -2360,9 +2393,13 @@ impl Parser {
     fn parse_while(&mut self) -> Expr {
         let start = self.cur().span;
         self.bump();
-        self.expect(Punct::LParen);
+        // §3.3 WhileExpr: `while (Expr)` and `while Expr` are identical; a bare
+        // condition stops at the body's `{` (the block-head restriction of
+        // §3.1), exactly as `if` does.
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = true;
         let cond = self.parse_expr();
-        self.expect(Punct::RParen);
+        self.no_struct_lit = saved;
         let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
             self.bump();
             self.parse_state_inits()
@@ -2463,6 +2500,24 @@ impl Parser {
     }
 
     // ---------------------------------------------------------------- token trees
+    /// `E1004/SHADOW_BUILTIN`: a user `macro`/`syntax` may not take the name of
+    /// a builtin formatting form (§3.4).
+    fn shadow_check(&mut self, name: &Ident) {
+        if builtin_fmt::is_builtin(&name.name) {
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Name,
+                    name.span,
+                    format!(
+                        "`{}` is a builtin form and cannot be redefined (SPEC §3.4)",
+                        name.name
+                    ),
+                )
+                .with_subcode("SHADOW_BUILTIN"),
+            );
+        }
+    }
+
     fn parse_token_tree_delimited(&mut self) -> Option<(Punct, Vec<TokenTree>)> {
         let open = match &self.cur().kind {
             TokenKind::P(p @ (Punct::LParen | Punct::LBracket | Punct::LBrace)) => *p,
@@ -2558,10 +2613,12 @@ impl Parser {
             };
             let eff = self.parse_eff_clause();
             self.expect(Punct::Semi);
+            // Content imports are stored with their `#` sigil, as the string
+            // form `use \"#<hash>\"` is (§3.1, §1.3.9).
             return Some(UseDecl {
                 path: None,
                 group: vec![],
-                hash: Some(h),
+                hash: Some(format!("#{h}")),
                 alias,
                 eff,
                 span: start.join(self.cur().span),
@@ -3255,16 +3312,18 @@ impl Parser {
         let mut trait_ref = None;
         let self_ty;
         if let Some(p) = first_path {
+            // `impl Trait[Args] for T` (§3.2, `impl From[E] for T`): the
+            // arguments belong to the trait when `for` follows them.
+            let args = if self.at(Punct::LBracket) {
+                self.parse_type_args()
+            } else {
+                vec![]
+            };
             if self.at_kw("for") {
                 self.bump();
-                trait_ref = Some((p, vec![], first_start));
+                trait_ref = Some((p, args, first_start));
                 self_ty = self.parse_type();
             } else {
-                let args = if self.at(Punct::LBracket) {
-                    self.parse_type_args()
-                } else {
-                    vec![]
-                };
                 let span = first_start.join(self.cur().span);
                 self_ty = Type::new(TypeKind::Path { path: p, args }, span);
             }

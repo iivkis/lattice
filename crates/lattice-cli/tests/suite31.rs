@@ -202,7 +202,7 @@ fn the_multi_file_half_is_blocked_loudly() {
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(
         dir.join("lat.toml"),
-        "[package]\nname = \"pkg\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n\n[dependencies]\nhelper = { path = \"helper\" }\n",
+        "[package]\nname = \"pkg\"\nedition = \"3.0.6\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n\n[dependencies]\nhelper = { path = \"helper\" }\n",
     )
     .unwrap();
     std::fs::write(
@@ -220,20 +220,41 @@ fn the_multi_file_half_is_blocked_loudly() {
     let o = lat(&["check", manifest.to_str().unwrap()]);
     let text = stdout(&o);
     assert_eq!(o.status.code(), Some(1), "{text}");
-    assert!(text.contains("D-06"), "{text}");
-    assert!(text.contains("[dependencies]"), "{text}");
+    // §1.3.12 order: manifest → lock → resolution. A path dependency with no
+    // lat.lock is stopped by the lock stage before any module is read, so the
+    // answer is LOCK_STALE and MODULE_FILE must not appear at all. This is the
+    // stricter form of the earlier `LOCK_STALE`-or-nothing check: it proves the
+    // stage order, not merely that some error was printed.
+    assert!(text.contains("LOCK_STALE"), "{text}");
+    assert!(!text.contains("MODULE_FILE"), "{text}");
 
-    // A manifest *without* dependencies still cannot follow `mod helper;`.
+    // Without the path dependency, `mod helper;` resolves to `src/helper.lat`
+    // (§3.2) and the package checks.
     std::fs::write(
         dir.join("lat.toml"),
-        "[package]\nname = \"pkg\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n",
+        "[package]\nname = \"pkg\"\nedition = \"3.0.6\"\nkind = \"lib\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    let o = lat(&["check", manifest.to_str().unwrap()]);
+    let text = stdout(&o);
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(!text.contains("MODULE_FILE"), "{text}");
+
+    // A `mod` with no module file is `MODULE_FILE_NOT_FOUND` (§3.2).
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "mod absent;\n\npub fn main() -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  1\n}\n",
     )
     .unwrap();
     let o = lat(&["check", manifest.to_str().unwrap()]);
     let text = stdout(&o);
     assert_eq!(o.status.code(), Some(1), "{text}");
-    assert!(text.contains("MODULE_FILE"), "{text}");
-    assert!(text.contains("D-06"), "{text}");
+    assert!(text.contains("MODULE_FILE_NOT_FOUND"), "{text}");
+    std::fs::write(
+        dir.join("src/main.lat"),
+        "mod helper;\n\npub fn main() -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  helper::value() + 1\n}\n",
+    )
+    .unwrap();
 
     // An *inline* module is a single-file construct and does work.
     let inline = dir.join("src/inline.lat");

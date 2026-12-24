@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 /// All program variables mentioned by a goal, in deterministic order.
 pub fn goal_vars(goal: &Goal) -> Vec<String> {
     let mut vars: Vec<String> = Vec::new();
-    for (v, _) in goal.conclusion.expr.coeffs.iter() {
+    for v in goal.conclusion.expr.coeffs.keys() {
         vars.push(v.clone());
     }
     for h in &goal.hypotheses {

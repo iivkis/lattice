@@ -14,6 +14,7 @@ pub mod format;
 pub mod json;
 pub mod mask;
 pub mod stats;
+pub mod stdlib_index;
 pub mod view;
 
 pub use audit::{audit_repo, AuditReport, Check};

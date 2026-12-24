@@ -20,5 +20,6 @@ lattice-vm.workspace = true
 lattice-runtime.workspace = true
 lattice-exec.workspace = true
 lattice-tool.workspace = true
-lattice-chor.workspace = true
-lattice-diff.workspace = true
+
+[lints]
+workspace = true

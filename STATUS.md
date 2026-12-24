@@ -1,4 +1,53 @@
-# Состояние реализации LATTICE v3.0.1
+# Состояние реализации LATTICE (спека v3.0.6)
+
+## Актуально: v3.0.6 (ветка `arena/e6c2d1f3-lattice`)
+
+Проверяемо командами: `cargo fmt --all -- --check`, `cargo test --workspace
+--all-targets` (с `RUSTFLAGS=-D warnings`), `cargo run -p lattice-cli --bin lat
+-- audit-repo --root .`, `scripts/native-check.sh`. Полный прогон — в CI
+(`.github/workflows/ci.yml`), он зелёный на последнем коммите ветки.
+
+| Что | Сделано | Из | Где проверяется |
+|---|---|---|---|
+| Команды CLI (§15.2) | 3 полностью (`check`, `view`, `hash`), 12 частично (`init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`, `replay`, `conformance`), 1 нет (`lsp`) | 16 | `tests/cli_inventory.rs`, `docs/cli-inventory.md` |
+| Флаги CLI | 24 есть, 1 заглушка (`test --suite`), 9 нет | 34 | `tests/cli_inventory.rs` |
+| Коды диагностик (§15.1) | 43 поднимаются, 14 только names-only (объявлены, но не выдаются) | 57 | `lat audit-repo`, проверка `diagnostic-reachability` |
+| Тесты | 36 тестовых бинарников, ~520 тестовых функций | — | CI, job `test` |
+| Константы формата (§2.4, §1.3.7) | 7 констант, совпадают с `docs/constants.md` | 7 | `lat hash --domain constants`, проверка `domain-constants` |
+| Сьюты §16 | 33 по спеке; полностью не покрыта ни одна. Сьюта 33 (`lat mod`) частично: 15 тестов в `tests/mod_pkg.rs` по §1.3.14 | 33 | `tests/` |
+
+Что реализовано в этой версии: таксономия ошибок и константы; `lat.lock` и
+манифест (обязательные `name`/`edition`, `E8004/LOCK_STALE` до компиляции);
+`lat hash` (`#H` по функциям, `--regression`); `lat mcp` (JSON-RPC 2.0 по stdio:
+`CHECK`, `GET_MASK`); аудит `audit-repo` с проверкой констант.
+
+**Что осталось** (детали и обоснования — `DEVIATIONS.md`, запись D-33):
+
+1. `lat mod` (§1.3): реализованы 10 подкоманд (`init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`), MVS, pseudo-версии, git-выборка, кэш, vendor, `E8004/HASH_MISMATCH` при переносе тега. Не сделаны: `replace`, `dropreplace`, `release-check` (код 3), path-требования и `[replace]` (E8006), импорт элементов пакета компилятором, чтение исходников из `vendor/` при сборке, `stdlib_tree`, сьюта 33 полностью. Решения и отступления — D-39. Строковые и содержательные импорты проверяются компилятором (`E1004/UNKNOWN_IMPORT`, `E1004/IMPORT_ALIAS`, `E1004/AMBIGUOUS_CONTENT_IMPORT`, D-40).
+2. `lat verify-bundle` (§11.4): шаг доверия реализован (D-38). Не сделано: шаг «caps ⊆ манифест» (команда не принимает манифест — решение по спецификации) и TCB-верификатор (`NoTcb`).
+3. `lat replay` (§12.6, `.latr` v3): проверка трассы и детерминированный перезапуск с побайтным сравнением событий. Трассы пишет только библиотека: `lat run` флага записи не имеет (§15.2), VM порождает лишь `CapCheck`, а исходный код пока не доходит до capability-вызова. Отступление: длина не совпала → отказ (библиотечное правило префикса строже не делает). Тесты: `tests/replay.rs`, D-48.
+4. `lat conformance --op-matrix all [--fp-mode] [--json]` (§11.4): матрица VM по семействам × типам × граничным операндам, сверка с IEEE/точной арифметикой (6354 случая, `lattice-vm::conformance`). Не сделано: сторона LLVM `VM ≡ LLVM` (нет clang → `unchecked`, exit 3) и γ-выборка `fast` (§11.3) — `fast` всегда `unchecked`. Гейт зелёным не заявляется без обеих сторон. Найденные и исправленные расхождения VM: `f32` не округлялся, `fmin/fmax` не распространяли NaN. Тесты: `tests/conformance.rs`, D-49.
+5. `lat lsp` (§13) — не начат.
+6. `lat mcp`: `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` реализованы по `stdlib/` (D-37). Индекс покрывает только написанный stdlib; `#[example]`-программ пока нет.
+7. `lat init` (§1.2): скелет пакета реализован; `--module` — у `lat mod init`.
+8. Флаги, которых нет (9): `run --fp-mode/--trusted-pubkey`, `build --emit-header/--sign-key`, `test --caps`, `audit-repo --std-dir/--runtime-dir`, `format --surface/--ssmf`.
+9. Коды диагностик, которые не выдаются (14 names-only), см. `lat audit-repo`.
+10. **Языковые разделы v3.0.6 по коду не сверены полностью**: §3.3 (`TRAP_OP`; файловые `mod foo;` сделаны, D-42), §12 (`format!`, `scope`, `for-in`, `?`), §14.10a/§14.11/§14.12, Appendix I-1…I-3. Сделано: сырые строки и `while` (§2, §3.3); `#[derive]` частично — `Clone`/`Eq`/`Ord`/`Default` (D-34), `Debug`/`Hash`/`Free`/`Serialize`/`Deserialize` отвергаются `E2008/DERIVE_NOT_IMPLEMENTED`; builtin `format!`/`print!` проверяются (`FMT_SPEC`/`FMT_ARITY`/`SHADOW_BUILTIN`), раскрытие не сделано (`E1003/BUILTIN_UNLOWERED`, D-35). `?` на `Result`/`Option` проверяется (`E2001/PROPAGATE_ERROR`) и исполняется; конструкторы вариантов (`E::V(..)`, `Ok`/`Err`/`Some`/`None`) и `match` по ним исполняются (D-36). Не сделано: `From` для `?` (грамматика `ImplDecl`), `format!` раскрытие (D-35). Процент по языку неизвестен.
+11. `lat build --target lbc` не принимается (§15.1).
+12. Версия сервера и `lat --version` берутся из крейта (3.0.1), а не из редакции спеки (3.0.6).
+13. Нативная сборка проверена только в CI: локально нет clang, поэтому `scripts/native-check.sh` падает на `emit IR (loop)` (нужен `--target llvm`, который требует clang, `E5005`).
+
+Оценка: по измеримым признакам поверхность v3.0.6 реализована примерно на
+35–50%; точный процент по языку (§3–§14) не посчитан.
+
+---
+
+## Исторический снимок: v3.0.1
+
+Разделы ниже описывают состояние на v3.0.1 (490 тестов, 42/50 кодов, 30 934
+LoC). Они сохранены как история и **не актуализированы**; текущие числа — в
+разделе выше.
+
 
 Этот файл — единственное место, где заявлены гарантии. Он отвечает на два
 вопроса: **что работает** и **на каком основании** это утверждается. Там, где
@@ -102,10 +151,10 @@ runtime bounds checks» на §14.1 измерено наполовину: ни 
 порождается, но носитель доказательства не верифицируется; `build` — 0 из 10.
 
 CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs/cli-inventory.md):
-**есть 2** команды (`check`, `view`), **частично 6** (`run`, `build`, `test`,
-`audit-repo`, `doc`, `format`), **нет 7** (`init`, `verify-bundle`,
-`conformance`, `mcp`, `lsp`, `replay`, `hash`); из 34 флагов §15.2 работают 14,
-1 — заглушка (`test --suite`), 19 нет. Таблица не текст, а тест: каждая
+**есть 3** команды (`check`, `view`, `hash`), **частично 12** (`init`, `run`,
+`verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`,
+`replay`, `conformance`), **нет 1** (`lsp`); из 34 флагов §15.2 работают 24,
+1 — заглушка (`test --suite`), 9 нет. Таблица не текст, а тест: каждая
 строка — утверждение в `crates/lattice-cli/tests/cli_inventory.rs`, поэтому
 «команда есть» больше не выдаёт себя за «команда соответствует».
 
@@ -200,7 +249,7 @@ CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs
 ## Чего в этом репозитории нет
 
 Коротко (подробно — `DEVIATIONS.md`): нет слоёв `std`/`stdx` §12 и приёмочных
-сьютов §16; корпус §14 разобран и классифицирован, но не проходит (D-19…D-21); `lat` не знает `init`/`verify-bundle`/`conformance`/`replay`/`hash`/`mcp`/
+сьютов §16; корпус §14 разобран и классифицирован, но не проходит (D-19…D-21); `lat` не знает `conformance`/`hash`/`mcp`/
 `lsp`; `--target lbc` не эмитится; нативные цели требуют clang, которого в
 этой среде нет; FFI-биндинги не загружаются; хореография не генерирует Core;
 тензорный путь AD узкий. Ни одна из этих дыр не выдаётся за работающую

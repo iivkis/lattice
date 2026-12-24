@@ -18,7 +18,6 @@
 //!
 //! The crate is safe Rust: it writes text and, when a toolchain is present, runs
 //! it — it never generates code in-process.
-
 #![forbid(unsafe_code)]
 
 pub mod driver;

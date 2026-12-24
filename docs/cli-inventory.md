@@ -18,31 +18,32 @@
 
 | §15.2 | Статус | Чего не хватает | Проверка (`lat …`) |
 |---|---|---|---|
-| `init <dir> [--lib\|--bin]` | **нет** | всё: скелет пакета, `lat.toml`, `--lib`/`--bin` | `init /tmp/x` → 2, `unknown command `init`` |
+| `init <dir> [--lib\|--bin]` | **частично** | скелет пакета: `lat.toml` и `src/main.lat`, `--lib`/`--bin`; `--module` есть только у `lat mod init` | `init /tmp/x --bin` → 0; повторно → 1 `E1006/MODULE_EXISTS` |
+| `mod <подкоманда>` (13 подкоманд, §1.3.10) | **частично** | реализованы `init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`: MVS, `lat.lock`, git-выборка, кэш, vendor, строгий `modules.txt`; **не сделаны** `replace`, `dropreplace`, `release-check` (код 3), path-требования и `[replace]` (E8006), сьюта 33 частично (`tests/mod_pkg.rs`, D-39) | `mod add github.com/acme/httpie` → 0; `mod add …/verifier/v2@v1.0.0` → 1 `VERSION_MAJOR_MISMATCH`; `mod replace …` → 3 |
 | `check <file\|lat.toml> [--triple] [--json] [--first]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьют 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic]` | **частично** | `.latb` как вход, `--fp-mode`, `--trusted-pubkey` | `run f.lat --entry main --caps sql` → 0; `run x.latb` → 1 `E1001/IO`; `run f.lat --fp-mode strict` → 2 |
-| `verify-bundle <file.latb> [--trusted-pubkey]` | **нет** | всё; нет ни `.latb`-подписи, ни проверки сертификата коллаборатора | `verify-bundle x.latb` → 2 |
+| `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | шаг доверия (подпись по ключу или TCB-проверка); нет шага «caps ⊆ манифест» — команда не принимает манифест (D-38); TCB-верификатора нет, поэтому без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
 | `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] -o` | **частично** | `--target lbc`, `--emit-header`, `--sign-key` (подпись артефакта) | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header` → 2; `--sign-key` → 2 |
 | `test [<file\|lat.toml>] [--suite <1..32\|all>] [--caps]` | **частично** | `--suite N` — **заглушка** (отбор `#[test]` по позиции mod 32, не семантические сьюты §16); `--caps`; файл обязателен (в §15.2 — нет) | `test f.lat --suite 3` → 0, `no #[test] functions`; `test` без файла → 1 `E1001/USAGE`; `--caps sql` → 2 |
-| `conformance --op-matrix all [--fp-mode]` | **нет** | всё; сьют 20 §16 заблокирован | `conformance --op-matrix all` → 2 |
+| `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | матрица VM по семействам × типам × граничным операндам §11.4 со сверкой с IEEE/точной арифметикой (`lattice-vm::conformance`, 6354 случая). **Не сделано:** сторона LLVM `VM ≡ LLVM` (нет clang на хосте, отмечается как `unchecked`), γ-выборка `fast` (§11.3) — `fast` всегда `unchecked`. Код 0 только при полностью проверенном прогоне; 3 — без расхождений, но не проверено; 1 — расхождение. Сьют 20 §16 не закрыт | `conformance --op-matrix all` → 3 (`unchecked`, 6354 passed); `--op-matrix some` → 2 |
 | `audit-repo [--std-dir] [--runtime-dir]` | **частично** | оба флага; корень берётся из cwd (наше `--root` — расширение, см. ниже) | `audit-repo` → 0, `9 checks, 0 failed`; `--std-dir std/` → 2 |
 | `doc <file\|std/> -o <dir>` | **частично** | каталог (`std/`) как аргумент; `-o` необязателен (без него — markdown в stdout) | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc stdlib/std` → 1 `E1001/IO` |
-| `mcp [--mask] [--stats]` | **нет** | всё | `mcp` → 2 |
+| `mcp [--mask] [--stats]` | **частично** | JSON-RPC по stdio: `CHECK`, `GET_MASK`, `--stats`, `--mask`; нет `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` (не в `tools/list`, ошибка JSON-RPC) | `mcp --mask surface` → JSON |
 | `lsp` | **нет** | всё | `lsp` → 2 |
-| `replay <file.lat> <file.latr> [--entry]` | **нет** | всё; `.latr` v3 читается библиотекой, но команды нет | `replay f.lat x.latr` → 2 |
+| `replay <file.lat> <file.latr> [--entry]` | **частично** | проверка трассы (framing, число записей, плотная последовательность; v2 → предупреждение `E8003`), детерминированный перезапуск программы и сравнение событий; трассы пишет только библиотека (`lattice-runtime::Recorder`), `lat run` трассу не пишет (нет флага в §15.2); VM записывает `CapCheck`, источник их пока не порождает | `replay f.lat t.latr` → 0 для пустой трассы; v2 → 0 с `E8003`; мусор → 1 `E8001`; лишняя запись → 1; без трассы → 2 |
 | `format <file> [--surface\|--ssmf]` | **частично** | `--surface` (= текущий режим, но не объявлен), `--ssmf` | `format f.lat` → 0 (в stdout); `--surface` → 2; `--ssmf` → 2 |
 | `view <file> [--human\|--skel]` | **есть** | — (плюс `--ssmf`, который §2.3 и обещает) | `view f.lat --human` → 0; `--skel` → 0; `--ssmf` → 0 |
-| `hash <file>` / `--domain constants` / `--regression <prev>` | **нет** | всё; `#H` считается библиотекой, но не из CLI | `hash f.lat` → 2 |
+| `hash <file>` / `--domain constants` / `--regression <prev>` | **есть** | `#H` по функциям (§2.4), константы, проверка регрессии (exit 1) | `hash --domain bogus` → 2 |
 
-**Команды — это разбиение, а не пересечение категорий.** 15 строк §15.2,
+**Команды — это разбиение, а не пересечение категорий.** 16 команд §15.2,
 каждая ровно в одной категории:
 
 | Категория | Сколько | Какие |
 |---|---|---|
-| есть | **2** | `check`, `view` |
-| частично | **6** | `run`, `build`, `test`, `audit-repo`, `doc`, `format` |
-| нет | **7** | `init`, `verify-bundle`, `conformance`, `mcp`, `lsp`, `replay`, `hash` |
-| **сумма** | **15** | = числу строк §15.2 |
+| есть | **3** | `check`, `view`, `hash` |
+| частично | **12** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`, `replay`, `conformance` |
+| нет | **1** | `lsp` |
+| **сумма** | **16** | = числу команд §15.2 |
 
 «Заглушка» — категория *флага*, а не команды: `test` остаётся «частично», потому
 что внутри него один флаг-заглушка (`--suite N`) и один отсутствующий (`--caps`).
@@ -56,7 +57,7 @@
 ## Флаги §15.2
 
 В §15.2 упомянуты **34** пары «команда + флаг». Разложение по трём состояниям:
-**есть 14**, **заглушка 1** (`test --suite`), **нет 19**; сумма 34. Флаг, которого
+**есть 24**, **заглушка 1** (`test --suite`), **нет 9**; сумма 34. Флаг, которого
 нет в столбце «Есть», отвергается кодом 2 и не игнорируется молча.
 
 Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`,
@@ -66,26 +67,26 @@
 
 | Команда | Есть | Заглушка | Нет |
 |---|---|---|---|
-| `init` | — | — | `--lib`, `--bin` |
+| `init` | `--lib`, `--bin` | — | — |
 | `check` | `--json`, `--first`, `--triple` | — | — |
 | `run` | `--entry`, `--caps`, `--deterministic` | — | `--fp-mode`, `--trusted-pubkey` |
-| `verify-bundle` | — | — | `--trusted-pubkey` |
+| `verify-bundle` | `--trusted-pubkey` | — | — |
 | `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--fp-mode`, `-o` | — | `--target lbc`, `--emit-header`, `--sign-key` |
 | `test` | — | `--suite` | `--caps` |
-| `conformance` | — | — | `--op-matrix`, `--fp-mode` |
+| `conformance` | `--op-matrix`, `--fp-mode`, `--json` | — | — |
 | `audit-repo` | — | — | `--std-dir`, `--runtime-dir` |
 | `doc` | `-o` (необязателен) | — | — |
-| `mcp` | — | — | `--mask`, `--stats` |
+| `mcp` | `--mask`, `--stats` | — | — |
 | `replay` | — | — | `--entry` |
 | `format` | — | — | `--surface`, `--ssmf` |
 | `view` | `--human`, `--skel` | — | — |
-| `hash` | — | — | `--domain`, `--regression` |
+| `hash` | `--domain`, `--regression` | — | — |
 
 | | Сколько |
 |---|---|
-| есть | **14** |
+| есть | **22** |
 | заглушка | **1** (`test --suite`) |
-| нет | **19** |
+| нет | **11** |
 | **сумма** | **34** |
 
 ## Расхождения: что есть у нас, но не в §15.2

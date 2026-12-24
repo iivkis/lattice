@@ -65,9 +65,16 @@ impl Default for Options {
 
 /// Analyze `src` as if it lived at `path`.
 pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
-    let file = lattice_expand::parse_file(src);
-    if !file.diagnostics.is_empty() {
+    let mut file = lattice_expand::parse_file(src);
+    // §3.2 file modules: `mod x;` is loaded from `<dir>/x.lat` or `<dir>/x/mod.lat`.
+    let mut module_diags = Vec::new();
+    let dir = std::path::Path::new(path)
+        .parent()
+        .unwrap_or(std::path::Path::new("."));
+    load_module_files(&mut file.items, dir, &mut module_diags);
+    if !file.diagnostics.is_empty() || !module_diags.is_empty() {
         let mut diagnostics = file.diagnostics.clone();
+        diagnostics.extend(module_diags);
         order(&mut diagnostics);
         return Analyzed {
             path: path.into(),
@@ -88,7 +95,7 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
         &ExpandConfig {
             policy: opts.policy,
             preflight: opts.preflight,
-            shape: opts.shape.clone(),
+            shape: opts.shape,
             facts,
             ..ExpandConfig::default()
         },
@@ -123,6 +130,66 @@ pub fn analyze_file(path: &str, opts: &Options) -> std::io::Result<Analyzed> {
     Ok(analyze(path, &src, opts))
 }
 
+/// Resolve every `mod name;` in `items` against `dir` (§3.2): the module file is
+/// `<dir>/name.lat` or `<dir>/name/mod.lat`, and exactly one must exist. A loaded
+/// file's own `mod` declarations resolve against the directory it lives in.
+fn load_module_files(
+    items: &mut [lattice_ast::surface::Item],
+    dir: &std::path::Path,
+    out: &mut Vec<Diagnostic>,
+) {
+    use lattice_ast::surface::ItemKind;
+    for item in items.iter_mut() {
+        let ItemKind::Mod(m) = &mut item.kind else {
+            continue;
+        };
+        if let Some(inner) = &mut m.items {
+            load_module_files(inner, dir, out);
+            continue;
+        }
+        let name = m.name.name.clone();
+        let flat = dir.join(format!("{name}.lat"));
+        let nested = dir.join(&name).join("mod.lat");
+        let found: Vec<std::path::PathBuf> =
+            [flat, nested].into_iter().filter(|p| p.is_file()).collect();
+        match found.as_slice() {
+            [] => out.push(
+                Diagnostic::new(
+                    ErrorCode::Name,
+                    m.span,
+                    format!(
+                        "`mod {name};` has no module file `{name}.lat` or `{name}/mod.lat` (§3.2)"
+                    ),
+                )
+                .with_subcode("MODULE_FILE_NOT_FOUND"),
+            ),
+            [path] => match std::fs::read_to_string(path) {
+                Err(e) => out.push(Diagnostic::new(
+                    ErrorCode::Lex,
+                    m.span,
+                    format!("cannot read `{}`: {e}", path.display()),
+                )
+                .with_subcode("IO")),
+                Ok(src) => {
+                    let mut file = lattice_expand::parse_file(&src);
+                    out.append(&mut file.diagnostics);
+                    let child = path.parent().unwrap_or(std::path::Path::new("."));
+                    load_module_files(&mut file.items, child, out);
+                    m.items = Some(file.items);
+                }
+            },
+            _ => out.push(
+                Diagnostic::new(
+                    ErrorCode::Name,
+                    m.span,
+                    format!("`mod {name};` is ambiguous: both `{name}.lat` and `{name}/mod.lat` exist (§3.2)"),
+                )
+                .with_subcode("AMBIGUOUS_MODULE_FILE"),
+            ),
+        }
+    }
+}
+
 fn tactic_for(kind: ObligationKind) -> Tactic {
     match kind {
         ObligationKind::Index => Tactic::Arr,
@@ -151,6 +218,7 @@ fn error_code(code: &str) -> ErrorCode {
         "E1003" => Macro,
         "E1004" => Name,
         "E1005" => Cfg,
+        "E1006" => Package,
         "E2001" => Type,
         "E2002" => NotCopy,
         "E2003" => NotPodCabi,
@@ -158,6 +226,7 @@ fn error_code(code: &str) -> ErrorCode {
         "E2005" => NotSend,
         "E2006" => NotSync,
         "E2007" => MutBorrow,
+        "E2008" => Derive,
         "E3001" => DoubleConsume,
         "E3002" => Borrow,
         "E3003" => Leak,
@@ -172,6 +241,7 @@ fn error_code(code: &str) -> ErrorCode {
         "E4005" => Termination,
         "E4006" => Separation,
         "E4007" => Cost,
+        "E4008" => CostUnderivable,
         "E5001" => RawEscape,
         "E5002" => FfiBoundary,
         "E5003" => HeaderMismatch,
@@ -192,9 +262,13 @@ fn error_code(code: &str) -> ErrorCode {
         "E7009" => PrimitiveObsession,
         "E7010" => UnreachableArm,
         "E7012" => Disconnected,
+        "E7013" => TrapSite,
         "E8001" => Bundle,
         "E8002" => RuntimeCap,
         "E8003" => LatrTooOld,
+        "E8004" => Lock,
+        "E8005" => Vendor,
+        "E8006" => Fetch,
         _ => Proof,
     }
 }

@@ -138,6 +138,12 @@ impl<'a> Lexer<'a> {
             "b" if self.pos < self.src.len() && self.src[self.pos] == b'"' => {
                 self.lex_string(true, 1);
             }
+            // §2: `r"…"` and `r#"…"#` — a raw string, only when the opener is
+            // complete; `r#ident` never reaches here (no quote after the hashes).
+            "r" if self.raw_hashes().is_some() => {
+                let n = self.raw_hashes().unwrap_or(0);
+                self.lex_raw_string(n, 1);
+            }
             _ => self.push(TokenKind::Ident(word.to_string()), start),
         }
     }
@@ -448,6 +454,51 @@ impl<'a> Lexer<'a> {
         })
     }
 
+    /// Number of `#` after an `r` if a `"` follows them, else `None`.
+    fn raw_hashes(&self) -> Option<usize> {
+        let mut i = self.pos;
+        let mut n = 0;
+        while i < self.src.len() && self.src[i] == b'#' {
+            n += 1;
+            i += 1;
+        }
+        (i < self.src.len() && self.src[i] == b'"').then_some(n)
+    }
+
+    /// Does the closing `"` at `self.pos` carry the opener's `hashes` count?
+    fn closes_raw(&self, hashes: usize) -> bool {
+        self.src.len() > self.pos + hashes
+            && self.src[self.pos + 1..=self.pos + hashes]
+                .iter()
+                .all(|&b| b == b'#')
+    }
+
+    /// A raw string body is verbatim: no escapes, newlines allowed, and the
+    /// terminator must match the opener's hash count (§2). Type `&'static str`.
+    fn lex_raw_string(&mut self, hashes: usize, prefix_len: usize) {
+        let start = self.pos - prefix_len;
+        self.pos += hashes + 1; // over the hashes and the opening quote
+        let body_start = self.pos;
+        loop {
+            if self.pos >= self.src.len() {
+                self.err(
+                    Span::new(start as u32, self.pos as u32),
+                    "unterminated raw string literal",
+                    None,
+                );
+                self.push(TokenKind::Str(String::new()), start);
+                return;
+            }
+            if self.src[self.pos] == b'"' && self.closes_raw(hashes) {
+                let body = self.text[body_start..self.pos].to_string();
+                self.pos += 1 + hashes;
+                self.push(TokenKind::Str(body), start);
+                return;
+            }
+            self.pos += self.peek_char().len_utf8();
+        }
+    }
+
     fn lex_string(&mut self, is_bytes: bool, prefix_len: usize) {
         let start = self.pos - prefix_len;
         // self.pos points at the opening quote
@@ -689,6 +740,23 @@ mod tests {
         assert!(matches!(&k[1], TokenKind::Lifetime(s) if s == "static"));
         assert!(matches!(k[2], TokenKind::Char('\n')));
         assert!(matches!(&k[3], TokenKind::Lifetime(s) if s == "x"));
+    }
+
+    #[test]
+    fn raw_strings_are_verbatim() {
+        let k = kinds("r\"a\\nb\" r#\"x\"y\"# r##\"\"#\"##");
+        assert!(matches!(&k[0], TokenKind::Str(s) if s == "a\\nb"), "{k:?}");
+        assert!(matches!(&k[1], TokenKind::Str(s) if s == "x\"y"), "{k:?}");
+        assert!(matches!(&k[2], TokenKind::Str(s) if s == "\"#"), "{k:?}");
+    }
+
+    #[test]
+    fn an_unterminated_raw_string_is_an_error() {
+        let (_, diags) = lex("r#\"abc\"");
+        assert!(
+            !diags.is_empty(),
+            "unterminated raw string must be reported"
+        );
     }
 
     #[test]

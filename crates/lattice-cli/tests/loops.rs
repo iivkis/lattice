@@ -224,3 +224,28 @@ pub fn f(x: u64) -> u64
 "#;
     assert_eq!(run("if_expr", src, "f", &["5"]), "6");
 }
+
+/// §3.3 WhileExpr: `while (Expr)` and `while Expr` are the same production.
+/// The §14.11 example `while true { … }` must parse as written.
+#[test]
+fn bare_and_parenthesised_while_conditions_are_identical() {
+    let body = "  let mut i: u64 = 0;\n  while {COND} with (i = 0) meas (n - i, i) inv (i <= n) {\n    i = i + 1;\n  }\n  i\n";
+    for cond in ["i < n", "(i < n)", "(i < n) && (n > 0)"] {
+        let src = format!(
+            "pub fn s(n: u64) -> u64\n  eff() cost(time <= 64, work <= 64, mem = 0)\n{{\n{}}}\n",
+            body.replace("{COND}", cond)
+        );
+        let p = scratch(&format!("while-{}", cond.len()), &src);
+        let o = lat(&["check", p.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(0), "`while {cond}`: {}", stdout(&o));
+    }
+}
+
+/// §2: `r"…"` and `r#"…"#` are verbatim `&'static str` literals.
+#[test]
+fn raw_strings_are_accepted_verbatim() {
+    let src = "pub fn s() -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  let x = r#\"a\"b\\n\"#;\n  1\n}\n";
+    let p = scratch("raw-string", src);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+}

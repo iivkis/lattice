@@ -19,6 +19,7 @@
 use crate::bind::{self, BindTable, Preflight};
 use crate::capture;
 use crate::cfg::{self, TargetFacts};
+use crate::derive;
 use crate::effects;
 use crate::gates::{self, CrateShape};
 use crate::lower::{self, Lowered};
@@ -128,6 +129,12 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
         }
     }
 
+    // The items as the programmer wrote them, before `#[derive]` synthesis.
+    let user_items = kept.clone();
+
+    // 1b. `#[derive]` synthesis (§12.2): generated impls are ordinary items.
+    let kept = derive::expand_derives(&kept, &mut ex.diagnostics);
+
     // 2. Macro expansion (bounded, hygienic).
     let (macro_table, macro_diags) = MacroTable::collect(&kept);
     ex.diagnostics.extend(macro_diags);
@@ -143,9 +150,8 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     ex.diagnostics.append(&mut name_diags);
 
     // 4. Types, predicates and layout.
-    let mut type_diags = Vec::new();
-    let types = TypeTable::build(&expanded, &mut type_diags);
-    ex.diagnostics.append(&mut type_diags);
+    let types = TypeTable::build(&expanded);
+    copy_clone_overlap(&user_items, &types, &mut ex.diagnostics);
 
     // 5. Binds.
     let mut bind_diags = Vec::new();
@@ -205,12 +211,36 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     for (module, item) in &flat {
         match &item.kind {
             ItemKind::Fn(decl) => {
-                lower_one(decl, module, &types, &mut lowered);
+                lower_one(decl, &decl.name.name, None, module, &types, &mut lowered);
             }
             ItemKind::Impl(imp) => {
+                // A method is called as `Type::name` (`lower_method`), so it is
+                // lowered under that qualified name (D-45).
+                let owner = lattice_expand_head(&imp.self_ty);
+                // `impl Trait[Arg] for T` may repeat a method name per `Arg`
+                // (`From[E]`), so the symbol carries the argument head.
+                let arg = imp
+                    .trait_ref
+                    .as_ref()
+                    .and_then(|(_, args, _)| args.first())
+                    .and_then(|a| match a {
+                        lattice_ast::surface::TypeArg::Type(t) => Some(lattice_expand_head(t)),
+                        _ => None,
+                    });
                 for it in &imp.items {
                     if let lattice_ast::surface::ImplItem::Fn(decl) = it {
-                        lower_one(decl, module, &types, &mut lowered);
+                        let qualified = match &arg {
+                            Some(a) => lower::method_symbol(&owner, &decl.name.name, Some(a)),
+                            None => format!("{owner}::{}", decl.name.name),
+                        };
+                        lower_one(
+                            decl,
+                            &qualified,
+                            Some(&imp.self_ty),
+                            module,
+                            &types,
+                            &mut lowered,
+                        );
                     }
                 }
             }
@@ -258,7 +288,49 @@ fn synth_entry(decl: &FnDecl) -> name::ItemEntry {
     }
 }
 
-fn lower_one(decl: &FnDecl, module: &[String], types: &TypeTable, out: &mut Lowered) {
+/// The head name of an impl's self type, as method calls spell it.
+/// §3.2: a `Copy` type MUST NOT have a manual `Clone` impl; `Clone` for it is
+/// compiler-provided. Only the programmer's own impls are checked (derived ones
+/// are generated, not written).
+fn copy_clone_overlap(items: &[Item], types: &TypeTable, out: &mut Vec<Diagnostic>) {
+    for item in items {
+        let ItemKind::Impl(imp) = &item.kind else {
+            continue;
+        };
+        let Some((path, _, _)) = &imp.trait_ref else {
+            continue;
+        };
+        if path.segments.last().map(|s| s.name.as_str()) != Some("Clone") {
+            continue;
+        }
+        if types.holds(&imp.self_ty, "Copy") {
+            out.push(
+                Diagnostic::new(
+                    lattice_ast::diag::ErrorCode::Name,
+                    imp.span,
+                    format!(
+                        "`{}` is Copy and must not implement Clone manually: Clone is compiler-provided (SPEC §3.2)",
+                        lattice_expand_head(&imp.self_ty)
+                    ),
+                )
+                .with_subcode("COPY_CLONE_OVERLAP"),
+            );
+        }
+    }
+}
+
+fn lattice_expand_head(ty: &lattice_ast::surface::Type) -> String {
+    crate::types::head_name(ty)
+}
+
+fn lower_one(
+    decl: &FnDecl,
+    name: &str,
+    self_ty: Option<&lattice_ast::surface::Type>,
+    module: &[String],
+    types: &TypeTable,
+    out: &mut Lowered,
+) {
     let kind = if decl.is_stream {
         lattice_ast::core::FnKind::Stream
     } else if decl.chor.is_some() {
@@ -266,7 +338,10 @@ fn lower_one(decl: &FnDecl, module: &[String], types: &TypeTable, out: &mut Lowe
     } else {
         lattice_ast::core::FnKind::Sync
     };
-    let mut lowerer = lower::Lowerer::new(types, module.to_vec(), decl.name.name.clone());
+    let mut lowerer = lower::Lowerer::new(types, module.to_vec(), name.to_string());
+    if let Some(t) = self_ty {
+        lowerer.set_self_ty(t.clone());
+    }
     let f = lowerer.lower_fn(decl, kind);
     if let Some(f) = f {
         out.funcs.push(f);

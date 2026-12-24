@@ -6,7 +6,7 @@
 //! the aggregate padded to its strictest member.
 
 use lattice_ast::surface::{Type, TypeKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How a type may be laid out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,11 +71,20 @@ pub struct LayoutEnv {
     pub structs: BTreeMap<String, (Repr, Vec<Type>)>,
     /// Explicit layout overrides (`#[repr("C", size = 8)]`-style facts).
     pub fixed: BTreeMap<String, Layout>,
+    /// Aggregates whose fields live in the value rather than in a layout
+    /// (enums, and structs without `repr(C)`): carried as one opaque word
+    /// when they cross a region (§4.1). `layout()` still reports them as
+    /// having no layout.
+    pub aggregates: BTreeSet<String>,
 }
 
 impl LayoutEnv {
     pub fn add_struct(&mut self, name: impl Into<String>, repr: Repr, fields: Vec<Type>) {
         self.structs.insert(name.into(), (repr, fields));
+    }
+
+    pub fn add_aggregate(&mut self, name: impl Into<String>) {
+        self.aggregates.insert(name.into());
     }
 
     /// The layout of `ty`, or `None` when it has no machine representation.

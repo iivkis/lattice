@@ -46,7 +46,7 @@ fn corpus_parses_expands_and_lowers() {
             },
         );
         assert!(
-            ex.lowered.funcs.len() >= 1,
+            !ex.lowered.funcs.is_empty(),
             "{name}: no Core functions were produced (diagnostics: {:?})",
             ex.diagnostics
                 .iter()
@@ -86,7 +86,7 @@ fn every_function_gets_an_effect_verdict() {
         // A function either has an attached effect certificate or a diagnostic
         // explaining why its declared ceiling could not be justified: silence is
         // never allowed.
-        for (fname, _) in ex.effects.iter() {
+        for fname in ex.effects.keys() {
             let certified = ex.effect_certs.iter().any(|(n, _)| n == fname);
             let explained = ex
                 .diagnostics

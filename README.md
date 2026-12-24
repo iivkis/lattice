@@ -1,6 +1,12 @@
-# LATTICE v3.0.1 — reference implementation
+# LATTICE v3.0.6 — reference implementation
 
-A Rust implementation of the LATTICE v3.0.1 specification: a statically checked
+> **Статус.** Реализация частичная: CLI — 3 команды полностью, 7 частично,
+> 6 нет; часть кодов диагностик не выдаётся; `lat mod`, `verify-bundle`,
+> `replay`, `lsp` не реализованы. Актуальный список — в
+> [`STATUS.md`](STATUS.md) (раздел v3.0.6) и [`DEVIATIONS.md`](DEVIATIONS.md)
+> (D-33). Числа ниже относятся к спецификации v3.0.6.
+
+A Rust implementation of the LATTICE v3.0.6 specification: a statically checked
 systems language with linear ownership, information-flow labels, effect and
 capability tracking, cost contracts with certified proofs, choreographies, and
 reverse-mode differentiation.

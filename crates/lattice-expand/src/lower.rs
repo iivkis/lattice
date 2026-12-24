@@ -15,7 +15,9 @@
 //! * Terminator contexts are checked, never repaired (`E1004/TERMINATOR_CONTEXT`).
 
 use crate::capture;
-use crate::types::{head_name, index_bound, type_arg_expr, type_args, type_key, TypeTable};
+use crate::types::{
+    head_name, index_bound, scalar_primitive, type_arg_expr, type_args, type_key, TypeTable,
+};
 use lattice_ast::core::{
     ArithKind, ArithMode, CallTarget, CoreFn, CoreInstr, CoreParam, CoreRegion, Decay, FnKind,
     LitVal, Op, PrimTy, RegionId, Terminator, ValueId,
@@ -124,6 +126,9 @@ impl Typed {
 
 #[derive(Clone, Debug)]
 struct Bind {
+    /// The type was written by the programmer (annotated `let`, parameter), so
+    /// it is not a default guess and may be checked against (D-47).
+    declared: bool,
     ty: Type,
     op: Operand,
     label: Label,
@@ -141,6 +146,99 @@ enum Ctx {
     Stream,
     Chor,
     Closure,
+}
+
+/// Value of an unsuffixed integer constant expression built from literals with
+/// unary `-` and binary `+ - *`. `None` for anything else, for suffixed
+/// literals, or when the arithmetic leaves `i128`.
+fn const_int(e: &Expr) -> Option<i128> {
+    match &e.kind {
+        ExprKind::Lit(Lit::Int {
+            value,
+            suffix: None,
+        }) => Some(*value),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => const_int(expr)?.checked_neg(),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (a, b) = (const_int(lhs)?, const_int(rhs)?);
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A literal expression checked against a declared type (SPEC §3.1). Only
+/// primitive declared types and literal forms whose type is certain are
+/// checked; anything else is left to the rest of the lowering.
+///
+/// * a negative constant where an unsigned integer is required → `NEGATIVE_UNSIGNED`;
+/// * a literal of another primitive class (`true` for an integer, `2.5` for an
+///   integer, `'a'` for a number, `"s"` for any scalar) → `LITERAL_MISMATCH`.
+///
+/// An unsuffixed integer may initialise a float, as before.
+fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
+    if is_unsigned_int(ty) && matches!(const_int(e), Some(v) if v < 0) {
+        return Err(negative_unsigned(e.span, ty));
+    }
+    let head = head_name(ty);
+    let is_int = crate::types::is_integer_name(&head);
+    let is_float = matches!(head.as_str(), "f16" | "bf16" | "f32" | "f64");
+    let is_scalar = is_int || is_float || matches!(head.as_str(), "bool" | "char");
+    if !is_scalar {
+        return Ok(());
+    }
+    let mismatch = match &e.kind {
+        ExprKind::Lit(Lit::Bool(_)) => head != "bool",
+        ExprKind::Lit(Lit::Char(_)) => head != "char",
+        ExprKind::Lit(Lit::Str(_)) => true,
+        ExprKind::Lit(Lit::Int {
+            suffix: Some(sfx), ..
+        }) => scalar_primitive(&path_type(sfx, e.span)) != scalar_primitive(ty),
+        ExprKind::Lit(Lit::Float { .. }) => is_int || head == "bool" || head == "char",
+        ExprKind::Lit(Lit::Int { suffix: None, .. })
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+            if const_int(e).is_some() =>
+        {
+            head == "bool" || head == "char"
+        }
+        _ => false,
+    };
+    if mismatch {
+        return Err(Diagnostic::new(
+            ErrorCode::Type,
+            e.span,
+            format!("literal does not have the declared type `{head}`"),
+        )
+        .with_subcode("LITERAL_MISMATCH"));
+    }
+    Ok(())
+}
+
+/// `E2001/NEGATIVE_UNSIGNED` (D-44): a negative constant where an unsigned
+/// integer is required (annotated `let`, unsigned return, unsigned argument).
+fn negative_unsigned(span: Span, ty: &Type) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Type,
+        span,
+        format!(
+            "negative constant cannot be a `{}` (unsigned) value",
+            head_name(ty)
+        ),
+    )
+    .with_subcode("NEGATIVE_UNSIGNED")
+}
+
+/// `true` for the unsigned integer types (`u8`..`u64`, C unsigned aliases).
+fn is_unsigned_int(ty: &Type) -> bool {
+    crate::types::unsigned_int_name(ty)
 }
 
 fn scalar_of(ty: &Type) -> PrimTy {
@@ -261,10 +359,8 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
                 BinOp::Mul => {
                     if let Some(k) = a.as_constant() {
                         Some(b.scale(k))
-                    } else if let Some(k) = b.as_constant() {
-                        Some(a.scale(k))
                     } else {
-                        None
+                        b.as_constant().map(|k| a.scale(k))
                     }
                 }
                 BinOp::Div => {
@@ -485,6 +581,16 @@ fn constraints_from_cmp(
     Some(out)
 }
 
+/// The symbol of an impl method (§3.2). Methods of `impl Trait[Arg] for T`
+/// carry the argument head, so `impl From[A] for T` and `impl From[B] for T`
+/// lower to different functions.
+pub fn method_symbol(owner: &str, name: &str, arg: Option<&str>) -> String {
+    match arg {
+        Some(a) => format!("{owner}::{name}@{a}"),
+        None => format!("{owner}::{name}"),
+    }
+}
+
 pub fn ghost_name(name: &str) -> String {
     name.to_string()
 }
@@ -655,6 +761,12 @@ pub struct Lowerer<'a> {
     table: &'a TypeTable,
     module: Vec<String>,
     fn_name: String,
+    /// The self type of the enclosing `impl`, for `self`, `&self` and `Self`
+    /// in parameter types (D-46). `None` outside an impl.
+    self_ty: Option<Type>,
+    /// Declared result of the function whose body block is about to be lowered;
+    /// taken by that block so nested blocks do not see it (D-47).
+    fn_body_ret: Option<Type>,
     regions: Vec<CoreRegion>,
     cur: usize,
     next_region: u32,
@@ -696,6 +808,8 @@ impl<'a> Lowerer<'a> {
             table,
             module,
             fn_name,
+            self_ty: None,
+            fn_body_ret: None,
             regions: Vec::new(),
             cur: 0,
             next_region: 1,
@@ -818,6 +932,7 @@ impl<'a> Lowerer<'a> {
             last.insert(
                 name.to_string(),
                 Bind {
+                    declared: false,
                     ty,
                     op,
                     label,
@@ -826,6 +941,13 @@ impl<'a> Lowerer<'a> {
                     is_state,
                 },
             );
+        }
+    }
+
+    /// Mark the innermost binding `name` as declared by the programmer (D-47).
+    fn mark_declared(&mut self, name: &str) {
+        if let Some(b) = self.env.last_mut().and_then(|s| s.get_mut(name)) {
+            b.declared = true;
         }
     }
 
@@ -1023,6 +1145,44 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower a function declaration into Core.
+    /// `Self` in a parameter type, replaced by the impl's self type (D-46).
+    /// Only the positions a parameter type can hold it are rewritten.
+    fn subst_self(&self, ty: &Type) -> Type {
+        let Some(self_ty) = &self.self_ty else {
+            return ty.clone();
+        };
+        match &ty.kind {
+            TypeKind::Path { path, args }
+                if args.is_empty()
+                    && path.segments.len() == 1
+                    && path.segments[0].name == "Self" =>
+            {
+                self_ty.clone()
+            }
+            TypeKind::Own(inner) => {
+                Type::new(TypeKind::Own(Box::new(self.subst_self(inner))), ty.span)
+            }
+            TypeKind::Borrow {
+                lifetime,
+                mutable,
+                inner,
+            } => Type::new(
+                TypeKind::Borrow {
+                    lifetime: lifetime.clone(),
+                    mutable: *mutable,
+                    inner: Box::new(self.subst_self(inner)),
+                },
+                ty.span,
+            ),
+            _ => ty.clone(),
+        }
+    }
+
+    /// Declare the enclosing impl's self type (D-46).
+    pub fn set_self_ty(&mut self, ty: Type) {
+        self.self_ty = Some(ty);
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
         let entry = self.new_region("entry");
         self.cur = self.index_of(entry);
@@ -1034,17 +1194,25 @@ impl<'a> Lowerer<'a> {
         self.rets = decl
             .ret
             .as_ref()
-            .map(|r| r.components.iter().map(|c| c.ty.clone()).collect())
+            .map(|r| {
+                r.components
+                    .iter()
+                    .map(|c| self.subst_self(&c.ty))
+                    .collect()
+            })
             .unwrap_or_default();
         self.ret_ty = self.rets.clone();
         for p in &decl.params {
-            let ty = p.ty().cloned().unwrap_or_else(|| Type::unit(p.span));
+            let ty = match p.ty() {
+                Some(t) => self.subst_self(t),
+                None => self.self_ty.clone().unwrap_or_else(|| Type::unit(p.span)),
+            };
             let name = match p.named() {
                 Some(n) => n.name.clone(),
                 None => match &p.kind {
                     lattice_ast::surface::ParamKind::SelfRef { mutable } => {
-                        let v = self.fresh_value();
-                        self.emit_to(
+                        // The Ghost result *is* the parameter value (D-46).
+                        let v = self.emit_to(
                             entry,
                             Op::Ghost {
                                 note: "self".into(),
@@ -1052,7 +1220,18 @@ impl<'a> Lowerer<'a> {
                             vec![],
                             vec![],
                         );
-                        let ty_self = Type::unit(p.span);
+                        // `&self` is a borrow of the impl's self type (D-46).
+                        let ty_self = match &self.self_ty {
+                            Some(t) => Type::new(
+                                TypeKind::Borrow {
+                                    lifetime: None,
+                                    mutable: *mutable,
+                                    inner: Box::new(t.clone()),
+                                },
+                                p.span,
+                            ),
+                            None => Type::unit(p.span),
+                        };
                         let mode = if *mutable {
                             Mode::BorrowMut
                         } else {
@@ -1077,8 +1256,9 @@ impl<'a> Lowerer<'a> {
                 ty: ty.clone(),
                 mode,
             });
-            let v = self.fresh_value();
-            self.emit_to(
+            // The Ghost result *is* the parameter value, so erasure can find
+            // the parameter by id (D-46).
+            let v = self.emit_to(
                 entry,
                 Op::Ghost {
                     note: format!("param {name}"),
@@ -1087,6 +1267,7 @@ impl<'a> Lowerer<'a> {
                 vec![],
             );
             self.declare(&name, ty.clone(), Operand::Value(v), Label::Public, false);
+            self.mark_declared(&name);
             self.push_binding_facts(&name, &ty);
         }
         // `requires` clauses become hypotheses where they are linear.
@@ -1099,6 +1280,20 @@ impl<'a> Lowerer<'a> {
                 )),
             }
         }
+        // D-44: a negative constant tail for an unsigned result is rejected.
+        if let Some(tail) = &decl.body.tail {
+            if let Some(ret) = self.rets.first().cloned() {
+                if self.rets.len() == 1 {
+                    if let Err(d) = check_literal_against(&ret, tail) {
+                        self.diags.push(d);
+                    }
+                }
+            }
+        }
+        self.fn_body_ret = match (&decl.body.tail, self.rets.len()) {
+            (Some(_), 1) => Some(self.rets[0].clone()),
+            _ => None,
+        };
         let body_result = self.lower_block(&decl.body);
         match body_result {
             Ok(v) => {
@@ -1228,6 +1423,178 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A symbol constant (variant tag) as a value.
+    fn sym_operand(&mut self, s: &str, span: Span) -> ValueId {
+        let t = Typed {
+            op: Operand::Lit(LitVal::Sym(s.to_string())),
+            ty: Type::unit(span),
+            label: Label::Public,
+        };
+        self.materialise(&t)
+    }
+
+    /// Resolve `E::V` (or a prelude `Some`/`None`/`Ok`/`Err`) to its enum and variant.
+    fn variant_of(&self, path: &Path) -> Option<(String, String)> {
+        let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
+        let v = segs.last()?.clone();
+        let candidates: Vec<String> = if segs.len() >= 2 {
+            vec![segs[segs.len() - 2].clone()]
+        } else {
+            vec!["Option".to_string(), "Result".to_string()]
+        };
+        candidates
+            .into_iter()
+            .find(|en| {
+                self.table
+                    .enums
+                    .get(en)
+                    .is_some_and(|e| e.variants.iter().any(|(n, _)| n == &v))
+            })
+            .map(|en| (en, v))
+    }
+
+    /// Build `Agg([tag, payload...])` for a variant of `en`.
+    fn construct_variant(
+        &mut self,
+        en: &str,
+        vn: &str,
+        payload: Vec<ValueId>,
+        label: Label,
+        span: Span,
+    ) -> Typed {
+        let mut ops = vec![self.sym_operand(vn, span)];
+        ops.extend(payload);
+        let v = self.emit(
+            Op::Construct {
+                ty: en.to_string(),
+                variant: None,
+                arity: ops.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        Typed {
+            op: Operand::Value(v),
+            ty: path_type(en, span),
+            label,
+        }
+    }
+
+    /// Branch to `then` when the variant tag of `scrut` equals `tag`.
+    /// Branch to `yes` when `pat` matches the value `val`, else to `no`.
+    /// Tests the variant tag, then each refutable payload sub-pattern (the
+    /// payload is projected as `bind_pattern` does). Bindings are not made
+    /// here; `bind_pattern` binds them in the arm.
+    fn test_pattern(
+        &mut self,
+        pat: &Pattern,
+        val: ValueId,
+        span: Span,
+        yes: RegionId,
+        no: RegionId,
+    ) {
+        match pat {
+            Pattern::Path { path, args, .. } => {
+                let tag = path
+                    .segments
+                    .last()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                let subs: Vec<(usize, &Pattern)> = args
+                    .iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(_, p)| matches!(p, Pattern::Path { .. } | Pattern::Lit(_, _)))
+                    .collect();
+                if subs.is_empty() {
+                    self.tag_branch(val, &tag, span, yes, no);
+                    return;
+                }
+                let mid = self.new_region("pat.payload");
+                self.tag_branch(val, &tag, span, mid, no);
+                self.cur = self.index_of(mid);
+                let n = subs.len();
+                for (k, (i, sub)) in subs.into_iter().enumerate() {
+                    let projected = self.emit(
+                        Op::Project {
+                            index: i as u32,
+                            variants: 2,
+                        },
+                        vec![val],
+                        vec![],
+                    );
+                    let next = if k + 1 == n {
+                        yes
+                    } else {
+                        self.new_region("pat.payload")
+                    };
+                    self.test_pattern(sub, projected, span, next, no);
+                    if k + 1 < n {
+                        self.cur = self.index_of(next);
+                    }
+                }
+            }
+            Pattern::Lit(lit, _) => {
+                let lv = self.lower_lit(lit, span);
+                let lval = self.materialise(&lv);
+                let cond = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![val, lval],
+                    vec![],
+                );
+                let cur = self.regions[self.cur].id;
+                self.set_term(
+                    cur,
+                    Terminator::Br {
+                        cond,
+                        then_args: vec![],
+                        then_region: yes,
+                        else_args: vec![],
+                        else_region: no,
+                    },
+                );
+            }
+            _ => {
+                let cur = self.regions[self.cur].id;
+                self.set_term(
+                    cur,
+                    Terminator::Jmp {
+                        target: yes,
+                        args: vec![],
+                    },
+                );
+            }
+        }
+    }
+
+    fn tag_branch(&mut self, scrut: ValueId, tag: &str, span: Span, then: RegionId, els: RegionId) {
+        let tagv = self.emit(
+            Op::Field {
+                index: 0,
+                ty: "variant".to_string(),
+            },
+            vec![scrut],
+            vec![],
+        );
+        let symv = self.sym_operand(tag, span);
+        let cond = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Eq),
+            vec![tagv, symv],
+            vec![],
+        );
+        let cur = self.regions[self.cur].id;
+        self.set_term(
+            cur,
+            Terminator::Br {
+                cond,
+                then_args: vec![],
+                then_region: then,
+                else_args: vec![],
+                else_region: els,
+            },
+        );
+    }
+
     fn materialise(&mut self, v: &Typed) -> ValueId {
         match v.op.clone() {
             Operand::Value(x) => {
@@ -1253,6 +1620,9 @@ impl<'a> Lowerer<'a> {
     // -- statements ---------------------------------------------------------
 
     fn lower_block(&mut self, block: &Block) -> Result<Typed, Diagnostic> {
+        // The function body's own tail is checked against the declared result
+        // while its bindings are still in scope (D-47).
+        let fn_ret = self.fn_body_ret.take();
         self.push_scope();
         let mut last = Typed::unit(block.span);
         for stmt in &block.stmts {
@@ -1260,7 +1630,15 @@ impl<'a> Lowerer<'a> {
             last = self.lower_stmt(stmt)?;
         }
         let result = match &block.tail {
-            Some(t) => self.lower_expr(t)?,
+            Some(t) => {
+                let r = self.lower_expr(t)?;
+                if let Some(ret) = &fn_ret {
+                    if let Err(d) = self.check_typed(ret, &r, t) {
+                        self.diags.push(d);
+                    }
+                }
+                r
+            }
             None => last,
         };
         self.pop_scope();
@@ -1276,7 +1654,14 @@ impl<'a> Lowerer<'a> {
                 by,
                 span,
             } => {
+                if let Some(t) = ty {
+                    check_literal_against(t, value)?;
+                }
                 let v = self.lower_expr(value)?;
+                if let Some(t) = ty {
+                    self.check_typed(t, &v, value)?;
+                }
+                let annotated = ty.is_some();
                 let ty = ty.clone().or_else(|| {
                     if matches!(v.ty.kind, TypeKind::Unit) {
                         None
@@ -1286,6 +1671,9 @@ impl<'a> Lowerer<'a> {
                 });
                 let ty = ty.unwrap_or_else(|| Type::unit(*span));
                 self.bind_pattern(pattern, ty.clone(), v.op, v.label)?;
+                if let (true, Pattern::Bind(name)) = (annotated, pattern) {
+                    self.mark_declared(&name.name);
+                }
                 self.record_fold_let(pattern, value, &ty);
                 if let Some(proof) = by {
                     self.record_proof(proof);
@@ -1293,7 +1681,7 @@ impl<'a> Lowerer<'a> {
                 Ok(Typed::unit(*span))
             }
             Stmt::Assign { name, value, span } => {
-                if self.fixed.iter().any(|n| *n == name.name) {
+                if self.fixed.contains(&name.name) {
                     return Err(Diagnostic::new(
                         ErrorCode::Borrow,
                         *span,
@@ -1301,7 +1689,14 @@ impl<'a> Lowerer<'a> {
                     )
                     .with_subcode("NOT_ASSIGNABLE"));
                 }
+                let existing = self.lookup(&name.name).cloned();
+                if let Some(b) = existing.as_ref().filter(|b| b.declared) {
+                    check_literal_against(&b.ty, value)?;
+                }
                 let v = self.lower_expr(value)?;
+                if let Some(b) = existing.as_ref().filter(|b| b.declared) {
+                    self.check_typed(&b.ty.clone(), &v, value)?;
+                }
                 let existing = self.lookup(&name.name).cloned();
                 match existing {
                     Some(b) => {
@@ -1402,8 +1797,14 @@ impl<'a> Lowerer<'a> {
                     self.record_proof(p);
                 }
                 let mut args = Vec::new();
-                for v in values {
+                for (i, v) in values.iter().enumerate() {
+                    if let Some(ret) = self.rets.get(i).cloned() {
+                        check_literal_against(&ret, v)?;
+                    }
                     let t = self.lower_expr(v)?;
+                    if let Some(ret) = self.rets.get(i).cloned() {
+                        self.check_typed(&ret, &t, v)?;
+                    }
                     args.push(self.materialise(&t));
                 }
                 let cur = self.regions[self.cur].id;
@@ -1676,31 +2077,64 @@ impl<'a> Lowerer<'a> {
                         ty: ty.clone(),
                         label,
                     });
-                    let projected = self.emit(
-                        Op::Project {
-                            index: 0,
-                            variants: 2,
-                        },
-                        vec![base],
-                        vec![LitVal::Sym(variant.clone())],
-                    );
                     // Enum payloads are typed by the variant's declaration
                     // (§4.1), not by the enum type: `Some(st)` binds a
                     // `SqliteStmt`, not an `Option[SqliteStmt]`.
                     let payload = head_name(&ty);
-                    let fields = self
+                    let (fields, generics) = self
                         .table
                         .enums
                         .get(&payload)
-                        .and_then(|e| {
-                            e.variants
+                        .map(|e| {
+                            let fs = e
+                                .variants
                                 .iter()
                                 .find(|(v, _)| v == &variant)
                                 .map(|(_, fs)| fs.clone())
+                                .unwrap_or_default();
+                            (fs, e.generics.clone())
                         })
                         .unwrap_or_default();
+                    // `Some(x)` on an `Option[i64]`: the payload's type is the
+                    // argument, not the declared `T` (§4.1).
+                    let args: Vec<Type> = match &ty.kind {
+                        TypeKind::Path { args, .. } => args
+                            .iter()
+                            .filter_map(|a| match a {
+                                TypeArg::Type(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    let fields: Vec<Type> = fields
+                        .into_iter()
+                        .map(|f| {
+                            let generic = match &f.kind {
+                                TypeKind::Path { path, args }
+                                    if args.is_empty() && path.segments.len() == 1 =>
+                                {
+                                    generics.iter().position(|g| g == &path.segments[0].name)
+                                }
+                                _ => None,
+                            };
+                            match generic.and_then(|k| args.get(k)) {
+                                Some(a) => a.clone(),
+                                None => f,
+                            }
+                        })
+                        .collect();
+
                     for (i, p) in ps.iter().enumerate() {
                         let elem_ty = fields.get(i).cloned().unwrap_or_else(|| ty.clone());
+                        let projected = self.emit(
+                            Op::Project {
+                                index: i as u32,
+                                variants: 2,
+                            },
+                            vec![base],
+                            vec![],
+                        );
                         self.bind_pattern(p, elem_ty, Operand::Value(projected), label)?;
                     }
                 }
@@ -1790,7 +2224,10 @@ impl<'a> Lowerer<'a> {
                     let consumed = b.linear;
                     return self.use_binding(&name, e.span, consumed);
                 }
-                // A unit-like variant or constant item; resolve to a symbol.
+                if let Some((en, vn)) = self.variant_of(path) {
+                    return Ok(self.construct_variant(&en, &vn, vec![], Label::Public, e.span));
+                }
+                // A constant item; resolve to a symbol.
                 let _ = args;
                 Ok(Typed {
                     op: Operand::Lit(LitVal::Sym(
@@ -1825,6 +2262,14 @@ impl<'a> Lowerer<'a> {
                     ty: Type::new(TypeKind::Tuple(tys), e.span),
                     label,
                 })
+            }
+            // D-44: an unsuffixed integer constant expression whose value is
+            // negative is an `i64` constant. Unsuffixed literals default to
+            // `u64`, so `-1` would otherwise be a checked `u64` negation and trap.
+            ExprKind::Unary { .. } | ExprKind::Binary { .. } if matches!(const_int(e), Some(v) if v < 0) =>
+            {
+                let v = const_int(e).unwrap_or(0);
+                Ok(Typed::lit(LitVal::Int(v), path_type("i64", e.span)))
             }
             ExprKind::Unary { op, expr } => self.lower_unary(op, expr, e.span),
             ExprKind::Binary { op, lhs, rhs } => self.lower_binary(op, lhs, rhs, e.span),
@@ -2121,30 +2566,58 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("PROPAGATE_CONTEXT"));
                 }
                 let t = self.lower_expr(inner)?;
+                // §3.3: `E2 == E`, or `E2: From[E]`. A `From` impl cannot be
+                // written in the surface grammar yet (`ImplDecl` takes a bare
+                // `Path` as trait, §3.1), so a mismatch between two known,
+                // distinct nominal error types has no conversion and is
+                // rejected. Aliases and generic parameters are not compared.
+                // Set when the error must be converted through `From::from`.
+                let mut convert: Option<String> = None;
+                if let (Some(e1), Some(e2)) = (
+                    result_error_name(&t.ty),
+                    self.ret_ty.first().and_then(result_error_name),
+                ) {
+                    let nominal = |n: &str| {
+                        self.table.structs.contains_key(n) || self.table.enums.contains_key(n)
+                    };
+                    if e1 != e2 && nominal(&e1) && nominal(&e2) {
+                        if self.table.from_impls.contains(&(e2.clone(), e1.clone())) {
+                            convert = Some(e2.clone());
+                        } else {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                e.span,
+                                format!(
+                                    "`?` cannot propagate error `{e1}` as `{e2}`: the function's error type must equal it or implement `From[{e1}]` (SPEC §3.3)"
+                                ),
+                            )
+                            .with_subcode("PROPAGATE_ERROR"));
+                        }
+                    }
+                }
+                let ret_enum = self.ret_ty.first().map(head_name).unwrap_or_default();
                 let base = self.materialise(&t);
-                let okv = self.emit(
-                    Op::Project {
+                let ok_tag = if head_name(&t.ty) == "Option" {
+                    "Some"
+                } else {
+                    "Ok"
+                };
+                let tagv = self.emit(
+                    Op::Field {
                         index: 0,
-                        variants: 2,
+                        ty: "variant".to_string(),
                     },
                     vec![base],
-                    vec![LitVal::Sym("Ok".into())],
+                    vec![],
                 );
-                let errv = self.emit(
-                    Op::Project {
-                        index: 1,
-                        variants: 2,
-                    },
-                    vec![base],
-                    vec![LitVal::Sym("Err".into())],
-                );
+                let okt = self.sym_operand(ok_tag, e.span);
                 let cont = self.new_region("prop.ok");
                 let err_reg = self.new_region("prop.err");
                 let cur = self.regions[self.cur].id;
                 let is_ok = self.emit_to(
                     cur,
                     Op::Cmp(lattice_ast::core::CmpPred::Eq),
-                    vec![okv, base],
+                    vec![tagv, okt],
                     vec![],
                 );
                 self.set_term(
@@ -2168,8 +2641,54 @@ impl<'a> Lowerer<'a> {
                     _ => Type::unit(e.span),
                 };
                 self.cur = self.index_of(err_reg);
-                self.set_term(err_reg, Terminator::Ret(vec![errv]));
+                // Same error type: the failing value already has the return
+                // type. Otherwise `Err(From::from(payload))` (§3.3).
+                match &convert {
+                    None => self.set_term(err_reg, Terminator::Ret(vec![base])),
+                    Some(dst) => {
+                        self.cur = self.index_of(err_reg);
+                        let src_ty = result_error_name(&t.ty).unwrap_or_default();
+                        let payload = self.emit(
+                            Op::Project {
+                                index: 0,
+                                variants: 2,
+                            },
+                            vec![base],
+                            vec![],
+                        );
+                        let converted = self.emit(
+                            Op::Call {
+                                target: CallTarget::Builtin(method_symbol(
+                                    dst,
+                                    "from",
+                                    Some(&src_ty),
+                                )),
+                                nargs: 1,
+                            },
+                            vec![payload],
+                            vec![],
+                        );
+                        let err = self.construct_variant(
+                            &ret_enum,
+                            "Err",
+                            vec![converted],
+                            Label::Public,
+                            e.span,
+                        );
+                        let errv = self.materialise(&err);
+                        self.set_term(err_reg, Terminator::Ret(vec![errv]));
+                    }
+                }
+                // The payload exists only on the success path (`None` has none).
                 self.cur = self.index_of(cont);
+                let okv = self.emit(
+                    Op::Project {
+                        index: 0,
+                        variants: 2,
+                    },
+                    vec![base],
+                    vec![],
+                );
                 Ok(Typed {
                     op: Operand::Value(okv),
                     ty: inner_ty,
@@ -2195,14 +2714,22 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::MacroCall { name, .. } => {
-                self.diags.push(
-                    Diagnostic::new(
-                        ErrorCode::Macro,
-                        name.span,
-                        format!("macro `{}` was not expanded before lowering", name.name),
+                // Builtin forms are validated by the parser (§3.4); their
+                // lowering is not implemented yet (D-35), so they are reported
+                // as such rather than as an unknown user macro.
+                let (msg, sub) = if lattice_parser::builtin_fmt::is_builtin(&name.name) {
+                    (
+                        format!("builtin `{}!` is recognised and validated, but its String/core::fmt expansion is not implemented yet", name.name),
+                        "BUILTIN_UNLOWERED",
                     )
-                    .with_subcode("UNEXPANDED"),
-                );
+                } else {
+                    (
+                        format!("macro `{}` was not expanded before lowering", name.name),
+                        "UNEXPANDED",
+                    )
+                };
+                self.diags
+                    .push(Diagnostic::new(ErrorCode::Macro, name.span, msg).with_subcode(sub));
                 Ok(Typed::unit(e.span))
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
@@ -2881,10 +3408,31 @@ impl<'a> Lowerer<'a> {
                 "#call".to_string()
             }
         };
+        if let ExprKind::Path { path, .. } = &callee.kind {
+            if self.lookup(&name).is_none() {
+                if let Some((en, vn)) = self.variant_of(path) {
+                    let mut payload = Vec::new();
+                    let mut label = Label::Public;
+                    for a in args {
+                        let t = self.lower_expr(a)?;
+                        label = label.join(t.label);
+                        payload.push(self.materialise(&t));
+                    }
+                    return Ok(self.construct_variant(&en, &vn, payload, label, span));
+                }
+            }
+        }
+        // D-44: a negative constant cannot be passed for an unsigned parameter.
+        if self.lookup(&name).is_none() {
+            self.check_args(&name, 0, args)?;
+        }
         let mut ops = Vec::new();
         let mut label = Label::Public;
-        for a in args {
+        for (i, a) in args.iter().enumerate() {
             let t = self.lower_expr(a)?;
+            if self.lookup(&name).is_none() {
+                self.check_arg_type(&name, i, a, &t)?;
+            }
             label = label.join(t.label);
             ops.push(self.materialise(&t));
         }
@@ -2929,6 +3477,101 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A value of a trusted scalar type checked against a declared type (D-47).
+    /// Only expressions whose type is certain are checked: declared bindings,
+    /// free functions with a single signature, casts, comparisons, fields.
+    /// Literals are checked by `check_literal_against`.
+    fn check_typed(&self, declared: &Type, t: &Typed, e: &Expr) -> Result<(), Diagnostic> {
+        let Some(want) = scalar_primitive(declared) else {
+            return Ok(());
+        };
+        let Some(have) = self.trusted_scalar(e, t) else {
+            return Ok(());
+        };
+        if want == have {
+            return Ok(());
+        }
+        Err(Diagnostic::new(
+            ErrorCode::Type,
+            e.span,
+            format!("expression has type `{have}`, but `{want}` is declared"),
+        )
+        .with_subcode("TYPE_MISMATCH"))
+    }
+
+    fn trusted_scalar(&self, e: &Expr, t: &Typed) -> Option<String> {
+        match &e.kind {
+            ExprKind::Path { path, .. } if path.segments.len() == 1 => {
+                let b = self.lookup(&path.segments[0].name)?;
+                if b.declared {
+                    scalar_primitive(&b.ty)
+                } else {
+                    None
+                }
+            }
+            ExprKind::Call { callee, .. } => {
+                let ExprKind::Path { path, .. } = &callee.kind else {
+                    return None;
+                };
+                if path.segments.len() != 1 {
+                    return None;
+                }
+                let name = &path.segments[0].name;
+                if self.lookup(name).is_some() || self.table.ambiguous_sigs.contains(name) {
+                    return None;
+                }
+                scalar_primitive(self.table.sigs.get(name)?)
+            }
+            ExprKind::Cast { ty, .. } => scalar_primitive(ty),
+            ExprKind::Binary {
+                op:
+                    BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or,
+                ..
+            } => Some("bool".to_string()),
+            ExprKind::Field { .. } => scalar_primitive(&t.ty),
+            _ => None,
+        }
+    }
+
+    /// Argument `i` (parameter slot `slot`) against the callee's declared type.
+    fn check_arg_type(
+        &self,
+        name: &str,
+        slot: usize,
+        a: &Expr,
+        t: &Typed,
+    ) -> Result<(), Diagnostic> {
+        let Some(sig) = self.table.unsigned_params.get(name) else {
+            return Ok(());
+        };
+        match sig.ty(slot) {
+            Some(ty) => self.check_typed(ty, t, a),
+            None => Ok(()),
+        }
+    }
+
+    /// Literal-typed arguments of a call against the declared parameter types.
+    /// `first_slot` is the parameter index of `args[0]` (1 for a method call,
+    /// whose receiver is slot 0).
+    fn check_args(&self, name: &str, first_slot: usize, args: &[Expr]) -> Result<(), Diagnostic> {
+        let Some(sig) = self.table.unsigned_params.get(name) else {
+            return Ok(());
+        };
+        for (i, a) in args.iter().enumerate() {
+            if let Some(ty) = sig.ty(first_slot + i) {
+                check_literal_against(ty, a)?;
+            }
+        }
+        Ok(())
+    }
+
     fn lower_method(
         &mut self,
         recv: &Expr,
@@ -2936,12 +3579,38 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        let r = self.lower_expr(recv)?;
+        // Methods take their receiver in slot 0 of the signature. A method with
+        // no `self` (an associated function) is not called with `.`.
+        let has_self = self
+            .table
+            .unsigned_params
+            .get(name)
+            .is_some_and(|s| s.has_self);
+        if has_self {
+            self.check_args(name, 1, args)?;
+        }
+        // A method that only borrows its receiver (`&self`) reads the binding
+        // without moving it, as indexing does (§4.3). Unknown names consume.
+        let borrows =
+            self.table.ref_methods.contains(name) && !self.table.own_methods.contains(name);
+        let r = match &recv.kind {
+            ExprKind::Path { path, args }
+                if borrows
+                    && args.is_empty()
+                    && path.segments.len() == 1
+                    && self.lookup(&path.segments[0].name).is_some() =>
+            {
+                self.use_binding(&path.segments[0].name, recv.span, false)?
+            }
+            _ => self.lower_expr(recv)?,
+        };
         let base = self.materialise(&r);
         let mut ops = vec![base];
         let mut label = r.label;
-        for a in args {
+        let first_slot = usize::from(has_self);
+        for (i, a) in args.iter().enumerate() {
             let t = self.lower_expr(a)?;
+            self.check_arg_type(name, first_slot + i, a, &t)?;
             label = label.join(t.label);
             ops.push(self.materialise(&t));
         }
@@ -3094,10 +3763,7 @@ impl<'a> Lowerer<'a> {
                     let t = self.lower_expr(e)?;
                     self.materialise(&t)
                 }
-                None => {
-                    let v = self.emit(Op::Len, vec![base], vec![]);
-                    v
-                }
+                None => self.emit(Op::Len, vec![base], vec![]),
             };
             self.emit(Op::SliceView, vec![base, idx_op, hi], vec![]);
             // Obligation: lo <= hi <= len.
@@ -3182,8 +3848,6 @@ impl<'a> Lowerer<'a> {
         // into its sibling (`if i == j { arr } else { … arr … }` used to report
         // `arr` as already consumed in the else arm).
         let saved_env = self.env.clone();
-        let then_val: Option<Typed>;
-        let else_val: Option<Typed>;
         // then-branch
         self.hyps = saved_hyps.clone();
         if let Some(cs) = constraints_of(cond, true) {
@@ -3205,7 +3869,7 @@ impl<'a> Lowerer<'a> {
         } else {
             None
         };
-        then_val = Some(t);
+        let then_val = Some(t);
         let then_env = self.env.clone();
         // else-branch
         self.env = saved_env.clone();
@@ -3230,7 +3894,7 @@ impl<'a> Lowerer<'a> {
         } else {
             None
         };
-        else_val = Some(e);
+        let else_val = Some(e);
         // join: a binding consumed in either arm is consumed after the join.
         self.env = merge_branch_envs(&saved_env, &then_env, &self.env);
         self.hyps = saved_hyps;
@@ -3343,6 +4007,10 @@ impl<'a> Lowerer<'a> {
         let sval = self.materialise(&s);
         let join = self.new_region("match.join");
         let saved_hyps = self.hyps.clone();
+        // Branch-local binding state, as in `lower_if`: a consume in one arm
+        // must not leak into a sibling arm. The arms' moves are merged after.
+        let saved_env = self.env.clone();
+        let mut arm_envs = Vec::new();
         let mut arm_args = Vec::new();
         let mut result_ty: Option<Type> = None;
         let mut label = Label::Public;
@@ -3353,6 +4021,7 @@ impl<'a> Lowerer<'a> {
             }
             let arm_reg = self.new_region(&format!("match.arm{i}"));
             let next_reg = self.new_region(&format!("match.test{i}"));
+            self.env = saved_env.clone();
             // test condition
             self.hyps = saved_hyps.clone();
             match &arm.pattern {
@@ -3376,31 +4045,13 @@ impl<'a> Lowerer<'a> {
                         },
                     );
                 }
-                Pattern::Path {
-                    path, args: None, ..
-                } => {
-                    // unit variant: compare the tag symbol
-                    let tag = path
-                        .segments
-                        .last()
-                        .map(|i| i.name.clone())
-                        .unwrap_or_default();
-                    let cond = self.emit(
-                        Op::Cmp(lattice_ast::core::CmpPred::Eq),
-                        vec![sval],
-                        vec![LitVal::Sym(tag)],
-                    );
-                    let cur = self.regions[self.cur].id;
-                    self.set_term(
-                        cur,
-                        Terminator::Br {
-                            cond,
-                            then_args: vec![],
-                            then_region: arm_reg,
-                            else_args: vec![],
-                            else_region: next_reg,
-                        },
-                    );
+                Pattern::Path { .. } => {
+                    // variant (unit or with payload): the tag, and the tags of
+                    // any refutable sub-patterns (`Err(E::B(n))`, §4.1).
+                    self.test_pattern(&arm.pattern, sval, span, arm_reg, next_reg);
+                }
+                Pattern::Bind(id) if id.name == "None" => {
+                    self.tag_branch(sval, "None", span, arm_reg, next_reg);
                 }
                 _ => {
                     any_unconditional = true;
@@ -3435,14 +4086,18 @@ impl<'a> Lowerer<'a> {
             ) {
                 let a = self.materialise(&body);
                 arm_args.push(a);
+                // The body may have ended in a nested region (an `if` join):
+                // the edge leaves from the region that is current now.
+                let end = self.regions[self.cur].id;
                 self.set_term(
-                    arm_reg,
+                    end,
                     Terminator::Jmp {
                         target: join,
                         args: vec![a],
                     },
                 );
             }
+            arm_envs.push(self.env.clone());
             self.cur = self.index_of(next_reg);
             if any_unconditional {
                 // fallthrough arm: the test region is unreachable
@@ -3450,6 +4105,20 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.hyps = saved_hyps;
+        // A binding consumed in any arm is consumed after the match.
+        let mut merged = saved_env.clone();
+        for arm_env in &arm_envs {
+            for (si, scope) in arm_env.iter().enumerate() {
+                for (name, b) in scope {
+                    if b.moved {
+                        if let Some(m) = merged.get_mut(si).and_then(|sc| sc.get_mut(name)) {
+                            m.moved = true;
+                        }
+                    }
+                }
+            }
+        }
+        self.env = merged;
         self.cur = self.index_of(join);
         let ty = result_ty.unwrap_or_else(|| Type::unit(span));
         if arm_args.len() == arms.len() {
@@ -3469,6 +4138,7 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
     fn lower_for(
         &mut self,
         var: &Ident,
@@ -3799,6 +4469,7 @@ impl<'a> Lowerer<'a> {
         Ok(result)
     }
 
+    #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
     fn lower_while(
         &mut self,
         cond: &Expr,
@@ -4366,7 +5037,7 @@ impl<'a> Lowerer<'a> {
         for a in assigns {
             // Only slots are state; assigning a non-slot is a different bug that
             // the name/typing pass already reports.
-            if spec.slots.iter().any(|s| *s == a.name.name) {
+            if spec.slots.contains(&a.name.name) {
                 map.insert(a.name.name.clone(), subst(&a.value, &lets));
             }
         }
@@ -4379,6 +5050,7 @@ impl<'a> Lowerer<'a> {
     /// The obligations a loop owes *before* its first iteration: the invariant
     /// holds (under the entry condition, because an empty loop never reaches the
     /// body), and the measure is non-negative there.
+    #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
     fn loop_entry_obligations(
         &mut self,
         inv: Option<&Expr>,
@@ -4758,5 +5430,22 @@ fn tyname(t: &Type) -> String {
         }
         TypeKind::Tuple(ts) => format!("({})", ts.iter().map(tyname).collect::<Vec<_>>().join(",")),
         other => format!("{other:?}").chars().take(20).collect(),
+    }
+}
+
+/// The nominal name of a `Result[T, E]`'s error type `E`, when it is a plain
+/// path type (`None` for other types, aliases are resolved by the caller).
+fn result_error_name(ty: &Type) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Path { path, args } if path.segments.last()?.name == "Result" => {
+            match args.get(1)? {
+                TypeArg::Type(Type {
+                    kind: TypeKind::Path { path, .. },
+                    ..
+                }) if path.segments.len() == 1 => Some(path.segments[0].name.clone()),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }

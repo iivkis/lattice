@@ -255,11 +255,17 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                     _ => return None,
                 },
                 other => {
-                    let l = env.layout(ty)?;
+                    // A value-carried aggregate has one opaque word when it has
+                    // no layout of its own (§4.1).
+                    let (size, align) = match env.layout(ty) {
+                        Some(l) => (l.size, l.align),
+                        None if env.aggregates.contains(other) => (8, 8),
+                        None => return None,
+                    };
                     LirTy::Struct {
                         name: other.to_string(),
-                        size: l.size,
-                        align: l.align,
+                        size,
+                        align,
                     }
                 }
             })
@@ -397,12 +403,9 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         let mut instrs = Vec::new();
         let mut results = Vec::new();
         for ins in &r.instrs {
-            match translate(ins, &mut ctx, opts, &mut secrets) {
-                Some((l, res)) => {
-                    instrs.push(l);
-                    results.push(res);
-                }
-                None => {}
+            if let Some((l, res)) = translate(ins, &mut ctx, opts, &mut secrets) {
+                instrs.push(l);
+                results.push(res);
             }
         }
         let term = translate_term(&r.term, &ctx, core.entry, core, opts);
@@ -495,6 +498,24 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
 ///
 /// Hand-built Core that follows the positional convention lands on the same
 /// answer, so the two conventions agree.
+/// The value ids the lowering gave the parameters, in declaration order: the
+/// `Ghost` results with note `param <name>` or `self` in the entry region.
+/// `None` unless there is exactly one per declared parameter.
+fn ghost_param_ids(core: &CoreFn) -> Option<Vec<ValueId>> {
+    let entry = core.regions.iter().find(|r| r.id == core.entry)?;
+    let ids: Vec<ValueId> = entry
+        .instrs
+        .iter()
+        .filter_map(|ins| match (&ins.op, ins.result) {
+            (Op::Ghost { note }, Some(v)) if note.starts_with("param ") || note == "self" => {
+                Some(v)
+            }
+            _ => None,
+        })
+        .collect();
+    (ids.len() == core.params.len()).then_some(ids)
+}
+
 fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut Vec<(u32, LirTy)>) {
     let mut defined: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
     let mut used: std::collections::BTreeSet<ValueId> = std::collections::BTreeSet::new();
@@ -536,7 +557,15 @@ fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut 
             _ => {}
         }
     }
-    let candidates: Vec<ValueId> = used.difference(&defined).copied().collect();
+    // Lowering defines each parameter with a `Ghost` note `param <name>` (or
+    // `self`) at the head of the entry region (D-46). Those ids are exact. The
+    // positional guess below is only a fallback for Core without them: it
+    // misbinds parameters whose value is unused (`f(a: &A, k: i64)` with `a`
+    // unused gave `k` the slot of `a`, and `k` read as 0).
+    let candidates: Vec<ValueId> = match ghost_param_ids(core) {
+        Some(ids) => ids,
+        None => used.difference(&defined).copied().collect(),
+    };
     // A parameter nothing refers to cannot be found this way; give it a fresh id
     // above every id the function mentions so it can never collide.
     let mut spare = defined
@@ -641,7 +670,13 @@ fn translate(
     match &ins.op {
         Ghost { .. } => {
             ctx.dropped_ghost += 1;
-            drop_value(ctx, ins);
+            // A parameter's marker keeps the parameter's mapping (D-46).
+            let is_param = ins
+                .result
+                .is_some_and(|v| matches!(ctx.map.get(&v), Some(Some(_))));
+            if !is_param {
+                drop_value(ctx, ins);
+            }
             return None;
         }
         Assert { .. } => {
@@ -939,10 +974,11 @@ fn translate(
             },
             true,
         ),
+        // Enum values are `Agg([tag, payload...])`: payload `i` is at `i + 1`.
         Project { index, .. } => (
             LirInstr::Field {
                 base: a(ctx, 0)?,
-                index: *index,
+                index: *index + 1,
                 ty: LirTy::u64(),
             },
             true,

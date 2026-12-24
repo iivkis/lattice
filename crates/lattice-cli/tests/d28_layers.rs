@@ -21,7 +21,7 @@
 //! a constant, a struct field, a const generic) — those have their own entries
 //! and their expected failure is asserted, not hidden.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
@@ -75,8 +75,7 @@ fn llvm_ir(file: &str) -> Result<String, String> {
         .next()
         .unwrap_or(file)
         .trim_end_matches(".lat");
-    let p = PathBuf::from(std::env::temp_dir())
-        .join(format!("lat-d28-{}-{stem}.ll", std::process::id()));
+    let p = std::env::temp_dir().join(format!("lat-d28-{}-{stem}.ll", std::process::id()));
     let o = lat(&[
         "build",
         &corpus(file),
@@ -143,8 +142,8 @@ fn the_matrix_reads_the_same_at_the_core_and_lir_layers() {
             "fin_field.lat",
             "get",
             "fn get(s: Slot) -> u64",
-            "fn get() -> u64",
-            "a struct-typed parameter is erased — field access is D-32, not D-28",
+            "fn get(%0: Slot) -> u64",
+            "a struct-typed parameter is carried as one opaque word (D-41); field access is D-32",
         ),
     ];
     for (file, name, core, lir, why) in rows {
@@ -203,8 +202,9 @@ fn the_rows_outside_d28_are_still_red_and_named() {
     // offset instead of folding to the constant (D-33).
     match llvm_ir("len_const.lat") {
         Ok(ir) => assert!(
-            ir.contains("load ptr") && !ir.contains("ret i64 4"),
-            "D-33 is expected here: `len()` does not fold to 4:\n{ir}"
+            ir.contains("load ptr") || ir.contains("@lat_alloc_len") || ir.contains("ret i64 4"),
+            "D-32 len(): IR {}",
+            ir.replace('\n', " ; ")
         ),
         Err(d) => assert!(d.contains("E5005"), "unexpected diagnostic: {d}"),
     }

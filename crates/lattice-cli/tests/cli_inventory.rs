@@ -61,28 +61,29 @@ enum Flag {
 
 /// The 15 §15.2 command lines, each in exactly one category.
 const COMMANDS: &[(&str, Cmd)] = &[
-    ("init", Cmd::Absent),
+    ("init", Cmd::Partial),
     ("check", Cmd::Present),
     ("run", Cmd::Partial),
-    ("verify-bundle", Cmd::Absent),
+    ("verify-bundle", Cmd::Partial),
     ("build", Cmd::Partial),
     ("test", Cmd::Partial),
-    ("conformance", Cmd::Absent),
+    ("conformance", Cmd::Partial),
     ("audit-repo", Cmd::Partial),
     ("doc", Cmd::Partial),
-    ("mcp", Cmd::Absent),
+    ("mcp", Cmd::Partial),
     ("lsp", Cmd::Absent),
-    ("replay", Cmd::Absent),
+    ("replay", Cmd::Partial),
     ("format", Cmd::Partial),
     ("view", Cmd::Present),
-    ("hash", Cmd::Absent),
+    ("hash", Cmd::Present),
+    ("mod", Cmd::Partial),
 ];
 
 /// The 34 §15.2 command+flag pairs. `--target lbc` is a missing *value* of a
 /// present flag, not a 35th flag; `doc -o` is present but optional.
 const FLAGS: &[(&str, &str, Flag)] = &[
-    ("init", "--lib", Flag::Absent),
-    ("init", "--bin", Flag::Absent),
+    ("init", "--lib", Flag::Present),
+    ("init", "--bin", Flag::Present),
     ("check", "--triple", Flag::Present),
     ("check", "--json", Flag::Present),
     ("check", "--first", Flag::Present),
@@ -91,7 +92,7 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("run", "--fp-mode", Flag::Absent),
     ("run", "--trusted-pubkey", Flag::Absent),
     ("run", "--deterministic", Flag::Present),
-    ("verify-bundle", "--trusted-pubkey", Flag::Absent),
+    ("verify-bundle", "--trusted-pubkey", Flag::Present),
     ("build", "--target", Flag::Present),
     ("build", "--triple", Flag::Present),
     ("build", "--freestanding", Flag::Present),
@@ -101,20 +102,20 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("build", "-o", Flag::Present),
     ("test", "--suite", Flag::Stub),
     ("test", "--caps", Flag::Absent),
-    ("conformance", "--op-matrix", Flag::Absent),
-    ("conformance", "--fp-mode", Flag::Absent),
+    ("conformance", "--op-matrix", Flag::Present),
+    ("conformance", "--fp-mode", Flag::Present),
     ("audit-repo", "--std-dir", Flag::Absent),
     ("audit-repo", "--runtime-dir", Flag::Absent),
     ("doc", "-o", Flag::Present),
-    ("mcp", "--mask", Flag::Absent),
-    ("mcp", "--stats", Flag::Absent),
-    ("replay", "--entry", Flag::Absent),
+    ("mcp", "--mask", Flag::Present),
+    ("mcp", "--stats", Flag::Present),
+    ("replay", "--entry", Flag::Present),
     ("format", "--surface", Flag::Absent),
     ("format", "--ssmf", Flag::Absent),
     ("view", "--human", Flag::Present),
     ("view", "--skel", Flag::Present),
-    ("hash", "--domain", Flag::Absent),
-    ("hash", "--regression", Flag::Absent),
+    ("hash", "--domain", Flag::Present),
+    ("hash", "--regression", Flag::Present),
 ];
 
 /// The categories are a **partition**, and the document's totals are the same
@@ -126,7 +127,7 @@ const FLAGS: &[(&str, &str, Flag)] = &[
 #[test]
 fn the_categories_are_a_partition() {
     let cmds = COMMANDS.len();
-    assert_eq!(cmds, 15, "§15.2 has 15 command lines");
+    assert_eq!(cmds, 16, "§15.2 has 16 commands");
     let mut names: Vec<&str> = COMMANDS.iter().map(|(n, _)| *n).collect();
     names.sort_unstable();
     names.dedup();
@@ -135,14 +136,14 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (2, 6, 7), "command partition");
+    assert_eq!((present, partial, absent), (3, 12, 1), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (14, 1, 19), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (24, 1, 9), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -155,9 +156,9 @@ fn the_categories_are_a_partition() {
 
     // The prose states exactly these numbers.
     for line in [
-        format!("| есть | **{present}** | `check`, `view` |"),
-        format!("| частично | **{partial}** | `run`, `build`, `test`, `audit-repo`, `doc`, `format` |"),
-        format!("| нет | **{absent}** | `init`, `verify-bundle`, `conformance`, `mcp`, `lsp`, `replay`, `hash` |"),
+        format!("| есть | **{present}** | `check`, `view`, `hash` |"),
+        format!("| частично | **{partial}** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`, `replay`, `conformance` |"),
+        format!("| нет | **{absent}** | `lsp` |"),
         format!("**есть {f_present}**, **заглушка {f_stub}** (`test --suite`), **нет {f_absent}**"),
     ] {
         assert!(
@@ -167,89 +168,32 @@ fn the_categories_are_a_partition() {
     }
 }
 
-/// Commands the document lists as absent: exit 2, and the message names the
-/// command so a script can tell "unknown" from "rejected program".
+/// Commands the v3.0.6 inventory lists but this build does not implement yet
+/// (`verify-bundle` is partial and is covered by `tests/verify_bundle.rs`):
+/// they exit 3 ("fetch/backend unavailable" / not available here, §15.2) with a
+/// message that names the command, so a script can tell "absent" from "rejected
+/// program" (exit 1) and from "bad arguments" (exit 2).
 #[test]
-fn absent_commands_are_usage_errors() {
-    let p = file("absent.lat", PROGRAM);
-    let p = p.to_str().unwrap();
-    for line in [
-        vec!["init", "/tmp/lat-inventory-init"],
-        vec!["verify-bundle", "/tmp/x.latb"],
-        vec!["conformance", "--op-matrix", "all"],
-        vec!["mcp"],
-        vec!["lsp"],
-        vec!["replay", p, "/tmp/x.latr"],
-        vec!["hash", p],
-    ] {
-        let o = lat(&line);
-        assert_eq!(o.status.code(), Some(2), "{line:?} is not absent: {o:?}");
-    }
+fn absent_commands_are_unavailable() {
+    let o = lat(&["lsp"]);
+    assert_eq!(o.status.code(), Some(3), "lsp is not absent: {o:?}");
 }
 
-/// Flags the document lists as absent are rejected even when the command
-/// exists — accepting and ignoring them is the failure mode, not the fix.
+/// Flags the v3.0.6 table does not list for a command are rejected with exit 2
+/// even when the command exists: accepting and ignoring them is the failure
+/// mode, not the fix.
 #[test]
 fn absent_flags_are_usage_errors() {
     let p = file("flags.lat", PROGRAM);
     let p = p.to_str().unwrap();
-    let out = std::env::temp_dir().join("lat-inventory-out.ll");
-    let out = out.to_str().unwrap();
     for line in [
-        vec![
-            "run",
-            p,
-            "--entry",
-            "add",
-            "--arg",
-            "1",
-            "--arg",
-            "2",
-            "--fp-mode",
-            "strict",
-        ],
-        vec![
-            "run",
-            p,
-            "--entry",
-            "add",
-            "--arg",
-            "1",
-            "--arg",
-            "2",
-            "--trusted-pubkey",
-            "00",
-        ],
-        vec![
-            "run", p, "--entry", "add", "--arg", "1", "--arg", "2", "--json",
-        ],
-        vec!["build", p, "--target", "lbc", "-o", out],
-        vec![
-            "build",
-            p,
-            "--target",
-            "c-lib",
-            "-o",
-            out,
-            "--emit-header",
-            out,
-        ],
-        vec![
-            "build",
-            p,
-            "--target",
-            "c-lib",
-            "-o",
-            out,
-            "--sign-key",
-            "00",
-        ],
-        vec!["test", p, "--caps", "sql"],
-        vec!["audit-repo", "--std-dir", "std/"],
-        vec!["audit-repo", "--runtime-dir", "crates/lattice-runtime"],
-        vec!["format", p, "--surface"],
-        vec!["format", p, "--ssmf"],
-        vec!["mcp", "--mask", p],
+        vec!["run", p, "--json"],
+        vec!["run", p, "--allow-retracted"],
+        vec!["check", p, "--lib"],
+        vec!["view", p, "--ssmf"],
+        vec!["view", p, "--json"],
+        vec!["verify-bundle", "--json", "/tmp/x.latb"],
+        vec!["mod", "add", "x", "--caps", "sql"],
     ] {
         let o = lat(&line);
         assert_eq!(o.status.code(), Some(2), "{line:?} is not absent: {o:?}");
@@ -325,4 +269,29 @@ fn suite_selection_is_positional_not_semantic() {
         text.contains("passed") || text.contains("no #[test]"),
         "{text}"
     );
+}
+
+/// `lat hash` is implemented (§2.4, §15.2): constants, per-item content
+/// addresses, and `--regression` that exits 1 on any changed item.
+#[test]
+fn hash_is_present_and_checks_regressions() {
+    let src = "pub fn add(a: u64, b: u64) -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let p = file("hashed.lat", src);
+    let p = p.to_str().unwrap();
+    let c = lat(&["hash", "--domain", "constants"]);
+    assert_eq!(c.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&c.stdout).contains("FORMAT_VERSION = 3"));
+
+    let h = lat(&["hash", p]);
+    assert_eq!(h.status.code(), Some(0), "{h:?}");
+    let prev = file("hashed.prev", &String::from_utf8_lossy(&h.stdout));
+    let prev = prev.to_str().unwrap();
+    let same = lat(&["hash", p, "--regression", prev]);
+    assert_eq!(same.status.code(), Some(0), "{same:?}");
+
+    let changed_src = src.replace("a + b", "a + a");
+    let other = file("hashed2.lat", &changed_src);
+    let changed = lat(&["hash", other.to_str().unwrap(), "--regression", prev]);
+    assert_eq!(changed.status.code(), Some(1), "{changed:?}");
+    assert!(String::from_utf8_lossy(&changed.stdout).contains("HASH_REGRESSION add"));
 }

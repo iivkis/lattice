@@ -146,10 +146,10 @@ pub fn phase_one(lp: &Lp, budget: &mut Budget) -> Outcome {
         match entering {
             Some(entering) => {
                 let mut best: Option<(usize, Fraction)> = None;
-                for i in 0..m {
-                    let a = tab[i][entering];
+                for (i, row_i) in tab.iter().enumerate().take(m) {
+                    let a = row_i[entering];
                     if a.num > 0 {
-                        let ratio = match tab[i][total].div(a) {
+                        let ratio = match row_i[total].div(a) {
                             Some(r) => r,
                             None => continue,
                         };
@@ -227,10 +227,9 @@ fn pivot(tab: &mut [Vec<Fraction>], basis: &mut [usize], row: usize, col: usize)
     if p.is_zero() {
         return true;
     }
-    let len = tab[row].len();
-    for j in 0..len {
-        match tab[row][j].checked_div(p) {
-            Some(v) => tab[row][j] = v,
+    for x in tab[row].iter_mut() {
+        match x.checked_div(p) {
+            Some(v) => *x = v,
             None => {
                 if !p.is_zero() {
                     // `div` only fails on a zero divisor, which cannot happen
@@ -248,6 +247,7 @@ fn pivot(tab: &mut [Vec<Fraction>], basis: &mut [usize], row: usize, col: usize)
         if f.is_zero() {
             continue;
         }
+        let len = tab[row].len();
         for j in 0..len {
             let Some(sub) = f.checked_mul(tab[row][j]) else {
                 return false;

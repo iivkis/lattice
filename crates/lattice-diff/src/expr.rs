@@ -138,15 +138,19 @@ pub enum Expr {
 }
 
 impl Expr {
+    #[allow(clippy::should_implement_trait)] // constructor, not the std operator
     pub fn add(a: Expr, b: Expr) -> Expr {
         Expr::Add(Box::new(a), Box::new(b))
     }
+    #[allow(clippy::should_implement_trait)] // constructor, not the std operator
     pub fn sub(a: Expr, b: Expr) -> Expr {
         Expr::Sub(Box::new(a), Box::new(b))
     }
+    #[allow(clippy::should_implement_trait)] // constructor, not the std operator
     pub fn mul(a: Expr, b: Expr) -> Expr {
         Expr::Mul(Box::new(a), Box::new(b))
     }
+    #[allow(clippy::should_implement_trait)] // constructor, not the std operator
     pub fn div(a: Expr, b: Expr) -> Expr {
         Expr::Div(Box::new(a), Box::new(b))
     }
@@ -159,6 +163,7 @@ impl Expr {
     pub fn ln(a: Expr) -> Expr {
         Expr::Ln(Box::new(a))
     }
+    #[allow(clippy::should_implement_trait)] // constructor, not the std operator
     pub fn neg(a: Expr) -> Expr {
         Expr::Neg(Box::new(a))
     }

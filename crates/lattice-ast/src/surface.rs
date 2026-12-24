@@ -131,6 +131,9 @@ impl Vis {
 // Types
 // ---------------------------------------------------------------------------
 
+// The variants hold whole expressions and types; boxing them would change every
+// constructor and pattern in the workspace for a few hundred bytes per argument.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum TypeArg {
     Type(Type),

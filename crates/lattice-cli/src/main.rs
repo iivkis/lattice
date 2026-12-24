@@ -8,25 +8,33 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod mcp;
 mod pipeline;
+mod pkg;
 mod settings;
 
-use args::{usage_error, Args, HELP};
+use args::{usage_error, Args};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_expand::gates::CrateShape;
 use lattice_lir::erase::{erase_program, EraseOptions};
 use lattice_llvm::driver::{build, BuildTarget};
 use lattice_llvm::emit::EmitOptions;
 use lattice_llvm::toolchain::Toolchain;
+use lattice_runtime::replay::Replay;
+use lattice_runtime::verify::{check_replay, ReplayVerdict};
+use lattice_runtime::LATR_VERSION;
 use lattice_tool::json::{cegss, json_array, json_diagnostic, json_object, Json};
 use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
 use pipeline::{analyze_file, tool_diagnostic, Options};
+use std::path::PathBuf;
 
 /// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
 /// command line itself was wrong.
 const OK: i32 = 0;
 const REJECTED: i32 = 1;
 const USAGE: i32 = 2;
+/// Command not available in this build (§15.2 exit 3).
+const UNAVAILABLE: i32 = 3;
 
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -41,9 +49,18 @@ fn run(argv: &[String]) -> i32 {
             return USAGE;
         }
     };
+    // §15.2: `lat --help --json` prints the machine inventory and exits 0.
+    if args.flag("help") && args.flag("json") && args.command.is_empty() {
+        println!("{}", Args::inventory_json().compact());
+        return OK;
+    }
     if args.command.is_empty() || args.command == "help" || args.flag("help") {
-        print!("{HELP}");
-        return if args.command.is_empty() { USAGE } else { OK };
+        print!("{}", Args::help_text());
+        return if args.command.is_empty() && !args.flag("help") {
+            USAGE
+        } else {
+            OK
+        };
     }
     if let Err(e) = args.validate() {
         eprintln!("{e}");
@@ -60,14 +77,31 @@ fn run(argv: &[String]) -> i32 {
         "doc" => cmd_doc(&args),
         "format" => cmd_format(&args),
         "audit-repo" => cmd_audit(&args),
+        "hash" => cmd_hash(&args),
+        "mcp" => cmd_mcp(&args),
         "version" | "--version" => {
             println!("lat {}", env!("CARGO_PKG_VERSION"));
             Ok(OK)
         }
+        // §15.2 commands whose implementation has not landed yet. They are
+        // named explicitly (exit 3 = unavailable) rather than treated as typos.
+        "verify-bundle" => cmd_verify_bundle(&args),
+        "init" => pkg::cmd::run_init(&args),
+        "mod" => pkg::cmd::run_mod(&args),
+        "replay" => cmd_replay(&args),
+        "conformance" => cmd_conformance(&args),
+        "lsp" => Err(format!(
+            "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
+            args.command
+        )),
         other => Err(usage_error(&format!("unknown command `{other}`"))),
     };
     match result {
         Ok(code) => code,
+        Err(msg) if msg.contains("not implemented in this build") => {
+            eprintln!("{msg}");
+            UNAVAILABLE
+        }
         Err(msg) => {
             eprintln!("{msg}");
             USAGE
@@ -174,6 +208,63 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
             });
         }
     };
+    // §1.3.11: lock consistency runs before compilation for check/build/run/test,
+    // and is whole-run fatal. Other commands (view, format, doc, …) do not build.
+    if matches!(args.command.as_str(), "check" | "build" | "run" | "test") {
+        let mode = match args.value("mod") {
+            None => None,
+            Some("cache") => Some(lattice_ast::manifest::BuildMod::Cache),
+            Some("vendor") => Some(lattice_ast::manifest::BuildMod::Vendor),
+            Some(other) => {
+                return Err(usage_error(&format!(
+                    "`--mod` takes cache|vendor, got `{other}`"
+                )))
+            }
+        };
+        if let Err(d) = settings::check_lock(&st, mode) {
+            let path = st
+                .source
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            return Ok(pipeline::Analyzed {
+                path,
+                src: String::new(),
+                diagnostics: vec![d],
+                core: lattice_ast::core::CoreProgram {
+                    functions: Vec::new(),
+                },
+                expansion: None,
+            });
+        }
+    }
+    // §1.3.9: string imports must name a root requirement present in the build
+    // authority (cache or vendor). Whole-run fatal, like lock consistency.
+    if matches!(args.command.as_str(), "check" | "build" | "run" | "test") {
+        let mode = match args.value("mod") {
+            Some("vendor") => Some(lattice_ast::manifest::BuildMod::Vendor),
+            Some("cache") => Some(lattice_ast::manifest::BuildMod::Cache),
+            _ => None,
+        };
+        let target = PathBuf::from(input(args).unwrap_or("."));
+        let diags = pkg::imports::check(&st, &target, mode);
+        if !diags.is_empty() {
+            let path = st
+                .source
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| target.display().to_string());
+            return Ok(pipeline::Analyzed {
+                path,
+                src: String::new(),
+                diagnostics: diags,
+                core: lattice_ast::core::CoreProgram {
+                    functions: Vec::new(),
+                },
+                expansion: None,
+            });
+        }
+    }
     let path = source_of(args, &st)?;
     let path = path.as_str();
     let mut opts = opts_for(&st);
@@ -302,7 +393,7 @@ fn build_with(
     out: &str,
     args: &Args,
 ) -> Result<i32, String> {
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &erase_options(a));
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
         strict_fp: args.value("fp-mode") != Some("fast"),
@@ -389,7 +480,7 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Some(e) => e.to_string(),
         None => default_entry(&a)?,
     };
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
     let params: Vec<lattice_lir::lir::LirTy> = lir
         .functions
         .iter()
@@ -451,6 +542,26 @@ fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
     )))
 }
 
+/// Erasure options for an analysed program: the enum names of its type table,
+/// so enum values keep a layout when they cross a region boundary (§11.1).
+fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
+    let mut layout = lattice_lir::LayoutEnv::default();
+    if let Some(x) = &a.expansion {
+        for name in x.types.enums.keys() {
+            layout.add_aggregate(name.clone());
+        }
+        for (name, s) in &x.types.structs {
+            if s.repr_c {
+                let fields = s.fields.iter().map(|(_, t)| t.clone()).collect();
+                layout.add_struct(name.clone(), lattice_lir::Repr::C, fields);
+            } else {
+                layout.add_aggregate(name.clone());
+            }
+        }
+    }
+    EraseOptions::new(layout)
+}
+
 fn value_text(v: &lattice_vm::value::Value) -> String {
     use lattice_vm::value::Value;
     match v {
@@ -463,6 +574,7 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
             let inner = items.iter().map(value_text).collect::<Vec<_>>().join(", ");
             format!("({inner})")
         }
+        Value::Sym(s) => format!(":{s}"),
         Value::Poison => "poison".into(),
     }
 }
@@ -490,7 +602,7 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
         })
         .map(|(i, n)| (i, n.clone()))
         .collect();
-    let (lir, _erase) = erase_program(&a.core, &EraseOptions::default());
+    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
     let mut passed = 0usize;
     let mut failed = 0usize;
     for (_, name) in &selected {
@@ -536,10 +648,10 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
     }
     if args.flag("lir") {
         // The middle layer, made observable: Core → LIR is where ghost erasure
-        // can drop a value the backend still needs (D-28). `view --ssmf` shows
+        // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
         // layer in between except `LAT_DUMP_ERASE` on stderr.
-        let (lir, _report) = erase_program(&a.core, &EraseOptions::default());
+        let (lir, _report) = erase_program(&a.core, &erase_options(&a));
         for f in &lir.functions {
             let ps = f
                 .params
@@ -558,7 +670,7 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
         }
         return Ok(OK);
     }
-    if args.flag("ssmf") || args.flag("skel") {
+    if args.flag("skel") {
         print!("{}", ssmf_view(&a.core));
         return Ok(OK);
     }
@@ -702,6 +814,15 @@ fn cmd_doc(args: &Args) -> Result<i32, String> {
 
 fn cmd_format(args: &Args) -> Result<i32, String> {
     let path = input(args)?.to_string();
+    if args.flag("ssmf") {
+        // §15.2: `--ssmf` is a `format` flag; it prints the SSMF (Core) view.
+        let a = load(args)?;
+        if a.failed() {
+            return Ok(report(&a, args.flag("json"), args.flag("first")));
+        }
+        print!("{}", ssmf_view(&a.core));
+        return Ok(OK);
+    }
     let src =
         std::fs::read_to_string(&path).map_err(|e| format!("lat: cannot read `{path}`: {e}"))?;
     let formatted = format::format_source(&src);
@@ -729,6 +850,318 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
 }
 
 /// `lat audit-repo` — the Iron Gate audit of the repository itself (§16 suite 30).
+/// `lat hash <file>` / `lat hash --domain constants` / `lat hash <file> --regression <prev>`
+/// (§2.4, §15.2). Prints the canonical content address of every function, one
+/// `name #hex` per line, sorted by name. `--regression` compares against a
+/// previous output and exits 1 on any changed, added or removed item.
+fn cmd_hash(args: &Args) -> Result<i32, String> {
+    if let Some(dom) = args.value("domain") {
+        if dom != "constants" {
+            return Err(usage_error(&format!(
+                "`hash --domain` takes `constants`, got `{dom}`"
+            )));
+        }
+        for (name, value) in lattice_tool::audit::constants_table() {
+            println!("{name} = {value}");
+        }
+        return Ok(OK);
+    }
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, false, args.flag("first")));
+    }
+    let current: std::collections::BTreeMap<String, String> = a
+        .core
+        .functions
+        .iter()
+        .map(|f| (f.name.clone(), f.hash.hex.clone()))
+        .collect();
+    let Some(prev) = args.value("regression") else {
+        for (name, hex) in &current {
+            println!("{name} #{hex}");
+        }
+        return Ok(OK);
+    };
+    let text = std::fs::read_to_string(prev)
+        .map_err(|e| format!("lat hash: cannot read `{prev}`: {e}"))?;
+    let mut want = std::collections::BTreeMap::new();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let mut it = line.split_whitespace();
+        match (it.next(), it.next()) {
+            (Some(name), Some(h)) => {
+                want.insert(name.to_string(), h.trim_start_matches('#').to_string());
+            }
+            _ => return Err(format!("lat hash: malformed line in `{prev}`: `{line}`")),
+        }
+    }
+    let mut changed = 0usize;
+    for (name, hex) in &current {
+        match want.get(name) {
+            Some(w) if w == hex => {}
+            Some(w) => {
+                println!("HASH_REGRESSION {name} #{w} -> #{hex}");
+                changed += 1;
+            }
+            None => {
+                println!("HASH_NEW {name} #{hex}");
+                changed += 1;
+            }
+        }
+    }
+    for name in want.keys().filter(|n| !current.contains_key(*n)) {
+        println!("HASH_REMOVED {name}");
+        changed += 1;
+    }
+    if changed == 0 {
+        println!("hashes stable: {} items", current.len());
+        Ok(OK)
+    } else {
+        Ok(REJECTED)
+    }
+}
+
+/// `lat mcp` (§13): `--stats <file>` and `--mask <file|surface>` print one
+/// JSON object and exit; with neither, serve JSON-RPC 2.0 on stdin/stdout.
+/// `lat verify-bundle <file.latb> [--trusted-pubkey hex]` (§11.4, §15.2).
+///
+/// Establishes the trust step only: the signature against the given key, or
+/// the TCB check when no key is given. The capability-against-manifest step
+/// needs a manifest, which this command does not take, so it is not performed
+/// here (DEVIATIONS D-38). With no key and no TCB verifier wired in, the
+/// bundle is refused (`PCC_UNAVAILABLE`), never run.
+/// `lat replay <file.lat> <file.latr> [--entry n]` (§12.6, §15.2).
+///
+/// The trace is verified (framing, record count, dense sequence), the program is
+/// re-run in deterministic mode, and the two event streams must agree field for
+/// field. A v2 trace verifies but carries no determinism claim (`E8003`, a
+/// warning). The library's prefix rule is stricter here: a length difference
+/// fails, because the trace names events the program did not produce.
+/// `lat conformance --op-matrix all [--fp-mode strict|fast] [--json]` (§11.4).
+/// Exit 0: every case agrees with the reference and the native side was
+/// checked. Exit 1: a VM case disagrees. Exit 3: nothing disagrees, but a
+/// required side (LLVM, or fast-mode γ sampling) was not checked, so the gate
+/// cannot be claimed green.
+fn cmd_conformance(args: &Args) -> Result<i32, String> {
+    let matrix = args
+        .value("op-matrix")
+        .ok_or_else(|| usage_error("`conformance` needs --op-matrix all"))?;
+    let mode_name = args.value("fp-mode").unwrap_or("strict");
+    let mode = lattice_vm::conformance::FpMode::parse(mode_name).ok_or_else(|| {
+        usage_error(&format!(
+            "--fp-mode takes strict or fast, got `{mode_name}`"
+        ))
+    })?;
+    let report = lattice_vm::conformance::run(matrix, mode).map_err(|e| usage_error(&e))?;
+    let failures: Vec<&lattice_vm::conformance::Case> =
+        report.cases.iter().filter(|c| !c.ok).collect();
+    let code = if !failures.is_empty() {
+        1
+    } else if report.green() {
+        0
+    } else {
+        UNAVAILABLE
+    };
+    let status = if code == 0 {
+        "green"
+    } else if code == 1 {
+        "red"
+    } else {
+        "unchecked"
+    };
+    let unchecked: Vec<String> = [report.native_skipped.clone(), report.gamma_skipped.clone()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if args.flag("json") {
+        let doc = json_object(vec![
+            ("command", Json::Str("conformance".into())),
+            ("op_matrix", Json::Str(matrix.into())),
+            ("fp_mode", Json::Str(report.mode.into())),
+            ("status", Json::Str(status.into())),
+            ("passed", Json::Int(report.passed() as i64)),
+            ("failed", Json::Int(report.failed() as i64)),
+            (
+                "unchecked",
+                json_array(unchecked.iter().map(|u| Json::Str(u.clone())).collect()),
+            ),
+            (
+                "failures",
+                json_array(
+                    failures
+                        .iter()
+                        .take(200)
+                        .map(|c| {
+                            json_object(vec![
+                                ("family", Json::Str(c.family.into())),
+                                ("type", Json::Str(c.ty.clone())),
+                                (
+                                    "operands",
+                                    json_array(
+                                        c.operands.iter().map(|o| Json::Str(o.clone())).collect(),
+                                    ),
+                                ),
+                                ("expected", Json::Str(c.expected.clone())),
+                                ("actual", Json::Str(c.actual.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ]);
+        println!("{}", doc.compact());
+    } else {
+        println!(
+            "conformance --op-matrix {matrix} --fp-mode {}: {} passed, {} failed",
+            report.mode,
+            report.passed(),
+            report.failed()
+        );
+        for c in failures.iter().take(20) {
+            println!(
+                "  FAIL {} {} {:?}: expected {}, got {}",
+                c.family, c.ty, c.operands, c.expected, c.actual
+            );
+        }
+        for u in &unchecked {
+            println!("  unchecked: {u}");
+        }
+        println!("status: {status}");
+    }
+    if code == UNAVAILABLE {
+        eprintln!(
+            "lat conformance: gate not claimed green; unchecked: {}",
+            unchecked.join("; ")
+        );
+    }
+    Ok(code)
+}
+
+fn cmd_replay(args: &Args) -> Result<i32, String> {
+    let latr = args
+        .positional
+        .get(1)
+        .ok_or_else(|| usage_error("`replay` needs a .lat file and a .latr trace"))?;
+    let bytes =
+        std::fs::read(latr).map_err(|e| format!("lat replay: cannot read `{latr}`: {e}"))?;
+    let recorded = match Replay::read_v2(&bytes) {
+        Ok(r) => r,
+        Err(e) => return Ok(report_diagnostic(&e.diagnostic(), false)),
+    };
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, false, false));
+    }
+    let entry = match args.value("entry") {
+        Some(e) => e.to_string(),
+        None => default_entry(&a)?,
+    };
+    let st = match settings_for(args) {
+        Ok(st) => st,
+        Err(d) => return Ok(report_diagnostic(&d, false)),
+    };
+    // Replay is always deterministic (§12.6); the grant set is the manifest's.
+    let rs = match settings::resolve_run(&st, None, true) {
+        Ok(rs) => rs,
+        Err(d) => return Ok(report_diagnostic(&d, false)),
+    };
+    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
+    let trace = std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(recorded.seed));
+    let mut machine = lattice_vm::machine::Machine::new(&lir)
+        .with_caps(rs.caps.clone())
+        .with_trace(trace.clone());
+    if let Err(d) = machine.run(&entry, Vec::new()) {
+        return Ok(report_one(&a.path, &a.src, &d, false));
+    }
+    let replayed = Replay {
+        version: LATR_VERSION,
+        seed: recorded.seed,
+        records: trace.records(),
+        declared_version: LATR_VERSION,
+    };
+    let verdict = match check_replay(&recorded, &replayed) {
+        Ok(v) => v,
+        Err(e) => return Ok(report_diagnostic(&e.diagnostic(), false)),
+    };
+    match verdict {
+        ReplayVerdict::Identical { records } => {
+            println!("replay identical over {records} records");
+            Ok(OK)
+        }
+        ReplayVerdict::VerifiedWithoutClaim { records } => {
+            eprintln!(
+                "warning[E8003/LATR_TOO_OLD]: trace is version {}; version {LATR_VERSION} is required for a determinism claim",
+                recorded.declared_version
+            );
+            println!("trace verified over {records} records; no determinism claim");
+            Ok(OK)
+        }
+        ReplayVerdict::Diverged(d) => Ok(report_diagnostic(&d.diagnostic(), false)),
+        ReplayVerdict::LengthMismatch { recorded, replayed } => {
+            eprintln!("replay length differs: {recorded} recorded, {replayed} replayed");
+            Ok(REJECTED)
+        }
+    }
+}
+
+fn cmd_verify_bundle(args: &Args) -> Result<i32, String> {
+    let path = args
+        .positional
+        .first()
+        .ok_or_else(|| usage_error("`verify-bundle` needs a .latb file"))?;
+    let key = match args.value("trusted-pubkey") {
+        Some(h) => Some(parse_pubkey_hex(h).map_err(|e| usage_error(&e))?),
+        None => None,
+    };
+    let bytes =
+        std::fs::read(path).map_err(|e| format!("lat verify-bundle: cannot read `{path}`: {e}"))?;
+    let container = match lattice_vm::container::Container::parse(&bytes) {
+        Ok(c) => c,
+        Err(d) => return Ok(report_diagnostic(&d, false)),
+    };
+    let trust = match key {
+        Some(pk) => lattice_vm::container::Trust::Pubkey(pk),
+        None => lattice_vm::container::Trust::Tcb(&lattice_vm::container::NoTcb),
+    };
+    match lattice_vm::container::establish_trust(&container, trust) {
+        Ok(by) => {
+            println!("{path}: bundle trust established ({by:?})");
+            Ok(OK)
+        }
+        Err(d) => Ok(report_diagnostic(&d, false)),
+    }
+}
+
+/// A 32-byte Ed25519 public key as 64 hex digits.
+fn parse_pubkey_hex(h: &str) -> Result<lattice_vm::ed25519::PublicKey, String> {
+    if h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("--trusted-pubkey must be 64 hex digits (a 32-byte Ed25519 key)".into());
+    }
+    let mut out = [0u8; 32];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())?;
+    }
+    Ok(lattice_vm::ed25519::PublicKey(out))
+}
+
+fn cmd_mcp(args: &Args) -> Result<i32, String> {
+    if args.flag("stats") {
+        let path = args
+            .positional
+            .first()
+            .ok_or_else(|| usage_error("`mcp --stats` needs a source file"))?;
+        println!("{}", mcp::stats_json(path)?.compact());
+        return Ok(OK);
+    }
+    if let Some(src) = args.value("mask") {
+        println!("{}", mcp::mask_json(src)?.compact());
+        return Ok(OK);
+    }
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    mcp::serve(stdin.lock(), stdout.lock()).map_err(|e| format!("lat mcp: {e}"))?;
+    Ok(OK)
+}
+
 fn cmd_audit(args: &Args) -> Result<i32, String> {
     let root = match args.value("root") {
         Some(r) => std::path::PathBuf::from(r),
@@ -752,6 +1185,16 @@ fn cmd_audit(args: &Args) -> Result<i32, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_json_is_the_inventory_and_exits_zero() {
+        assert_eq!(run(&argv("--help --json")), OK);
+    }
+
+    #[test]
+    fn unimplemented_sec_15_2_commands_exit_three() {
+        assert_eq!(run(&argv("lsp")), 3);
+    }
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(|x| x.to_string()).collect()

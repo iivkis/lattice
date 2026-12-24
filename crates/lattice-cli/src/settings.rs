@@ -23,7 +23,7 @@
 //! becomes `E1002` at that line.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::manifest::{Executor, Manifest};
+use lattice_ast::manifest::{pkg_tree_hash, BuildMod, Executor, Lock, Manifest};
 use lattice_ast::span::Span;
 use std::path::{Path, PathBuf};
 
@@ -33,6 +33,8 @@ pub struct Settings {
     pub manifest: Manifest,
     /// `None` means "no manifest found; §1.2 defaults are in force".
     pub source: Option<PathBuf>,
+    /// The root `lat.lock`, if one sits next to the manifest (§1.3.7).
+    pub lock: Option<Lock>,
 }
 
 impl Settings {
@@ -40,6 +42,7 @@ impl Settings {
         Settings {
             manifest: Manifest::default_for(&default_name(target)),
             source: None,
+            lock: None,
         }
     }
 }
@@ -97,32 +100,107 @@ pub fn load(target: &Path) -> Result<Settings, Diagnostic> {
         .with_subcode("IO")
     })?;
     let manifest = Manifest::parse(&text).map_err(|e| manifest_diagnostic(&path, &e))?;
-    // `[dependencies]` is parsed and participates in `canonical_hash`, but
-    // nothing builds the crate graph or writes `lat.lock` yet (D-06). Accepting
-    // the section and compiling against an empty graph would make a package
-    // build look implemented, so it is refused here — at the layer that would
-    // have to do the work, not in the TOML parser, which stays a parser.
-    if !manifest.dependencies.is_empty() {
-        let names = manifest
-            .dependencies
-            .iter()
-            .map(|(n, _, _)| n.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(Diagnostic::new(
-            ErrorCode::Parse,
-            Span::dummy(),
-            format!(
-                "{}: `[dependencies]` ({names}) needs the crate graph and `lat.lock`, which are not implemented (D-06)",
-                path.display()
-            ),
-        )
-        .with_subcode("MANIFEST"));
-    }
+    let lock_path = path.parent().unwrap_or(Path::new(".")).join("lat.lock");
+    let lock = if lock_path.is_file() {
+        let text = std::fs::read_to_string(&lock_path).map_err(|e| {
+            Diagnostic::new(
+                ErrorCode::Lock,
+                Span::dummy(),
+                format!("cannot read `{}`: {e}", lock_path.display()),
+            )
+            .with_subcode("SOURCE_MISSING")
+        })?;
+        Some(Lock::parse(&text).map_err(|e| {
+            Diagnostic::new(
+                ErrorCode::Lock,
+                Span::dummy(),
+                format!("{}: {}", lock_path.display(), e.message),
+            )
+            .with_subcode("LOCK_STALE")
+        })?)
+    } else {
+        None
+    };
     Ok(Settings {
         manifest,
         source: Some(path),
+        lock,
     })
+}
+
+/// §1.3.11 / §15.1.1: lock consistency runs before compilation for
+/// `check`/`build`/`run`/`test`, whole-run fatal. A manifest whose requirements
+/// changed without `lat mod tidy` is `E8004/LOCK_STALE`; `--mod=vendor` checks
+/// `vendor/modules.txt` against the lock (`E8005/VENDOR_MISMATCH`).
+pub fn check_lock(st: &Settings, mode: Option<BuildMod>) -> Result<(), Diagnostic> {
+    let m = &st.manifest;
+    let effective = mode.unwrap_or(m.build_mod);
+    let fp = format!("#{}", m.requirements_fingerprint().hex);
+    if let Some(lock) = &st.lock {
+        if lock.fingerprint != fp {
+            return Err(Diagnostic::new(
+                ErrorCode::Lock,
+                Span::dummy(),
+                "lat.lock requirements fingerprint does not match lat.toml; run `lat mod tidy`",
+            )
+            .with_subcode("LOCK_STALE"));
+        }
+        for lm in &lock.modules {
+            if lm.origin == "path" {
+                // Path-replaced modules are hashed from the local tree at every
+                // build (§1.3.7).
+                let base = st
+                    .source
+                    .as_ref()
+                    .and_then(|p| p.parent())
+                    .unwrap_or(Path::new("."));
+                let root = base.join(&lm.path);
+                if root.is_dir() {
+                    let have = pkg_tree_hash(&root)
+                        .map(|h| format!("#{}", h.hex))
+                        .unwrap_or_default();
+                    if have != lm.tree {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Lock,
+                            Span::dummy(),
+                            format!(
+                                "path-replaced `{}` changed since lat.lock; run `lat mod tidy`",
+                                lm.path
+                            ),
+                        )
+                        .with_subcode("LOCK_STALE"));
+                    }
+                }
+            }
+        }
+    } else if !m.dependencies.is_empty() {
+        return Err(Diagnostic::new(
+            ErrorCode::Lock,
+            Span::dummy(),
+            "lat.toml has [dependencies] but lat.lock is missing; run `lat mod tidy`",
+        )
+        .with_subcode("LOCK_STALE"));
+    }
+    if effective == BuildMod::Vendor {
+        let base = st
+            .source
+            .as_ref()
+            .and_then(|p| p.parent())
+            .unwrap_or(Path::new("."));
+        let res = match &st.lock {
+            Some(lock) => crate::pkg::cmd::vendor_matches(base, lock),
+            None => Err("no lat.lock to vendor against".to_string()),
+        };
+        if let Err(m) = res {
+            return Err(Diagnostic::new(
+                ErrorCode::Vendor,
+                Span::dummy(),
+                format!("{m}; run `lat mod vendor`"),
+            )
+            .with_subcode("VENDOR_MISMATCH"));
+        }
+    }
+    Ok(())
 }
 
 /// What `lat run` resolved: the §4.4 capability grant and the §1.2/§12.6
@@ -185,12 +263,21 @@ pub fn resolve_run(
 }
 
 fn manifest_diagnostic(path: &Path, e: &lattice_ast::manifest::TomlError) -> Diagnostic {
+    let sub = if e.message.contains("UNKNOWN_FIELD") {
+        "MANIFEST_UNKNOWN_FIELD"
+    } else if e.message.contains("MANIFEST_FIELD") {
+        "MANIFEST_FIELD"
+    } else if e.message.contains("duplicate") {
+        "MANIFEST_DUPLICATE"
+    } else {
+        "MANIFEST"
+    };
     Diagnostic::new(
         ErrorCode::Parse,
         Span::dummy(),
         format!("{}: {}", path.display(), e.message),
     )
-    .with_subcode("MANIFEST")
+    .with_subcode(sub)
 }
 
 #[cfg(test)]
@@ -203,7 +290,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("proj/src")).unwrap();
         std::fs::write(
             dir.join("proj/lat.toml"),
-            "[package]\nname = \"p\"\nkind = \"lib\"\n\n[quality]\nprofile = \"standard\"\n\n\
+            "[package]\nname = \"p\"\nedition = \"3.0.6\"\nkind = \"lib\"\n\n[quality]\nprofile = \"standard\"\n\n\
              [solver]\nbudget_steps = 512\n\n[runtime]\nexecutor = \"single\"\ndeterministic = true\n\n\
              [capabilities]\nallowed = [\"sql\"]\n",
         )

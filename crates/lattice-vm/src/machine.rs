@@ -12,7 +12,10 @@ use lattice_ast::core::{CmpPred, LitVal};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use lattice_runtime::record::{RecordKind, TraceRecord};
+use lattice_runtime::recorder::Recorder;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// What stopped execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -134,7 +137,7 @@ impl Arena {
 
     /// Allocate `len` bytes, 64-byte aligned. The offset is the pointer value.
     pub fn alloc(&mut self, len: usize) -> Result<u32, Trap> {
-        let start = (self.bump + ARENA_ALIGN - 1) / ARENA_ALIGN * ARENA_ALIGN;
+        let start = self.bump.div_ceil(ARENA_ALIGN) * ARENA_ALIGN;
         let end = start.saturating_add(len.max(1));
         if end > self.limit {
             return Err(Trap::ArenaFull { wanted: end });
@@ -263,6 +266,8 @@ pub struct Machine<'p> {
     depth: usize,
     runtime: Box<dyn RuntimeHook>,
     caps: Vec<String>,
+    /// The trace sink (§12.6): capability checks are recorded when present.
+    trace: Option<Arc<Recorder>>,
 }
 
 const MAX_DEPTH: usize = 256;
@@ -277,6 +282,7 @@ impl<'p> Machine<'p> {
             depth: 0,
             runtime: Box::new(NoRuntime),
             caps: Vec::new(),
+            trace: None,
         }
     }
 
@@ -292,6 +298,12 @@ impl<'p> Machine<'p> {
 
     pub fn with_caps(mut self, caps: Vec<String>) -> Machine<'p> {
         self.caps = caps;
+        self
+    }
+
+    /// Record the observable events of this run (§12.6) into `trace`.
+    pub fn with_trace(mut self, trace: Arc<Recorder>) -> Machine<'p> {
+        self.trace = Some(trace);
         self
     }
 
@@ -448,7 +460,7 @@ impl<'p> Machine<'p> {
             }
             LirInstr::Un { op, operand, ty } => {
                 let a = self.value(env, *operand)?;
-                Some(un(op, ty, &a)?)
+                Some(round_to_width(un(op, ty, &a)?, ty))
             }
             LirInstr::Cast { from, to, value } => {
                 let v = self.value(env, *value)?;
@@ -530,9 +542,19 @@ impl<'p> Machine<'p> {
                 }
             }
             LirInstr::Call { target, args } => {
-                if target.starts_with("cap:") {
-                    let cap = &target[4..];
-                    if !self.caps.iter().any(|c| c == cap) {
+                if let Some(cap) = target.strip_prefix("cap:") {
+                    let granted = self.caps.iter().any(|c| c == cap);
+                    if let Some(t) = &self.trace {
+                        // ret 0 = granted, 1 = denied; the payload is the cap's hash.
+                        let payload = lattice_ast::hash::hash_bytes(cap.as_bytes()).to_string();
+                        let ret = if granted { 0 } else { 1 };
+                        t.record(
+                            TraceRecord::new(0, RecordKind::CapCheck, payload)
+                                .with_cap(cap)
+                                .with_ret(ret),
+                        );
+                    }
+                    if !granted {
                         return Err(Trap::CapDenied(cap.to_string()));
                     }
                     return Ok(Some(Value::Unit));
@@ -604,9 +626,8 @@ fn lit_value(lit: &LitVal) -> Value {
         LitVal::Int(i) => Value::Int(*i),
         LitVal::Float(f) => Value::float(*f),
         LitVal::Bool(b) => Value::Bool(*b),
-        LitVal::Str(s) | LitVal::Hash(s) | LitVal::Sym(s) => {
-            Value::Agg(vec![Value::Int(s.len() as i128)])
-        }
+        LitVal::Sym(s) => Value::Sym(s.clone()),
+        LitVal::Str(s) | LitVal::Hash(s) => Value::Agg(vec![Value::Int(s.len() as i128)]),
         LitVal::Bytes(b) => Value::Agg(vec![Value::Int(b.len() as i128)]),
         LitVal::Char(c) => Value::Int(*c as i128),
         LitVal::Unit => Value::Unit,
@@ -653,10 +674,32 @@ fn fit(i: i128, ty: &LirTy) -> Result<i128, Trap> {
     }
 }
 
+/// Float results are rounded to the operation's width: an `f32` operation
+/// yields the nearest `f32`, not the `f64` intermediate (§11.3, strict mode).
+/// Public entry points for the conformance matrix (`conformance.rs`).
+pub(crate) fn bin_op(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
+    bin(op, ty, a, b).map(|v| round_to_width(v, ty))
+}
+
+pub(crate) fn un_op(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
+    un(op, ty, a).map(|v| round_to_width(v, ty))
+}
+
+pub(crate) fn cast_op(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
+    cast(from, to, v)
+}
+
+fn round_to_width(v: Value, ty: &LirTy) -> Value {
+    if let (Value::Float(_), LirTy::Float { bits: 32 }) = (&v, ty) {
+        return Value::float(v.as_float().unwrap_or(0.0) as f32 as f64);
+    }
+    v
+}
+
 fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
     if let (Some(x), Some(y)) = (a.as_float(), b.as_float()) {
         if op.starts_with('f') || ty_is_float(ty) {
-            return fbin(op, x, y);
+            return Ok(round_to_width(fbin(op, x, y)?, ty));
         }
     }
     let x = a.as_int().unwrap_or(0);
@@ -671,9 +714,15 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
             "Ge" => CmpPred::Ge,
             other => return Err(Trap::Unsupported(format!("cmp:{other}"))),
         };
+        // Equality on non-integer values (symbols, aggregates, pointers) is
+        // structural; comparing them as integers made them all equal.
+        let eq = match (a.as_int(), b.as_int()) {
+            (Some(_), Some(_)) => x == y,
+            _ => a == b,
+        };
         let r = match p {
-            CmpPred::Eq => x == y,
-            CmpPred::Ne => x != y,
+            CmpPred::Eq => eq,
+            CmpPred::Ne => !eq,
             CmpPred::Lt => x < y,
             CmpPred::Le => x <= y,
             CmpPred::Gt => x > y,
@@ -770,8 +819,9 @@ fn fbin(op: &str, x: f64, y: f64) -> Result<Value, Trap> {
         "fSub" | "fsub" => x - y,
         "fMul" | "fmul" => x * y,
         "fDiv" | "fdiv" => x / y,
-        "fmin" => x.min(y),
-        "fmax" => x.max(y),
+        // NaN-propagating, with -0 below +0 (IEEE 754-2019 minimum/maximum).
+        "fmin" => fmin_ieee(x, y),
+        "fmax" => fmax_ieee(x, y),
         "ffloor" => x.floor(),
         "fceil" => x.ceil(),
         "ftrunc" => x.trunc(),
@@ -791,6 +841,34 @@ fn fbin(op: &str, x: f64, y: f64) -> Result<Value, Trap> {
         other => return Err(Trap::Unsupported(other.to_string())),
     };
     Ok(Value::Float(canonicalize_nan(v.to_bits())))
+}
+
+fn fmin_ieee(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        f64::NAN
+    } else if x == 0.0 && y == 0.0 {
+        if x.is_sign_negative() {
+            x
+        } else {
+            y
+        }
+    } else {
+        x.min(y)
+    }
+}
+
+fn fmax_ieee(x: f64, y: f64) -> f64 {
+    if x.is_nan() || y.is_nan() {
+        f64::NAN
+    } else if x == 0.0 && y == 0.0 {
+        if x.is_sign_positive() {
+            x
+        } else {
+            y
+        }
+    } else {
+        x.max(y)
+    }
 }
 
 fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
@@ -839,22 +917,36 @@ fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
                 },
             ))
         }
-        (LirTy::Int { .. }, LirTy::Float { .. }) => {
-            Ok(Value::float(v.as_int().unwrap_or(0) as f64))
+        (LirTy::Int { .. }, LirTy::Float { bits }) => {
+            // Correctly rounded to the target width (§5: `cast(int→float)`).
+            let i = v.as_int().unwrap_or(0);
+            let f = if *bits == 32 {
+                (i as f32) as f64
+            } else {
+                i as f64
+            };
+            Ok(Value::float(f))
         }
         (LirTy::Float { .. }, LirTy::Int { .. }) => {
             let f = v.as_float().unwrap_or(0.0);
-            // Saturating float→int, as §7.3 requires.
+            // `cast(float→int, sat)` = LLVM `fptosi.sat`/`fptoui.sat` (§5): the
+            // result saturates at the bounds of the TARGET type, NaN becomes 0.
+            let (bits, signed) = bits_of(to).unwrap_or((64, true));
+            let (lo, hi): (i128, i128) = if signed {
+                (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
+            } else {
+                (0, (1i128 << bits) - 1)
+            };
             let i = if f.is_nan() {
                 0
-            } else if f >= i64::MAX as f64 {
-                i64::MAX as i128
-            } else if f <= i64::MIN as f64 {
-                i64::MIN as i128
+            } else if f >= hi as f64 {
+                hi
+            } else if f <= lo as f64 {
+                lo
             } else {
-                f as i128
+                f.trunc() as i128
             };
-            Ok(Value::Int(wrap_to(i, to)))
+            Ok(Value::Int(i))
         }
         (LirTy::Float { .. }, LirTy::Float { .. }) => {
             let f = v.as_float().unwrap_or(0.0);
@@ -1168,6 +1260,58 @@ mod tests {
         assert_eq!(d.code, ErrorCode::RuntimeCap);
         let mut m = Machine::new(&prog).with_caps(vec!["sql".into()]);
         m.run("main", vec![Value::Int(0)]).expect("allowed");
+    }
+
+    #[test]
+    fn f32_results_are_rounded_to_single_precision() {
+        // 1/3 in f32 is 0.3333333432674408 (the nearest f32), not the f64 quotient.
+        let t = LirTy::Float { bits: 32 };
+        let r = bin("fDiv", &t, &Value::float(1.0), &Value::float(3.0)).expect("divides");
+        assert_eq!(r.as_float(), Some((1.0f32 / 3.0f32) as f64));
+        let s = round_to_width(un("fsqrt", &t, &Value::float(2.0)).expect("roots"), &t);
+        assert_eq!(s.as_float(), Some(2.0f32.sqrt() as f64));
+    }
+
+    #[test]
+    fn fmin_fmax_propagate_nan_and_order_signed_zeros() {
+        let t = LirTy::Float { bits: 64 };
+        let nan = bin("fmin", &t, &Value::float(f64::NAN), &Value::float(1.0)).unwrap();
+        assert!(nan.as_float().unwrap().is_nan());
+        let nan = bin("fmax", &t, &Value::float(2.0), &Value::float(f64::NAN)).unwrap();
+        assert!(nan.as_float().unwrap().is_nan());
+        let z = bin("fmin", &t, &Value::float(0.0), &Value::float(-0.0)).unwrap();
+        assert!(z.as_float().unwrap().is_sign_negative());
+        let z = bin("fmax", &t, &Value::float(-0.0), &Value::float(0.0)).unwrap();
+        assert!(z.as_float().unwrap().is_sign_positive());
+        let m = bin("fmin", &t, &Value::float(3.0), &Value::float(-1.0)).unwrap();
+        assert_eq!(m.as_float(), Some(-1.0));
+    }
+
+    #[test]
+    fn capability_checks_are_recorded_in_order() {
+        let prog = fn_with(
+            vec![LirInstr::Call {
+                target: "cap:sql".into(),
+                args: vec![],
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![]),
+        );
+        let rec = Arc::new(Recorder::new(9));
+        let mut m = Machine::new(&prog)
+            .with_caps(vec!["sql".into()])
+            .with_trace(rec.clone());
+        m.run("main", vec![Value::Int(0)]).expect("allowed");
+        let recs = rec.records();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].kind, RecordKind::CapCheck);
+        assert_eq!(recs[0].cap.as_deref(), Some("sql"));
+        assert_eq!((recs[0].seq, recs[0].ret), (1, 0));
+        // A denied check is recorded too, then trapped.
+        let rec = Arc::new(Recorder::new(9));
+        let mut m = Machine::new(&prog).with_trace(rec.clone());
+        assert!(m.run("main", vec![Value::Int(0)]).is_err());
+        assert_eq!(rec.records()[0].ret, 1);
     }
 
     #[test]

@@ -106,7 +106,7 @@ mod tests {
             assert_eq!(s, expect, "S for N={n}");
             let sched = revolve_schedule(n);
             assert!(
-                sched.snapshots as u32 <= s,
+                sched.snapshots <= s,
                 "N={n}: {} snapshots exceeds S={s}",
                 sched.snapshots
             );

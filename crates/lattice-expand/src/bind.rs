@@ -207,9 +207,8 @@ pub fn collect_blocks(
     let mut blocks = Vec::new();
     for item in items {
         if let lattice_ast::surface::ItemKind::Extern(b) = &item.kind {
-            match block_of(b, &item.attrs, _table, out) {
-                Some(blk) => blocks.push(blk),
-                None => {}
+            if let Some(blk) = block_of(b, &item.attrs, _table, out) {
+                blocks.push(blk);
             }
         }
     }

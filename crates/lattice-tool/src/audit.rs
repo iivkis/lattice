@@ -44,7 +44,49 @@ pub const NAMES_ONLY: &[&str] = &[
     "E4006", // SEPARATION — region split/merge not implemented
     "E4007", // COST — cost model checks are partial
     "E5001", // RAW_ESCAPE — `unsafe` blocks are rejected by the language itself
+    "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
+    "E7013", // TRAP_SITE — trap-site strict policy not implemented
+    "E1006", // PACKAGE — `lat mod` manifest/lock checks not wired into `lat check`
+    "E8005", // VENDOR — `lat mod vendor` not implemented
+    "E8006", // FETCH — `lat mod` fetch not implemented (no network fetch path)
 ];
+
+/// The normative domain constants (§2.4, §1.3.7), in the order printed by
+/// `lat hash --domain constants` and checked against `docs/constants.md`.
+pub fn constants_table() -> Vec<(&'static str, String)> {
+    vec![
+        ("FORMAT_VERSION", lattice_ast::FORMAT_VERSION.to_string()),
+        ("LOCK_FORMAT", lattice_ast::LOCK_FORMAT.to_string()),
+        (
+            "DOMAIN_CANON",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_CANON).to_string(),
+        ),
+        (
+            "DOMAIN_WIRE",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_WIRE).to_string(),
+        ),
+        (
+            "DOMAIN_SIG",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_SIG).to_string(),
+        ),
+        (
+            "DOMAIN_PKG_TREE",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_PKG_TREE).to_string(),
+        ),
+        (
+            "DOMAIN_LOCK_REQ",
+            String::from_utf8_lossy(lattice_ast::DOMAIN_LOCK_REQ).to_string(),
+        ),
+    ]
+}
+
+pub fn constants_doc() -> String {
+    let mut out = String::new();
+    for (k, v) in constants_table() {
+        out.push_str(&format!("{k} = {v}\n"));
+    }
+    out
+}
 
 /// One audit result.
 #[derive(Clone, Debug)]
@@ -553,6 +595,28 @@ pub fn audit_repo(root: &Path) -> AuditReport {
                 .count()
         })
         .unwrap_or(0);
+    // 8. Binary domain constants agree with docs/constants.md (§2.4, §13).
+    let expected = constants_table();
+    let doc = std::fs::read_to_string(root.join("docs/constants.md")).unwrap_or_default();
+    let mismatches: Vec<String> = expected
+        .iter()
+        .filter(|(name, value)| {
+            let needle = format!("{name} = {value}");
+            !doc.lines().any(|l| l.trim() == needle)
+        })
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect();
+    report.checks.push(Check {
+        id: "domain-constants",
+        claim: "binary domain constants agree with docs/constants.md (§2.4, §1.3.7)".into(),
+        ok: mismatches.is_empty(),
+        detail: if mismatches.is_empty() {
+            format!("{} constants agree", expected.len())
+        } else {
+            format!("missing/mismatched: {}", mismatches.join(", "))
+        },
+    });
+
     report.checks.push(Check {
         id: "corpus",
         claim: "the §14 reference corpus is present".into(),
@@ -633,6 +697,7 @@ mod tests {
             "crates/lattice-parser/Cargo.toml",
             "[package]\nname = \"lattice-parser\"\n\n[dependencies]\nlattice-ast.workspace = true\n",
         );
+        t.write("docs/constants.md", &constants_doc());
         for i in 0..10 {
             t.write(&format!("corpus/spec/{i:02}.lat"), "fn f() {}\n");
         }

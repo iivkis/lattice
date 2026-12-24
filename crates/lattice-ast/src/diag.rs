@@ -13,6 +13,7 @@ pub enum ErrorCode {
     Macro,
     Name,
     Cfg,
+    Package,
     // E2xxx
     Type,
     NotCopy,
@@ -21,6 +22,7 @@ pub enum ErrorCode {
     NotSend,
     NotSync,
     MutBorrow,
+    Derive,
     // E3xxx
     DoubleConsume,
     Borrow,
@@ -38,6 +40,7 @@ pub enum ErrorCode {
     Termination,
     Separation,
     Cost,
+    CostUnderivable,
     // E5xxx
     RawEscape,
     FfiBoundary,
@@ -61,13 +64,78 @@ pub enum ErrorCode {
     PrimitiveObsession,
     UnreachableArm,
     Disconnected,
+    TrapSite,
     // E8xxx
     Bundle,
     RuntimeCap,
     LatrTooOld,
+    Lock,
+    Vendor,
+    Fetch,
 }
 
 impl ErrorCode {
+    /// The complete §15.1 taxonomy in numeric order (57 codes in 3.0.6).
+    pub const ALL: &'static [ErrorCode] = &[
+        ErrorCode::Lex,
+        ErrorCode::Parse,
+        ErrorCode::Macro,
+        ErrorCode::Name,
+        ErrorCode::Cfg,
+        ErrorCode::Package,
+        ErrorCode::Type,
+        ErrorCode::NotCopy,
+        ErrorCode::NotPodCabi,
+        ErrorCode::Exhaustive,
+        ErrorCode::NotSend,
+        ErrorCode::NotSync,
+        ErrorCode::MutBorrow,
+        ErrorCode::Derive,
+        ErrorCode::DoubleConsume,
+        ErrorCode::Borrow,
+        ErrorCode::Leak,
+        ErrorCode::SecretLeak,
+        ErrorCode::Capability,
+        ErrorCode::LockOrder,
+        ErrorCode::Concurrency,
+        ErrorCode::Cleanup,
+        ErrorCode::Contract,
+        ErrorCode::Proof,
+        ErrorCode::Assert,
+        ErrorCode::Bounds,
+        ErrorCode::Termination,
+        ErrorCode::Separation,
+        ErrorCode::Cost,
+        ErrorCode::CostUnderivable,
+        ErrorCode::RawEscape,
+        ErrorCode::FfiBoundary,
+        ErrorCode::HeaderMismatch,
+        ErrorCode::Shim,
+        ErrorCode::Backend,
+        ErrorCode::ChorLocality,
+        ErrorCode::ChorKoc,
+        ErrorCode::ChorShape,
+        ErrorCode::DiffTarget,
+        ErrorCode::DeadDecl,
+        ErrorCode::UselessValue,
+        ErrorCode::Hollow,
+        ErrorCode::VacuousWrapper,
+        ErrorCode::ExternInApp,
+        ErrorCode::Clone,
+        ErrorCode::SchemaCoupling,
+        ErrorCode::LossyError,
+        ErrorCode::PrimitiveObsession,
+        ErrorCode::UnreachableArm,
+        ErrorCode::Disconnected,
+        ErrorCode::TrapSite,
+        ErrorCode::Bundle,
+        ErrorCode::RuntimeCap,
+        ErrorCode::LatrTooOld,
+        ErrorCode::Lock,
+        ErrorCode::Vendor,
+        ErrorCode::Fetch,
+    ];
+
     pub fn code(self) -> &'static str {
         use ErrorCode::*;
         match self {
@@ -76,6 +144,7 @@ impl ErrorCode {
             Macro => "E1003",
             Name => "E1004",
             Cfg => "E1005",
+            Package => "E1006",
             Type => "E2001",
             NotCopy => "E2002",
             NotPodCabi => "E2003",
@@ -83,6 +152,7 @@ impl ErrorCode {
             NotSend => "E2005",
             NotSync => "E2006",
             MutBorrow => "E2007",
+            Derive => "E2008",
             DoubleConsume => "E3001",
             Borrow => "E3002",
             Leak => "E3003",
@@ -98,6 +168,7 @@ impl ErrorCode {
             Termination => "E4005",
             Separation => "E4006",
             Cost => "E4007",
+            CostUnderivable => "E4008",
             RawEscape => "E5001",
             FfiBoundary => "E5002",
             HeaderMismatch => "E5003",
@@ -118,9 +189,13 @@ impl ErrorCode {
             PrimitiveObsession => "E7009",
             UnreachableArm => "E7010",
             Disconnected => "E7012",
+            TrapSite => "E7013",
             Bundle => "E8001",
             RuntimeCap => "E8002",
             LatrTooOld => "E8003",
+            Lock => "E8004",
+            Vendor => "E8005",
+            Fetch => "E8006",
         }
     }
 
@@ -132,6 +207,7 @@ impl ErrorCode {
             Macro => "MACRO",
             Name => "NAME",
             Cfg => "CFG",
+            Package => "PACKAGE",
             Type => "TYPE",
             NotCopy => "NOT_COPY",
             NotPodCabi => "NOT_POD_CABI",
@@ -139,6 +215,7 @@ impl ErrorCode {
             NotSend => "NOT_SEND",
             NotSync => "NOT_SYNC",
             MutBorrow => "MUT_BORROW",
+            Derive => "DERIVE",
             DoubleConsume => "DOUBLE_CONSUME",
             Borrow => "BORROW",
             Leak => "LEAK",
@@ -154,6 +231,7 @@ impl ErrorCode {
             Termination => "TERMINATION",
             Separation => "SEPARATION",
             Cost => "COST",
+            CostUnderivable => "COST_UNDERIVABLE",
             RawEscape => "RAW_ESCAPE",
             FfiBoundary => "FFI_BOUNDARY",
             HeaderMismatch => "HEADER_MISMATCH",
@@ -174,9 +252,13 @@ impl ErrorCode {
             PrimitiveObsession => "PRIMITIVE_OBSESSION",
             UnreachableArm => "UNREACHABLE_ARM",
             Disconnected => "DISCONNECTED",
+            TrapSite => "TRAP_SITE",
             Bundle => "BUNDLE",
             RuntimeCap => "RUNTIME_CAP",
             LatrTooOld => "LATR_TOO_OLD",
+            Lock => "LOCK",
+            Vendor => "VENDOR",
+            Fetch => "FETCH",
         }
     }
 
@@ -195,6 +277,7 @@ impl ErrorCode {
                 | ErrorCode::PrimitiveObsession
                 | ErrorCode::UnreachableArm
                 | ErrorCode::Disconnected
+                | ErrorCode::TrapSite
         )
     }
 
@@ -211,17 +294,19 @@ impl ErrorCode {
     pub fn precedence(self) -> (u8, u16) {
         use ErrorCode::*;
         let class = match self {
-            Lex | Parse | Macro | Name | Cfg => 1,
+            Lex | Parse | Macro | Name | Cfg | Package => 1,
             FfiBoundary | HeaderMismatch | Shim => 2,
-            Type | NotCopy | NotPodCabi | Exhaustive | NotSend | NotSync | MutBorrow => 3,
+            Type | NotCopy | NotPodCabi | Exhaustive | NotSend | NotSync | MutBorrow | Derive => 3,
             DoubleConsume | Borrow | Leak | SecretLeak | Capability | LockOrder | Concurrency
             | Cleanup => 4,
-            Contract | Proof | Assert | Bounds | Termination | Separation | Cost | RawEscape => 5,
+            Contract | Proof | Assert | Bounds | Termination | Separation | Cost
+            | CostUnderivable | RawEscape => 5,
             ChorLocality | ChorKoc | ChorShape | DiffTarget => 6,
             DeadDecl | UselessValue | Hollow | VacuousWrapper | ExternInApp | Clone
-            | SchemaCoupling | LossyError | PrimitiveObsession | UnreachableArm | Disconnected => 7,
+            | SchemaCoupling | LossyError | PrimitiveObsession | UnreachableArm | Disconnected
+            | TrapSite => 7,
             Backend => 8,
-            Bundle | RuntimeCap | LatrTooOld => 9,
+            Bundle | RuntimeCap | LatrTooOld | Lock | Vendor | Fetch => 9,
         };
         (class, self.numeric())
     }
@@ -335,14 +420,14 @@ impl Diagnostic {
         let (line, col) = match sm.file(self.file) {
             Some(f) => {
                 let l = f.loc(self.span.start);
-                (l.line, l.col as u32)
+                (l.line, l.col)
             }
             None => (0, 0),
         };
         let (end_line, end_col) = match sm.file(self.file) {
             Some(f) => {
                 let l = f.loc(self.span.end);
-                (l.line, l.col as u32)
+                (l.line, l.col)
             }
             None => (0, 0),
         };
@@ -452,14 +537,14 @@ impl Diagnostics {
 
     pub fn render(&self, sm: &SourceMap) -> String {
         let mut v = self.items.clone();
-        v.sort_by(|a, b| a.code.precedence().cmp(&b.code.precedence()));
+        v.sort_by_key(|d| d.code.precedence());
         v.iter().map(|d| d.cegss(sm)).collect::<Vec<_>>().join("\n")
     }
 
     pub fn render_with_source(&self, sm: &SourceMap) -> String {
         let mut out = String::new();
         let mut v = self.items.clone();
-        v.sort_by(|a, b| a.code.precedence().cmp(&b.code.precedence()));
+        v.sort_by_key(|d| d.code.precedence());
         for d in &v {
             out.push_str(&d.cegss(sm));
             out.push('\n');
@@ -476,7 +561,7 @@ impl Diagnostics {
 
     pub fn to_json(&self, sm: &SourceMap) -> String {
         let mut v = self.items.clone();
-        v.sort_by(|a, b| a.code.precedence().cmp(&b.code.precedence()));
+        v.sort_by_key(|d| d.code.precedence());
         let body = v
             .iter()
             .map(|d| d.to_json(sm))

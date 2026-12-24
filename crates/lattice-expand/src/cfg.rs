@@ -96,10 +96,10 @@ impl TargetFacts {
 
 /// Evaluate a cfg expression. `Err` carries `E1005` with the unknown fact name.
 pub fn eval(expr: &CfgExpr, facts: &TargetFacts) -> Result<bool, Diagnostic> {
-    eval_at(expr, facts, Span::dummy())
+    eval_at(expr, facts)
 }
 
-pub fn eval_at(expr: &CfgExpr, facts: &TargetFacts, span: Span) -> Result<bool, Diagnostic> {
+pub fn eval_at(expr: &CfgExpr, facts: &TargetFacts) -> Result<bool, Diagnostic> {
     match expr {
         CfgExpr::Atom { fact, value } => {
             facts.lookup(&fact.name, value.as_deref()).ok_or_else(|| {
@@ -118,18 +118,18 @@ pub fn eval_at(expr: &CfgExpr, facts: &TargetFacts, span: Span) -> Result<bool, 
                 .with_subcode("CFG_UNKNOWN_FACT")
             })
         }
-        CfgExpr::Not(inner) => Ok(!eval_at(inner, facts, span)?),
+        CfgExpr::Not(inner) => Ok(!eval_at(inner, facts)?),
         CfgExpr::And(a, b) => {
-            if !eval_at(a, facts, span)? {
+            if !eval_at(a, facts)? {
                 return Ok(false);
             }
-            eval_at(b, facts, span)
+            eval_at(b, facts)
         }
         CfgExpr::Or(a, b) => {
-            if eval_at(a, facts, span)? {
+            if eval_at(a, facts)? {
                 return Ok(true);
             }
-            eval_at(b, facts, span)
+            eval_at(b, facts)
         }
     }
 }
@@ -226,7 +226,7 @@ mod tests {
                 Box::new(atom("arch", Some("wasm"))),
             )),
         );
-        assert_eq!(eval(&e, &facts).unwrap(), true);
+        assert!(eval(&e, &facts).unwrap());
         let m = eval(
             &CfgExpr::Or(
                 Box::new(atom("os", Some("linux"))),
@@ -234,7 +234,7 @@ mod tests {
             ),
             &facts,
         );
-        assert_eq!(m.unwrap(), true, "short-circuit must not query `nope`");
+        assert!(m.unwrap(), "short-circuit must not query `nope`");
     }
 
     #[test]
@@ -248,11 +248,11 @@ mod tests {
     #[test]
     fn features_and_freestanding() {
         let facts = TargetFacts::linux_x86_64().with_features(&["fast_path"]);
-        assert_eq!(eval(&atom("fast_path", None), &facts).unwrap(), true);
-        assert_eq!(eval(&atom("freestanding", None), &facts).unwrap(), false);
+        assert!(eval(&atom("fast_path", None), &facts).unwrap());
+        assert!(!(eval(&atom("freestanding", None), &facts).unwrap()));
         let mut f2 = facts.clone();
         f2.set_feature("fast_path", false);
-        assert_eq!(eval(&atom("fast_path", None), &f2).unwrap(), false);
+        assert!(!(eval(&atom("fast_path", None), &f2).unwrap()));
     }
 
     #[test]

@@ -227,9 +227,158 @@ pub fn cegss(d: &lattice_ast::Diagnostic, path: &str, src: &str) -> String {
     format!("\u{25c4} \u{26a0} REJECT {path}:{line} [{label}]: {goal} | CE: {ce}")
 }
 
+impl Json {
+    /// Parse a compact arbitrary JSON value (for JSON-RPC requests in `mcp`/`lsp`).
+    /// No panics on malformed input: a syntax error is `None`.
+    pub fn parse(text: &str) -> Option<Json> {
+        let b = text.as_bytes();
+        let mut i = 0;
+        let v = parse_json(b, &mut i)?;
+        skip_ws(b, &mut i);
+        if i == b.len() {
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\n' | b'\r' | b'\t') {
+        *i += 1;
+    }
+}
+
+fn parse_json(b: &[u8], i: &mut usize) -> Option<Json> {
+    skip_ws(b, i);
+    let c = *b.get(*i)?;
+    match c {
+        b'{' => {
+            *i += 1;
+            let mut items = Vec::new();
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b'}') {
+                *i += 1;
+                return Some(Json::Obj(items));
+            }
+            loop {
+                skip_ws(b, i);
+                let key = parse_str(b, i)?;
+                skip_ws(b, i);
+                if b.get(*i) != Some(&b':') {
+                    return None;
+                }
+                *i += 1;
+                let val = parse_json(b, i)?;
+                items.push((key, val));
+                skip_ws(b, i);
+                match b.get(*i) {
+                    Some(b',') => *i += 1,
+                    Some(b'}') => {
+                        *i += 1;
+                        return Some(Json::Obj(items));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'[' => {
+            *i += 1;
+            let mut items = Vec::new();
+            skip_ws(b, i);
+            if b.get(*i) == Some(&b']') {
+                *i += 1;
+                return Some(Json::Arr(items));
+            }
+            loop {
+                items.push(parse_json(b, i)?);
+                skip_ws(b, i);
+                match b.get(*i) {
+                    Some(b',') => *i += 1,
+                    Some(b']') => {
+                        *i += 1;
+                        return Some(Json::Arr(items));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+        b'"' => Some(Json::Str(parse_str(b, i)?)),
+        b't' if b.get(*i..*i + 4) == Some(b"true") => {
+            *i += 4;
+            Some(Json::Bool(true))
+        }
+        b'f' if b.get(*i..*i + 5) == Some(b"false") => {
+            *i += 5;
+            Some(Json::Bool(false))
+        }
+        b'n' if b.get(*i..*i + 4) == Some(b"null") => {
+            *i += 4;
+            Some(Json::Null)
+        }
+        _ => {
+            let start = *i;
+            while *i < b.len() && matches!(b[*i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                *i += 1;
+            }
+            let tok = std::str::from_utf8(&b[start..*i]).ok()?;
+            if tok.contains('.') || tok.contains('e') || tok.contains('E') {
+                Some(Json::Float(tok.parse().ok()?))
+            } else {
+                Some(Json::Int(tok.parse().ok()?))
+            }
+        }
+    }
+}
+
+fn parse_str(b: &[u8], i: &mut usize) -> Option<String> {
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < b.len() {
+        let c = b[*i];
+        *i += 1;
+        match c {
+            b'"' => return Some(out),
+            b'\\' => {
+                let e = *b.get(*i)?;
+                *i += 1;
+                match e {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let h = std::str::from_utf8(b.get(*i..*i + 4)?).ok()?;
+                        let cp = u32::from_str_radix(h, 16).ok()?;
+                        out.push(char::from_u32(cp)?);
+                        *i += 4;
+                    }
+                    _ => return None,
+                }
+            }
+            _ => out.push(char::from_u32(c as u32)?),
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_round_trip_and_malformed_input() {
+        let s = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"GET_MASK"}}"#;
+        let v = Json::parse(s).unwrap();
+        assert_eq!(v.compact(), s);
+        assert_eq!(Json::parse("{broken"), None);
+        assert_eq!(Json::parse(""), None);
+    }
     use lattice_ast::diag::{Diagnostic, ErrorCode};
     use lattice_ast::Span;
 

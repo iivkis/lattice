@@ -755,7 +755,13 @@ fn check_vacuous_wrappers(items: &[Item], table: &TypeTable, out: &mut Vec<Findi
             continue;
         }
         if let Some(callee) = single_call_body(f) {
-            if signature_isomorphic(f, &callee, table) {
+            // A variant constructor (`Ok(x)`, `E::B(x)`) builds a value; it is
+            // not a function that the wrapper forwards to.
+            let is_constructor = table
+                .enums
+                .values()
+                .any(|e| e.variants.iter().any(|(v, _)| v == &callee));
+            if !is_constructor && signature_isomorphic(f, &callee, table) {
                 out.push(Finding::new(
                     ErrorCode::VacuousWrapper,
                     "VACUOUS_WRAPPER",
@@ -1572,7 +1578,7 @@ mod tests {
         );
         let mut diags = Vec::new();
         let tree = name::collect(&f.items, &[], &mut diags);
-        let table = TypeTable::build(&f.items, &mut diags);
+        let table = TypeTable::build(&f.items);
         run(&f.items, &tree, &table, &shape)
     }
 

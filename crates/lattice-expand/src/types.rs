@@ -4,9 +4,100 @@
 //! this module only builds the environment and reports `E2005`/`E2006` etc.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{ImplItem, Item, ItemKind, RetTy, TraitItem, Type, TypeArg, TypeKind};
+use lattice_ast::surface::{
+    ImplItem, Item, ItemKind, ParamKind, RetTy, TraitItem, Type, TypeArg, TypeKind,
+};
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Parameter types of the functions (free, method, trait, extern) called
+/// `name`. A slot's type is known only if *every* declaration with that name
+/// gives the same type there, so a clash never produces a false error.
+#[derive(Clone, Debug, Default)]
+pub struct UnsignedSig {
+    /// The declaration takes `self` (its first slot is the receiver).
+    pub has_self: bool,
+    /// One entry per declared parameter, `self` included (`None`: unknown or
+    /// the receiver).
+    pub tys: Vec<Option<Type>>,
+}
+
+impl UnsignedSig {
+    fn of(params: &[lattice_ast::surface::Param]) -> UnsignedSig {
+        let has_self = params
+            .iter()
+            .any(|p| matches!(p.kind, ParamKind::SelfValue | ParamKind::SelfRef { .. }));
+        let tys = params
+            .iter()
+            .filter_map(|p| match &p.kind {
+                ParamKind::SelfValue | ParamKind::SelfRef { .. } => Some(None),
+                ParamKind::Named { ty, .. } => Some(Some(ty.clone())),
+                ParamKind::AttrOnly(_) => None,
+            })
+            .collect();
+        UnsignedSig { has_self, tys }
+    }
+
+    /// Combine two declarations of one name: a slot keeps its type only if
+    /// both agree; differing receiver shapes disable the check.
+    fn merge(&mut self, other: UnsignedSig) {
+        if self.has_self != other.has_self {
+            self.tys.clear();
+            return;
+        }
+        let n = self.tys.len().min(other.tys.len());
+        self.tys.truncate(n);
+        for (i, slot) in self.tys.iter_mut().enumerate() {
+            let same = match (&*slot, &other.tys[i]) {
+                (Some(a), Some(b)) => type_key(a) == type_key(b),
+                _ => false,
+            };
+            if !same {
+                *slot = None;
+            }
+        }
+    }
+
+    /// The declared type of slot `i`, if known.
+    pub fn ty(&self, i: usize) -> Option<&Type> {
+        self.tys.get(i).and_then(|t| t.as_ref())
+    }
+}
+
+/// Record a return type by name; a second, different type makes the name ambiguous.
+fn put_sig(t: &mut TypeTable, name: &str, ret: Type) {
+    if let Some(old) = t.sigs.get(name) {
+        if type_key(old) != type_key(&ret) {
+            t.ambiguous_sigs.insert(name.to_string());
+        }
+    }
+    t.sigs.insert(name.to_string(), ret);
+}
+
+/// Record how a method takes its receiver (§4.3). A name is a borrowing
+/// method only if every declaration borrows; any `self` declaration makes it
+/// consuming.
+fn record_receiver(t: &mut TypeTable, name: &str, params: &[lattice_ast::surface::Param]) {
+    match params.first().map(|p| &p.kind) {
+        Some(ParamKind::SelfRef { .. }) => {
+            t.ref_methods.insert(name.to_string());
+        }
+        Some(ParamKind::SelfValue) => {
+            t.own_methods.insert(name.to_string());
+        }
+        _ => {}
+    }
+}
+
+fn record_unsigned(t: &mut TypeTable, name: &str, params: &[lattice_ast::surface::Param]) {
+    let sig = UnsignedSig::of(params);
+    match t.unsigned_params.get_mut(name) {
+        Some(existing) => existing.merge(sig),
+        None => {
+            t.unsigned_params.insert(name.to_string(), sig);
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct StructInfo {
@@ -22,10 +113,18 @@ pub struct EnumInfo {
     pub name: String,
     pub variants: Vec<(String, Vec<Type>)>,
     pub repr_c: bool,
+    /// Generic parameter names, in declaration order (`Result[T, E]` → `T`, `E`).
+    pub generics: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
+    /// Method names declared with `&self`/`&mut self` (a borrow of the
+    /// receiver), and those declared with `self` (a move of it). A call of a
+    /// name in `ref_methods` but not in `own_methods` does not consume its
+    /// receiver (§4.3): `s.clone()` leaves `s` live.
+    pub ref_methods: BTreeSet<String>,
+    pub own_methods: BTreeSet<String>,
     pub structs: BTreeMap<String, StructInfo>,
     pub enums: BTreeMap<String, EnumInfo>,
     pub aliases: BTreeMap<String, Type>,
@@ -36,6 +135,15 @@ pub struct TypeTable {
     /// Declared return types of functions and trait methods, by name (§3.1).
     /// A call's result is typed by its signature, never by the callee's name.
     pub sigs: BTreeMap<String, Type>,
+    /// `impl From[Src] for Dst` (§3.3): the pairs `(Dst, Src)` that `?` may
+    /// convert through `From::from`.
+    pub from_impls: std::collections::BTreeSet<(String, String)>,
+    /// Parameter types by function or method name (D-44 and literal argument
+    /// checks). Several declarations can share a name; see [`UnsignedSig::merge`].
+    pub unsigned_params: BTreeMap<String, UnsignedSig>,
+    /// Function names declared more than once with different return types.
+    /// A call to one of these has no trusted result type (D-47).
+    pub ambiguous_sigs: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -48,6 +156,53 @@ pub struct ForeignInfo {
 
 /// Declared result type of a signature: the single component's type, a tuple
 /// for several components (`-> (a: A, b: B)`), or `()` when there is none.
+/// The primitive a scalar type name denotes after C-alias normalisation
+/// (`c_int` is `i32` on the supported 64-bit targets, §7.2), or `None` for
+/// anything that is not a scalar primitive.
+pub fn scalar_primitive(ty: &Type) -> Option<String> {
+    let name = match head_name(ty).as_str() {
+        "c_int" => "i32".to_string(),
+        "c_uint" => "u32".to_string(),
+        "c_long" | "c_ssize_t" => "i64".to_string(),
+        "c_ulong" | "c_size_t" => "u64".to_string(),
+        other => other.to_string(),
+    };
+    let scalar = is_integer_name(&name)
+        || matches!(
+            name.as_str(),
+            "f16" | "bf16" | "f32" | "f64" | "bool" | "char"
+        );
+    scalar.then_some(name)
+}
+
+/// `true` for any integer primitive (signed, unsigned, C aliases).
+pub fn is_integer_name(name: &str) -> bool {
+    matches!(
+        name,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "c_int"
+            | "c_uint"
+            | "c_long"
+            | "c_ulong"
+            | "c_size_t"
+            | "c_ssize_t"
+    )
+}
+
+/// `true` for an unsigned integer type (`u8`..`u64`, `c_uint`, `c_size_t`).
+pub fn unsigned_int_name(ty: &Type) -> bool {
+    matches!(
+        head_name(ty).as_str(),
+        "u8" | "u16" | "u32" | "u64" | "c_uint" | "c_size_t"
+    )
+}
+
 fn ret_type_of(ret: &Option<RetTy>) -> Type {
     match ret {
         None => Type::unit(lattice_ast::span::Span::dummy()),
@@ -62,7 +217,10 @@ fn ret_type_of(ret: &Option<RetTy>) -> Type {
 }
 
 impl TypeTable {
-    pub fn build(items: &[Item], out: &mut Vec<Diagnostic>) -> TypeTable {
+    /// Builds the table from already-resolved items. Duplicate definitions are
+    /// reported by name resolution (`E1004/DUPLICATE_ITEM`) before this runs, so
+    /// the first definition wins here and nothing is diagnosed a second time.
+    pub fn build(items: &[Item]) -> TypeTable {
         let mut t = TypeTable::default();
         for item in items {
             match &item.kind {
@@ -96,14 +254,10 @@ impl TypeTable {
                             variants: e
                                 .variants
                                 .iter()
-                                .map(|v| {
-                                    (
-                                        v.name.name.clone(),
-                                        v.payload.iter().map(|p| p.clone()).collect(),
-                                    )
-                                })
+                                .map(|v| (v.name.name.clone(), v.payload.to_vec()))
                                 .collect(),
                             repr_c: has_repr_c(&item.attrs),
+                            generics: e.generics.params.iter().map(|p| p.name()).collect(),
                         },
                     );
                 }
@@ -135,33 +289,47 @@ impl TypeTable {
                     t.aliases.insert(a.name.name.clone(), a.ty.clone());
                 }
                 ItemKind::Fn(f) => {
-                    t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                    put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
+                    record_unsigned(&mut t, &f.name.name, &f.params);
                 }
                 ItemKind::Extern(blk) => {
                     // A `bind` block declares ordinary signatures (§7.2): its
                     // results are typed like any other call's, not by the C
                     // symbol's name.
                     for f in &blk.items {
-                        t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                        put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
+                        record_unsigned(&mut t, &f.name.name, &f.params);
                     }
                 }
                 ItemKind::Trait(tr) => {
                     for item in &tr.items {
                         if let TraitItem::Fn(f) = item {
-                            t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                            put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
+                            record_unsigned(&mut t, &f.name.name, &f.params);
+                            record_receiver(&mut t, &f.name.name, &f.params);
                         }
                     }
                 }
                 ItemKind::Impl(imp) => {
+                    if let Some((p, args, _)) = &imp.trait_ref {
+                        if p.segments.last().map(|i| i.name.as_str()) == Some("From") {
+                            if let Some(lattice_ast::surface::TypeArg::Type(src)) = args.first() {
+                                t.from_impls
+                                    .insert((head_name(&imp.self_ty), head_name(src)));
+                            }
+                        }
+                    }
                     for item in &imp.items {
                         if let ImplItem::Fn(f) = item {
-                            t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                            put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
+                            record_unsigned(&mut t, &f.name.name, &f.params);
+                            record_receiver(&mut t, &f.name.name, &f.params);
                         }
                     }
                 }
                 ItemKind::Mod(m) => {
                     if let Some(inner) = &m.items {
-                        let sub = TypeTable::build(inner, out);
+                        let sub = TypeTable::build(inner);
                         for (k, v) in sub.structs {
                             t.structs.entry(k).or_insert(v);
                         }
@@ -184,6 +352,41 @@ impl TypeTable {
                 }
                 _ => {}
             }
+        }
+        // §3.3 / §12.1: `Option` and `Result` are in the prelude; a program
+        // that declares its own of either name keeps it.
+        for (name, generics, variants) in [
+            (
+                "Option",
+                vec!["T"],
+                vec![("None", vec![]), ("Some", vec!["T"])],
+            ),
+            (
+                "Result",
+                vec!["T", "E"],
+                vec![("Ok", vec!["T"]), ("Err", vec!["E"])],
+            ),
+        ] {
+            if t.enums.contains_key(name) {
+                continue;
+            }
+            let ty = |n: &str| {
+                Type::path(lattice_ast::surface::Path::single(
+                    lattice_ast::surface::Ident::new(n, lattice_ast::Span::dummy()),
+                ))
+            };
+            t.enums.insert(
+                name.to_string(),
+                EnumInfo {
+                    name: name.to_string(),
+                    variants: variants
+                        .into_iter()
+                        .map(|(v, ps)| (v.to_string(), ps.into_iter().map(ty).collect()))
+                        .collect(),
+                    repr_c: false,
+                    generics: generics.into_iter().map(String::from).collect(),
+                },
+            );
         }
         t
     }
@@ -420,7 +623,7 @@ impl TypeTable {
 fn has_repr_c(attrs: &[lattice_ast::surface::Attr]) -> bool {
     attrs.iter().any(|a| match a {
         lattice_ast::surface::Attr::Plain { name, args, .. } => {
-            name.name == "repr" && args.iter().any(|arg| arg_matches_c(arg))
+            name.name == "repr" && args.iter().any(arg_matches_c)
         }
         _ => false,
     })
@@ -654,8 +857,7 @@ mod tests {
                 .map(|d| d.message.clone())
                 .collect::<Vec<_>>()
         );
-        let mut diags = Vec::new();
-        TypeTable::build(&file.items, &mut diags)
+        TypeTable::build(&file.items)
     }
 
     #[test]

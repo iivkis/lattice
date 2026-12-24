@@ -99,6 +99,8 @@ pub struct ImplEntry {
     pub self_ty_name: Option<String>,
     pub span: Span,
     pub is_inherent: bool,
+    /// Head of the trait's first type argument (`From[E]` → `E`).
+    pub trait_arg: Option<String>,
 }
 
 impl ModuleTree {
@@ -263,6 +265,12 @@ fn collect_into(
                     self_ty_name: Some(type_head_name(&i.self_ty)),
                     span: i.span,
                     is_inherent: i.trait_ref.is_none(),
+                    trait_arg: i.trait_ref.as_ref().and_then(|(_, args, _)| {
+                        args.first().and_then(|a| match a {
+                            lattice_ast::surface::TypeArg::Type(t) => Some(type_head_name(t)),
+                            _ => None,
+                        })
+                    }),
                 };
                 tree.impls.push(entry);
                 add(
@@ -358,6 +366,7 @@ fn has_export(attrs: &[lattice_ast::surface::Attr]) -> bool {
     attrs.iter().any(|a| a.name() == "export")
 }
 
+#[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
 fn add(
     tree: &mut ModuleTree,
     out: &mut Vec<Diagnostic>,
@@ -519,7 +528,13 @@ pub fn check_coherence(tree: &ModuleTree, out: &mut Vec<Diagnostic>) {
                     .with_subcode("COHERENCE"),
                 );
             }
-            let key = (tn.clone(), self_ty.clone());
+            let key = (
+                match &imp.trait_arg {
+                    Some(a) => format!("{tn}[{a}]"),
+                    None => tn.clone(),
+                },
+                self_ty.clone(),
+            );
             if let Some(prev) = seen.get(&key) {
                 if *prev != imp.span {
                     out.push(

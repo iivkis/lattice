@@ -148,7 +148,7 @@ fn stats_and_mask_are_stable_json() {
 #[test]
 fn view_names_regions_and_values() {
     let p = scratch("clean", OK);
-    let o = lat(&["view", p.to_str().unwrap(), "--ssmf"]);
+    let o = lat(&["format", p.to_str().unwrap(), "--ssmf"]);
     let out = stdout(&o);
     assert!(out.contains("fn y0 add #"), "{out}");
     assert!(out.contains("-> ret"), "{out}");
