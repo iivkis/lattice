@@ -73,10 +73,15 @@ jobs:
       # findings are readable from the check-run API without the raw log.
       - name: clippy
         run: |
+          set +e
           set -o pipefail
           cargo clippy --workspace --all-targets --message-format=short -- -D warnings 2>&1 \
             | tee /tmp/clippy.txt \
             | sed -E 's#^([^:]+):([0-9]+):([0-9]+): (error|warning)(\[[A-Z0-9]+\])?: (.*)$#::error file=\1,line=\2,col=\3::\6#'
+          status=$?
+          # Raw lines too, so the output is visible even when a line has no location.
+          head -n 80 /tmp/clippy.txt | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+          exit $status
 
       # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
       - name: test
