@@ -4,7 +4,8 @@
 for two documented normalisations. `corpus/min/` holds one minimal reproduction
 per *distinct cause*, so a row in the table below can be re-checked in isolation.
 
-**Status: the harness is ready; the corpus is not green (3 of 10 check clean).** The number that
+**Status: the harness is ready; the corpus is not green — 3 of 10 pass `lat
+check`, 0 of 10 build (see the two columns below).** The number that
 matters is not "how many of the ten pass" — it is **how many causes are still
 unexplained**, and those are listed by name at the end of this file. Every row is
 classified, so the count of open defects is a measurement and not a score.
@@ -29,8 +30,33 @@ cargo test -p lattice-cli --test corpus14      # the table below, pinned
 
 ## The ten programs
 
-`lat check` first diagnostic after the harness fix. "Class" is the defect
-family, not the symptom.
+Two independent measurements per program, because they fail at different layers:
+`lat check` (the checker) and `lat build --target llvm` (checker **and**
+backend, clang actually runs). "Class" is the defect family, not the symptom.
+
+**check-only: 3 of 10** (14.1, 14.4, 14.10). **build: 0 of 10** — the three that
+pass the checker fail in codegen: 14.1 emits a `br i1 %v0` whose condition is a
+pointer (D-28), 14.4 and 14.10 emit `add ptr 0, 0` (a constant typed as a
+pointer — 14.4 has no Core for a `chor fn`, D-09; 14.10's is the same codegen
+family, not yet recorded separately). "3/10" without the word *check* would
+claim the backend half.
+
+| § | `check` | `build` | First diagnostic | Class | Isolated by | Status |
+|---|---|---|---|---|---|---|
+| 14.1 | clean | **`E5005` clang** | — | codegen: array argument used as index, `Fin` params dropped — **D-28** | `corpus/suite1_4/swap.lat` | check closed; build open (D-28) |
+| 14.2 | `E2002` | (check) | loop invariant holds at entry | checker gap: `a.len()` has no axiom; `mid` has no bounds | `arr_len_axiom`, `mid_bounds` | open |
+| 14.3 | `E3001` | (check) | `mask` is used after it was consumed | compiler bug: an unknown (builtin) callee's result is typed by the callee's name — D-18 closed *declared* signatures, not builtins | `unknown_callee_type` | open (D-21) |
+| 14.4 | clean | **`E5005` clang** | — | D-22 fixed at source level; the `chor fn` still produces no Core projection, so the IR contains `add ptr 0, 0` — **D-09** | `effect_without_cap` | check closed; build open (D-09) |
+| 14.5 | `E3001` | (check) | `bearer` is used after it was consumed | checker gap: a `return` path consumes for the fall-through path too | `divergent_free` | open |
+| 14.6 | `E2002` | (check) | slice bounds within the array | compiler bug: the goal names `#v<id>`, not the source `hi` | `slice_bounds_goal` | open |
+| 14.7 | `E3001` | (check) | `st` is used after it was consumed | same as 14.3: `mmio.read[u32]` has no declared signature to resolve | `unknown_callee_type` | open (D-21) |
+| 14.8 | `E3001` | (check) | `dto` is used after it was consumed | checker gap (same as 14.5) | `divergent_free` | open |
+| 14.9 | `E3005` | (check) | effect `net` has no reachable `&Cap` | **(a) implementation defect D-21b**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | (a) counter 1, (b) counter 2 |
+| 14.10 | clean | **`E5005` clang** | — | codegen: `add ptr 0, 0` (same family as 14.4's, tracked under D-28) | `copy_let_bound` | check closed; build open |
+
+(`(check)` in the `build` column means the build stops at the same diagnostic as
+`check` — there is nothing to say about codegen for a program the checker
+rejects.)
 
 | § | First diagnostic | Class | Isolated by | Status |
 |---|---|---|---|---|
@@ -45,7 +71,8 @@ family, not the symptom.
 | 14.9 | `E3005` effect `net` has no reachable `&Cap` | **(a) implementation defect D-21b**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4 — confirmed by experiment; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | **(a) counter 1, (b) counter 2** |
 | 14.10 | — (**check-pass on the fixture**) | compiler bug: call results typed by callee name (fixed) | `copy_let_bound`, `copy_tuple_bound` | **closed for `lat check`** |
 
-Three programs check cleanly (14.1, 14.4, 14.10); seven do not. The seven are
+Three programs check cleanly (14.1, 14.4, 14.10) — **check-only**; the build
+column is 0 of 10. Seven do not. The seven are
 counted in **two separate counters**, because only one of them can be closed by
 writing code:
 

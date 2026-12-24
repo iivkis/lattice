@@ -1299,7 +1299,7 @@ payload `Option` и `Either`, перезапись `Copy`-биндинга; не
 
 - 478 тестов, 0 падений (`cargo test --workspace`);
 - `lat audit-repo --root .` — 9 проверок, 0 падений;
-- `lat check corpus/spec/14.4_atomic_transfer.lat` — чисто; корпус 3/10;
+- `lat check corpus/spec/14.4_atomic_transfer.lat` — чисто; корпус 3/10 по `check` (build — 0/10, см. этап 21);
 - `scripts/native-check.sh` — зелёный (IR, clang, VM ≡ LLVM на срезе).
 
 ## Этап 18 — инвентарь §15.2: контракт построчно, а не «команда есть»

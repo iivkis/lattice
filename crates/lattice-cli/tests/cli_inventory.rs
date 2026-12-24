@@ -43,6 +43,130 @@ pub fn t_add() -> bool
 }
 "#;
 
+const DOC: &str = include_str!("../../../docs/cli-inventory.md");
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cmd {
+    Present,
+    Partial,
+    Absent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Flag {
+    Present,
+    Stub,
+    Absent,
+}
+
+/// The 15 §15.2 command lines, each in exactly one category.
+const COMMANDS: &[(&str, Cmd)] = &[
+    ("init", Cmd::Absent),
+    ("check", Cmd::Present),
+    ("run", Cmd::Partial),
+    ("verify-bundle", Cmd::Absent),
+    ("build", Cmd::Partial),
+    ("test", Cmd::Partial),
+    ("conformance", Cmd::Absent),
+    ("audit-repo", Cmd::Partial),
+    ("doc", Cmd::Partial),
+    ("mcp", Cmd::Absent),
+    ("lsp", Cmd::Absent),
+    ("replay", Cmd::Absent),
+    ("format", Cmd::Partial),
+    ("view", Cmd::Present),
+    ("hash", Cmd::Absent),
+];
+
+/// The 34 §15.2 command+flag pairs. `--target lbc` is a missing *value* of a
+/// present flag, not a 35th flag; `doc -o` is present but optional.
+const FLAGS: &[(&str, &str, Flag)] = &[
+    ("init", "--lib", Flag::Absent),
+    ("init", "--bin", Flag::Absent),
+    ("check", "--triple", Flag::Present),
+    ("check", "--json", Flag::Present),
+    ("check", "--first", Flag::Present),
+    ("run", "--entry", Flag::Present),
+    ("run", "--caps", Flag::Present),
+    ("run", "--fp-mode", Flag::Absent),
+    ("run", "--trusted-pubkey", Flag::Absent),
+    ("run", "--deterministic", Flag::Present),
+    ("verify-bundle", "--trusted-pubkey", Flag::Absent),
+    ("build", "--target", Flag::Present),
+    ("build", "--triple", Flag::Present),
+    ("build", "--freestanding", Flag::Present),
+    ("build", "--emit-header", Flag::Absent),
+    ("build", "--fp-mode", Flag::Present),
+    ("build", "--sign-key", Flag::Absent),
+    ("build", "-o", Flag::Present),
+    ("test", "--suite", Flag::Stub),
+    ("test", "--caps", Flag::Absent),
+    ("conformance", "--op-matrix", Flag::Absent),
+    ("conformance", "--fp-mode", Flag::Absent),
+    ("audit-repo", "--std-dir", Flag::Absent),
+    ("audit-repo", "--runtime-dir", Flag::Absent),
+    ("doc", "-o", Flag::Present),
+    ("mcp", "--mask", Flag::Absent),
+    ("mcp", "--stats", Flag::Absent),
+    ("replay", "--entry", Flag::Absent),
+    ("format", "--surface", Flag::Absent),
+    ("format", "--ssmf", Flag::Absent),
+    ("view", "--human", Flag::Present),
+    ("view", "--skel", Flag::Present),
+    ("hash", "--domain", Flag::Absent),
+    ("hash", "--regression", Flag::Absent),
+];
+
+/// The categories are a **partition**, and the document's totals are the same
+/// numbers. Sixteen "commands" out of fifteen was the earlier version's bug: it
+/// added the flag-level category "stub" to the command totals, counting `test`
+/// twice. This test makes that arithmetic impossible to get wrong again, and it
+/// cross-checks the prose, because a table whose sums nobody verifies is prose
+/// with pipes.
+#[test]
+fn the_categories_are_a_partition() {
+    let cmds = COMMANDS.len();
+    assert_eq!(cmds, 15, "§15.2 has 15 command lines");
+    let mut names: Vec<&str> = COMMANDS.iter().map(|(n, _)| *n).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), cmds, "a command appears in two categories");
+
+    let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
+    let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
+    let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
+    assert_eq!((present, partial, absent), (2, 6, 7), "command partition");
+    assert_eq!(present + partial + absent, cmds);
+
+    assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
+    let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
+    let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
+    let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
+    assert_eq!((f_present, f_stub, f_absent), (14, 1, 19), "flag partition");
+    assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
+
+    // Every flag's command is a command we know about.
+    for (cmd, flag, _) in FLAGS {
+        assert!(
+            COMMANDS.iter().any(|(n, _)| n == cmd),
+            "flag {cmd} {flag} belongs to an unknown command"
+        );
+    }
+
+    // The prose states exactly these numbers.
+    for line in [
+        format!("| есть | **{present}** | `check`, `view` |"),
+        format!("| частично | **{partial}** | `run`, `build`, `test`, `audit-repo`, `doc`, `format` |"),
+        format!("| нет | **{absent}** | `init`, `verify-bundle`, `conformance`, `mcp`, `lsp`, `replay`, `hash` |"),
+        format!("**есть {f_present}**, **заглушка {f_stub}** (`test --suite`), **нет {f_absent}**"),
+    ] {
+        assert!(
+            DOC.contains(&line),
+            "docs/cli-inventory.md does not state `{line}`"
+        );
+    }
+}
+
 /// Commands the document lists as absent: exit 2, and the message names the
 /// command so a script can tell "unknown" from "rejected program".
 #[test]
