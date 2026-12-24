@@ -506,7 +506,12 @@ fn fast_bound_family(report: &mut Report, bits: u8) {
     };
     for &x in &edges {
         for &y in &edges {
-            let ops = [("fadd", x + y), ("fsub", x - y), ("fmul", x * y), ("fdiv", x / y)];
+            let ops = [
+                ("fadd", x + y),
+                ("fsub", x - y),
+                ("fmul", x * y),
+                ("fdiv", x / y),
+            ];
             for (name, exact) in ops {
                 let got = bin_op(name, &ty, &Value::float(x), &Value::float(y)).ok();
                 push(
@@ -550,10 +555,7 @@ pub fn run(op_matrix: &str, mode: FpMode) -> Result<Report, String> {
         fast_bound_family(&mut report, 32);
         // Reductions carry the γ_n bound (§11.3); the matrix has no reduce
         // family, so that part is not sampled and `fast` stays red.
-        report.gamma_skipped = Some(
-            "fast-mode reduction γ-bound sampling (§11.3) not run: no reduce family"
-                .into(),
-        );
+        report.gamma_skipped = Some("fast-mode reduction γ-bound sampling not run".into());
     }
     Ok(report)
 }
