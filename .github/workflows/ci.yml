@@ -1,15 +1,22 @@
-# The gate: one job, fail-fast, cached.
+# The gate: one job, no matrix, no third-party actions beyond checkout.
 #
-# Why one job and not a matrix: the workspace has no external crates, so a single
-# `cargo build` compiles everything once (~20 s warm, ~1 min cold); splitting it
-# would pay the checkout and toolchain cost per job for no parallelism win. The
-# steps are ordered by cost so the cheapest failure comes first — `fmt` takes a
-# second, the whole suite a minute.
+# Why this shape, measured on this repository (see the timings recorded in
+# REVIEW.md stage 12):
 #
-# Actions are pinned to a major tag: `actions/*` are GitHub's own and track the
-# runner's Node (v5, since v4 still targets Node 20 and now warns),
-# `dtolnay/rust-toolchain` tracks stable Rust (the runner's preinstalled one can
-# lag the code), `Swatinem/rust-cache@v2` restores `target/` and the registry.
+#  * One job. The workspace has no external crates, so a single `cargo test`
+#    compiles all 14 crates once (~22 s on a 4-core runner). A matrix would pay
+#    checkout + toolchain + setup per job and buy nothing.
+#  * No toolchain action. The runner image already carries a current stable Rust
+#    with rustfmt; installing another costs ~12 s per run. The version actually
+#    used is printed, so the log records it.
+#  * No `target/` cache. Cargo's freshness is mtime-based and a fresh checkout
+#    makes every source newer than anything restored, so a dependency-free
+#    workspace gains nothing — the cache would be 1 KB of metadata, as the first
+#    version of this workflow showed. Caching is for dependency graphs; this
+#    repository has none.
+#  * Cheapest failure first: `fmt` (~1 s) before `test` (~15 s) before the audit.
+#  * `concurrency` cancels superseded runs: only the newest commit's result
+#    matters.
 name: ci
 
 on:
@@ -17,10 +24,8 @@ on:
   pull_request:
   workflow_dispatch:
 
-# A force-push or a fast follow-up commit cancels the run it supersedes: the only
-# result that matters is the one for the newest commit.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -28,49 +33,46 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Incremental artefacts are useless on a throwaway runner and make the cache
-  # bigger and slower to restore.
+  # Incremental artefacts are dead weight on a throwaway runner.
   CARGO_INCREMENTAL: 0
+  # The workspace declares zero external crates; CI is where that stays true.
+  CARGO_NET_OFFLINE: "true"
   # The repository claims zero warnings; CI is where that claim is enforced.
   RUSTFLAGS: -D warnings
   RUST_BACKTRACE: 1
 
 jobs:
   ci:
-    name: fmt · build · test · audit
+    name: fmt · test · audit
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v5
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt
+      - name: toolchain
+        run: |
+          rustc --version --verbose
+          cargo --version
+          cargo fmt --version
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          # One shared cache across branches: the workspace is dependency-free, so
-          # the only thing cached is the compiled output of these very sources.
-          shared-key: workspace
-
-      # Cheapest first: a formatting failure should not wait for a build.
+      # ~1 s: a formatting failure should not wait for a build.
       - name: format
         run: cargo fmt --all -- --check
 
-      - name: build
-        run: cargo build --workspace --all-targets
-
+      # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
       - name: test
-        run: cargo test --workspace
+        run: cargo test --workspace --all-targets
 
       # The repository's own contract check: LoC budgets (§6.1/§12.6), no
-      # `unsafe`, no relaxation flags, the §15 taxonomy, the reference corpus.
+      # `unsafe`, no relaxation flags, the §15 diagnostics taxonomy, the §14
+      # corpus. It is the check that keeps the docs honest, so it is part of the
+      # gate rather than a local habit.
       - name: audit-repo
         run: cargo run -q -p lattice-cli --bin lat -- audit-repo --root .
 
-      # What the runner's clang can actually do (§11.2/§11.4). Prints one line per
-      # capability and fails only on a claimed one — a missing tool is `skipped`,
-      # not a green line.
+      # What the runner's clang can actually do (§11.2/§11.4): emits IR, compiles
+      # it, builds and runs a native executable, and diffs one function against
+      # the VM. A missing tool prints `skipped`; only a claimed capability fails.
       - name: backend capabilities
         run: scripts/native-check.sh
