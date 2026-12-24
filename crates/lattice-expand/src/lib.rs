@@ -4,6 +4,8 @@
 //! Expansion is *untrusted*: everything soundness-carrying it emits is a
 //! certificate that `lattice-core` re-checks (§6.1, directive 0.1(2)).
 
+#![forbid(unsafe_code)]
+
 pub mod bind;
 pub mod capture;
 pub mod cfg;
