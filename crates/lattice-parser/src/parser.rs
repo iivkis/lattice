@@ -3310,16 +3310,18 @@ impl Parser {
         let mut trait_ref = None;
         let self_ty;
         if let Some(p) = first_path {
+            // `impl Trait[Args] for T` (§3.2, `impl From[E] for T`): the
+            // arguments belong to the trait when `for` follows them.
+            let args = if self.at(Punct::LBracket) {
+                self.parse_type_args()
+            } else {
+                vec![]
+            };
             if self.at_kw("for") {
                 self.bump();
-                trait_ref = Some((p, vec![], first_start));
+                trait_ref = Some((p, args, first_start));
                 self_ty = self.parse_type();
             } else {
-                let args = if self.at(Punct::LBracket) {
-                    self.parse_type_args()
-                } else {
-                    vec![]
-                };
                 let span = first_start.join(self.cur().span);
                 self_ty = Type::new(TypeKind::Path { path: p, args }, span);
             }

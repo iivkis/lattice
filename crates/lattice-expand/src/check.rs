@@ -213,9 +213,22 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
                 // A method is called as `Type::name` (`lower_method`), so it is
                 // lowered under that qualified name (D-45).
                 let owner = lattice_expand_head(&imp.self_ty);
+                // `impl Trait[Arg] for T` may repeat a method name per `Arg`
+                // (`From[E]`), so the symbol carries the argument head.
+                let arg = imp
+                    .trait_ref
+                    .as_ref()
+                    .and_then(|(_, args, _)| args.first())
+                    .and_then(|a| match a {
+                        lattice_ast::surface::TypeArg::Type(t) => Some(lattice_expand_head(t)),
+                        _ => None,
+                    });
                 for it in &imp.items {
                     if let lattice_ast::surface::ImplItem::Fn(decl) = it {
-                        let qualified = format!("{owner}::{}", decl.name.name);
+                        let qualified = match &arg {
+                            Some(a) => lower::method_symbol(&owner, &decl.name.name, Some(a)),
+                            None => format!("{owner}::{}", decl.name.name),
+                        };
                         lower_one(
                             decl,
                             &qualified,

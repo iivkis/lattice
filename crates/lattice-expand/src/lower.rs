@@ -581,6 +581,16 @@ fn constraints_from_cmp(
     Some(out)
 }
 
+/// The symbol of an impl method (§3.2). Methods of `impl Trait[Arg] for T`
+/// carry the argument head, so `impl From[A] for T` and `impl From[B] for T`
+/// lower to different functions.
+pub fn method_symbol(owner: &str, name: &str, arg: Option<&str>) -> String {
+    match arg {
+        Some(a) => format!("{owner}::{name}@{a}"),
+        None => format!("{owner}::{name}"),
+    }
+}
+
 pub fn ghost_name(name: &str) -> String {
     name.to_string()
 }
@@ -1471,6 +1481,92 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Branch to `then` when the variant tag of `scrut` equals `tag`.
+    /// Branch to `yes` when `pat` matches the value `val`, else to `no`.
+    /// Tests the variant tag, then each refutable payload sub-pattern (the
+    /// payload is projected as `bind_pattern` does). Bindings are not made
+    /// here; `bind_pattern` binds them in the arm.
+    fn test_pattern(
+        &mut self,
+        pat: &Pattern,
+        val: ValueId,
+        span: Span,
+        yes: RegionId,
+        no: RegionId,
+    ) {
+        match pat {
+            Pattern::Path { path, args, .. } => {
+                let tag = path
+                    .segments
+                    .last()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                let subs: Vec<(usize, &Pattern)> = args
+                    .iter()
+                    .flatten()
+                    .enumerate()
+                    .filter(|(_, p)| matches!(p, Pattern::Path { .. } | Pattern::Lit(_, _)))
+                    .collect();
+                if subs.is_empty() {
+                    self.tag_branch(val, &tag, span, yes, no);
+                    return;
+                }
+                let mid = self.new_region("pat.payload");
+                self.tag_branch(val, &tag, span, mid, no);
+                self.cur = self.index_of(mid);
+                let n = subs.len();
+                for (k, (i, sub)) in subs.into_iter().enumerate() {
+                    let projected = self.emit(
+                        Op::Project {
+                            index: i as u32,
+                            variants: 2,
+                        },
+                        vec![val],
+                        vec![],
+                    );
+                    let next = if k + 1 == n {
+                        yes
+                    } else {
+                        self.new_region("pat.payload")
+                    };
+                    self.test_pattern(sub, projected, span, next, no);
+                    if k + 1 < n {
+                        self.cur = self.index_of(next);
+                    }
+                }
+            }
+            Pattern::Lit(lit, _) => {
+                let lv = self.lower_lit(lit, span);
+                let lval = self.materialise(&lv);
+                let cond = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![val, lval],
+                    vec![],
+                );
+                let cur = self.regions[self.cur].id;
+                self.set_term(
+                    cur,
+                    Terminator::Br {
+                        cond,
+                        then_args: vec![],
+                        then_region: yes,
+                        else_args: vec![],
+                        else_region: no,
+                    },
+                );
+            }
+            _ => {
+                let cur = self.regions[self.cur].id;
+                self.set_term(
+                    cur,
+                    Terminator::Jmp {
+                        target: yes,
+                        args: vec![],
+                    },
+                );
+            }
+        }
+    }
+
     fn tag_branch(&mut self, scrut: ValueId, tag: &str, span: Span, then: RegionId, els: RegionId) {
         let tagv = self.emit(
             Op::Field {
@@ -2475,6 +2571,8 @@ impl<'a> Lowerer<'a> {
                 // `Path` as trait, §3.1), so a mismatch between two known,
                 // distinct nominal error types has no conversion and is
                 // rejected. Aliases and generic parameters are not compared.
+                // Set when the error must be converted through `From::from`.
+                let mut convert: Option<String> = None;
                 if let (Some(e1), Some(e2)) = (
                     result_error_name(&t.ty),
                     self.ret_ty.first().and_then(result_error_name),
@@ -2483,16 +2581,21 @@ impl<'a> Lowerer<'a> {
                         self.table.structs.contains_key(n) || self.table.enums.contains_key(n)
                     };
                     if e1 != e2 && nominal(&e1) && nominal(&e2) {
-                        return Err(Diagnostic::new(
-                            ErrorCode::Type,
-                            e.span,
-                            format!(
-                                "`?` cannot propagate error `{e1}` as `{e2}`: the function's error type must equal it or implement `From[{e1}]` (SPEC §3.3)"
-                            ),
-                        )
-                        .with_subcode("PROPAGATE_ERROR"));
+                        if self.table.from_impls.contains(&(e2.clone(), e1.clone())) {
+                            convert = Some(e2.clone());
+                        } else {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                e.span,
+                                format!(
+                                    "`?` cannot propagate error `{e1}` as `{e2}`: the function's error type must equal it or implement `From[{e1}]` (SPEC §3.3)"
+                                ),
+                            )
+                            .with_subcode("PROPAGATE_ERROR"));
+                        }
                     }
                 }
+                let ret_enum = self.ret_ty.first().map(head_name).unwrap_or_default();
                 let base = self.materialise(&t);
                 let ok_tag = if head_name(&t.ty) == "Option" {
                     "Some"
@@ -2538,9 +2641,44 @@ impl<'a> Lowerer<'a> {
                     _ => Type::unit(e.span),
                 };
                 self.cur = self.index_of(err_reg);
-                // The failing value already has the function's return type
-                // (same enum and error type; no `From` conversion, §3.3).
-                self.set_term(err_reg, Terminator::Ret(vec![base]));
+                // Same error type: the failing value already has the return
+                // type. Otherwise `Err(From::from(payload))` (§3.3).
+                match &convert {
+                    None => self.set_term(err_reg, Terminator::Ret(vec![base])),
+                    Some(dst) => {
+                        self.cur = self.index_of(err_reg);
+                        let src_ty = result_error_name(&t.ty).unwrap_or_default();
+                        let payload = self.emit(
+                            Op::Project {
+                                index: 0,
+                                variants: 2,
+                            },
+                            vec![base],
+                            vec![],
+                        );
+                        let converted = self.emit(
+                            Op::Call {
+                                target: CallTarget::Builtin(method_symbol(
+                                    dst,
+                                    "from",
+                                    Some(&src_ty),
+                                )),
+                                nargs: 1,
+                            },
+                            vec![payload],
+                            vec![],
+                        );
+                        let err = self.construct_variant(
+                            &ret_enum,
+                            "Err",
+                            vec![converted],
+                            Label::Public,
+                            e.span,
+                        );
+                        let errv = self.materialise(&err);
+                        self.set_term(err_reg, Terminator::Ret(vec![errv]));
+                    }
+                }
                 // The payload exists only on the success path (`None` has none).
                 self.cur = self.index_of(cont);
                 let okv = self.emit(
@@ -3893,14 +4031,10 @@ impl<'a> Lowerer<'a> {
                         },
                     );
                 }
-                Pattern::Path { path, .. } => {
-                    // variant (unit or with payload): compare the tag
-                    let tag = path
-                        .segments
-                        .last()
-                        .map(|i| i.name.clone())
-                        .unwrap_or_default();
-                    self.tag_branch(sval, &tag, span, arm_reg, next_reg);
+                Pattern::Path { .. } => {
+                    // variant (unit or with payload): the tag, and the tags of
+                    // any refutable sub-patterns (`Err(E::B(n))`, §4.1).
+                    self.test_pattern(&arm.pattern, sval, span, arm_reg, next_reg);
                 }
                 Pattern::Bind(id) if id.name == "None" => {
                     self.tag_branch(sval, "None", span, arm_reg, next_reg);

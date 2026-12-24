@@ -114,6 +114,9 @@ pub struct TypeTable {
     /// Declared return types of functions and trait methods, by name (§3.1).
     /// A call's result is typed by its signature, never by the callee's name.
     pub sigs: BTreeMap<String, Type>,
+    /// `impl From[Src] for Dst` (§3.3): the pairs `(Dst, Src)` that `?` may
+    /// convert through `From::from`.
+    pub from_impls: std::collections::BTreeSet<(String, String)>,
     /// Parameter types by function or method name (D-44 and literal argument
     /// checks). Several declarations can share a name; see [`UnsignedSig::merge`].
     pub unsigned_params: BTreeMap<String, UnsignedSig>,
@@ -286,6 +289,14 @@ impl TypeTable {
                     }
                 }
                 ItemKind::Impl(imp) => {
+                    if let Some((p, args, _)) = &imp.trait_ref {
+                        if p.segments.last().map(|i| i.name.as_str()) == Some("From") {
+                            if let Some(lattice_ast::surface::TypeArg::Type(src)) = args.first() {
+                                t.from_impls
+                                    .insert((head_name(&imp.self_ty), head_name(src)));
+                            }
+                        }
+                    }
                     for item in &imp.items {
                         if let ImplItem::Fn(f) = item {
                             put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));

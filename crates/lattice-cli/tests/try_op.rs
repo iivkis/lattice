@@ -1,11 +1,11 @@
 //! `?` propagation on `Result` (SPEC §3.3, §4.2).
 //!
 //! The enclosing function's error type must equal the propagated one, or
-//! implement `From[E]`. A `From` impl cannot be written in the surface grammar
-//! yet (`ImplDecl` takes a bare `Path` as its trait, §3.1), so two distinct
-//! nominal error types are rejected with `E2001/PROPAGATE_ERROR`.
+//! implement `From[E]` (`impl From[E] for T`, `tests/from_try.rs`). Two
+//! distinct nominal error types with no `From` impl are rejected with
+//! `E2001/PROPAGATE_ERROR`.
 //!
-//! Run-time results are checked in `variants.rs`.
+//! Run-time results are checked in `variants.rs` and `from_try.rs`.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
