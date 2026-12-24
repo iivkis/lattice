@@ -2,6 +2,7 @@
 //! `syntax`/`macro` token-tree machinery (§3.4).
 #![forbid(unsafe_code)]
 
+pub mod builtin_fmt;
 pub mod lexer;
 pub mod parser;
 

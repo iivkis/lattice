@@ -2195,14 +2195,22 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::MacroCall { name, .. } => {
-                self.diags.push(
-                    Diagnostic::new(
-                        ErrorCode::Macro,
-                        name.span,
-                        format!("macro `{}` was not expanded before lowering", name.name),
+                // Builtin forms are validated by the parser (§3.4); their
+                // lowering is not implemented yet (D-35), so they are reported
+                // as such rather than as an unknown user macro.
+                let (msg, sub) = if lattice_parser::builtin_fmt::is_builtin(&name.name) {
+                    (
+                        format!("builtin `{}!` is recognised and validated, but its String/core::fmt expansion is not implemented yet", name.name),
+                        "BUILTIN_UNLOWERED",
                     )
-                    .with_subcode("UNEXPANDED"),
-                );
+                } else {
+                    (
+                        format!("macro `{}` was not expanded before lowering", name.name),
+                        "UNEXPANDED",
+                    )
+                };
+                self.diags
+                    .push(Diagnostic::new(ErrorCode::Macro, name.span, msg).with_subcode(sub));
                 Ok(Typed::unit(e.span))
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),

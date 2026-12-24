@@ -9,6 +9,7 @@
 //!       completed by `lattice-expand`);
 //!   (c) macro invocations — two-token lookahead (`IDENT "!" Delim`).
 
+use crate::builtin_fmt;
 use crate::lexer::lex;
 use lattice_ast::core::ATTRIBUTES;
 
@@ -516,8 +517,16 @@ impl Parser {
             TokenKind::Kw("chor") => ItemKind::Fn(self.parse_chor()?),
             TokenKind::Kw("lemma") => ItemKind::Lemma(self.parse_lemma()?),
             TokenKind::Kw("extern") => ItemKind::Extern(self.parse_extern()?),
-            TokenKind::Kw("syntax") => ItemKind::Syntax(self.parse_syntax()?),
-            TokenKind::Kw("macro") => ItemKind::Macro(self.parse_macro()?),
+            TokenKind::Kw("syntax") => {
+                let d = self.parse_syntax()?;
+                self.shadow_check(&d.name);
+                ItemKind::Syntax(d)
+            }
+            TokenKind::Kw("macro") => {
+                let d = self.parse_macro()?;
+                self.shadow_check(&d.name);
+                ItemKind::Macro(d)
+            }
             TokenKind::Ident(s) if s == "opaque" => ItemKind::Opaque(self.parse_opaque()?),
             TokenKind::Ident(_) if self.at_macro_invocation() => {
                 let name = self.ident()?;
@@ -2067,6 +2076,10 @@ impl Parser {
                     self.expect(Punct::Bang);
                     if let Some((delim, tokens)) = self.parse_token_tree_delimited() {
                         let span = start.join(self.cur().span);
+                        if builtin_fmt::is_builtin(&name.name) {
+                            let d = builtin_fmt::check_call(&name.name, &tokens, span);
+                            self.diags.extend(d);
+                        }
                         return Expr::new(
                             ExprKind::MacroCall {
                                 name,
@@ -2489,6 +2502,24 @@ impl Parser {
     }
 
     // ---------------------------------------------------------------- token trees
+    /// `E1004/SHADOW_BUILTIN`: a user `macro`/`syntax` may not take the name of
+    /// a builtin formatting form (§3.4).
+    fn shadow_check(&mut self, name: &Ident) {
+        if builtin_fmt::is_builtin(&name.name) {
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Name,
+                    name.span,
+                    format!(
+                        "`{}` is a builtin form and cannot be redefined (SPEC §3.4)",
+                        name.name
+                    ),
+                )
+                .with_subcode("SHADOW_BUILTIN"),
+            );
+        }
+    }
+
     fn parse_token_tree_delimited(&mut self) -> Option<(Punct, Vec<TokenTree>)> {
         let open = match &self.cur().kind {
             TokenKind::P(p @ (Punct::LParen | Punct::LBracket | Punct::LBrace)) => *p,
