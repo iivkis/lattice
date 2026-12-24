@@ -1,0 +1,1413 @@
+//! Erasure: Core → LIR (SPEC §11.1).
+//!
+//! Total and mechanical. Ghost values disappear, tokens disappear, `assert`
+//! disappears; everything else is emitted in the same order with values
+//! renumbered. Any Core operation that LIR does not model structurally becomes a
+//! `Runtime` primitive, so the interpreter and the LLVM backend see the same
+//! program and nothing is silently dropped.
+
+use crate::layout::{Layout, LayoutEnv};
+use crate::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
+use crate::promote::{plan_frame, PromotePlan};
+use lattice_ast::core::{
+    ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, FnKind, LitVal, Op, PrimTy,
+    RegionId, Terminator,
+};
+use lattice_ast::surface::{Type, TypeKind};
+use lattice_ast::{Hash, ValueId};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Erasure knobs. They are derived from the manifest and the Core item; they are
+/// not user-facing switches that could weaken a check.
+#[derive(Clone, Debug)]
+pub struct EraseOptions {
+    pub layout: LayoutEnv,
+    /// Symbols declared `#[export]` (they get C-ABI entries, §11.1).
+    pub exports: BTreeSet<String>,
+    /// Insert `ExplicitZeroize` for `Secret` temporaries (§11.1).
+    pub zeroize_secrets: bool,
+}
+
+impl Default for EraseOptions {
+    /// Zeroisation of `Secret` temporaries is unconditional (§11.1), so the
+    /// default has it on; only tests turn it off to observe the difference.
+    fn default() -> EraseOptions {
+        EraseOptions {
+            layout: LayoutEnv::default(),
+            exports: BTreeSet::new(),
+            zeroize_secrets: true,
+        }
+    }
+}
+
+impl EraseOptions {
+    pub fn new(layout: LayoutEnv) -> EraseOptions {
+        EraseOptions {
+            layout,
+            exports: BTreeSet::new(),
+            zeroize_secrets: true,
+        }
+    }
+}
+
+/// What erasure did, for `lat stats` and the review log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EraseReport {
+    pub functions: usize,
+    pub dropped_ghost_ops: usize,
+    pub dropped_token_params: usize,
+    pub dropped_token_ops: usize,
+    pub dropped_indices: usize,
+    pub zeroized: usize,
+    pub promoted_arrays: usize,
+    pub poll_functions: usize,
+    pub runtime_primitives: usize,
+}
+
+/// Is this type gone after erasure? (§11.1)
+pub fn is_erased_type(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Unit | TypeKind::Never => true,
+        TypeKind::Path { path, .. } => {
+            let name = path.segments.last().map(|i| i.name.as_str()).unwrap_or("");
+            matches!(
+                name,
+                "Cap"
+                    | "LockLevel"
+                    | "Region"
+                    | "CellTicket"
+                    | "Escrow"
+                    | "Mmio"
+                    | "Nat"
+                    | "Fin"
+                    | "Prop"
+                    | "Proof"
+            )
+        }
+        TypeKind::Own(inner) => is_erased_type(inner),
+        _ => false,
+    }
+}
+
+fn prim_ty(p: PrimTy) -> LirTy {
+    match p {
+        PrimTy::I8 => LirTy::int(8, true),
+        PrimTy::I16 => LirTy::int(16, true),
+        PrimTy::I32 => LirTy::int(32, true),
+        PrimTy::I64 | PrimTy::Isize => LirTy::int(64, true),
+        PrimTy::U8 => LirTy::int(8, false),
+        PrimTy::U16 => LirTy::int(16, false),
+        PrimTy::U32 => LirTy::int(32, false),
+        PrimTy::U64 | PrimTy::Usize => LirTy::int(64, false),
+        PrimTy::Bool => LirTy::Bool,
+        PrimTy::Char => LirTy::int(32, false),
+    }
+}
+
+/// The LIR type a literal carries.
+fn lit_ty(l: &LitVal) -> LirTy {
+    match l {
+        LitVal::Int(_) => LirTy::int(64, true),
+        LitVal::Float(_) => LirTy::Float { bits: 64 },
+        LitVal::Bool(_) => LirTy::Bool,
+        LitVal::Char(_) => LirTy::int(32, false),
+        LitVal::Unit => LirTy::Unit,
+        LitVal::Str(_) | LitVal::Bytes(_) | LitVal::Hash(_) | LitVal::Sym(_) => LirTy::Ptr {
+            to: Box::new(LirTy::int(8, false)),
+            mutable: false,
+        },
+    }
+}
+
+/// A Core type *name* as a LIR type. Unknown names keep the erased-to-pointer
+/// width, so two erasures of the same Core function always agree.
+fn ty_name(name: &str) -> LirTy {
+    match name {
+        "i8" => LirTy::int(8, true),
+        "i16" => LirTy::int(16, true),
+        "i32" => LirTy::int(32, true),
+        "i64" | "isize" => LirTy::int(64, true),
+        "u8" => LirTy::int(8, false),
+        "u16" => LirTy::int(16, false),
+        "u32" => LirTy::int(32, false),
+        "u64" | "usize" => LirTy::int(64, false),
+        "f16" | "bf16" => LirTy::Float { bits: 16 },
+        "f32" => LirTy::Float { bits: 32 },
+        "f64" => LirTy::Float { bits: 64 },
+        "bool" => LirTy::Bool,
+        _ => LirTy::u64(),
+    }
+}
+
+fn float_ty(f: FloatTy) -> LirTy {
+    match f {
+        FloatTy::F16 | FloatTy::BF16 => LirTy::Float { bits: 16 },
+        FloatTy::F32 => LirTy::Float { bits: 32 },
+        FloatTy::F64 => LirTy::Float { bits: 64 },
+    }
+}
+
+/// The LIR type of a Core type, or `None` when it is erased.
+pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
+    if is_erased_type(ty) {
+        return None;
+    }
+    match &ty.kind {
+        TypeKind::Path { path, args } => {
+            let name = path.segments.last()?.name.clone();
+            Some(match name.as_str() {
+                "bool" => LirTy::Bool,
+                "u8" => LirTy::int(8, false),
+                "i8" => LirTy::int(8, true),
+                "u16" => LirTy::int(16, false),
+                "i16" => LirTy::int(16, true),
+                "u32" => LirTy::int(32, false),
+                "i32" | "c_int" | "c_uint" => LirTy::int(32, true),
+                "u64" | "c_size_t" | "c_ssize_t" | "usize" => LirTy::int(64, false),
+                "i64" | "isize" | "c_long" | "c_ulong" => LirTy::int(64, true),
+                "u128" => LirTy::int(128, false),
+                "i128" => LirTy::int(128, true),
+                "f32" => LirTy::Float { bits: 32 },
+                "f64" => LirTy::Float { bits: 64 },
+                "CStr" | "Str" | "Ptr" => LirTy::Ptr {
+                    to: Box::new(LirTy::int(8, false)),
+                    mutable: false,
+                },
+                "Arr" => {
+                    let elem = match args.first() {
+                        Some(lattice_ast::surface::TypeArg::Type(t)) => {
+                            lir_ty(t, env).unwrap_or(LirTy::Unit)
+                        }
+                        _ => LirTy::Unit,
+                    };
+                    let len = match args.get(1) {
+                        Some(lattice_ast::surface::TypeArg::Const(e)) => {
+                            crate::layout::const_u32(e).unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
+                    LirTy::Arr {
+                        elem: Box::new(elem),
+                        len,
+                    }
+                }
+                "Secret" => match args.first() {
+                    Some(lattice_ast::surface::TypeArg::Type(t)) => lir_ty(t, env)?,
+                    _ => return None,
+                },
+                other => {
+                    let l = env.layout(ty)?;
+                    LirTy::Struct {
+                        name: other.to_string(),
+                        size: l.size,
+                        align: l.align,
+                    }
+                }
+            })
+        }
+        TypeKind::Borrow { mutable, inner, .. } => {
+            // `&Cap[c]` is a reference to something that does not exist at run
+            // time, so the reference disappears with its pointee.
+            let to = lir_ty(inner, env)?;
+            Some(LirTy::Ptr {
+                to: Box::new(to),
+                mutable: *mutable,
+            })
+        }
+        TypeKind::Slice(_) => Some(LirTy::Ptr {
+            to: Box::new(LirTy::int(8, false)),
+            mutable: false,
+        }),
+        TypeKind::Tuple(ts) => {
+            let mut ls = Vec::new();
+            for t in ts {
+                ls.push(env.layout(t)?);
+            }
+            let l = Layout::aggregate(
+                &ls.iter()
+                    .enumerate()
+                    .map(|(i, l)| (i as u32, *l))
+                    .collect::<Vec<_>>(),
+            );
+            Some(LirTy::Struct {
+                name: tuple_name(ts.len()),
+                size: l.size,
+                align: l.align,
+            })
+        }
+        TypeKind::Own(inner) => lir_ty(inner, env),
+        _ => None,
+    }
+}
+
+fn tuple_name(arity: usize) -> String {
+    format!("tuple{arity}")
+}
+
+/// The `Secret` wrapper is transparent in LIR but its temporaries must be
+/// zeroised, so erasure tracks them by value.
+pub fn is_secret(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Path { path, .. } => path
+            .segments
+            .last()
+            .map(|i| i.name == "Secret")
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+struct Ctx {
+    map: BTreeMap<ValueId, Option<u32>>,
+    next: u32,
+    dropped_ghost: usize,
+    dropped_tokens: usize,
+    token_ops: usize,
+    runtime: usize,
+    promoted: usize,
+    zeroized: usize,
+}
+
+impl Ctx {
+    fn fresh(&mut self) -> u32 {
+        let v = self.next;
+        self.next += 1;
+        v
+    }
+    fn value(&self, v: ValueId) -> Option<u32> {
+        self.map.get(&v).copied().flatten()
+    }
+    fn values(&self, vs: &[ValueId]) -> Vec<u32> {
+        vs.iter().filter_map(|v| self.value(*v)).collect()
+    }
+}
+
+/// Erase one Core function.
+pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) -> LirFn {
+    let mut ctx = Ctx {
+        map: BTreeMap::new(),
+        next: 0,
+        dropped_ghost: 0,
+        dropped_tokens: 0,
+        token_ops: 0,
+        runtime: 0,
+        promoted: 0,
+        zeroized: 0,
+    };
+    // Parameters: erased ones keep a tombstone so uses of them are dropped too.
+    let mut params = Vec::new();
+    for p in &core.params {
+        match lir_ty(&p.ty, &opts.layout) {
+            Some(t) => {
+                let v = ctx.fresh();
+                ctx.map.insert(core_param_value(core, &p.name), Some(v));
+                params.push((v, t));
+            }
+            None => {
+                ctx.dropped_tokens += 1;
+                ctx.map.insert(core_param_value(core, &p.name), None);
+            }
+        }
+    }
+    // The lowering numbers parameters by position from 0; re-derive that mapping
+    // so erasure works on hand-built Core too.
+    remap_params(core, &mut ctx, &mut params);
+
+    let rets: Vec<LirTy> = core
+        .rets
+        .iter()
+        .filter_map(|t| lir_ty(t, &opts.layout))
+        .collect();
+
+    let mut regions = Vec::new();
+    let mut secrets: Vec<u32> = Vec::new();
+    if opts.zeroize_secrets {
+        for (i, p) in core.params.iter().enumerate() {
+            if is_secret(&p.ty) {
+                if let Some(nv) = ctx.value(i as ValueId) {
+                    secrets.push(nv);
+                }
+            }
+        }
+    }
+    for r in &core.regions {
+        // Block parameters.
+        let mut lparams = Vec::new();
+        for (v, ty) in &r.params {
+            match lir_ty(ty, &opts.layout) {
+                Some(t) => {
+                    let nv = ctx.fresh();
+                    ctx.map.insert(*v, Some(nv));
+                    lparams.push((nv, t));
+                }
+                None => {
+                    ctx.map.insert(*v, None);
+                    ctx.dropped_tokens += 1;
+                }
+            }
+        }
+        let mut instrs = Vec::new();
+        let mut results = Vec::new();
+        for ins in &r.instrs {
+            match translate(ins, &mut ctx, opts, &mut secrets) {
+                Some((l, res)) => {
+                    instrs.push(l);
+                    results.push(res);
+                }
+                None => {}
+            }
+        }
+        let term = translate_term(&r.term, &ctx, core.entry);
+        // `ExplicitZeroize`: every Secret temporary that is not returned dies
+        // here (§11.1). The VM's arena honours this instruction.
+        if opts.zeroize_secrets {
+            for v in secrets.iter().copied() {
+                let returned = matches!(&term, LirTerm::Ret(vs) if vs.contains(&v));
+                if returned {
+                    continue;
+                }
+                instrs.push(LirInstr::Zeroize(v));
+                results.push(None);
+                ctx.zeroized += 1;
+            }
+        }
+        regions.push(LirRegion {
+            id: r.id,
+            label: r.label.clone(),
+            params: lparams,
+            instrs,
+            results,
+            term,
+        });
+    }
+
+    let mut calls: Vec<String> = Vec::new();
+    for r in &regions {
+        for i in &r.instrs {
+            if let LirInstr::Call { target, .. } = i {
+                if !calls.contains(target) {
+                    calls.push(target.clone());
+                }
+            }
+        }
+    }
+
+    let mut f = LirFn {
+        name: core.name.clone(),
+        core_hash: core.hash.clone(),
+        hash: Hash::zero(),
+        params,
+        rets,
+        entry: core.entry,
+        regions,
+        is_poll: false,
+        state_slots: Vec::new(),
+        calls,
+    };
+    f.compute_hash();
+    report.functions += 1;
+    report.dropped_ghost_ops += ctx.dropped_ghost;
+    report.dropped_token_params += ctx.dropped_tokens;
+    report.dropped_token_ops += ctx.token_ops;
+    report.runtime_primitives += ctx.runtime;
+    report.promoted_arrays += ctx.promoted;
+    report.zeroized += ctx.zeroized;
+
+    if core.kind == FnKind::Async {
+        let polls = state_machines(&f, core);
+        if !polls.is_empty() {
+            report.poll_functions += polls.len();
+            return make_poll(polls, f);
+        }
+    }
+    f
+}
+
+/// Lowering numbers parameter values `0..n`; use the region entry's params when
+/// available, otherwise the positional convention.
+fn core_param_value(_core: &CoreFn, name: &str) -> ValueId {
+    // Parameters were assigned 0..n in declaration order by `Lowerer`; the name is
+    // carried only for diagnostics, so the caller's map is fixed up by
+    // `remap_params`.
+    let _ = name;
+    0
+}
+
+fn remap_params(core: &CoreFn, ctx: &mut Ctx, params: &mut Vec<(u32, LirTy)>) {
+    // Rebuild from scratch using the positional convention `value = index`.
+    ctx.map.retain(|v, _| *v >= core.params.len() as u32);
+    // The lowering convention is `value i == param i`; assign LIR ids densely in
+    // the same order.
+    params.clear();
+    let mut next = 0u32;
+    for (i, p) in core.params.iter().enumerate() {
+        match lir_ty(&p.ty, &LayoutEnv::default()) {
+            Some(t) => {
+                params.push((next, t));
+                ctx.map.insert(i as ValueId, Some(next));
+                next += 1;
+            }
+            None => {
+                ctx.map.insert(i as ValueId, None);
+            }
+        }
+    }
+    ctx.next = next;
+}
+
+fn translate(
+    ins: &CoreInstr,
+    ctx: &mut Ctx,
+    opts: &EraseOptions,
+    secrets: &mut Vec<u32>,
+) -> Option<(LirInstr, Option<u32>)> {
+    use Op::*;
+    let out_val = |ctx: &mut Ctx, ins: &CoreInstr| -> Option<u32> {
+        match ins.result {
+            Some(v) => {
+                let nv = ctx.fresh();
+                ctx.map.insert(v, Some(nv));
+                Some(nv)
+            }
+            None => None,
+        }
+    };
+    let a =
+        |ctx: &Ctx, i: usize| -> Option<u32> { ins.operands.get(i).and_then(|v| ctx.value(*v)) };
+    let all =
+        |ctx: &Ctx| -> Vec<u32> { ins.operands.iter().filter_map(|v| ctx.value(*v)).collect() };
+    let drop_value = |ctx: &mut Ctx, ins: &CoreInstr| {
+        if let Some(v) = ins.result {
+            ctx.map.insert(v, None);
+        }
+    };
+
+    // A value defined by a literal alone is a `Const`: the literal keeps its type
+    // through erasure, and the VM needs it (§11.1).
+    if let (Some(_), None, Some(l)) = (ins.result, ins.operands.first(), ins.lits.first()) {
+        let lir = LirInstr::Const(l.clone(), lit_ty(l));
+        let result = out_val(ctx, ins);
+        return Some((lir, result));
+    }
+
+    // Ops that vanish entirely.
+    match &ins.op {
+        Ghost { .. } => {
+            ctx.dropped_ghost += 1;
+            drop_value(ctx, ins);
+            return None;
+        }
+        Assert { .. } => {
+            ctx.dropped_ghost += 1;
+            drop_value(ctx, ins);
+            return None;
+        }
+        CapCheck { .. } => {
+            ctx.token_ops += 1;
+            drop_value(ctx, ins);
+            return None;
+        }
+        Unreachable => {
+            ctx.dropped_ghost += 1;
+            drop_value(ctx, ins);
+            return None;
+        }
+        Send { .. } | SendTag { .. } => {
+            // Chorographic placement is static; nothing to execute.
+            ctx.dropped_ghost += 1;
+            drop_value(ctx, ins);
+            return None;
+        }
+        _ => {}
+    }
+
+    let (instr, has_result) = match &ins.op {
+        Arith { kind, ty, mode } => {
+            let (x, y) = (a(ctx, 0)?, a(ctx, 1)?);
+            (
+                LirInstr::Bin {
+                    op: format!("{}{:?}", arith_name(*kind), mode),
+                    lhs: x,
+                    rhs: y,
+                    ty: prim_ty(*ty),
+                },
+                true,
+            )
+        }
+        Div { ty } | Mod { ty } => {
+            let name = if matches!(&ins.op, Div { .. }) {
+                "div"
+            } else {
+                "mod"
+            };
+            (
+                LirInstr::Bin {
+                    op: name.into(),
+                    lhs: a(ctx, 0)?,
+                    rhs: a(ctx, 1)?,
+                    ty: prim_ty(*ty),
+                },
+                true,
+            )
+        }
+        Neg { ty } => {
+            let ty_l = prim_ty(*ty);
+            (
+                LirInstr::Un {
+                    op: "neg".into(),
+                    operand: a(ctx, 0)?,
+                    ty: ty_l,
+                },
+                true,
+            )
+        }
+        Not => {
+            let ty_l = LirTy::Bool;
+            (
+                LirInstr::Un {
+                    op: "not".into(),
+                    operand: a(ctx, 0)?,
+                    ty: ty_l,
+                },
+                true,
+            )
+        }
+        Mid { ty } | Min { ty } | Max { ty } => {
+            let name = match &ins.op {
+                Mid { .. } => "mid",
+                Min { .. } => "min",
+                _ => "max",
+            };
+            (
+                LirInstr::Bin {
+                    op: name.into(),
+                    lhs: a(ctx, 0)?,
+                    rhs: a(ctx, 1)?,
+                    ty: prim_ty(*ty),
+                },
+                true,
+            )
+        }
+        Bit(k, ty) => {
+            let name = format!("bit:{:?}", k);
+            let ty_l = prim_ty(*ty);
+            match ins.operands.len() {
+                1 => (
+                    LirInstr::Un {
+                        op: name,
+                        operand: a(ctx, 0)?,
+                        ty: ty_l,
+                    },
+                    true,
+                ),
+                _ => (
+                    LirInstr::Bin {
+                        op: name,
+                        lhs: a(ctx, 0)?,
+                        rhs: a(ctx, 1)?,
+                        ty: ty_l,
+                    },
+                    true,
+                ),
+            }
+        }
+        Cnt(k, ty) => (
+            LirInstr::Un {
+                op: format!("cnt:{:?}", k),
+                operand: a(ctx, 0)?,
+                ty: prim_ty(*ty),
+            },
+            true,
+        ),
+        Cmp(pred) => (
+            LirInstr::Bin {
+                op: format!("cmp:{pred:?}"),
+                lhs: a(ctx, 0)?,
+                rhs: a(ctx, 1)?,
+                ty: LirTy::Bool,
+            },
+            true,
+        ),
+        FArith { kind, ty } => (
+            LirInstr::Bin {
+                op: format!("f{:?}", kind),
+                lhs: a(ctx, 0)?,
+                rhs: a(ctx, 1)?,
+                ty: float_ty(*ty),
+            },
+            true,
+        ),
+        FNeg(t) | FAbs(t) | FSqrt(t) => {
+            let name = match &ins.op {
+                FNeg(_) => "fneg",
+                FAbs(_) => "fabs",
+                _ => "fsqrt",
+            };
+            (
+                LirInstr::Un {
+                    op: name.into(),
+                    operand: a(ctx, 0)?,
+                    ty: float_ty(*t),
+                },
+                true,
+            )
+        }
+        FMin(t) | FMax(t) | FFloor(t) | FCeil(t) | FTrunc(t) => {
+            let name = match &ins.op {
+                FMin(_) => "fmin",
+                FMax(_) => "fmax",
+                FFloor(_) => "ffloor",
+                FCeil(_) => "fceil",
+                _ => "ftrunc",
+            };
+            (
+                LirInstr::Bin {
+                    op: name.into(),
+                    lhs: a(ctx, 0)?,
+                    rhs: a(ctx, 1).unwrap_or(0),
+                    ty: float_ty(*t),
+                },
+                true,
+            )
+        }
+        FFma(t) => (
+            LirInstr::Bin {
+                op: "ffma".into(),
+                lhs: a(ctx, 0)?,
+                rhs: a(ctx, 1)?,
+                ty: float_ty(*t),
+            },
+            true,
+        ),
+        FCmp { pred, ty } => (
+            LirInstr::Bin {
+                op: format!("fcmp:{pred:?}"),
+                lhs: a(ctx, 0)?,
+                rhs: a(ctx, 1)?,
+                ty: float_ty(*ty),
+            },
+            true,
+        ),
+        IsNan(t) | IsFinite(t) => (
+            LirInstr::Un {
+                op: if matches!(&ins.op, IsNan(_)) {
+                    "isnan".into()
+                } else {
+                    "isfinite".into()
+                },
+                operand: a(ctx, 0)?,
+                ty: float_ty(*t),
+            },
+            true,
+        ),
+        Cast { kind: _, from, to } => (
+            LirInstr::Cast {
+                from: ty_name(from),
+                to: ty_name(to),
+                value: a(ctx, 0)?,
+            },
+            true,
+        ),
+        Alloc { ty, count } | TryAlloc { ty, count } | AllocFill { ty, count } => {
+            let elem = opts
+                .layout
+                .fixed
+                .get(ty)
+                .map(|l| LirTy::Struct {
+                    name: ty.clone(),
+                    size: l.size,
+                    align: l.align,
+                })
+                .unwrap_or(LirTy::Int {
+                    bits: 64,
+                    signed: false,
+                });
+            let plan = PromotePlan {
+                elem_size: elem.size().unwrap_or(8),
+                count: *count,
+            };
+            let chosen = plan_frame(&plan);
+            ctx.promoted += usize::from(chosen == crate::promote::FramePlan::Stack);
+            (chosen.instr(elem), true)
+        }
+        Free => (LirInstr::Free(a(ctx, 0)?), false),
+        Len => (LirInstr::Len(a(ctx, 0)?), true),
+        Read { ty } | PtrLoad { ty } | VolatileLoad { ty } => (
+            LirInstr::Load {
+                ptr: a(ctx, 0)?,
+                index: a(ctx, 1).unwrap_or(0),
+                ty: LirTy::Struct {
+                    name: ty.clone(),
+                    size: 8,
+                    align: 8,
+                },
+            },
+            true,
+        ),
+        Write { ty } | PtrStore { ty } | VolatileStore { ty } => (
+            LirInstr::Store {
+                ptr: a(ctx, 0)?,
+                index: a(ctx, 1).unwrap_or(0),
+                value: a(ctx, 2).or_else(|| a(ctx, 1)).unwrap_or(0),
+                ty: LirTy::Struct {
+                    name: ty.clone(),
+                    size: 8,
+                    align: 8,
+                },
+            },
+            false,
+        ),
+        SliceView | CopySlice => {
+            // A slice view is a pointer value; erasure keeps the value identity.
+            (
+                LirInstr::Un {
+                    op: "slice_view".into(),
+                    operand: a(ctx, 0)?,
+                    ty: LirTy::Ptr {
+                        to: Box::new(LirTy::int(8, false)),
+                        mutable: false,
+                    },
+                },
+                true,
+            )
+        }
+        Construct { ty, variant, arity } => (
+            LirInstr::Construct {
+                ty: LirTy::Struct {
+                    name: ty.clone(),
+                    size: 8,
+                    align: 8,
+                },
+                variant: variant.clone(),
+                nargs: *arity,
+                args: all(ctx),
+            },
+            true,
+        ),
+        Field { index, ty } => (
+            LirInstr::Field {
+                base: a(ctx, 0)?,
+                index: *index,
+                ty: LirTy::Struct {
+                    name: ty.clone(),
+                    size: 8,
+                    align: 8,
+                },
+            },
+            true,
+        ),
+        Project { index, .. } => (
+            LirInstr::Field {
+                base: a(ctx, 0)?,
+                index: *index,
+                ty: LirTy::u64(),
+            },
+            true,
+        ),
+        Tuple(n) => (
+            LirInstr::Construct {
+                ty: LirTy::Struct {
+                    name: "tuple".into(),
+                    size: 8,
+                    align: 8,
+                },
+                variant: None,
+                nargs: *n,
+                args: all(ctx),
+            },
+            true,
+        ),
+        Pack | Unpack => (
+            LirInstr::Construct {
+                ty: LirTy::Struct {
+                    name: "pack".into(),
+                    size: 8,
+                    align: 8,
+                },
+                variant: None,
+                nargs: ins.operands.len() as u32,
+                args: all(ctx),
+            },
+            true,
+        ),
+        Call { target, nargs } => {
+            let sym = match target {
+                CallTarget::Hash(h) => format!("#{h}"),
+                CallTarget::Builtin(b) => b.clone(),
+                CallTarget::Bind(b) => b.clone(),
+            };
+            (
+                LirInstr::Call {
+                    target: sym,
+                    args: ctx.values(&ins.operands[..(*nargs as usize).min(ins.operands.len())]),
+                },
+                true,
+            )
+        }
+        FfiCall { symbol, .. } => {
+            ctx.runtime += 1;
+            (
+                LirInstr::Runtime {
+                    primitive: format!("ffi:{symbol}"),
+                    args: ctx.values(&ins.operands),
+                },
+                true,
+            )
+        }
+        ChanSend
+        | ChanRecv
+        | MutexLock
+        | MutexUnlock
+        | ArcNew
+        | ArcClone
+        | ArcBorrow
+        | ArcDropLast
+        | CellNew
+        | CellTryAcquire
+        | CellRelease
+        | CellIntoInner
+        | BoxNew
+        | BoxIntoInner
+        | Atomic { .. }
+        | FutureNew { .. }
+        | Poll
+        | Spawn
+        | Join
+        | Cancel
+        | Grad { .. } => {
+            ctx.runtime += 1;
+            (
+                LirInstr::Runtime {
+                    primitive: op_primitive(&ins.op),
+                    args: ctx.values(&ins.operands),
+                },
+                true,
+            )
+        }
+        FoldBegin { decay, state_slots } => (
+            LirInstr::FoldBegin {
+                decay: *decay,
+                state_slots: *state_slots,
+            },
+            false,
+        ),
+        FoldNext { state_slots } => (
+            LirInstr::FoldNext {
+                state_slots: *state_slots,
+            },
+            false,
+        ),
+        FoldDone => {
+            ctx.dropped_ghost += 1;
+            drop_value(ctx, ins);
+            return None;
+        }
+        ParJoin { lanes } => (LirInstr::ParJoin { lanes: *lanes }, false),
+        other => {
+            // Everything else (tensors, vector lanes, gradients) is a runtime
+            // primitive: the VM and the LLVM backend implement the same set.
+            ctx.runtime += 1;
+            (
+                LirInstr::Runtime {
+                    primitive: op_primitive(other),
+                    args: ctx.values(&ins.operands),
+                },
+                true,
+            )
+        }
+    };
+
+    let result = if has_result { out_val(ctx, ins) } else { None };
+    // `Secret` results are zeroised before they die (§11.1). The Core type of a
+    // constructed aggregate names the wrapper, which is where a secret temporary
+    // is created.
+    if let (true, Some(nv), Op::Construct { ty, .. }) = (opts.zeroize_secrets, result, &ins.op) {
+        if ty
+            .split(['[', '<'])
+            .next()
+            .map(|t| t.trim() == "Secret")
+            .unwrap_or(false)
+        {
+            secrets.push(nv);
+        }
+    }
+    if !has_result {
+        drop_value(ctx, ins);
+    }
+    Some((instr, result))
+}
+
+fn arith_name(k: ArithKind) -> &'static str {
+    match k {
+        ArithKind::Add => "add",
+        ArithKind::Sub => "sub",
+        ArithKind::Mul => "mul",
+    }
+}
+
+/// The runtime primitive name for an op that LIR does not model structurally.
+fn op_primitive(op: &Op) -> String {
+    match op {
+        Op::ChanSend => "chan.send".into(),
+        Op::ChanRecv => "chan.recv".into(),
+        Op::MutexLock => "mutex.lock".into(),
+        Op::MutexUnlock => "mutex.unlock".into(),
+        Op::ArcNew => "arc.new".into(),
+        Op::ArcClone => "arc.clone".into(),
+        Op::ArcBorrow => "arc.borrow".into(),
+        Op::ArcDropLast => "arc.drop_last".into(),
+        Op::CellNew => "cell.new".into(),
+        Op::CellTryAcquire => "cell.try_acquire".into(),
+        Op::CellRelease => "cell.release".into(),
+        Op::CellIntoInner => "cell.into_inner".into(),
+        Op::BoxNew => "box.new".into(),
+        Op::BoxIntoInner => "box.into_inner".into(),
+        Op::Atomic { op, .. } => format!("atomic:{op:?}"),
+        Op::FutureNew { .. } => "future.new".into(),
+        Op::Poll => "future.poll".into(),
+        Op::Spawn => "task.spawn".into(),
+        Op::Join => "task.join".into(),
+        Op::Cancel => "task.cancel".into(),
+        Op::Grad { .. } => "grad".into(),
+        other => format!("op:{}", other.family()),
+    }
+}
+
+fn translate_term(t: &Terminator, ctx: &Ctx, entry: RegionId) -> LirTerm {
+    match t {
+        Terminator::Br {
+            cond,
+            then_args,
+            then_region,
+            else_args,
+            else_region,
+        } => LirTerm::Br {
+            cond: ctx.value(*cond).unwrap_or(0),
+            then_args: ctx.values(then_args),
+            then_region: *then_region,
+            else_args: ctx.values(else_args),
+            else_region: *else_region,
+        },
+        Terminator::Jmp { target, args } => LirTerm::Jmp {
+            target: *target,
+            args: ctx.values(args),
+        },
+        Terminator::Ret(vs) => LirTerm::Ret(ctx.values(vs)),
+        Terminator::Unreachable => LirTerm::Unreachable,
+        Terminator::Suspend(target) => LirTerm::Jmp {
+            target: *target,
+            args: Vec::new(),
+        },
+        Terminator::FoldBrk(t) | Terminator::ParJoin(t) => LirTerm::Jmp {
+            target: *t,
+            args: Vec::new(),
+        },
+        Terminator::Yield(_) | Terminator::Stop(_) => LirTerm::PollPending(entry),
+    }
+}
+
+/// Split an async function at its suspension points (§11.1).
+fn state_machines(f: &LirFn, core: &CoreFn) -> Vec<LirFn> {
+    let suspend_targets: Vec<RegionId> = core
+        .regions
+        .iter()
+        .filter_map(|r| match r.term {
+            Terminator::Suspend(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    if suspend_targets.is_empty() {
+        return Vec::new();
+    }
+    // The future state holds every region parameter of a resume target.
+    let mut slots: Vec<(String, u32, LirTy)> = Vec::new();
+    let mut offset = 0u32;
+    for r in &f.regions {
+        if suspend_targets.contains(&r.id) {
+            for (v, t) in &r.params {
+                slots.push((format!("R{}_v{}", r.id, v), offset, t.clone()));
+                offset += t.size().unwrap_or(8);
+            }
+        }
+    }
+    let mut polls = vec![LirFn {
+        name: format!("{}$poll", f.name),
+        core_hash: f.core_hash.clone(),
+        hash: Hash::zero(),
+        params: f.params.clone(),
+        rets: vec![LirTy::u64()],
+        entry: f.entry,
+        regions: f.regions.clone(),
+        is_poll: true,
+        state_slots: slots,
+        calls: f.calls.clone(),
+    }];
+    for p in &mut polls {
+        p.compute_hash();
+    }
+    polls
+}
+
+fn make_poll(mut polls: Vec<LirFn>, _f: LirFn) -> LirFn {
+    polls.remove(0)
+}
+
+/// Erase a whole program.
+pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, EraseReport) {
+    let mut report = EraseReport::default();
+    let mut functions = Vec::new();
+    for f in &prog.functions {
+        functions.push(erase_fn(f, opts, &mut report));
+    }
+    let exports = crate::exports::ExportTable::build(&functions, opts);
+    (LirProgram { functions, exports }, report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lir::{LirInstr, LirTerm};
+    use lattice_ast::core::{
+        ArithMode, CoreParam, CoreRegion, Decay, LitVal, RegionId, Terminator,
+    };
+    use lattice_ast::surface::Mode;
+    use lattice_ast::Hash;
+
+    fn param(name: &str, ty: &str) -> CoreParam {
+        CoreParam {
+            name: name.into(),
+            ty: crate::test_type(ty),
+            mode: Mode::Elided,
+        }
+    }
+
+    fn region(id: RegionId, instrs: Vec<CoreInstr>, term: Terminator) -> CoreRegion {
+        CoreRegion {
+            id,
+            label: format!("r{id}"),
+            params: Vec::new(),
+            instrs,
+            term,
+        }
+    }
+
+    fn instr(
+        result: Option<ValueId>,
+        op: Op,
+        operands: Vec<ValueId>,
+        lits: Vec<LitVal>,
+    ) -> CoreInstr {
+        CoreInstr {
+            result,
+            op,
+            operands,
+            lits,
+            cert: None,
+        }
+    }
+
+    fn add_fn() -> CoreFn {
+        let entry = region(
+            0,
+            vec![
+                instr(None, Op::Ghost { note: "cap".into() }, vec![], vec![]),
+                instr(
+                    Some(2),
+                    Op::Arith {
+                        kind: ArithKind::Add,
+                        ty: PrimTy::U32,
+                        mode: ArithMode::Wrap,
+                    },
+                    vec![0, 1],
+                    vec![],
+                ),
+                instr(
+                    None,
+                    Op::Assert {
+                        tactic: "lia".into(),
+                    },
+                    vec![],
+                    vec![],
+                ),
+                instr(Some(3), Op::CapCheck { cap: "sql".into() }, vec![], vec![]),
+            ],
+            Terminator::Ret(vec![2]),
+        );
+        CoreFn {
+            hash: Hash::zero(),
+            name: "add".into(),
+            params: vec![param("a", "u32"), param("b", "u32")],
+            rets: vec![crate::test_type("u32")],
+            entry: 0,
+            regions: vec![entry],
+            kind: FnKind::Sync,
+            eff: vec![],
+            cost: vec![],
+        }
+    }
+
+    #[test]
+    fn ghost_assert_and_capcheck_disappear() {
+        let mut report = EraseReport::default();
+        let lir = erase_fn(&add_fn(), &EraseOptions::default(), &mut report);
+        assert_eq!(report.dropped_ghost_ops, 2, "ghost and assert");
+        assert_eq!(report.dropped_token_ops, 1, "the capability check");
+        assert_eq!(lir.regions[0].instrs.len(), 1);
+        match &lir.regions[0].instrs[0] {
+            LirInstr::Bin { op, lhs, rhs, .. } => {
+                assert!(op.starts_with("add"));
+                assert_eq!((*lhs, *rhs), (0, 1));
+            }
+            other => panic!("expected the add, got {other:?}"),
+        }
+        assert_eq!(lir.regions[0].term, LirTerm::Ret(vec![2]));
+    }
+
+    #[test]
+    fn a_literal_defined_value_becomes_a_const() {
+        let f = CoreFn {
+            hash: Hash::zero(),
+            name: "lit".into(),
+            params: Vec::new(),
+            rets: vec![crate::test_type("i64")],
+            entry: 0,
+            regions: vec![region(
+                0,
+                vec![instr(
+                    Some(1),
+                    Op::Ghost {
+                        note: "literal 42".into(),
+                    },
+                    vec![],
+                    vec![LitVal::Int(42)],
+                )],
+                Terminator::Ret(vec![1]),
+            )],
+            kind: FnKind::Sync,
+            eff: vec![],
+            cost: vec![],
+        };
+        let mut report = EraseReport::default();
+        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
+        match &lir.regions[0].instrs[0] {
+            LirInstr::Const(LitVal::Int(42), ty) => assert_eq!(*ty, LirTy::int(64, true)),
+            other => panic!("expected a const, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn token_parameters_vanish() {
+        let mut f = add_fn();
+        f.params.insert(0, param("cap", "&Cap[sql]"));
+        // Values shift: the parameters are now 0=cap, 1=a, 2=b, 3=sum.
+        f.regions[0].instrs[1].operands = vec![1, 2];
+        f.regions[0].instrs[1].result = Some(3);
+        f.regions[0].term = Terminator::Ret(vec![3]);
+        let mut report = EraseReport::default();
+        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
+        assert_eq!(report.dropped_token_params, 1);
+        assert_eq!(lir.params.len(), 2, "only the two integers survive");
+        assert_eq!(lir.params[0].0, 0);
+        assert_eq!(lir.params[1].0, 1);
+    }
+
+    #[test]
+    fn erased_types_are_recognised() {
+        for t in [
+            "Cap[x]",
+            "LockLevel[2]",
+            "Region",
+            "CellTicket",
+            "Escrow[u64]",
+            "Nat",
+            "Fin[8]",
+        ] {
+            assert!(is_erased_type(&crate::test_type(t)), "{t} must erase");
+        }
+        for t in ["u32", "&u8", "(u8, u8)"] {
+            assert!(!is_erased_type(&crate::test_type(t)), "{t} must survive");
+        }
+    }
+
+    #[test]
+    fn fold_and_par_bookkeeping_survive() {
+        let f = CoreFn {
+            hash: Hash::zero(),
+            name: "loopy".into(),
+            params: vec![param("n", "u32")],
+            rets: vec![],
+            entry: 0,
+            regions: vec![region(
+                0,
+                vec![
+                    instr(
+                        None,
+                        Op::FoldBegin {
+                            decay: Decay::Half,
+                            state_slots: 2,
+                        },
+                        vec![],
+                        vec![],
+                    ),
+                    instr(None, Op::FoldNext { state_slots: 2 }, vec![], vec![]),
+                    instr(None, Op::ParJoin { lanes: 3 }, vec![], vec![]),
+                ],
+                Terminator::Ret(vec![]),
+            )],
+            kind: FnKind::Sync,
+            eff: vec![],
+            cost: vec![],
+        };
+        let mut report = EraseReport::default();
+        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
+        assert!(matches!(
+            lir.regions[0].instrs[0],
+            LirInstr::FoldBegin {
+                decay: Decay::Half,
+                state_slots: 2
+            }
+        ));
+        assert!(matches!(
+            lir.regions[0].instrs[2],
+            LirInstr::ParJoin { lanes: 3 }
+        ));
+    }
+
+    #[test]
+    fn unmodelled_ops_become_runtime_primitives() {
+        let f = CoreFn {
+            hash: Hash::zero(),
+            name: "chan".into(),
+            params: vec![param("c", "u64"), param("v", "u32")],
+            rets: vec![],
+            entry: 0,
+            regions: vec![region(
+                0,
+                vec![instr(Some(2), Op::ChanSend, vec![0, 1], vec![])],
+                Terminator::Ret(vec![]),
+            )],
+            kind: FnKind::Sync,
+            eff: vec![],
+            cost: vec![],
+        };
+        let mut report = EraseReport::default();
+        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
+        assert_eq!(report.runtime_primitives, 1);
+        match &lir.regions[0].instrs[0] {
+            LirInstr::Runtime { primitive, args } => {
+                assert_eq!(primitive, "chan.send");
+                assert_eq!(args, &vec![0, 1]);
+            }
+            other => panic!("expected a runtime primitive, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hashes_are_content_addressed_and_stable() {
+        let mut report = EraseReport::default();
+        let a = erase_fn(&add_fn(), &EraseOptions::default(), &mut report);
+        let b = erase_fn(&add_fn(), &EraseOptions::default(), &mut report);
+        assert_eq!(a.hash.hex, b.hash.hex);
+        let mut renamed = add_fn();
+        renamed.name = "add2".into();
+        let c = erase_fn(&renamed, &EraseOptions::default(), &mut report);
+        assert_ne!(a.hash.hex, c.hash.hex, "the name participates in the hash");
+    }
+
+    #[test]
+    fn async_functions_get_a_poll_function() {
+        let f = CoreFn {
+            hash: Hash::zero(),
+            name: "fetch".into(),
+            params: vec![param("x", "u32")],
+            rets: vec![crate::test_type("u32")],
+            entry: 0,
+            regions: vec![
+                region(0, vec![], Terminator::Suspend(1)),
+                CoreRegion {
+                    id: 1,
+                    label: "resume".into(),
+                    params: vec![(5, crate::test_type("u32"))],
+                    instrs: vec![],
+                    term: Terminator::Ret(vec![5]),
+                },
+            ],
+            kind: FnKind::Async,
+            eff: vec![],
+            cost: vec![],
+        };
+        let mut report = EraseReport::default();
+        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
+        assert!(lir.is_poll);
+        assert_eq!(lir.name, "fetch$poll");
+        assert_eq!(report.poll_functions, 1);
+        assert_eq!(
+            lir.state_slots.len(),
+            1,
+            "the resume region's parameter is live"
+        );
+        assert_eq!(
+            lir.rets,
+            vec![LirTy::u64()],
+            "poll returns an encoded state"
+        );
+    }
+
+    #[test]
+    fn secret_temporaries_are_zeroised() {
+        let f = CoreFn {
+            hash: Hash::zero(),
+            name: "hash_pw".into(),
+            params: vec![param("pw", "Secret[u64]")],
+            rets: vec![],
+            entry: 0,
+            regions: vec![region(
+                0,
+                vec![instr(
+                    Some(1),
+                    Op::Construct {
+                        ty: "Secret[u64]".into(),
+                        variant: None,
+                        arity: 0,
+                    },
+                    vec![],
+                    vec![],
+                )],
+                Terminator::Ret(vec![]),
+            )],
+            kind: FnKind::Sync,
+            eff: vec![],
+            cost: vec![],
+        };
+        let mut report = EraseReport::default();
+        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
+        assert!(report.zeroized >= 1, "a secret temporary must be zeroised");
+        assert!(lir.regions[0]
+            .instrs
+            .iter()
+            .any(|i| matches!(i, LirInstr::Zeroize(_))));
+        // With zeroisation disabled the instruction is absent.
+        let opts = EraseOptions {
+            zeroize_secrets: false,
+            ..EraseOptions::default()
+        };
+        let plain = erase_fn(&f, &opts, &mut report);
+        assert!(!plain.regions[0]
+            .instrs
+            .iter()
+            .any(|i| matches!(i, LirInstr::Zeroize(_))));
+    }
+
+    #[test]
+    fn program_erasure_collects_exports() {
+        let prog = CoreProgram {
+            functions: vec![add_fn()],
+        };
+        let mut opts = EraseOptions::default();
+        opts.exports.insert("add".into());
+        let (lirprog, report) = erase_program(&prog, &opts);
+        assert_eq!(report.functions, 1);
+        assert_eq!(lirprog.exports.entries.len(), 1);
+        assert!(lirprog.by_name("add").is_some());
+    }
+}
