@@ -2615,10 +2615,12 @@ impl Parser {
             };
             let eff = self.parse_eff_clause();
             self.expect(Punct::Semi);
+            // Content imports are stored with their `#` sigil, as the string
+            // form `use \"#<hash>\"` is (§3.1, §1.3.9).
             return Some(UseDecl {
                 path: None,
                 group: vec![],
-                hash: Some(h),
+                hash: Some(format!("#{h}")),
                 alias,
                 eff,
                 span: start.join(self.cur().span),

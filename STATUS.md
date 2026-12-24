@@ -23,7 +23,7 @@
 
 **Что осталось** (детали и обоснования — `DEVIATIONS.md`, запись D-33):
 
-1. `lat mod` (§1.3): реализованы 10 подкоманд (`init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`), MVS, pseudo-версии, git-выборка, кэш, vendor, `E8004/HASH_MISMATCH` при переносе тега. Не сделаны: `replace`, `dropreplace`, `release-check` (код 3), path-требования и `[replace]` (E8006), импорт элементов пакета компилятором, чтение исходников из `vendor/` при сборке, `stdlib_tree`, сьюта 33 полностью. Решения и отступления — D-39.
+1. `lat mod` (§1.3): реализованы 10 подкоманд (`init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`), MVS, pseudo-версии, git-выборка, кэш, vendor, `E8004/HASH_MISMATCH` при переносе тега. Не сделаны: `replace`, `dropreplace`, `release-check` (код 3), path-требования и `[replace]` (E8006), импорт элементов пакета компилятором, чтение исходников из `vendor/` при сборке, `stdlib_tree`, сьюта 33 полностью. Решения и отступления — D-39. Строковые и содержательные импорты проверяются компилятором (`E1004/UNKNOWN_IMPORT`, `E1004/IMPORT_ALIAS`, `E1004/AMBIGUOUS_CONTENT_IMPORT`, D-40).
 2. `lat verify-bundle` (§11.4): шаг доверия реализован (D-38). Не сделано: шаг «caps ⊆ манифест» (команда не принимает манифест — решение по спецификации) и TCB-верификатор (`NoTcb`).
 3. `lat replay` (§12.6, `.latr` v3): API есть в `lattice_runtime::replay`.
 4. `lat conformance --op-matrix all` (§11.4): VM-матрица строгого/быстрого режима; дифференциал VM ≡ LLVM требует clang.
