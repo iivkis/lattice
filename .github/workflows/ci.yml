@@ -6,7 +6,8 @@
 # steps are ordered by cost so the cheapest failure comes first — `fmt` takes a
 # second, the whole suite a minute.
 #
-# Third-party actions are pinned to a major tag: `actions/*` are GitHub's own,
+# Actions are pinned to a major tag: `actions/*` are GitHub's own and track the
+# runner's Node (v5, since v4 still targets Node 20 and now warns),
 # `dtolnay/rust-toolchain` tracks stable Rust (the runner's preinstalled one can
 # lag the code), `Swatinem/rust-cache@v2` restores `target/` and the registry.
 name: ci
@@ -41,7 +42,7 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
