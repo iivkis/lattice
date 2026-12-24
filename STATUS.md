@@ -21,23 +21,23 @@
 | Исполнение | `lattice-lir`, `lattice-runtime`, `lattice-exec`, `lattice-vm` | стирание §11.1, `.latr` v3, исполнители/таймеры/каналы, PCC `.latb` + интерпретатор |
 | Бэкенды и анализ | `lattice-llvm`, `lattice-chor`, `lattice-diff` | LIR → LLVM IR §11.2; EPP и законы §9; VJP + Revolve §10 |
 | Инструменты | `lattice-tool`, `lattice-cli` | контракт §13 (JSON, CEGSS, mask/stats/view/doc/format, `audit-repo`); бинарь `lat` §15.2 |
-| Библиотека | `stdlib/core` (§12.1) | `Option`, `Result`, `Either`, `Ordering`, фундаментальные трейты, чистые числовые функции; `std`/`stdx` — нет |
+| Библиотека | `stdlib/core` (§12.1), `stdlib/std` (§12.2, чистые алгоритмы) | `Option`, `Result`, `Either`, `Ordering`, фундаментальные трейты, чистые числовые функции; `std` — `search`, `sort`, `numeric` с проверенной мерой `fold`; `stdx` — нет |
 
 ## Как проверить
 
 ```bash
 cargo fmt --all -- --check          # форматирование
 cargo build --workspace --all-targets   # 0 предупреждений
-cargo test --workspace              # 402 теста, 0 падений
+cargo test --workspace              # 413 тестов, 0 падений
 cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок, 0 падений
 ```
 
 Снимок на момент написания:
 
-- **402 теста** в рабочем пространстве, 0 предупреждений сборки;
+- **413 тестов** в рабочем пространстве, 0 предупреждений сборки;
 - `lat audit-repo`: **9 проверок, 0 падений**;
-- LoC (§12.6, без тестов): `lattice-core` 2708 / 4000, `lattice-runtime` 471 /
-  1200, `lattice-exec` 654 / 3000; всего по `crates/*/src` — около 28 000;
+- LoC (§12.6, без тестов): `lattice-core` 2737 / 4000, `lattice-runtime` 471 /
+  1200, `lattice-exec` 654 / 3000; всего по `crates/*/src` — около 28 500;
 - ни одного `unsafe` в `crates/*/src`, все 14 crate'ов объявляют
   `#![forbid(unsafe_code)]`;
 - ни одной внешней зависимости;
@@ -55,7 +55,8 @@ cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок
 | 4 | `lattice-lir`, `lattice-runtime`, `lattice-exec`, `lattice-vm` | готово |
 | 5 | `lattice-llvm`, `lattice-chor`, `lattice-diff` | готово |
 | 6 | `lattice-tool`, `lattice-cli` (`lat`) | готово |
-| 6 | `stdlib/core` (§12.1) — типы, трейты, чистые алгоритмы | частично: 4 файла, проверяются тестом `--test stdlib`; `std`/`stdx` нет → D-01 |
+| 6 | `stdlib/core` (§12.1) — типы, трейты, чистые алгоритмы | частично: 4 файла, проверяются тестом `--test stdlib` |
+| 6 | `stdlib/std` (§12.2) — `search`, `sort`, `numeric` | частично: 3 файла, каждый `fold` с проверенной мерой; остальное → D-01 |
 | 6 | приёмочные сьюты §16 (32) | **не сделано** → D-02 |
 | 7 | `STATUS.md`, `DEVIATIONS.md`, трассируемость заявок | готово (этот файл) |
 

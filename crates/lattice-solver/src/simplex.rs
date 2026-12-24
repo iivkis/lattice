@@ -123,13 +123,24 @@ pub fn phase_one(lp: &Lp, budget: &mut Budget) -> Outcome {
             })
             .collect();
         let mut objective = Fraction::zero();
+        let mut overflowed = false;
         for (i, row) in tab.iter().enumerate() {
             if basis[i] >= n + m {
                 for j in 0..total {
-                    z[j] = z[j].sub(row[j]);
+                    match z[j].checked_sub(row[j]) {
+                        Some(v) => z[j] = v,
+                        None => overflowed = true,
+                    }
                 }
-                objective = objective.add(row[total]);
+                match objective.checked_add(row[total]) {
+                    Some(v) => objective = v,
+                    None => overflowed = true,
+                }
             }
+        }
+        if overflowed {
+            // Exact arithmetic left `i128`; no certificate today.
+            return Outcome::BudgetExceeded;
         }
         let entering = (0..total).find(|j| z[*j].is_negative());
         match entering {
@@ -150,7 +161,11 @@ pub fn phase_one(lp: &Lp, budget: &mut Budget) -> Outcome {
                     }
                 }
                 match best {
-                    Some((i, _)) => pivot(&mut tab, &mut basis, i, entering),
+                    Some((i, _)) => {
+                        if !pivot(&mut tab, &mut basis, i, entering) {
+                            return Outcome::BudgetExceeded;
+                        }
+                    }
                     None => {
                         // The Phase I objective is bounded below by zero, so an
                         // unbounded ray means the current point is optimal.
@@ -188,7 +203,9 @@ fn feasible_point(
             if let Some(j) = (0..total)
                 .find(|j| *j < n + m && !tab[i][*j].is_zero() && basis.iter().all(|b| b != j))
             {
-                pivot(&mut tab, &mut basis, i, j);
+                if !pivot(&mut tab, &mut basis, i, j) {
+                    return Outcome::BudgetExceeded;
+                }
             }
         }
     }
@@ -202,15 +219,25 @@ fn feasible_point(
     Outcome::Feasible(solution)
 }
 
-fn pivot(tab: &mut [Vec<Fraction>], basis: &mut [usize], row: usize, col: usize) {
+/// Gauss-Jordan pivot. Returns `false` when exact rational arithmetic leaves
+/// `i128` mid-pivot, in which case the tableau is unusable (and the caller
+/// reports "no certificate" rather than a wrapped one).
+fn pivot(tab: &mut [Vec<Fraction>], basis: &mut [usize], row: usize, col: usize) -> bool {
     let p = tab[row][col];
     if p.is_zero() {
-        return;
+        return true;
     }
     let len = tab[row].len();
     for j in 0..len {
-        if let Some(v) = tab[row][j].div(p) {
-            tab[row][j] = v;
+        match tab[row][j].checked_div(p) {
+            Some(v) => tab[row][j] = v,
+            None => {
+                if !p.is_zero() {
+                    // `div` only fails on a zero divisor, which cannot happen
+                    // here; treat it as "give up" rather than divide by zero.
+                    return false;
+                }
+            }
         }
     }
     for i in 0..tab.len() {
@@ -222,11 +249,17 @@ fn pivot(tab: &mut [Vec<Fraction>], basis: &mut [usize], row: usize, col: usize)
             continue;
         }
         for j in 0..len {
-            let sub = f.mul(tab[row][j]);
-            tab[i][j] = tab[i][j].sub(sub);
+            let Some(sub) = f.checked_mul(tab[row][j]) else {
+                return false;
+            };
+            let Some(v) = tab[i][j].checked_sub(sub) else {
+                return false;
+            };
+            tab[i][j] = v;
         }
     }
     basis[row] = col;
+    true
 }
 
 /// Encode a free integer variable as the difference of two non-negative ones.

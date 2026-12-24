@@ -148,11 +148,11 @@ pub fn solve(ob: &Obligation) -> SolveOutcome {
                     }),
                 )
             }
-            None => SolveOutcome::Rejected(Reject::new(
-                "E2002",
-                "UNPROVABLE",
-                "`arr` obligation is missing its read-over-write model",
-            )),
+            // A bounds check (`i < len`) is arithmetic: with no read-over-write
+            // model attached there is nothing for the array tactic to do, so the
+            // arithmetic cascade decides it. Rejecting instead would make every
+            // `a[i]` unprovable regardless of the hypotheses.
+            None => auto(ob, &mut budget),
         },
         Tactic::Sep => match &ob.sep {
             Some(s) => certify(ob, ProofCert::SepInterval(s.clone())),

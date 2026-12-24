@@ -52,6 +52,38 @@ fn every_core_file_checks() {
 }
 
 #[test]
+fn every_std_file_checks() {
+    let files = library_files("std");
+    assert!(
+        files.len() >= 3,
+        "expected the std layer, found {}",
+        files.len()
+    );
+    for f in files {
+        let o = lat(&["check", f.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(0), "{}:\n{}", f.display(), stdout(&o));
+    }
+}
+
+#[test]
+fn the_std_layer_contains_the_loop_algorithms() {
+    // §12.2 names search/sort/numeric. These are the items whose *termination*
+    // is proved by the fold measure, so their presence is the regression guard
+    // for the obligation work: if the measure lowering regresses, this fails
+    // with a rejection rather than silently shipping a comment-less loop.
+    let search = workspace().join("stdlib/std/search.lat");
+    let o = lat(&["check", search.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let src = std::fs::read_to_string(&search).unwrap();
+    assert!(src.contains("binary_search"), "{src}");
+    assert!(src.contains("HALF"), "the halving loop declares its decay");
+
+    let sort = workspace().join("stdlib/std/sort.lat");
+    let src = std::fs::read_to_string(&sort).unwrap();
+    assert!(src.contains("selection_sort"), "{src}");
+}
+
+#[test]
 fn the_core_layer_is_documented() {
     // §13: every public item is discoverable. `lat doc` is the human face of
     // that; the JSON face is `check --json` plus the module sources.
@@ -70,9 +102,11 @@ fn the_core_layer_is_documented() {
 fn the_library_has_no_warnings_from_the_verifier() {
     // A library item must be a policy root: a public declaration that the
     // quality gates would reject as dead code is not publishable.
-    for f in library_files("core") {
-        let o = lat(&["check", f.to_str().unwrap(), "--json"]);
-        assert_eq!(stdout(&o).trim(), "[]", "{}", f.display());
+    for layer in ["core", "std"] {
+        for f in library_files(layer) {
+            let o = lat(&["check", f.to_str().unwrap(), "--json"]);
+            assert_eq!(stdout(&o).trim(), "[]", "{}", f.display());
+        }
     }
 }
 

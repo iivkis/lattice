@@ -75,6 +75,41 @@ impl Fraction {
             Some(Fraction::new(self.num * o.den, self.den * o.num))
         }
     }
+    /// Overflow-checked arithmetic.
+    ///
+    /// The simplex works with exact rationals whose numerators can blow up
+    /// while pivoting (a `requires n <= 4294967295` plus a length equality is
+    /// enough). Wrapping is not an option — a wrapped weight would be a wrong
+    /// certificate — so the *search* uses these and reports "no certificate"
+    /// when the arithmetic leaves `i128`. That can only lose a proof, never
+    /// manufacture one.
+    pub fn checked_add(self, o: Fraction) -> Option<Fraction> {
+        let num = self
+            .num
+            .checked_mul(o.den)?
+            .checked_add(o.num.checked_mul(self.den)?)?;
+        let den = self.den.checked_mul(o.den)?;
+        Some(Fraction::new(num, den))
+    }
+    pub fn checked_sub(self, o: Fraction) -> Option<Fraction> {
+        self.checked_add(o.neg())
+    }
+    pub fn checked_mul(self, o: Fraction) -> Option<Fraction> {
+        Some(Fraction::new(
+            self.num.checked_mul(o.num)?,
+            self.den.checked_mul(o.den)?,
+        ))
+    }
+    pub fn checked_div(self, o: Fraction) -> Option<Fraction> {
+        if o.num == 0 {
+            None
+        } else {
+            Some(Fraction::new(
+                self.num.checked_mul(o.den)?,
+                self.den.checked_mul(o.num)?,
+            ))
+        }
+    }
     pub fn neg(self) -> Fraction {
         Fraction {
             num: -self.num,

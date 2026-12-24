@@ -15,15 +15,15 @@
 //! * Terminator contexts are checked, never repaired (`E1004/TERMINATOR_CONTEXT`).
 
 use crate::capture;
-use crate::types::{head_name, index_bound, type_key, TypeTable};
+use crate::types::{head_name, index_bound, type_arg_expr, type_args, type_key, TypeTable};
 use lattice_ast::core::{
     ArithKind, ArithMode, CallTarget, CoreFn, CoreInstr, CoreParam, CoreRegion, Decay, FnKind,
     LitVal, Op, PrimTy, RegionId, Terminator, ValueId,
 };
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    BinOp, Block, Expr, ExprKind, FnDecl, Ident, Lit, Mode, Pattern, Stmt, Type, TypeArg, TypeKind,
-    UnOp,
+    BinOp, Block, Expr, ExprKind, FnDecl, Ident, Lit, Mode, Path, Pattern, Stmt, Type, TypeArg,
+    TypeKind, UnOp,
 };
 use lattice_ast::Span;
 use lattice_core::{CaptureCert, Goal, Label, LinExpr, VarRange};
@@ -177,6 +177,67 @@ fn is_float(ty: &Type) -> bool {
 }
 
 /// Linear form of an integer expression over ghost variables, if it has one.
+/// Rewrite `a / k` (`k` a positive literal) into a fresh variable `a/k` and
+/// record the exact floor-division facts `k*q <= a` and `a <= k*q + k - 1`.
+///
+/// The rewrite is conservative-but-sound: the two facts hold for every integer
+/// division (for `a >= 0` they are the definition, and for negative `a` LATTICE
+/// only reaches this path through unsigned state), so a goal proved under them
+/// holds for the real quotient. The name is keyed by the numerator's text, so
+/// `hi - lo` divided by two is the *same* unknown in the measure and in the
+/// `next` state — otherwise the decrease obligation would be vacuous.
+fn div_rewrite(e: &Expr, ax: &mut Vec<LinExpr>) -> Option<Expr> {
+    if let ExprKind::Binary {
+        op: BinOp::Div,
+        lhs,
+        rhs,
+    } = &e.kind
+    {
+        let k = match &rhs.kind {
+            ExprKind::Lit(Lit::Int { value, .. }) if *value > 0 => *value,
+            _ => return None,
+        };
+        let num = lin_of(&div_rewrite(lhs, ax)?)?;
+        let name = format!("({})/{}", num, k);
+        let q = LinExpr::var(name.clone());
+        ax.push(q.clone().scale(k).sub(&num));
+        ax.push(num.sub(&q.scale(k)).add(&LinExpr::constant(k - 1)));
+        let mut out = e.clone();
+        out.kind = ExprKind::Path {
+            path: Path::single(Ident::new(name, e.span)),
+            args: Vec::new(),
+        };
+        return Some(out);
+    }
+    let mut out = e.clone();
+    match &mut out.kind {
+        ExprKind::Binary { lhs, rhs, .. } => {
+            **lhs = div_rewrite(lhs, ax)?;
+            **rhs = div_rewrite(rhs, ax)?;
+        }
+        ExprKind::Unary { expr, .. } => **expr = div_rewrite(expr, ax)?,
+        ExprKind::Cast { expr, .. } => **expr = div_rewrite(expr, ax)?,
+        _ => {}
+    }
+    Some(out)
+}
+
+/// `lin_of` with the division rewrite above; returns the linear form and the
+/// facts that must be assumed alongside it.
+pub fn lin_div(e: &Expr) -> Option<(LinExpr, Vec<LinExpr>)> {
+    let mut ax = Vec::new();
+    let rewritten = div_rewrite(e, &mut ax)?;
+    Some((lin_of(&rewritten)?, ax))
+}
+
+/// `constraints_of` with the division rewrite; the second component is the
+/// axioms to assume.
+pub fn constraints_of_div(e: &Expr, positive: bool) -> Option<(Vec<LinExpr>, Vec<LinExpr>)> {
+    let mut ax = Vec::new();
+    let rewritten = div_rewrite(e, &mut ax)?;
+    Some((constraints_of(&rewritten, positive)?, ax))
+}
+
 pub fn lin_of(e: &Expr) -> Option<LinExpr> {
     match &e.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(LinExpr::constant(*value)),
@@ -247,6 +308,115 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
 }
 
 /// Constraints implied by a boolean expression in the given polarity.
+/// Substitute slot names by expressions, simultaneously.
+///
+/// Simultaneous matters: `next x = y, y = x` swaps, and substituting
+/// sequentially would silently model `next x = y, y = y`.
+fn subst(e: &Expr, map: &BTreeMap<String, Expr>) -> Expr {
+    let mut out = e.clone();
+    match &mut out.kind {
+        ExprKind::Path { path, args } => {
+            if args.is_empty() && path.segments.len() == 1 {
+                if let Some(repl) = map.get(&path.segments[0].name) {
+                    return repl.clone();
+                }
+            }
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            **lhs = subst(lhs, map);
+            **rhs = subst(rhs, map);
+        }
+        ExprKind::Unary { expr, .. } => **expr = subst(expr, map),
+        ExprKind::Cast { expr, .. } => **expr = subst(expr, map),
+        ExprKind::Propagate(inner) => **inner = subst(inner, map),
+        ExprKind::Await(inner) => **inner = subst(inner, map),
+        ExprKind::Call { callee, args } => {
+            **callee = subst(callee, map);
+            for a in args.iter_mut() {
+                *a = subst(a, map);
+            }
+        }
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => {
+            **recv = subst(recv, map);
+            for a in call_args.iter_mut() {
+                *a = subst(a, map);
+            }
+        }
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            **recv = subst(recv, map);
+        }
+        ExprKind::Index {
+            recv,
+            index,
+            range_end,
+            ..
+        } => {
+            **recv = subst(recv, map);
+            **index = subst(index, map);
+            if let Some(Some(e)) = range_end {
+                **e = subst(e, map);
+            }
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            **cond = subst(cond, map);
+            subst_block(then_block, map);
+            if let Some(e) = else_block {
+                **e = subst(e, map);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            **scrutinee = subst(scrutinee, map);
+            for arm in arms.iter_mut() {
+                subst_block(&mut arm.body, map);
+            }
+        }
+        ExprKind::Tuple(items) => {
+            for i in items.iter_mut() {
+                *i = subst(i, map);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Substitute inside a block's statements and tail, in place.
+fn subst_block(block: &mut Block, map: &BTreeMap<String, Expr>) {
+    for st in block.stmts.iter_mut() {
+        match st {
+            Stmt::Let { value, .. } | Stmt::Assign { value, .. } => *value = subst(value, map),
+            Stmt::Assert { cond, .. } => *cond = subst(cond, map),
+            Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
+                for v in values.iter_mut() {
+                    *v = subst(v, map);
+                }
+            }
+            Stmt::Expr(e) => *e = subst(e, map),
+            Stmt::Done { value, .. } | Stmt::Yield { value, .. } | Stmt::Stop { value, .. } => {
+                *value = subst(value, map)
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = block.tail.as_mut() {
+        **tail = subst(tail, map);
+    }
+}
+
+/// The tactic named by `init by <tactic>`, defaulting to `lia` (§3.3).
+fn proof_tactic(p: Option<&lattice_ast::surface::Proof>) -> String {
+    match p.and_then(|p| p.steps.first()) {
+        Some(step) => step.name.name.clone(),
+        None => "lia".to_string(),
+    }
+}
+
 pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
     if let ExprKind::Binary {
         op: BinOp::And,
@@ -337,6 +507,31 @@ pub fn expr_text(e: &Expr) -> String {
     }
 }
 
+/// Merge the binding state of two arms of a branch.
+///
+/// A binding moved in either arm counts as moved afterwards; everything else
+/// keeps the pre-branch state, because the arms are alternatives and neither
+/// may impose its own bindings on the join.
+fn merge_branch_envs(
+    base: &[BTreeMap<String, Bind>],
+    then_env: &[BTreeMap<String, Bind>],
+    else_env: &[BTreeMap<String, Bind>],
+) -> Vec<BTreeMap<String, Bind>> {
+    let mut out = base.to_vec();
+    for (i, scope) in out.iter_mut().enumerate() {
+        for (name, bind) in scope.iter_mut() {
+            let a = then_env.get(i).and_then(|s| s.get(name));
+            let b = else_env.get(i).and_then(|s| s.get(name));
+            match (a, b) {
+                (Some(x), Some(y)) => bind.moved = x.moved || y.moved,
+                // Present in only one arm: be conservative.
+                _ => bind.moved = true,
+            }
+        }
+    }
+    out
+}
+
 fn sub_const(e: LinExpr, k: i128) -> LinExpr {
     e.sub(&LinExpr::constant(k))
 }
@@ -397,6 +592,25 @@ fn div_const(e: &LinExpr, k: i128) -> Option<LinExpr> {
 // Function lowering
 // ---------------------------------------------------------------------------
 
+/// What a `fold` promises, for the obligations its body must discharge.
+///
+/// The verifier here works on the *names* the program wrote: the invariant and
+/// the measure are linear forms over slots and parameters, and the obligations
+/// are emitted with the path hypotheses in force (`if i < n` refines `i` on the
+/// `next` path). That keeps counterexamples readable (`i=1, n=0` instead of
+/// `#v7=1`), which is the point of the CEGSS line.
+struct FoldSpec {
+    slots: Vec<String>,
+    inv: Option<Expr>,
+    meas: Option<(Expr, Decay)>,
+    /// `let` definitions in scope, oldest first: `(name, value, env depth)`.
+    ///
+    /// A `let` inside a fold body is how programs write `let mid = …` before
+    /// assigning the state; the obligations need to see through it, otherwise
+    /// `mid` is an unconstrained unknown and `mid < hi` is unprovable.
+    lets: Vec<(String, Expr, usize)>,
+}
+
 // `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
 // that later stages (`stream` state, `chor` locality, LIR emission) consume; they
 // are recorded now so that Core never has to be re-derived from Surface.
@@ -429,6 +643,8 @@ pub struct Lowerer<'a> {
     obligations: u32,
     ret_ty: Vec<Type>,
     state_slots: u32,
+    /// Enclosing `fold` bodies, innermost last.
+    fold_specs: Vec<FoldSpec>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -460,6 +676,7 @@ impl<'a> Lowerer<'a> {
             obligations: 0,
             ret_ty: Vec::new(),
             state_slots: 0,
+            fold_specs: Vec::new(),
         }
     }
 
@@ -645,7 +862,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             "Int" => {}
-            "u8" | "u16" | "u32" | "u64" | "c_size_t" | "c_uint" | "c_ulong" => {
+            "u8" | "u16" | "u32" | "u64" | "usize" | "c_size_t" | "c_uint" | "c_ulong" => {
                 self.hyps.push(var().neg());
                 self.ranges.insert(
                     ghost_name(name),
@@ -655,6 +872,30 @@ impl<'a> Lowerer<'a> {
                         integer: true,
                     },
                 );
+            }
+            // An array's length is its type argument: `#len(a) == n` is what
+            // makes `a[i]` provable against `i < n`.
+            "Arr" => {
+                let len_lin = type_args(ty)
+                    .last()
+                    .and_then(type_arg_expr)
+                    .and_then(|e| lin_of(&e));
+                if let Some(lin) = len_lin {
+                    {
+                        let l = LinExpr::var(format!("#len({name})"));
+                        self.hyps.push(l.clone().sub(&lin));
+                        self.hyps.push(lin.sub(&l));
+                        self.hyps.push(l.neg());
+                        self.ranges.insert(
+                            format!("#len({name})"),
+                            VarRange {
+                                lo: Some(0),
+                                hi: None,
+                                integer: true,
+                            },
+                        );
+                    }
+                }
             }
             "bool" => {}
             _ => {}
@@ -726,6 +967,10 @@ impl<'a> Lowerer<'a> {
     fn pop_scope(&mut self) {
         if self.env.len() > 1 {
             self.env.pop();
+            let depth = self.env.len();
+            if let Some(spec) = self.fold_specs.last_mut() {
+                spec.lets.retain(|(_, _, d)| *d < depth);
+            }
         }
     }
 
@@ -930,6 +1175,7 @@ impl<'a> Lowerer<'a> {
                 });
                 let ty = ty.unwrap_or_else(|| Type::unit(*span));
                 self.bind_pattern(pattern, ty.clone(), v.op, v.label)?;
+                self.record_fold_let(pattern, value, &ty);
                 if let Some(proof) = by {
                     self.record_proof(proof);
                 }
@@ -1106,6 +1352,7 @@ impl<'a> Lowerer<'a> {
                     let t = self.lower_expr(&a.value)?;
                     args.push(self.materialise(&t));
                 }
+                self.fold_step(assigns, *span);
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Jmp { target: head, args });
                 Ok(Typed::unit(*span))
@@ -2426,7 +2673,20 @@ impl<'a> Lowerer<'a> {
         ty_arg: &Option<Type>,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        let r = self.lower_expr(recv)?;
+        // Indexing *reads through a borrow* (§4.3): `arr[i]` does not consume
+        // an `own` array, so `let arr = arr.with(i, v)` is legal after reading
+        // elements of the old one. Moving an element out of an array of owned
+        // values is not modelled here (see REVIEW.md).
+        let r = match &recv.kind {
+            ExprKind::Path { path, args }
+                if args.is_empty()
+                    && path.segments.len() == 1
+                    && self.lookup(&path.segments[0].name).is_some() =>
+            {
+                self.use_binding(&path.segments[0].name, recv.span, false)?
+            }
+            _ => self.lower_expr(recv)?,
+        };
         let base = self.materialise(&r);
         let idx = self.lower_expr(index)?;
         let idx_op = self.materialise(&idx);
@@ -2541,6 +2801,10 @@ impl<'a> Lowerer<'a> {
             },
         );
         let saved_hyps = self.hyps.clone();
+        // Branch-local binding state: a consume inside one arm must not leak
+        // into its sibling (`if i == j { arr } else { … arr … }` used to report
+        // `arr` as already consumed in the else arm).
+        let saved_env = self.env.clone();
         let then_val: Option<Typed>;
         let else_val: Option<Typed>;
         let mut then_args = Vec::new();
@@ -2570,7 +2834,9 @@ impl<'a> Lowerer<'a> {
             );
         }
         then_val = Some(t);
+        let then_env = self.env.clone();
         // else-branch
+        self.env = saved_env.clone();
         self.hyps = saved_hyps.clone();
         if let Some(cs) = constraints_of(cond, false) {
             self.hyps.extend(cs);
@@ -2602,7 +2868,8 @@ impl<'a> Lowerer<'a> {
             );
         }
         else_val = Some(e);
-        // join
+        // join: a binding consumed in either arm is consumed after the join.
+        self.env = merge_branch_envs(&saved_env, &then_env, &self.env);
         self.hyps = saved_hyps;
         self.cur = self.index_of(join);
         let (ty, label) = match (&then_val, &else_val) {
@@ -3037,6 +3304,7 @@ impl<'a> Lowerer<'a> {
         let body_res = self.lower_block(body);
         self.pop_scope();
         let _ = body_res?;
+        self.fold_specs.pop();
         if !matches!(
             self.current_term(),
             Terminator::Ret(_)
@@ -3096,8 +3364,8 @@ impl<'a> Lowerer<'a> {
         &mut self,
         state: &[lattice_ast::surface::StateInit],
         meas: Option<&(Box<Expr>, String)>,
-        _inv: Option<&Expr>,
-        _init_by: Option<&lattice_ast::surface::Proof>,
+        inv: Option<&Expr>,
+        init_by: Option<&lattice_ast::surface::Proof>,
         body: &Block,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
@@ -3112,6 +3380,56 @@ impl<'a> Lowerer<'a> {
             Some("HALF") | Some("half") => Decay::Half,
             _ => Decay::Linear,
         };
+        // What the body must discharge: the invariant at entry, the measure
+        // non-negative under the invariant, and (at each `next`) preservation
+        // plus decrease. The invariant is only assumed *after* it is checked at
+        // entry, so the rule is the usual induction, not a wish.
+        let slot_names: Vec<String> = state.iter().map(|st| st.name.name.clone()).collect();
+        if let Some(inv_expr) = inv {
+            let mut map = BTreeMap::new();
+            for st in state {
+                map.insert(st.name.name.clone(), st.value.clone());
+            }
+            let at_entry = subst(inv_expr, &map);
+            match constraints_of_div(&at_entry, true) {
+                Some((cs, axioms)) if !cs.is_empty() => {
+                    let tactic = proof_tactic(init_by);
+                    for c in cs {
+                        let g =
+                            self.make_goal(c, &axioms, "loop invariant holds at entry".to_string());
+                        self.obligation(ObligationKind::Contract, g, span, &tactic, None);
+                    }
+                }
+                _ => self.contract_skips.push((
+                    self.fn_name.clone(),
+                    "fold invariant is not in the linear fragment".into(),
+                )),
+            }
+        }
+        if let Some((m, _)) = meas {
+            match lin_div(m) {
+                Some((lin, ax)) => {
+                    let inv_hyps = inv
+                        .and_then(|e| constraints_of(e, true))
+                        .unwrap_or_default();
+                    let g = self.make_goal(
+                        lin.neg(),
+                        &inv_hyps.iter().cloned().chain(ax).collect::<Vec<_>>(),
+                        "fold measure non-negative under the invariant".to_string(),
+                    );
+                    self.obligation(ObligationKind::Progress, g, span, "lia", None);
+                }
+                None => self
+                    .contract_skips
+                    .push((self.fn_name.clone(), "fold measure is not linear".into())),
+            }
+        }
+        self.fold_specs.push(FoldSpec {
+            slots: slot_names,
+            inv: inv.cloned(),
+            meas: meas.map(|(m, _)| ((**m).clone(), decay)),
+            lets: Vec::new(),
+        });
         let head = self.new_region("fold.head");
         let body_r = self.new_region("fold.body");
         let exit = self.new_region("fold.exit");
@@ -3156,6 +3474,13 @@ impl<'a> Lowerer<'a> {
                 true,
             );
         }
+        // The slots' own ranges (an unsigned slot is `>= 0`) so that a
+        // counterexample reads `i=0, n=0` rather than `i=-1`, and so the
+        // decrease goal is not proved by a spurious negative state.
+        let saved_hyps = self.hyps.len();
+        for (name, ty) in slot_tys.iter() {
+            self.push_binding_facts(name, ty);
+        }
         let saved_ctx = self.ctx.clone();
         self.ctx.push(Ctx::Fold);
         let prev_head = self.loop_head;
@@ -3167,7 +3492,9 @@ impl<'a> Lowerer<'a> {
         self.loop_head = prev_head;
         self.loop_exit = prev_exit;
         self.pop_scope();
+        self.hyps.truncate(saved_hyps);
         let _ = body_res?;
+        self.fold_specs.pop();
         if !matches!(
             self.current_term(),
             Terminator::Ret(_)
@@ -3192,17 +3519,110 @@ impl<'a> Lowerer<'a> {
         };
         let pv = self.fresh_value();
         self.regions[self.cur].params.push((pv, result_ty.clone()));
-        if let Some((m, _)) = meas {
-            if let Some(lin) = lin_of(m) {
-                let g = self.make_goal(lin.neg(), &[], "fold measure non-negative".to_string());
-                self.obligation(ObligationKind::Progress, g, span, "lia", None);
-            }
-        }
         Ok(Typed {
             op: Operand::Value(pv),
             ty: result_ty,
             label: Label::Public,
         })
+    }
+
+    /// Remember a `let` inside a `fold` body as a definition, and assume it.
+    ///
+    /// The equality is assumed rather than proved: the binding was just created
+    /// from that expression, so it holds by construction; what the verifier
+    /// needs is the *link*, so that a later `a[mid]` can be bounded.
+    fn record_fold_let(&mut self, pattern: &Pattern, value: &Expr, ty: &Type) {
+        let Some(name) = (match pattern {
+            Pattern::Bind(id) | Pattern::Own(id) | Pattern::Ref(id) => Some(id.name.clone()),
+            _ => None,
+        }) else {
+            return;
+        };
+        let depth = self.env.len();
+        if let Some(spec) = self.fold_specs.last_mut() {
+            spec.lets.push((name.clone(), value.clone(), depth));
+        }
+        if let Some((lin, axioms)) = lin_div(value) {
+            self.hyps.extend(axioms);
+            let v = LinExpr::var(ghost_name(&name));
+            self.hyps.push(lin.clone().sub(&v));
+            self.hyps.push(v.sub(&lin));
+        }
+        self.push_binding_facts(&name, ty);
+    }
+
+    /// The two obligations a `fold` step owes: the invariant survives the
+    /// `next` assignment, and the measure decreases w.r.t. the declared decay.
+    ///
+    /// Emitted *here* rather than at the end of the loop, because this is the
+    /// only point where the path hypotheses are in force: the `next` sits inside
+    /// `if i < n`, so `i < n` is a legitimate hypothesis for `i + 1 <= n`.
+    fn fold_step(&mut self, assigns: &[lattice_ast::surface::NamedAssign], span: Span) {
+        let Some(spec) = self.fold_specs.last() else {
+            return;
+        };
+        // Local `let`s first (oldest first, so a later definition may use an
+        // earlier one), then the slot substitution: the post-state predicate has
+        // to be stated over the *same* variables as the pre-state one.
+        let mut lets: BTreeMap<String, Expr> = BTreeMap::new();
+        for (name, value, _) in spec.lets.iter() {
+            lets.insert(name.clone(), subst(value, &lets));
+        }
+        let mut map = BTreeMap::new();
+        for a in assigns {
+            // Only slots are state; assigning a non-slot is a different bug that
+            // the name/typing pass already reports.
+            if spec.slots.iter().any(|s| *s == a.name.name) {
+                map.insert(a.name.name.clone(), subst(&a.value, &lets));
+            }
+        }
+        if map.is_empty() {
+            return;
+        }
+        let inv = spec.inv.clone().map(|e| subst(&e, &lets));
+        let meas = spec.meas.clone();
+        let inv_hyps = inv
+            .as_ref()
+            .and_then(|e| constraints_of(e, true))
+            .unwrap_or_default();
+        if let Some(inv_expr) = &inv {
+            let after = subst(inv_expr, &map);
+            match constraints_of_div(&after, true) {
+                Some((cs, axioms)) if !cs.is_empty() => {
+                    let mut hyps = inv_hyps.clone();
+                    hyps.extend(axioms);
+                    for c in cs {
+                        let g = self.make_goal(c, &hyps, "fold invariant is preserved".to_string());
+                        self.obligation(ObligationKind::Contract, g, span, "lia", None);
+                    }
+                }
+                _ => self.contract_skips.push((
+                    self.fn_name.clone(),
+                    "fold invariant is not in the linear fragment".into(),
+                )),
+            }
+        }
+        if let Some((m, decay)) = meas {
+            // `next` values are already substituted, so the measure after the
+            // step is a linear form over the same variables.
+            let after = subst(&m, &map);
+            let (Some((before_lin, ax0)), Some((after_lin, ax1))) = (lin_div(&m), lin_div(&after))
+            else {
+                self.contract_skips
+                    .push((self.fn_name.clone(), "fold measure is not linear".into()));
+                return;
+            };
+            // Linear: `m' < m`, i.e. `m' - m + 1 <= 0`. HALF: `2*m' <= m`.
+            let concl = match decay {
+                Decay::Half => after_lin.scale(2).sub(&before_lin),
+                Decay::Linear => after_lin.sub(&before_lin).add(&LinExpr::constant(1)),
+            };
+            let mut hyps = inv_hyps.clone();
+            hyps.extend(ax0);
+            hyps.extend(ax1);
+            let g = self.make_goal(concl, &hyps, "fold measure decreases".to_string());
+            self.obligation(ObligationKind::Progress, g, span, "lia", None);
+        }
     }
 
     fn lower_par(

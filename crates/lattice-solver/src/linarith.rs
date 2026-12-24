@@ -264,6 +264,27 @@ mod tests {
     }
 
     #[test]
+    fn huge_bounds_do_not_panic_the_certificate_search() {
+        // `requires n <= 4294967295` plus a length equality makes the simplex
+        // rationals grow; the search must answer (proved or not) and never
+        // overflow. Wrap-around would be a *wrong* certificate, so the checked
+        // arithmetic giving up is the only acceptable behaviour.
+        let big = LinExpr::var("n").sub(&LinExpr::constant(4_294_967_295));
+        let mut g = Goal::new("mid < #len");
+        g = g.assume(big, "n bounded");
+        g = g.assume(LinExpr::var("#len").sub(&LinExpr::var("n")), "#len <= n");
+        g = g.assume(LinExpr::var("n").sub(&LinExpr::var("#len")), "n <= #len");
+        g = g.assume(
+            LinExpr::var("mid").sub(&LinExpr::var("#len")),
+            "mid <= #len",
+        );
+        g = g.with_conclusion(LinExpr::var("mid").sub(&LinExpr::var("#len")));
+        let mut b = Budget::new(2000);
+        // Only the absence of a panic is asserted: this goal is unprovable.
+        let _ = crate::omega::decide(&g, &mut b);
+    }
+
+    #[test]
     fn models_are_found_and_refuted() {
         let mut g =
             Goal::new("x < 8").with_conclusion(LinExpr::var("x").sub(&LinExpr::constant(8)));
