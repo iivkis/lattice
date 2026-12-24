@@ -23,7 +23,7 @@
 
 **Что осталось** (детали и обоснования — `DEVIATIONS.md`, запись D-33):
 
-1. `lat mod` (§1.3): 14 подкоманд, MVS, pseudo-версии, fetch, vendor, `release-check`; сьюта 33.
+1. `lat mod` (§1.3): 14 подкоманд, MVS, pseudo-версии, fetch, vendor, `release-check`; сьюта 33. Не начато.
 2. `lat verify-bundle` (§11.4): проверка `.latb` с `--trusted-pubkey`. API есть в `lattice_vm::container`.
 3. `lat replay` (§12.6, `.latr` v3): API есть в `lattice_runtime::replay`.
 4. `lat conformance --op-matrix all` (§11.4): VM-матрица строгого/быстрого режима; дифференциал VM ≡ LLVM требует clang.
