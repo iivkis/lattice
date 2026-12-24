@@ -302,7 +302,7 @@ jobs:
           set +e
           cargo test --workspace --all-targets --no-fail-fast > "$RUNNER_TEMP/test.log" 2>&1
           rc=$?
-          grep -E '^(test .* FAILED$|error(\[|:)|failures:$|.*panicked at|  left:|  right:|.*REJECT|.*D-3[0-9]|.*\bE[0-9]{4}\b)' "$RUNNER_TEMP/test.log" \
+          grep -E '^(test .* FAILED$|error(\[|:)|failures:$|.*panicked at|  left:|  right:|.*REJECT|.*D-3[0-9]|.*  FAIL |.*\bE[0-9]{4}\b)' "$RUNNER_TEMP/test.log" \
             | head -60 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
           grep -E '^test result' "$RUNNER_TEMP/test.log" | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
           exit $rc

@@ -475,22 +475,25 @@ fn int_to_float_family(report: &mut Report) {
 /// result must satisfy `|got − exact| ≤ 2u·|exact|`, sampled on the edge
 /// operands. Exact values are taken in `f64`, which is itself exact for the
 /// product of two `f32`s and carries far less error than the `2u` budget.
-/// Results that are non-finite or subnormal are outside the bound's hypotheses
-/// (§11.3: no intermediate underflow) and are not sampled.
+/// Results that are subnormal (§11.3: no intermediate underflow) or that
+/// overflow the target width (no intermediate overflow) are outside the bound's
+/// hypotheses and are not sampled. The overflow limit is `MAX·(1−u)`: values
+/// above it may round to infinity.
 fn fast_bound_family(report: &mut Report, bits: u8) {
     let ty = if bits == 32 { F32 } else { F64 };
-    let (u, min_normal) = if bits == 32 {
-        (2f64.powi(-24), f32::MIN_POSITIVE as f64)
+    let (u, min_normal, max_finite) = if bits == 32 {
+        (2f64.powi(-24), f32::MIN_POSITIVE as f64, f32::MAX as f64)
     } else {
-        (2f64.powi(-53), f64::MIN_POSITIVE)
+        (2f64.powi(-53), f64::MIN_POSITIVE, f64::MAX)
     };
+    let overflow_limit = max_finite * (1.0 - u);
     let edges = float_edges(bits);
     let push = |report: &mut Report,
                 name: &'static str,
                 shown: Vec<String>,
                 exact: f64,
                 got: Option<Value>| {
-        if !exact.is_finite() || exact.abs() < min_normal {
+        if !exact.is_finite() || exact.abs() < min_normal || exact.abs() > overflow_limit {
             return;
         }
         let g = got.as_ref().and_then(|v| v.as_float());

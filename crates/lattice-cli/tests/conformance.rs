@@ -42,7 +42,8 @@ fn json_has_the_contract_fields() {
 #[test]
 fn fast_mode_is_never_green() {
     let o = lat(&["conformance", "--op-matrix", "all", "--fp-mode", "fast"]);
-    assert_eq!(o.status.code(), Some(3));
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(3), "{out}");
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("γ-bound"), "{err}");
 }
