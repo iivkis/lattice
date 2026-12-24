@@ -1976,25 +1976,64 @@ impl<'a> Lowerer<'a> {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
                 let (ao, bo) = (self.materialise(&a), self.materialise(&b));
-                // Division by zero is statically excluded (§5).
-                let divisor = LinExpr::var(format!("#v{}", bo));
-                let g = self.make_goal(
-                    divisor.neg().add(&LinExpr::constant(-1)),
-                    &[],
-                    "division by a non-zero divisor".to_string(),
-                );
-                let site_idx = self.regions[self.cur].instrs.len();
-                let conn = self.regions[self.cur].id;
-                self.obligation(
-                    ObligationKind::DivZero,
-                    g,
-                    span,
-                    "lia",
-                    Some(CertSite {
-                        region: conn,
-                        instr: site_idx,
-                    }),
-                );
+                // Division by zero is statically excluded (§5). Three cases, and
+                // they must be told apart: a literal divisor is decided here, an
+                // unsigned divisor has a meaningful goal (`d >= 1`), and a signed
+                // divisor needs `d != 0`, which no single linear inequality
+                // expresses — that one is rejected rather than approximated.
+                let divisor_ty = type_key(&b.ty);
+                let float_div = is_float(&a.ty) || is_float(&b.ty);
+                match &b.op {
+                    // `x / 2`: the divisor is known, so no obligation exists.
+                    Operand::Lit(LitVal::Int(k)) if *k != 0 => {}
+                    // `x / 0`: statically false, proved by an unsatisfiable goal.
+                    Operand::Lit(LitVal::Int(_)) => {
+                        // The goal is `expr <= 0`; `1 <= 0` is false, so this
+                        // obligation can never be discharged (and says why).
+                        let g = self.make_goal(
+                            LinExpr::constant(1),
+                            &[],
+                            "division by a non-zero divisor".to_string(),
+                        );
+                        self.obligation(ObligationKind::DivZero, g, span, "lia", None);
+                    }
+                    // IEEE division by zero is a well-defined value, not a trap.
+                    Operand::Lit(LitVal::Float(_)) => {}
+                    _ if float_div => {}
+                    _ if divisor_ty.starts_with('u') || divisor_ty.starts_with("usize") => {
+                        // Unsigned: non-zero is exactly `d >= 1`.
+                        let divisor = LinExpr::var(format!("#v{}", bo));
+                        let g = self.make_goal(
+                            LinExpr::constant(1).add(&divisor.neg()),
+                            &[LinExpr::var(format!("#v{}", bo)).neg()],
+                            "division by a non-zero divisor".to_string(),
+                        );
+                        let site_idx = self.regions[self.cur].instrs.len();
+                        let conn = self.regions[self.cur].id;
+                        self.obligation(
+                            ObligationKind::DivZero,
+                            g,
+                            span,
+                            "lia",
+                            Some(CertSite {
+                                region: conn,
+                                instr: site_idx,
+                            }),
+                        );
+                    }
+                    _ => {
+                        // Signed (or unknown) divisor: `d != 0` is not a linear
+                        // inequality, so the program is rejected with a goal that
+                        // says so instead of a goal that means something else.
+                        let g = self.make_goal(
+                            LinExpr::constant(1),
+                            &[],
+                            "signed division needs a sign guard: `divisor != 0` is not linear"
+                                .to_string(),
+                        );
+                        self.obligation(ObligationKind::DivZero, g, span, "lia", None);
+                    }
+                }
                 let v = if is_float(&a.ty) {
                     self.emit(
                         Op::FArith {

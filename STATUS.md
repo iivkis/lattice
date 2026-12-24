@@ -21,19 +21,20 @@
 | Исполнение | `lattice-lir`, `lattice-runtime`, `lattice-exec`, `lattice-vm` | стирание §11.1, `.latr` v3, исполнители/таймеры/каналы, PCC `.latb` + интерпретатор |
 | Бэкенды и анализ | `lattice-llvm`, `lattice-chor`, `lattice-diff` | LIR → LLVM IR §11.2; EPP и законы §9; VJP + Revolve §10 |
 | Инструменты | `lattice-tool`, `lattice-cli` | контракт §13 (JSON, CEGSS, mask/stats/view/doc/format, `audit-repo`); бинарь `lat` §15.2 |
+| Библиотека | `stdlib/core` (§12.1) | `Option`, `Result`, `Either`, `Ordering`, фундаментальные трейты, чистые числовые функции; `std`/`stdx` — нет |
 
 ## Как проверить
 
 ```bash
 cargo fmt --all -- --check          # форматирование
 cargo build --workspace --all-targets   # 0 предупреждений
-cargo test --workspace              # 394 теста, 0 падений
+cargo test --workspace              # 402 теста, 0 падений
 cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок, 0 падений
 ```
 
 Снимок на момент написания:
 
-- **394 теста** в рабочем пространстве, 0 предупреждений сборки;
+- **402 теста** в рабочем пространстве, 0 предупреждений сборки;
 - `lat audit-repo`: **9 проверок, 0 падений**;
 - LoC (§12.6, без тестов): `lattice-core` 2708 / 4000, `lattice-runtime` 471 /
   1200, `lattice-exec` 654 / 3000; всего по `crates/*/src` — около 28 000;
@@ -54,7 +55,8 @@ cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок
 | 4 | `lattice-lir`, `lattice-runtime`, `lattice-exec`, `lattice-vm` | готово |
 | 5 | `lattice-llvm`, `lattice-chor`, `lattice-diff` | готово |
 | 6 | `lattice-tool`, `lattice-cli` (`lat`) | готово |
-| 6 | `stdlib/` (§12), приёмочные сьюты §16 | **не сделано** → D-01, D-02 |
+| 6 | `stdlib/core` (§12.1) — типы, трейты, чистые алгоритмы | частично: 4 файла, проверяются тестом `--test stdlib`; `std`/`stdx` нет → D-01 |
+| 6 | приёмочные сьюты §16 (32) | **не сделано** → D-02 |
 | 7 | `STATUS.md`, `DEVIATIONS.md`, трассируемость заявок | готово (этот файл) |
 
 ## Заявки (§Appendix C) — честный статус
@@ -106,8 +108,8 @@ cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок
 
 ## Чего в этом репозитории нет
 
-Коротко (подробно — `DEVIATIONS.md`): нет `stdlib/` §12 и приёмочных сьютов
-§16; `lat` не знает `init`/`verify-bundle`/`conformance`/`replay`/`hash`/`mcp`/
+Коротко (подробно — `DEVIATIONS.md`): нет слоёв `std`/`stdx` §12 и приёмочных
+сьютов §16; `lat` не знает `init`/`verify-bundle`/`conformance`/`replay`/`hash`/`mcp`/
 `lsp`; `--target lbc` не эмитится; нативные цели требуют clang, которого в
 этой среде нет; FFI-биндинги не загружаются; хореография не генерирует Core;
 тензорный путь AD узкий. Ни одна из этих дыр не выдаётся за работающую

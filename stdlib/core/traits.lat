@@ -1,0 +1,70 @@
+//! `core::traits` — the fundamental traits and derived predicates (SPEC §12.1).
+//!
+//! Marker traits in LATTICE are not implementations a type can claim by writing
+//! `impl Copy for T`: they are *derived* from the type's structure (§4.1). The
+//! declarations here name the predicates the compiler derives; writing an
+//! `impl` for one is `E1004` (derived-predicate impl).
+
+/// Implicit duplication is allowed (the type is bitwise and has no linear part).
+pub trait Copy {}
+
+/// Copyable across a thread boundary (§4.1).
+pub trait Send {}
+
+/// Sharable across a thread boundary (§4.1).
+pub trait Sync {}
+
+/// May appear in a public ABI position (§4.1).
+pub trait Public {}
+
+/// Has a C-compatible representation and layout (§7.2).
+pub trait CAbi {}
+
+/// May be used as a differentiation target (§10).
+pub trait Diff {}
+
+/// May be wiped with a single `zeroize` (§11.1).
+pub trait Zeroize {}
+
+/// Explicit duplication.
+pub trait Clone {
+    /// A duplicate of `self`.
+    fn clone(&self) -> Self eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+/// A value that owns a resource and gives it back.
+pub trait Free {
+    /// Release the resource held by `self`.
+    fn free(self: own Self) eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+/// A value with a canonical empty form.
+pub trait Default {
+    /// The canonical empty value.
+    fn default() -> Self eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+/// Observational equality.
+pub trait Eq {
+    /// Whether `self` and `other` are the same value.
+    fn eq(&self, other: &Self) -> bool eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+/// A total order.
+pub trait Ord {
+    /// Compare `self` with `other`.
+    fn cmp(&self, other: &Self) -> Ordering
+        eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+/// Conversion from a value.
+pub trait From[T] {
+    /// Convert `v`.
+    fn from(v: T) -> Self eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+/// Conversion into a value.
+pub trait Into[T] {
+    /// Convert `self`.
+    fn into(self: own Self) -> T eff() cost(time <= 1, work <= 1, mem = 0);
+}

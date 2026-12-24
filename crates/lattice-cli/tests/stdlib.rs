@@ -1,0 +1,121 @@
+//! The library layers must keep checking (SPEC §12).
+//!
+//! These tests run the binary over `stdlib/` the same way a user would: a
+//! library file that stops parsing, expanding or proving is a failure here,
+//! not a note in a document.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn workspace() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn library_files(layer: &str) -> Vec<PathBuf> {
+    let dir = workspace().join("stdlib").join(layer);
+    let mut out: Vec<PathBuf> = std::fs::read_dir(&dir)
+        .unwrap_or_else(|e| panic!("stdlib/{layer}: {e}"))
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x == "lat").unwrap_or(false))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn every_core_file_checks() {
+    let files = library_files("core");
+    assert!(
+        files.len() >= 4,
+        "expected the core layer, found {}",
+        files.len()
+    );
+    for f in files {
+        let o = lat(&["check", f.to_str().unwrap()]);
+        assert_eq!(o.status.code(), Some(0), "{}:\n{}", f.display(), stdout(&o));
+    }
+}
+
+#[test]
+fn the_core_layer_is_documented() {
+    // §13: every public item is discoverable. `lat doc` is the human face of
+    // that; the JSON face is `check --json` plus the module sources.
+    let option = workspace().join("stdlib/core/option.lat");
+    let o = lat(&["doc", option.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let md = stdout(&o);
+    assert!(
+        md.contains("`enum Option`") || md.contains("`type Option`") || md.contains("Option"),
+        "{md}"
+    );
+    assert!(md.contains("A value that may be absent."), "{md}");
+}
+
+#[test]
+fn the_library_has_no_warnings_from_the_verifier() {
+    // A library item must be a policy root: a public declaration that the
+    // quality gates would reject as dead code is not publishable.
+    for f in library_files("core") {
+        let o = lat(&["check", f.to_str().unwrap(), "--json"]);
+        assert_eq!(stdout(&o).trim(), "[]", "{}", f.display());
+    }
+}
+
+#[test]
+fn a_zero_divisor_is_rejected_and_a_literal_one_is_free() {
+    let dir = std::env::temp_dir().join(format!("lat-stdlib-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ok = dir.join("ok.lat");
+    std::fs::write(
+        &ok,
+        "pub fn half(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x / 2 }\n",
+    )
+    .unwrap();
+    assert_eq!(lat(&["check", ok.to_str().unwrap()]).status.code(), Some(0));
+
+    let zero = dir.join("zero.lat");
+    std::fs::write(
+        &zero,
+        "pub fn boom(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x / 0 }\n",
+    )
+    .unwrap();
+    let o = lat(&["check", zero.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("E4002") || stdout(&o).contains("E2002"),
+        "{}",
+        stdout(&o)
+    );
+
+    // A runtime divisor is an obligation with a *non-zero* goal, and the
+    // counterexample names the violating value instead of an anonymous one.
+    let var = dir.join("var.lat");
+    std::fs::write(
+        &var,
+        "pub fn ratio(x: u64, d: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { x / d }\n",
+    )
+    .unwrap();
+    let o = lat(&["check", var.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1));
+    let out = stdout(&o);
+    assert!(out.contains("non-zero divisor"), "{out}");
+    assert!(
+        out.contains("d=0"),
+        "the counterexample names the divisor: {out}"
+    );
+}

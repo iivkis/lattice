@@ -1,0 +1,23 @@
+//! `core::result` — success or a typed failure (SPEC §12.1).
+//!
+//! `Result` is the only failure channel in safe code: there is no exception
+//! mechanism, and `?` (§3.3) is sugar over the `match` below.
+
+/// Either a success value or an error.
+pub enum Result[T, E] {
+    Ok(T),
+    Err(E),
+}
+
+/// Either of two values, with no failure meaning attached.
+pub enum Either[L, R] {
+    Left(L),
+    Right(R),
+}
+
+/// The comparison result of `Ord::cmp` (§12.1: `Less`, `Equal`, `Greater`).
+pub enum Ordering {
+    Less,
+    Equal,
+    Greater,
+}

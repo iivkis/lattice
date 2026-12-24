@@ -950,10 +950,12 @@ pub const SCALARS: &[&str] = &[
     "u16",
     "u32",
     "u64",
+    "usize",
     "i8",
     "i16",
     "i32",
     "i64",
+    "isize",
     "f16",
     "bf16",
     "f32",
@@ -1535,6 +1537,32 @@ mod tests {
             g = g.assume(e, o);
         }
         g
+    }
+
+    fn scalar_type(name: &str) -> lattice_ast::surface::Type {
+        use lattice_ast::surface::{Ident, Path, Type, TypeKind};
+        Type {
+            kind: TypeKind::Path {
+                path: Path::single(Ident::new(name, lattice_ast::Span::dummy())),
+                args: Vec::new(),
+            },
+            span: lattice_ast::Span::dummy(),
+        }
+    }
+
+    #[test]
+    fn every_primitive_is_copy_including_usize_and_isize() {
+        // A missing scalar is not a cosmetic gap: an integer that is not `Copy`
+        // is *linear*, so `lo + (hi - lo) / 2` would be a double consume.
+        for name in [
+            "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool", "char",
+        ] {
+            let ty = scalar_type(name);
+            assert!(
+                derive_predicate(&TypeDefEnv::default(), &ty, "Copy").is_some(),
+                "`{name}` must derive Copy"
+            );
+        }
     }
 
     #[test]
