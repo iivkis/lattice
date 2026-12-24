@@ -1,0 +1,8 @@
+// A single-region function: the shape the §11.2 backend emits valid IR for
+// today. `scripts/native-check.sh` uses it to test the host toolchain, and the
+// container image uses it as the LLVM smoke test.
+pub fn add(a: u64, b: u64) -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  a + b
+}

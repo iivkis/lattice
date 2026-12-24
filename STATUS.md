@@ -28,13 +28,22 @@
 ```bash
 cargo fmt --all -- --check          # форматирование
 cargo build --workspace --all-targets   # 0 предупреждений
-cargo test --workspace              # 423 теста, 0 падений
+cargo test --workspace              # 425 тестов, 0 падений
 cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок, 0 падений
+scripts/native-check.sh             # что умеет тулчейн хоста (IR, clang, VM ≡ LLVM)
+scripts/test-in-container.sh        # то же самое, но в образе (podman/docker)
 ```
+
+Нативные цели (§11.2) требуют `clang`/`ar`; их отсутствие — `E5005/BACKEND`, а не
+тихий откат на VM. Тулчейн воспроизводим: `Containerfile` ставит
+`clang`/`lld`/`llvm`, стадия `test` прогоняет весь набор при сборке образа, а
+`scripts/native-check.sh` печатает по строке на каждую возможность. В среде без
+пакетного менеджера `pip install --user ziglang` даёт clang-драйвер (`zig cc`),
+и проверки проходят через него.
 
 Снимок на момент написания:
 
-- **423 теста** в рабочем пространстве, 0 предупреждений сборки;
+- **425 тестов** в рабочем пространстве, 0 предупреждений сборки;
 - `lat audit-repo`: **9 проверок, 0 падений**;
 - LoC (§12.6, без тестов): `lattice-core` 2737 / 4000, `lattice-runtime` 471 /
   1200, `lattice-exec` 654 / 3000; всего по `crates/*/src` — около 28 700;

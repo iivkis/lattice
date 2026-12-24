@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# What the *host toolchain* can and cannot do for this repository.
+#
+# The Rust workspace needs nothing but cargo. The native backends (§11.2) need a
+# C/LLVM compiler, and the differential VM=LLVM check (D-11) needs to be able to
+# run the result. This script states both, per compiler, instead of assuming.
+#
+#   scripts/native-check.sh            # report and exit 0 if nothing claimed failed
+#   LAT=target/debug/lat scripts/native-check.sh
+set -uo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+LAT=${LAT:-$root/target/debug/lat}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+fail=0
+say() { printf '%-28s %s\n' "$1" "$2"; }
+
+if [ ! -x "$LAT" ]; then
+    say "lat" "MISSING — build it first: cargo build -p lattice-cli"
+    exit 2
+fi
+
+# A *clang* driver is what compiles LLVM IR; `zig cc` is one too, which is how a
+# machine without a package manager can still get there. Plain gcc is not: it
+# treats a `.ll` file as a linker input, ignores it, and exits 0 — so it is
+# reported as absent rather than mistaken for a working path.
+CC=""
+for c in clang "zig cc"; do
+    if command -v ${c%% *} >/dev/null 2>&1; then CC=$c; break; fi
+done
+say "IR compiler" "${CC:-MISSING (clang or zig cc needed for native targets)}"
+llvm_as="${LLVM_AS:-$(command -v llvm-as || true)}"
+say "llvm-as" "${llvm_as:-MISSING (optional: text IR is verified in-process)}"
+
+# 1. A single region: IR must be emitted and structural verification must pass.
+if "$LAT" build "$root/scripts/smoke.lat" --target llvm-ir -o "$tmp/smoke.ll" >/dev/null 2>&1; then
+    say "emit IR (single region)" "ok"
+    if [ -n "$CC" ]; then
+        if $CC -Wno-override-module -c "$tmp/smoke.ll" -o "$tmp/smoke.o" >"$tmp/cc.log" 2>&1 \
+            && [ -s "$tmp/smoke.o" ]; then
+            say "compile IR ($CC)" "ok"
+        else
+            say "compile IR ($CC)" "FAILED — see $tmp/cc.log"
+            fail=1
+        fi
+    else
+        say "compile IR" "skipped (no compiler)"
+    fi
+else
+    say "emit IR (single region)" "FAILED"
+    fail=1
+fi
+
+# 2. A branch: emitted IR is structurally invalid today (undefined block value).
+#    That is a known backend gap (D-15), so it is reported, not counted as a
+#    regression — but the day it starts working this line says so.
+if "$LAT" build "$root/scripts/branchy.lat" --target llvm-ir -o "$tmp/branchy.ll" >"$tmp/br.log" 2>&1; then
+    say "emit IR (two regions)" "ok — D-15 appears fixed, update DEVIATIONS.md"
+else
+    say "emit IR (two regions)" "rejected (known gap, D-15)"
+fi
+
+# 3. Native executable: this needs `clang` on PATH by name, because the backend
+#    probes for it (§11.2 toolchain detection). Rejects are reported, not hidden.
+if command -v clang >/dev/null 2>&1; then
+    if "$LAT" build "$root/scripts/smoke.lat" --target llvm -o "$tmp/exe" >"$tmp/exe.log" 2>&1 \
+        && "$tmp/exe"; then
+        say "native exe (clang)" "ok — built and exits 0"
+    else
+        say "native exe (clang)" "FAILED — see $tmp/exe.log"
+        fail=1
+    fi
+else
+    say "native exe (clang)" "skipped (clang not on PATH)"
+fi
+
+# 4. VM ≡ LLVM for a single-region function (§11.4, D-11): compile the emitted
+#    code, call it from C, and compare against the VM's own answer. This is a
+#    slice of the conformance claim, not the claim.
+vm=$("$LAT" run "$root/scripts/smoke.lat" --entry add --arg 3 --arg 4 2>/dev/null)
+if [ -n "$CC" ] && "$LAT" build "$root/scripts/smoke.lat" --target c-lib -o "$tmp/libsmoke.a" >/dev/null 2>&1; then
+    cat > "$tmp/harness.c" <<'C'
+#include <stdio.h>
+extern long lat_add(long, long);
+int main(void) { printf("%ld\n", lat_add(3, 4)); return 0; }
+C
+    if $CC -O1 "$tmp/harness.c" "$tmp/libsmoke.a" -o "$tmp/harness" >"$tmp/h.log" 2>&1 \
+        && [ "$("$tmp/harness")" = "$vm" ]; then
+        say "vm == llvm ($CC)" "ok ($vm)"
+    else
+        say "vm == llvm ($CC)" "MISMATCH or failed — vm=$vm, see $tmp/h.log"
+        fail=1
+    fi
+else
+    say "vm == llvm" "skipped (needs an IR compiler and c-lib support)"
+fi
+
+# 5. The VM is the executor that works: prove it once per run.
+if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
+    say "vm run pow10(3)" "ok (1000)"
+else
+    say "vm run pow10(3)" "FAILED"
+    fail=1
+fi
+
+exit "$fail"
