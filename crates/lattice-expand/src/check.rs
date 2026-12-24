@@ -268,6 +268,7 @@ fn lower_one(decl: &FnDecl, module: &[String], types: &TypeTable, out: &mut Lowe
     };
     let mut lowerer = lower::Lowerer::new(types, module.to_vec(), decl.name.name.clone());
     let f = lowerer.lower_fn(decl, kind);
+    out.move_certs.push(lowerer.move_cert());
     if let Some(f) = f {
         out.funcs.push(f);
     }
