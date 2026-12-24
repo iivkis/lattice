@@ -287,8 +287,18 @@ jobs:
           exit 0
 
       # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
+      # Runs every test (no fail-fast) and turns the failing ones into
+      # annotations: the step log is not always downloadable, and the
+      # annotations are what a failed run shows first.
       - name: test
-        run: cargo test --workspace --all-targets
+        run: |
+          set +e
+          cargo test --workspace --all-targets --no-fail-fast > "$RUNNER_TEMP/test.log" 2>&1
+          rc=$?
+          grep -E '^(test .* FAILED$|error(\[|:)|failures:$|.*panicked at|  left:|  right:)' "$RUNNER_TEMP/test.log" \
+            | head -30 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+          grep -E '^test result' "$RUNNER_TEMP/test.log" | awk '{p+=$4; f+=$6} END {print "passed", p, "failed", f}'
+          exit $rc
 
       # The repository's own contract check: LoC budgets (§6.1/§12.6), no
       # `unsafe`, no relaxation flags, the §15 diagnostics taxonomy, the §14
