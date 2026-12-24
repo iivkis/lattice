@@ -30,9 +30,15 @@ cargo fmt --all -- --check          # форматирование
 cargo build --workspace --all-targets   # 0 предупреждений
 cargo test --workspace              # 425 тестов, 0 падений
 cargo run -p lattice-cli --bin lat -- audit-repo --root .   # 9 проверок, 0 падений
+.github/workflows/ci.yml           # то же самое на раннере GitHub: fmt, test, audit-repo, бэкенды
 scripts/native-check.sh             # что умеет тулчейн хоста (IR, clang, VM ≡ LLVM)
 scripts/test-in-container.sh        # то же самое, но в образе (podman/docker)
 ```
+
+Гейт — CI (`.github/workflows/ci.yml`): один job, ~35–45 с, без тулчейн-экшена
+и без кеша `target/` (для проекта без зависимостей они дороже, чем экономят;
+измерения — в `REVIEW.md`, этап 12). На раннере есть настоящий `clang`, поэтому
+нативные проверки там выполняются без локальных обходных путей.
 
 Нативные цели (§11.2) требуют `clang`/`ar`; их отсутствие — `E5005/BACKEND`, а не
 тихий откат на VM. Тулчейн воспроизводим: `Containerfile` ставит

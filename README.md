@@ -33,6 +33,28 @@ Exit codes: `0` clean, `1` the program was rejected (or a test failed), `2` the
 command line itself was wrong. There are no relaxation flags: the profile is
 manifest-declared (§15.2), never a command-line mood.
 
+## CI
+
+The gate is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job on
+GitHub's runner, `fmt --check` → `cargo test --workspace --all-targets` →
+`lat audit-repo` → `scripts/native-check.sh`. It takes ~35–45 s and it is the
+thing that decides whether a change is good, because the runner has the real
+`clang` that the native targets need — no local workaround involved.
+
+What made it fast, measured rather than assumed:
+
+| Choice | Effect |
+|---|---|
+| one job, no matrix | the 14 dependency-free crates compile once; a matrix would pay setup per job |
+| no toolchain action | the runner already has current stable Rust; installing another cost 12 s of a 58 s job |
+| no `target/` cache | cargo freshness is mtime-based and a fresh checkout is newer than anything restored — the cache stored 936 bytes, i.e. nothing |
+| `CARGO_PROFILE_*_DEBUG=0` | build 21 s → 13 s, `target/` 508 MB → 96 MB (benchmarked on the runner itself) |
+| `concurrency: cancel-in-progress` | a superseded push's run dies instead of queueing |
+| `CARGO_NET_OFFLINE=true` | "no external crates" is a gate, not a sentence |
+
+Recommended (needs a repository admin, so not done here): make the `ci` job a
+required status check on `main`.
+
 ## Container
 
 The workspace needs only cargo, but the native targets (§11.2) need clang and
