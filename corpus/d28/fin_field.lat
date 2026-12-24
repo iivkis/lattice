@@ -1,0 +1,13 @@
+// D-28 case 5: a `Fin` in a struct field. The field is a scalar, and using it
+// as an index must not erase it.
+pub struct Slot {
+  base: &Arr[u64, 4],
+  at: Fin[4],
+}
+
+pub fn get(s: Slot) -> u64
+  requires s.at < 4
+  eff() cost(work <= 4)
+{
+  s.base[s.at]
+}

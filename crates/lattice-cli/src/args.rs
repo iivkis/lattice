@@ -41,6 +41,7 @@ const BOOL_FLAGS: &[&str] = &[
     "ssmf",
     "human",
     "skel",
+    "lir",
     "stats",
     "check",
     "write",
@@ -125,7 +126,7 @@ impl Args {
             "build" => &["target", "triple", "fp-mode", "freestanding", "o", "quiet"],
             "run" => &["entry", "caps", "arg", "deterministic"],
             "test" => &["suite"],
-            "view" => &["ssmf", "human", "skel"],
+            "view" => &["ssmf", "human", "skel", "lir"],
             "stats" => &["json", "first"],
             "mask" => &["stats", "json", "first"],
             "doc" => &["o", "json", "first"],
@@ -166,7 +167,7 @@ USAGE
   lat run   <file.lat|lat.toml> [--entry NAME] [--caps csv] [--deterministic]
                      [--arg VALUE]...
   lat test  <file.lat|lat.toml> [--suite <1..32|all>]
-  lat view  <file.lat> [--ssmf|--human|--skel]
+  lat view  <file.lat> [--ssmf|--human|--skel|--lir]
   lat stats <file.lat> [--json] [--first]
   lat mask  <file.lat|surface> [--stats|--json] [--first]
   lat doc   <file.lat> [-o <dir>] [--json]

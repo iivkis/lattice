@@ -534,6 +534,30 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
     }
+    if args.flag("lir") {
+        // The middle layer, made observable: Core → LIR is where ghost erasure
+        // can drop a value the backend still needs (D-28). `view --ssmf` shows
+        // Core, `build` shows LLVM; without this there was no way to see the
+        // layer in between except `LAT_DUMP_ERASE` on stderr.
+        let (lir, _report) = erase_program(&a.core, &EraseOptions::default());
+        for f in &lir.functions {
+            let ps = f
+                .params
+                .iter()
+                .map(|(n, t)| format!("%{n}: {}", lir_text(t)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rs = f.rets.iter().map(lir_text).collect::<Vec<_>>().join(", ");
+            println!(
+                "fn {}({}) -> {}  [{} regions]",
+                f.name,
+                ps,
+                if rs.is_empty() { "()".to_string() } else { rs },
+                f.regions.len()
+            );
+        }
+        return Ok(OK);
+    }
     if args.flag("ssmf") || args.flag("skel") {
         print!("{}", ssmf_view(&a.core));
         return Ok(OK);
@@ -558,6 +582,24 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
         );
     }
     Ok(OK)
+}
+
+/// One LIR type, spelled for a reader (`view --lir`).
+fn lir_text(t: &lattice_lir::lir::LirTy) -> String {
+    use lattice_lir::lir::LirTy;
+    match t {
+        LirTy::Unit => "()".into(),
+        LirTy::Bool => "bool".into(),
+        LirTy::Int { bits, signed } => format!("{}{bits}", if *signed { "i" } else { "u" }),
+        LirTy::Float { bits } => format!("f{bits}"),
+        LirTy::Ptr { to, mutable } => {
+            format!("&{}{}", if *mutable { "mut " } else { "" }, lir_text(to))
+        }
+        LirTy::Arr { elem, len } => format!("[{}; {len}]", lir_text(elem)),
+        LirTy::Struct { name, .. } => name.clone(),
+        LirTy::Fn { sig } => format!("fn#{sig}"),
+        other => format!("{other:?}"),
+    }
 }
 
 fn type_text(t: &lattice_ast::surface::Type) -> String {

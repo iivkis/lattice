@@ -1,0 +1,8 @@
+// D-28 case 3: a const generic used only inside a type. It is not a value
+// parameter at all.
+pub fn first[const n: u64](a: &Arr[u64, n]) -> u64
+  requires n > 0
+  eff() cost(work <= 4)
+{
+  a[0]
+}

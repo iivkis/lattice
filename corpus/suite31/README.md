@@ -54,6 +54,13 @@ changes in the same commit.
 
 ## What the suite does not claim
 
+- **Cross-*cfg* is measured; cross-*codegen* is not.** `--triple` selects the
+  facts `#[cfg]` evaluates against, and that is tested on both sides. Nobody
+  checks that `lat build --triple aarch64-apple-darwin` emits code for that
+  target — the triple reaches the LLVM target string, and no test compares the
+  output across targets. Writing "cross-target" without that qualifier would
+  claim the second half too.
+
 - Only the three named §3.1 decision points are exercised. The claim "LL(1)
   everywhere else" is a statement about the grammar, and its conformance would
   need a generated conflict table (`lat mcp --mask --stats`, absent — D-24).

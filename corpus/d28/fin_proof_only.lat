@@ -1,0 +1,8 @@
+// D-28 case 2: `Fin` used only in a proof. Nothing observes it at runtime, so
+// it erases and must not appear as a parameter of the emitted function.
+pub fn head(a: &Arr[u64, 2], i: Fin[2]) -> u64
+  requires i < 2
+  eff() cost(work <= 4)
+{
+  a[0]
+}
