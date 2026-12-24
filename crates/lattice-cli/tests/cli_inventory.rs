@@ -175,8 +175,6 @@ fn the_categories_are_a_partition() {
 /// program" (exit 1) and from "bad arguments" (exit 2).
 #[test]
 fn absent_commands_are_unavailable() {
-    let p = file("absent.lat", PROGRAM);
-    let p = p.to_str().unwrap();
     for line in [vec!["conformance", "--op-matrix", "all"], vec!["lsp"]] {
         let o = lat(&line);
         assert_eq!(o.status.code(), Some(3), "{line:?} is not absent: {o:?}");

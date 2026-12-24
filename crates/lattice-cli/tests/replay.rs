@@ -7,7 +7,7 @@
 //! (refused). Divergence on equal lengths is covered by the library tests in
 //! `lattice-runtime::verify` and the VM test `capability_checks_are_recorded_in_order`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
@@ -18,7 +18,7 @@ fn dir(test: &str) -> PathBuf {
     d
 }
 
-fn write(dir: &PathBuf, name: &str, text: &str) -> PathBuf {
+fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
     let p = dir.join(name);
     std::fs::write(&p, text).unwrap();
     p
@@ -28,7 +28,7 @@ fn program(test: &str) -> PathBuf {
     write(&dir(test), "p.lat", "pub fn main() -> u64 {\n    1\n}\n")
 }
 
-fn replay(lat: &PathBuf, latr: Option<&PathBuf>) -> Output {
+fn replay(lat: &Path, latr: Option<&Path>) -> Output {
     let mut cmd = Command::new(BIN);
     cmd.arg("replay").arg(lat);
     if let Some(t) = latr {
