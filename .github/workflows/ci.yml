@@ -75,12 +75,13 @@ jobs:
         run: |
           set +e
           set -o pipefail
-          cargo clippy --workspace --all-targets --message-format=short -- -D warnings 2>&1 \
-            | tee /tmp/clippy.txt \
-            | sed -E 's#^([^:]+):([0-9]+):([0-9]+): (error|warning)(\[[A-Z0-9]+\])?: (.*)$#::error file=\1,line=\2,col=\3::\6#'
+          cargo clippy --workspace --all-targets --color never --message-format=short -- -D warnings 2>&1 \
+            | tee /tmp/clippy.txt
           status=$?
-          # Raw lines too, so the output is visible even when a line has no location.
-          head -n 80 /tmp/clippy.txt | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+          # Findings as annotations (readable through the check-run API).
+          grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' /tmp/clippy.txt | head -n 200 \
+            | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
+          grep -E '(generated|could not compile|previous error)' /tmp/clippy.txt | while IFS= read -r line; do echo "::error::${line//%/%25}"; done
           exit $status
 
       # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
