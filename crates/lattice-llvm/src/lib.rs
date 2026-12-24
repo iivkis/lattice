@@ -18,7 +18,6 @@
 //!
 //! The crate is safe Rust: it writes text and, when a toolchain is present, runs
 //! it — it never generates code in-process.
-#![allow(clippy::result_large_err)] // Diagnostic is the crate-wide error type (§15); boxing it churns every signature
 #![forbid(unsafe_code)]
 
 pub mod driver;

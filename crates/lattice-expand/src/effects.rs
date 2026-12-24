@@ -288,7 +288,7 @@ pub fn check_fn_effects(
         imports_ceiling: imports_ceiling.cloned(),
     };
     check_effect(&cert).map_err(|e| {
-        let missing = declared.difference(&reachable);
+        let missing = declared.difference(reachable);
         Diagnostic::new(
             ErrorCode::Capability,
             span,

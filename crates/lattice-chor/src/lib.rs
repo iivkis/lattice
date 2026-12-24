@@ -6,7 +6,6 @@
 //! injects the `net` capability into the projection that talks to a peer. The
 //! laws are checked in the spec's diagnostic order: locality `E6001`, knowledge of
 //! choice `E6002`, escrow linearity `E6003`.
-#![allow(clippy::result_large_err)] // Diagnostic is the crate-wide error type (§15); boxing it churns every signature
 #![forbid(unsafe_code)]
 
 pub mod ast;

@@ -5,7 +5,6 @@
 //! `erase(core) == lir` claim, the certificate bundle and the capability mask.
 //! Execution itself is LIR interpretation over a 64-byte arena with strict IEEE-754
 //! semantics, driven by `lattice-exec` and traced through `lattice-runtime`.
-#![allow(clippy::result_large_err)] // Diagnostic is the crate-wide error type (§15); boxing it churns every signature
 #![forbid(unsafe_code)]
 
 pub mod container;

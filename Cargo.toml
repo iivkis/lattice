@@ -17,6 +17,10 @@ members = [
     "crates/lattice-cli",
 ]
 
+[workspace.lints.clippy]
+# `Diagnostic` is the crate-wide error type (§15); boxing it would churn every signature.
+result_large_err = "allow"
+
 [workspace.package]
 version = "3.0.1"
 edition = "2021"

@@ -359,10 +359,8 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
                 BinOp::Mul => {
                     if let Some(k) = a.as_constant() {
                         Some(b.scale(k))
-                    } else if let Some(k) = b.as_constant() {
-                        Some(a.scale(k))
                     } else {
-                        None
+                        b.as_constant().map(|k| a.scale(k))
                     }
                 }
                 BinOp::Div => {
@@ -1587,7 +1585,7 @@ impl<'a> Lowerer<'a> {
                 Ok(Typed::unit(*span))
             }
             Stmt::Assign { name, value, span } => {
-                if self.fixed.iter().any(|n| *n == name.name) {
+                if self.fixed.contains(&name.name) {
                     return Err(Diagnostic::new(
                         ErrorCode::Borrow,
                         *span,
@@ -3387,21 +3385,18 @@ impl<'a> Lowerer<'a> {
                 scalar_primitive(self.table.sigs.get(name)?)
             }
             ExprKind::Cast { ty, .. } => scalar_primitive(ty),
-            ExprKind::Binary { op, .. }
-                if matches!(
-                    op,
+            ExprKind::Binary {
+                op:
                     BinOp::Eq
-                        | BinOp::Ne
-                        | BinOp::Lt
-                        | BinOp::Le
-                        | BinOp::Gt
-                        | BinOp::Ge
-                        | BinOp::And
-                        | BinOp::Or
-                ) =>
-            {
-                Some("bool".to_string())
-            }
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::And
+                    | BinOp::Or,
+                ..
+            } => Some("bool".to_string()),
             ExprKind::Field { .. } => scalar_primitive(&t.ty),
             _ => None,
         }
@@ -3616,10 +3611,7 @@ impl<'a> Lowerer<'a> {
                     let t = self.lower_expr(e)?;
                     self.materialise(&t)
                 }
-                None => {
-                    let v = self.emit(Op::Len, vec![base], vec![]);
-                    v
-                }
+                None => self.emit(Op::Len, vec![base], vec![]),
             };
             self.emit(Op::SliceView, vec![base, idx_op, hi], vec![]);
             // Obligation: lo <= hi <= len.
@@ -3704,8 +3696,6 @@ impl<'a> Lowerer<'a> {
         // into its sibling (`if i == j { arr } else { … arr … }` used to report
         // `arr` as already consumed in the else arm).
         let saved_env = self.env.clone();
-        let then_val: Option<Typed>;
-        let else_val: Option<Typed>;
         // then-branch
         self.hyps = saved_hyps.clone();
         if let Some(cs) = constraints_of(cond, true) {
@@ -3727,7 +3717,7 @@ impl<'a> Lowerer<'a> {
         } else {
             None
         };
-        then_val = Some(t);
+        let then_val = Some(t);
         let then_env = self.env.clone();
         // else-branch
         self.env = saved_env.clone();
@@ -3752,7 +3742,7 @@ impl<'a> Lowerer<'a> {
         } else {
             None
         };
-        else_val = Some(e);
+        let else_val = Some(e);
         // join: a binding consumed in either arm is consumed after the join.
         self.env = merge_branch_envs(&saved_env, &then_env, &self.env);
         self.hyps = saved_hyps;
@@ -3999,6 +3989,8 @@ impl<'a> Lowerer<'a> {
             })
         }
     }
+
+    #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
 
     fn lower_for(
         &mut self,
@@ -4329,6 +4321,8 @@ impl<'a> Lowerer<'a> {
         };
         Ok(result)
     }
+
+    #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
 
     fn lower_while(
         &mut self,
@@ -4897,7 +4891,7 @@ impl<'a> Lowerer<'a> {
         for a in assigns {
             // Only slots are state; assigning a non-slot is a different bug that
             // the name/typing pass already reports.
-            if spec.slots.iter().any(|s| *s == a.name.name) {
+            if spec.slots.contains(&a.name.name) {
                 map.insert(a.name.name.clone(), subst(&a.value, &lets));
             }
         }
@@ -4910,6 +4904,7 @@ impl<'a> Lowerer<'a> {
     /// The obligations a loop owes *before* its first iteration: the invariant
     /// holds (under the entry condition, because an empty loop never reaches the
     /// body), and the measure is non-negative there.
+    #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
     fn loop_entry_obligations(
         &mut self,
         inv: Option<&Expr>,

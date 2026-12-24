@@ -96,10 +96,10 @@ impl TargetFacts {
 
 /// Evaluate a cfg expression. `Err` carries `E1005` with the unknown fact name.
 pub fn eval(expr: &CfgExpr, facts: &TargetFacts) -> Result<bool, Diagnostic> {
-    eval_at(expr, facts, Span::dummy())
+    eval_at(expr, facts)
 }
 
-pub fn eval_at(expr: &CfgExpr, facts: &TargetFacts, span: Span) -> Result<bool, Diagnostic> {
+pub fn eval_at(expr: &CfgExpr, facts: &TargetFacts) -> Result<bool, Diagnostic> {
     match expr {
         CfgExpr::Atom { fact, value } => {
             facts.lookup(&fact.name, value.as_deref()).ok_or_else(|| {
@@ -118,18 +118,18 @@ pub fn eval_at(expr: &CfgExpr, facts: &TargetFacts, span: Span) -> Result<bool, 
                 .with_subcode("CFG_UNKNOWN_FACT")
             })
         }
-        CfgExpr::Not(inner) => Ok(!eval_at(inner, facts, span)?),
+        CfgExpr::Not(inner) => Ok(!eval_at(inner, facts)?),
         CfgExpr::And(a, b) => {
-            if !eval_at(a, facts, span)? {
+            if !eval_at(a, facts)? {
                 return Ok(false);
             }
-            eval_at(b, facts, span)
+            eval_at(b, facts)
         }
         CfgExpr::Or(a, b) => {
-            if eval_at(a, facts, span)? {
+            if eval_at(a, facts)? {
                 return Ok(true);
             }
-            eval_at(b, facts, span)
+            eval_at(b, facts)
         }
     }
 }

@@ -86,9 +86,8 @@ jobs:
           cp /tmp/clippy.txt "$RUNNER_TEMP/clippy-findings.txt"
           exit $status
 
-      # GitHub keeps 10 annotations per level per step, and the blob-backed logs and
-      # artifacts are not always readable. Each of these steps prints a 30-line slice
-      # of the findings: 10 as errors, 10 as warnings, 10 as notices.
+      # Findings 1-30. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
       - name: clippy findings 1-30
         if: failure()
         env:
@@ -107,9 +106,8 @@ jobs:
           done < "$RUNNER_TEMP/slice.txt"
           exit 0
 
-      # GitHub keeps 10 annotations per level per step, and the blob-backed logs and
-      # artifacts are not always readable. Each of these steps prints a 30-line slice
-      # of the findings: 10 as errors, 10 as warnings, 10 as notices.
+      # Findings 31-60. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
       - name: clippy findings 31-60
         if: failure()
         env:
@@ -128,9 +126,8 @@ jobs:
           done < "$RUNNER_TEMP/slice.txt"
           exit 0
 
-      # GitHub keeps 10 annotations per level per step, and the blob-backed logs and
-      # artifacts are not always readable. Each of these steps prints a 30-line slice
-      # of the findings: 10 as errors, 10 as warnings, 10 as notices.
+      # Findings 61-90. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
       - name: clippy findings 61-90
         if: failure()
         env:
@@ -149,9 +146,8 @@ jobs:
           done < "$RUNNER_TEMP/slice.txt"
           exit 0
 
-      # GitHub keeps 10 annotations per level per step, and the blob-backed logs and
-      # artifacts are not always readable. Each of these steps prints a 30-line slice
-      # of the findings: 10 as errors, 10 as warnings, 10 as notices.
+      # Findings 91-120. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
       - name: clippy findings 91-120
         if: failure()
         env:
@@ -170,9 +166,8 @@ jobs:
           done < "$RUNNER_TEMP/slice.txt"
           exit 0
 
-      # GitHub keeps 10 annotations per level per step, and the blob-backed logs and
-      # artifacts are not always readable. Each of these steps prints a 30-line slice
-      # of the findings: 10 as errors, 10 as warnings, 10 as notices.
+      # Findings 121-150. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
       - name: clippy findings 121-150
         if: failure()
         env:
@@ -191,6 +186,105 @@ jobs:
           done < "$RUNNER_TEMP/slice.txt"
           exit 0
 
+      # Findings 151-180. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
+      - name: clippy findings 151-180
+        if: failure()
+        env:
+          FROM: "151"
+          TO: "180"
+        run: |
+          set +e
+          f="$RUNNER_TEMP/clippy-findings.txt"
+          grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' "$f" 2>/dev/null | sed -n "${FROM},${TO}p" > "$RUNNER_TEMP/slice.txt"
+          n=0
+          while IFS= read -r l; do
+            n=$((n+1))
+            if [ $n -le 10 ]; then echo "::error::${l//%/%25}"
+            elif [ $n -le 20 ]; then echo "::warning::${l//%/%25}"
+            else echo "::notice::${l//%/%25}"; fi
+          done < "$RUNNER_TEMP/slice.txt"
+          exit 0
+
+      # Findings 181-210. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
+      - name: clippy findings 181-210
+        if: failure()
+        env:
+          FROM: "181"
+          TO: "210"
+        run: |
+          set +e
+          f="$RUNNER_TEMP/clippy-findings.txt"
+          grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' "$f" 2>/dev/null | sed -n "${FROM},${TO}p" > "$RUNNER_TEMP/slice.txt"
+          n=0
+          while IFS= read -r l; do
+            n=$((n+1))
+            if [ $n -le 10 ]; then echo "::error::${l//%/%25}"
+            elif [ $n -le 20 ]; then echo "::warning::${l//%/%25}"
+            else echo "::notice::${l//%/%25}"; fi
+          done < "$RUNNER_TEMP/slice.txt"
+          exit 0
+
+      # Findings 211-240. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
+      - name: clippy findings 211-240
+        if: failure()
+        env:
+          FROM: "211"
+          TO: "240"
+        run: |
+          set +e
+          f="$RUNNER_TEMP/clippy-findings.txt"
+          grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' "$f" 2>/dev/null | sed -n "${FROM},${TO}p" > "$RUNNER_TEMP/slice.txt"
+          n=0
+          while IFS= read -r l; do
+            n=$((n+1))
+            if [ $n -le 10 ]; then echo "::error::${l//%/%25}"
+            elif [ $n -le 20 ]; then echo "::warning::${l//%/%25}"
+            else echo "::notice::${l//%/%25}"; fi
+          done < "$RUNNER_TEMP/slice.txt"
+          exit 0
+
+      # Findings 241-270. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
+      - name: clippy findings 241-270
+        if: failure()
+        env:
+          FROM: "241"
+          TO: "270"
+        run: |
+          set +e
+          f="$RUNNER_TEMP/clippy-findings.txt"
+          grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' "$f" 2>/dev/null | sed -n "${FROM},${TO}p" > "$RUNNER_TEMP/slice.txt"
+          n=0
+          while IFS= read -r l; do
+            n=$((n+1))
+            if [ $n -le 10 ]; then echo "::error::${l//%/%25}"
+            elif [ $n -le 20 ]; then echo "::warning::${l//%/%25}"
+            else echo "::notice::${l//%/%25}"; fi
+          done < "$RUNNER_TEMP/slice.txt"
+          exit 0
+
+      # Findings 271-300. GitHub keeps 10 annotations per level per step; each step
+      # prints a 30-line slice as 10 errors, 10 warnings and 10 notices.
+      - name: clippy findings 271-300
+        if: failure()
+        env:
+          FROM: "271"
+          TO: "300"
+        run: |
+          set +e
+          f="$RUNNER_TEMP/clippy-findings.txt"
+          grep -E '^[^ ]+:[0-9]+:[0-9]+: (error|warning)' "$f" 2>/dev/null | sed -n "${FROM},${TO}p" > "$RUNNER_TEMP/slice.txt"
+          n=0
+          while IFS= read -r l; do
+            n=$((n+1))
+            if [ $n -le 10 ]; then echo "::error::${l//%/%25}"
+            elif [ $n -le 20 ]; then echo "::warning::${l//%/%25}"
+            else echo "::notice::${l//%/%25}"; fi
+          done < "$RUNNER_TEMP/slice.txt"
+          exit 0
 
       # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
       - name: test

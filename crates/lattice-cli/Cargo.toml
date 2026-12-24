@@ -20,3 +20,6 @@ lattice-vm.workspace = true
 lattice-runtime.workspace = true
 lattice-exec.workspace = true
 lattice-tool.workspace = true
+
+[lints]
+workspace = true

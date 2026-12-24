@@ -159,11 +159,9 @@ fn bind_pattern(p: &Pattern, scope: &mut BTreeSet<String>) {
                 bind_pattern(p, scope);
             }
         }
-        Pattern::Path { args, .. } => {
-            if let Some(ps) = args {
-                for p in ps {
-                    bind_pattern(p, scope);
-                }
+        Pattern::Path { args: Some(ps), .. } => {
+            for p in ps {
+                bind_pattern(p, scope);
             }
         }
         Pattern::Struct { fields, .. } => {
