@@ -190,40 +190,26 @@ fn budget_steps_is_a_deterministic_step_budget() {
     );
 }
 
-/// `[runtime] executor`/`deterministic` reach `lat run`: reported by
-/// `run --json`, and `deterministic` implies the single-thread schedule (§12.6).
+/// `--json` is not part of `run` (§15.2). A flag a command would ignore is a
+/// usage error here, not a quiet no-op; the `[runtime]`/`[capabilities]`
+/// resolution is unit-tested directly on `settings::resolve_run`, so nothing
+/// depends on a non-normative flag.
 #[test]
-fn runtime_settings_reach_run() {
+fn run_rejects_a_flag_it_does_not_implement() {
     let dir = project(
-        "runtime",
-        Some("[package]\nname = \"r\"\n\n[runtime]\nexecutor = \"single\"\ndeterministic = true\n"),
+        "run-json",
+        None,
         "pub fn main() -> u64\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  3\n}\n",
     );
     let o = lat(&["run", dir.join("src/main.lat").to_str().unwrap(), "--json"]);
-    let text = stdout(&o);
-    assert!(text.contains("\"executor\":\"single\""), "{text}");
-    assert!(text.contains("\"deterministic\":true"), "{text}");
-
-    // A multi manifest plus `--deterministic` resolves to a single schedule.
-    let multi = project(
-        "runtime-flag",
-        Some("[package]\nname = \"r\"\n\n[runtime]\nexecutor = \"multi\"\ndeterministic = false\n"),
-        "pub fn main() -> u64\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  3\n}\n",
-    );
-    let o = lat(&[
-        "run",
-        multi.join("src/main.lat").to_str().unwrap(),
-        "--json",
-        "--deterministic",
-    ]);
-    let text = stdout(&o);
-    assert!(text.contains("\"executor\":\"single\""), "{text}");
-    assert!(text.contains("\"deterministic\":true"), "{text}");
+    let text = stderr(&o);
+    assert_eq!(o.status.code(), Some(2), "{text}");
+    assert!(text.contains("no flag `--json`"), "{text}");
 }
 
-/// `[capabilities] allowed` is the upper bound of the runtime grant (§4.4):
-/// `--caps` may narrow it and may not exceed it (`E8002`), and without `--caps`
-/// the manifest's allowance is what is granted.
+/// `[capabilities] allowed` is the upper bound of the runtime grant (§4.4), and
+/// the check happens **before** the program runs: with `--caps net` the run is
+/// rejected with `E8002` and prints no result, while `--caps sql` executes.
 #[test]
 fn capabilities_allowed_bounds_the_runtime_grant() {
     let manifest = "[package]\nname = \"c\"\n\n[capabilities]\nallowed = [\"sql\"]\n";
@@ -234,29 +220,33 @@ pub fn use_sql(cap: &Cap[sql], x: u64) -> u64
   x + 1
 }
 
-pub fn main() -> u64
+pub fn seven() -> u64
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
-  3
+  7
 }
 "#;
     let dir = project("caps", Some(manifest), program);
     let path = dir.join("src/main.lat");
     let path = path.to_str().unwrap();
 
-    let o = lat(&["run", path, "--caps", "net"]);
+    let o = lat(&["run", path, "--entry", "seven", "--caps", "net"]);
     let text = stdout(&o);
     assert_eq!(o.status.code(), Some(1), "{text}");
     assert!(text.contains("E8002"), "{text}");
     assert!(text.contains("`net`"), "{text}");
+    assert!(
+        !text.contains('7'),
+        "the program ran despite the capability denial:\n{text}"
+    );
 
-    let o = lat(&["run", path, "--caps", "sql", "--json"]);
+    let o = lat(&["run", path, "--entry", "seven", "--caps", "sql"]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
-    assert!(stdout(&o).contains("\"caps\":[\"sql\"]"));
+    assert_eq!(stdout(&o).trim(), "7", "the program did not run");
 
-    // No `--caps`: the grant is the manifest's allowance, not "everything".
-    let o = lat(&["run", path, "--json"]);
-    assert!(stdout(&o).contains("\"caps\":[\"sql\"]"), "{}", stdout(&o));
+    // No `--caps`: the grant is the manifest's allowance, so the same run works.
+    let o = lat(&["run", path, "--entry", "seven"]);
+    assert_eq!(stdout(&o).trim(), "7", "{}", stdout(&o));
 }
 
 /// A malformed manifest is a diagnostic about the manifest, at its line, with a

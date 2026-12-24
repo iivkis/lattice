@@ -110,6 +110,41 @@ impl Args {
             .and_then(|(_, v)| v.as_deref())
     }
 
+    /// Flags each command actually reads (§15.2). A flag that a command would
+    /// ignore is a usage error: an accepted-but-ignored `--json` on `run` is the
+    /// kind of quiet no-op that makes a CLI untrustworthy.
+    pub fn validate(&self) -> Result<(), String> {
+        // One entry per command, listing exactly the flags that command reads.
+        // A flag the code would ignore is a usage error: `--emit-header`,
+        // `--sign-key`, `--trusted-pubkey`, `--std-dir`, `--runtime-dir` and
+        // `--json` on `run` are §15.2 items the CLI does not implement, and
+        // silently accepting them would make "the command exists" look like
+        // conformance. See `STATUS.md` §15.2 for the inventory.
+        let allowed: &[&str] = match self.command.as_str() {
+            "check" => &["json", "first", "triple"],
+            "build" => &["target", "triple", "fp-mode", "freestanding", "o", "quiet"],
+            "run" => &["entry", "caps", "arg", "deterministic"],
+            "test" => &["suite"],
+            "view" => &["ssmf", "human", "skel"],
+            "stats" => &["json", "first"],
+            "mask" => &["stats", "json", "first"],
+            "doc" => &["o", "json", "first"],
+            "format" => &["check", "write", "json", "surface"],
+            "audit-repo" => &["root", "json"],
+            "help" | "version" => &[],
+            _ => return Ok(()),
+        };
+        for (name, _) in &self.flags {
+            if !allowed.contains(&name.as_str()) {
+                return Err(usage_error(&format!(
+                    "`{}` has no flag `--{name}`",
+                    self.command
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn values(&self, name: &str) -> Vec<String> {
         self.flags
             .iter()
@@ -129,25 +164,29 @@ USAGE
   lat build <file.lat|lat.toml> --target <llvm|llvm-ir|c-lib|c-shared> -o <out>
                      [--fp-mode strict|fast] [--triple T] [--freestanding]
   lat run   <file.lat|lat.toml> [--entry NAME] [--caps csv] [--deterministic]
-                     [--json] [--arg VALUE]...
+                     [--arg VALUE]...
   lat test  <file.lat|lat.toml> [--suite <1..32|all>]
   lat view  <file.lat> [--ssmf|--human|--skel]
-  lat stats <file.lat> [--json]
-  lat mask  <file.lat|surface> [--stats]
-  lat doc   <file.lat> [-o <dir>]
+  lat stats <file.lat> [--json] [--first]
+  lat mask  <file.lat|surface> [--stats|--json] [--first]
+  lat doc   <file.lat> [-o <dir>] [--json]
   lat format <file.lat> [--check] [--surface] [--write]
   lat audit-repo [--root <dir>] [--json]
 
 NOTES
   * The manifest (`lat.toml`, §1.2) is found by walking up from the argument —
-    a program or the manifest itself. Without one, §1.2's defaults apply
+    a program or the manifest itself. Without one, the *chosen* defaults apply
     (profile `strict`, executor `multi`, deterministic `false`, solver budget
-    20 000 steps). `[quality] profile`, `[solver] budget_steps`, `[runtime]` and
+    20 000 steps, `allowed = [stdio, env, clock]`): §1.2 does not norm them, so
+    they are this implementation's choice, filed as errata E-04 (DEVIATIONS.md). `[quality] profile`, `[solver] budget_steps`, `[runtime]` and
     `[capabilities] allowed` are read by every command; the profile has no CLI
     override and no off value.
   * `run --caps` may narrow `[capabilities] allowed`, never exceed it (E8002).
   * There are no relaxation flags (§15.2): the profile is manifest-declared.
   * `check --json` emits the §13 diagnostic array in §15.1.1 precedence order.
+  * A flag the command does not read is a usage error, not a quiet no-op:
+    `run` has no `--json` (§15.2 lists none), and `--emit-header`, `--sign-key`
+    and `--trusted-pubkey` are not implemented at all.
   * A rejection is one CEGSS line: `◄ ⚠ REJECT <file>:<line> [CODE]: goal | CE: ce`.
   * `lat audit-repo` measures the §6.1/§12.6 budgets, the absence of `unsafe`
     and of external dependencies, and the presence of the §14 corpus.

@@ -13,7 +13,6 @@ mod settings;
 
 use args::{usage_error, Args, HELP};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::manifest::Executor;
 use lattice_expand::gates::CrateShape;
 use lattice_lir::erase::{erase_program, EraseOptions};
 use lattice_llvm::driver::{build, BuildTarget};
@@ -45,6 +44,10 @@ fn run(argv: &[String]) -> i32 {
     if args.command.is_empty() || args.command == "help" || args.flag("help") {
         print!("{HELP}");
         return if args.command.is_empty() { USAGE } else { OK };
+    }
+    if let Err(e) = args.validate() {
+        eprintln!("{e}");
+        return USAGE;
     }
     let result = match args.command.as_str() {
         "check" => cmd_check(&args),
@@ -302,7 +305,7 @@ fn build_with(
             }
             Ok(OK)
         }
-        Err(d) => Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+        Err(d) => Ok(report_one(&a.path, &a.src, &d, false)),
     }
 }
 
@@ -387,45 +390,18 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         };
         vals.push(v.map_err(|e| usage_error(&e))?);
     }
-    // §4.4: the runtime grant ⊆ manifest `[capabilities] allowed` (E8002).
-    // `--caps` narrows the grant; without it the manifest's allowance is granted.
+    // §4.4: the runtime grant ⊆ manifest `[capabilities] allowed` (E8002), and
+    // §1.2/§12.6: `deterministic` selects the single-thread schedule. Both come
+    // from `settings::resolve_run`, which is unit-tested directly.
     let st = match settings_for(args) {
         Ok(st) => st,
-        Err(d) => return Ok(report_diagnostic(&d, args.flag("json"))),
+        Err(d) => return Ok(report_diagnostic(&d, false)),
     };
-    let allowed = st.manifest.capabilities.clone();
-    let caps = match args.value("caps") {
-        Some(csv) => csv
-            .split(',')
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_string())
-            .collect::<Vec<_>>(),
-        None => allowed.clone(),
+    let rs = match settings::resolve_run(&st, args.value("caps"), args.flag("deterministic")) {
+        Ok(rs) => rs,
+        Err(d) => return Ok(report_diagnostic(&d, false)),
     };
-    if let Some(bad) = caps.iter().find(|c| !allowed.contains(c)) {
-        let d = tool_diagnostic(
-            ErrorCode::RuntimeCap,
-            "CAP_GRANT",
-            format!(
-                "capability `{bad}` is not in the manifest's [capabilities] allowed {} (E8002)",
-                if allowed.is_empty() {
-                    "(empty)".to_string()
-                } else {
-                    format!("({})", allowed.join(", "))
-                }
-            ),
-        );
-        return Ok(report_diagnostic(&d, args.flag("json")));
-    }
-    // §1.2 `[runtime]`: `deterministic = true` means a single-thread schedule, so
-    // it implies the single executor (§12.6).
-    let deterministic = args.flag("deterministic") || st.manifest.deterministic;
-    let executor = if deterministic {
-        Executor::Single
-    } else {
-        st.manifest.executor
-    };
-    let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(caps.clone());
+    let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
     match machine.run(&entry, vals) {
         Ok(outcome) => {
             let text = outcome
@@ -434,29 +410,6 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
                 .map(value_text)
                 .collect::<Vec<_>>()
                 .join(", ");
-            if args.flag("json") {
-                let settings = json_object(vec![
-                    ("executor", Json::Str(executor.name().to_string())),
-                    ("deterministic", Json::Bool(deterministic)),
-                    (
-                        "caps",
-                        json_array(caps.iter().map(|c| Json::Str(c.clone())).collect()),
-                    ),
-                    (
-                        "manifest",
-                        match &st.source {
-                            Some(p) => Json::Str(p.to_string_lossy().to_string()),
-                            None => Json::Null,
-                        },
-                    ),
-                ]);
-                let out = json_object(vec![
-                    ("value", Json::Str(text.clone())),
-                    ("settings", settings),
-                ]);
-                println!("{}", out.compact());
-                return Ok(OK);
-            }
             if !text.is_empty() {
                 println!("{text}");
             }
@@ -469,8 +422,6 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
     }
 }
 
-/// The function `lat run` calls when `--entry` is absent: `main` if it exists,
-/// otherwise the only function, otherwise an error listing the choice.
 fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
     let names = a.function_names();
     if names.iter().any(|n| n == "main") {
