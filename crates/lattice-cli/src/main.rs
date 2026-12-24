@@ -893,7 +893,7 @@ mod tests {
 
     #[test]
     fn unimplemented_sec_15_2_commands_exit_three() {
-        assert_eq!(run(&argv("hash x.lat")), 3);
+        assert_eq!(run(&argv("mcp")), 3);
     }
 
     fn argv(s: &str) -> Vec<String> {
