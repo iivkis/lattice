@@ -27,7 +27,7 @@
 | `conformance --op-matrix all [--fp-mode]` | **нет** | всё; сьют 20 §16 заблокирован | `conformance --op-matrix all` → 2 |
 | `audit-repo [--std-dir] [--runtime-dir]` | **частично** | оба флага; корень берётся из cwd (наше `--root` — расширение, см. ниже) | `audit-repo` → 0, `9 checks, 0 failed`; `--std-dir std/` → 2 |
 | `doc <file\|std/> -o <dir>` | **частично** | каталог (`std/`) как аргумент; `-o` необязателен (без него — markdown в stdout) | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc stdlib/std` → 1 `E1001/IO` |
-| `mcp [--mask] [--stats]` | **нет** | всё | `mcp` → 2 |
+| `mcp [--mask] [--stats]` | **частично** | JSON-RPC по stdio: `CHECK`, `GET_MASK`, `--stats`, `--mask`; нет `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` (не в `tools/list`, ошибка JSON-RPC) | `mcp --mask surface` → JSON |
 | `lsp` | **нет** | всё | `lsp` → 2 |
 | `replay <file.lat> <file.latr> [--entry]` | **нет** | всё; `.latr` v3 читается библиотекой, но команды нет | `replay f.lat x.latr` → 2 |
 | `format <file> [--surface\|--ssmf]` | **частично** | `--surface` (= текущий режим, но не объявлен), `--ssmf` | `format f.lat` → 0 (в stdout); `--surface` → 2; `--ssmf` → 2 |
@@ -40,8 +40,8 @@
 | Категория | Сколько | Какие |
 |---|---|---|
 | есть | **3** | `check`, `view`, `hash` |
-| частично | **6** | `run`, `build`, `test`, `audit-repo`, `doc`, `format` |
-| нет | **6** | `init`, `verify-bundle`, `conformance`, `mcp`, `lsp`, `replay` |
+| частично | **7** | `run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |
+| нет | **5** | `init`, `verify-bundle`, `conformance`, `lsp`, `replay` |
 | **сумма** | **15** | = числу строк §15.2 |
 
 «Заглушка» — категория *флага*, а не команды: `test` остаётся «частично», потому
@@ -56,7 +56,7 @@
 ## Флаги §15.2
 
 В §15.2 упомянуты **34** пары «команда + флаг». Разложение по трём состояниям:
-**есть 16**, **заглушка 1** (`test --suite`), **нет 17**; сумма 34. Флаг, которого
+**есть 18**, **заглушка 1** (`test --suite`), **нет 15**; сумма 34. Флаг, которого
 нет в столбце «Есть», отвергается кодом 2 и не игнорируется молча.
 
 Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`,
@@ -75,7 +75,7 @@
 | `conformance` | — | — | `--op-matrix`, `--fp-mode` |
 | `audit-repo` | — | — | `--std-dir`, `--runtime-dir` |
 | `doc` | `-o` (необязателен) | — | — |
-| `mcp` | — | — | `--mask`, `--stats` |
+| `mcp` | `--mask`, `--stats` | — | — |
 | `replay` | — | — | `--entry` |
 | `format` | — | — | `--surface`, `--ssmf` |
 | `view` | `--human`, `--skel` | — | — |
@@ -83,9 +83,9 @@
 
 | | Сколько |
 |---|---|
-| есть | **16** |
+| есть | **18** |
 | заглушка | **1** (`test --suite`) |
-| нет | **17** |
+| нет | **15** |
 | **сумма** | **34** |
 
 ## Расхождения: что есть у нас, но не в §15.2

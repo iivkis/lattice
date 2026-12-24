@@ -676,7 +676,7 @@ ret i64 %v1
 1. **`lat mod` (§1.3, 14 подкоманд, MVS, pseudo-версии, fetch, vendor)** —
    отсутствует; команда отвечает exit 3. Коды `E8005`/`E8006`/`E1006/PACKAGE` в
    `NAMES_ONLY`. Suite 33 не написан.
-2. **`verify-bundle`, `replay`, `conformance --op-matrix all`, `mcp`, `lsp`** —
+2. **`verify-bundle`, `replay`, `conformance --op-matrix all`, `lsp`** —
    не реализованы (exit 3). API для них уже есть в крейтах
    (`lattice_vm::container`, `lattice_runtime::replay`,
    `lattice_tool::mask`, `lattice_llvm::toolchain`) — следующий шаг.
@@ -685,6 +685,13 @@ ret i64 %v1
    `docs/constants.md`-формат, `--regression <prev>` выходит с 1 при
    `HASH_REGRESSION`/`HASH_NEW`/`HASH_REMOVED`. Интерпретация «#H по элементу»
    — per-function; §2.4 задаёт `canonical_hash(item)` без явного формата вывода.
+   `lat mcp` — частично: JSON-RPC 2.0 по stdio (`initialize`, `tools/list`,
+   `tools/call`) с `CHECK` (объекты §13 через `json_diagnostic`) и `GET_MASK`;
+   `--stats <file>` и `--mask <file|surface>` печатают один JSON и выходят.
+   В `tools/list` только реализованные инструменты; `LIST_STDLIB`,
+   `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` отвечают ошибкой `-32602`,
+   а не данными. Версия сервера берётся из `CARGO_PKG_VERSION` (3.0.1), не из
+   редакции спеки (3.0.6) — расхождение, подлежит исправлению.
 3. **`mod foo;` (§3.3)** — внешние модули не загружаются (D-06 сохраняется):
    `E1002/MODULE_FILE`. Тест `suite31::the_multi_file_half_is_blocked_loudly`
    фиксирует это поведение явно.

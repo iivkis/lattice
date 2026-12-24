@@ -70,7 +70,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("conformance", Cmd::Absent),
     ("audit-repo", Cmd::Partial),
     ("doc", Cmd::Partial),
-    ("mcp", Cmd::Absent),
+    ("mcp", Cmd::Partial),
     ("lsp", Cmd::Absent),
     ("replay", Cmd::Absent),
     ("format", Cmd::Partial),
@@ -106,8 +106,8 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("audit-repo", "--std-dir", Flag::Absent),
     ("audit-repo", "--runtime-dir", Flag::Absent),
     ("doc", "-o", Flag::Present),
-    ("mcp", "--mask", Flag::Absent),
-    ("mcp", "--stats", Flag::Absent),
+    ("mcp", "--mask", Flag::Present),
+    ("mcp", "--stats", Flag::Present),
     ("replay", "--entry", Flag::Absent),
     ("format", "--surface", Flag::Absent),
     ("format", "--ssmf", Flag::Absent),
@@ -135,14 +135,14 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (3, 6, 6), "command partition");
+    assert_eq!((present, partial, absent), (3, 7, 5), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (16, 1, 17), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (18, 1, 15), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -156,8 +156,8 @@ fn the_categories_are_a_partition() {
     // The prose states exactly these numbers.
     for line in [
         format!("| есть | **{present}** | `check`, `view`, `hash` |"),
-        format!("| частично | **{partial}** | `run`, `build`, `test`, `audit-repo`, `doc`, `format` |"),
-        format!("| нет | **{absent}** | `init`, `verify-bundle`, `conformance`, `mcp`, `lsp`, `replay` |"),
+        format!("| частично | **{partial}** | `run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp` |"),
+        format!("| нет | **{absent}** | `init`, `verify-bundle`, `conformance`, `lsp`, `replay` |"),
         format!("**есть {f_present}**, **заглушка {f_stub}** (`test --suite`), **нет {f_absent}**"),
     ] {
         assert!(
@@ -179,7 +179,6 @@ fn absent_commands_are_unavailable() {
         vec!["init", "/tmp/lat-inventory-init"],
         vec!["verify-bundle", "/tmp/x.latb"],
         vec!["conformance", "--op-matrix", "all"],
-        vec!["mcp"],
         vec!["lsp"],
         vec!["replay", p, "/tmp/x.latr"],
         vec!["mod", "tidy"],

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod mcp;
 mod pipeline;
 mod settings;
 
@@ -72,18 +73,17 @@ fn run(argv: &[String]) -> i32 {
         "format" => cmd_format(&args),
         "audit-repo" => cmd_audit(&args),
         "hash" => cmd_hash(&args),
+        "mcp" => cmd_mcp(&args),
         "version" | "--version" => {
             println!("lat {}", env!("CARGO_PKG_VERSION"));
             Ok(OK)
         }
         // §15.2 commands whose implementation has not landed yet. They are
         // named explicitly (exit 3 = unavailable) rather than treated as typos.
-        "mod" | "replay" | "verify-bundle" | "conformance" | "mcp" | "lsp" | "init" => {
-            Err(format!(
-                "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
-                args.command
-            ))
-        }
+        "mod" | "replay" | "verify-bundle" | "conformance" | "lsp" | "init" => Err(format!(
+            "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
+            args.command
+        )),
         other => Err(usage_error(&format!("unknown command `{other}`"))),
     };
     match result {
@@ -862,6 +862,27 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
     }
 }
 
+/// `lat mcp` (§13): `--stats <file>` and `--mask <file|surface>` print one
+/// JSON object and exit; with neither, serve JSON-RPC 2.0 on stdin/stdout.
+fn cmd_mcp(args: &Args) -> Result<i32, String> {
+    if args.flag("stats") {
+        let path = args
+            .positional
+            .first()
+            .ok_or_else(|| usage_error("`mcp --stats` needs a source file"))?;
+        println!("{}", mcp::stats_json(path)?.compact());
+        return Ok(OK);
+    }
+    if let Some(src) = args.value("mask") {
+        println!("{}", mcp::mask_json(src)?.compact());
+        return Ok(OK);
+    }
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    mcp::serve(stdin.lock(), stdout.lock()).map_err(|e| format!("lat mcp: {e}"))?;
+    Ok(OK)
+}
+
 fn cmd_audit(args: &Args) -> Result<i32, String> {
     let root = match args.value("root") {
         Some(r) => std::path::PathBuf::from(r),
@@ -893,7 +914,7 @@ mod tests {
 
     #[test]
     fn unimplemented_sec_15_2_commands_exit_three() {
-        assert_eq!(run(&argv("mcp")), 3);
+        assert_eq!(run(&argv("lsp")), 3);
     }
 
     fn argv(s: &str) -> Vec<String> {
