@@ -23,7 +23,7 @@
 //! becomes `E1002` at that line.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::manifest::Manifest;
+use lattice_ast::manifest::{Executor, Manifest};
 use lattice_ast::span::Span;
 use std::path::{Path, PathBuf};
 
@@ -103,6 +103,65 @@ pub fn load(target: &Path) -> Result<Settings, Diagnostic> {
     })
 }
 
+/// What `lat run` resolved: the §4.4 capability grant and the §1.2/§12.6
+/// scheduling choice.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RunSettings {
+    pub executor: Executor,
+    pub deterministic: bool,
+    pub caps: Vec<String>,
+}
+
+/// Resolve `lat run` settings from the manifest and the command line.
+///
+/// §4.4: the runtime grant is a *subset* of `[capabilities] allowed` — `--caps`
+/// may narrow it and may not exceed it (`E8002`); without `--caps` exactly the
+/// manifest's allowance is granted. §12.6: `deterministic = true` means a
+/// single-thread schedule, so it implies the `single` executor whether it came
+/// from the manifest or from `--deterministic`.
+pub fn resolve_run(
+    st: &Settings,
+    caps_flag: Option<&str>,
+    deterministic_flag: bool,
+) -> Result<RunSettings, Diagnostic> {
+    let allowed = st.manifest.capabilities.clone();
+    let caps: Vec<String> = match caps_flag {
+        Some(csv) => csv
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .collect(),
+        None => allowed.clone(),
+    };
+    if let Some(bad) = caps.iter().find(|c| !allowed.contains(c)) {
+        let d = Diagnostic::new(
+            ErrorCode::RuntimeCap,
+            Span::dummy(),
+            format!(
+                "capability `{bad}` is not in the manifest's [capabilities] allowed {} (E8002)",
+                if allowed.is_empty() {
+                    "(empty)".to_string()
+                } else {
+                    format!("({})", allowed.join(", "))
+                }
+            ),
+        )
+        .with_subcode("CAP_GRANT");
+        return Err(d);
+    }
+    let deterministic = deterministic_flag || st.manifest.deterministic;
+    let executor = if deterministic {
+        Executor::Single
+    } else {
+        st.manifest.executor
+    };
+    Ok(RunSettings {
+        executor,
+        deterministic,
+        caps,
+    })
+}
+
 fn manifest_diagnostic(path: &Path, e: &lattice_ast::manifest::TomlError) -> Diagnostic {
     Diagnostic::new(
         ErrorCode::Parse,
@@ -170,7 +229,41 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_manifest_yields_the_spec_defaults() {
+    fn the_runtime_grant_defaults_to_the_manifest_allowance() {
+        let root = tree("run-default");
+        let st = load(&root.join("proj/src/main.lat")).expect("settings");
+        let rs = resolve_run(&st, None, false).expect("resolve");
+        assert_eq!(rs.caps, vec!["sql".to_string()]);
+        assert_eq!(rs.executor, Executor::Single, "manifest says single");
+        assert!(rs.deterministic, "manifest says deterministic");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_grant_outside_the_allowance_is_e8002() {
+        let root = tree("run-deny");
+        let st = load(&root.join("proj/src/main.lat")).expect("settings");
+        let err = resolve_run(&st, Some("net"), false).expect_err("net is not allowed");
+        assert_eq!(err.code, ErrorCode::RuntimeCap);
+        let ok = resolve_run(&st, Some("sql"), false).expect("sql is allowed");
+        assert_eq!(ok.caps, vec!["sql".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deterministic_implies_the_single_executor() {
+        let mut st = Settings::defaults_for(Path::new("x.lat"));
+        st.manifest.executor = Executor::Multi;
+        let rs = resolve_run(&st, None, false).expect("resolve");
+        assert_eq!(rs.executor, Executor::Multi);
+        assert!(!rs.deterministic);
+        let rs = resolve_run(&st, None, true).expect("resolve");
+        assert_eq!(rs.executor, Executor::Single);
+        assert!(rs.deterministic);
+    }
+
+    #[test]
+    fn a_missing_manifest_yields_the_chosen_defaults() {
         let s = load(Path::new("/nonexistent/place/x.lat")).expect("defaults");
         assert!(s.source.is_none());
         assert_eq!(s.manifest.profile.name(), "strict");

@@ -1214,15 +1214,16 @@ impl<'a> Lowerer<'a> {
         Some(f)
     }
 
-    fn value_list(&self, v: &Typed) -> Vec<ValueId> {
+    fn value_list(&mut self, v: &Typed) -> Vec<ValueId> {
         match v.op.clone() {
             Operand::Value(x) => vec![x],
             Operand::Lit(LitVal::Unit) => vec![],
-            Operand::Lit(l) => {
-                // Materialise a literal as a ghost-const value so terminators can
-                // carry it; `ret` arguments are SSA values only.
-                let _ = l;
-                vec![]
+            Operand::Lit(_) => {
+                // Terminators carry SSA values only, so a literal tail expression
+                // has to become a ghost-const value first: otherwise
+                // `fn seven() -> u64 { 7 }` ends in `ret` with no operand and the
+                // caller sees nothing (D-23).
+                vec![self.materialise(v)]
             }
         }
     }
