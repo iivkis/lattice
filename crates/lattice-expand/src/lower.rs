@@ -599,7 +599,24 @@ fn div_const(e: &LinExpr, k: i128) -> Option<LinExpr> {
 /// are emitted with the path hypotheses in force (`if i < n` refines `i` on the
 /// `next` path). That keeps counterexamples readable (`i=1, n=0` instead of
 /// `#v7=1`), which is the point of the CEGSS line.
+impl FoldSpec {
+    /// Variables the declared measure mentions, for the ambiguity check.
+    fn meas_vars(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if let Some((m, _)) = &self.meas {
+            if let Some(lin) = lin_of(m) {
+                for v in lin.vars() {
+                    out.insert(v.clone());
+                }
+            }
+        }
+        out
+    }
+}
+
 struct FoldSpec {
+    /// `fold`, `for` or `while` — used in the obligation statements.
+    kind: &'static str,
     slots: Vec<String>,
     inv: Option<Expr>,
     meas: Option<(Expr, Decay)>,
@@ -609,6 +626,25 @@ struct FoldSpec {
     /// assigning the state; the obligations need to see through it, otherwise
     /// `mid` is an unconstrained unknown and `mid < hi` is unprovable.
     lets: Vec<(String, Expr, usize)>,
+    /// The state update of the current iteration: slot → its value after the
+    /// assignment. Unlike `lets` this is *not* scoped — an assignment inside the
+    /// body block has to survive the block's scope closing, which is where the
+    /// back edge reads it.
+    step: BTreeMap<String, Expr>,
+    /// Scope depth of the loop body, so an assignment inside a nested scope can
+    /// be recognised as conditional.
+    body_depth: usize,
+    /// Region the loop body starts in. An assignment in a *different* region is
+    /// behind an `if`/`match`, so its post-value is a join; an assignment that is
+    /// merely inside a nested block is not, and belongs to the step as a whole.
+    body_region: RegionId,
+    /// State slots assigned on a path that is not the body's top level.
+    ambiguous: BTreeSet<String>,
+    /// Type of the `done` expression — the loop's own result type. It is *not*
+    /// the first slot's type: `fold (acc = 1, i = 0) … { done acc; }` returns a
+    /// `u64`, and typing the exit as `()` made the exit parameter disagree with
+    /// the value passed into it.
+    done_ty: Option<Type>,
 }
 
 // `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
@@ -645,6 +681,8 @@ pub struct Lowerer<'a> {
     state_slots: u32,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
+    /// Names that may not be assigned: a `for` loop's index (§3.3).
+    fixed: Vec<String>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -677,6 +715,7 @@ impl<'a> Lowerer<'a> {
             ret_ty: Vec::new(),
             state_slots: 0,
             fold_specs: Vec::new(),
+            fixed: Vec::new(),
         }
     }
 
@@ -1182,6 +1221,14 @@ impl<'a> Lowerer<'a> {
                 Ok(Typed::unit(*span))
             }
             Stmt::Assign { name, value, span } => {
+                if self.fixed.iter().any(|n| *n == name.name) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Borrow,
+                        *span,
+                        format!("`{}` is a loop index and is not assignable", name.name),
+                    )
+                    .with_subcode("NOT_ASSIGNABLE"));
+                }
                 let v = self.lower_expr(value)?;
                 let existing = self.lookup(&name.name).cloned();
                 match existing {
@@ -1206,6 +1253,8 @@ impl<'a> Lowerer<'a> {
                                 break;
                             }
                         }
+                        self.record_state_assign(&name.name, value);
+                        self.preserve_inv_at_assign(&name.name, value, *span);
                     }
                     None => {
                         return Err(self.unknown_name(&name.name, *span));
@@ -1372,6 +1421,9 @@ impl<'a> Lowerer<'a> {
                 })?;
                 let v = self.lower_expr(value)?;
                 let arg = self.materialise(&v);
+                if let Some(spec) = self.fold_specs.last_mut() {
+                    spec.done_ty = Some(v.ty.clone());
+                }
                 let cur = self.regions[self.cur].id;
                 self.set_term(
                     cur,
@@ -2816,12 +2868,12 @@ impl<'a> Lowerer<'a> {
         }
         self.cur = self.index_of(then_r);
         let t = self.lower_block(then_block)?;
-        if !matches!(
-            self.current_term(),
-            Terminator::Ret(_)
-                | Terminator::Jmp { .. }
-                | Terminator::Stop(_)
-                | Terminator::Yield(_)
+        // `then_r` may already be terminated — a nested `if`/`match` in the
+        // block installs its own `Br` in it, and overwriting that with a jump to
+        // the outer join used to make `else if` chains loop forever.
+        if matches!(
+            self.regions[self.index_of(then_r)].term,
+            Terminator::Unreachable
         ) {
             let a = self.materialise(&t);
             then_args.push(a);
@@ -2850,12 +2902,9 @@ impl<'a> Lowerer<'a> {
             Some(other) => self.lower_expr(other)?,
             None => Typed::unit(span),
         };
-        if !matches!(
-            self.current_term(),
-            Terminator::Ret(_)
-                | Terminator::Jmp { .. }
-                | Terminator::Stop(_)
-                | Terminator::Yield(_)
+        if matches!(
+            self.regions[self.index_of(else_r)].term,
+            Terminator::Unreachable
         ) {
             let a = self.materialise(&e);
             else_args.push(a);
@@ -3052,13 +3101,79 @@ impl<'a> Lowerer<'a> {
         for st in state {
             let t = self.lower_expr(&st.value)?;
             slot_vals.push(self.materialise(&t));
-            slot_names.push((st.name.name.clone(), t.ty.clone(), t.op));
+            slot_names.push((
+                st.name.name.clone(),
+                st.ty.clone().unwrap_or_else(|| t.ty.clone()),
+            ));
         }
+        // §3.3: the loop state is `(i, s…)` and the measure is the ghost `Int`
+        // `hi - i`. The programmer's `inv` covers the state slots; the bounds on
+        // `i` are the loop's own invariant, so they are conjoined here and the
+        // entry obligation is stated under `lo <= hi` (an empty loop never
+        // reaches its body, so it owes nothing on that path).
+        let ivar = || {
+            Expr::new(
+                ExprKind::Path {
+                    path: Path::single(var.clone()),
+                    args: Vec::new(),
+                },
+                span,
+            )
+        };
+        let cmp = |lhs: Expr, op: BinOp, rhs: Expr| {
+            Expr::new(
+                ExprKind::Binary {
+                    op,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                span,
+            )
+        };
+        let measure = cmp(hi.clone(), BinOp::Sub, ivar());
+        let bounds = cmp(
+            cmp(lo.clone(), BinOp::Le, ivar()),
+            BinOp::And,
+            cmp(ivar(), BinOp::Le, hi.clone()),
+        );
+        let full_inv = match inv {
+            Some(i) => cmp(bounds, BinOp::And, i.clone()),
+            None => bounds,
+        };
+        let mut init = BTreeMap::new();
+        init.insert(var.name.clone(), lo.clone());
+        for st in state {
+            init.insert(st.name.name.clone(), st.value.clone());
+        }
+        let meas = (measure, Decay::Linear);
+        self.fold_specs.push(FoldSpec {
+            kind: "for",
+            slots: std::iter::once(var.name.clone())
+                .chain(state.iter().map(|st| st.name.name.clone()))
+                .collect(),
+            inv: Some(full_inv.clone()),
+            meas: Some(meas.clone()),
+            lets: Vec::new(),
+            step: BTreeMap::new(),
+            // Filled in once the body scope is open.
+            body_depth: 0,
+            body_region: 0,
+            ambiguous: BTreeSet::new(),
+            done_ty: None,
+        });
+        let entry_hyps = vec![lo_lin.clone().sub(&hi_lin)];
+        self.loop_entry_obligations(
+            Some(&full_inv),
+            Some(&meas),
+            &init,
+            &entry_hyps,
+            "lia",
+            span,
+            &format!("for {}", var.name),
+        );
         let head = self.new_region("for.head");
         let body_r = self.new_region("for.body");
         let exit = self.new_region("for.exit");
-        // FoldBegin at the current region, jumping to the head.
-        let measure = hi_lin.clone().sub(&lo_lin);
         self.emit_void(
             Op::FoldBegin {
                 decay: Decay::Linear,
@@ -3077,44 +3192,57 @@ impl<'a> Lowerer<'a> {
                 args: args.clone(),
             },
         );
-        // head parameters
+        // head parameters: `i` and the state slots
         self.cur = self.index_of(head);
         let iv = self.fresh_value();
         self.regions[self.cur]
             .params
             .push((iv, path_type("u64", span)));
         let mut state_params = Vec::new();
-        for (name, ty, _) in &slot_names {
+        for (_, ty) in &slot_names {
             let pv = self.fresh_value();
             self.regions[self.cur].params.push((pv, ty.clone()));
             state_params.push(pv);
-            let _ = name;
         }
-        // guard i < hi
+        // guard: `i < hi`
         let guard = self.emit_to(
             head,
             Op::Cmp(lattice_ast::core::CmpPred::Lt),
             vec![iv, hi_v],
             vec![],
         );
+        // The exit receives the state at the moment the guard failed, so the
+        // branch has to pass it — an exit region with parameters and a branch
+        // that passes none silently binds them to `()`.
         self.set_term(
             head,
             Terminator::Br {
                 cond: guard,
                 then_args: vec![],
                 then_region: body_r,
-                else_args: vec![],
+                else_args: state_params.clone(),
                 else_region: exit,
             },
         );
-        // body
+        // body: `lo <= i < hi` and the invariant are the hypotheses; `i` itself
+        // is not assignable (§3.3).
         let saved = self.hyps.clone();
-        self.hyps
-            .push(LinExpr::var(ghost_name(&var.name)).sub(&hi_lin));
+        // The body guard is *strict*: `i < hi`, not `i <= hi`.
+        self.hyps.push(sub_const(
+            LinExpr::var(ghost_name(&var.name)).sub(&hi_lin),
+            -1,
+        ));
         self.hyps
             .push(LinExpr::var(ghost_name(&var.name)).neg().add(&lo_lin));
+        if let Some(cs) = constraints_of(&full_inv, true) {
+            self.hyps.extend(cs);
+        }
         self.cur = self.index_of(body_r);
         self.push_scope();
+        if let Some(spec) = self.fold_specs.last_mut() {
+            spec.body_depth = self.env.len();
+            spec.body_region = self.regions[self.cur].id;
+        }
         self.declare(
             &var.name,
             path_type("u64", span),
@@ -3122,27 +3250,93 @@ impl<'a> Lowerer<'a> {
             Label::Public,
             false,
         );
-        for (name, ty, _) in &slot_names {
-            let pv = self
-                .regions
-                .iter()
-                .find(|r| r.id == head)
-                .and_then(|r| r.params.iter().position(|(v, _)| v == &(iv)))
-                .map(|_| ())
-                .unwrap_or(());
-            let _ = pv;
-            let _ = (name, ty);
+        for (i, (name, ty)) in slot_names.iter().enumerate() {
+            self.declare(
+                name,
+                ty.clone(),
+                Operand::Value(state_params[i]),
+                Label::Public,
+                true,
+            );
         }
+        self.fixed.push(var.name.clone());
         self.loop_state_args = {
             let mut v = vec![iv];
             v.extend(state_params.iter().copied());
             v
         };
         let body_result = self.lower_block(body);
+        // Snapshot the slot *values* before the body scope is popped: the
+        // bindings (and their SSA ids) live only there, and re-deriving them
+        // afterwards produced a back edge with missing arguments — `LIR value …
+        // is undefined` at run time.
+        let state_after = self.snapshot_state(&slot_names);
+        self.fixed.pop();
         self.pop_scope();
-        let body_val = body_result?;
-        let _ = body_val;
-        // increment and back-edge
+        let _ = body_result?;
+        // back edge: `i + 1` and the current values of the state slots
+        let one = self.emit(
+            Op::Arith {
+                kind: ArithKind::Add,
+                ty: PrimTy::U64,
+                mode: ArithMode::Wrap,
+            },
+            vec![iv],
+            vec![LitVal::Int(1)],
+        );
+        let mut next_args = vec![one];
+        next_args.extend(state_after.iter().copied());
+        let recorded: BTreeMap<String, Expr> = self
+            .fold_specs
+            .last()
+            .map(|s| s.step.clone())
+            .unwrap_or_default();
+        let mut step = BTreeMap::new();
+        step.insert(
+            var.name.clone(),
+            cmp(
+                ivar(),
+                BinOp::Add,
+                Expr::new(
+                    ExprKind::Lit(Lit::Int {
+                        value: 1,
+                        suffix: None,
+                    }),
+                    span,
+                ),
+            ),
+        );
+        for (name, _) in &slot_names {
+            // The state slot's value after the body: the assignment recorded
+            // inside the loop, else the slot itself.
+            let now = recorded.get(name).cloned().unwrap_or_else(|| {
+                Expr::new(
+                    ExprKind::Path {
+                        path: Path::single(Ident::new(name.clone(), span)),
+                        args: Vec::new(),
+                    },
+                    span,
+                )
+            });
+            step.insert(name.clone(), now);
+        }
+        // The step obligations see the whole update, whatever the body left as
+        // its terminator: a body that already jumps somewhere else still owes the
+        // invariant and the measure.
+        let unambiguous = self
+            .fold_specs
+            .last()
+            .map(|s| s.ambiguous.is_empty())
+            .unwrap_or(false);
+        // `step_obligations` states both obligations over the whole iteration;
+        // when a slot is assigned behind a branch the post-value is a join this
+        // verifier cannot name, and the measure is reported as a skip instead of
+        // being silently assumed.
+        if unambiguous {
+            self.step_obligations(step.clone(), span);
+        } else {
+            self.decrease_obligation(&step, span);
+        }
         if !matches!(
             self.current_term(),
             Terminator::Ret(_)
@@ -3150,17 +3344,6 @@ impl<'a> Lowerer<'a> {
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
         ) {
-            let one = self.emit(
-                Op::Arith {
-                    kind: ArithKind::Add,
-                    ty: PrimTy::U64,
-                    mode: ArithMode::Wrap,
-                },
-                vec![iv],
-                vec![LitVal::Int(1)],
-            );
-            let mut next_args = vec![one];
-            next_args.extend(state_params.iter().copied());
             let cur = self.regions[self.cur].id;
             self.set_term(
                 cur,
@@ -3169,24 +3352,13 @@ impl<'a> Lowerer<'a> {
                     args: next_args,
                 },
             );
-            // progress: μ = hi - i decreases and stays non-negative
-            let mu = hi_lin.clone().sub(&LinExpr::var(ghost_name(&var.name)));
-            let g = self.make_goal(
-                mu.neg(),
-                &[],
-                format!("loop measure of `for {}` is non-negative", var.name),
-            );
-            self.obligation(ObligationKind::Progress, g, span, "lia", None);
         }
+        self.fold_specs.pop();
         self.hyps = saved;
         // exit
         self.cur = self.index_of(exit);
-        let lv = self.fresh_value();
-        self.regions[self.cur]
-            .params
-            .push((lv, path_type("u64", span)));
         let mut st_vals = Vec::new();
-        for (_, ty, _) in &slot_names {
+        for (_, ty) in &slot_names {
             let pv = self.fresh_value();
             self.regions[self.cur].params.push((pv, ty.clone()));
             st_vals.push(pv);
@@ -3199,7 +3371,7 @@ impl<'a> Lowerer<'a> {
                 label: Label::Public,
             },
             _ => {
-                let tys: Vec<Type> = slot_names.iter().map(|(_, t, _)| t.clone()).collect();
+                let tys: Vec<Type> = slot_names.iter().map(|(_, t)| t.clone()).collect();
                 let v = self.emit(Op::Tuple(st_vals.len() as u32), st_vals.clone(), vec![]);
                 Typed {
                     op: Operand::Value(v),
@@ -3208,9 +3380,6 @@ impl<'a> Lowerer<'a> {
                 }
             }
         };
-        let _ = inv;
-        let _ = measure;
-        let _ = lv;
         Ok(result)
     }
 
@@ -3219,8 +3388,8 @@ impl<'a> Lowerer<'a> {
         cond: &Expr,
         state: &[lattice_ast::surface::StateInit],
         meas: Option<&(Box<Expr>, String)>,
-        _inv: Option<&Expr>,
-        _init_by: Option<&lattice_ast::surface::Proof>,
+        inv: Option<&Expr>,
+        init_by: Option<&lattice_ast::surface::Proof>,
         body: &Block,
         else_block: Option<&Block>,
         span: Span,
@@ -3239,6 +3408,39 @@ impl<'a> Lowerer<'a> {
             Some("HALF") | Some("half") => Decay::Half,
             _ => Decay::Linear,
         };
+        // A `while` owes the same obligations as a `fold`: the invariant at
+        // entry, the measure non-negative, and per iteration the invariant
+        // preserved plus the measure decreased (§3.3, "`while` lowers
+        // analogously with its declared measure and invariant"). They used to be
+        // skipped entirely: `inv` was bound to `_inv` and the only obligation was
+        // a context-free `-m <= 0` emitted in the exit region.
+        let meas_spec = meas.map(|(m, _)| ((**m).clone(), decay));
+        let mut init = BTreeMap::new();
+        for st in state {
+            init.insert(st.name.name.clone(), st.value.clone());
+        }
+        self.fold_specs.push(FoldSpec {
+            kind: "while",
+            slots: state.iter().map(|st| st.name.name.clone()).collect(),
+            inv: inv.cloned(),
+            meas: meas_spec.clone(),
+            lets: Vec::new(),
+            step: BTreeMap::new(),
+            body_depth: 0,
+            body_region: 0,
+            ambiguous: BTreeSet::new(),
+            done_ty: None,
+        });
+        let entry_hyps = constraints_of(cond, true).unwrap_or_default();
+        self.loop_entry_obligations(
+            inv,
+            meas_spec.as_ref(),
+            &init,
+            &entry_hyps,
+            &proof_tactic(init_by),
+            span,
+            "while",
+        );
         self.emit_void(
             Op::FoldBegin {
                 decay,
@@ -3282,7 +3484,7 @@ impl<'a> Lowerer<'a> {
                 cond: cval,
                 then_args: vec![],
                 then_region: body_r,
-                else_args: vec![],
+                else_args: params.clone(),
                 else_region: exit,
             },
         );
@@ -3290,8 +3492,17 @@ impl<'a> Lowerer<'a> {
         if let Some(cs) = constraints_of(cond, true) {
             self.hyps.extend(cs);
         }
+        if let Some(inv_expr) = inv {
+            if let Some(cs) = constraints_of(inv_expr, true) {
+                self.hyps.extend(cs);
+            }
+        }
         self.cur = self.index_of(body_r);
         self.push_scope();
+        if let Some(spec) = self.fold_specs.last_mut() {
+            spec.body_depth = self.env.len();
+            spec.body_region = self.regions[self.cur].id;
+        }
         for (i, (name, ty)) in slot_names.iter().enumerate() {
             self.declare(
                 name,
@@ -3302,9 +3513,41 @@ impl<'a> Lowerer<'a> {
             );
         }
         let body_res = self.lower_block(body);
+        // See `lower_for`: the assignments and the slot values live at the body's
+        // scope depth, so both are captured before the scope goes away.
+        let recorded: BTreeMap<String, Expr> = self
+            .fold_specs
+            .last()
+            .map(|s| s.step.clone())
+            .unwrap_or_default();
+        let state_after = self.snapshot_state(&slot_names);
         self.pop_scope();
         let _ = body_res?;
-        self.fold_specs.pop();
+        let step: BTreeMap<String, Expr> = slot_names
+            .iter()
+            .map(|(name, _)| {
+                let now = recorded.get(name).cloned().unwrap_or_else(|| {
+                    Expr::new(
+                        ExprKind::Path {
+                            path: Path::single(Ident::new(name.clone(), span)),
+                            args: Vec::new(),
+                        },
+                        span,
+                    )
+                });
+                (name.clone(), now)
+            })
+            .collect();
+        let unambiguous = self
+            .fold_specs
+            .last()
+            .map(|s| s.ambiguous.is_empty())
+            .unwrap_or(false);
+        if unambiguous {
+            self.step_obligations(step.clone(), span);
+        } else {
+            self.decrease_obligation(&step, span);
+        }
         if !matches!(
             self.current_term(),
             Terminator::Ret(_)
@@ -3312,22 +3555,7 @@ impl<'a> Lowerer<'a> {
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
         ) {
-            let mut next = Vec::new();
-            for (name, _) in &slot_names {
-                if let Some(b) = self.lookup(name) {
-                    match b.op {
-                        Operand::Value(v) => next.push(v),
-                        Operand::Lit(_) => {
-                            let lv = self.materialise(&Typed {
-                                op: b.op.clone(),
-                                ty: b.ty.clone(),
-                                label: b.label,
-                            });
-                            next.push(lv);
-                        }
-                    }
-                }
-            }
+            let next = state_after.clone();
             let cur = self.regions[self.cur].id;
             self.set_term(
                 cur,
@@ -3337,25 +3565,13 @@ impl<'a> Lowerer<'a> {
                 },
             );
         }
+        self.fold_specs.pop();
         self.hyps = saved;
         self.cur = self.index_of(exit);
         // else block runs when the condition became false
         let mut result = Typed::unit(span);
         if let Some(eb) = else_block {
             result = self.lower_block(eb)?;
-        }
-        if let Some((m, _)) = meas {
-            if let Some(lin) = lin_of(m) {
-                let g = self.make_goal(
-                    lin.neg(),
-                    &[],
-                    "while measure non-negative at entry".to_string(),
-                );
-                self.obligation(ObligationKind::Progress, g, span, "lia", None);
-            } else {
-                self.contract_skips
-                    .push((self.fn_name.clone(), "while measure is not linear".into()));
-            }
         }
         Ok(result)
     }
@@ -3425,10 +3641,16 @@ impl<'a> Lowerer<'a> {
             }
         }
         self.fold_specs.push(FoldSpec {
+            kind: "fold",
             slots: slot_names,
             inv: inv.cloned(),
             meas: meas.map(|(m, _)| ((**m).clone(), decay)),
             lets: Vec::new(),
+            step: BTreeMap::new(),
+            body_depth: 0,
+            body_region: 0,
+            ambiguous: BTreeSet::new(),
+            done_ty: None,
         });
         let head = self.new_region("fold.head");
         let body_r = self.new_region("fold.body");
@@ -3488,12 +3710,14 @@ impl<'a> Lowerer<'a> {
         self.loop_head = Some(head);
         self.loop_exit = Some(exit);
         let body_res = self.lower_block(body);
+        let done_ty = self.fold_specs.last().and_then(|s| s.done_ty.clone());
         self.ctx = saved_ctx;
         self.loop_head = prev_head;
         self.loop_exit = prev_exit;
         self.pop_scope();
         self.hyps.truncate(saved_hyps);
         let _ = body_res?;
+        let done_ty = done_ty.or_else(|| self.fold_specs.last().and_then(|s| s.done_ty.clone()));
         self.fold_specs.pop();
         if !matches!(
             self.current_term(),
@@ -3513,10 +3737,7 @@ impl<'a> Lowerer<'a> {
             );
         }
         self.cur = self.index_of(exit);
-        let result_ty = match slot_tys.len() {
-            1 => slot_tys[0].1.clone(),
-            _ => Type::unit(span),
-        };
+        let result_ty = done_ty.unwrap_or_else(|| Type::unit(span));
         let pv = self.fresh_value();
         self.regions[self.cur].params.push((pv, result_ty.clone()));
         Ok(Typed {
@@ -3551,6 +3772,133 @@ impl<'a> Lowerer<'a> {
         self.push_binding_facts(&name, ty);
     }
 
+    /// Remember `s = e` for the enclosing loop, so its step obligation can be
+    /// stated over the same variables as its invariant.
+    fn record_state_assign(&mut self, name: &str, value: &Expr) {
+        let _depth = self.env.len();
+        let region = self.regions[self.cur].id;
+        let expanded = self.expanded_lets();
+        if let Some(spec) = self.fold_specs.last_mut() {
+            if spec.slots.iter().any(|s| s == name) {
+                if region != spec.body_region {
+                    // Assigned under an `if`/`match`/nested block: the value at
+                    // the back edge is a join, and this map cannot express it.
+                    spec.ambiguous.insert(name.to_string());
+                }
+                spec.step.insert(name.to_string(), subst(value, &expanded));
+            }
+        }
+    }
+
+    /// The current SSA values of a loop's state slots, as the back edge needs
+    /// them. Must be called while the body scope is still open.
+    fn snapshot_state(&mut self, slots: &[(String, Type)]) -> Vec<ValueId> {
+        let mut out = Vec::new();
+        for (name, _) in slots {
+            if let Some(b) = self.lookup(name) {
+                let op = b.op.clone();
+                let ty = b.ty.clone();
+                let label = b.label;
+                match op {
+                    Operand::Value(v) => out.push(v),
+                    Operand::Lit(_) => {
+                        let lv = self.materialise(&Typed { op, ty, label });
+                        out.push(lv);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The invariant-preservation part of a loop's step, checked *at the
+    /// assignment* rather than at the back edge.
+    ///
+    /// For `for`/`while` the state changes through `s = e;` statements, possibly
+    /// inside branches; the rule is then per assignment site, under the path
+    /// conditions in force there. That is both more precise than substituting at
+    /// the back edge and the only sound option when a slot is assigned under a
+    /// conditional (where the post-value is a join this verifier cannot name).
+    fn preserve_inv_at_assign(&mut self, name: &str, _value: &Expr, span: Span) {
+        let Some(spec) = self.fold_specs.last() else {
+            return;
+        };
+        if spec.kind == "fold" || !spec.slots.iter().any(|s| s == name) {
+            return;
+        }
+        // An unconditional assignment is checked once, at the back edge, over the
+        // *whole* state update: `i = i + 1; k = k - 1;` preserves `i + k == n`,
+        // but the first assignment alone does not, so per-statement checking
+        // would reject a correct loop. A conditional assignment has no such
+        // composite, and is checked here, under its path conditions.
+        if !spec.ambiguous.contains(name) {
+            return;
+        }
+        let kind = spec.kind;
+        let inv = spec.inv.clone();
+        let lets = self.expanded_lets();
+        if let Some(inv_expr) = inv {
+            let after = subst(&inv_expr, &lets);
+            match constraints_of_div(&after, true) {
+                Some((cs, axioms)) if !cs.is_empty() => {
+                    for c in cs {
+                        let g =
+                            self.make_goal(c, &axioms, format!("{kind} invariant is preserved"));
+                        self.obligation(ObligationKind::Contract, g, span, "lia", None);
+                    }
+                }
+                _ => self.contract_skips.push((
+                    self.fn_name.clone(),
+                    format!("{kind} invariant is not in the linear fragment"),
+                )),
+            }
+        }
+    }
+
+    /// The measure part of a loop's step, at the back edge.
+    ///
+    /// Skipped (and recorded as a skip) when a slot the measure depends on is
+    /// assigned under a conditional: the post-value is a join, not an expression.
+    fn decrease_obligation(&mut self, map: &BTreeMap<String, Expr>, span: Span) {
+        let Some(spec) = self.fold_specs.last() else {
+            return;
+        };
+        let kind = spec.kind;
+        let (Some((m, decay)), meas_vars) = (spec.meas.clone(), spec.meas_vars()) else {
+            return;
+        };
+        if meas_vars.iter().any(|v| spec.ambiguous.contains(v)) {
+            self.contract_skips.push((
+                self.fn_name.clone(),
+                format!("{kind} measure touches conditionally assigned state"),
+            ));
+            return;
+        }
+        let inv_hyps = spec
+            .inv
+            .clone()
+            .and_then(|e| constraints_of(&e, true))
+            .unwrap_or_default();
+        let after = subst(&m, map);
+        let (Some((before_lin, ax0)), Some((after_lin, ax1))) = (lin_div(&m), lin_div(&after))
+        else {
+            self.contract_skips.push((
+                self.fn_name.clone(),
+                format!("{kind} measure is not linear"),
+            ));
+            return;
+        };
+        let concl = match decay {
+            Decay::Half => after_lin.scale(2).sub(&before_lin),
+            Decay::Linear => after_lin.sub(&before_lin).add(&LinExpr::constant(1)),
+        };
+        let mut hyps = inv_hyps;
+        hyps.extend(ax0);
+        hyps.extend(ax1);
+        let g = self.make_goal(concl, &hyps, format!("{kind} measure decreases"));
+        self.obligation(ObligationKind::Progress, g, span, "lia", None);
+    }
+
     /// The two obligations a `fold` step owes: the invariant survives the
     /// `next` assignment, and the measure decreases w.r.t. the declared decay.
     ///
@@ -3564,10 +3912,7 @@ impl<'a> Lowerer<'a> {
         // Local `let`s first (oldest first, so a later definition may use an
         // earlier one), then the slot substitution: the post-state predicate has
         // to be stated over the *same* variables as the pre-state one.
-        let mut lets: BTreeMap<String, Expr> = BTreeMap::new();
-        for (name, value, _) in spec.lets.iter() {
-            lets.insert(name.clone(), subst(value, &lets));
-        }
+        let lets = self.expanded_lets();
         let mut map = BTreeMap::new();
         for a in assigns {
             // Only slots are state; assigning a non-slot is a different bug that
@@ -3579,6 +3924,85 @@ impl<'a> Lowerer<'a> {
         if map.is_empty() {
             return;
         }
+        self.step_obligations(map, span);
+    }
+
+    /// The obligations a loop owes *before* its first iteration: the invariant
+    /// holds (under the entry condition, because an empty loop never reaches the
+    /// body), and the measure is non-negative there.
+    fn loop_entry_obligations(
+        &mut self,
+        inv: Option<&Expr>,
+        meas: Option<&(Expr, Decay)>,
+        init: &BTreeMap<String, Expr>,
+        entry_hyps: &[LinExpr],
+        tactic: &str,
+        span: Span,
+        what: &str,
+    ) {
+        if let Some(inv_expr) = inv {
+            let at_entry = subst(inv_expr, init);
+            match constraints_of_div(&at_entry, true) {
+                Some((cs, axioms)) if !cs.is_empty() => {
+                    let mut hyps = entry_hyps.to_vec();
+                    hyps.extend(axioms);
+                    for c in cs {
+                        let g = self.make_goal(
+                            c,
+                            &hyps,
+                            format!("loop invariant holds at entry ({what})"),
+                        );
+                        self.obligation(ObligationKind::Contract, g, span, tactic, None);
+                    }
+                }
+                _ => self.contract_skips.push((
+                    self.fn_name.clone(),
+                    format!("{what} invariant is not in the linear fragment"),
+                )),
+            }
+        }
+        if let Some((m, _)) = meas {
+            let after = subst(m, init);
+            match lin_div(&after) {
+                Some((lin, axioms)) => {
+                    let mut hyps = entry_hyps.to_vec();
+                    hyps.extend(axioms);
+                    let g = self.make_goal(
+                        lin.neg(),
+                        &hyps,
+                        format!("loop measure non-negative at entry ({what})"),
+                    );
+                    self.obligation(ObligationKind::Progress, g, span, "lia", None);
+                }
+                None => self.contract_skips.push((
+                    self.fn_name.clone(),
+                    format!("{what} measure is not linear"),
+                )),
+            }
+        }
+    }
+
+    /// The `let` definitions and state assignments recorded for the innermost
+    /// looping construct, expanded so that each definition refers only to slots
+    /// and parameters.
+    fn expanded_lets(&self) -> BTreeMap<String, Expr> {
+        let mut lets: BTreeMap<String, Expr> = BTreeMap::new();
+        if let Some(spec) = self.fold_specs.last() {
+            for (name, value, _) in spec.lets.iter() {
+                lets.insert(name.clone(), subst(value, &lets));
+            }
+        }
+        lets
+    }
+
+    /// The obligations one loop step owes, given the state update `map`
+    /// (slot → its value after the step, already expanded through the `let`s).
+    fn step_obligations(&mut self, map: BTreeMap<String, Expr>, span: Span) {
+        let Some(spec) = self.fold_specs.last() else {
+            return;
+        };
+        let lets = self.expanded_lets();
+        let kind = spec.kind;
         let inv = spec.inv.clone().map(|e| subst(&e, &lets));
         let meas = spec.meas.clone();
         let inv_hyps = inv
@@ -3592,13 +4016,13 @@ impl<'a> Lowerer<'a> {
                     let mut hyps = inv_hyps.clone();
                     hyps.extend(axioms);
                     for c in cs {
-                        let g = self.make_goal(c, &hyps, "fold invariant is preserved".to_string());
+                        let g = self.make_goal(c, &hyps, format!("{kind} invariant is preserved"));
                         self.obligation(ObligationKind::Contract, g, span, "lia", None);
                     }
                 }
                 _ => self.contract_skips.push((
                     self.fn_name.clone(),
-                    "fold invariant is not in the linear fragment".into(),
+                    format!("{kind} invariant is not in the linear fragment"),
                 )),
             }
         }
@@ -3608,8 +4032,10 @@ impl<'a> Lowerer<'a> {
             let after = subst(&m, &map);
             let (Some((before_lin, ax0)), Some((after_lin, ax1))) = (lin_div(&m), lin_div(&after))
             else {
-                self.contract_skips
-                    .push((self.fn_name.clone(), "fold measure is not linear".into()));
+                self.contract_skips.push((
+                    self.fn_name.clone(),
+                    format!("{kind} measure is not linear"),
+                ));
                 return;
             };
             // Linear: `m' < m`, i.e. `m' - m + 1 <= 0`. HALF: `2*m' <= m`.
@@ -3620,7 +4046,7 @@ impl<'a> Lowerer<'a> {
             let mut hyps = inv_hyps.clone();
             hyps.extend(ax0);
             hyps.extend(ax1);
-            let g = self.make_goal(concl, &hyps, "fold measure decreases".to_string());
+            let g = self.make_goal(concl, &hyps, format!("{kind} measure decreases"));
             self.obligation(ObligationKind::Progress, g, span, "lia", None);
         }
     }

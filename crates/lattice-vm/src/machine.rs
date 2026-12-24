@@ -359,11 +359,7 @@ impl<'p> Machine<'p> {
                     let Some(next) = f.region(*target) else {
                         break Err(Trap::Unsupported(format!("region {target} missing")));
                     };
-                    let mut next_env = BTreeMap::new();
-                    for (i, (p, _)) in next.params.iter().enumerate() {
-                        next_env.insert(*p, vals.get(i).cloned().unwrap_or(Value::Unit));
-                    }
-                    env = next_env;
+                    bind_params(&mut env, next, &vals);
                     region_id = *target;
                 }
                 LirTerm::Br {
@@ -387,11 +383,7 @@ impl<'p> Machine<'p> {
                     let Some(next) = f.region(target) else {
                         break Err(Trap::Unsupported(format!("region {target} missing")));
                     };
-                    let mut next_env = BTreeMap::new();
-                    for (i, (p, _)) in next.params.iter().enumerate() {
-                        next_env.insert(*p, vals.get(i).cloned().unwrap_or(Value::Unit));
-                    }
-                    env = next_env;
+                    bind_params(&mut env, next, &vals);
                     region_id = target;
                 }
                 LirTerm::Unreachable => break Err(Trap::Unsupported("reached unreachable".into())),
@@ -553,6 +545,24 @@ impl<'p> Machine<'p> {
                 None
             }
         })
+    }
+}
+
+/// Bind a region's parameters from a jump's arguments.
+///
+/// The environment is *function-wide*, not region-local. SSA ids are unique per
+/// function and a region only ever reads values defined on a path that dominates
+/// it, so forgetting everything but the target's parameters — which is what this
+/// used to do — made every branch and every loop unexecutable with
+/// `LIR value … is undefined`: `if c { x + 1 } else { x - 1 }` could not read
+/// `x`, and no `fold` could read its own head parameters.
+fn bind_params(
+    env: &mut BTreeMap<LirValue, Value>,
+    region: &lattice_lir::lir::LirRegion,
+    vals: &[Value],
+) {
+    for (i, (p, _)) in region.params.iter().enumerate() {
+        env.insert(*p, vals.get(i).cloned().unwrap_or(Value::Unit));
     }
 }
 
