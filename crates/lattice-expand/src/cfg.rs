@@ -226,7 +226,7 @@ mod tests {
                 Box::new(atom("arch", Some("wasm"))),
             )),
         );
-        assert_eq!(eval(&e, &facts).unwrap(), true);
+        assert!(eval(&e, &facts).unwrap());
         let m = eval(
             &CfgExpr::Or(
                 Box::new(atom("os", Some("linux"))),
@@ -248,11 +248,11 @@ mod tests {
     #[test]
     fn features_and_freestanding() {
         let facts = TargetFacts::linux_x86_64().with_features(&["fast_path"]);
-        assert_eq!(eval(&atom("fast_path", None), &facts).unwrap(), true);
-        assert_eq!(eval(&atom("freestanding", None), &facts).unwrap(), false);
+        assert!(eval(&atom("fast_path", None), &facts).unwrap());
+        assert!(!(eval(&atom("freestanding", None), &facts).unwrap()));
         let mut f2 = facts.clone();
         f2.set_feature("fast_path", false);
-        assert_eq!(eval(&atom("fast_path", None), &f2).unwrap(), false);
+        assert!(!(eval(&atom("fast_path", None), &f2).unwrap()));
     }
 
     #[test]

@@ -327,8 +327,8 @@ fn value_types(f: &CoreFn, known: &BTreeMap<ValueId, Type>) -> BTreeMap<ValueId,
             for ins in &r.instrs {
                 let op_ty = op_type(&ins.op);
                 if let (Some(v), Some(t)) = (ins.result, op_ty.clone()) {
-                    if !types.contains_key(&v) {
-                        types.insert(v, t);
+                    if let std::collections::btree_map::Entry::Vacant(e) = types.entry(v) {
+                        e.insert(t);
                         grew = true;
                     }
                 }

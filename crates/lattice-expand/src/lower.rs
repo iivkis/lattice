@@ -3991,7 +3991,6 @@ impl<'a> Lowerer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
-
     fn lower_for(
         &mut self,
         var: &Ident,
@@ -4323,7 +4322,6 @@ impl<'a> Lowerer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
-
     fn lower_while(
         &mut self,
         cond: &Expr,

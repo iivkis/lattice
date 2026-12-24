@@ -359,7 +359,6 @@ fn has_export(attrs: &[lattice_ast::surface::Attr]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
-
 fn add(
     tree: &mut ModuleTree,
     out: &mut Vec<Diagnostic>,

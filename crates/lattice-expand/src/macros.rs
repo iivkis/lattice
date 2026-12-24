@@ -94,7 +94,7 @@ impl MacroTable {
                 // Hygiene: mark the identifiers the *template* introduces before
                 // the caller's fragments are spliced in, so a macro can never
                 // capture a name at the invocation site.
-                let marked = hygienic(&[rhs.clone()], depth);
+                let marked = hygienic(std::slice::from_ref(rhs), depth);
                 let out = flatten(substitute(&marked[0], &binds));
                 if count_tokens(&out) > MAX_TOKENS {
                     return Err(Diagnostic::new(
@@ -123,9 +123,10 @@ impl MacroTable {
                 ItemKind::MacroInvoke {
                     name, tokens, span, ..
                 } => {
-                    match self.expand_items_invocation(name.name.as_str(), tokens, 0, *span, out) {
-                        Some(mut more) => result.append(&mut more),
-                        None => {}
+                    if let Some(mut more) =
+                        self.expand_items_invocation(name.name.as_str(), tokens, 0, *span, out)
+                    {
+                        result.append(&mut more);
                     }
                 }
                 _ => result.push(item.clone()),
@@ -375,10 +376,7 @@ fn take_group(body: &[TokenTree], input: &[TokenTree]) -> Option<usize> {
         return None;
     }
     let mut probe = Bindings::new();
-    match match_fixed_consumed(body, &input[..n], &mut probe) {
-        Some(m) => Some(m),
-        None => None,
-    }
+    match_fixed_consumed(body, &input[..n], &mut probe)
 }
 
 /// Match a fixed pattern against a prefix of `input`; return tokens consumed.
@@ -631,7 +629,7 @@ fn render_into(ts: &[TokenTree], s: &mut String) {
                     }
                     TokenKind::HashLit(h) => {
                         s.push('#');
-                        s.push_str(&h);
+                        s.push_str(h);
                     }
                     TokenKind::HashIdent(h) => {
                         s.push('#');

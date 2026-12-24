@@ -193,6 +193,8 @@ fn ret_type_of(ret: &Option<RetTy>) -> Type {
 }
 
 impl TypeTable {
+    // `out` receives no diagnostics yet (recorded as an open gap in DEVIATIONS.md).
+    #[allow(clippy::only_used_in_recursion)]
     pub fn build(items: &[Item], out: &mut Vec<Diagnostic>) -> TypeTable {
         let mut t = TypeTable::default();
         for item in items {
@@ -227,12 +229,7 @@ impl TypeTable {
                             variants: e
                                 .variants
                                 .iter()
-                                .map(|v| {
-                                    (
-                                        v.name.name.clone(),
-                                        v.payload.iter().map(|p| p.clone()).collect(),
-                                    )
-                                })
+                                .map(|v| (v.name.name.clone(), v.payload.iter().cloned().collect()))
                                 .collect(),
                             repr_c: has_repr_c(&item.attrs),
                             generics: e.generics.params.iter().map(|p| p.name()).collect(),
@@ -591,7 +588,7 @@ impl TypeTable {
 fn has_repr_c(attrs: &[lattice_ast::surface::Attr]) -> bool {
     attrs.iter().any(|a| match a {
         lattice_ast::surface::Attr::Plain { name, args, .. } => {
-            name.name == "repr" && args.iter().any(|arg| arg_matches_c(arg))
+            name.name == "repr" && args.iter().any(arg_matches_c)
         }
         _ => false,
     })
