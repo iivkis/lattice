@@ -1,11 +1,11 @@
 # The gate: one job, no matrix, no third-party actions beyond checkout.
 #
-# Why this shape, measured on this repository (see the timings recorded in
-# REVIEW.md stage 12):
+# Why this shape, measured on this repository (numbers and method in REVIEW.md
+# stage 12; every run so far is 35–45 s end to end):
 #
 #  * One job. The workspace has no external crates, so a single `cargo test`
-#    compiles all 14 crates once (~22 s on a 4-core runner). A matrix would pay
-#    checkout + toolchain + setup per job and buy nothing.
+#    compiles all 14 crates once (13–28 s on a 4-core runner, depending on the
+#    machine GitHub hands out). A matrix would pay setup per job and buy nothing.
 #  * No toolchain action. The runner image already carries a current stable Rust
 #    with rustfmt; installing another costs ~12 s per run. The version actually
 #    used is printed, so the log records it.
