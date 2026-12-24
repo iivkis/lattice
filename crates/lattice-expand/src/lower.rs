@@ -15,7 +15,9 @@
 //! * Terminator contexts are checked, never repaired (`E1004/TERMINATOR_CONTEXT`).
 
 use crate::capture;
-use crate::types::{head_name, index_bound, type_arg_expr, type_args, type_key, TypeTable};
+use crate::types::{
+    head_name, index_bound, scalar_primitive, type_arg_expr, type_args, type_key, TypeTable,
+};
 use lattice_ast::core::{
     ArithKind, ArithMode, CallTarget, CoreFn, CoreInstr, CoreParam, CoreRegion, Decay, FnKind,
     LitVal, Op, PrimTy, RegionId, Terminator, ValueId,
@@ -124,6 +126,9 @@ impl Typed {
 
 #[derive(Clone, Debug)]
 struct Bind {
+    /// The type was written by the programmer (annotated `let`, parameter), so
+    /// it is not a default guess and may be checked against (D-47).
+    declared: bool,
     ty: Type,
     op: Operand,
     label: Label,
@@ -193,6 +198,9 @@ fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
         ExprKind::Lit(Lit::Bool(_)) => head != "bool",
         ExprKind::Lit(Lit::Char(_)) => head != "char",
         ExprKind::Lit(Lit::Str(_)) => true,
+        ExprKind::Lit(Lit::Int {
+            suffix: Some(sfx), ..
+        }) => scalar_primitive(&path_type(sfx, e.span)) != scalar_primitive(ty),
         ExprKind::Lit(Lit::Float { .. }) => is_int || head == "bool" || head == "char",
         ExprKind::Lit(Lit::Int { suffix: None, .. })
         | ExprKind::Unary { .. }
@@ -745,6 +753,12 @@ pub struct Lowerer<'a> {
     table: &'a TypeTable,
     module: Vec<String>,
     fn_name: String,
+    /// The self type of the enclosing `impl`, for `self`, `&self` and `Self`
+    /// in parameter types (D-46). `None` outside an impl.
+    self_ty: Option<Type>,
+    /// Declared result of the function whose body block is about to be lowered;
+    /// taken by that block so nested blocks do not see it (D-47).
+    fn_body_ret: Option<Type>,
     regions: Vec<CoreRegion>,
     cur: usize,
     next_region: u32,
@@ -786,6 +800,8 @@ impl<'a> Lowerer<'a> {
             table,
             module,
             fn_name,
+            self_ty: None,
+            fn_body_ret: None,
             regions: Vec::new(),
             cur: 0,
             next_region: 1,
@@ -908,6 +924,7 @@ impl<'a> Lowerer<'a> {
             last.insert(
                 name.to_string(),
                 Bind {
+                    declared: false,
                     ty,
                     op,
                     label,
@@ -916,6 +933,13 @@ impl<'a> Lowerer<'a> {
                     is_state,
                 },
             );
+        }
+    }
+
+    /// Mark the innermost binding `name` as declared by the programmer (D-47).
+    fn mark_declared(&mut self, name: &str) {
+        if let Some(b) = self.env.last_mut().and_then(|s| s.get_mut(name)) {
+            b.declared = true;
         }
     }
 
@@ -1113,6 +1137,44 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Lower a function declaration into Core.
+    /// `Self` in a parameter type, replaced by the impl's self type (D-46).
+    /// Only the positions a parameter type can hold it are rewritten.
+    fn subst_self(&self, ty: &Type) -> Type {
+        let Some(self_ty) = &self.self_ty else {
+            return ty.clone();
+        };
+        match &ty.kind {
+            TypeKind::Path { path, args }
+                if args.is_empty()
+                    && path.segments.len() == 1
+                    && path.segments[0].name == "Self" =>
+            {
+                self_ty.clone()
+            }
+            TypeKind::Own(inner) => {
+                Type::new(TypeKind::Own(Box::new(self.subst_self(inner))), ty.span)
+            }
+            TypeKind::Borrow {
+                lifetime,
+                mutable,
+                inner,
+            } => Type::new(
+                TypeKind::Borrow {
+                    lifetime: lifetime.clone(),
+                    mutable: *mutable,
+                    inner: Box::new(self.subst_self(inner)),
+                },
+                ty.span,
+            ),
+            _ => ty.clone(),
+        }
+    }
+
+    /// Declare the enclosing impl's self type (D-46).
+    pub fn set_self_ty(&mut self, ty: Type) {
+        self.self_ty = Some(ty);
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
         let entry = self.new_region("entry");
         self.cur = self.index_of(entry);
@@ -1124,17 +1186,25 @@ impl<'a> Lowerer<'a> {
         self.rets = decl
             .ret
             .as_ref()
-            .map(|r| r.components.iter().map(|c| c.ty.clone()).collect())
+            .map(|r| {
+                r.components
+                    .iter()
+                    .map(|c| self.subst_self(&c.ty))
+                    .collect()
+            })
             .unwrap_or_default();
         self.ret_ty = self.rets.clone();
         for p in &decl.params {
-            let ty = p.ty().cloned().unwrap_or_else(|| Type::unit(p.span));
+            let ty = match p.ty() {
+                Some(t) => self.subst_self(t),
+                None => self.self_ty.clone().unwrap_or_else(|| Type::unit(p.span)),
+            };
             let name = match p.named() {
                 Some(n) => n.name.clone(),
                 None => match &p.kind {
                     lattice_ast::surface::ParamKind::SelfRef { mutable } => {
-                        let v = self.fresh_value();
-                        self.emit_to(
+                        // The Ghost result *is* the parameter value (D-46).
+                        let v = self.emit_to(
                             entry,
                             Op::Ghost {
                                 note: "self".into(),
@@ -1142,7 +1212,18 @@ impl<'a> Lowerer<'a> {
                             vec![],
                             vec![],
                         );
-                        let ty_self = Type::unit(p.span);
+                        // `&self` is a borrow of the impl's self type (D-46).
+                        let ty_self = match &self.self_ty {
+                            Some(t) => Type::new(
+                                TypeKind::Borrow {
+                                    lifetime: None,
+                                    mutable: *mutable,
+                                    inner: Box::new(t.clone()),
+                                },
+                                p.span,
+                            ),
+                            None => Type::unit(p.span),
+                        };
                         let mode = if *mutable {
                             Mode::BorrowMut
                         } else {
@@ -1167,8 +1248,9 @@ impl<'a> Lowerer<'a> {
                 ty: ty.clone(),
                 mode,
             });
-            let v = self.fresh_value();
-            self.emit_to(
+            // The Ghost result *is* the parameter value, so erasure can find
+            // the parameter by id (D-46).
+            let v = self.emit_to(
                 entry,
                 Op::Ghost {
                     note: format!("param {name}"),
@@ -1177,6 +1259,7 @@ impl<'a> Lowerer<'a> {
                 vec![],
             );
             self.declare(&name, ty.clone(), Operand::Value(v), Label::Public, false);
+            self.mark_declared(&name);
             self.push_binding_facts(&name, &ty);
         }
         // `requires` clauses become hypotheses where they are linear.
@@ -1199,6 +1282,10 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        self.fn_body_ret = match (&decl.body.tail, self.rets.len()) {
+            (Some(_), 1) => Some(self.rets[0].clone()),
+            _ => None,
+        };
         let body_result = self.lower_block(&decl.body);
         match body_result {
             Ok(v) => {
@@ -1439,6 +1526,9 @@ impl<'a> Lowerer<'a> {
     // -- statements ---------------------------------------------------------
 
     fn lower_block(&mut self, block: &Block) -> Result<Typed, Diagnostic> {
+        // The function body's own tail is checked against the declared result
+        // while its bindings are still in scope (D-47).
+        let fn_ret = self.fn_body_ret.take();
         self.push_scope();
         let mut last = Typed::unit(block.span);
         for stmt in &block.stmts {
@@ -1446,7 +1536,15 @@ impl<'a> Lowerer<'a> {
             last = self.lower_stmt(stmt)?;
         }
         let result = match &block.tail {
-            Some(t) => self.lower_expr(t)?,
+            Some(t) => {
+                let r = self.lower_expr(t)?;
+                if let Some(ret) = &fn_ret {
+                    if let Err(d) = self.check_typed(ret, &r, t) {
+                        self.diags.push(d);
+                    }
+                }
+                r
+            }
             None => last,
         };
         self.pop_scope();
@@ -1466,6 +1564,10 @@ impl<'a> Lowerer<'a> {
                     check_literal_against(t, value)?;
                 }
                 let v = self.lower_expr(value)?;
+                if let Some(t) = ty {
+                    self.check_typed(t, &v, value)?;
+                }
+                let annotated = ty.is_some();
                 let ty = ty.clone().or_else(|| {
                     if matches!(v.ty.kind, TypeKind::Unit) {
                         None
@@ -1475,6 +1577,9 @@ impl<'a> Lowerer<'a> {
                 });
                 let ty = ty.unwrap_or_else(|| Type::unit(*span));
                 self.bind_pattern(pattern, ty.clone(), v.op, v.label)?;
+                if let (true, Pattern::Bind(name)) = (annotated, pattern) {
+                    self.mark_declared(&name.name);
+                }
                 self.record_fold_let(pattern, value, &ty);
                 if let Some(proof) = by {
                     self.record_proof(proof);
@@ -1491,10 +1596,13 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_ASSIGNABLE"));
                 }
                 let existing = self.lookup(&name.name).cloned();
-                if let Some(b) = &existing {
+                if let Some(b) = existing.as_ref().filter(|b| b.declared) {
                     check_literal_against(&b.ty, value)?;
                 }
                 let v = self.lower_expr(value)?;
+                if let Some(b) = existing.as_ref().filter(|b| b.declared) {
+                    self.check_typed(&b.ty.clone(), &v, value)?;
+                }
                 let existing = self.lookup(&name.name).cloned();
                 match existing {
                     Some(b) => {
@@ -1600,6 +1708,9 @@ impl<'a> Lowerer<'a> {
                         check_literal_against(&ret, v)?;
                     }
                     let t = self.lower_expr(v)?;
+                    if let Some(ret) = self.rets.get(i).cloned() {
+                        self.check_typed(&ret, &t, v)?;
+                    }
                     args.push(self.materialise(&t));
                 }
                 let cur = self.regions[self.cur].id;
@@ -3181,8 +3292,11 @@ impl<'a> Lowerer<'a> {
         }
         let mut ops = Vec::new();
         let mut label = Label::Public;
-        for a in args {
+        for (i, a) in args.iter().enumerate() {
             let t = self.lower_expr(a)?;
+            if self.lookup(&name).is_none() {
+                self.check_arg_type(&name, i, a, &t)?;
+            }
             label = label.join(t.label);
             ops.push(self.materialise(&t));
         }
@@ -3227,6 +3341,89 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A value of a trusted scalar type checked against a declared type (D-47).
+    /// Only expressions whose type is certain are checked: declared bindings,
+    /// free functions with a single signature, casts, comparisons, fields.
+    /// Literals are checked by `check_literal_against`.
+    fn check_typed(&self, declared: &Type, t: &Typed, e: &Expr) -> Result<(), Diagnostic> {
+        let Some(want) = scalar_primitive(declared) else {
+            return Ok(());
+        };
+        let Some(have) = self.trusted_scalar(e, t) else {
+            return Ok(());
+        };
+        if want == have {
+            return Ok(());
+        }
+        Err(Diagnostic::new(
+            ErrorCode::Type,
+            e.span,
+            format!("expression has type `{have}`, but `{want}` is declared"),
+        )
+        .with_subcode("TYPE_MISMATCH"))
+    }
+
+    fn trusted_scalar(&self, e: &Expr, t: &Typed) -> Option<String> {
+        match &e.kind {
+            ExprKind::Path { path, .. } if path.segments.len() == 1 => {
+                let b = self.lookup(&path.segments[0].name)?;
+                if b.declared {
+                    scalar_primitive(&b.ty)
+                } else {
+                    None
+                }
+            }
+            ExprKind::Call { callee, .. } => {
+                let ExprKind::Path { path, .. } = &callee.kind else {
+                    return None;
+                };
+                if path.segments.len() != 1 {
+                    return None;
+                }
+                let name = &path.segments[0].name;
+                if self.lookup(name).is_some() || self.table.ambiguous_sigs.contains(name) {
+                    return None;
+                }
+                scalar_primitive(self.table.sigs.get(name)?)
+            }
+            ExprKind::Cast { ty, .. } => scalar_primitive(ty),
+            ExprKind::Binary { op, .. }
+                if matches!(
+                    op,
+                    BinOp::Eq
+                        | BinOp::Ne
+                        | BinOp::Lt
+                        | BinOp::Le
+                        | BinOp::Gt
+                        | BinOp::Ge
+                        | BinOp::And
+                        | BinOp::Or
+                ) =>
+            {
+                Some("bool".to_string())
+            }
+            ExprKind::Field { .. } => scalar_primitive(&t.ty),
+            _ => None,
+        }
+    }
+
+    /// Argument `i` (parameter slot `slot`) against the callee's declared type.
+    fn check_arg_type(
+        &self,
+        name: &str,
+        slot: usize,
+        a: &Expr,
+        t: &Typed,
+    ) -> Result<(), Diagnostic> {
+        let Some(sig) = self.table.unsigned_params.get(name) else {
+            return Ok(());
+        };
+        match sig.ty(slot) {
+            Some(ty) => self.check_typed(ty, t, a),
+            None => Ok(()),
+        }
+    }
+
     /// Literal-typed arguments of a call against the declared parameter types.
     /// `first_slot` is the parameter index of `args[0]` (1 for a method call,
     /// whose receiver is slot 0).
@@ -3263,8 +3460,10 @@ impl<'a> Lowerer<'a> {
         let base = self.materialise(&r);
         let mut ops = vec![base];
         let mut label = r.label;
-        for a in args {
+        let first_slot = usize::from(has_self);
+        for (i, a) in args.iter().enumerate() {
             let t = self.lower_expr(a)?;
+            self.check_arg_type(name, first_slot + i, a, &t)?;
             label = label.join(t.label);
             ops.push(self.materialise(&t));
         }

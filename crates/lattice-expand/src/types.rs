@@ -64,6 +64,16 @@ impl UnsignedSig {
     }
 }
 
+/// Record a return type by name; a second, different type makes the name ambiguous.
+fn put_sig(t: &mut TypeTable, name: &str, ret: Type) {
+    if let Some(old) = t.sigs.get(name) {
+        if type_key(old) != type_key(&ret) {
+            t.ambiguous_sigs.insert(name.to_string());
+        }
+    }
+    t.sigs.insert(name.to_string(), ret);
+}
+
 fn record_unsigned(t: &mut TypeTable, name: &str, params: &[lattice_ast::surface::Param]) {
     let sig = UnsignedSig::of(params);
     match t.unsigned_params.get_mut(name) {
@@ -107,6 +117,9 @@ pub struct TypeTable {
     /// Parameter types by function or method name (D-44 and literal argument
     /// checks). Several declarations can share a name; see [`UnsignedSig::merge`].
     pub unsigned_params: BTreeMap<String, UnsignedSig>,
+    /// Function names declared more than once with different return types.
+    /// A call to one of these has no trusted result type (D-47).
+    pub ambiguous_sigs: std::collections::BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -119,6 +132,25 @@ pub struct ForeignInfo {
 
 /// Declared result type of a signature: the single component's type, a tuple
 /// for several components (`-> (a: A, b: B)`), or `()` when there is none.
+/// The primitive a scalar type name denotes after C-alias normalisation
+/// (`c_int` is `i32` on the supported 64-bit targets, §7.2), or `None` for
+/// anything that is not a scalar primitive.
+pub fn scalar_primitive(ty: &Type) -> Option<String> {
+    let name = match head_name(ty).as_str() {
+        "c_int" => "i32".to_string(),
+        "c_uint" => "u32".to_string(),
+        "c_long" | "c_ssize_t" => "i64".to_string(),
+        "c_ulong" | "c_size_t" => "u64".to_string(),
+        other => other.to_string(),
+    };
+    let scalar = is_integer_name(&name)
+        || matches!(
+            name.as_str(),
+            "f16" | "bf16" | "f32" | "f64" | "bool" | "char"
+        );
+    scalar.then_some(name)
+}
+
 /// `true` for any integer primitive (signed, unsigned, C aliases).
 pub fn is_integer_name(name: &str) -> bool {
     matches!(
@@ -235,7 +267,7 @@ impl TypeTable {
                     t.aliases.insert(a.name.name.clone(), a.ty.clone());
                 }
                 ItemKind::Fn(f) => {
-                    t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                    put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
                     record_unsigned(&mut t, &f.name.name, &f.params);
                 }
                 ItemKind::Extern(blk) => {
@@ -243,14 +275,14 @@ impl TypeTable {
                     // results are typed like any other call's, not by the C
                     // symbol's name.
                     for f in &blk.items {
-                        t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                        put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
                         record_unsigned(&mut t, &f.name.name, &f.params);
                     }
                 }
                 ItemKind::Trait(tr) => {
                     for item in &tr.items {
                         if let TraitItem::Fn(f) = item {
-                            t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                            put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
                             record_unsigned(&mut t, &f.name.name, &f.params);
                         }
                     }
@@ -258,7 +290,7 @@ impl TypeTable {
                 ItemKind::Impl(imp) => {
                     for item in &imp.items {
                         if let ImplItem::Fn(f) = item {
-                            t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                            put_sig(&mut t, &f.name.name, ret_type_of(&f.ret));
                             record_unsigned(&mut t, &f.name.name, &f.params);
                         }
                     }

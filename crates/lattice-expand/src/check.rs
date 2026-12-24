@@ -209,12 +209,23 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     for (module, item) in &flat {
         match &item.kind {
             ItemKind::Fn(decl) => {
-                lower_one(decl, module, &types, &mut lowered);
+                lower_one(decl, &decl.name.name, None, module, &types, &mut lowered);
             }
             ItemKind::Impl(imp) => {
+                // A method is called as `Type::name` (`lower_method`), so it is
+                // lowered under that qualified name (D-45).
+                let owner = lattice_expand_head(&imp.self_ty);
                 for it in &imp.items {
                     if let lattice_ast::surface::ImplItem::Fn(decl) = it {
-                        lower_one(decl, module, &types, &mut lowered);
+                        let qualified = format!("{owner}::{}", decl.name.name);
+                        lower_one(
+                            decl,
+                            &qualified,
+                            Some(&imp.self_ty),
+                            module,
+                            &types,
+                            &mut lowered,
+                        );
                     }
                 }
             }
@@ -262,7 +273,19 @@ fn synth_entry(decl: &FnDecl) -> name::ItemEntry {
     }
 }
 
-fn lower_one(decl: &FnDecl, module: &[String], types: &TypeTable, out: &mut Lowered) {
+/// The head name of an impl's self type, as method calls spell it.
+fn lattice_expand_head(ty: &lattice_ast::surface::Type) -> String {
+    crate::types::head_name(ty)
+}
+
+fn lower_one(
+    decl: &FnDecl,
+    name: &str,
+    self_ty: Option<&lattice_ast::surface::Type>,
+    module: &[String],
+    types: &TypeTable,
+    out: &mut Lowered,
+) {
     let kind = if decl.is_stream {
         lattice_ast::core::FnKind::Stream
     } else if decl.chor.is_some() {
@@ -270,7 +293,10 @@ fn lower_one(decl: &FnDecl, module: &[String], types: &TypeTable, out: &mut Lowe
     } else {
         lattice_ast::core::FnKind::Sync
     };
-    let mut lowerer = lower::Lowerer::new(types, module.to_vec(), decl.name.name.clone());
+    let mut lowerer = lower::Lowerer::new(types, module.to_vec(), name.to_string());
+    if let Some(t) = self_ty {
+        lowerer.set_self_ty(t.clone());
+    }
     let f = lowerer.lower_fn(decl, kind);
     if let Some(f) = f {
         out.funcs.push(f);
