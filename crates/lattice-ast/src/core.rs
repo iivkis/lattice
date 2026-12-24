@@ -1095,6 +1095,7 @@ pub const ATTRIBUTES: &[&str] = &[
     "out",
     "example",
     "builtin",
+    "derive",
 ];
 
 /// Derived predicates of §4.1.

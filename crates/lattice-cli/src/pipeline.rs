@@ -31,6 +31,17 @@ impl Analyzed {
     pub fn function_names(&self) -> Vec<String> {
         self.core.functions.iter().map(|f| f.name.clone()).collect()
     }
+
+    /// Erasure options carrying the module's aggregate layout. Without it,
+    /// struct parameters and fields are dropped from LIR (D-49).
+    pub fn erase_options(&self) -> lattice_lir::erase::EraseOptions {
+        let items = self
+            .expansion
+            .as_ref()
+            .map(|ex| ex.items.as_slice())
+            .unwrap_or(&[]);
+        lattice_lir::erase::EraseOptions::new(lattice_lir::layout::LayoutEnv::from_items(items))
+    }
 }
 
 /// Analysis options that map onto declared policy rather than convenience.

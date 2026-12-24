@@ -199,11 +199,13 @@ fn the_backend_gets_a_machine_index_and_a_scalar_element() {
 /// stays 0 of 10.
 #[test]
 fn the_rows_outside_d28_are_still_red_and_named() {
-    // `len()` of a statically sized array loads a "length field" through a null
-    // offset instead of folding to the constant (D-33).
+    // `len()` of a statically sized array does not fold to the constant (D-33):
+    // now that `a.len()` parses as a zero-argument method call rather than a
+    // field projection, lowering reaches `Op::Len`, but the backend still emits
+    // an unimplemented `lat_alloc_len` intrinsic instead of `ret i64 4`.
     match llvm_ir("len_const.lat") {
         Ok(ir) => assert!(
-            ir.contains("load ptr") && !ir.contains("ret i64 4"),
+            ir.contains("lat_alloc_len") && !ir.contains("ret i64 4"),
             "D-33 is expected here: `len()` does not fold to 4:\n{ir}"
         ),
         Err(d) => assert!(d.contains("E5005"), "unexpected diagnostic: {d}"),

@@ -135,6 +135,12 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     // Expression-level invocations are expanded where they are lowered.
     expanded.retain(|i| !matches!(&i.kind, ItemKind::Macro(_) | ItemKind::Syntax(_)));
 
+    // 2b. `#[derive(...)]` synthesis. Runs before name/type collection so
+    // generated impls are checked, lowered and certified exactly like source.
+    let mut derive_diags = Vec::new();
+    crate::derive::expand_derives(&mut expanded, &mut derive_diags);
+    ex.diagnostics.append(&mut derive_diags);
+
     // 3. Items, modules and visibility.
     let mut name_diags = Vec::new();
     let tree = name::collect(&expanded, &[], &mut name_diags);
@@ -205,12 +211,12 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     for (module, item) in &flat {
         match &item.kind {
             ItemKind::Fn(decl) => {
-                lower_one(decl, module, &types, &mut lowered);
+                lower_one(decl, module, &types, &mut lowered, None);
             }
             ItemKind::Impl(imp) => {
                 for it in &imp.items {
                     if let lattice_ast::surface::ImplItem::Fn(decl) = it {
-                        lower_one(decl, module, &types, &mut lowered);
+                        lower_one(decl, module, &types, &mut lowered, Some(&imp.self_ty));
                     }
                 }
             }
@@ -258,7 +264,13 @@ fn synth_entry(decl: &FnDecl) -> name::ItemEntry {
     }
 }
 
-fn lower_one(decl: &FnDecl, module: &[String], types: &TypeTable, out: &mut Lowered) {
+fn lower_one(
+    decl: &FnDecl,
+    module: &[String],
+    types: &TypeTable,
+    out: &mut Lowered,
+    self_ty: Option<&lattice_ast::surface::Type>,
+) {
     let kind = if decl.is_stream {
         lattice_ast::core::FnKind::Stream
     } else if decl.chor.is_some() {
@@ -267,6 +279,9 @@ fn lower_one(decl: &FnDecl, module: &[String], types: &TypeTable, out: &mut Lowe
         lattice_ast::core::FnKind::Sync
     };
     let mut lowerer = lower::Lowerer::new(types, module.to_vec(), decl.name.name.clone());
+    if let Some(ty) = self_ty {
+        lowerer.set_self_ty(ty.clone());
+    }
     let f = lowerer.lower_fn(decl, kind);
     if let Some(f) = f {
         out.funcs.push(f);

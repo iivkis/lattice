@@ -5,7 +5,7 @@
 //! rules are C11's: fields in declaration order, each at its natural alignment,
 //! the aggregate padded to its strictest member.
 
-use lattice_ast::surface::{Type, TypeKind};
+use lattice_ast::surface::{Item, ItemKind, Type, TypeKind};
 use std::collections::BTreeMap;
 
 /// How a type may be laid out.
@@ -138,6 +138,39 @@ impl LayoutEnv {
             TypeKind::Own(inner) => self.layout(inner),
             _ => None,
         }
+    }
+
+    /// Build the erasure layout from the expanded items of a module, recursing
+    /// through nested `mod`s. The CLI's `EraseOptions::default()` used to have
+    /// an empty environment, so every user struct erased to `None`: struct
+    /// parameters of derived methods (`&self`, `other: S`) disappeared from LIR
+    /// and the VM trapped with `E5005` (`LIR value %v is undefined`).
+    pub fn from_items(items: &[Item]) -> LayoutEnv {
+        fn collect(items: &[Item], env: &mut LayoutEnv) {
+            for item in items {
+                match &item.kind {
+                    ItemKind::Struct(s) => {
+                        // Value aggregates carry their fields in declaration
+                        // order in the VM/by-value lowering; give every struct
+                        // a layout so its parameters and fields survive erasure.
+                        env.add_struct(
+                            s.name.name.clone(),
+                            Repr::C,
+                            s.fields.iter().map(|f| f.ty.clone()).collect(),
+                        );
+                    }
+                    ItemKind::Mod(m) => {
+                        if let Some(inner) = &m.items {
+                            collect(inner, env);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut env = LayoutEnv::default();
+        collect(items, &mut env);
+        env
     }
 
     /// `_Static_assert` lines for every `repr(C)` struct in the environment.
