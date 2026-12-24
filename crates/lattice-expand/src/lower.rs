@@ -169,6 +169,51 @@ fn const_int(e: &Expr) -> Option<i128> {
     }
 }
 
+/// A literal expression checked against a declared type (SPEC §3.1). Only
+/// primitive declared types and literal forms whose type is certain are
+/// checked; anything else is left to the rest of the lowering.
+///
+/// * a negative constant where an unsigned integer is required → `NEGATIVE_UNSIGNED`;
+/// * a literal of another primitive class (`true` for an integer, `2.5` for an
+///   integer, `'a'` for a number, `"s"` for any scalar) → `LITERAL_MISMATCH`.
+///
+/// An unsuffixed integer may initialise a float, as before.
+fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
+    if is_unsigned_int(ty) && matches!(const_int(e), Some(v) if v < 0) {
+        return Err(negative_unsigned(e.span, ty));
+    }
+    let head = head_name(ty);
+    let is_int = crate::types::is_integer_name(&head);
+    let is_float = matches!(head.as_str(), "f16" | "bf16" | "f32" | "f64");
+    let is_scalar = is_int || is_float || matches!(head.as_str(), "bool" | "char");
+    if !is_scalar {
+        return Ok(());
+    }
+    let mismatch = match &e.kind {
+        ExprKind::Lit(Lit::Bool(_)) => head != "bool",
+        ExprKind::Lit(Lit::Char(_)) => head != "char",
+        ExprKind::Lit(Lit::Str(_)) => true,
+        ExprKind::Lit(Lit::Float { .. }) => is_int || head == "bool" || head == "char",
+        ExprKind::Lit(Lit::Int { suffix: None, .. })
+        | ExprKind::Unary { .. }
+        | ExprKind::Binary { .. }
+            if const_int(e).is_some() =>
+        {
+            head == "bool" || head == "char"
+        }
+        _ => false,
+    };
+    if mismatch {
+        return Err(Diagnostic::new(
+            ErrorCode::Type,
+            e.span,
+            format!("literal does not have the declared type `{head}`"),
+        )
+        .with_subcode("LITERAL_MISMATCH"));
+    }
+    Ok(())
+}
+
 /// `E2001/NEGATIVE_UNSIGNED` (D-44): a negative constant where an unsigned
 /// integer is required (annotated `let`, unsigned return, unsigned argument).
 fn negative_unsigned(span: Span, ty: &Type) -> Diagnostic {
@@ -1147,11 +1192,10 @@ impl<'a> Lowerer<'a> {
         // D-44: a negative constant tail for an unsigned result is rejected.
         if let Some(tail) = &decl.body.tail {
             if let Some(ret) = self.rets.first().cloned() {
-                if self.rets.len() == 1
-                    && is_unsigned_int(&ret)
-                    && matches!(const_int(tail), Some(v) if v < 0)
-                {
-                    self.diags.push(negative_unsigned(tail.span, &ret));
+                if self.rets.len() == 1 {
+                    if let Err(d) = check_literal_against(&ret, tail) {
+                        self.diags.push(d);
+                    }
                 }
             }
         }
@@ -1419,9 +1463,7 @@ impl<'a> Lowerer<'a> {
                 span,
             } => {
                 if let Some(t) = ty {
-                    if is_unsigned_int(t) && matches!(const_int(value), Some(v) if v < 0) {
-                        return Err(negative_unsigned(value.span, t));
-                    }
+                    check_literal_against(t, value)?;
                 }
                 let v = self.lower_expr(value)?;
                 let ty = ty.clone().or_else(|| {
@@ -1447,6 +1489,10 @@ impl<'a> Lowerer<'a> {
                         format!("`{}` is a loop index and is not assignable", name.name),
                     )
                     .with_subcode("NOT_ASSIGNABLE"));
+                }
+                let existing = self.lookup(&name.name).cloned();
+                if let Some(b) = &existing {
+                    check_literal_against(&b.ty, value)?;
                 }
                 let v = self.lower_expr(value)?;
                 let existing = self.lookup(&name.name).cloned();
@@ -1551,9 +1597,7 @@ impl<'a> Lowerer<'a> {
                 let mut args = Vec::new();
                 for (i, v) in values.iter().enumerate() {
                     if let Some(ret) = self.rets.get(i).cloned() {
-                        if is_unsigned_int(&ret) && matches!(const_int(v), Some(x) if x < 0) {
-                            return Err(negative_unsigned(v.span, &ret));
-                        }
+                        check_literal_against(&ret, v)?;
                     }
                     let t = self.lower_expr(v)?;
                     args.push(self.materialise(&t));
@@ -3133,20 +3177,7 @@ impl<'a> Lowerer<'a> {
         }
         // D-44: a negative constant cannot be passed for an unsigned parameter.
         if self.lookup(&name).is_none() {
-            if let Some(flags) = self.table.unsigned_params.get(&name) {
-                for (i, a) in args.iter().enumerate() {
-                    if flags.get(i) == Some(&true) && matches!(const_int(a), Some(v) if v < 0) {
-                        return Err(Diagnostic::new(
-                            ErrorCode::Type,
-                            a.span,
-                            format!(
-                                "negative constant passed for an unsigned parameter of `{name}`"
-                            ),
-                        )
-                        .with_subcode("NEGATIVE_UNSIGNED"));
-                    }
-                }
-            }
+            self.check_args(&name, 0, args)?;
         }
         let mut ops = Vec::new();
         let mut label = Label::Public;
@@ -3196,6 +3227,21 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Literal-typed arguments of a call against the declared parameter types.
+    /// `first_slot` is the parameter index of `args[0]` (1 for a method call,
+    /// whose receiver is slot 0).
+    fn check_args(&self, name: &str, first_slot: usize, args: &[Expr]) -> Result<(), Diagnostic> {
+        let Some(sig) = self.table.unsigned_params.get(name) else {
+            return Ok(());
+        };
+        for (i, a) in args.iter().enumerate() {
+            if let Some(ty) = sig.ty(first_slot + i) {
+                check_literal_against(ty, a)?;
+            }
+        }
+        Ok(())
+    }
+
     fn lower_method(
         &mut self,
         recv: &Expr,
@@ -3203,6 +3249,16 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // Methods take their receiver in slot 0 of the signature. A method with
+        // no `self` (an associated function) is not called with `.`.
+        let has_self = self
+            .table
+            .unsigned_params
+            .get(name)
+            .is_some_and(|s| s.has_self);
+        if has_self {
+            self.check_args(name, 1, args)?;
+        }
         let r = self.lower_expr(recv)?;
         let base = self.materialise(&r);
         let mut ops = vec![base];

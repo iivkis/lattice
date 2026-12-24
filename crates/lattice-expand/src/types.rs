@@ -10,6 +10,70 @@ use lattice_ast::surface::{
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::BTreeMap;
 
+/// Parameter types of the functions (free, method, trait, extern) called
+/// `name`. A slot's type is known only if *every* declaration with that name
+/// gives the same type there, so a clash never produces a false error.
+#[derive(Clone, Debug, Default)]
+pub struct UnsignedSig {
+    /// The declaration takes `self` (its first slot is the receiver).
+    pub has_self: bool,
+    /// One entry per declared parameter, `self` included (`None`: unknown or
+    /// the receiver).
+    pub tys: Vec<Option<Type>>,
+}
+
+impl UnsignedSig {
+    fn of(params: &[lattice_ast::surface::Param]) -> UnsignedSig {
+        let has_self = params
+            .iter()
+            .any(|p| matches!(p.kind, ParamKind::SelfValue | ParamKind::SelfRef { .. }));
+        let tys = params
+            .iter()
+            .filter_map(|p| match &p.kind {
+                ParamKind::SelfValue | ParamKind::SelfRef { .. } => Some(None),
+                ParamKind::Named { ty, .. } => Some(Some(ty.clone())),
+                ParamKind::AttrOnly(_) => None,
+            })
+            .collect();
+        UnsignedSig { has_self, tys }
+    }
+
+    /// Combine two declarations of one name: a slot keeps its type only if
+    /// both agree; differing receiver shapes disable the check.
+    fn merge(&mut self, other: UnsignedSig) {
+        if self.has_self != other.has_self {
+            self.tys.clear();
+            return;
+        }
+        let n = self.tys.len().min(other.tys.len());
+        self.tys.truncate(n);
+        for (i, slot) in self.tys.iter_mut().enumerate() {
+            let same = match (&*slot, &other.tys[i]) {
+                (Some(a), Some(b)) => type_key(a) == type_key(b),
+                _ => false,
+            };
+            if !same {
+                *slot = None;
+            }
+        }
+    }
+
+    /// The declared type of slot `i`, if known.
+    pub fn ty(&self, i: usize) -> Option<&Type> {
+        self.tys.get(i).and_then(|t| t.as_ref())
+    }
+}
+
+fn record_unsigned(t: &mut TypeTable, name: &str, params: &[lattice_ast::surface::Param]) {
+    let sig = UnsignedSig::of(params);
+    match t.unsigned_params.get_mut(name) {
+        Some(existing) => existing.merge(sig),
+        None => {
+            t.unsigned_params.insert(name.to_string(), sig);
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StructInfo {
     pub name: String,
@@ -40,9 +104,9 @@ pub struct TypeTable {
     /// Declared return types of functions and trait methods, by name (§3.1).
     /// A call's result is typed by its signature, never by the callee's name.
     pub sigs: BTreeMap<String, Type>,
-    /// Free functions by name: which parameters have an unsigned integer type
-    /// (D-44: a negative constant argument is rejected for these).
-    pub unsigned_params: BTreeMap<String, Vec<bool>>,
+    /// Parameter types by function or method name (D-44 and literal argument
+    /// checks). Several declarations can share a name; see [`UnsignedSig::merge`].
+    pub unsigned_params: BTreeMap<String, UnsignedSig>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -55,6 +119,26 @@ pub struct ForeignInfo {
 
 /// Declared result type of a signature: the single component's type, a tuple
 /// for several components (`-> (a: A, b: B)`), or `()` when there is none.
+/// `true` for any integer primitive (signed, unsigned, C aliases).
+pub fn is_integer_name(name: &str) -> bool {
+    matches!(
+        name,
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "c_int"
+            | "c_uint"
+            | "c_long"
+            | "c_ulong"
+            | "c_size_t"
+            | "c_ssize_t"
+    )
+}
+
 /// `true` for an unsigned integer type (`u8`..`u64`, `c_uint`, `c_size_t`).
 pub fn unsigned_int_name(ty: &Type) -> bool {
     matches!(
@@ -152,15 +236,7 @@ impl TypeTable {
                 }
                 ItemKind::Fn(f) => {
                     t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
-                    let flags = f
-                        .params
-                        .iter()
-                        .filter_map(|p| match &p.kind {
-                            ParamKind::Named { ty, .. } => Some(unsigned_int_name(ty)),
-                            _ => None,
-                        })
-                        .collect();
-                    t.unsigned_params.insert(f.name.name.clone(), flags);
+                    record_unsigned(&mut t, &f.name.name, &f.params);
                 }
                 ItemKind::Extern(blk) => {
                     // A `bind` block declares ordinary signatures (§7.2): its
@@ -168,12 +244,14 @@ impl TypeTable {
                     // symbol's name.
                     for f in &blk.items {
                         t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                        record_unsigned(&mut t, &f.name.name, &f.params);
                     }
                 }
                 ItemKind::Trait(tr) => {
                     for item in &tr.items {
                         if let TraitItem::Fn(f) = item {
                             t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                            record_unsigned(&mut t, &f.name.name, &f.params);
                         }
                     }
                 }
@@ -181,6 +259,7 @@ impl TypeTable {
                     for item in &imp.items {
                         if let ImplItem::Fn(f) = item {
                             t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                            record_unsigned(&mut t, &f.name.name, &f.params);
                         }
                     }
                 }
