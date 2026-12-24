@@ -1,4 +1,10 @@
-unsafe fn raw_vec_xor(buf: own Arr[u8, 128], key: u8) -> own Arr[u8, 128]
+// SPEC §14.3 normative reference program — see corpus/CASES.md.
+// Root: `pub` — the item is a library entry point, so it must not be
+// reported as E7001/DEAD_DECL. Once the manifest is read (§1.2, D-06)
+// `kind = "lib"` makes `pub` functions policy roots by itself.
+// Verbatim from the specification.
+
+pub unsafe fn raw_vec_xor(buf: own Arr[u8, 128], key: u8) -> own Arr[u8, 128]
   eff() cost(time <= 18, work <= 26, mem = 0)
 {
   let (ptr, region, cap) = buf.expose_raw();

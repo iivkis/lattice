@@ -1618,6 +1618,15 @@ impl<'a> Lowerer<'a> {
                     ty: ty.clone(),
                     label,
                 });
+                // Each element is bound to *its* component type, never to the
+                // tuple type: `let (rc, st, db) = f();` with `f` returning
+                // `(c_int, Option[Stmt], own Db)` must not make `rc` an owned
+                // `Db`-carrying tuple (that turned an `i32` into a linear value
+                // and made the second use of `rc` a "double consume").
+                let comps = match &ty.kind {
+                    TypeKind::Tuple(ts) if ts.len() == ps.len() => Some(ts.clone()),
+                    _ => None,
+                };
                 for (i, p) in ps.iter().enumerate() {
                     let v = self.emit(
                         Op::Field {
@@ -1627,7 +1636,11 @@ impl<'a> Lowerer<'a> {
                         vec![base],
                         vec![],
                     );
-                    self.bind_pattern(p, ty.clone(), Operand::Value(v), label)?;
+                    let elem_ty = comps
+                        .as_ref()
+                        .map(|ts| ts[i].clone())
+                        .unwrap_or_else(|| ty.clone());
+                    self.bind_pattern(p, elem_ty, Operand::Value(v), label)?;
                 }
             }
             Pattern::Path { path, args, .. } => {
@@ -1648,10 +1661,26 @@ impl<'a> Lowerer<'a> {
                             variants: 2,
                         },
                         vec![base],
-                        vec![LitVal::Sym(variant)],
+                        vec![LitVal::Sym(variant.clone())],
                     );
-                    for p in ps {
-                        self.bind_pattern(p, ty.clone(), Operand::Value(projected), label)?;
+                    // Enum payloads are typed by the variant's declaration
+                    // (§4.1), not by the enum type: `Some(st)` binds a
+                    // `SqliteStmt`, not an `Option[SqliteStmt]`.
+                    let payload = head_name(&ty);
+                    let fields = self
+                        .table
+                        .enums
+                        .get(&payload)
+                        .and_then(|e| {
+                            e.variants
+                                .iter()
+                                .find(|(v, _)| v == &variant)
+                                .map(|(_, fs)| fs.clone())
+                        })
+                        .unwrap_or_default();
+                    for (i, p) in ps.iter().enumerate() {
+                        let elem_ty = fields.get(i).cloned().unwrap_or_else(|| ty.clone());
+                        self.bind_pattern(p, elem_ty, Operand::Value(projected), label)?;
                     }
                 }
             }
@@ -2843,7 +2872,16 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Type of a call's result.
+    ///
+    /// The declared return type of the callee comes first: typing `let x = g();`
+    /// by the *name* `g` made every call result look like an unknown owned value
+    /// — which is how a `Copy` scalar started being consumed on its first use
+    /// (and how a struct built from a call's result got a nonsense field type).
     fn call_result_type(&self, name: &str, span: Span) -> Type {
+        if let Some(ret) = self.table.sigs.get(name) {
+            return ret.clone();
+        }
         // Known signatures from `core`/`std` that the lowering needs; anything
         // else is an opaque named type.
         match name {

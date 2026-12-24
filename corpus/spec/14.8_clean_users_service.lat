@@ -1,3 +1,9 @@
+// SPEC §14.8 normative reference program — see corpus/CASES.md.
+// Root: `pub` — the item is a library entry point, so it must not be
+// reported as E7001/DEAD_DECL. Once the manifest is read (§1.2, D-06)
+// `kind = "lib"` makes `pub` functions policy roots by itself.
+// Normalised: the spec writes `Result<Option[Self::Id], u32>`; the fixture uses the §3.1 grammar's `Result[Option[Self::Id], u32]` (angle brackets are a spec typo, recorded in DEVIATIONS as an errata candidate).
+
 mod users {
   pub type UserId = u64;
   pub struct CreateUserReq { name: own StringBuf[128], email: own StringBuf[256] }

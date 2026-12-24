@@ -1,6 +1,12 @@
+// SPEC §14.4 normative reference program — see corpus/CASES.md.
+// Root: `pub` — the item is a library entry point, so it must not be
+// reported as E7001/DEAD_DECL. Once the manifest is read (§1.2, D-06)
+// `kind = "lib"` makes `pub` functions policy roots by itself.
+// Verbatim from the specification.
+
 // helpers (signatures): try_debit(&cap, db, amt) -> Result[(db, own Escrow[u64]), (db, SqlErr)]
 // credit(&cap, db, esc) -> db; refund(&cap, db, esc, err) -> db
-chor fn atomic_transfer @nodes [bank_a, bank_b]
+pub chor fn atomic_transfer @nodes [bank_a, bank_b]
     (db_a@bank_a: own sql::SqliteDb, db_b@bank_b: own sql::SqliteDb,
      cap_a@bank_a: &Cap[sql], cap_b@bank_b: &Cap[sql], amt@bank_a: u64)
   -> (db_a: own sql::SqliteDb @bank_a, db_b: own sql::SqliteDb @bank_b)

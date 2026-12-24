@@ -1,0 +1,16 @@
+// MIN §4.1 / 14.10 — a struct whose fields are all `Copy` is `Copy`.
+// Expected: clean (a derived predicate, not a special case in the checker).
+pub struct P { a: u64 }
+
+pub fn mk() -> P
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  P { a: 1 }
+}
+
+pub fn f() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let p = mk();
+  p.a + p.a
+}

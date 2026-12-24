@@ -1,0 +1,11 @@
+// MIN §5 / 14.6 — the slice obligation must name the source expression.
+// Open: E2002. The goal is stated over `#v<id>` (the *value* of `hi`), which no
+// hypothesis mentions, so it is unprovable however strong `requires` is — the
+// same naming defect D-17 fixed for shifts and divisors.
+pub fn win[const n: Nat](xs: &Arr[f64, n], lo: u64, hi: u64) -> u64
+  requires n >= 1 && lo <= hi && hi <= n
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let win = &xs[lo..hi];
+  win.len()
+}

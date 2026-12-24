@@ -1,0 +1,14 @@
+// MIN §4.2 / 14.8 — a tuple of `Copy` elements from a call.
+// Was: E3001 on the second use of `a`. Expected now: clean.
+pub fn pair() -> (u64, u64)
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  (1, 2)
+}
+
+pub fn both() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let (a, b) = pair();
+  a + b + a
+}

@@ -1,0 +1,13 @@
+// MIN §4 / 14.7, 14.3 — result of a callee with no declared signature.
+// Open: E3001. `read[u32]` and `vec_splat` are builtins (§7.1), so their
+// results are `u32` and a vector — but the lowering types an unknown callee's
+// result by the *callee's name* ("read", "vec_splat"), which is not `Copy`, so
+// the binding looks linear and the second use is a "double consume".
+// No regression risk in pinning this: the fix is a table of builtin signatures
+// (§7.1 MMIO `read`/`write`, §4.6 vector ops), not a relaxation.
+pub fn mmio_bit(mmio: own Mmio[0x1000, 16, 4]) -> u32
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let st = unsafe { mmio.read[u32](0x04) };
+  if st & 0x20 == 0 { st } else { st + 1 }
+}

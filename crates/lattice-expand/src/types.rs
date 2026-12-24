@@ -4,7 +4,7 @@
 //! this module only builds the environment and reports `E2005`/`E2006` etc.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{Item, ItemKind, Type, TypeArg, TypeKind};
+use lattice_ast::surface::{ImplItem, Item, ItemKind, RetTy, TraitItem, Type, TypeArg, TypeKind};
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::BTreeMap;
 
@@ -33,6 +33,9 @@ pub struct TypeTable {
     pub foreign: BTreeMap<String, ForeignInfo>,
     /// `opaque type` with no foreign attribute
     pub opaque: BTreeMap<String, String>,
+    /// Declared return types of functions and trait methods, by name (§3.1).
+    /// A call's result is typed by its signature, never by the callee's name.
+    pub sigs: BTreeMap<String, Type>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,6 +44,21 @@ pub struct ForeignInfo {
     pub null: String,
     pub drop: Option<String>,
     pub thread_safe: bool,
+}
+
+/// Declared result type of a signature: the single component's type, a tuple
+/// for several components (`-> (a: A, b: B)`), or `()` when there is none.
+fn ret_type_of(ret: &Option<RetTy>) -> Type {
+    match ret {
+        None => Type::unit(lattice_ast::span::Span::dummy()),
+        Some(r) => match r.components.as_slice() {
+            [one] => one.ty.clone(),
+            many => Type {
+                kind: TypeKind::Tuple(many.iter().map(|c| c.ty.clone()).collect()),
+                span: r.span,
+            },
+        },
+    }
 }
 
 impl TypeTable {
@@ -116,6 +134,31 @@ impl TypeTable {
                 ItemKind::TypeAlias(a) => {
                     t.aliases.insert(a.name.name.clone(), a.ty.clone());
                 }
+                ItemKind::Fn(f) => {
+                    t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                }
+                ItemKind::Extern(blk) => {
+                    // A `bind` block declares ordinary signatures (§7.2): its
+                    // results are typed like any other call's, not by the C
+                    // symbol's name.
+                    for f in &blk.items {
+                        t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                    }
+                }
+                ItemKind::Trait(tr) => {
+                    for item in &tr.items {
+                        if let TraitItem::Fn(f) = item {
+                            t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                        }
+                    }
+                }
+                ItemKind::Impl(imp) => {
+                    for item in &imp.items {
+                        if let ImplItem::Fn(f) = item {
+                            t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                        }
+                    }
+                }
                 ItemKind::Mod(m) => {
                     if let Some(inner) = &m.items {
                         let sub = TypeTable::build(inner, out);
@@ -133,6 +176,9 @@ impl TypeTable {
                         }
                         for (k, v) in sub.opaque {
                             t.opaque.entry(k).or_insert(v);
+                        }
+                        for (k, v) in sub.sigs {
+                            t.sigs.entry(k).or_insert(v);
                         }
                     }
                 }
