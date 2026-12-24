@@ -2360,9 +2360,13 @@ impl Parser {
     fn parse_while(&mut self) -> Expr {
         let start = self.cur().span;
         self.bump();
-        self.expect(Punct::LParen);
+        // §3.3 WhileExpr: `while (Expr)` and `while Expr` are identical; a bare
+        // condition stops at the body's `{` (the block-head restriction of
+        // §3.1), exactly as `if` does.
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = true;
         let cond = self.parse_expr();
-        self.expect(Punct::RParen);
+        self.no_struct_lit = saved;
         let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
             self.bump();
             self.parse_state_inits()
