@@ -65,7 +65,7 @@ fn spec_programs_report_the_classified_diagnostic() {
         ("spec/14.1_safe_swap.lat", "clean"),
         ("spec/14.2_bin_search.lat", "E2002:UNPROVABLE"),
         ("spec/14.3_raw_vec_xor.lat", "E3001:DOUBLE_CONSUME"),
-        ("spec/14.4_atomic_transfer.lat", "E3005:CAP_MISSING"),
+        ("spec/14.4_atomic_transfer.lat", "clean"),
         ("spec/14.5_handle_delete_note.lat", "E3001:DOUBLE_CONSUME"),
         ("spec/14.6_window_energy.lat", "E2002:UNPROVABLE"),
         ("spec/14.7_uart_tx_byte.lat", "E3001:DOUBLE_CONSUME"),

@@ -13,9 +13,31 @@ use lattice_ast::surface::{ItemKind, Type, TypeKind};
 use lattice_core::{check_effect, EffectCert, EffectSet};
 use std::collections::BTreeSet;
 
-/// Capability tokens reachable from a signature: `&Cap[c]` parameters, `self`
-/// fields, and state parameters (via their types).
+/// Capability tokens a signature makes reachable.
+///
+/// §4.4 lists the places a `&Cap` may come from — parameters, `self`, async/stream
+/// state, a field of an `own` parameter. §9 adds one more for choreographies:
+/// *"`eff(net)` at chor level is discharged by EPP injection; other caps are
+/// per-node parameters"*, so every projection of a `chor fn` is handed a fresh
+/// `net` token by the synthesiser.
+///
+/// The injection is **scoped to `chor fn`** and happens here, at the certificate:
+/// a plain function declaring `eff(net)` without a `&Cap[net]` is still
+/// `E3005/CAP_MISSING`. Widening the set globally would have made the effect
+/// checker unable to reject anything.
 pub fn reachable_caps(decl: &FnDecl) -> EffectSet {
+    let mut caps = declared_reachable_caps(decl);
+    if decl.chor.is_some() {
+        caps.caps.insert(CHOR_TRANSPORT_CAP.to_string());
+    }
+    caps
+}
+
+/// The capability EPP injects into a choreography projection (§9).
+pub const CHOR_TRANSPORT_CAP: &str = "net";
+
+/// `&Cap` tokens that come from the signature itself (no EPP injection).
+fn declared_reachable_caps(decl: &FnDecl) -> EffectSet {
     let mut caps = BTreeSet::new();
     for p in &decl.params {
         if let ParamKind::Named { ty, .. } = &p.kind {
@@ -385,6 +407,38 @@ mod tests {
             lattice_ast::Span::dummy(),
         );
         assert!(cert.is_err(), "eff(sql) without &Cap[sql] must reject");
+    }
+
+    /// §9: a `chor fn` gets `net` by EPP injection, so `eff(net)` needs no
+    /// `&Cap[net]` parameter — while a plain function still does.
+    #[test]
+    fn a_chor_gets_net_by_epp_injection_only() {
+        let chor =
+            fn_of("chor fn t @nodes [a, b] (x@a: u64) -> (x: u64 @a) eff(net) { send x @a -> b; }");
+        assert!(chor.chor.is_some(), "the fixture must parse as a chor fn");
+        assert!(reachable_caps(&chor).caps.contains("net"));
+        let cert = check_fn_effects(
+            &chor,
+            &EffectSet::of(["net"]),
+            &reachable_caps(&chor),
+            None,
+            true,
+            lattice_ast::Span::dummy(),
+        );
+        assert!(cert.is_ok(), "eff(net) at chor level is injected: {cert:?}");
+
+        // The injection is scoped: an ordinary function is unchanged.
+        let plain = fn_of("fn q() eff(net) { }");
+        assert!(!reachable_caps(&plain).caps.contains("net"));
+        let cert = check_fn_effects(
+            &plain,
+            &EffectSet::of(["net"]),
+            &reachable_caps(&plain),
+            None,
+            true,
+            lattice_ast::Span::dummy(),
+        );
+        assert!(cert.is_err(), "a plain fn still needs &Cap[net]");
     }
 
     #[test]
