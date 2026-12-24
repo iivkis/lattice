@@ -37,7 +37,6 @@ pub const FORBIDDEN_FLAGS: &[&str] = &[
 /// exactly what `STATUS.md` must say out loud instead of claiming coverage.
 pub const NAMES_ONLY: &[&str] = &[
     "E2004", // EXHAUSTIVE — no exhaustiveness rule in `match` checking yet
-    "E3002", // BORROW — no escape/outlive analysis yet
     "E3004", // SECRET_LEAK — labels exist, the flow check does not
     "E3009", // CLEANUP — abortable futures do not exist yet
     "E4001", // CONTRACT — trait LSP checking not implemented
