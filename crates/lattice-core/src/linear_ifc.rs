@@ -5,6 +5,7 @@
 //! small and purely functional: the checker in `lattice-expand` computes
 //! residuals, and every join is re-validated here.
 
+use crate::cert_check::CertError;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -95,6 +96,9 @@ pub enum BindState {
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Residual {
     pub bindings: BTreeMap<String, BindState>,
+    /// Parts of a still-live binding that have been moved out, by binding name.
+    /// A binding absent from this map is either live and whole, or consumed.
+    pub parts: BTreeMap<String, Vec<PlaceKey>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +133,81 @@ impl Residual {
 
     pub fn live(&self, name: &str) -> bool {
         matches!(self.bindings.get(name), Some(BindState::Live))
+    }
+
+    /// Consume one *place* of a linear binding (§4.2–§4.3, D-33).
+    ///
+    /// The whole binding (`place` is `["h"]`) behaves exactly like [`Residual::consume`].
+    /// A part (`["h", "buf"]`) is consumed on its own: the first move of a part
+    /// leaves the rest of the binding live, a second move of the same part (or of
+    /// a place inside it) is `E3001/DOUBLE_CONSUME`, and consuming the whole
+    /// binding retires every part with it. Parts are kept sorted and without a
+    /// covered entry, so two residuals reached by different paths can be compared.
+    pub fn consume_place(&mut self, place: &PlaceKey) -> Result<(), LinearError> {
+        let Some(name) = place.first() else {
+            return Ok(());
+        };
+        if !self.bindings.contains_key(name) {
+            return Ok(());
+        }
+        let state = self.parts.entry(name.clone()).or_default();
+        match self.bindings.get(name) {
+            Some(BindState::Consumed) => {
+                return Err(LinearError::new(format!(
+                    "own binding `{name}` is used after it was consumed"
+                )));
+            }
+            _ => {}
+        }
+        if place.len() == 1 {
+            self.bindings.insert(name.clone(), BindState::Consumed);
+            self.parts.remove(name);
+            return Ok(());
+        }
+        if state.iter().any(|p| key_covers(p, place)) {
+            return Err(LinearError::new(format!(
+                "`{}` is used after it was moved out of `{name}`",
+                place[1..].join(".")
+            )));
+        }
+        state.retain(|p| !key_covers(place, p));
+        state.push(place.clone());
+        state.sort();
+        Ok(())
+    }
+
+    /// The place `name` currently stands in, as residual text: `{name=live}`
+    /// while nothing left, `{h.parts=[buf], h=live}` once `h.buf` has.
+    pub fn describe_binding(&self, name: &str) -> String {
+        let state = match self.bindings.get(name) {
+            Some(BindState::Live) => "live",
+            Some(BindState::Consumed) => "consumed",
+            None => return format!("{{{name} is not a binding}}"),
+        };
+        match self.parts.get(name) {
+            Some(parts) if !parts.is_empty() => {
+                let paths: Vec<String> = parts.iter().map(|p| p[1..].join(".")).collect();
+                format!("{{{name}.parts=[{}], {name}={state}}}", paths.join(", "))
+            }
+            _ => format!("{{{name}={state}}}"),
+        }
+    }
+
+    /// Whether the place has been moved out of its binding.
+    pub fn place_consumed(&self, place: &PlaceKey) -> bool {
+        let Some(name) = place.first() else {
+            return false;
+        };
+        match self.bindings.get(name) {
+            Some(BindState::Consumed) => true,
+            Some(BindState::Live) => place.len() > 1
+                && self
+                    .parts
+                    .get(name)
+                    .map(|ps| ps.iter().any(|p| key_covers(p, place)))
+                    .unwrap_or(false),
+            None => false,
+        }
     }
 
     pub fn declare(&mut self, name: impl Into<String>) {
@@ -248,6 +327,181 @@ impl Residual {
             }
         }
         Ok(())
+    }
+}
+
+/// A place: a binding name followed by its projection labels (`["h", "buf"]`).
+pub type PlaceKey = Vec<String>;
+
+/// Whether `prefix` names `place` or a place that contains it.
+fn key_covers(prefix: &PlaceKey, place: &PlaceKey) -> bool {
+    place.len() >= prefix.len() && place[..prefix.len()] == prefix[..]
+}
+
+/// One linear binding of a function, as discovered by the untrusted lowering.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MoveEntry {
+    pub name: String,
+    /// Whether the binding's type is linear (`!Copy`, or `own`).
+    pub linear: bool,
+    /// Paths of moved-out parts (each path starts with the binding's name).
+    pub partials: Vec<PlaceKey>,
+    /// Whether the whole binding was consumed on some path.
+    pub whole: bool,
+    /// Whether the whole binding was consumed more than once.
+    pub twice: bool,
+}
+
+/// The moves one function performs (§4.2–§4.3). The lowering builds this list;
+/// [`check_move_cert`] decides whether it is consistent — discovery is untrusted
+/// (§6.1), and this is the certificate the TCB re-checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MoveCert {
+    pub function: String,
+    pub bindings: Vec<MoveEntry>,
+}
+
+/// Re-check a move certificate against the residual model.
+///
+/// A linear binding may be consumed once, whole, or part by part, never both
+/// and never twice; a `Copy` binding is not linear at all, so any recorded move
+/// of one is a broken certificate rather than a silent success.
+pub fn check_move_cert(cert: &MoveCert) -> Result<Residual, CertError> {
+    let mut residual = Residual::new();
+    for b in &cert.bindings {
+        if !b.linear {
+            if b.whole || !b.partials.is_empty() {
+                return Err(CertError::new(format!(
+                    "move certificate records a move of `Copy` binding `{}` in `{}` (a Copy value is never consumed)",
+                    b.name, cert.function
+                )));
+            }
+            residual.declare_copy(b.name.clone());
+            continue;
+        }
+        residual.declare(b.name.clone());
+        let mut sorted = b.partials.clone();
+        sorted.sort();
+        // A part that is moved twice is not two moves but a use after the move
+        // (§4.3): the certificate says so instead of listing the path twice.
+        for pair in sorted.windows(2) {
+            if pair[0] == pair[1] {
+                return Err(CertError::new(format!(
+                    "`{}` is used after it was moved out of `{}`",
+                    pair[0][1..].join("."),
+                    b.name
+                )));
+            }
+        }
+        for place in &sorted {
+            if place.first().map(|s| s.as_str()) != Some(b.name.as_str()) || place.len() < 2 {
+                return Err(CertError::new(format!(
+                    "move certificate has a malformed part path {place:?} for `{}` in `{}`",
+                    b.name, cert.function
+                )));
+            }
+        }
+        if b.twice {
+            return Err(CertError::new(format!(
+                "own binding `{}` is used after it was consumed",
+                b.name
+            )));
+        }
+        if b.whole && !b.partials.is_empty() {
+            // Allowed only when the parts are retired by the whole move: a part
+            // taken after the whole binding left is what this rejects.
+            residual.consume(&b.name).map_err(|e| CertError::new(e.message))?;
+            for place in &sorted {
+                if residual.place_consumed(place) {
+                    continue;
+                }
+                residual
+                    .consume_place(place)
+                    .map_err(|e| CertError::new(e.message))?;
+            }
+            continue;
+        }
+        if b.whole {
+            residual.consume(&b.name).map_err(|e| CertError::new(e.message))?;
+            if b.twice {
+                return Err(CertError::new(format!(
+                    "own binding `{}` is used after it was consumed",
+                    b.name
+                )));
+            }
+            continue;
+        }
+        for place in &sorted {
+            residual
+                .consume_place(place)
+                .map_err(|e| CertError::new(e.message))?;
+        }
+    }
+    Ok(residual)
+}
+
+/// One projection of a place, as the lowering resolved it (§4.3).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Proj {
+    /// A named field of a struct: `h.n`, `h.buf`.
+    Field {
+        /// Head of the type the field is read through (`Holder` for `own Holder`,
+        /// `Holder` for `&Holder`).
+        base: String,
+        index: u32,
+        name: String,
+        ty: lattice_ast::surface::Type,
+    },
+    /// A tuple element: `t.1`.
+    Tuple {
+        base: String,
+        index: u32,
+        ty: lattice_ast::surface::Type,
+    },
+}
+
+/// A *place*: what an expression like `h.buf` or `t.0` names — a binding plus
+/// the projections applied to it. Ownership is decided per place (§4.2–§4.3).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub root: String,
+    pub steps: Vec<Proj>,
+}
+
+impl Place {
+    pub fn whole() -> Place {
+        Place {
+            root: String::new(),
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn whole_named(root: impl Into<String>) -> Place {
+        Place {
+            root: root.into(),
+            steps: Vec::new(),
+        }
+    }
+
+    pub fn is_whole(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    pub fn describe(&self) -> String {
+        let mut s = self.root.clone();
+        for step in &self.steps {
+            match step {
+                Proj::Field { name, .. } => {
+                    s.push('.');
+                    s.push_str(name);
+                }
+                Proj::Tuple { index, .. } => {
+                    s.push('.');
+                    s.push_str(&index.to_string());
+                }
+            }
+        }
+        s
     }
 }
 

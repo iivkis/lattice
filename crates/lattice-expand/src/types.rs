@@ -36,6 +36,27 @@ pub struct TypeTable {
     /// Declared return types of functions and trait methods, by name (§3.1).
     /// A call's result is typed by its signature, never by the callee's name.
     pub sigs: BTreeMap<String, Type>,
+    /// Declared return types of the free functions of this program, by name.
+    /// A call's result is `Copy` only when such a declaration says so; an
+    /// undeclared callee's result is typed by its name and therefore linear
+    /// (D-21a).
+    pub fns: BTreeMap<String, Type>,
+    /// Methods this program declares — `impl` blocks and traits — by the type
+    /// they are defined on and then by name (`Counter::total`). A method
+    /// declared without `self: own Self` borrows its receiver (§4.3).
+    pub methods: BTreeMap<String, BTreeMap<String, MethodSig>>,
+    /// The type parameters of the function being lowered that carry a `Copy`
+    /// bound (`safe_swap[T: Copy, …]`): a use of such a `T` is `Copy`.
+    pub copy_params: Vec<String>,
+}
+
+/// A method this program declares (§3.1 `fn total(&self) -> u64;`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MethodSig {
+    pub ret: Type,
+    /// Declared `self: own Self`: the call takes the receiver by value (§4.2).
+    pub by_value: bool,
+    pub has_self: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -135,7 +156,9 @@ impl TypeTable {
                     t.aliases.insert(a.name.name.clone(), a.ty.clone());
                 }
                 ItemKind::Fn(f) => {
-                    t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                    let ret = ret_type_of(&f.ret);
+                    t.sigs.insert(f.name.name.clone(), ret.clone());
+                    t.fns.insert(f.name.name.clone(), ret);
                 }
                 ItemKind::Extern(blk) => {
                     // A `bind` block declares ordinary signatures (§7.2): its
@@ -149,13 +172,16 @@ impl TypeTable {
                     for item in &tr.items {
                         if let TraitItem::Fn(f) = item {
                             t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                            insert_method(&mut t.methods, &tr.name.name, &f.name.name, &f.params, &f.ret);
                         }
                     }
                 }
                 ItemKind::Impl(imp) => {
+                    let target = head_name(&imp.self_ty);
                     for item in &imp.items {
                         if let ImplItem::Fn(f) = item {
                             t.sigs.insert(f.name.name.clone(), ret_type_of(&f.ret));
+                            insert_method(&mut t.methods, &target, &f.name.name, &f.params, &f.ret);
                         }
                     }
                 }
@@ -179,6 +205,15 @@ impl TypeTable {
                         }
                         for (k, v) in sub.sigs {
                             t.sigs.entry(k).or_insert(v);
+                        }
+                        for (k, v) in sub.fns {
+                            t.fns.entry(k).or_insert(v);
+                        }
+                        for (k, v) in sub.methods {
+                            let slot = t.methods.entry(k).or_default();
+                            for (n, m) in v {
+                                slot.entry(n).or_insert(m);
+                            }
                         }
                     }
                 }
@@ -288,6 +323,27 @@ impl TypeTable {
         if let TypeKind::Path { path, .. } = &ty.kind {
             if let Some(last) = path.segments.last() {
                 if matches!(last.name.as_str(), "Fin" | "Nat" | "Int") {
+                    return false;
+                }
+            }
+        }
+        // A parameter without a mode is `Copy` exactly when its type is (§4.2):
+        // a borrow, a slice, a tuple of `Copy` elements, an `Arr[T, n]` of `Copy`
+        // elements (`safe_swap[T: Copy](arr: own Arr[T, n], …)`, whose elements
+        // `let vi = arr[i];` copies), and a type parameter the declaration
+        // bounds by `T: Copy` (D-33).
+        if matches!(ty.kind, TypeKind::Borrow { .. } | TypeKind::Slice(_) | TypeKind::Tuple(_) | TypeKind::Unit) {
+            return !self.holds(ty, "Copy");
+        }
+        if let TypeKind::Path { path, args } = &ty.kind {
+            if let Some(last) = path.segments.last() {
+                if last.name == "Arr" {
+                    return match args.first() {
+                        Some(TypeArg::Type(elem)) => self.is_linear(elem),
+                        _ => false,
+                    };
+                }
+                if !last.name.is_empty() && self.copy_params.iter().any(|c| c == &last.name) {
                     return false;
                 }
             }
@@ -417,6 +473,29 @@ impl TypeTable {
     }
 }
 
+fn insert_method(
+    methods: &mut BTreeMap<String, BTreeMap<String, MethodSig>>,
+    target: &str,
+    name: &str,
+    params: &[lattice_ast::surface::Param],
+    ret: &Option<RetTy>,
+) {
+    use lattice_ast::surface::ParamKind;
+    let self_param = params.iter().find_map(|p| match &p.kind {
+        ParamKind::SelfValue => Some(true),
+        ParamKind::SelfRef { .. } => Some(false),
+        _ => None,
+    });
+    methods.entry(target.to_string()).or_default().insert(
+        name.to_string(),
+        MethodSig {
+            ret: ret_type_of(ret),
+            by_value: self_param == Some(true),
+            has_self: self_param.is_some(),
+        },
+    );
+}
+
 fn has_repr_c(attrs: &[lattice_ast::surface::Attr]) -> bool {
     attrs.iter().any(|a| match a {
         lattice_ast::surface::Attr::Plain { name, args, .. } => {
@@ -471,8 +550,23 @@ pub fn const_int(e: &lattice_ast::surface::Expr) -> Option<i128> {
 
 /// Canonical textual key of a type, used for monomorphisation and diagnostics.
 pub fn type_key(ty: &Type) -> String {
+    type_key_with(ty, &[])
+}
+
+/// `type_key`, with the type parameters that carry a `Copy` bound substituted
+/// by a `Copy` scalar (§4.1): `T: Copy` in `safe_swap[T: Copy]` makes `T` a
+/// `Copy` type, so a value of type `T` is copied, not moved (D-33).
+pub fn type_key_with(ty: &Type, copy_params: &[String]) -> String {
+    let k = |t: &Type| type_key_with(t, copy_params);
+    if let TypeKind::Path { path, args } = &ty.kind {
+        if args.is_empty() && path.segments.len() == 1 {
+            if copy_params.iter().any(|c| c == &path.segments[0].name) {
+                return "u64".to_string();
+            }
+        }
+    }
     match &ty.kind {
-        TypeKind::Own(inner) => format!("own {}", type_key(inner)),
+        TypeKind::Own(inner) => format!("own {}", k(inner)),
         TypeKind::Borrow {
             lifetime,
             mutable,
@@ -482,11 +576,7 @@ pub fn type_key(ty: &Type) -> String {
                 .as_ref()
                 .map(|l| format!("'{l} "))
                 .unwrap_or_default();
-            format!(
-                "&{lt}{}{}",
-                if *mutable { "mut " } else { "" },
-                type_key(inner)
-            )
+            format!("&{lt}{}{}", if *mutable { "mut " } else { "" }, k(inner))
         }
         TypeKind::Path { path, args } => {
             let base = path
@@ -501,7 +591,7 @@ pub fn type_key(ty: &Type) -> String {
                 let a = args
                     .iter()
                     .map(|a| match a {
-                        TypeArg::Type(t) => type_key(t),
+                        TypeArg::Type(t) => k(t),
                         TypeArg::Const(e) => const_int(e)
                             .map(|v| v.to_string())
                             .unwrap_or_else(|| "?".into()),
@@ -522,11 +612,8 @@ pub fn type_key(ty: &Type) -> String {
                 format!("{base}[{a}]")
             }
         }
-        TypeKind::Slice(t) => format!("[{}]", type_key(t)),
-        TypeKind::Tuple(ts) => format!(
-            "({})",
-            ts.iter().map(type_key).collect::<Vec<_>>().join(", ")
-        ),
+        TypeKind::Slice(t) => format!("[{}]", k(t)),
+        TypeKind::Tuple(ts) => format!("({})", ts.iter().map(k).collect::<Vec<_>>().join(", ")),
         TypeKind::Unit => "()".into(),
         TypeKind::Never => "!".into(),
         TypeKind::Impl(bounds) => format!(
@@ -543,12 +630,7 @@ pub fn type_key(ty: &Type) -> String {
                 .join(" + ")
         ),
         TypeKind::Exists { name, ty, body } => {
-            format!(
-                "exists {}: {} in {}",
-                name.name,
-                type_key(ty),
-                type_key(body)
-            )
+            format!("exists {}: {} in {}", name.name, k(ty), k(body))
         }
     }
 }

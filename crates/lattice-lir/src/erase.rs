@@ -637,6 +637,21 @@ fn translate(
         return Some((lir, result));
     }
 
+    // A partial move (`h.buf` leaving `h`, §4.3 / D-33) takes the projected value
+    // with it: the field instruction's result is bound to nothing, exactly as
+    // if the projection had never been materialised.
+    if let Op::Ghost { note } = &ins.op {
+        if note.starts_with("move ") {
+            if let Some(v) = ins.operands.first() {
+                ctx.map.insert(*v, None);
+            }
+            if let Some(r) = ins.result {
+                ctx.map.insert(r, None);
+            }
+            return None;
+        }
+    }
+
     // Ops that vanish entirely.
     match &ins.op {
         Ghost { .. } => {
@@ -927,18 +942,29 @@ fn translate(
             },
             true,
         ),
-        Field { index, ty } => (
-            LirInstr::Field {
-                base: a(ctx, 0)?,
-                index: *index,
-                ty: LirTy::Struct {
+        Field { index, ty } => {
+            let base = a(ctx, 0)?;
+            // The element type travels in the instruction's `lits` when the
+            // lowering knows it (a field read is typed by the field, not by the
+            // struct it sits in). Without it the 8-byte opaque slot stays, as
+            // before.
+            let ty = match ins.lits.first() {
+                Some(LitVal::Sym(key)) => elem_lir_ty(key),
+                _ => LirTy::Struct {
                     name: ty.clone(),
                     size: 8,
                     align: 8,
                 },
-            },
-            true,
-        ),
+            };
+            (
+                LirInstr::Field {
+                    base,
+                    index: *index,
+                    ty,
+                },
+                true,
+            )
+        }
         Project { index, .. } => (
             LirInstr::Field {
                 base: a(ctx, 0)?,

@@ -22,8 +22,8 @@ pub use cert_check::{
 };
 pub use cost::{body_runs, iter_count, Cost, CostCert, IterFact, Monomial, Poly, Progress};
 pub use linear_ifc::{
-    check_control_label, check_flow, BindState, BorrowGraph, EffectSet, Label, LinearError,
-    Residual,
+    check_control_label, check_flow, check_move_cert, BindState, BorrowGraph, EffectSet, Label,
+    LinearError, MoveCert, MoveEntry, Place, PlaceKey, Proj, Residual,
 };
 pub use nbe::{round_up, Fuel, Ghost, NbeEnv, NbeError, Shape, Value};
 pub use term::{Constraint, Fraction, Goal, Interval, LinExpr, RLinExpr, VarRange};

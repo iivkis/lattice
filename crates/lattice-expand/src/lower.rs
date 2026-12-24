@@ -15,7 +15,8 @@
 //! * Terminator contexts are checked, never repaired (`E1004/TERMINATOR_CONTEXT`).
 
 use crate::capture;
-use crate::types::{head_name, index_bound, type_arg_expr, type_args, type_key, TypeTable};
+use crate::types::{head_name, index_bound, type_arg_expr, type_args, type_key_with, TypeTable};
+pub use lattice_core::{Place, PlaceKey, Proj};
 use lattice_ast::core::{
     ArithKind, ArithMode, CallTarget, CoreFn, CoreInstr, CoreParam, CoreRegion, Decay, FnKind,
     LitVal, Op, PrimTy, RegionId, Terminator, ValueId,
@@ -26,7 +27,9 @@ use lattice_ast::surface::{
     TypeKind, UnOp,
 };
 use lattice_ast::Span;
-use lattice_core::{CaptureCert, Goal, Label, LinExpr, VarRange};
+use lattice_core::{
+    check_move_cert, CaptureCert, Goal, Label, LinExpr, MoveCert, MoveEntry, Residual, VarRange,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,11 +79,17 @@ pub struct ObligationRequest {
     pub tactic: String,
     pub span: Span,
     pub site: Option<CertSite>,
+    /// The binding or expression the obligation is about, named as the source
+    /// writes it — so a decision can be read back to its place in the source
+    /// (`req#commit` rather than `#v12`) when a program states no proof.
+    pub subject: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Lowered {
     pub funcs: Vec<CoreFn>,
+    /// Per function, the moves the ownership rules discovered (§4.2–§4.3).
+    pub move_certs: Vec<MoveCert>,
     pub reqs: Vec<ObligationRequest>,
     pub diags: Vec<Diagnostic>,
     pub captures: Vec<(String, CaptureCert)>,
@@ -122,14 +131,66 @@ impl Typed {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum OwnState {
+    Live,
+    Moved,
+    /// A non-`Copy` part of the value was moved out (a field, a tuple element,
+    /// an enum payload). What is left may still be read and consumed once; the
+    /// part that left may not be taken again.
+    Partial(Vec<PlaceKey>),
+}
+
 #[derive(Clone, Debug)]
 struct Bind {
     ty: Type,
     op: Operand,
     label: Label,
     linear: bool,
-    moved: bool,
+    own: OwnState,
+    /// The binding names another binding's value (`let r = &c;`): it is a view
+    /// into that owner, not a value of its own (§4.3).
+    borrowed_from: Option<String>,
+    /// Parts of the binding that a live view into a field (`let r = &h.buf;`)
+    /// keeps borrowed while that view's binding is in scope.
+    borrows: Vec<BorrowLife>,
     is_state: bool,
+}
+
+/// A view into a part of an owner: live while the binding `view` is in scope.
+#[derive(Clone, Debug)]
+struct BorrowLife {
+    view: String,
+    place: PlaceKey,
+}
+
+impl Bind {
+    fn moved(&self) -> bool {
+        self.own == OwnState::Moved
+    }
+
+    fn moved_at(&self, place: &Place) -> bool {
+        match &self.own {
+            OwnState::Live => false,
+            OwnState::Moved => true,
+            OwnState::Partial(parts) => place_covered_by(place, parts),
+        }
+    }
+
+    fn move_out(&mut self, place: &Place) {
+        match &mut self.own {
+            OwnState::Moved => {}
+            OwnState::Live if place.is_whole() => self.own = OwnState::Moved,
+            OwnState::Live => self.own = OwnState::Partial(vec![place_key(place)]),
+            OwnState::Partial(parts) if place.is_whole() => self.own = OwnState::Moved,
+            OwnState::Partial(parts) => {
+                let key = place_key(place);
+                if !parts.contains(&key) {
+                    parts.push(key);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -523,9 +584,9 @@ fn merge_branch_envs(
             let a = then_env.get(i).and_then(|s| s.get(name));
             let b = else_env.get(i).and_then(|s| s.get(name));
             match (a, b) {
-                (Some(x), Some(y)) => bind.moved = x.moved || y.moved,
+                (Some(x), Some(y)) => bind.own = merge_own(&x.own, &y.own),
                 // Present in only one arm: be conservative.
-                _ => bind.moved = true,
+                _ => bind.own = OwnState::Moved,
             }
         }
     }
@@ -688,6 +749,33 @@ pub struct Lowerer<'a> {
     value_ty: BTreeMap<ValueId, Type>,
     /// Names that may not be assigned: a `for` loop's index (§3.3).
     fixed: Vec<String>,
+    /// Bindings the ownership checker saw consumed on some path (§4.2). This
+    /// list is the discovery half; `lattice_core::check_move_cert` re-checks
+    /// the certificate built from it.
+    consumed: BTreeSet<String>,
+    /// The span of the statement whose value is leaving its place, for the
+    /// diagnostic of a move the TCB rejects.
+    last_move_span: Option<Span>,
+    /// What the ownership rules discovered while lowering (§4.2–§4.3); the
+    /// TCB's `check_move_cert` re-decides it against the residual model at the
+    /// end of `lower_fn` (§6.1: discovery is untrusted).
+    moves: MoveLog,
+    /// Whether the function's result is linear: a linear tail expression is
+    /// handed to the caller (§4.2).
+    ret_linear: bool,
+    /// Set while the tail expression of a function is lowered.
+    in_tail: bool,
+    /// Parameters of this function, and those its own body names.
+    param_names: BTreeSet<String>,
+    used_params: BTreeSet<String>,
+    /// The `requires` clauses of this function, as written.
+    require_texts: Vec<String>,
+    /// Type parameters of this function bounded by `Copy` (`T: Copy`).
+    copy_params: Vec<String>,
+    /// For a value that is a reference to a binding (`&c`): the owner's name.
+    value_owner: BTreeMap<ValueId, String>,
+    /// For a value that is a reference to a part (`&h.buf`): owner and part.
+    borrow_note: BTreeMap<ValueId, (String, PlaceKey)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -722,6 +810,17 @@ impl<'a> Lowerer<'a> {
             fold_specs: Vec::new(),
             value_ty: BTreeMap::new(),
             fixed: Vec::new(),
+            consumed: BTreeSet::new(),
+            last_move_span: None,
+            moves: MoveLog::default(),
+            ret_linear: false,
+            in_tail: false,
+            param_names: BTreeSet::new(),
+            used_params: BTreeSet::new(),
+            require_texts: Vec::new(),
+            copy_params: Vec::new(),
+            value_owner: BTreeMap::new(),
+            borrow_note: BTreeMap::new(),
         }
     }
 
@@ -810,22 +909,41 @@ impl<'a> Lowerer<'a> {
     }
 
     fn declare(&mut self, name: &str, ty: Type, op: Operand, label: Label, is_state: bool) {
-        if let Operand::Value(v) = &op {
-            self.value_ty.entry(*v).or_insert_with(|| ty.clone());
+        self.declare_bound(name, ty, op, label, is_state, None);
+    }
+
+    /// §4.1/§4.2 with the type parameters of *this* function: a `T: Copy`
+    /// parameter makes `T` a `Copy` type, so `let vi = arr[i];` copies.
+    fn is_linear(&self, ty: &Type) -> bool {
+        if !self.copy_params.is_empty() {
+            if let TypeKind::Path { path, args } = &ty.kind {
+                if args.is_empty() && path.segments.len() == 1 {
+                    if self.copy_params.iter().any(|c| c == &path.segments[0].name) {
+                        return false;
+                    }
+                }
+            }
         }
-        let linear = self.table.is_linear(&ty);
-        if let Some(last) = self.env.last_mut() {
-            last.insert(
-                name.to_string(),
-                Bind {
-                    ty,
-                    op,
-                    label,
-                    linear,
-                    moved: false,
-                    is_state,
-                },
-            );
+        self.table.is_linear(ty)
+    }
+
+    fn key_of(&self, ty: &Type) -> String {
+        type_key_with(ty, &self.copy_params)
+    }
+
+    /// The type key a `Field` instruction carries. A bare name (`u32`, `String`,
+    /// `(…)`) is what the LIR lowering reads the element's width from; a type
+    /// with arguments is an opaque 8-byte handle, as it was before D-33.
+    fn field_key(&self, ty: &Type) -> String {
+        let key = self.key_of(ty);
+        let plain = !key.is_empty()
+            && key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '(' || c == ')' || c == ',');
+        if plain && key.chars().any(|c| c.is_ascii_alphanumeric()) {
+            key
+        } else {
+            "unknown".to_string()
         }
     }
 
@@ -843,26 +961,758 @@ impl<'a> Lowerer<'a> {
             Some(b) => b.clone(),
             None => return Err(self.unknown_name(name, span)),
         };
-        if bind.moved && bind.linear {
-            return Err(Diagnostic::new(
-                ErrorCode::DoubleConsume,
-                span,
-                format!("own binding `{name}` is used after it was consumed"),
-            )
-            .with_subcode("DOUBLE_CONSUME"));
+        // Using a binding *consumes* it only where the value leaves it: a
+        // call argument, a `return`, the tail of a function returning it
+        // (§4.2). Naming it anywhere else — reading a field, calling a `&self`
+        // method, taking `&x` — reads through the owner (§4.3; D-33).
+        let consumes = consume && (self.in_tail || self.ret_linear);
+        let live = self.residual_now(name);
+        if bind.linear && (bind.moved() || self.moves.whole_moves.contains(name)) {
+            return Err(consumed_diag(name, &Place::whole(), span, &live));
         }
-        if consume && bind.linear {
+        if bind.linear && consumes {
+            self.moves.move_whole(name);
             for scope in self.env.iter_mut().rev() {
                 if let Some(b) = scope.get_mut(name) {
-                    b.moved = true;
+                    b.own = OwnState::Moved;
                     break;
                 }
             }
+            self.consumed.insert(name.to_string());
         }
         Ok(Typed {
             op: bind.op,
             ty: bind.ty,
             label: bind.label,
+        })
+    }
+
+    // -- places: ownership below the level of a whole binding (§4.2–§4.3) ---
+
+    /// For an operand of an operator, the expression that reads it as a
+    /// *place*: `t.0` where `t` is bound to a tuple of tuples has no type the
+    /// lowering can read the element from, but the name that pattern bound
+    /// carries one (`let (tx, _) = t;` makes `tx.0` a place of type `Tx`). Any
+    /// other operand is returned as `None` and lowered as written.
+    fn lower_for_value(&self, e: &Expr) -> Option<Expr> {
+        if !matches!(e.kind, ExprKind::TupleIndex { .. }) {
+            return None;
+        }
+        let root = self.place_of(e)?;
+        let bind = self.lookup(&root.root)?;
+        let TypeKind::Tuple(ts) = &unwrapped(&bind.ty).kind else {
+            return None;
+        };
+        let comp = ts.get(0)?;
+        let named = |t: &Type| matches!(&unwrapped(t).kind, TypeKind::Path { .. });
+        if !named(comp) || named(&bind.ty) || bind.ty == Type::unit(e.span) {
+            return None;
+        }
+        let ident = Ident::new(root.root.clone(), e.span);
+        Some(Expr::new(
+            ExprKind::TupleIndex {
+                recv: Box::new(Expr::new(
+                    ExprKind::Path {
+                        path: Path::single(ident),
+                        args: Vec::new(),
+                    },
+                    e.span,
+                )),
+                index: 0,
+            },
+            e.span,
+        ))
+    }
+
+    /// The place an expression names, if it names one: a binding (`h`), a
+    /// field (`h.buf`, `r.n`), a tuple element (`t.0`) or an enum payload
+    /// (`Some(s)` bound in a pattern is a binding of its own). Anything else
+    /// is a temporary, and a temporary owns nothing the checker has to track.
+    fn place_of(&self, e: &Expr) -> Option<Place> {
+        match &e.kind {
+            ExprKind::Path { path, args }
+                if args.is_empty()
+                    && path.segments.len() == 1
+                    && self.lookup(&path.segments[0].name).is_some() =>
+            {
+                Some(Place {
+                    root: path.segments[0].name.clone(),
+                    steps: Vec::new(),
+                })
+            }
+            ExprKind::Field { recv, name } => {
+                let mut p = self.place_of(recv)?;
+                let (base, index, ty) = self.field_layout(&self.type_of_place(&p), &name.name)?;
+                p.steps.push(Proj::Field {
+                    base,
+                    index,
+                    name: name.name.clone(),
+                    ty,
+                });
+                Some(p)
+            }
+            ExprKind::TupleIndex { recv, index } => {
+                let mut p = self.place_of(recv)?;
+                let ty = match self.type_of_place(&p).kind {
+                    TypeKind::Tuple(ts) => ts.get(*index as usize)?.clone(),
+                    _ => return None,
+                };
+                let base = self.key_of(&self.type_of_place(&p));
+                p.steps.push(Proj::Tuple {
+                    base,
+                    index: *index,
+                    ty,
+                });
+                Some(p)
+            }
+            _ => None,
+        }
+    }
+
+    /// The layout facts of one named field of `ty`: the struct whose layout
+    /// carries the read (the type as written when it is a struct, the
+    /// referent seen through `own`/`&`), the field's index, and its type.
+    fn field_layout(&self, ty: &Type, name: &str) -> Option<(String, u32, Type)> {
+        let base = head_name(ty);
+        let key = head_name(unwrapped(ty));
+        let s = self.table.structs.get(&key)?;
+        let index = s.fields.iter().position(|(n, _)| n == name)?;
+        Some((base, index as u32, s.fields[index].1.clone()))
+    }
+
+    fn type_of_place(&self, p: &Place) -> Type {
+        let Some(b) = self.lookup(&p.root) else {
+            return Type::unit(Span::dummy());
+        };
+        let mut ty = b.ty.clone();
+        for step in &p.steps {
+            ty = match step {
+                Proj::Field { ty, .. } | Proj::Tuple { ty, .. } => ty.clone(),
+            };
+        }
+        ty
+    }
+
+    /// The owner a place reaches through `let r = &c;` views.
+    fn owner_of_place(&self, p: &Place) -> String {
+        match self.lookup(&p.root).and_then(|b| b.borrowed_from.clone()) {
+            Some(owner) => owner,
+            None => p.root.clone(),
+        }
+    }
+
+    /// Look the place up without using it. A value that is gone — or whose
+    /// part is gone — cannot be read or borrowed either, so both report
+    /// `E3001/DOUBLE_CONSUME` with the residual; a move out of a part a live
+    /// borrow covers is `E3002/BORROW` (`borrow_conflict_diag`).
+    fn place_live(&self, p: &Place, span: Span) -> Result<(), Diagnostic> {
+        let Some(bind) = self.lookup(&p.root) else {
+            return Err(self.unknown_name(&p.root, span));
+        };
+        if bind.linear && (bind.moved_at(p) || self.moves.covers(p)) {
+            let live = self.residual_now(&p.root);
+            return Err(consumed_diag(&p.root, p, span, &live));
+        }
+        if let Some(owner) = &bind.borrowed_from {
+            if let Some(o) = self.lookup(owner) {
+                if o.linear && (o.own == OwnState::Moved || self.moves.whole_moves.contains(owner))
+                {
+                    return Err(borrow_after_move_diag(&p.root, owner, span));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The binding that currently holds a borrow of (a part of) `place`, if any.
+    fn place_borrowed_by(&self, p: &Place) -> Option<String> {
+        let bind = self.lookup(&p.root)?;
+        let key = place_key(p);
+        bind.borrows
+            .iter()
+            .find(|l| l.view != p.root && self.lookup(&l.view).is_some() && keys_overlap(&l.place, &key))
+            .map(|l| l.view.clone())
+    }
+
+    /// Lower a place without consuming it: a read or a borrow through the
+    /// owner (§4.3). Emits exactly the `Path`/`Field` instructions the plain
+    /// expression lowering would, so Core is unchanged by ownership checking.
+    fn read_place(&mut self, p: &Place, span: Span) -> Result<Typed, Diagnostic> {
+        self.place_live(p, span)?;
+        let mut t = self.use_binding(&p.root, span, false)?;
+        for step in &p.steps {
+            let base = self.materialise(&t);
+            let (op, ty) = match step {
+                Proj::Field { base: head, index, name, ty } => (
+                    Op::Field {
+                        index: *index,
+                        ty: head.clone(),
+                    },
+                    (LitVal::Sym(name.clone()), ty.clone()),
+                ),
+                Proj::Tuple { base: key, index, ty } => (
+                    Op::Field {
+                        index: *index,
+                        ty: key.clone(),
+                    },
+                    (LitVal::Unit, ty.clone()),
+                ),
+            };
+            let lit = match &ty.0 {
+                LitVal::Sym(n) => LitVal::Sym(n.clone()),
+                _ => LitVal::Unit,
+            };
+            let lits = if matches!(op, Op::Field { .. }) && matches!(ty.0, LitVal::Sym(_)) {
+                vec![lit]
+            } else {
+                vec![]
+            };
+            let _ = ty;
+            let v = self.emit(op, vec![base], lits);
+            let step_ty = match step {
+                Proj::Field { ty, .. } | Proj::Tuple { ty, .. } => ty.clone(),
+            };
+            self.value_ty.insert(v, step_ty.clone());
+            t = Typed {
+                op: Operand::Value(v),
+                ty: step_ty,
+                label: t.label,
+            };
+        }
+        Ok(t)
+    }
+
+    /// Lower an expression in a *borrow* position (§4.3): the expression is
+    /// evaluated for its value, but a place keeps its owner live. This is the
+    /// rule `arr[i]` already followed, generalised to every place.
+    fn lower_borrowed(&mut self, e: &Expr) -> Result<Typed, Diagnostic> {
+        match self.place_of(e) {
+            Some(p) => self.read_place(&p, e.span),
+            None => self.lower_expr(e),
+        }
+    }
+
+    /// Move a linear value out of `e`. The whole value when `e` names a live
+    /// binding, the non-`Copy` part when `e` is a field, a tuple element or a
+    /// payload projection (`h.buf`, `t.0`); see §4.2–§4.3 and DEVIATIONS D-33.
+    fn move_out_of(&mut self, e: &Expr, span: Span) -> Result<(), Diagnostic> {
+        let Some(p) = self.place_of(e) else {
+            return Ok(());
+        };
+        let linear = match self.lookup(&p.root) {
+            Some(b) => b.linear,
+            None => return Ok(()),
+        };
+        if !linear || !self.is_linear(&self.type_of_place(&p)) {
+            return Ok(());
+        }
+        // `let t = v;` hands `v` over, so a binding that `v` borrows from
+        // (`let w = v;`, `let r = &c;`) no longer holds when `v` is written
+        // again: what lives at a name is what was last bound to it (§4.2).
+        let bound: Vec<String> = match &e.kind {
+            ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+                vec![path.segments[0].name.clone()]
+            }
+            _ => Vec::new(),
+        };
+        for name in bound {
+            self.moves.rebind(&name);
+            for scope in self.env.iter_mut() {
+                for b in scope.values_mut() {
+                    if b.borrowed_from.as_deref() == Some(name.as_str()) {
+                        b.borrowed_from = None;
+                    }
+                    b.borrows.retain(|l| l.view != name);
+                }
+            }
+        }
+        self.place_live(&p, span)?;
+        let owner = self.owner_of_place(&p);
+        // A view into a part (`let b = &h.buf;`) holds the part while it
+        // lives: the part cannot move meanwhile (§4.3, E3002).
+        let part_owner_borrowed = !p.is_whole()
+            && self.lookup(&p.root).is_some_and(|b| {
+                b.borrows
+                    .iter()
+                    .any(|l| self.lookup(&l.view).is_some() && keys_overlap(&l.place, &place_key(&p)))
+            });
+        if part_owner_borrowed {
+            return Err(borrow_conflict_diag(
+                &p.root,
+                &p.describe(),
+                span,
+                &self.residual_now(&p.root),
+            ));
+        }
+        let owner_borrowed = self
+            .lookup(&owner)
+            .and_then(|b| b.borrowed_from.clone())
+            .is_some();
+        let target = if owner_borrowed { owner } else { p.root.clone() };
+        if owner_borrowed {
+            // Moving through a view moves the owner it stands for.
+            self.place_live(&Place::whole_named(target.clone()), span)?;
+        }
+        self.record_move(&p)?;
+        for scope in self.env.iter_mut().rev() {
+            if let Some(b) = scope.get_mut(&target) {
+                b.move_out(&p);
+                break;
+            }
+        }
+        if p.is_whole() {
+            self.consumed.insert(target);
+        }
+        Ok(())
+    }
+
+    /// Record that the linear value at `place` left its owner, and re-check the
+    /// move list so far with the TCB. A second move of the same place — or of
+    /// a place it contains — is `E3001`, naming the residual (§4.2–§4.3).
+    fn record_move(&mut self, place: &Place) -> Result<(), Diagnostic> {
+        let root = place.root.clone();
+        let span = self.last_move_span.unwrap_or_else(Span::dummy);
+        self.moves.move_place(&root, place_key(place));
+        if let Err(err) = self.check_moves() {
+            let live = self.residual_now(&root);
+            return Err(consumed_diag(&root, place, span, &live).with_goal(err.message));
+        }
+        Ok(())
+    }
+
+    /// Re-run the TCB over this function's move list.
+    fn check_moves(&self) -> Result<Residual, lattice_core::cert_check::CertError> {
+        check_move_cert(&self.moves.cert(&self.fn_name))
+    }
+
+    /// The residual `name` stands in right now, as text for a diagnostic.
+    fn residual_now(&self, name: &str) -> String {
+        match self.check_moves() {
+            Ok(r) => r.describe_binding(name),
+            Err(_) => format!("{{{name}=consumed}}"),
+        }
+    }
+
+    /// The move certificate of the function just lowered, for the TCB to keep.
+    pub fn move_cert(&self) -> MoveCert {
+        self.moves.cert(&self.fn_name)
+    }
+
+    /// Emit a ghost record of what left through `place`, so the LIR lowering
+    /// can drop that operand (a value can leave a binding through more than one
+    /// use — a borrow first, then a move — and Core alone cannot say which use
+    /// took it).
+    /// The type a receiver expression stands for, seen without lowering it: the
+    /// type of the place it names, or — for a call — the declared result of the
+    /// callee.
+    fn recv_type(&self, e: &Expr) -> Type {
+        if let Some(p) = self.place_of(e) {
+            return self.type_of_place(&p);
+        }
+        if let ExprKind::Call { callee, .. } = &e.kind {
+            if let ExprKind::Path { path, .. } = &callee.kind {
+                let name = path
+                    .segments
+                    .last()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                if let Some(ret) = self.table.sigs.get(&name) {
+                    return ret.clone();
+                }
+                if !self.table.fns.contains_key(&name) && is_known_builtin_fn(&name) {
+                    return builtin_fn_result(&name, e.span);
+                }
+            }
+        }
+        Type::unit(e.span)
+    }
+
+    fn emit_move_marker(&mut self, t: &Typed, place: &Place) {
+        if place.is_whole() {
+            return;
+        }
+        let Operand::Value(v) = t.op else {
+            return;
+        };
+        self.emit_void(
+            Op::Ghost {
+                note: format!("move {}", place_key(place).join(".")),
+            },
+            vec![v],
+            vec![],
+        );
+    }
+
+    /// The return type of `Type::name` when this program declares that method
+    /// (an `impl` or a trait). `None` when it does not — an undeclared method's
+    /// result is typed by its name, which is not `Copy` (D-21a).
+    fn declared_method_result(&self, ty: &Type, name: &str) -> Option<Type> {
+        let mut found = None;
+        for key in self.receiver_heads(ty) {
+            if let Some(m) = self.table.methods.get(&key).and_then(|ms| ms.get(name)) {
+                found = Some(m.ret.clone());
+                if m.by_value {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    /// The types a receiver can stand for: its own head and, through `own`/`&`,
+    /// the referent's.
+    fn receiver_heads(&self, ty: &Type) -> Vec<String> {
+        let mut out = vec![head_name(ty)];
+        let inner = head_name(unwrapped(ty));
+        if !out.contains(&inner) {
+            out.push(inner);
+        }
+        out
+    }
+
+    fn declare_bound(
+        &mut self,
+        name: &str,
+        ty: Type,
+        op: Operand,
+        label: Label,
+        is_state: bool,
+        borrowed_from: Option<String>,
+    ) {
+        if let Operand::Value(v) = &op {
+            self.value_ty.entry(*v).or_insert_with(|| ty.clone());
+        }
+        let linear = self.is_linear(&ty);
+        let own = OwnState::Live;
+        if linear && !is_state {
+            self.consumed.remove(name);
+            self.moves.note_binding(name, linear);
+        }
+        if let Some(last) = self.env.last_mut() {
+            last.insert(
+                name.to_string(),
+                Bind {
+                    ty,
+                    op,
+                    label,
+                    linear,
+                    own,
+                    borrowed_from,
+                    borrows: Vec::new(),
+                    is_state,
+                },
+            );
+        }
+    }
+
+    /// The bindings a pattern introduces (shadowing is fine: the caller compares
+    /// the linear ones).
+    /// `let (s, n) = t;` / `let Some(s) = o;`: the pattern binds linear names
+    /// of its own, and the source's declared type could not say so (no tuple
+    /// type was written, the type table does not know a callee's result, …).
+    fn binds_linear_parts(&self, p: &Pattern) -> bool {
+        match p {
+            Pattern::Tuple(ps, _) => ps
+                .iter()
+                .any(|q| self.pattern_binds_linear_name(q)),
+            Pattern::Path { args: Some(ps), .. } => ps
+                .iter()
+                .any(|q| self.pattern_binds_linear_name(q)),
+            Pattern::Struct { fields, .. } => fields
+                .iter()
+                .any(|(_, q)| q.as_ref().is_some_and(|q| self.pattern_binds_linear_name(q))),
+            _ => false,
+        }
+    }
+
+    fn pattern_binds_linear_name(&self, p: &Pattern) -> bool {
+        match p {
+            Pattern::Bind(id) | Pattern::Own(id) => {
+                self.lookup(&id.name).map(|b| b.linear).unwrap_or(false)
+            }
+            Pattern::Tuple(ps, _) => ps.iter().any(|q| self.pattern_binds_linear_name(q)),
+            Pattern::Path { args: Some(ps), .. } => {
+                ps.iter().any(|q| self.pattern_binds_linear_name(q))
+            }
+            Pattern::Struct { fields, .. } => fields
+                .iter()
+                .any(|(_, q)| q.as_ref().is_some_and(|q| self.pattern_binds_linear_name(q))),
+            _ => false,
+        }
+    }
+
+    fn pattern_names(&self, p: &Pattern) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        collect_pattern_names(p, &mut out);
+        out
+    }
+
+    /// `let pat = value;`
+    ///
+    /// A binding that takes a linear value takes its ownership (§4.2–§4.3): the
+    /// source is moved out of — the whole value for `let t = v;`, a part for
+    /// `let s = h.buf;`, the elements for `let (s, n) = t;`, the payloads for
+    /// `let Some(s) = o`. A `Copy` binding copies and moves nothing; a binding
+    /// of a borrowed place (`let r = &c;`) is a view, not a move. See D-33.
+    fn move_let_source(
+        &mut self,
+        pattern: &Pattern,
+        value: &Expr,
+        lowered: &Typed,
+        before: &BTreeSet<String>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let names: Vec<String> = self
+            .pattern_names(pattern)
+            .into_iter()
+            .filter(|n| !before.contains(n))
+            .collect();
+        let linear: Vec<String> = names
+            .into_iter()
+            .filter(|n| self.lookup(n).map(|b| b.linear).unwrap_or(false))
+            .collect();
+        if linear.is_empty() {
+            return Ok(());
+        }
+        // A view into an owner (`let r = &c;`) or a destructuring borrow
+        // (`let (a, b) = &pair;`) takes no ownership.
+        if matches!(lowered.ty.kind, TypeKind::Borrow { .. })
+            && self.place_of(value).is_some_and(|p| {
+                self.lookup(&p.root)
+                    .map(|b| matches!(b.ty.kind, TypeKind::Borrow { .. }))
+                    .unwrap_or(false)
+            })
+        {
+            return Ok(());
+        }
+        let has_bind = !linear.is_empty();
+        if let Some(p) = self.place_of(value) {
+            if let Pattern::Bind(id) = pattern {
+                if linear.len() == 1 && linear[0] == id.name {
+                    let owner = self.owner_of_place(&p);
+                    self.move_out_of(value, span)?;
+                    self.record_binding_owner(&id.name, &owner, value);
+                    if let Some(owner_ty) = self.lookup(&owner).map(|b| b.ty.clone()) {
+                        if matches!(self.type_of_place(&p).kind, TypeKind::Borrow { .. })
+                            && !matches!(owner_ty.kind, TypeKind::Borrow { .. })
+                        {
+                            for scope in self.env.iter_mut().rev() {
+                                if let Some(b) = scope.get_mut(&id.name) {
+                                    b.borrowed_from = Some(owner.clone());
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    self.emit_move_marker(lowered, &p);
+                    return Ok(());
+                }
+            }
+            // Destructuring (`let (s, n) = t;`, `let Holder { buf, .. } = h;`,
+            // `let Some(s) = o;`): what the pattern takes by binding is moved
+            // out of the source, part by part where the parts are known.
+            if has_bind
+                && (pattern_takes_linear(self.table, pattern, &lowered.ty)
+                    || self.binds_linear_parts(pattern))
+            {
+                self.destructure_move(pattern, &lowered.ty, value, &p, lowered, span)?;
+            }
+            return Ok(());
+        }
+        // Not a place: a call's result, a literal aggregate, a borrow of a
+        // temporary (`let r = &mk();`) … nothing here is owned by a binding,
+        // unless the value was built *from* a binding (`let o = Some(h.buf);`).
+        Ok(())
+    }
+
+    /// Record that the SSA value bound to `name` came from `owner`, so that a
+    /// binding of a borrow can be tied to it (`let r = &c;`).
+    fn record_binding_owner(&mut self, name: &str, owner: &str, value: &Expr) {
+        let _ = value;
+        if let Some(b) = self.lookup(name) {
+            if let Operand::Value(v) = b.op {
+                self.value_owner.insert(v, owner.to_string());
+            }
+        }
+    }
+
+    fn destructure_move(
+        &mut self,
+        pattern: &Pattern,
+        ty: &Type,
+        value: &Expr,
+        place: &Place,
+        lowered: &Typed,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        match pattern {
+            Pattern::Tuple(ps, _) => {
+                let comps = match &unwrapped(ty).kind {
+                    TypeKind::Tuple(ts) if ts.len() == ps.len() => Some(ts.clone()),
+                    // No tuple type was written: the element types are the
+                    // declared types of the names the pattern just bound.
+                    _ => {
+                        let mut ts = Vec::new();
+                        for p in ps {
+                            match p {
+                                Pattern::Bind(id) | Pattern::Own(id) => match self.lookup(&id.name) {
+                                    Some(b) => ts.push(b.ty.clone()),
+                                    None => break,
+                                },
+                                _ => break,
+                            }
+                        }
+                        if ts.len() == ps.len() {
+                            Some(ts)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                match comps {
+                    Some(ts) => {
+                        for (i, (p, t)) in ps.iter().zip(ts.iter()).enumerate() {
+                            let mut sub = place.clone();
+                            sub.steps.push(Proj::Tuple {
+                                base: head_name(ty),
+                                index: i as u32,
+                                ty: t.clone(),
+                            });
+                            if pattern_takes_linear(self.table, p, t) {
+                                self.destructure_move(p, t, value, &sub, lowered, span)?;
+                            }
+                        }
+                    }
+                    None => {
+                        self.move_out_of_place(place, span)?;
+                        self.emit_move_marker(lowered, place);
+                    }
+                }
+            }
+            Pattern::Struct { fields, rest, .. } => {
+                let key = head_name(unwrapped(ty));
+                let defs = self.table.structs.get(&key).map(|s| s.fields.clone());
+                match defs {
+                    Some(defs) if !*rest || fields.len() == defs.len() => {
+                        for (fname, sub) in fields {
+                            let Some(idx) = defs.iter().position(|(n, _)| n == &fname.name) else {
+                                continue;
+                            };
+                            let Some(sub_pat) = sub else { continue };
+                            let fty = defs[idx].1.clone();
+                            let mut sp = place.clone();
+                            sp.steps.push(Proj::Field {
+                                base: head_name(ty),
+                                index: idx as u32,
+                                name: fname.name.clone(),
+                                ty: fty.clone(),
+                            });
+                            if pattern_takes_linear(self.table, sub_pat, &fty) {
+                                self.destructure_move(sub_pat, &fty, value, &sp, lowered, span)?;
+                            }
+                        }
+                    }
+                    _ => {
+                        self.move_out_of_place(place, span)?;
+                        self.emit_move_marker(lowered, place);
+                    }
+                }
+            }
+            Pattern::Path { args: Some(ps), path, .. } => {
+                let variant = path
+                    .segments
+                    .last()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                let payload = head_name(unwrapped(ty));
+                let defs = self
+                    .table
+                    .enums
+                    .get(&payload)
+                    .and_then(|e| e.variants.iter().find(|(v, _)| v == &variant).map(|(_, fs)| fs.clone()));
+                let _ = (ps, defs);
+                // An enum payload is not addressable as a place in this
+                // implementation: binding it moves the whole value.
+                self.move_out_of_place(place, span)?;
+                self.emit_move_marker(lowered, place);
+            }
+            Pattern::Bind(_) | Pattern::Own(_) => {
+                if self.is_linear(ty) && !matches!(ty.kind, TypeKind::Borrow { .. }) {
+                    let was = self.last_move_span.replace(span);
+                    let done = self.move_out_of_place(place, span);
+                    self.last_move_span = was;
+                    done?;
+                    self.emit_move_marker(lowered, place);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Move the linear value at `place` out of its owner (no expression needed:
+    /// used by destructuring, which builds the place itself).
+    fn move_out_of_place(&mut self, place: &Place, span: Span) -> Result<(), Diagnostic> {
+        let linear_root = match self.lookup(&place.root) {
+            Some(b) => b.linear,
+            None => return Ok(()),
+        };
+        if !linear_root || !self.is_linear(&self.type_of_place(place)) {
+            return Ok(());
+        }
+        self.place_live(place, span)?;
+        let target = place.root.clone();
+        if let Some(view) = self.place_borrowed_by(place) {
+            return Err(borrow_conflict_diag(
+                &view,
+                &place.describe(),
+                span,
+                &self.residual_now(&place.root),
+            ));
+        }
+        for scope in self.env.iter_mut().rev() {
+            if let Some(b) = scope.get_mut(&target) {
+                b.move_out(place);
+                break;
+            }
+        }
+        self.consumed.insert(target);
+        Ok(())
+    }
+
+    /// The value of a call argument, a `return`, an assignment or a struct
+    /// field leaves its place when it is linear: that is a move (§4.2).
+    fn move_argument(&mut self, e: &Expr, lowered: &Typed, span: Span) -> Result<(), Diagnostic> {
+        if matches!(lowered.ty.kind, TypeKind::Borrow { .. }) {
+            return Ok(());
+        }
+        let Some(p) = self.place_of(e) else {
+            return Ok(());
+        };
+        let root_linear = match self.lookup(&p.root) {
+            Some(b) => b.linear,
+            None => return Ok(()),
+        };
+        if !root_linear || !self.is_linear(&self.type_of_place(&p)) {
+            return Ok(());
+        }
+        let was = self.last_move_span.replace(span);
+        let r = self.move_out_of(e, span);
+        self.last_move_span = was;
+        r?;
+        self.emit_move_marker(lowered, &p);
+        Ok(())
+    }
+
+    /// Whether `Type::name` is declared to take `self` by value.
+    fn method_takes_receiver(&self, ty: &Type, name: &str) -> bool {
+        self.receiver_heads(ty).iter().any(|key| {
+            self.table
+                .methods
+                .get(key)
+                .and_then(|ms| ms.get(name))
+                .map(|m| m.by_value)
+                .unwrap_or(false)
         })
     }
 
@@ -876,6 +1726,28 @@ impl<'a> Lowerer<'a> {
     }
 
     // -- ghost context ------------------------------------------------------
+
+    /// The parameters this function declares and the ones its own body names.
+    fn scan_params(&mut self, decl: &FnDecl) {
+        self.param_names.clear();
+        self.used_params.clear();
+        for p in &decl.params {
+            if let Some(n) = p.named() {
+                self.param_names.insert(n.name.clone());
+            }
+        }
+        let mut used = BTreeSet::new();
+        let body = decl.body.clone();
+        collect_expr_names_in_block(&body, &mut used);
+        // A `requires` clause that mentions a parameter reads it too.
+        for req in &decl.clauses.requires {
+            collect_expr_names(req, &mut used);
+        }
+        self.used_params = used
+            .into_iter()
+            .filter(|n| self.param_names.contains(n))
+            .collect();
+    }
 
     fn push_binding_facts(&mut self, name: &str, ty: &Type) {
         let var = || LinExpr::var(ghost_name(name));
@@ -985,8 +1857,16 @@ impl<'a> Lowerer<'a> {
             tactic: tactic.to_string(),
             span,
             site,
+            subject: None,
         });
         tag
+    }
+
+    /// Name the subject of the obligation just emitted (`req#commit`).
+    fn name_subject(&mut self, subject: impl Into<String>) {
+        if let Some(r) = self.reqs.last_mut() {
+            r.subject = Some(subject.into());
+        }
     }
 }
 
@@ -1037,6 +1917,10 @@ impl<'a> Lowerer<'a> {
             .map(|r| r.components.iter().map(|c| c.ty.clone()).collect())
             .unwrap_or_default();
         self.ret_ty = self.rets.clone();
+        // `T: Copy` in the generics: a binding of type `T` is then `Copy`
+        // (§4.1's derived predicate, stated by the bound; D-33).
+        self.copy_params = copy_bounded_params(decl).into_iter().collect();
+        self.ret_linear = self.rets.iter().any(|t| self.is_linear(t));
         for p in &decl.params {
             let ty = p.ty().cloned().unwrap_or_else(|| Type::unit(p.span));
             let name = match p.named() {
@@ -1089,6 +1973,8 @@ impl<'a> Lowerer<'a> {
             self.declare(&name, ty.clone(), Operand::Value(v), Label::Public, false);
             self.push_binding_facts(&name, &ty);
         }
+        self.scan_params(decl);
+        self.require_texts = decl.clauses.requires.iter().map(expr_text).collect();
         // `requires` clauses become hypotheses where they are linear.
         for req in &decl.clauses.requires {
             match constraints_of(req, true) {
@@ -1099,7 +1985,9 @@ impl<'a> Lowerer<'a> {
                 )),
             }
         }
+        let was_tail = std::mem::replace(&mut self.in_tail, true);
         let body_result = self.lower_block(&decl.body);
+        self.in_tail = was_tail;
         match body_result {
             Ok(v) => {
                 if !matches!(self.current_term(), Terminator::Ret(_))
@@ -1260,7 +2148,12 @@ impl<'a> Lowerer<'a> {
             last = self.lower_stmt(stmt)?;
         }
         let result = match &block.tail {
-            Some(t) => self.lower_expr(t)?,
+            Some(t) => {
+                let was = std::mem::replace(&mut self.in_tail, true);
+                let r = self.lower_expr(t);
+                self.in_tail = was;
+                r?
+            }
             None => last,
         };
         self.pop_scope();
@@ -1285,7 +2178,11 @@ impl<'a> Lowerer<'a> {
                     }
                 });
                 let ty = ty.unwrap_or_else(|| Type::unit(*span));
-                self.bind_pattern(pattern, ty.clone(), v.op, v.label)?;
+                // `let s = h.buf;` / `let (s, n) = t;` / `let Some(s) = o`: the
+                // new binding is where the value's ownership goes (§4.2).
+                let before = self.pattern_names(pattern);
+                self.bind_pattern(pattern, ty.clone(), v.op.clone(), v.label)?;
+                self.move_let_source(pattern, value, &v, &before, *span)?;
                 self.record_fold_let(pattern, value, &ty);
                 if let Some(proof) = by {
                     self.record_proof(proof);
@@ -1302,10 +2199,15 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_ASSIGNABLE"));
                 }
                 let v = self.lower_expr(value)?;
+                // `x = y;` moves `y` (§4.2).
+                if !matches!(&value.kind, ExprKind::Path { path, .. } if path.segments.len() == 1 && path.segments[0].name == name.name)
+                {
+                    self.move_argument(value, &v, *span)?;
+                }
                 let existing = self.lookup(&name.name).cloned();
                 match existing {
                     Some(b) => {
-                        if b.linear && !b.moved && !b.is_state {
+                        if b.linear && b.own == OwnState::Live && !b.is_state {
                             return Err(Diagnostic::new(
                                 ErrorCode::Leak,
                                 *span,
@@ -1320,11 +2222,14 @@ impl<'a> Lowerer<'a> {
                             if let Some(entry) = scope.get_mut(&name.name) {
                                 entry.op = v.op;
                                 entry.ty = v.ty.clone();
-                                entry.moved = false;
+                                entry.own = OwnState::Live;
+                                entry.borrowed_from = None;
+                                entry.borrows.retain(|l| l.view != name.name);
                                 entry.label = v.label;
                                 break;
                             }
                         }
+                        self.consumed.remove(&name.name);
                         self.record_state_assign(&name.name, value);
                         self.preserve_inv_at_assign(&name.name, value, *span);
                     }
@@ -1403,7 +2308,9 @@ impl<'a> Lowerer<'a> {
                 }
                 let mut args = Vec::new();
                 for v in values {
+                    // `return x;` hands ownership to the caller (§4.2).
                     let t = self.lower_expr(v)?;
+                    self.move_argument(v, &t, *span)?;
                     args.push(self.materialise(&t));
                 }
                 let cur = self.regions[self.cur].id;
@@ -1431,6 +2338,7 @@ impl<'a> Lowerer<'a> {
                 let mut args = Vec::new();
                 for v in values {
                     let t = self.lower_expr(v)?;
+                    self.move_argument(v, &t, *span)?;
                     args.push(self.materialise(&t));
                 }
                 let cur = self.regions[self.cur].id;
@@ -1492,6 +2400,7 @@ impl<'a> Lowerer<'a> {
                         .with_subcode("TERMINATOR_CONTEXT")
                 })?;
                 let v = self.lower_expr(value)?;
+                self.move_argument(value, &v, *span)?;
                 let arg = self.materialise(&v);
                 if let Some(spec) = self.fold_specs.last_mut() {
                     spec.done_ty = Some(v.ty.clone());
@@ -1516,6 +2425,7 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("TERMINATOR_CONTEXT"));
                 }
                 let v = self.lower_expr(value)?;
+                self.move_argument(value, &v, *span)?;
                 let arg = self.materialise(&v);
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Yield(vec![arg]));
@@ -1531,6 +2441,7 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("TERMINATOR_CONTEXT"));
                 }
                 let v = self.lower_expr(value)?;
+                self.move_argument(value, &v, *span)?;
                 let arg = self.materialise(&v);
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Stop(vec![arg]));
@@ -1615,6 +2526,15 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A parameter the function never names in its own body.
+    fn is_unused_param(&self, e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Path { path, args }
+            if args.is_empty()
+                && path.segments.len() == 1
+                && self.param_names.contains(&path.segments[0].name)
+                && !self.used_params.contains(&path.segments[0].name))
+    }
+
     fn in_policy_probe(&self, _e: &Expr) -> bool {
         false
     }
@@ -1628,7 +2548,27 @@ impl<'a> Lowerer<'a> {
     ) -> Result<(), Diagnostic> {
         match pattern {
             Pattern::Bind(name) | Pattern::Ref(name) | Pattern::Own(name) => {
-                self.declare(&name.name, ty.clone(), op, label, false);
+                // `let r = &c;` binds a view into `c`: remember whose (§4.3).
+                let borrowed_from = match (&ty.kind, &op) {
+                    (TypeKind::Borrow { .. }, Operand::Value(v)) => self.value_owner.get(v).cloned(),
+                    _ => None,
+                };
+                let part_borrow = match (&ty.kind, &op) {
+                    (TypeKind::Borrow { .. }, Operand::Value(v)) => self.borrow_note.get(v).cloned(),
+                    _ => None,
+                };
+                self.declare_bound(&name.name, ty.clone(), op, label, false, borrowed_from);
+                if let Some((owner, key)) = part_borrow {
+                    for scope in self.env.iter_mut().rev() {
+                        if let Some(b) = scope.get_mut(&owner) {
+                            b.borrows.push(BorrowLife {
+                                view: name.name.clone(),
+                                place: key,
+                            });
+                            break;
+                        }
+                    }
+                }
                 self.push_binding_facts(&name.name, &ty);
             }
             Pattern::Wild(_) | Pattern::Range { .. } | Pattern::PathRange { .. } => {}
@@ -1649,18 +2589,19 @@ impl<'a> Lowerer<'a> {
                     _ => None,
                 };
                 for (i, p) in ps.iter().enumerate() {
-                    let v = self.emit(
-                        Op::Field {
-                            index: i as u32,
-                            ty: type_key(&ty),
-                        },
-                        vec![base],
-                        vec![],
-                    );
                     let elem_ty = comps
                         .as_ref()
                         .map(|ts| ts[i].clone())
                         .unwrap_or_else(|| ty.clone());
+                    let v = self.emit(
+                        Op::Field {
+                            index: i as u32,
+                            ty: self.field_key(&ty),
+                        },
+                        vec![base],
+                        vec![LitVal::Sym(self.field_key(&elem_ty))],
+                    );
+                    self.value_ty.insert(v, elem_ty.clone());
                     self.bind_pattern(p, elem_ty, Operand::Value(v), label)?;
                 }
             }
@@ -1711,35 +2652,59 @@ impl<'a> Lowerer<'a> {
                     ty: ty.clone(),
                     label,
                 });
-                let field_names: Vec<String> = match &ty.kind {
+                let struct_fields: Option<Vec<(String, Type)>> = match &unwrapped(&ty).kind {
                     TypeKind::Path { path, .. } => path
                         .segments
                         .last()
                         .and_then(|i| self.table.structs.get(&i.name))
-                        .map(|s| s.fields.iter().map(|(n, _)| n.clone()).collect())
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
+                        .map(|s| s.fields.clone()),
+                    _ => None,
                 };
+                let field_names: Vec<String> = struct_fields
+                    .as_ref()
+                    .map(|fs| fs.iter().map(|(n, _)| n.clone()).collect())
+                    .unwrap_or_default();
                 for (name, p) in fields {
                     if let Some(p) = p {
                         let index = field_names
                             .iter()
                             .position(|n| n == &name.name)
                             .unwrap_or(0) as u32;
+                        // The field's own declared type, not the struct's.
+                        let field_ty = struct_fields
+                            .as_ref()
+                            .and_then(|fs| fs.iter().find(|(n, _)| n == &name.name))
+                            .map(|(_, t)| t.clone())
+                            .unwrap_or_else(|| ty.clone());
                         let v = self.emit(
                             Op::Field {
                                 index,
-                                ty: type_key(&ty),
+                                ty: self.field_key(&ty),
                             },
                             vec![base],
-                            vec![LitVal::Sym(name.name.clone())],
+                            vec![
+                                LitVal::Sym(name.name.clone()),
+                                LitVal::Sym(self.field_key(&field_ty)),
+                            ],
                         );
-                        self.bind_pattern(p, ty.clone(), Operand::Value(v), label)?;
+                        self.value_ty.insert(v, field_ty.clone());
+                        self.bind_pattern(p, field_ty, Operand::Value(v), label)?;
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Whether the program states a proof on `e`: a `by { … }` annotation, or a
+    /// `requires` clause of this function that mentions `e` as written. Without
+    /// either, an obligation about `e` is one the program did not state (D-33).
+    fn states_proof(&self, e: &Expr, by: Option<&lattice_ast::surface::Proof>) -> bool {
+        if by.is_some_and(|p| !p.steps.is_empty()) {
+            return true;
+        }
+        let text = expr_text(e);
+        self.require_texts.iter().any(|r| mentions_text(r, &text))
     }
 
     fn record_proof(&mut self, proof: &lattice_ast::surface::Proof) {
@@ -1759,6 +2724,30 @@ impl<'a> Lowerer<'a> {
             }
         }
     }
+}
+
+/// Whether `needle` occurs in `haystack` as whole tokens (`n > 0 && n <= 2147483647`
+/// mentions `n`; `n > 0` does not mention `n > 1`).
+fn mentions_text(haystack: &str, needle: &str) -> bool {
+    if needle.trim().is_empty() {
+        return false;
+    }
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut from = 0;
+    while let Some(pos) = haystack[from..].find(needle) {
+        let at = from + pos;
+        let before_ok = haystack[..at].chars().next_back().map(|c| !word(c)).unwrap_or(true);
+        let after_ok = haystack[at + needle.len()..]
+            .chars()
+            .next()
+            .map(|c| !word(c))
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = at + needle.len().max(1);
+    }
+    false
 }
 
 fn line_of(span: Span) -> u32 {
@@ -1786,9 +2775,9 @@ impl<'a> Lowerer<'a> {
                     .first()
                     .map(|i| i.name.clone())
                     .unwrap_or_default();
-                if let Some(b) = self.lookup(&name) {
-                    let consumed = b.linear;
-                    return self.use_binding(&name, e.span, consumed);
+                if self.lookup(&name).is_some() {
+                    let _ = args;
+                    return self.use_binding(&name, e.span, true);
                 }
                 // A unit-like variant or constant item; resolve to a symbol.
                 let _ = args;
@@ -1826,12 +2815,61 @@ impl<'a> Lowerer<'a> {
                     label,
                 })
             }
+            ExprKind::Unary { op: UnOp::Deref, expr } => {
+                // `&x` borrows `x` (§4.3): naming the owner here takes nothing
+                // from it, and the reference is `Copy`, so `let r = &c; r.n;
+                // r.n;` reads through the borrow as often as it likes.
+                let place = self.place_of(expr);
+                let t = self.lower_borrowed(expr)?;
+                let label = t.label;
+                let ty = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: false,
+                        inner: Box::new(t.ty.clone()),
+                    },
+                    e.span,
+                );
+                match place {
+                    Some(p) if p.is_whole() => {
+                        // Remember whose reference this is: `let r = &c;` binds
+                        // a view into `c`, and a view is only usable while its
+                        // owner is live.
+                        let owner = self.owner_of_place(&p);
+                        if let Operand::Value(v) = t.op {
+                            self.value_owner.insert(v, owner);
+                        }
+                        Ok(Typed { op: t.op, ty, label })
+                    }
+                    Some(p) => {
+                        // `&h.buf`: the reference keeps that part borrowed while
+                        // it lives, so the part cannot be moved out meanwhile.
+                        let inner = self.materialise(&t);
+                        let key = place_key(&p);
+                        let v = self.emit(
+                            Op::Ghost {
+                                note: format!("borrow {}", key.join(".")),
+                            },
+                            vec![inner],
+                            vec![],
+                        );
+                        self.borrow_note
+                            .insert(v, (p.root.clone(), key));
+                        Ok(Typed {
+                            op: Operand::Value(v),
+                            ty,
+                            label,
+                        })
+                    }
+                    None => Ok(Typed { op: t.op, ty, label }),
+                }
+            }
             ExprKind::Unary { op, expr } => self.lower_unary(op, expr, e.span),
-            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(op, lhs, rhs, e.span),
+            ExprKind::Binary { op, lhs, rhs } => self.lower_binary(op, lhs, rhs, e, e.span),
             ExprKind::Cast { expr, ty } => {
                 let t = self.lower_expr(expr)?;
-                let from = type_key(&t.ty);
-                let to = type_key(ty);
+                let from = self.key_of(&t.ty);
+                let to = self.key_of(ty);
                 let kind = if is_float(&t.ty) && is_float(ty) {
                     lattice_ast::core::CastKind::Bitcast
                 } else if is_float(&t.ty) {
@@ -1874,6 +2912,15 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Call { callee, args } => self.lower_call(callee, args, e.span),
+            // A bare `x.f` may be a call of a method without arguments, so the
+            // declared result decides (§4.3, D-33); a declared field is read
+            // below as a place.
+            ExprKind::Field { recv, name }
+                if self.declared_method_result(&self.recv_type(recv), &name.name).is_some() =>
+            {
+                let none: [Expr; 0] = [];
+                self.lower_method(recv, &name.name, &none, e.span)
+            }
             ExprKind::MethodCall {
                 recv,
                 name,
@@ -1881,30 +2928,45 @@ impl<'a> Lowerer<'a> {
                 ..
             } => self.lower_method(recv, &name.name, call_args, e.span),
             ExprKind::Field { recv, name } => {
-                let t = self.lower_expr(recv)?;
+                // Reading a field reads *through* its owner (§4.2–§4.3): a
+                // `Copy` field (`h.n`) leaves the structure whole and may be
+                // read any number of times, and a non-`Copy` field (`h.buf`) is
+                // borrowed here — it leaves the structure when its new owner is
+                // bound or consumes it, not when it is named (D-33).
+                let t = self.lower_borrowed(recv)?;
                 let base = self.materialise(&t);
                 let head = head_name(&t.ty);
-                let index = self
-                    .table
-                    .structs
-                    .get(&head)
-                    .and_then(|s| s.fields.iter().position(|(n, _)| n == &name.name))
-                    .unwrap_or(0) as u32;
-                let field_ty = self
-                    .table
-                    .structs
-                    .get(&head)
-                    .and_then(|s| s.fields.iter().find(|(n, _)| n == &name.name))
-                    .map(|(_, ty)| ty.clone())
-                    .unwrap_or_else(|| Type::unit(e.span));
+                let (index, field_ty) = match self.field_layout(&t.ty, &name.name) {
+                    Some((_, index, ty)) => (index, ty),
+                    None => {
+                        let index = self
+                            .table
+                            .structs
+                            .get(&head)
+                            .and_then(|s| s.fields.iter().position(|(n, _)| n == &name.name))
+                            .unwrap_or(0) as u32;
+                        let field_ty = self
+                            .table
+                            .structs
+                            .get(&head)
+                            .and_then(|s| s.fields.iter().find(|(n, _)| n == &name.name))
+                            .map(|(_, ty)| ty.clone())
+                            .unwrap_or_else(|| Type::unit(e.span));
+                        (index, field_ty)
+                    }
+                };
                 let v = self.emit(
                     Op::Field {
                         index,
                         ty: head.clone(),
                     },
                     vec![base],
-                    vec![LitVal::Sym(name.name.clone())],
+                    vec![
+                        LitVal::Sym(name.name.clone()),
+                        LitVal::Sym(self.field_key(&field_ty)),
+                    ],
                 );
+                self.value_ty.insert(v, field_ty.clone());
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: field_ty,
@@ -1912,7 +2974,9 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::TupleIndex { recv, index } => {
-                let t = self.lower_expr(recv)?;
+                // Same rule as a field: `t.1` on `own (StringBuf[16], u64)`
+                // reads the element through the tuple (D-33).
+                let t = self.lower_borrowed(recv)?;
                 let base = self.materialise(&t);
                 let ty = match &t.ty.kind {
                     TypeKind::Tuple(ts) => ts
@@ -1924,11 +2988,12 @@ impl<'a> Lowerer<'a> {
                 let v = self.emit(
                     Op::Field {
                         index: *index,
-                        ty: type_key(&t.ty),
+                        ty: self.field_key(&t.ty),
                     },
                     vec![base],
-                    vec![],
+                    vec![LitVal::Sym(self.field_key(&ty))],
                 );
+                self.value_ty.insert(v, ty.clone());
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty,
@@ -1948,8 +3013,52 @@ impl<'a> Lowerer<'a> {
                 let head = head_name(&ty);
                 let mut label = Label::Public;
                 let mut ops = Vec::new();
+                // The declared type of each field, so that `Holder { buf: h.buf,
+                // n: 1 }` knows `buf` is a linear field that takes ownership.
+                let decls: Option<Vec<(String, Type)>> = self
+                    .table
+                    .structs
+                    .get(&head)
+                    .map(|s| s.fields.clone());
+                // A part this literal moves out of its base (`S { a: s.a, ..s }`).
+                let base_place = base.as_deref().and_then(|b| self.place_of(b));
                 for f in fields {
-                    let t = self.lower_expr(&f.value)?;
+                    // A field written as a place (`tx.0`) is read as one.
+                    let t = match self.lower_for_value(&f.value) {
+                        Some(place) => self.lower_expr(&place)?,
+                        None => self.lower_expr(&f.value)?,
+                    };
+                    let field_ty = decls.as_ref().and_then(|d| {
+                        d.iter().find(|(n, _)| n == &f.name.name).map(|(_, ty)| ty.clone())
+                    });
+                    let linear_field = match &field_ty {
+                        Some(fty) => self.is_linear(fty) && !matches!(fty.kind, TypeKind::Borrow { .. }),
+                        None => self.is_linear(&t.ty),
+                    };
+                    if linear_field && !matches!(t.ty.kind, TypeKind::Borrow { .. }) {
+                        // `S { a: s.a, ..s }` takes `s.a` out of the base the
+                        // literal builds on: that is a partial move (§4.3).
+                        let part_of_base = match (&base_place, self.place_of(&f.value)) {
+                            (Some(bp), Some(fp))
+                                if !fp.is_whole()
+                                    && fp.root == bp.root
+                                    && place_key(&fp).starts_with(&place_key(bp)) =>
+                            {
+                                Some(fp)
+                            }
+                            _ => None,
+                        };
+                        match part_of_base {
+                            Some(fp) => {
+                                let was = self.last_move_span.replace(e.span);
+                                let done = self.move_out_of_place(&fp, e.span);
+                                self.last_move_span = was;
+                                done?;
+                                self.emit_move_marker(&t, &fp);
+                            }
+                            None => self.move_argument(&f.value, &t, e.span)?,
+                        }
+                    }
                     label = label.join(t.label);
                     ops.push(self.materialise(&t));
                 }
@@ -2334,7 +3443,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         match common_numeric(&a.ty, &b.ty, span) {
-            Some(t) if type_key(&t) != type_key(&a.ty) || type_key(&t) != type_key(&b.ty) => {
+            Some(t) if self.key_of(&t) != self.key_of(&a.ty) || self.key_of(&t) != self.key_of(&b.ty) => {
                 let ao = self.coerce_to(a, &t);
                 let bo = self.coerce_to(b, &t);
                 (ao, bo, t)
@@ -2361,8 +3470,8 @@ impl<'a> Lowerer<'a> {
     /// differs. Literals get the cast too: an unsuffixed literal is typed by its
     /// context (§2), and erasure types a bare constant `i64` by default.
     fn coerce_to(&mut self, t: &Typed, to: &Type) -> ValueId {
-        let from = type_key(&t.ty);
-        let target = type_key(to);
+        let from = self.key_of(&t.ty);
+        let target = self.key_of(to);
         let op = self.materialise(t);
         if from == target {
             return op;
@@ -2394,6 +3503,7 @@ impl<'a> Lowerer<'a> {
         op: &BinOp,
         lhs: &Expr,
         rhs: &Expr,
+        whole: &Expr,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
         match op {
@@ -2482,7 +3592,7 @@ impl<'a> Lowerer<'a> {
                 let (ao, bo) = (self.materialise(&a), self.materialise(&b));
                 let v = self.emit(
                     Op::Read {
-                        ty: type_key(&b.ty),
+                        ty: self.key_of(&b.ty),
                     },
                     vec![bo, ao],
                     vec![],
@@ -2506,7 +3616,7 @@ impl<'a> Lowerer<'a> {
                 // unsigned divisor has a meaningful goal (`d >= 1`), and a signed
                 // divisor needs `d != 0`, which no single linear inequality
                 // expresses — that one is rejected rather than approximated.
-                let divisor_ty = type_key(&oty);
+                let divisor_ty = self.key_of(&oty);
                 let float_div = is_float(&oty);
                 match (&b.op, divisor_is_literal) {
                     // `x / 2`: the divisor is known, so no obligation exists.
@@ -2653,8 +3763,16 @@ impl<'a> Lowerer<'a> {
                 })
             }
             _ => {
-                let a = self.lower_expr(lhs)?;
-                let b = self.lower_expr(rhs)?;
+                // `t.0` on a tuple of tuples is an expression of its own, so it
+                // is read as a place, exactly like `t.0.1` (§4.3, D-33).
+                let ta = self.lower_for_value(lhs);
+                let tb = self.lower_for_value(rhs);
+                let (lhs_ref, rhs_ref) = match (&ta, &tb) {
+                    (Some(a), Some(b)) => (a, b),
+                    _ => (lhs, rhs),
+                };
+                let a = self.lower_expr(lhs_ref)?;
+                let b = self.lower_expr(rhs_ref)?;
                 // Arithmetic runs at one width (§4): `b + a` with `b: u64`,
                 // `a: u32` widens `a` here instead of reaching the backend as a
                 // mixed `add`.
@@ -2722,6 +3840,7 @@ impl<'a> Lowerer<'a> {
                     let concl = result.sub(&LinExpr::constant(limit));
                     let mut goal =
                         self.make_goal(concl, &extra, format!("checked {kind:?} in range"));
+                    let _ = &mut goal;
                     // the result value and operands are ghost variables
                     goal = goal.with_range(
                         format!("#v{}", self.next_value),
@@ -2884,7 +4003,10 @@ impl<'a> Lowerer<'a> {
         let mut ops = Vec::new();
         let mut label = Label::Public;
         for a in args {
+            // An argument passed by value moves a linear value (§4.2); an
+            // argument passed as `&x` borrows it (§4.3).
             let t = self.lower_expr(a)?;
+            self.move_argument(a, &t, span)?;
             label = label.join(t.label);
             ops.push(self.materialise(&t));
         }
@@ -2919,12 +4041,19 @@ impl<'a> Lowerer<'a> {
         if let Some(ret) = self.table.sigs.get(name) {
             return ret.clone();
         }
+        // A builtin of §5/§7.1 that this program does not declare: its result is
+        // a scalar, which is `Copy` (§4.1), so `let m = mid(a, b); m + m` reads
+        // `m` twice. (Before D-33 this was unreachable for a program that also
+        // declared an unrelated function of the same name — `sigs` was keyed by
+        // the bare name.)
+        if !self.table.fns.contains_key(name) && is_known_builtin_fn(name) {
+            return builtin_fn_result(name, span);
+        }
         // Known signatures from `core`/`std` that the lowering needs; anything
         // else is an opaque named type.
         match name {
-            "mid" | "min" | "max" | "abs" | "clamp" => path_type("u64", span),
+            "mid" | "min" | "max" | "abs" | "clamp" | "len" => path_type("u64", span),
             "sqrt" | "sigmoid" => path_type("f64", span),
-            "len" => path_type("u64", span),
             _ => path_type(name, span),
         }
     }
@@ -2936,14 +4065,52 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        let r = self.lower_expr(recv)?;
+        // How the receiver is used (§4.3): a method declared `self: own Self`
+        // takes it by value, every other method — `&self`, `&mut self`, a
+        // builtin like `len`, or a method this program does not declare —
+        // borrows it.
+        let recv_place = self.place_of(recv);
+        let recv_ty = recv_place
+            .as_ref()
+            .map(|p| self.type_of_place(p))
+            .unwrap_or_else(|| Type::unit(recv.span));
+        let declared_ret = self.declared_method_result(&recv_ty, name);
+        // A receiver is taken by value only by `free`/`close`/`drop` — and by
+        // `with`, which §14.1 writes as `let arr = arr.with(i, v);`, an update
+        // that consumes the old value and hands back the new one (D-33). Every
+        // other method borrows it.
+        let takes_receiver = matches!(name, "free" | "close" | "drop" | "with")
+            || (declared_ret.is_some() && self.method_takes_receiver(&recv_ty, name));
+        let r = if takes_receiver {
+            self.lower_expr(recv)?
+        } else {
+            self.lower_borrowed(recv)?
+        };
         let base = self.materialise(&r);
         let mut ops = vec![base];
         let mut label = r.label;
         for a in args {
             let t = self.lower_expr(a)?;
+            self.move_argument(a, &t, span)?;
             label = label.join(t.label);
             ops.push(self.materialise(&t));
+        }
+        if takes_receiver {
+            match &recv_place {
+                Some(p) => {
+                    if !matches!(r.ty.kind, TypeKind::Borrow { .. }) {
+                        let linear_root = self.lookup(&p.root).map(|b| b.linear).unwrap_or(false);
+                        if linear_root && self.is_linear(&self.type_of_place(p)) {
+                            let was = self.last_move_span.replace(span);
+                            let done = self.move_out_of(recv, recv.span);
+                            self.last_move_span = was;
+                            done?;
+                            self.emit_move_marker(&r, p);
+                        }
+                    }
+                }
+                None => {}
+            }
         }
         let head = head_name(&r.ty);
         match name {
@@ -2958,7 +4125,7 @@ impl<'a> Lowerer<'a> {
             "with" => {
                 let v = self.emit(
                     Op::Write {
-                        ty: type_key(&r.ty),
+                        ty: self.key_of(&r.ty),
                     },
                     ops,
                     vec![],
@@ -3038,7 +4205,9 @@ impl<'a> Lowerer<'a> {
                 );
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: self.call_result_type(name, span),
+                    ty: declared_ret
+                        .clone()
+                        .unwrap_or_else(|| self.call_result_type(name, span)),
                     label,
                 })
             }
@@ -3057,16 +4226,7 @@ impl<'a> Lowerer<'a> {
         // an `own` array, so `let arr = arr.with(i, v)` is legal after reading
         // elements of the old one. Moving an element out of an array of owned
         // values is not modelled here (see REVIEW.md).
-        let r = match &recv.kind {
-            ExprKind::Path { path, args }
-                if args.is_empty()
-                    && path.segments.len() == 1
-                    && self.lookup(&path.segments[0].name).is_some() =>
-            {
-                self.use_binding(&path.segments[0].name, recv.span, false)?
-            }
-            _ => self.lower_expr(recv)?,
-        };
+        let r = self.lower_borrowed(recv)?;
         let base = self.materialise(&r);
         let idx = self.lower_expr(index)?;
         let idx_op = self.materialise(&idx);
@@ -3142,7 +4302,7 @@ impl<'a> Lowerer<'a> {
         );
         let v = self.emit(
             Op::Read {
-                ty: type_key(&elem_ty),
+                ty: self.key_of(&elem_ty),
             },
             vec![base, idx_op],
             vec![],
@@ -3534,6 +4694,16 @@ impl<'a> Lowerer<'a> {
             Some(i) => cmp(bounds, BinOp::And, i.clone()),
             None => bounds,
         };
+        // A loop state that starts out as a parameter the body never names
+        // is consumed once by this loop — the callee is handed it here — so
+        // the caller's binding is spent at this call site (§4.2, D-33).
+        for st in state {
+            if self.is_unused_param(&st.value) {
+                if let ExprKind::Path { path, .. } = &st.value.kind {
+                    self.moves.move_whole(&path.segments[0].name);
+                }
+            }
+        }
         let mut init = BTreeMap::new();
         init.insert(var.name.clone(), lo.clone());
         for st in state {
@@ -4236,7 +5406,6 @@ impl<'a> Lowerer<'a> {
         for (i, name, v) in updates {
             if let Some(b) = self.env.get_mut(i).and_then(|s| s.get_mut(&name)) {
                 b.op = Operand::Value(v);
-                b.moved = false;
             }
         }
     }
@@ -4758,5 +5927,454 @@ fn tyname(t: &Type) -> String {
         }
         TypeKind::Tuple(ts) => format!("({})", ts.iter().map(tyname).collect::<Vec<_>>().join(",")),
         other => format!("{other:?}").chars().take(20).collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ownership helpers (§4.2–§4.3, DEVIATIONS D-33)
+// ---------------------------------------------------------------------------
+
+/// The type a place is *in*: `T` for `own T` and for `&T`/`&mut T`.
+fn unwrapped(ty: &Type) -> &Type {
+    match &ty.kind {
+        TypeKind::Own(inner) => unwrapped(inner),
+        TypeKind::Borrow { inner, .. } => unwrapped(inner),
+        other => {
+            let _ = other;
+            ty
+        }
+    }
+}
+
+/// The error for a use of a value, or of the part of a value, that was moved.
+fn consumed_diag(name: &str, place: &Place, span: Span, residual: &str) -> Diagnostic {
+    let message = if place.is_whole() {
+        format!("own binding `{name}` is used after it was consumed")
+    } else {
+        format!(
+            "`{}` is used after it was moved out of `{name}`",
+            place.describe()
+        )
+    };
+    Diagnostic::new(ErrorCode::DoubleConsume, span, message)
+        .with_subcode("DOUBLE_CONSUME")
+        .with_residual(residual.to_string())
+}
+
+/// The moves of one function, discovered while lowering and re-decided by the
+/// TCB (`lattice_core::check_move_cert`; §4.2–§4.3, §6.1, D-33).
+#[derive(Clone, Debug, Default)]
+pub struct MoveLog {
+    /// Bindings of linear type (parameters and `let`-bound).
+    linear: BTreeSet<String>,
+    whole_moves: BTreeSet<String>,
+    whole_twice: BTreeSet<String>,
+    part_moves: BTreeMap<String, Vec<PlaceKey>>,
+}
+
+impl MoveLog {
+    fn note_binding(&mut self, name: &str, linear: bool) {
+        if linear {
+            self.linear.insert(name.to_string());
+        }
+    }
+
+    fn move_whole(&mut self, name: &str) {
+        if !self.linear.contains(name) {
+            return;
+        }
+        if !self.whole_moves.insert(name.to_string()) {
+            self.whole_twice.insert(name.to_string());
+        } else {
+            // The first whole move retires every part taken before it: what
+            // left through `h.buf` left when `h` itself left.
+            self.part_moves.remove(name);
+        }
+    }
+
+    /// Record that `key` (`["h", "buf"]`) left `root`.
+    fn move_place(&mut self, root: &str, key: PlaceKey) {
+        if !self.linear.contains(root) {
+            return;
+        }
+        if key.len() <= 1 {
+            self.move_whole(root);
+            return;
+        }
+        if self.whole_moves.contains(root) {
+            // A part taken after the whole left: the same move list the TCB
+            // rejects.
+            self.whole_twice.insert(root.to_string());
+        }
+        self.part_moves.entry(root.to_string()).or_default().push(key);
+    }
+
+    /// `name` was bound anew (`let w = v;`): it is a fresh binding, so the moves
+    /// recorded for the old one no longer stand in its residual.
+    fn rebind(&mut self, name: &str) {
+        self.whole_moves.remove(name);
+        self.whole_twice.remove(name);
+        self.part_moves.remove(name);
+    }
+
+    fn covers(&self, p: &Place) -> bool {
+        if self.whole_moves.contains(&p.root) {
+            return true;
+        }
+        match self.part_moves.get(&p.root) {
+            Some(parts) => place_covered_by(p, parts),
+            None => false,
+        }
+    }
+
+    pub fn cert(&self, function: &str) -> MoveCert {
+        let mut bindings: Vec<MoveEntry> = self
+            .linear
+            .iter()
+            .map(|name| MoveEntry {
+                name: name.clone(),
+                linear: true,
+                partials: self.part_moves.get(name).cloned().unwrap_or_default(),
+                whole: self.whole_moves.contains(name),
+                twice: self.whole_twice.contains(name),
+            })
+            .collect();
+        bindings.sort_by(|a, b| a.name.cmp(&b.name));
+        MoveCert {
+            function: function.to_string(),
+            bindings,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.linear.is_empty()
+    }
+}
+
+/// The error for using a view (`let r = &c;`) after its owner was moved.
+fn borrow_after_move_diag(view: &str, owner: &str, span: Span) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::DoubleConsume,
+        span,
+        format!(
+            "`{view}` borrows `{owner}`, which was consumed before `{view}` was used (owner not live)"
+        ),
+    )
+    .with_subcode("DOUBLE_CONSUME")
+}
+
+/// A place as the TCB compares it: binding name plus projection labels.
+fn place_key(place: &Place) -> PlaceKey {
+    let mut key = vec![place.root.clone()];
+    for step in &place.steps {
+        match step {
+            Proj::Field { name, .. } => key.push(name.clone()),
+            Proj::Tuple { index, .. } => key.push(index.to_string()),
+        }
+    }
+    key
+}
+
+/// Whether two part paths name overlapping places (one contains the other).
+fn keys_overlap(a: &PlaceKey, b: &PlaceKey) -> bool {
+    prefix_covers(a, b) || prefix_covers(b, a)
+}
+
+/// The error for moving out of a part that a live borrow still covers.
+fn borrow_conflict_diag(view: &str, part: &str, span: Span, residual: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Borrow,
+        span,
+        format!("cannot move out of `{part}` while `{view}` borrows it"),
+    )
+    .with_subcode("BORROW")
+    .with_residual(residual.to_string())
+}
+
+/// The names an expression reads (the variables of a parameter-usage scan).
+fn collect_expr_names(e: &Expr, out: &mut BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Path { path, .. } => {
+            if path.segments.len() == 1 {
+                out.insert(path.segments[0].name.clone());
+            }
+        }
+        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => collect_expr_names_in_block(b, out),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            collect_expr_names(cond, out);
+            collect_expr_names_in_block(then_block, out);
+            if let Some(e) = else_block {
+                collect_expr_names(e, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_expr_names(scrutinee, out);
+            for a in arms {
+                if let Some(g) = &a.guard {
+                    collect_expr_names(g, out);
+                }
+                collect_expr_names_in_block(&a.body, out);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            collect_expr_names(callee, out);
+            for a in args {
+                collect_expr_names(a, out);
+            }
+        }
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => {
+            collect_expr_names(recv, out);
+            for a in call_args {
+                collect_expr_names(a, out);
+            }
+        }
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            collect_expr_names(recv, out)
+        }
+        ExprKind::Index {
+            recv,
+            index,
+            range_end,
+            ..
+        } => {
+            collect_expr_names(recv, out);
+            collect_expr_names(index, out);
+            if let Some(Some(r)) = range_end {
+                collect_expr_names(r, out);
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Propagate(expr)
+        | ExprKind::Await(expr) => collect_expr_names(expr, out),
+        ExprKind::Builtin(b) => match b {
+            lattice_ast::surface::Builtin::Alloc { args }
+            | lattice_ast::surface::Builtin::TryAlloc { args } => {
+                for a in args {
+                    collect_expr_names(a, out);
+                }
+            }
+            lattice_ast::surface::Builtin::Send { value, .. } => collect_expr_names(value, out),
+        },
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_expr_names(lhs, out);
+            collect_expr_names(rhs, out);
+        }
+        ExprKind::Tuple(es) => {
+            for e in es {
+                collect_expr_names(e, out);
+            }
+        }
+        ExprKind::StructLit { fields, base, .. } => {
+            for f in fields {
+                collect_expr_names(&f.value, out);
+            }
+            if let Some(b) = base {
+                collect_expr_names(b, out);
+            }
+        }
+        ExprKind::Closure { body, .. } => collect_expr_names(body, out),
+        ExprKind::For { lo, hi, body, .. } => {
+            collect_expr_names(lo, out);
+            collect_expr_names(hi, out);
+            collect_expr_names_in_block(body, out);
+        }
+        ExprKind::While {
+            cond,
+            body,
+            else_block,
+            ..
+        } => {
+            collect_expr_names(cond, out);
+            collect_expr_names_in_block(body, out);
+            if let Some(b) = else_block {
+                collect_expr_names_in_block(b, out);
+            }
+        }
+        ExprKind::Fold { body, .. } => collect_expr_names_in_block(body, out),
+        ExprKind::Par { lanes, .. } => {
+            for lane in lanes {
+                collect_expr_names(&lane.value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_expr_names_in_block(b: &Block, out: &mut BTreeSet<String>) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { value, .. } | Stmt::Assign { value, .. } => collect_expr_names(value, out),
+            Stmt::Expr(e) | Stmt::Value(e) => collect_expr_names(e, out),
+            Stmt::Assert { cond, .. } => collect_expr_names(cond, out),
+            Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
+                for v in values {
+                    collect_expr_names(v, out);
+                }
+            }
+            Stmt::Done { value, .. } | Stmt::Yield { value, .. } | Stmt::Stop { value, .. } => {
+                collect_expr_names(value, out)
+            }
+            _ => {}
+        }
+    }
+    if let Some(t) = &b.tail {
+        collect_expr_names(t, out);
+    }
+}
+
+/// Free functions of §5 (`mid`, `abs`, …) and §7.1 (`vec_splat`, …) whose result
+/// is a scalar of the language, not a value the program owns.
+fn is_known_builtin_fn(name: &str) -> bool {
+    matches!(
+        name,
+        "mid" | "min" | "max" | "abs" | "clamp" | "len" | "sqrt" | "sigmoid" | "vec_splat"
+    )
+}
+
+fn builtin_fn_result(name: &str, span: Span) -> Type {
+    match name {
+        "sqrt" | "sigmoid" => path_type("f64", span),
+        "vec_splat" => path_type("Vec", span),
+        _ => path_type("u64", span),
+    }
+}
+
+fn key_covers(prefix: &PlaceKey, place: &Place) -> bool {
+    let k = place_key(place);
+    k.len() >= prefix.len() && k[..prefix.len()] == prefix[..]
+}
+
+fn place_covered_by(place: &Place, parts: &[PlaceKey]) -> bool {
+    parts.iter().any(|prefix| key_covers(prefix, place))
+}
+
+fn prefix_covers(a: &PlaceKey, b: &PlaceKey) -> bool {
+    b.len() >= a.len() && b[..a.len()] == a[..]
+}
+
+/// The ownership state after two alternative paths: moved on either path is
+/// moved afterwards; a part moved on either path stays moved.
+fn merge_own(a: &OwnState, b: &OwnState) -> OwnState {
+    match (a, b) {
+        (OwnState::Moved, _) | (_, OwnState::Moved) => OwnState::Moved,
+        (OwnState::Live, OwnState::Live) => OwnState::Live,
+        (OwnState::Partial(parts), OwnState::Live) | (OwnState::Live, OwnState::Partial(parts)) => {
+            OwnState::Partial(parts.clone())
+        }
+        (OwnState::Partial(x), OwnState::Partial(y)) => {
+            let mut out: Vec<PlaceKey> = x
+                .iter()
+                .filter(|p| !y.iter().any(|q| prefix_covers(q, p)))
+                .cloned()
+                .collect();
+            for q in y {
+                if !x.iter().any(|p| prefix_covers(p, q)) {
+                    out.push(q.clone());
+                }
+            }
+            OwnState::Partial(out)
+        }
+    }
+}
+
+fn collect_pattern_names(p: &Pattern, out: &mut BTreeSet<String>) {
+    match p {
+        Pattern::Bind(id) | Pattern::Ref(id) | Pattern::Own(id) => {
+            out.insert(id.name.clone());
+        }
+        Pattern::Tuple(ps, _) => {
+            for p in ps {
+                collect_pattern_names(p, out);
+            }
+        }
+        Pattern::Path { args: Some(ps), .. } => {
+            for p in ps {
+                collect_pattern_names(p, out);
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, p) in fields {
+                if let Some(p) = p {
+                    collect_pattern_names(p, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Type parameters of a function that are bounded by `Copy`.
+fn copy_bounded_params(decl: &FnDecl) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for g in &decl.generics.params {
+        if let lattice_ast::surface::GenericParam::Type(id, bounds) = g {
+            if bounds.iter().any(|b| {
+                b.path
+                    .segments
+                    .last()
+                    .map(|s| s.name == "Copy")
+                    .unwrap_or(false)
+            }) {
+                out.insert(id.name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Whether binding `pattern` against a value of type `ty` binds at least one
+/// name that is a linear value of its own (and therefore takes ownership).
+fn pattern_takes_linear(table: &TypeTable, pattern: &Pattern, ty: &Type) -> bool {
+    match pattern {
+        Pattern::Bind(_) | Pattern::Own(_) => table.is_linear(ty),
+        Pattern::Ref(_) => false,
+        Pattern::Tuple(ps, _) => match &unwrapped(ty).kind {
+            TypeKind::Tuple(ts) if ts.len() == ps.len() => ps
+                .iter()
+                .zip(ts.iter())
+                .any(|(p, t)| pattern_takes_linear(table, p, t)),
+            _ => table.is_linear(ty) && ps.iter().any(|p| !matches!(p, Pattern::Wild(_))),
+        },
+        Pattern::Struct { fields, .. } => {
+            let key = head_name(unwrapped(ty));
+            let defs = table.structs.get(&key).map(|s| s.fields.clone());
+            fields.iter().any(|(fname, sub)| match (sub, &defs) {
+                (Some(p), Some(defs)) => defs
+                    .iter()
+                    .find(|(n, _)| n == &fname.name)
+                    .map(|(_, t)| pattern_takes_linear(table, p, t))
+                    .unwrap_or(false),
+                _ => false,
+            })
+        }
+        Pattern::Path { args: Some(ps), path, .. } => {
+            let variant = path
+                .segments
+                .last()
+                .map(|i| i.name.clone())
+                .unwrap_or_default();
+            let payload = head_name(unwrapped(ty));
+            let defs = table.enums.get(&payload).and_then(|e| {
+                e.variants
+                    .iter()
+                    .find(|(v, _)| v == &variant)
+                    .map(|(_, fs)| fs.clone())
+            });
+            match defs {
+                Some(defs) => ps
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| defs.get(i).map(|t| pattern_takes_linear(table, p, t)).unwrap_or(false)),
+                None => table.is_linear(ty) && ps.iter().any(|p| !matches!(p, Pattern::Wild(_))),
+            }
+        }
+        _ => false,
     }
 }
