@@ -298,6 +298,50 @@ pub fn idf(x: f32) -> f32
 }
 
 #[test]
+fn view_core_exposes_the_lowered_region_graph() {
+    let p = scratch("view-core", OK);
+    let o = lat(&["view", p.to_str().unwrap(), "--core"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let text = stdout(&o);
+    assert!(text.contains("fn y0 add #"), "{text}");
+    assert!(text.contains("-> ret"), "{text}");
+    assert!(
+        !text.contains("fn add(a: u64"),
+        "the human signature is not the Core view"
+    );
+}
+
+#[test]
+fn source_exports_reach_the_llvm_symbol_and_c_header() {
+    let p = scratch(
+        "exports",
+        r#"
+#[export("answer")]
+pub fn answer(x: u64) -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ x + 1 }
+"#,
+    );
+    let header = p.with_extension("h");
+    let output = p.with_extension("ll");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "--emit-header",
+        header.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let ir = std::fs::read_to_string(output).unwrap();
+    let header = std::fs::read_to_string(header).unwrap();
+    assert!(ir.contains("define i64 @answer("), "{ir}");
+    assert!(header.contains("uint64_t answer(uint64_t a0);"), "{header}");
+}
+
+#[test]
 fn invalid_test_suites_are_usage_errors() {
     let src = r#"
 #[test]

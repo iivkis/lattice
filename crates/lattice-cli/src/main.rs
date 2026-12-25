@@ -566,6 +566,29 @@ fn entry_function<'a>(lir: &'a LirProgram, entry: &str) -> Result<&'a LirFn, Str
         .ok_or_else(|| usage_error(&format!("unknown entry `{entry}`")))
 }
 
+/// Parse process-style entry arguments according to the erased entry signature.
+/// `run` and `replay` must not disagree about integer widths, floats, booleans,
+/// or arity: both invoke the same VM entry point.
+fn entry_arguments(
+    function: &LirFn,
+    entry: &str,
+    raw_args: &[String],
+) -> Result<Vec<lattice_vm::value::Value>, String> {
+    if raw_args.len() != function.params.len() {
+        return Err(usage_error(&format!(
+            "entry `{entry}` expects {} argument(s), but {} were supplied",
+            function.params.len(),
+            raw_args.len()
+        )));
+    }
+    function
+        .params
+        .iter()
+        .zip(raw_args)
+        .map(|((_, ty), raw)| value_for(ty, raw).map_err(|e| usage_error(&e)))
+        .collect()
+}
+
 fn suite_selection(value: Option<&str>) -> Result<Option<usize>, String> {
     match value {
         None | Some("all") => Ok(None),
@@ -598,19 +621,7 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
     let function = entry_function(&lir, &entry)?;
-    let params: Vec<LirTy> = function.params.iter().map(|(_, t)| t.clone()).collect();
-    let raw_args = args.values("arg");
-    if raw_args.len() != params.len() {
-        return Err(usage_error(&format!(
-            "entry `{entry}` expects {} argument(s), but {} were supplied",
-            params.len(),
-            raw_args.len()
-        )));
-    }
-    let mut vals = Vec::new();
-    for (raw, ty) in raw_args.iter().zip(params.iter()) {
-        vals.push(value_for(ty, raw).map_err(|e| usage_error(&e))?);
-    }
+    let vals = entry_arguments(function, &entry, &args.values("arg"))?;
     // §4.4: the runtime grant ⊆ manifest `[capabilities] allowed` (E8002), and
     // §1.2/§12.6: `deterministic` selects the single-thread schedule. Both come
     // from `settings::resolve_run`, which is unit-tested directly.
@@ -682,7 +693,63 @@ fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
             );
         }
     }
-    EraseOptions::new(layout)
+    let mut opts = EraseOptions::new(layout);
+    if let Some(x) = &a.expansion {
+        collect_exports(&x.items, &mut Vec::new(), &a.core, &mut opts);
+    }
+    opts
+}
+
+/// Collect the source-level export declarations and attach them to the fully
+/// qualified Core names produced by lowering. Keeping this here, rather than
+/// in erasure itself, means `EraseOptions` remains useful to library clients
+/// that construct a Core program directly.
+fn collect_exports(
+    items: &[lattice_ast::surface::Item],
+    module: &mut Vec<String>,
+    core: &lattice_ast::core::CoreProgram,
+    opts: &mut EraseOptions,
+) {
+    use lattice_ast::surface::{AttrArg, AttrValue, ItemKind};
+    for item in items {
+        match &item.kind {
+            ItemKind::Mod(m) => {
+                if let Some(inner) = &m.items {
+                    module.push(m.name.name.clone());
+                    collect_exports(inner, module, core, opts);
+                    module.pop();
+                }
+            }
+            ItemKind::Fn(decl) => {
+                let Some(attr) = item.attrs.iter().find(|a| a.name() == "export") else {
+                    continue;
+                };
+                let symbol = match attr {
+                    lattice_ast::surface::Attr::Plain { args, .. } => {
+                        args.iter().find_map(|arg| match arg {
+                            AttrArg::Lit(AttrValue::Str(s))
+                            | AttrArg::NameValue(_, AttrValue::Str(s)) => Some(s.clone()),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                let qualified = if module.is_empty() {
+                    decl.name.name.clone()
+                } else {
+                    format!("{}::{}", module.join("::"), decl.name.name)
+                };
+                let Some(function) = core.functions.iter().find(|f| f.name == qualified) else {
+                    continue;
+                };
+                opts.exports.insert(function.name.clone());
+                if let Some(symbol) = symbol {
+                    opts.export_symbols.insert(function.name.clone(), symbol);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Erase and reject an inconsistent LIR before it reaches an executor/backend.
@@ -784,6 +851,13 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if args.flag("core") {
+        // Core is a distinct layer, not just the human signature summary. SSMF
+        // rendering exposes its regions, operations and terminators while
+        // keeping internal SSA ids stable and readable.
+        print!("{}", ssmf_view(&a.core));
+        return Ok(OK);
     }
     if args.flag("lir") {
         // The middle layer, made observable: Core → LIR is where ghost erasure
@@ -1215,17 +1289,12 @@ fn cmd_replay(args: &Args) -> Result<i32, String> {
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
     };
     let function = entry_function(&lir, &entry)?;
-    if !function.params.is_empty() {
-        return Err(usage_error(&format!(
-            "`replay` entry `{entry}` has {} parameter(s); replay supports only zero-argument entries",
-            function.params.len()
-        )));
-    }
+    let vals = entry_arguments(function, &entry, &args.values("arg"))?;
     let trace = std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(recorded.seed));
     let mut machine = lattice_vm::machine::Machine::new(&lir)
         .with_caps(rs.caps.clone())
         .with_trace(trace.clone());
-    if let Err(d) = machine.run(&entry, Vec::new()) {
+    if let Err(d) = machine.run(&entry, vals) {
         return Ok(report_one(&a.path, &a.src, &d, false));
     }
     let replayed = Replay {

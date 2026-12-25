@@ -154,22 +154,32 @@ pub fn check_lock(st: &Settings, mode: Option<BuildMod>) -> Result<(), Diagnosti
                     .as_ref()
                     .and_then(|p| p.parent())
                     .unwrap_or(Path::new("."));
-                let root = base.join(&lm.path);
-                if root.is_dir() {
-                    let have = pkg_tree_hash(&root)
-                        .map(|h| format!("#{}", h.hex))
-                        .unwrap_or_default();
-                    if have != lm.tree {
-                        return Err(Diagnostic::new(
-                            ErrorCode::Lock,
-                            Span::dummy(),
-                            format!(
-                                "path-replaced `{}` changed since lat.lock; run `lat mod tidy`",
-                                lm.path
-                            ),
-                        )
-                        .with_subcode("LOCK_STALE"));
-                    }
+                let root = crate::pkg::resolve::local_source(base, lm);
+                if !root.is_dir() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Lock,
+                        Span::dummy(),
+                        format!(
+                            "path-replaced `{}` is missing at `{}`; check its local_path",
+                            lm.path,
+                            root.display()
+                        ),
+                    )
+                    .with_subcode("SOURCE_MISSING"));
+                }
+                let have = pkg_tree_hash(&root)
+                    .map(|h| format!("#{}", h.hex))
+                    .unwrap_or_default();
+                if have != lm.tree {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Lock,
+                        Span::dummy(),
+                        format!(
+                            "path-replaced `{}` changed since lat.lock; run `lat mod tidy`",
+                            lm.path
+                        ),
+                    )
+                    .with_subcode("LOCK_STALE"));
                 }
             }
         }

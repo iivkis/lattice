@@ -7,7 +7,7 @@
 //! program and nothing is silently dropped.
 
 use crate::layout::{Layout, LayoutEnv};
-use crate::lir::{LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
+use crate::lir::{LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
 use crate::promote::{plan_frame, PromotePlan};
 use lattice_ast::core::{
     ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, FnKind, LitVal, Op, PrimTy,
@@ -22,8 +22,13 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Clone, Debug)]
 pub struct EraseOptions {
     pub layout: LayoutEnv,
-    /// Symbols declared `#[export]` (they get C-ABI entries, §11.1).
+    /// Functions declared `#[export]` (they get C-ABI entries, §11.1).
+    /// The set contains the internal LIR function name.
     pub exports: BTreeSet<String>,
+    /// Optional C symbol spelling for an export. An attribute such as
+    /// `#[export("uart_tx")]` names the external symbol, rather than changing
+    /// the internal function name used by the VM and by call sites.
+    pub export_symbols: BTreeMap<String, String>,
     /// Insert `ExplicitZeroize` for `Secret` temporaries (§11.1).
     pub zeroize_secrets: bool,
 }
@@ -35,6 +40,7 @@ impl Default for EraseOptions {
         EraseOptions {
             layout: LayoutEnv::default(),
             exports: BTreeSet::new(),
+            export_symbols: BTreeMap::new(),
             zeroize_secrets: true,
         }
     }
@@ -45,6 +51,7 @@ impl EraseOptions {
         EraseOptions {
             layout,
             exports: BTreeSet::new(),
+            export_symbols: BTreeMap::new(),
             zeroize_secrets: true,
         }
     }
@@ -1646,20 +1653,47 @@ fn erasure_diagnostic(function: &str, message: impl Into<String>) -> Diagnostic 
     .with_subcode("LIR_INVALID")
 }
 
+fn check_lir_value(
+    defined: &BTreeSet<LirValue>,
+    function: &str,
+    region: u32,
+    value: LirValue,
+    use_site: &str,
+) -> Result<(), Diagnostic> {
+    if defined.contains(&value) {
+        return Ok(());
+    }
+    Err(erasure_diagnostic(
+        function,
+        format!("region R{region} uses undefined LIR value %{value} in {use_site}"),
+    ))
+}
+
+fn check_lir_values(
+    defined: &BTreeSet<LirValue>,
+    function: &str,
+    region: u32,
+    values: impl IntoIterator<Item = LirValue>,
+    use_site: &str,
+) -> Result<(), Diagnostic> {
+    for value in values {
+        check_lir_value(defined, function, region, value, use_site)?;
+    }
+    Ok(())
+}
+
 /// Check the part of LIR that must not be silently repaired by the backend.
 ///
 /// Erasure can intentionally remove a value only when its Core type had no
 /// runtime representation. If a reachable `ret` no longer has the number of
 /// values required by the function signature, there is no honest LIR value to
 /// emit. Callers must reject that program instead of emitting `ret void` (or
-/// substituting zero) for a declared non-unit result.
+/// substituting zero) for a declared non-unit result. Operands and branch
+/// targets are checked as well: a missing SSA definition is an erasure error,
+/// not an invitation for the VM or LLVM backend to substitute zero.
 pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
     for f in &program.functions {
-        // Generated poll functions retain the original region bodies while
-        // exposing a different, encoded-state return ABI.
-        if f.is_poll {
-            continue;
-        }
+        let poll = f.is_poll;
         let mut defined = BTreeSet::new();
         for (v, _) in &f.params {
             defined.insert(*v);
@@ -1675,6 +1709,10 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
             }
         }
 
+        // The validation closures below only read the definition set. Keep a
+        // shared reference so checking one edge cannot move the set needed by
+        // the next region.
+        let defined = &defined;
         let mut reachable = BTreeSet::new();
         let mut pending = vec![f.entry];
         while let Some(id) = pending.pop() {
@@ -1682,7 +1720,10 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 continue;
             }
             let Some(region) = f.region(id) else {
-                continue;
+                return Err(erasure_diagnostic(
+                    &f.name,
+                    format!("entry or edge refers to missing region R{id}"),
+                ));
             };
             match &region.term {
                 LirTerm::Br {
@@ -1698,30 +1739,110 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
             }
         }
 
+        // Check edges while walking the graph as well as in the region pass
+        // below. The latter also covers malformed code in an unreachable
+        // region, which must not be hidden by reachability filtering.
         for r in &f.regions {
-            if !reachable.contains(&r.id) {
-                continue;
-            }
-            if let LirTerm::Ret(values) = &r.term {
-                if values.len() != f.rets.len() {
-                    return Err(erasure_diagnostic(
-                        &f.name,
-                        format!(
-                            "region R{} returns {} value(s), but the LIR signature requires {}",
-                            r.id,
-                            values.len(),
-                            f.rets.len()
-                        ),
-                    ));
-                }
-                for value in values {
-                    if !defined.contains(value) {
+            let check_edge =
+                |target: u32, args: &[LirValue], site: &str| -> Result<(), Diagnostic> {
+                    if f.region(target).is_none() {
                         return Err(erasure_diagnostic(
                             &f.name,
-                            format!("region R{} returns undefined LIR value %{value}", r.id),
+                            format!("region R{} has {site} to missing region R{target}", r.id),
+                        ));
+                    }
+                    check_lir_values(defined, &f.name, r.id, args.iter().copied(), site)
+                };
+
+            for (index, ins) in r.instrs.iter().enumerate() {
+                let site = format!("instruction {index}");
+                match ins {
+                    LirInstr::Const(..)
+                    | LirInstr::Alloca { .. }
+                    | LirInstr::Alloc { .. }
+                    | LirInstr::FoldBegin { .. }
+                    | LirInstr::FoldNext { .. }
+                    | LirInstr::ParJoin { .. } => {}
+                    LirInstr::Copy(value)
+                    | LirInstr::Free(value)
+                    | LirInstr::Len(value)
+                    | LirInstr::Zeroize(value) => {
+                        check_lir_value(defined, &f.name, r.id, *value, &site)?;
+                    }
+                    LirInstr::Bin { lhs, rhs, .. } | LirInstr::Tern { lhs, rhs, .. } => {
+                        check_lir_values(defined, &f.name, r.id, [*lhs, *rhs], &site)?;
+                        if let LirInstr::Tern { addend, .. } = ins {
+                            check_lir_value(defined, &f.name, r.id, *addend, &site)?;
+                        }
+                    }
+                    LirInstr::Un { operand, .. } | LirInstr::Cast { value: operand, .. } => {
+                        check_lir_value(defined, &f.name, r.id, *operand, &site)?;
+                    }
+                    LirInstr::Load { ptr, index, .. } => {
+                        check_lir_values(defined, &f.name, r.id, [*ptr, *index], &site)?;
+                    }
+                    LirInstr::Store {
+                        ptr, index, value, ..
+                    }
+                    | LirInstr::Update {
+                        ptr, index, value, ..
+                    } => {
+                        check_lir_values(defined, &f.name, r.id, [*ptr, *index, *value], &site)?;
+                    }
+                    LirInstr::Construct { args, .. } => {
+                        check_lir_values(defined, &f.name, r.id, args.iter().copied(), &site)?;
+                    }
+                    LirInstr::Field { base, .. } => {
+                        check_lir_value(defined, &f.name, r.id, *base, &site)?;
+                    }
+                    LirInstr::Call { args, .. } => {
+                        check_lir_values(
+                            defined,
+                            &f.name,
+                            r.id,
+                            args.iter().map(|(value, _)| *value),
+                            &site,
+                        )?;
+                    }
+                    LirInstr::Runtime { args, .. } => {
+                        check_lir_values(defined, &f.name, r.id, args.iter().copied(), &site)?;
+                    }
+                }
+            }
+
+            match &r.term {
+                LirTerm::Br {
+                    cond,
+                    then_args,
+                    then_region,
+                    else_args,
+                    else_region,
+                } => {
+                    check_lir_value(defined, &f.name, r.id, *cond, "branch condition")?;
+                    check_edge(*then_region, then_args, "then edge")?;
+                    check_edge(*else_region, else_args, "else edge")?;
+                }
+                LirTerm::Jmp { target, args } => {
+                    check_edge(*target, args, "jump")?;
+                }
+                LirTerm::Ret(values) => {
+                    check_lir_values(defined, &f.name, r.id, values.iter().copied(), "return")?;
+                    // Generated poll functions retain the original region bodies
+                    // but expose an encoded-state return ABI, so their original
+                    // return lists are intentionally not the poll signature.
+                    if !poll && reachable.contains(&r.id) && values.len() != f.rets.len() {
+                        return Err(erasure_diagnostic(
+                            &f.name,
+                            format!(
+                                "region R{} returns {} value(s), but the LIR signature requires {}",
+                                r.id,
+                                values.len(),
+                                f.rets.len()
+                            ),
                         ));
                     }
                 }
+                LirTerm::PollPending(_) | LirTerm::Unreachable => {}
             }
         }
     }
@@ -2122,6 +2243,42 @@ mod tests {
         assert_eq!(error.subcode, Some("LIR_INVALID"));
         assert!(error.message.contains("function `add`"));
         assert!(error.message.contains("signature requires 1"));
+    }
+
+    #[test]
+    fn validation_rejects_undefined_operands_and_edges() {
+        let mut report = EraseReport::default();
+        let mut valid = erase_fn(&add_fn(), &EraseOptions::default(), &mut report);
+        let instruction = valid.regions[0]
+            .instrs
+            .iter_mut()
+            .find(|instruction| matches!(instruction, LirInstr::Bin { .. }))
+            .expect("the arithmetic instruction survives erasure");
+        let LirInstr::Bin { lhs, .. } = instruction else {
+            unreachable!()
+        };
+        *lhs = 999;
+        let error = validate_program(&LirProgram {
+            functions: vec![valid.clone()],
+            exports: Default::default(),
+        })
+        .expect_err("an undefined arithmetic operand");
+        assert!(
+            error.message.contains("undefined LIR value %999"),
+            "{error:?}"
+        );
+
+        let mut missing_edge = erase_fn(&add_fn(), &EraseOptions::default(), &mut report);
+        missing_edge.regions[0].term = LirTerm::Jmp {
+            target: 99,
+            args: Vec::new(),
+        };
+        let error = validate_program(&LirProgram {
+            functions: vec![missing_edge],
+            exports: Default::default(),
+        })
+        .expect_err("an edge to a missing region");
+        assert!(error.message.contains("missing region R99"), "{error:?}");
     }
 
     #[test]

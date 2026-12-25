@@ -5,8 +5,8 @@
 «команда соответствует» — разные утверждения, и до этого файла разница между
 ними нигде не была выписана.
 
-Статусы сверены с кодом и прогоном на базовом коммите `b77ef3e` (ветка
-`arena/174b2096-lattice`). В столбце «Проверка» — команда и наблюдаемый код:
+Статусы сверены с кодом на ветке `arena/96a33477-lattice` (снимок 2026-12-25,
+базовый коммит `9c105e96d204b8d3bb5653c0a9937c9f786c3753`). В столбце «Проверка» — команда и наблюдаемый код:
 0 — успех, 1 — отказ/диагностика, 2 — ошибка использования, 3 — явное
 «не реализовано» или непроверенная обязательная сторона. Полный прогон —
 `scripts/cli-inventory.sh`; текущий whitelist — `lat --help --json`.
@@ -22,20 +22,20 @@
 | §15.2 | Статус | Чего не хватает | Проверка (`lat …`) |
 |---|---|---|---|
 | `init <dir> [--lib\|--bin]` | **частично** | скелет пакета: `lat.toml` и `src/main.lat`, `--lib`/`--bin`; `--module` есть только у `lat mod init` | `init /tmp/x --bin` → 0; повторно → 1 `E1006/MODULE_EXISTS` |
-| `mod <подкоманда>` (13 подкоманд, §1.3.10) | **частично** | 10 реализованы: `init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`; MVS, `lat.lock`, git-выборка, кэш, vendor, строгий `modules.txt`. Не сделаны `replace`, `dropreplace`, `release-check` (exit 3), path-требования и `[replace]`; сьюта 33 частично (`tests/mod_pkg.rs`, D-39) | `mod add github.com/acme/httpie` → 0 при доступном зеркале; `mod replace …` → 3 |
+| `mod <подкоманда>` (13 подкоманд, §1.3.10) | **частично** | 10 подкоманд реализованы: `init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`; MVS, `lat.lock`, git-выборка, кэш, vendor и строгий `modules.txt`. Частично работают path-требования и root `[replace]` (локальные пакеты, вложенные пути, замена на тот же удалённый модуль); команды `replace`, `dropreplace`, `release-check` возвращают 3. Path-требования внутри Git-модулей без root replacement и загрузка внешних исходников компилятором остаются открытыми; сьюта 33 частично (`tests/mod_pkg.rs`, 20 тестов, D-39) | `mod add github.com/acme/httpie` → 0 при доступном зеркале; `mod replace …` → 3 |
 | `check <file\|lat.toml> [--triple] [--json] [--first] [--mod]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьюту 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic] [--mod]` | **частично** | `.latb` как вход не поддержан; `--fp-mode` и `--trusted-pubkey` принимаются, но не применяются | `run f.lat --entry main --caps stdio` → 0; `run f.lat --fp-mode strict` → 0 (без эффекта) |
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | проверка подписи по ключу реализована; нет шага «caps ⊆ манифест» (команда не принимает манифест, D-38) и TCB-верификатора: без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
 | `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] [--mod] -o` | **частично** | `--target lbc` и `--sign-key` не реализованы; `--emit-header` записывает C11-заголовок export table; `c-lib` собирается через `clang` + `ar` как статическая библиотека | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header h.h` → 0 и создаёт `h.h` |
 | `test [<file\|lat.toml>] [--suite <1..32\|all>] [--caps] [--json] [--mod]` | **частично** | `--suite N` принимает только `all` или целое `1..=32` и выбирает `#[test]` по позиции mod 32; семантические сьюты §16 ещё не реализованы; `--caps` ограничивает grant через манифест; файл обязателен; успешный результат не JSON, даже при `--json` | `test f.lat --suite 3` → 0; `test` без файла → 1 `E1001/USAGE`; `--caps sql` применяется и отвергает несогласованный grant |
-| `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | VM и LLVM: 6480 случаев в `strict`, 6942 в `fast`; 0 расхождений. `strict` с clang → `green`; без clang → `unchecked`; `fast` без γ-выборки редукций остаётся `unchecked`. 0 — полный прогон, 3 — непроверенная сторона, 1 — расхождение/ошибка clang; сьюта 20 не закрыта | `conformance --op-matrix all` → 0 с clang, 3 без него; `--fp-mode fast` → 3; `--op-matrix some` → 2 |
+| `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | Предыдущая измеренная матрица: 6480 случаев в `strict`, 6942 в `fast`, 0 расхождений; в текущем проходе она не перезапускалась. `strict` с clang → `green`; без clang → `unchecked`; `fast` без γ-выборки редукций остаётся `unchecked`. 0 — полный прогон, 3 — непроверенная сторона, 1 — расхождение/ошибка clang; сьюта 20 не закрыта | `conformance --op-matrix all` → 0 с clang, 3 без него; `--fp-mode fast` → 3; `--op-matrix some` → 2 |
 | `audit-repo [--std-dir] [--runtime-dir] [--json]` | **частично** | `--std-dir` и `--runtime-dir` добавляют проверки существования и читаемости указанных каталогов; корень — cwd, `--root` — расширение | `audit-repo` → 0; `--std-dir stdlib --runtime-dir crates/lattice-runtime` → 0 с дополнительными checks |
 | `doc <file\|std/> -o <dir>` | **частично** | каталог (`std/`) как аргумент; `-o` необязателен (без него — markdown в stdout) | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc stdlib/std` → 1 `E1001/IO` |
 | `mcp [--mask] [--stats]` | **частично** | JSON-RPC: `CHECK`, `GET_MASK`, `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE`; индекс только по написанному `stdlib/`; `GET_EXAMPLE` возвращает ошибку, если `#[example]` нет | `mcp --mask surface` → JSON; `tools/list` → 6 инструментов |
 | `lsp` | **частично** | JSON-RPC framing, initialize, full-sync didOpen/didChange, publishDiagnostics, shutdown/exit; hover/completion и другие LSP-возможности не анонсируются | `lsp` → 0 на EOF; framed initialize/didOpen → diagnostics |
-| `replay <file.lat> <file.latr> [--entry]` | **частично** | `--entry` реализован; framing/число/плотность записей проверяются и для v2, и для v3; записи и длина сравниваются до вердикта `E8003` для старой версии; параметризованные entry для replay отклоняются, поскольку у команды нет `--arg`. Трассы пишет только библиотека; VM записывает `CapCheck`, источник их пока не порождает | `replay f.lat t.latr` → 0 для пустой трассы; v2 → 0 с `E8003`; мусор → 1 `E8001`; без трассы → 2 |
+| `replay <file.lat> <file.latr> [--entry] [--arg]` | **частично** | `--entry` и типизированные `--arg` используют тот же разбор аргументов, что и `run`; framing/число/плотность записей проверяются для v2 и v3, записи и длина сравниваются до вердикта `E8003` для старой версии. Трассы пишет только библиотека; VM записывает `CapCheck`, источник их пока не порождает | `replay f.lat t.latr` → 0 для пустой трассы; `replay f.lat t.latr --arg 41` → 0 для entry с одним `u64`; без нужного аргумента → 2; v2 → 0 с `E8003`; мусор → 1 `E8001` |
 | `format <file> [--surface\|--ssmf]` | **частично** | surface — режим по умолчанию, `--ssmf` печатает Core; форматирование SSMF не редактирует исходник | `format f.lat --surface` → 0; `format f.lat --ssmf` → 0 |
-| `view <file> [--human\|--skel]` | **есть** | `--ssmf` перенесён в `format` и здесь отвергается; `--skel` показывает SSMF | `view f.lat --human` → 0; `--skel` → 0; `--ssmf` → 2 |
+| `view <file> [--human\|--skel\|--core\|--lir]` | **есть** | `--ssmf` перенесён в `format` и здесь отвергается; `--skel` показывает SSMF, `--core` — lowered Core с регионами, `--lir` — сигнатуры LIR | `view f.lat --human` → 0; `--skel` → 0; `--core` → 0 и region graph; `--ssmf` → 2 |
 | `hash <file>` / `--domain constants` / `--regression <prev>` | **есть** | `#H` по функциям (§2.4), константы, проверка регрессии (exit 1) | `hash --domain bogus` → 2 |
 
 **Команды — это разбиение, а не пересечение категорий.** 16 команд §15.2,
@@ -112,9 +112,9 @@
 | `--json` у `doc`, `format` | расширения; `--json` у `conformance`, `audit-repo`, `mod` и `test` также есть в текущем whitelist, но не входил в 34 пары; успешный `test --json` пока печатает обычный текст |
 | `--mod cache\|vendor` у `check`, `build`, `run`, `test`; `mod --offline` | принимаются текущим CLI; `--mod` проверяет lock/источники, `--offline` управляет пакетным fetch |
 | `format --check`, `--write` | расширения; проверка/запись surface-формата |
-| `run --arg`, `build --quiet` | расширения для исполнения и тихой сборки |
+| `run --arg`, `replay --arg`, `build --quiet` | расширения для типизированных entry-аргументов и тихой сборки |
 | `help`, `version` | команды работают; `lat version` печатает `lat 3.0.1`. `lat --version` сейчас требует значение и возвращает 2 |
-| `view --core`, `--lir` | `--core` принимается, но не меняет вывод по умолчанию; `--lir` печатает сигнатуры LIR-функций |
+| `view --core`, `--lir` | `--core` печатает lowered Core с регионами и операциями; `--lir` печатает сигнатуры LIR-функций |
 | `run --json` | был, не читался; удалён в #16 |
 | `view --ssmf` | перенесён в `format --ssmf`; `view --ssmf` возвращает 2 |
 
@@ -126,4 +126,5 @@
 
 Сьюта 31 (грамматика/конфиг) измерена; файловые `mod foo;` реализованы (D-42),
 а загрузка элементов внешних модулей и чтение исходников из `vendor/` остаются
-открытыми (D-39). Полный список ограничений — в `STATUS.md`.
+открытыми (D-39). Path/replace имеют частичное покрытие в `tests/mod_pkg.rs`;
+авторитетный текст §11.3/§16 и полное соответствие им ещё не установлены. Полный список ограничений — в `STATUS.md`.

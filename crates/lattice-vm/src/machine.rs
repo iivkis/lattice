@@ -842,10 +842,45 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
         if y == 0 {
             return Err(Trap::DivisionByZero);
         }
+        // `i128::MIN / -1` (and the same edge at a narrower signed width)
+        // is not a wrapping operation. Rust's `/` panics for the i128 edge;
+        // report the same checked-arithmetic trap used for the other widths.
+        if let LirTy::Int { bits, signed: true } = ty {
+            let min = if *bits == 128 {
+                i128::MIN
+            } else {
+                -(1i128 << (bits - 1))
+            };
+            if x == min && y == -1 {
+                let value = if *bits == 128 {
+                    i128::MAX // the positive quotient is not representable in i128
+                } else {
+                    1i128 << (bits - 1)
+                };
+                return Err(Trap::Overflow {
+                    value,
+                    bits: *bits as u32,
+                    signed: true,
+                });
+            }
+        }
         x / y
     } else if op == "mod" {
         if y == 0 {
             return Err(Trap::DivisionByZero);
+        }
+        // The remainder is zero at MIN % -1. Besides being the mathematical
+        // result, this avoids Rust's i128 remainder panic and agrees with the
+        // safe-denominator LLVM lowering.
+        if let LirTy::Int { bits, signed: true } = ty {
+            let min = if *bits == 128 {
+                i128::MIN
+            } else {
+                -(1i128 << (bits - 1))
+            };
+            if x == min && y == -1 {
+                return Ok(Value::Int(0));
+            }
         }
         x % y
     } else if op == "min" {
@@ -853,11 +888,17 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
     } else if op == "max" {
         x.max(y)
     } else if op == "mid" {
-        if x <= y {
-            x
-        } else {
-            y
-        }
+        // The midpoint is `(a & b) + ((a ^ b) >> 1)`, not `min(a, b)`.
+        // Arithmetic shift for signed values gives the specified floor; a
+        // logical shift for unsigned values avoids sign extension. The final
+        // wrap is the operation's width, just like the other arithmetic ops.
+        let and = x & y;
+        let xor = x ^ y;
+        let shifted = match ty {
+            LirTy::Int { signed: true, .. } => xor >> 1,
+            _ => ((xor as u128) >> 1) as i128,
+        };
+        return Ok(Value::Int(wrap_to(and.wrapping_add(shifted), ty)));
     } else {
         return Err(Trap::Unsupported(op.to_string()));
     };
@@ -1449,6 +1490,30 @@ mod tests {
         assert!(z.as_float().unwrap().is_sign_positive());
         let m = bin("fmin", &t, &Value::float(3.0), &Value::float(-1.0)).unwrap();
         assert_eq!(m.as_float(), Some(-1.0));
+    }
+
+    #[test]
+    fn midpoint_and_signed_division_edges_match_their_contracts() {
+        let signed = LirTy::int(8, true);
+        let midpoint =
+            bin("mid", &signed, &Value::Int(-5), &Value::Int(3)).expect("signed midpoint");
+        assert_eq!(midpoint.as_int(), Some(-1));
+        let unsigned = LirTy::int(8, false);
+        let midpoint =
+            bin("mid", &unsigned, &Value::Int(3), &Value::Int(7)).expect("unsigned midpoint");
+        assert_eq!(midpoint.as_int(), Some(5));
+
+        let overflow = bin("div", &signed, &Value::Int(-128), &Value::Int(-1))
+            .expect_err("MIN / -1 must trap, not wrap or panic");
+        assert!(matches!(overflow, Trap::Overflow { .. }), "{overflow:?}");
+        let remainder = bin(
+            "mod",
+            &LirTy::int(128, true),
+            &Value::Int(i128::MIN),
+            &Value::Int(-1),
+        )
+        .expect("MIN % -1 is zero");
+        assert_eq!(remainder.as_int(), Some(0));
     }
 
     #[test]

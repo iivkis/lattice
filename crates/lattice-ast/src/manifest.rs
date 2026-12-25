@@ -872,6 +872,9 @@ pub struct LockModule {
     pub commit: String,
     pub tree: String,
     pub origin: String,
+    /// Local source directory for `origin = "path"`. It is relative to the
+    /// root package when possible; remote modules use an empty `None`.
+    pub local_path: Option<String>,
     pub indirect: bool,
     pub graph_only: bool,
     pub requires: Vec<(String, String)>,
@@ -973,6 +976,7 @@ impl Lock {
                 "commit" => m.commit = val,
                 "tree" => m.tree = val,
                 "origin" => m.origin = val,
+                "local_path" => m.local_path = Some(val),
                 "indirect" => m.indirect = val == "true",
                 "graph_only" => m.graph_only = val == "true",
                 _ => {}
@@ -1003,6 +1007,9 @@ impl Lock {
             }
             out.push_str(&format!("tree = \"{}\"\n", m.tree));
             out.push_str(&format!("origin = \"{}\"\n", m.origin));
+            if let Some(path) = &m.local_path {
+                out.push_str(&format!("local_path = \"{}\"\n", path));
+            }
             out.push_str(&format!("indirect = {}\n", m.indirect));
             out.push_str(&format!("graph_only = {}\n", m.graph_only));
             let mut reqs = m.requires.clone();
@@ -1257,6 +1264,7 @@ tree = "#123"
 origin = "git"
 indirect = false
 graph_only = false
+local_path = "local/httpie"
 
 [[modules.requires]]
 path = "github.com/acme/verifier/v2"

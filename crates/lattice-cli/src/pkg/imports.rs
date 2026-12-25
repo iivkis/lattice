@@ -165,6 +165,21 @@ fn unknown(import: &str, why: &str) -> Diagnostic {
 
 /// Whether the module's sources are present in the authority of this build.
 fn authority(ctx: &Ctx, root: &Path, mode: BuildMod, lm: &LockModule) -> Vec<Diagnostic> {
+    if lm.origin == "path" && mode == BuildMod::Cache {
+        let dir = super::resolve::local_source(root, lm);
+        if !dir.join("lat.toml").is_file() {
+            return vec![Diagnostic::new(
+                ErrorCode::Lock,
+                Span::dummy(),
+                format!(
+                    "path module `{}` is missing; check its local_path in lat.lock",
+                    lm.path
+                ),
+            )
+            .with_subcode("SOURCE_MISSING")];
+        }
+        return Vec::new();
+    }
     match mode {
         BuildMod::Cache => {
             let dir = ctx.src_dir(&lm.path, &lm.version);

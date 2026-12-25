@@ -90,7 +90,11 @@ impl ExportTable {
             }
             entries.push(ExportEntry {
                 name: f.name.clone(),
-                symbol: c_symbol(&f.name),
+                symbol: opts
+                    .export_symbols
+                    .get(&f.name)
+                    .cloned()
+                    .unwrap_or_else(|| c_symbol(&f.name)),
                 params: f.params.iter().map(|(_, t)| t.clone()).collect(),
                 rets: f.rets.clone(),
                 hash: f.hash.hex.clone(),
@@ -178,6 +182,17 @@ mod tests {
         let table = ExportTable::build(&[lir("uart_tx_byte"), lir("helper")], &opts);
         assert_eq!(table.entries.len(), 1);
         assert_eq!(table.entries[0].symbol, "lat_uart_tx_byte");
+    }
+
+    #[test]
+    fn an_explicit_export_symbol_is_preserved() {
+        let mut opts = EraseOptions::default();
+        opts.exports.insert("uart_tx_byte".into());
+        opts.export_symbols
+            .insert("uart_tx_byte".into(), "uart_tx".into());
+        let table = ExportTable::build(&[lir("uart_tx_byte")], &opts);
+        assert_eq!(table.entries[0].symbol, "uart_tx");
+        assert!(table.header().contains("uint32_t uart_tx(uint8_t a0);"));
     }
 
     #[test]

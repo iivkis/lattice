@@ -167,3 +167,32 @@ fn a_missing_trace_is_a_usage_error() {
     let o = replay(&program("usage"), None);
     assert_eq!(o.status.code(), Some(2));
 }
+
+#[test]
+fn a_parameterized_entry_uses_the_same_typed_arguments_as_run() {
+    let lat = write(
+        &dir("args"),
+        "p.lat",
+        "pub fn main(x: u64) -> u64 {\n    x + 1\n}\n",
+    );
+    let latr = write(&dir("args"), "t.latr", "LATR\t3\t7\t0\n");
+    let o = Command::new(BIN)
+        .args(["replay"])
+        .arg(&lat)
+        .arg(&latr)
+        .args(["--entry", "main", "--arg", "41"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("replay identical over 0 records"));
+
+    let missing = Command::new(BIN)
+        .args(["replay"])
+        .arg(&lat)
+        .arg(&latr)
+        .args(["--entry", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(both(&missing).contains("expects 1 argument"));
+}
