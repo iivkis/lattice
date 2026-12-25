@@ -133,6 +133,44 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn par_explicit_contract_facts_survive_destination_patterns() {
+    let source = r#"
+pub fn triple() -> (u64, u64, u64)
+  ensures ret.0 == 20 && ret.1 == 22 && ret.2 == 0
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{ (20, 22, 0) }
+pub fn main() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let (x, y, z) = triple();
+  let (a, b) = par { let a = x + y; || let b = z; };
+  a + b
+}
+"#;
+    let path = scratch("explicit-contract-par", source);
+    let checked = check(&path);
+    assert_eq!(checked.status.code(), Some(0), "{}", both(&checked));
+    let vm = run(&path);
+    assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+    assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+    let native = native(&path);
+    assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+
+    // The same facts must not hide a real overflow in the parent expression.
+    let overflow = scratch(
+        "explicit-contract-par-overflow",
+        &source.replace("  a + b\n}", "  a + b + 18446744073709551615\n}"),
+    );
+    let rejected = check(&overflow);
+    assert_eq!(rejected.status.code(), Some(1), "{}", both(&rejected));
+    assert!(
+        both(&rejected).contains("checked Add upper bound"),
+        "{}",
+        both(&rejected)
+    );
+}
+
+#[test]
 fn unit_lanes_do_not_shift_runtime_tuple_fields() {
     for (test, source) in [
         (

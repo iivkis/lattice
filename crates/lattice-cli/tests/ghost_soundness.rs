@@ -726,6 +726,33 @@ pub fn f() -> u64
 }
 
 #[test]
+fn direct_call_contracts_cover_immediate_arithmetic_operands() {
+    let source = r#"
+pub fn id(x: u64) -> ret: u64
+  requires x == 7
+  ensures ret == x
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{ x }
+pub fn f() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  id(7) + id(7) + 28
+}
+"#;
+    clean("direct-call-immediate-good", source);
+    rejected(
+        "direct-call-immediate-requires-bad",
+        &source.replace("id(7)", "id(8)"),
+        "requires of id",
+    );
+    rejected(
+        "direct-call-immediate-overflow-bad",
+        &source.replace("+ 28", "+ 18446744073709551615"),
+        "checked Add upper bound",
+    );
+}
+
+#[test]
 fn direct_call_contracts_substitute_inferred_const_generics() {
     let source = r#"
 pub fn len_is_n[const n: Nat](a: &Arr[u8, n]) -> ret: u64

@@ -6936,6 +6936,87 @@ impl<'a> Lowerer<'a> {
     /// Each `require` alternative is extended with the *same* local context.
     /// Alternative cases are never concatenated, and an empty alternative set
     /// does not manufacture a sign assumption.
+    /// Recover the right-hand side of an equality hypothesis `name = rhs`.
+    /// Equalities are stored as two checked inequalities, so requiring both
+    /// orientations avoids turning an ordinary one-sided bound into an
+    /// assumption.  The returned form can still contain other variables;
+    /// `resolve_linear_form` substitutes a variable only after the complete
+    /// chain reduces to a constant.
+    fn equality_rhs(&self, name: &str) -> Option<LinExpr> {
+        let mut fallback = None;
+        for hypothesis in &self.hyps {
+            if hypothesis.coeffs.get(name) != Some(&1) {
+                continue;
+            }
+            let Some(reverse) = hypothesis.clone().checked_neg() else {
+                continue;
+            };
+            if !self.hyps.iter().any(|candidate| {
+                candidate.coeffs == reverse.coeffs && candidate.constant == reverse.constant
+            }) {
+                continue;
+            }
+            let Some(rhs) = LinExpr::var(name).checked_sub(hypothesis) else {
+                continue;
+            };
+            // Destination linking may add `x = field` before the contract's
+            // `field = constant`.  Prefer the constant equation so resolving
+            // `x` does not get stuck on the linking cycle.
+            if rhs.coeffs.is_empty() {
+                return Some(rhs);
+            }
+            if fallback.is_none() {
+                fallback = Some(rhs);
+            }
+        }
+        fallback
+    }
+
+    /// Use only equalities already present in the path-sensitive hypotheses.
+    /// In particular, a direct call's explicit `ensures` can reduce a result
+    /// to a constant for an immediate arithmetic parent expression.  Do not
+    /// infer facts from an arbitrary callee body, and do not substitute a
+    /// non-constant expression whose range or sign facts would be lost.
+    fn resolve_linear_form(&self, expr: LinExpr) -> LinExpr {
+        fn resolve(
+            lowerer: &Lowerer<'_>,
+            mut expr: LinExpr,
+            visiting: &mut BTreeSet<String>,
+            depth: u32,
+        ) -> LinExpr {
+            if depth == 0 {
+                return expr;
+            }
+            let names: Vec<String> = expr.coeffs.keys().cloned().collect();
+            for name in names {
+                if visiting.contains(&name) {
+                    continue;
+                }
+                let Some(rhs) = lowerer.equality_rhs(&name) else {
+                    continue;
+                };
+                visiting.insert(name.clone());
+                let rhs = resolve(lowerer, rhs, visiting, depth - 1);
+                visiting.remove(&name);
+                // Only constants may cross the SSA boundary here.  General
+                // substitution of loop/arithmetic expressions can hide the sign
+                // and range facts needed to justify the checked parent operation.
+                if !rhs.coeffs.is_empty() {
+                    continue;
+                }
+                // `checked_substitute` applies the occurrence coefficient
+                // itself. Do not scale `rhs` here as well: doing both would
+                // turn, for example, `2*x` into `4*rhs`.
+                if let Some(replaced) = expr.checked_substitute(&name, &rhs) {
+                    expr = replaced;
+                }
+            }
+            expr
+        }
+
+        resolve(self, expr, &mut BTreeSet::new(), 32)
+    }
+
     fn arithmetic_operand(&self, expr: &Expr, fallback: LinExpr) -> (LinExpr, Vec<LinExpr>) {
         // A pure `let` definition is an expression, not an additional
         // assumption.  Inline it for the obligation so a local such as
@@ -6976,8 +7057,8 @@ impl<'a> Lowerer<'a> {
             division_sign_across(num, &contexts)
         });
         match rewritten.and_then(|e| lin_of(&e)) {
-            Some(linear) => (linear, axioms),
-            None => (fallback, Vec::new()),
+            Some(linear) => (self.resolve_linear_form(linear), axioms),
+            None => (self.resolve_linear_form(fallback), Vec::new()),
         }
     }
 
@@ -7471,7 +7552,12 @@ impl<'a> Lowerer<'a> {
             }
             _ => {
                 let a = self.lower_expr(lhs)?;
+                // Record a direct call as soon as its operand is lowered, not
+                // after the right operand: right-hand-side ghost facts must
+                // not become assumptions in the left call's `requires` proof.
+                self.record_call_contract_facts(&Pattern::Wild(span), lhs, &a, &BTreeMap::new());
                 let b = self.lower_expr(rhs)?;
+                self.record_call_contract_facts(&Pattern::Wild(span), rhs, &b, &BTreeMap::new());
                 self.check_binary(op, &a, &b, span)?;
                 // Arithmetic runs at one width (§4): `b + a` with `b: u64`,
                 // `a: u32` widens `a` here instead of reaching the backend as a
@@ -7507,6 +7593,23 @@ impl<'a> Lowerer<'a> {
                     let (lhs_v, mut axioms) = self.arithmetic_operand(lhs, lhs_fallback);
                     let (rhs_v, rhs_axioms) = self.arithmetic_operand(rhs, rhs_fallback);
                     axioms.extend(rhs_axioms);
+                    // Keep only constant result equalities, and keep them
+                    // separate from the endpoint obligations: they are true by
+                    // construction of the checked operation, and are available
+                    // only after those obligations have been emitted (never to
+                    // discharge its own check).  Non-constant results already
+                    // have their source definitions; adding another general
+                    // equation would unnecessarily enlarge the solver context.
+                    let result_linear = match kind {
+                        ArithKind::Add => lhs_v.clone().checked_add(&rhs_v),
+                        ArithKind::Sub => lhs_v.clone().checked_sub(&rhs_v),
+                        ArithKind::Mul => match (lhs_v.as_constant(), rhs_v.as_constant()) {
+                            (Some(k), _) => rhs_v.clone().checked_scale(k),
+                            (_, Some(k)) => lhs_v.clone().checked_scale(k),
+                            _ => None,
+                        },
+                    }
+                    .filter(|result| result.as_constant().is_some());
                     self.checked_arithmetic_goals(
                         kind,
                         lhs_v,
@@ -7528,6 +7631,9 @@ impl<'a> Lowerer<'a> {
                         vec![ao, bo],
                         vec![],
                     );
+                    if let Some(result) = result_linear {
+                        self.add_ghost_eq(LinExpr::var(format!("#v{v}")), result);
+                    }
                     // The checked operation's range is known only after its
                     // own two endpoint obligations have been emitted.
                     self.push_value_range_facts(format!("#v{v}"), &oty);
