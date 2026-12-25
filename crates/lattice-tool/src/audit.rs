@@ -46,9 +46,9 @@ pub const NAMES_ONLY: &[&str] = &[
     "E5001", // RAW_ESCAPE — `unsafe` blocks are rejected by the language itself
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented
-    "E1006", // PACKAGE — `lat mod` manifest/lock checks not wired into `lat check`
-    "E8005", // VENDOR — `lat mod vendor` not implemented
-    "E8006", // FETCH — `lat mod` fetch not implemented (no network fetch path)
+    "E1006", // PACKAGE — CLI-only package diagnostics; the scanner skips lattice-cli
+    "E8005", // VENDOR — CLI-only vendor diagnostics; the scanner skips lattice-cli
+    "E8006", // FETCH — CLI-only fetch diagnostics; the scanner skips lattice-cli
 ];
 
 /// The normative domain constants (§2.4, §1.3.7), in the order printed by

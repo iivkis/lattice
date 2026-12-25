@@ -8,17 +8,16 @@ The suite asks for four things:
 > (`Fn`/`FnMut`/`FnOnce`, move-vs-borrow, `CaptureCert` forgery rejected)
 
 Each row below is a fixture in this directory, pinned by
-`cargo test -p lattice-cli --test suite1_4`. Two rows are **honest negatives**:
-they record what the implementation does *not* do yet, and they are written so
-that they fail the day it starts doing it.
+`cargo test -p lattice-cli --test suite1_4`. The leak and double-consume rows
+are negatives; the swap's backend failure is still recorded separately.
 
 | Element | Fixture | Verdict | Note |
 |---|---|---|---|
 | §14.1 swap, no runtime bounds check | `swap.lat` | clean; IR contains no `icmp`, no `br`, no trap | the guard-absence half holds; the module still does not compile — D-28 is fixed, D-29 is what remains |
 | double consume | `double_consume.lat` | `E3001/DOUBLE_CONSUME` | §4.2 |
 | leak by overwriting a live binding | `leak_overwrite.lat` | `E3003/LEAK` | §4.2 |
-| leak by never consuming an `own` binding | `leak_unused.lat` | **clean — not diagnosed** | **D-27**; §4.2 forbids it too |
-| borrow used after its owner was consumed | `borrow_escape.lat` | `E3001/DOUBLE_CONSUME` | reported as a consume, not as `E3002/borrow` |
+| leak by never consuming an `own` binding | `leak_unused.lat` | `E3003/LEAK` | **D-27**; §4.2 forbids it too |
+| borrow and reuse, not an escape | `borrow_escape.lat` | clean | `take(&s)` and `s.len()` borrow; no owner is consumed |
 | capture matrix: `Fn` (read-only capture, called twice) | `capture_fn.lat` | clean | §4.5 |
 | capture matrix: `move` by value | `capture_move.lat` | clean | §4.5 |
 | capture matrix: mutation without `move` | `capture_mut_no_move.lat` | `E2007/CAPTURE` | §4.5's table row: mutation requires `move` |
@@ -67,9 +66,9 @@ the §14 build column is still 0 of 10.
   user-visible way: what is checked is the capture mode (§4.5's matrix), and a
   call that consumes the closure twice is caught by ownership, not by a kind
   mismatch.
-- Recovery-on-error `Result` (§14.5) is measured in the §14 corpus, where it is
-  still `E3001` for D-20 (divergence-insensitive ownership) — this suite does not
-  add a second fixture for it, because the corpus row is the sharper measurement.
+- Recovery-on-error `Result` is covered by `tests/ownership_types.rs` with a
+  declared helper. The verbatim §14.5 fixture now stops earlier on D-26's
+  undeclared `http::parse_id_and_bearer`, not on D-20 ownership.
 - The `build` half of row 1: D-28 is fixed at its own layer, and §14.1 still does
   not compile because of D-29 (untyped LIR calls). No row of this suite claims a
   built artifact.

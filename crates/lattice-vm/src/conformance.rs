@@ -13,6 +13,10 @@
 use crate::machine::{bin_op, cast_op, un_op};
 use crate::value::Value;
 use lattice_lir::lir::LirTy;
+use lattice_llvm::toolchain::Toolchain;
+
+mod native;
+use native::{float_bits, Native, Op};
 
 /// The two §15.2 FP modes. `Strict` is the CONFORMANCE gate; `Fast` samples
 /// the γ bounds only.
@@ -54,7 +58,9 @@ pub struct Case {
 pub struct Report {
     pub mode: &'static str,
     pub cases: Vec<Case>,
-    /// The LLVM side of `VM ≡ LLVM` was not run (no toolchain on this host).
+    /// Number of cases actually compared with emitted LLVM code.
+    pub native_checked: usize,
+    /// The LLVM side of `VM ≡ LLVM` was not run (no clang on this host).
     pub native_skipped: Option<String>,
     /// `fast` mode: the γ-bound sampling of §11.3 is not implemented, so the
     /// fast run records that it did not check the bounds.
@@ -74,7 +80,11 @@ impl Report {
     /// was checked. A skipped native side keeps the gate red: §11.4 requires
     /// `VM ≡ LLVM` on each target, and an unchecked side must not pass.
     pub fn green(&self) -> bool {
-        self.failed() == 0 && self.native_skipped.is_none() && self.gamma_skipped.is_none()
+        !self.cases.is_empty()
+            && self.failed() == 0
+            && self.native_checked == self.cases.len()
+            && self.native_skipped.is_none()
+            && self.gamma_skipped.is_none()
     }
 }
 
@@ -177,14 +187,28 @@ fn show_value(v: &Value) -> String {
 
 fn record_float(
     report: &mut Report,
-    family: &'static str,
+    native: &mut Native,
+    op: Op,
     bits: u8,
     operands: Vec<f64>,
     expected: f64,
     actual: Option<Value>,
 ) {
+    let family = match &op {
+        Op::Bin(name, _) | Op::Un(name, _) => family_name(name),
+        _ => "float",
+    };
     let ty = format!("f{bits}");
     let shown: Vec<String> = operands.iter().map(|x| format!("{x:?}")).collect();
+    let x = operands.first().copied().unwrap_or(0.0);
+    let y = operands.get(1).copied().unwrap_or(x);
+    native.record(
+        report.cases.len(),
+        op,
+        float_bits(x, bits),
+        float_bits(y, bits),
+        actual.as_ref(),
+    );
     let (actual_s, ok) = match actual {
         Some(v) => {
             let got = v.as_float().unwrap_or(f64::NAN);
@@ -206,15 +230,48 @@ fn record_float(
     });
 }
 
+struct IntInput {
+    shown: Vec<String>,
+    raw: (u64, u64),
+}
+
+impl IntInput {
+    fn ints(x: i128, y: i128) -> Self {
+        Self {
+            shown: vec![x.to_string(), y.to_string()],
+            raw: (x as u64, y as u64),
+        }
+    }
+
+    fn float(x: f64, bits: u8) -> Self {
+        Self {
+            shown: vec![format!("{x:?}")],
+            raw: (float_bits(x, bits), 0),
+        }
+    }
+}
+
 fn record_int(
     report: &mut Report,
-    family: &'static str,
+    native: &mut Native,
+    op: Op,
     ty: String,
-    operands: Vec<i128>,
+    operands: IntInput,
     expected: Option<i128>,
     actual: Option<Value>,
 ) {
-    let shown: Vec<String> = operands.iter().map(|x| x.to_string()).collect();
+    let family = if matches!(&op, Op::Cast(_, _)) {
+        "cast"
+    } else {
+        "int"
+    };
+    native.record(
+        report.cases.len(),
+        op,
+        operands.raw.0,
+        operands.raw.1,
+        actual.as_ref(),
+    );
     let got = actual.as_ref().and_then(|v| v.as_int());
     let ok = match (expected, got) {
         (Some(e), Some(g)) => e == g,
@@ -225,7 +282,7 @@ fn record_int(
     report.cases.push(Case {
         family,
         ty,
-        operands: shown,
+        operands: operands.shown,
         expected: expected.map_or("trap".into(), |e| e.to_string()),
         actual: actual.map_or("trap".into(), |v| show_value(&v)),
         ok,
@@ -233,13 +290,13 @@ fn record_int(
 }
 
 /// Float arithmetic, comparison and unary families.
-fn float_family(report: &mut Report, bits: u8) {
+fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
     let ty = if bits == 32 { F32 } else { F64 };
     let edges = float_edges(bits);
 
     for &x in &edges {
         for &y in &edges {
-            let ops = [
+            let ops: [(&'static str, f64); 6] = [
                 ("fadd", x + y),
                 ("fsub", x - y),
                 ("fmul", x * y),
@@ -250,7 +307,15 @@ fn float_family(report: &mut Report, bits: u8) {
             for (name, want) in ops {
                 let want = to_width(want, bits);
                 let got = bin_op(name, &ty, &Value::float(x), &Value::float(y));
-                record_float(report, family_name(name), bits, vec![x, y], want, got.ok());
+                record_float(
+                    report,
+                    native,
+                    Op::Bin(name, ty.clone()),
+                    bits,
+                    vec![x, y],
+                    want,
+                    got.ok(),
+                );
             }
             // Comparisons follow IEEE: any comparison with NaN is false except `!=`.
             for (pred, want) in [
@@ -262,8 +327,15 @@ fn float_family(report: &mut Report, bits: u8) {
                 ("Ge", x >= y),
             ] {
                 let op = format!("fcmp:{pred}");
-                let got = bin_op(&op, &ty, &Value::float(x), &Value::float(y));
-                let actual = got.ok().and_then(|v| match v {
+                let got = bin_op(&op, &ty, &Value::float(x), &Value::float(y)).ok();
+                native.record(
+                    report.cases.len(),
+                    Op::FloatCmp(pred, ty.clone()),
+                    float_bits(x, bits),
+                    float_bits(y, bits),
+                    got.as_ref(),
+                );
+                let actual = got.and_then(|v| match v {
                     Value::Bool(b) => Some(b),
                     _ => None,
                 });
@@ -289,7 +361,15 @@ fn float_family(report: &mut Report, bits: u8) {
         ] {
             let want = to_width(want, bits);
             let got = bin_op(name, &ty, &Value::float(x), &Value::float(x));
-            record_float(report, family_name(name), bits, vec![x], want, got.ok());
+            record_float(
+                report,
+                native,
+                Op::Bin(name, ty.clone()),
+                bits,
+                vec![x],
+                want,
+                got.ok(),
+            );
         }
     }
 
@@ -298,7 +378,15 @@ fn float_family(report: &mut Report, bits: u8) {
         for (name, want) in unary {
             let want = to_width(want, bits);
             let got = un_op(name, &ty, &Value::float(x));
-            record_float(report, family_name(name), bits, vec![x], want, got.ok());
+            record_float(
+                report,
+                native,
+                Op::Un(name, ty.clone()),
+                bits,
+                vec![x],
+                want,
+                got.ok(),
+            );
         }
     }
 }
@@ -351,7 +439,7 @@ fn ieee_max(x: f64, y: f64) -> f64 {
 
 /// Integer arithmetic families: exact reference with trap on overflow and
 /// division by zero, wrapping variants reduced modulo the width.
-fn int_family(report: &mut Report, bits: u8, signed: bool) {
+fn int_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) {
     let ty = int(bits, signed);
     let name = format!("{}{bits}", if signed { "i" } else { "u" });
     let (min, max) = if signed {
@@ -363,7 +451,7 @@ fn int_family(report: &mut Report, bits: u8, signed: bool) {
     let edges = int_edges(bits, signed);
     for &x in &edges {
         for &y in &edges {
-            let checked = [
+            let checked: [(&'static str, Option<i128>); 5] = [
                 ("add", x.checked_add(y)),
                 ("sub", x.checked_sub(y)),
                 ("mul", x.checked_mul(y)),
@@ -374,7 +462,15 @@ fn int_family(report: &mut Report, bits: u8, signed: bool) {
                 // `div`/`mod` by zero is a trap; overflow is a trap.
                 let want = want.filter(|v| fits(*v));
                 let got = bin_op(op, &ty, &Value::Int(x), &Value::Int(y));
-                record_int(report, "int", name.clone(), vec![x, y], want, got.ok());
+                record_int(
+                    report,
+                    native,
+                    Op::Bin(op, ty.clone()),
+                    name.clone(),
+                    IntInput::ints(x, y),
+                    want,
+                    got.ok(),
+                );
             }
             // Wrapping add/sub/mul reduce to the width.
             for (op, raw) in [
@@ -386,9 +482,10 @@ fn int_family(report: &mut Report, bits: u8, signed: bool) {
                 let got = bin_op(op, &ty, &Value::Int(x), &Value::Int(y));
                 record_int(
                     report,
-                    "int",
+                    native,
+                    Op::Bin(op, ty.clone()),
                     name.clone(),
-                    vec![x, y],
+                    IntInput::ints(x, y),
                     Some(want),
                     got.ok(),
                 );
@@ -427,7 +524,7 @@ const CAST_INTS: [(u8, bool); 4] = [(8, true), (32, true), (64, true), (64, fals
 /// otherwise truncate toward zero and saturate at the bounds of the TARGET
 /// type. The reference uses exact `f64` truncation and an `i128` clamp, not the
 /// VM's code path.
-fn cast_family(report: &mut Report, bits: u8) {
+fn cast_family(report: &mut Report, native: &mut Native, bits: u8) {
     let ft = if bits == 32 { F32 } else { F64 };
     for (ib, signed) in CAST_INTS {
         let (lo, hi) = int_bounds(ib, signed);
@@ -438,22 +535,39 @@ fn cast_family(report: &mut Report, bits: u8) {
             } else {
                 (x.trunc() as i128).clamp(lo, hi)
             };
-            let got = cast_op(&ft, &int(ib, signed), &Value::float(x));
-            record_int(report, "cast", name.clone(), vec![], Some(want), got.ok());
+            let target = int(ib, signed);
+            let got = cast_op(&ft, &target, &Value::float(x));
+            record_int(
+                report,
+                native,
+                Op::Cast(ft.clone(), target),
+                name.clone(),
+                IntInput::float(x, bits),
+                Some(want),
+                got.ok(),
+            );
         }
     }
 }
 
 /// int→float: the reference is the host's correctly rounded conversion to the
 /// target width (`i as f32` / `i as f64`).
-fn int_to_float_family(report: &mut Report) {
+fn int_to_float_family(report: &mut Report, native: &mut Native) {
     for (ib, signed) in CAST_INTS {
         let src = if signed { "i" } else { "u" };
         for &i in &int_edges(ib, signed) {
             for fb in [32u8, 64] {
                 let fty = if fb == 32 { F32 } else { F64 };
                 let want = if fb == 32 { i as f32 as f64 } else { i as f64 };
-                let got = cast_op(&int(ib, signed), &fty, &Value::Int(i)).ok();
+                let source = int(ib, signed);
+                let got = cast_op(&source, &fty, &Value::Int(i)).ok();
+                native.record(
+                    report.cases.len(),
+                    Op::Cast(source, fty),
+                    i as u64,
+                    0,
+                    got.as_ref(),
+                );
                 let ok = got
                     .as_ref()
                     .and_then(|v| v.as_float())
@@ -479,7 +593,7 @@ fn int_to_float_family(report: &mut Report) {
 /// overflow the target width (no intermediate overflow) are outside the bound's
 /// hypotheses and are not sampled. The overflow limit is `MAX·(1−u)`: values
 /// above it may round to infinity.
-fn fast_bound_family(report: &mut Report, bits: u8) {
+fn fast_bound_family(report: &mut Report, native: &mut Native, bits: u8) {
     let ty = if bits == 32 { F32 } else { F64 };
     let (u, min_normal, max_finite) = if bits == 32 {
         (2f64.powi(-24), f32::MIN_POSITIVE as f64, f32::MAX as f64)
@@ -489,8 +603,10 @@ fn fast_bound_family(report: &mut Report, bits: u8) {
     let overflow_limit = max_finite * (1.0 - u);
     let edges = float_edges(bits);
     let push = |report: &mut Report,
+                native: &mut Native,
+                op: Op,
                 name: &'static str,
-                shown: Vec<String>,
+                operands: Vec<f64>,
                 exact: f64,
                 got: Option<Value>| {
         if !exact.is_finite() || exact.abs() < min_normal || exact.abs() > overflow_limit {
@@ -498,10 +614,19 @@ fn fast_bound_family(report: &mut Report, bits: u8) {
         }
         let g = got.as_ref().and_then(|v| v.as_float());
         let ok = g.is_some_and(|g| g.is_finite() && (g - exact).abs() <= 2.0 * u * exact.abs());
+        let x = operands.first().copied().unwrap_or(0.0);
+        let y = operands.get(1).copied().unwrap_or(x);
+        native.record(
+            report.cases.len(),
+            op,
+            float_bits(x, bits),
+            float_bits(y, bits),
+            got.as_ref(),
+        );
         report.cases.push(Case {
             family: "fast-bound",
             ty: format!("f{bits}"),
-            operands: shown,
+            operands: operands.iter().map(|x| format!("{x:?}")).collect(),
             expected: format!("{name} exact {exact:?} within 2u"),
             actual: got.as_ref().map_or("trap".into(), show_value),
             ok,
@@ -509,7 +634,7 @@ fn fast_bound_family(report: &mut Report, bits: u8) {
     };
     for &x in &edges {
         for &y in &edges {
-            let ops = [
+            let ops: [(&'static str, f64); 4] = [
                 ("fadd", x + y),
                 ("fsub", x - y),
                 ("fmul", x * y),
@@ -519,8 +644,10 @@ fn fast_bound_family(report: &mut Report, bits: u8) {
                 let got = bin_op(name, &ty, &Value::float(x), &Value::float(y)).ok();
                 push(
                     report,
+                    native,
+                    Op::Bin(name, ty.clone()),
                     family_name(name),
-                    vec![format!("{x:?}"), format!("{y:?}")],
+                    vec![x, y],
                     exact,
                     got,
                 );
@@ -528,7 +655,15 @@ fn fast_bound_family(report: &mut Report, bits: u8) {
         }
         if x >= 0.0 {
             let got = un_op("fsqrt", &ty, &Value::float(x)).ok();
-            push(report, "fsqrt", vec![format!("{x:?}")], x.sqrt(), got);
+            push(
+                report,
+                native,
+                Op::Un("fsqrt", ty.clone()),
+                "fsqrt",
+                vec![x],
+                x.sqrt(),
+                got,
+            );
         }
     }
 }
@@ -538,46 +673,55 @@ pub fn run(op_matrix: &str, mode: FpMode) -> Result<Report, String> {
     if op_matrix != "all" {
         return Err(format!("--op-matrix accepts only `all`, got `{op_matrix}`"));
     }
+    run_with_toolchain(op_matrix, mode, &Toolchain::detect())
+}
+
+fn run_with_toolchain(
+    op_matrix: &str,
+    mode: FpMode,
+    toolchain: &Toolchain,
+) -> Result<Report, String> {
+    if op_matrix != "all" {
+        return Err(format!("--op-matrix accepts only `all`, got `{op_matrix}`"));
+    }
     let mut report = Report {
         mode: mode.name(),
         ..Report::default()
     };
-    float_family(&mut report, 64);
-    float_family(&mut report, 32);
-    int_family(&mut report, 8, true);
-    int_family(&mut report, 8, false);
-    int_family(&mut report, 32, true);
-    int_family(&mut report, 64, true);
-    int_family(&mut report, 64, false);
-    cast_family(&mut report, 64);
-    cast_family(&mut report, 32);
-    int_to_float_family(&mut report);
-    report.native_skipped = Some(native_unavailable());
+    let mut native = Native::default();
+    float_family(&mut report, &mut native, 64);
+    float_family(&mut report, &mut native, 32);
+    int_family(&mut report, &mut native, 8, true);
+    int_family(&mut report, &mut native, 8, false);
+    int_family(&mut report, &mut native, 32, true);
+    int_family(&mut report, &mut native, 64, true);
+    int_family(&mut report, &mut native, 64, false);
+    cast_family(&mut report, &mut native, 64);
+    cast_family(&mut report, &mut native, 32);
+    int_to_float_family(&mut report, &mut native);
     if mode == FpMode::Fast {
-        fast_bound_family(&mut report, 64);
-        fast_bound_family(&mut report, 32);
+        fast_bound_family(&mut report, &mut native, 64);
+        fast_bound_family(&mut report, &mut native, 32);
         // Reductions carry the γ_n bound (§11.3); the matrix has no reduce
         // family, so that part is not sampled and `fast` stays red.
         report.gamma_skipped = Some("fast-mode reduction γ-bound sampling not run".into());
     }
-    Ok(report)
-}
-
-/// Whether a native toolchain can run the LLVM side. The check is by
-/// presence only; this matrix never invokes a backend itself.
-fn native_unavailable() -> String {
-    for tool in ["clang", "opt", "llc"] {
-        if which(tool) {
-            return format!("{tool} present, but the LLVM side is not wired into this matrix yet");
+    if !toolchain.can_build_native() {
+        report.native_skipped = Some("no clang on PATH: LLVM side of VM ≡ LLVM not run".into());
+    } else {
+        match native.execute(toolchain, mode) {
+            Ok(results) => report.native_checked = native.compare(&mut report.cases, &results),
+            Err(error) => report.cases.push(Case {
+                family: "llvm",
+                ty: "native".into(),
+                operands: Vec::new(),
+                expected: "LLVM execution".into(),
+                actual: error,
+                ok: false,
+            }),
         }
     }
-    "no clang/opt/llc on PATH: LLVM side of VM ≡ LLVM not run".into()
-}
-
-fn which(tool: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(tool).is_file()))
-        .unwrap_or(false)
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -645,8 +789,39 @@ mod tests {
 
     #[test]
     fn strict_is_red_without_a_native_side() {
-        let r = run("all", FpMode::Strict).expect("runs");
+        let toolchain = Toolchain {
+            clang: None,
+            opt: None,
+            llc: None,
+            triple: None,
+        };
+        let r = run_with_toolchain("all", FpMode::Strict, &toolchain).expect("runs");
         assert!(r.native_skipped.is_some());
+        assert_eq!(r.native_checked, 0);
         assert!(!r.green());
+    }
+
+    #[test]
+    fn strict_is_green_only_after_every_case_is_compared_with_llvm() {
+        let toolchain = Toolchain::detect();
+        let r = run_with_toolchain("all", FpMode::Strict, &toolchain).expect("runs");
+        if toolchain.can_build_native() {
+            assert_eq!(
+                r.failed(),
+                0,
+                "{:?}",
+                r.cases
+                    .iter()
+                    .filter(|c| !c.ok)
+                    .take(12)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(r.native_checked, r.cases.len());
+            assert!(r.native_skipped.is_none());
+            assert!(r.green());
+        } else {
+            assert!(r.native_skipped.is_some());
+            assert!(!r.green());
+        }
     }
 }

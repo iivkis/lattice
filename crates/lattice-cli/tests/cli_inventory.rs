@@ -59,7 +59,7 @@ enum Flag {
     Absent,
 }
 
-/// The 15 §15.2 command lines, each in exactly one category.
+/// The 16 §15.2 command lines, each in exactly one category.
 const COMMANDS: &[(&str, Cmd)] = &[
     ("init", Cmd::Partial),
     ("check", Cmd::Present),
@@ -79,8 +79,10 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("mod", Cmd::Partial),
 ];
 
-/// The 34 §15.2 command+flag pairs. `--target lbc` is a missing *value* of a
-/// present flag, not a 35th flag; `doc -o` is present but optional.
+/// The 34 measured command+flag pairs (not the full current CLI whitelist).
+/// `--target lbc` is a missing *value* of a present flag, not a 35th flag;
+/// `doc -o` is present but optional. The seven `Absent` entries are accepted
+/// by the parser but have no implementation; `--surface` is the default mode.
 const FLAGS: &[(&str, &str, Flag)] = &[
     ("init", "--lib", Flag::Present),
     ("init", "--bin", Flag::Present),
@@ -110,8 +112,8 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("mcp", "--mask", Flag::Present),
     ("mcp", "--stats", Flag::Present),
     ("replay", "--entry", Flag::Present),
-    ("format", "--surface", Flag::Absent),
-    ("format", "--ssmf", Flag::Absent),
+    ("format", "--surface", Flag::Present),
+    ("format", "--ssmf", Flag::Present),
     ("view", "--human", Flag::Present),
     ("view", "--skel", Flag::Present),
     ("hash", "--domain", Flag::Present),
@@ -143,7 +145,7 @@ fn the_categories_are_a_partition() {
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (24, 1, 9), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (26, 1, 7), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -179,11 +181,11 @@ fn absent_commands_are_unavailable() {
     assert_eq!(o.status.code(), Some(3), "lsp is not absent: {o:?}");
 }
 
-/// Flags the v3.0.6 table does not list for a command are rejected with exit 2
-/// even when the command exists: accepting and ignoring them is the failure
-/// mode, not the fix.
+/// Flags outside the command whitelist are rejected with exit 2 even when the
+/// command exists. The seven listed but unimplemented flags are a separate
+/// category: the parser accepts them, but the command does not read them.
 #[test]
-fn absent_flags_are_usage_errors() {
+fn flags_outside_the_command_whitelist_are_usage_errors() {
     let p = file("flags.lat", PROGRAM);
     let p = p.to_str().unwrap();
     for line in [
@@ -198,6 +200,84 @@ fn absent_flags_are_usage_errors() {
         let o = lat(&line);
         assert_eq!(o.status.code(), Some(2), "{line:?} is not absent: {o:?}");
     }
+}
+
+/// The parser currently accepts seven unimplemented flags without applying
+/// them. Pin that distinction so the document cannot call them rejected or
+/// silently promote them to implemented.
+#[test]
+fn unimplemented_flags_are_accepted_without_effect() {
+    let p = file("accepted-flags.lat", PROGRAM);
+    let p = p.to_str().unwrap();
+    let dir = std::env::temp_dir().join(format!("lat-inventory-flags-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let header = dir.join("not-emitted.h");
+    let output = dir.join("flags.ll");
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = root.to_str().unwrap();
+    for args in [
+        vec![
+            "run",
+            p,
+            "--entry",
+            "add",
+            "--arg",
+            "1",
+            "--arg",
+            "2",
+            "--fp-mode",
+            "strict",
+        ],
+        vec![
+            "run",
+            p,
+            "--entry",
+            "add",
+            "--arg",
+            "1",
+            "--arg",
+            "2",
+            "--trusted-pubkey",
+            "abc",
+        ],
+        vec![
+            "build",
+            p,
+            "--target",
+            "llvm-ir",
+            "--emit-header",
+            header.to_str().unwrap(),
+            "-o",
+            output.to_str().unwrap(),
+        ],
+        vec![
+            "build",
+            p,
+            "--target",
+            "llvm-ir",
+            "--sign-key",
+            "abc",
+            "-o",
+            output.to_str().unwrap(),
+        ],
+        vec!["test", p, "--caps", "sql"],
+        vec![
+            "audit-repo",
+            "--root",
+            root,
+            "--std-dir",
+            "missing-std",
+            "--runtime-dir",
+            "missing-runtime",
+        ],
+    ] {
+        let o = lat(&args);
+        assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+    }
+    assert!(
+        !header.exists(),
+        "--emit-header must not claim to emit a header"
+    );
 }
 
 /// The flags the document calls present do reach their command. This is the
@@ -218,6 +298,22 @@ fn present_flags_reach_their_command() {
         "check --json --first: {json:?}"
     );
     assert!(String::from_utf8_lossy(&json.stdout).starts_with('['));
+
+    let surface = lat(&["format", p, "--surface"]);
+    let default_surface = lat(&["format", p]);
+    assert_eq!(
+        surface.status.code(),
+        Some(0),
+        "format --surface: {surface:?}"
+    );
+    assert_eq!(surface.stdout, default_surface.stdout);
+    let ssmf = lat(&["format", p, "--ssmf"]);
+    assert_eq!(ssmf.status.code(), Some(0), "format --ssmf: {ssmf:?}");
+    assert!(String::from_utf8_lossy(&ssmf.stdout).contains("fn y0 add"));
+
+    let trace = file("entry.latr", "LATR\t3\t7\t0\n");
+    let replay = lat(&["replay", p, trace.to_str().unwrap(), "--entry", "t_add"]);
+    assert_eq!(replay.status.code(), Some(0), "replay --entry: {replay:?}");
 
     for line in [
         vec!["view", p, "--human"],

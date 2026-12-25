@@ -239,23 +239,23 @@ fn pivot(tab: &mut [Vec<Fraction>], basis: &mut [usize], row: usize, col: usize)
             }
         }
     }
-    for i in 0..tab.len() {
-        if i == row {
-            continue;
-        }
-        let f = tab[i][col];
+    // Keep the pivot and the other rows disjoint so their elements can be
+    // iterated together without cloning the pivot row.
+    let (before, rest) = tab.split_at_mut(row);
+    let (pivot_row, after) = rest.split_first_mut().unwrap();
+    for target in before.iter_mut().chain(after.iter_mut()) {
+        let f = target[col];
         if f.is_zero() {
             continue;
         }
-        let len = tab[row].len();
-        for j in 0..len {
-            let Some(sub) = f.checked_mul(tab[row][j]) else {
+        for (value, pivot_value) in target[..pivot_row.len()].iter_mut().zip(pivot_row.iter()) {
+            let Some(sub) = f.checked_mul(*pivot_value) else {
                 return false;
             };
-            let Some(v) = tab[i][j].checked_sub(sub) else {
+            let Some(v) = value.checked_sub(sub) else {
                 return false;
             };
-            tab[i][j] = v;
+            *value = v;
         }
     }
     basis[row] = col;

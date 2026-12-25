@@ -1,10 +1,10 @@
 # LATTICE v3.0.6 — reference implementation
 
-> **Статус.** Реализация частичная: CLI — 3 команды полностью, 7 частично,
-> 6 нет; часть кодов диагностик не выдаётся; `lat mod`, `verify-bundle`,
-> `replay`, `lsp` не реализованы. Актуальный список — в
-> [`STATUS.md`](STATUS.md) (раздел v3.0.6) и [`DEVIATIONS.md`](DEVIATIONS.md)
-> (D-33). Числа ниже относятся к спецификации v3.0.6.
+> **Статус.** Реализация частичная: CLI — 3 команды полностью, 12 частично,
+> 1 нет (`lsp`, exit 3). `lat mod`, `verify-bundle`, `replay` и `conformance`
+> реализованы частично; 44 из 57 кодов видит статический аудит (он не сканирует
+> `lattice-cli`). Актуальные проверки и ограничения — в [`STATUS.md`](STATUS.md)
+> и [`DEVIATIONS.md`](DEVIATIONS.md) (D-33 и далее).
 
 A Rust implementation of the LATTICE v3.0.6 specification: a statically checked
 systems language with linear ownership, information-flow labels, effect and
@@ -17,8 +17,8 @@ network access, no LLM in the loop at build time. The workspace builds offline.
 ## Quick start
 
 ```bash
-cargo build --workspace --all-targets     # 0 warnings
-cargo test --workspace                    # the whole suite
+cargo build --workspace --all-targets     # no external crates
+cargo test --workspace --all-targets      # the whole suite
 cargo run -p lattice-cli --bin lat -- audit-repo --root .
 ```
 
@@ -27,25 +27,27 @@ lat check program.lat              # CEGSS one-liners, exit 1 on rejection
 lat check program.lat --json       # the §13 machine-readable contract
 lat run program.lat --entry main --arg 20 --arg 22
 lat test program.lat               # runs #[test] functions in the VM
-lat view program.lat --ssmf        # stable, unbounded SSA naming
+lat format program.lat --ssmf      # stable, unbounded SSA naming
 lat stats program.lat --json
 lat mask program.lat --stats
 lat doc program.lat -o docs/
 lat format program.lat --check
 lat build program.lat --target llvm-ir -o out.ll
+lat conformance --op-matrix all    # VM vs LLVM; clang required
 ```
 
 Exit codes: `0` clean, `1` the program was rejected (or a test failed), `2` the
-command line itself was wrong. There are no relaxation flags: the profile is
-manifest-declared (§15.2), never a command-line mood.
+command line itself was wrong, `3` a command or required conformance side is
+unavailable. There are no relaxation flags: the profile is manifest-declared
+(§15.2), never a command-line mood.
 
 ## CI
 
 The gate is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): one job on
-GitHub's runner, `fmt --check` → `cargo test --workspace --all-targets` →
-`lat audit-repo` → `scripts/native-check.sh`. It takes ~35–45 s and it is the
-thing that decides whether a change is good, because the runner has the real
-`clang` that the native targets need — no local workaround involved.
+GitHub's runner, `fmt --check` → `cargo clippy --workspace --all-targets` →
+`cargo test --workspace --all-targets` → `lat audit-repo` →
+`scripts/native-check.sh`. The workflow enforces `RUSTFLAGS=-D warnings`; the
+native script checks what the host toolchain can actually do.
 
 What made it fast, measured rather than assumed:
 
@@ -93,7 +95,11 @@ scripts/native-check.sh
 
 Without a container runtime or a package manager there is still a way to get a
 C/LLVM compiler: `pip install --user ziglang` ships `zig`, whose `zig cc` is a
-clang driver — that is how this sandbox runs the checks above.
+clang driver. The local check in `STATUS.md` used Zig 0.13.0 through a `clang`
+wrapper. `lat conformance --op-matrix all` now compares 6480 cases with LLVM
+when clang is present (`green`, exit 0); without clang it reports `unchecked`
+(exit 3). `--fp-mode fast` compares 6942 cases but remains `unchecked` because
+reduction γ-bound sampling is not implemented.
 
 ## Layout
 

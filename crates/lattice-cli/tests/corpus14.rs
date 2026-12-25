@@ -65,11 +65,11 @@ fn spec_programs_report_the_classified_diagnostic() {
         ("spec/14.1_safe_swap.lat", "clean"),
         ("spec/14.2_bin_search.lat", "E2002:UNPROVABLE"),
         ("spec/14.3_raw_vec_xor.lat", "E3001:DOUBLE_CONSUME"),
-        ("spec/14.4_atomic_transfer.lat", "clean"),
-        ("spec/14.5_handle_delete_note.lat", "E3001:DOUBLE_CONSUME"),
+        ("spec/14.4_atomic_transfer.lat", "E1004:UNKNOWN_NAME"),
+        ("spec/14.5_handle_delete_note.lat", "E1004:UNKNOWN_NAME"),
         ("spec/14.6_window_energy.lat", "E2002:UNPROVABLE"),
         ("spec/14.7_uart_tx_byte.lat", "E3001:DOUBLE_CONSUME"),
-        ("spec/14.8_clean_users_service.lat", "E3001:DOUBLE_CONSUME"),
+        ("spec/14.8_clean_users_service.lat", "E3005:CAP_MISSING"),
         ("spec/14.9_telegram_bot_step.lat", "E3005:CAP_MISSING"),
         ("spec/14.10_sqlite_zero_unsafe_basis.lat", "clean"),
     ];
@@ -96,8 +96,8 @@ fn minimal_reproductions_pin_their_cause() {
         ("min/copy_let_bound.lat", "clean"),
         ("min/copy_tuple_bound.lat", "clean"),
         ("min/copy_struct_bound.lat", "clean"),
-        // Open: ownership and ghost-model gaps.
-        ("min/divergent_free.lat", "E3001:DOUBLE_CONSUME"),
+        // D-20 is fixed; the remaining rows are ghost-model/builtin gaps.
+        ("min/divergent_free.lat", "clean"),
         ("min/arr_len_axiom.lat", "E2002:UNPROVABLE"),
         ("min/slice_bounds_goal.lat", "E2002:UNPROVABLE"),
         ("min/mid_bounds.lat", "E2002:UNPROVABLE"),

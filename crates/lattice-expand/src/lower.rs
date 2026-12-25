@@ -16,7 +16,8 @@
 
 use crate::capture;
 use crate::types::{
-    head_name, index_bound, scalar_primitive, type_arg_expr, type_args, type_key, TypeTable,
+    head_name, index_bound, infer_types, named_type, scalar_primitive, substitute, type_arg_expr,
+    type_args, type_key, FnSignature, TypeTable,
 };
 use lattice_ast::core::{
     ArithKind, ArithMode, CallTarget, CoreFn, CoreInstr, CoreParam, CoreRegion, Decay, FnKind,
@@ -24,8 +25,8 @@ use lattice_ast::core::{
 };
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    BinOp, Block, Expr, ExprKind, FnDecl, Ident, Lit, Mode, Path, Pattern, Stmt, Type, TypeArg,
-    TypeKind, UnOp,
+    BinOp, Block, Expr, ExprKind, FnDecl, Ident, Lit, Mode, ParamKind, Path, Pattern, Stmt, Type,
+    TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
 use lattice_core::{CaptureCert, Goal, Label, LinExpr, VarRange};
@@ -115,6 +116,13 @@ impl Typed {
             label: Label::Public,
         }
     }
+    fn never(span: Span) -> Typed {
+        Typed {
+            op: Operand::Lit(LitVal::Unit),
+            ty: Type::new(TypeKind::Never, span),
+            label: Label::Public,
+        }
+    }
     fn lit(l: LitVal, ty: Type) -> Typed {
         Typed {
             op: Operand::Lit(l),
@@ -134,6 +142,11 @@ struct Bind {
     label: Label,
     linear: bool,
     moved: bool,
+    /// An obligation may still be live on some path even when another path
+    /// moved it. This is distinct from `moved` (possible double consume).
+    live: bool,
+    owns: bool,
+    span: Span,
     is_state: bool,
 }
 
@@ -201,7 +214,12 @@ fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
         ExprKind::Lit(Lit::Int {
             suffix: Some(sfx), ..
         }) => scalar_primitive(&path_type(sfx, e.span)) != scalar_primitive(ty),
-        ExprKind::Lit(Lit::Float { .. }) => is_int || head == "bool" || head == "char",
+        ExprKind::Lit(Lit::Float {
+            suffix: Some(sfx), ..
+        }) => scalar_primitive(&path_type(sfx, e.span)) != scalar_primitive(ty),
+        ExprKind::Lit(Lit::Float { suffix: None, .. }) => {
+            is_int || head == "bool" || head == "char"
+        }
         ExprKind::Lit(Lit::Int { suffix: None, .. })
         | ExprKind::Unary { .. }
         | ExprKind::Binary { .. }
@@ -247,11 +265,11 @@ fn scalar_of(ty: &Type) -> PrimTy {
         "u8" => PrimTy::U8,
         "u16" => PrimTy::U16,
         "u32" => PrimTy::U32,
-        "u64" | "c_size_t" => PrimTy::U64,
+        "u64" | "usize" | "c_size_t" => PrimTy::U64,
         "i8" => PrimTy::I8,
         "i16" => PrimTy::I16,
         "i32" | "c_int" | "c_uint" => PrimTy::I32,
-        "i64" | "c_long" | "c_ulong" | "c_ssize_t" => PrimTy::I64,
+        "i64" | "isize" | "c_long" | "c_ulong" | "c_ssize_t" => PrimTy::I64,
         "bool" => PrimTy::Bool,
         "char" => PrimTy::Char,
         _ => PrimTy::U64,
@@ -263,9 +281,8 @@ fn int_bits(ty: &Type) -> Option<u32> {
         "u8" | "i8" => 8,
         "u16" | "i16" => 16,
         "u32" | "i32" | "c_int" | "c_uint" => 32,
-        "u64" | "i64" | "c_size_t" | "c_long" | "c_ulong" | "c_ssize_t" | "Fin" | "Int" | "Nat" => {
-            64
-        }
+        "u64" | "i64" | "usize" | "isize" | "c_size_t" | "c_long" | "c_ulong" | "c_ssize_t"
+        | "Fin" | "Int" | "Nat" => 64,
         _ => return None,
     })
 }
@@ -615,23 +632,34 @@ pub fn expr_text(e: &Expr) -> String {
 
 /// Merge the binding state of two arms of a branch.
 ///
-/// A binding moved in either arm counts as moved afterwards; everything else
-/// keeps the pre-branch state, because the arms are alternatives and neither
-/// may impose its own bindings on the join.
+/// Only paths that reach the join contribute ownership state. A moved value
+/// on any continuing path is unsafe to use; a live value on any continuing
+/// path still owes consumption at exit (D-20/D-27).
 fn merge_branch_envs(
     base: &[BTreeMap<String, Bind>],
-    then_env: &[BTreeMap<String, Bind>],
-    else_env: &[BTreeMap<String, Bind>],
+    paths: &[(bool, Vec<BTreeMap<String, Bind>>)],
 ) -> Vec<BTreeMap<String, Bind>> {
     let mut out = base.to_vec();
     for (i, scope) in out.iter_mut().enumerate() {
         for (name, bind) in scope.iter_mut() {
-            let a = then_env.get(i).and_then(|s| s.get(name));
-            let b = else_env.get(i).and_then(|s| s.get(name));
-            match (a, b) {
-                (Some(x), Some(y)) => bind.moved = x.moved || y.moved,
-                // Present in only one arm: be conservative.
-                _ => bind.moved = true,
+            let live_paths: Vec<_> = paths
+                .iter()
+                .filter(|(open, _)| *open)
+                .map(|(_, env)| env.get(i).and_then(|s| s.get(name)))
+                .collect();
+            if live_paths.is_empty() {
+                continue;
+            }
+            bind.moved = live_paths.iter().any(|b| b.is_none_or(|b| b.moved));
+            bind.live = live_paths.iter().any(|b| b.is_some_and(|b| b.live));
+            if live_paths.len() == 1 {
+                if let Some(Some(b)) = live_paths.first() {
+                    bind.op = b.op.clone();
+                    bind.ty = b.ty.clone();
+                    bind.label = b.label;
+                    bind.linear = b.linear;
+                    bind.owns = b.owns;
+                }
             }
         }
     }
@@ -767,6 +795,10 @@ pub struct Lowerer<'a> {
     /// Declared result of the function whose body block is about to be lowered;
     /// taken by that block so nested blocks do not see it (D-47).
     fn_body_ret: Option<Type>,
+    expected: Option<Type>,
+    generic_names: BTreeSet<String>,
+    generic_bounds: BTreeMap<String, Vec<String>>,
+    leaked: BTreeSet<(String, u32, u32)>,
     regions: Vec<CoreRegion>,
     cur: usize,
     next_region: u32,
@@ -810,6 +842,10 @@ impl<'a> Lowerer<'a> {
             fn_name,
             self_ty: None,
             fn_body_ret: None,
+            expected: None,
+            generic_names: BTreeSet::new(),
+            generic_bounds: BTreeMap::new(),
+            leaked: BTreeSet::new(),
             regions: Vec::new(),
             cur: 0,
             next_region: 1,
@@ -927,8 +963,30 @@ impl<'a> Lowerer<'a> {
         if let Operand::Value(v) = &op {
             self.value_ty.entry(*v).or_insert_with(|| ty.clone());
         }
-        let linear = self.table.is_linear(&ty);
+        let linear =
+            self.table.is_linear(&ty) && head_name(&ty) != "?" && head_name(&ty) != "FnPtr";
+        let owns = self.table.owns(&ty);
+        let span = ty.span;
         if let Some(last) = self.env.last_mut() {
+            if let Some(old) = last
+                .get(name)
+                .filter(|b| b.owns && b.live && !b.is_state)
+                .cloned()
+            {
+                if self
+                    .leaked
+                    .insert((name.to_string(), old.span.start, old.span.end))
+                {
+                    self.diags.push(
+                        Diagnostic::new(
+                            ErrorCode::Leak,
+                            old.span,
+                            format!("own binding `{name}` is not consumed before it is shadowed"),
+                        )
+                        .with_subcode("LEAK"),
+                    );
+                }
+            }
             last.insert(
                 name.to_string(),
                 Bind {
@@ -938,9 +996,18 @@ impl<'a> Lowerer<'a> {
                     label,
                     linear,
                     moved: false,
+                    live: linear,
+                    owns,
+                    span,
                     is_state,
                 },
             );
+        }
+    }
+
+    fn binding_span(&mut self, name: &str, span: Span) {
+        if let Some(b) = self.env.last_mut().and_then(|s| s.get_mut(name)) {
+            b.span = span;
         }
     }
 
@@ -977,6 +1044,7 @@ impl<'a> Lowerer<'a> {
             for scope in self.env.iter_mut().rev() {
                 if let Some(b) = scope.get_mut(name) {
                     b.moved = true;
+                    b.live = false;
                     break;
                 }
             }
@@ -1127,7 +1195,10 @@ impl<'a> Lowerer<'a> {
 
     #[allow(dead_code)] // used by the terminator-context check when it descends
     fn diverges(&self) -> bool {
-        matches!(self.current_term(), Terminator::Ret(_))
+        matches!(
+            self.current_term(),
+            Terminator::Ret(_) | Terminator::Stop(_) | Terminator::Yield(_)
+        )
     }
 
     fn push_scope(&mut self) {
@@ -1136,11 +1207,39 @@ impl<'a> Lowerer<'a> {
 
     fn pop_scope(&mut self) {
         if self.env.len() > 1 {
+            if let Some(scope) = self.env.last().cloned() {
+                self.check_leaks(&scope);
+            }
             self.env.pop();
             let depth = self.env.len();
             if let Some(spec) = self.fold_specs.last_mut() {
                 spec.lets.retain(|(_, _, d)| *d < depth);
             }
+        }
+    }
+
+    fn check_leaks(&mut self, scope: &BTreeMap<String, Bind>) {
+        for (name, b) in scope {
+            if !b.owns || !b.live || b.is_state {
+                continue;
+            }
+            if self.leaked.insert((name.clone(), b.span.start, b.span.end)) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Leak,
+                        b.span,
+                        format!("own binding `{name}` is not consumed on this path"),
+                    )
+                    .with_subcode("LEAK"),
+                );
+            }
+        }
+    }
+
+    fn check_exit_leaks(&mut self) {
+        let scopes = self.env.clone();
+        for scope in scopes {
+            self.check_leaks(&scope);
         }
     }
 
@@ -1183,6 +1282,21 @@ impl<'a> Lowerer<'a> {
         self.self_ty = Some(ty);
     }
 
+    pub fn set_impl_generics(&mut self, generics: &lattice_ast::surface::Generics) {
+        for g in &generics.params {
+            self.generic_names.insert(g.name());
+            if let lattice_ast::surface::GenericParam::Type(n, bounds) = g {
+                self.generic_bounds.insert(
+                    n.name.clone(),
+                    bounds
+                        .iter()
+                        .filter_map(|b| b.path.segments.last().map(|i| i.name.clone()))
+                        .collect(),
+                );
+            }
+        }
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
         let entry = self.new_region("entry");
         self.cur = self.index_of(entry);
@@ -1202,6 +1316,18 @@ impl<'a> Lowerer<'a> {
             })
             .unwrap_or_default();
         self.ret_ty = self.rets.clone();
+        for g in &decl.generics.params {
+            self.generic_names.insert(g.name());
+            if let lattice_ast::surface::GenericParam::Type(n, bounds) = g {
+                self.generic_bounds.insert(
+                    n.name.clone(),
+                    bounds
+                        .iter()
+                        .filter_map(|b| b.path.segments.last().map(|i| i.name.clone()))
+                        .collect(),
+                );
+            }
+        }
         for p in &decl.params {
             let ty = match p.ty() {
                 Some(t) => self.subst_self(t),
@@ -1243,6 +1369,8 @@ impl<'a> Lowerer<'a> {
                             mode,
                         });
                         self.declare("self", ty_self, Operand::Value(v), Label::Public, false);
+                        self.binding_span("self", p.span);
+                        self.mark_declared("self");
                         continue;
                     }
                     lattice_ast::surface::ParamKind::SelfValue => "self".to_string(),
@@ -1267,8 +1395,34 @@ impl<'a> Lowerer<'a> {
                 vec![],
             );
             self.declare(&name, ty.clone(), Operand::Value(v), Label::Public, false);
+            self.binding_span(&name, p.span);
             self.mark_declared(&name);
             self.push_binding_facts(&name, &ty);
+        }
+        for p in &decl.state {
+            if let Some(name) = p.named() {
+                let ty = p
+                    .ty()
+                    .map(|t| self.subst_self(t))
+                    .unwrap_or_else(|| path_type("?", p.span));
+                let v = self.emit_to(
+                    entry,
+                    Op::Ghost {
+                        note: format!("state {}", name.name),
+                    },
+                    vec![],
+                    vec![],
+                );
+                self.declare(
+                    &name.name,
+                    ty.clone(),
+                    Operand::Value(v),
+                    Label::Public,
+                    true,
+                );
+                self.binding_span(&name.name, p.span);
+                self.mark_declared(&name.name);
+            }
         }
         // `requires` clauses become hypotheses where they are linear.
         for req in &decl.clauses.requires {
@@ -1290,14 +1444,38 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        self.fn_body_ret = match (&decl.body.tail, self.rets.len()) {
-            (Some(_), 1) => Some(self.rets[0].clone()),
+        self.fn_body_ret = match (&decl.body.tail, self.rets.as_slice()) {
+            (Some(_), [ret]) => Some(ret.clone()),
+            (Some(_), many) if !many.is_empty() => {
+                Some(Type::new(TypeKind::Tuple(many.to_vec()), decl.span))
+            }
             _ => None,
         };
         let body_result = self.lower_block(&decl.body);
         match body_result {
             Ok(v) => {
-                if !matches!(self.current_term(), Terminator::Ret(_))
+                if !matches!(v.ty.kind, TypeKind::Never) {
+                    self.check_exit_leaks();
+                }
+                if decl.body.tail.is_none()
+                    && !self.rets.is_empty()
+                    && matches!(self.current_term(), Terminator::Unreachable)
+                    && !matches!(v.ty.kind, TypeKind::Never)
+                {
+                    self.diags.push(
+                        Diagnostic::new(
+                            ErrorCode::Type,
+                            decl.body.span,
+                            format!(
+                                "function `{}` has no value for its declared return type",
+                                self.fn_name
+                            ),
+                        )
+                        .with_subcode("TYPE_MISMATCH"),
+                    );
+                }
+                if !matches!(v.ty.kind, TypeKind::Never)
+                    && !matches!(self.current_term(), Terminator::Ret(_))
                     && !matches!(self.current_term(), Terminator::Stop(_))
                     && !matches!(self.current_term(), Terminator::Yield(_))
                 {
@@ -1410,6 +1588,21 @@ impl<'a> Lowerer<'a> {
     }
 
     fn value_list(&mut self, v: &Typed) -> Vec<ValueId> {
+        if self.rets.len() > 1 && matches!(v.ty.kind, TypeKind::Tuple(_)) {
+            let base = self.materialise(v);
+            return (0..self.rets.len())
+                .map(|i| {
+                    self.emit(
+                        Op::Field {
+                            index: i as u32,
+                            ty: type_key(&v.ty),
+                        },
+                        vec![base],
+                        vec![],
+                    )
+                })
+                .collect();
+        }
         match v.op.clone() {
             Operand::Value(x) => vec![x],
             Operand::Lit(LitVal::Unit) => vec![],
@@ -1440,17 +1633,35 @@ impl<'a> Lowerer<'a> {
         let candidates: Vec<String> = if segs.len() >= 2 {
             vec![segs[segs.len() - 2].clone()]
         } else {
-            vec!["Option".to_string(), "Result".to_string()]
+            vec![
+                "Option".to_string(),
+                "Result".to_string(),
+                "Either".to_string(),
+                "Ordering".to_string(),
+            ]
         };
-        candidates
-            .into_iter()
-            .find(|en| {
-                self.table
-                    .enums
-                    .get(en)
-                    .is_some_and(|e| e.variants.iter().any(|(n, _)| n == &v))
-            })
-            .map(|en| (en, v))
+        if let Some(en) = candidates.iter().find(|en| {
+            self.table
+                .enums
+                .get(*en)
+                .is_some_and(|e| e.variants.iter().any(|(n, _)| n == &v))
+        }) {
+            return Some((en.clone(), v));
+        }
+        if segs.len() == 1 {
+            let mut found = self
+                .table
+                .enums
+                .iter()
+                .filter(|(_, e)| e.variants.iter().any(|(n, _)| n == &v))
+                .map(|(n, _)| n.clone());
+            if let Some(en) = found.next() {
+                if found.next().is_none() {
+                    return Some((en, v));
+                }
+            }
+        }
+        None
     }
 
     /// Build `Agg([tag, payload...])` for a variant of `en`.
@@ -1625,13 +1836,18 @@ impl<'a> Lowerer<'a> {
         let fn_ret = self.fn_body_ret.take();
         self.push_scope();
         let mut last = Typed::unit(block.span);
+        let mut diverged = false;
         for stmt in &block.stmts {
             self.ensure_open();
             last = self.lower_stmt(stmt)?;
+            diverged |= matches!(last.ty.kind, TypeKind::Never);
         }
         let result = match &block.tail {
             Some(t) => {
-                let r = self.lower_expr(t)?;
+                let r = match fn_ret.as_ref() {
+                    Some(ret) => self.lower_expr_expected(t, Some(ret))?,
+                    None => self.lower_expr(t)?,
+                };
                 if let Some(ret) = &fn_ret {
                     if let Err(d) = self.check_typed(ret, &r, t) {
                         self.diags.push(d);
@@ -1642,7 +1858,11 @@ impl<'a> Lowerer<'a> {
             None => last,
         };
         self.pop_scope();
-        Ok(result)
+        if diverged {
+            Ok(Typed::never(block.span))
+        } else {
+            Ok(result)
+        }
     }
 
     fn lower_stmt(&mut self, stmt: &Stmt) -> Result<Typed, Diagnostic> {
@@ -1657,7 +1877,7 @@ impl<'a> Lowerer<'a> {
                 if let Some(t) = ty {
                     check_literal_against(t, value)?;
                 }
-                let v = self.lower_expr(value)?;
+                let v = self.lower_expr_expected(value, ty.as_ref())?;
                 if let Some(t) = ty {
                     self.check_typed(t, &v, value)?;
                 }
@@ -1690,12 +1910,12 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_ASSIGNABLE"));
                 }
                 let existing = self.lookup(&name.name).cloned();
-                if let Some(b) = existing.as_ref().filter(|b| b.declared) {
+                if let Some(b) = existing.as_ref() {
                     check_literal_against(&b.ty, value)?;
                 }
-                let v = self.lower_expr(value)?;
-                if let Some(b) = existing.as_ref().filter(|b| b.declared) {
-                    self.check_typed(&b.ty.clone(), &v, value)?;
+                let v = self.lower_expr_expected(value, existing.as_ref().map(|b| &b.ty))?;
+                if let Some(b) = existing.as_ref() {
+                    self.check_typed(&b.ty, &v, value)?;
                 }
                 let existing = self.lookup(&name.name).cloned();
                 match existing {
@@ -1714,8 +1934,17 @@ impl<'a> Lowerer<'a> {
                         for scope in self.env.iter_mut().rev() {
                             if let Some(entry) = scope.get_mut(&name.name) {
                                 entry.op = v.op;
-                                entry.ty = v.ty.clone();
+                                entry.ty = if entry.declared {
+                                    entry.ty.clone()
+                                } else {
+                                    v.ty.clone()
+                                };
+                                entry.linear = self.table.is_linear(&entry.ty)
+                                    && head_name(&entry.ty) != "?"
+                                    && head_name(&entry.ty) != "FnPtr";
+                                entry.owns = self.table.owns(&entry.ty);
                                 entry.moved = false;
+                                entry.live = entry.linear;
                                 entry.label = v.label;
                                 break;
                             }
@@ -1731,6 +1960,7 @@ impl<'a> Lowerer<'a> {
             }
             Stmt::Assert { cond, by, span } => {
                 let c = self.lower_expr(cond)?;
+                self.check_typed(&path_type("bool", *span), &c, cond)?;
                 let cond_val = self.materialise(&c);
                 let tactic = by
                     .as_ref()
@@ -1796,20 +2026,51 @@ impl<'a> Lowerer<'a> {
                 if let Some(p) = by {
                     self.record_proof(p);
                 }
+                let tuple_ret = if self.rets.len() > 1 && values.len() == 1 {
+                    Some(Type::new(TypeKind::Tuple(self.rets.clone()), *span))
+                } else {
+                    None
+                };
                 let mut args = Vec::new();
                 for (i, v) in values.iter().enumerate() {
-                    if let Some(ret) = self.rets.get(i).cloned() {
-                        check_literal_against(&ret, v)?;
+                    let ret = tuple_ret.clone().or_else(|| self.rets.get(i).cloned());
+                    if let Some(ret) = &ret {
+                        check_literal_against(ret, v)?;
                     }
-                    let t = self.lower_expr(v)?;
-                    if let Some(ret) = self.rets.get(i).cloned() {
+                    let t = self.lower_expr_expected(v, ret.as_ref())?;
+                    if let Some(ret) = ret {
                         self.check_typed(&ret, &t, v)?;
                     }
-                    args.push(self.materialise(&t));
+                    if tuple_ret.is_some() && matches!(t.ty.kind, TypeKind::Tuple(_)) {
+                        args.extend(self.value_list(&t));
+                    } else {
+                        args.push(self.materialise(&t));
+                    }
                 }
+                if self.rets.len() != values.len()
+                    && tuple_ret.is_none()
+                    && !(self.rets.len() == 1 && values.len() == 1)
+                    && !(self.rets.is_empty()
+                        && values.len() == 1
+                        && matches!(values[0].kind, ExprKind::Tuple(ref es) if es.is_empty()))
+                {
+                    self.diags.push(
+                        Diagnostic::new(
+                            ErrorCode::Type,
+                            *span,
+                            format!(
+                                "return has {} value(s), but {} are declared",
+                                values.len(),
+                                self.rets.len()
+                            ),
+                        )
+                        .with_subcode("TYPE_MISMATCH"),
+                    );
+                }
+                self.check_exit_leaks();
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Ret(args));
-                Ok(Typed::unit(*span))
+                Ok(Typed::never(*span))
             }
             Stmt::Break { values, span } => {
                 if !self.ctx.contains(&Ctx::Loop) && !self.ctx.contains(&Ctx::Fold) {
@@ -1836,7 +2097,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Jmp { target, args });
-                Ok(Typed::unit(*span))
+                Ok(Typed::never(*span))
             }
             Stmt::Continue { span } => {
                 if !self.ctx.contains(&Ctx::Loop) {
@@ -1854,7 +2115,7 @@ impl<'a> Lowerer<'a> {
                 let args = self.loop_state_args.clone();
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Jmp { target, args });
-                Ok(Typed::unit(*span))
+                Ok(Typed::never(*span))
             }
             Stmt::Next { assigns, span } => {
                 if self.ctx.last() != Some(&Ctx::Fold) {
@@ -1877,7 +2138,7 @@ impl<'a> Lowerer<'a> {
                 self.fold_step(assigns, *span);
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Jmp { target: head, args });
-                Ok(Typed::unit(*span))
+                Ok(Typed::never(*span))
             }
             Stmt::Done { value, span } => {
                 if self.ctx.last() != Some(&Ctx::Fold) {
@@ -1892,7 +2153,11 @@ impl<'a> Lowerer<'a> {
                     Diagnostic::new(ErrorCode::Name, *span, "`done` has no fold exit")
                         .with_subcode("TERMINATOR_CONTEXT")
                 })?;
-                let v = self.lower_expr(value)?;
+                let expected = self.expected.clone();
+                let v = self.lower_expr_expected(value, expected.as_ref())?;
+                if let Some(want) = expected {
+                    self.check_typed(&want, &v, value)?;
+                }
                 let arg = self.materialise(&v);
                 if let Some(spec) = self.fold_specs.last_mut() {
                     spec.done_ty = Some(v.ty.clone());
@@ -1905,7 +2170,7 @@ impl<'a> Lowerer<'a> {
                         args: vec![arg],
                     },
                 );
-                Ok(Typed::unit(*span))
+                Ok(Typed::never(*span))
             }
             Stmt::Yield { value, span } => {
                 if self.ctx.last() != Some(&Ctx::Stream) {
@@ -1916,11 +2181,15 @@ impl<'a> Lowerer<'a> {
                     )
                     .with_subcode("TERMINATOR_CONTEXT"));
                 }
-                let v = self.lower_expr(value)?;
+                let expected = self.rets.first().cloned();
+                let v = self.lower_expr_expected(value, expected.as_ref())?;
+                if let Some(want) = expected {
+                    self.check_typed(&want, &v, value)?;
+                }
                 let arg = self.materialise(&v);
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Yield(vec![arg]));
-                Ok(Typed::unit(*span))
+                Ok(Typed::never(*span))
             }
             Stmt::Stop { value, span } => {
                 if self.ctx.last() != Some(&Ctx::Stream) {
@@ -1931,11 +2200,15 @@ impl<'a> Lowerer<'a> {
                     )
                     .with_subcode("TERMINATOR_CONTEXT"));
                 }
-                let v = self.lower_expr(value)?;
+                let expected = self.rets.first().cloned();
+                let v = self.lower_expr_expected(value, expected.as_ref())?;
+                if let Some(want) = expected {
+                    self.check_typed(&want, &v, value)?;
+                }
                 let arg = self.materialise(&v);
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Stop(vec![arg]));
-                Ok(Typed::unit(*span))
+                Ok(Typed::never(*span))
             }
             Stmt::SendTag {
                 tag,
@@ -1987,11 +2260,17 @@ impl<'a> Lowerer<'a> {
                 let v = self.lower_expr(e)?;
                 // A discarded non-unit expression is the `E7002` policy case;
                 // record the fact so the gate can report it.
-                if !matches!(v.ty.kind, TypeKind::Unit) && !self.in_policy_probe(e) {
+                if !matches!(v.ty.kind, TypeKind::Unit | TypeKind::Never)
+                    && !self.in_policy_probe(e)
+                {
                     self.policy_notes
                         .push((self.fn_name.clone(), "unused value".into()));
                 }
-                Ok(v)
+                if matches!(v.ty.kind, TypeKind::Never) {
+                    Ok(v)
+                } else {
+                    Ok(Typed::unit(e.span))
+                }
             }
             Stmt::Value(e) => {
                 // §3.1 (a): a block-like expression in statement position
@@ -2029,7 +2308,19 @@ impl<'a> Lowerer<'a> {
     ) -> Result<(), Diagnostic> {
         match pattern {
             Pattern::Bind(name) | Pattern::Ref(name) | Pattern::Own(name) => {
+                if matches!(pattern, Pattern::Bind(_))
+                    && self.variant_of(&Path::single(name.clone())).is_some()
+                {
+                    return Ok(());
+                }
+                let ty =
+                    if matches!(pattern, Pattern::Own(_)) && !matches!(ty.kind, TypeKind::Own(_)) {
+                        Type::new(TypeKind::Own(Box::new(ty.clone())), ty.span)
+                    } else {
+                        ty.clone()
+                    };
                 self.declare(&name.name, ty.clone(), op, label, false);
+                self.binding_span(&name.name, name.span);
                 self.push_binding_facts(&name.name, &ty);
             }
             Pattern::Wild(_) | Pattern::Range { .. } | Pattern::PathRange { .. } => {}
@@ -2145,31 +2436,39 @@ impl<'a> Lowerer<'a> {
                     ty: ty.clone(),
                     label,
                 });
-                let field_names: Vec<String> = match &ty.kind {
-                    TypeKind::Path { path, .. } => path
-                        .segments
-                        .last()
-                        .and_then(|i| self.table.structs.get(&i.name))
-                        .map(|s| s.fields.iter().map(|(n, _)| n.clone()).collect())
-                        .unwrap_or_default(),
-                    _ => Vec::new(),
-                };
+                let struct_fields = self
+                    .table
+                    .structs
+                    .get(&head_name(&ty))
+                    .map(|s| (s.fields.clone(), s.generic_arities.clone()))
+                    .unwrap_or_default();
+                let subs = struct_fields
+                    .1
+                    .iter()
+                    .zip(type_args(&ty).iter())
+                    .map(|(n, a)| (n.clone(), a.clone()))
+                    .collect();
                 for (name, p) in fields {
-                    if let Some(p) = p {
-                        let index = field_names
-                            .iter()
-                            .position(|n| n == &name.name)
-                            .unwrap_or(0) as u32;
-                        let v = self.emit(
-                            Op::Field {
-                                index,
-                                ty: type_key(&ty),
-                            },
-                            vec![base],
-                            vec![LitVal::Sym(name.name.clone())],
-                        );
-                        self.bind_pattern(p, ty.clone(), Operand::Value(v), label)?;
-                    }
+                    let index = struct_fields
+                        .0
+                        .iter()
+                        .position(|(n, _)| n == &name.name)
+                        .unwrap_or(0) as u32;
+                    let field_ty = struct_fields
+                        .0
+                        .get(index as usize)
+                        .map(|(_, t)| substitute(t, &subs))
+                        .unwrap_or_else(|| ty.clone());
+                    let v = self.emit(
+                        Op::Field {
+                            index,
+                            ty: type_key(&ty),
+                        },
+                        vec![base],
+                        vec![LitVal::Sym(name.name.clone())],
+                    );
+                    let p = p.clone().unwrap_or_else(|| Pattern::Bind(name.clone()));
+                    self.bind_pattern(&p, field_ty, Operand::Value(v), label)?;
                 }
             }
         }
@@ -2200,17 +2499,57 @@ fn line_of(span: Span) -> u32 {
 }
 
 impl<'a> Lowerer<'a> {
+    fn lower_expr_expected(
+        &mut self,
+        e: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<Typed, Diagnostic> {
+        let old = self.expected.clone();
+        // An unannotated `let` or a nested expression with no formal type is
+        // its own inference context. In particular, the return type of an outer
+        // fold must not become the expected type of a nested fold's `done`.
+        self.expected = expected.cloned();
+        let result = self.lower_expr(e);
+        self.expected = old;
+        result
+    }
+
     fn lower_expr(&mut self, e: &Expr) -> Result<Typed, Diagnostic> {
         match &e.kind {
-            ExprKind::Lit(l) => Ok(self.lower_lit(l, e.span)),
+            ExprKind::Lit(l) => {
+                let mut t = self.lower_lit(l, e.span);
+                if let (
+                    Lit::Int {
+                        value,
+                        suffix: None,
+                    },
+                    Some(want),
+                ) = (l, &self.expected)
+                {
+                    if scalar_primitive(want).is_some()
+                        && (crate::types::is_integer_name(&head_name(want)) || is_float(want))
+                    {
+                        t.ty = want.clone();
+                        if is_float(want) {
+                            t.op = Operand::Lit(LitVal::Float(*value as f64));
+                        }
+                    }
+                }
+                if let (Lit::Float { suffix: None, .. }, Some(want)) = (l, &self.expected) {
+                    if is_float(want) {
+                        t.ty = want.clone();
+                    }
+                }
+                Ok(t)
+            }
             ExprKind::Path { path, args } => {
                 if let Some(seg) = path.segments.last() {
                     match seg.name.as_str() {
                         "true" => {
-                            return Ok(Typed::lit(LitVal::Bool(true), Type::path(path.clone())))
+                            return Ok(Typed::lit(LitVal::Bool(true), path_type("bool", e.span)))
                         }
                         "false" => {
-                            return Ok(Typed::lit(LitVal::Bool(false), Type::path(path.clone())))
+                            return Ok(Typed::lit(LitVal::Bool(false), path_type("bool", e.span)))
                         }
                         _ => {}
                     }
@@ -2220,26 +2559,40 @@ impl<'a> Lowerer<'a> {
                     .first()
                     .map(|i| i.name.clone())
                     .unwrap_or_default();
-                if let Some(b) = self.lookup(&name) {
-                    let consumed = b.linear;
+                if path.segments.len() == 1 && self.lookup(&name).is_some() {
+                    let consumed = self.lookup(&name).is_some_and(|b| b.linear);
                     return self.use_binding(&name, e.span, consumed);
                 }
                 if let Some((en, vn)) = self.variant_of(path) {
-                    return Ok(self.construct_variant(&en, &vn, vec![], Label::Public, e.span));
+                    return self.lower_variant_call(&en, &vn, &[], args, e.span);
                 }
-                // A constant item; resolve to a symbol.
+                if let Some(ty) = self.table.constant(&self.module, path) {
+                    return Ok(Typed {
+                        op: Operand::Lit(LitVal::Sym(path.text())),
+                        ty: ty.clone(),
+                        label: Label::Public,
+                    });
+                }
+                if let Some(sig) = self
+                    .table
+                    .function(&self.module, path)
+                    .or_else(|| self.table.standard_in(&self.module, path))
+                {
+                    return Ok(Typed {
+                        op: Operand::Lit(LitVal::Sym(sig.symbol.clone())),
+                        ty: named_type("FnPtr", vec![TypeArg::Type(sig.ret.clone())], e.span),
+                        label: Label::Public,
+                    });
+                }
+                if path.segments.len() > 1 && self.table.external(&self.module, path) {
+                    return Ok(Typed {
+                        op: Operand::Lit(LitVal::Sym(path.text())),
+                        ty: path_type("?", e.span),
+                        label: Label::Public,
+                    });
+                }
                 let _ = args;
-                Ok(Typed {
-                    op: Operand::Lit(LitVal::Sym(
-                        path.segments
-                            .iter()
-                            .map(|i| i.name.clone())
-                            .collect::<Vec<_>>()
-                            .join("::"),
-                    )),
-                    ty: Type::unit(e.span),
-                    label: Label::Public,
-                })
+                Err(self.unknown_name(&path.text(), e.span))
             }
             ExprKind::Block(b) => self.lower_block(b),
             ExprKind::UnsafeBlock(b) => self.lower_block(b),
@@ -2247,8 +2600,13 @@ impl<'a> Lowerer<'a> {
                 let mut tys = Vec::new();
                 let mut ops = Vec::new();
                 let mut label = Label::Public;
-                for x in es {
-                    let t = self.lower_expr(x)?;
+                let expected = self.expected.clone();
+                for (i, x) in es.iter().enumerate() {
+                    let formal = expected.as_ref().and_then(|t| match &t.kind {
+                        TypeKind::Tuple(ts) => ts.get(i),
+                        _ => None,
+                    });
+                    let t = self.lower_expr_expected(x, formal)?;
                     label = label.join(t.label);
                     tys.push(t.ty.clone());
                     ops.push(self.materialise(&t));
@@ -2269,7 +2627,18 @@ impl<'a> Lowerer<'a> {
             ExprKind::Unary { .. } | ExprKind::Binary { .. } if matches!(const_int(e), Some(v) if v < 0) =>
             {
                 let v = const_int(e).unwrap_or(0);
-                Ok(Typed::lit(LitVal::Int(v), path_type("i64", e.span)))
+                let ty = self
+                    .expected
+                    .as_ref()
+                    .filter(|t| {
+                        matches!(
+                            head_name(t).as_str(),
+                            "i8" | "i16" | "i32" | "i64" | "c_int" | "c_long" | "c_ssize_t"
+                        )
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| path_type("i64", e.span));
+                Ok(Typed::lit(LitVal::Int(v), ty))
             }
             ExprKind::Unary { op, expr } => self.lower_unary(op, expr, e.span),
             ExprKind::Binary { op, lhs, rhs } => self.lower_binary(op, lhs, rhs, e.span),
@@ -2322,49 +2691,74 @@ impl<'a> Lowerer<'a> {
             ExprKind::MethodCall {
                 recv,
                 name,
+                args,
                 call_args,
-                ..
-            } => self.lower_method(recv, &name.name, call_args, e.span),
-            ExprKind::Field { recv, name } => {
-                let t = self.lower_expr(recv)?;
-                let base = self.materialise(&t);
-                let head = head_name(&t.ty);
-                let index = self
-                    .table
-                    .structs
-                    .get(&head)
-                    .and_then(|s| s.fields.iter().position(|(n, _)| n == &name.name))
-                    .unwrap_or(0) as u32;
-                let field_ty = self
-                    .table
-                    .structs
-                    .get(&head)
-                    .and_then(|s| s.fields.iter().find(|(n, _)| n == &name.name))
-                    .map(|(_, ty)| ty.clone())
-                    .unwrap_or_else(|| Type::unit(e.span));
-                let v = self.emit(
-                    Op::Field {
-                        index,
-                        ty: head.clone(),
-                    },
-                    vec![base],
-                    vec![LitVal::Sym(name.name.clone())],
-                );
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: field_ty,
-                    label: t.label,
-                })
-            }
+            } => self.lower_method(recv, &name.name, args, call_args, e.span),
+            ExprKind::Field { recv, name } => self.lower_field(recv, &name.name, e.span, false),
             ExprKind::TupleIndex { recv, index } => {
-                let t = self.lower_expr(recv)?;
+                let t = match &recv.kind {
+                    ExprKind::Path { path, args }
+                        if args.is_empty()
+                            && path.segments.len() == 1
+                            && self.lookup(&path.segments[0].name).is_some() =>
+                    {
+                        self.use_binding(
+                            &path.segments[0].name,
+                            recv.span,
+                            *index == 0
+                                && self.lookup(&path.segments[0].name).is_some_and(|b| {
+                                    b.owns
+                                        && self.table.opaque_types.contains_key(&head_name(&b.ty))
+                                }),
+                        )?
+                    }
+                    _ => self.lower_expr(recv)?,
+                };
                 let base = self.materialise(&t);
-                let ty = match &t.ty.kind {
-                    TypeKind::Tuple(ts) => ts
-                        .get(*index as usize)
-                        .cloned()
-                        .unwrap_or_else(|| Type::unit(e.span)),
-                    _ => Type::unit(e.span),
+                let ty = match &t.ty.strip_mode().kind {
+                    TypeKind::Tuple(ts) => match ts.get(*index as usize) {
+                        Some(t) => t.clone(),
+                        None => {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                e.span,
+                                format!(
+                                    "tuple has {} element(s), index {index} is out of bounds",
+                                    ts.len()
+                                ),
+                            )
+                            .with_subcode("TYPE_MISMATCH"))
+                        }
+                    },
+                    _ if *index == 0 && self.table.opaque_types.contains_key(&head_name(&t.ty)) => {
+                        let repr = self.table.opaque_types[&head_name(&t.ty)].clone();
+                        if matches!(t.ty.kind, TypeKind::Own(_)) {
+                            Type::new(TypeKind::Own(Box::new(repr)), e.span)
+                        } else {
+                            repr
+                        }
+                    }
+                    _ if self.table.opaque_types.contains_key(&head_name(&t.ty)) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            e.span,
+                            format!("opaque type `{}` has only element 0", head_name(&t.ty)),
+                        )
+                        .with_subcode("TYPE_MISMATCH"))
+                    }
+                    _ if !self.unknown_type(&t.ty)
+                        && (scalar_primitive(&t.ty).is_some()
+                            || self.table.structs.contains_key(&head_name(&t.ty))
+                            || self.table.enums.contains_key(&head_name(&t.ty))) =>
+                    {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            e.span,
+                            format!("type `{}` does not support tuple indexing", type_key(&t.ty)),
+                        )
+                        .with_subcode("TYPE_MISMATCH"));
+                    }
+                    _ => path_type("?", e.span),
                 };
                 let v = self.emit(
                     Op::Field {
@@ -2387,19 +2781,85 @@ impl<'a> Lowerer<'a> {
                 ty_arg,
             } => self.lower_index(recv, index, range_end, ty_arg, e.span),
             ExprKind::StructLit {
-                path, fields, base, ..
+                path,
+                args,
+                fields,
+                base,
             } => {
-                let ty = Type::path(path.clone());
-                let head = head_name(&ty);
+                let mut args = args.clone();
+                let head = path
+                    .segments
+                    .last()
+                    .map(|i| i.name.clone())
+                    .unwrap_or_default();
+                let info = self.table.structs.get(&head).cloned();
+                if info.is_none() && self.table.constructor(path).is_none() {
+                    return Err(self.unknown_name(&path.text(), e.span));
+                }
+                if args.is_empty() {
+                    if let Some(want) = &self.expected {
+                        if head_name(want) == head {
+                            args = type_args(want).to_vec();
+                        }
+                    }
+                }
+                let names = info
+                    .as_ref()
+                    .map(|s| s.generic_arities.clone())
+                    .unwrap_or_default();
+                let mut subs = names
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(n, a)| (n.clone(), a.clone()))
+                    .collect::<BTreeMap<_, _>>();
                 let mut label = Label::Public;
                 let mut ops = Vec::new();
                 for f in fields {
-                    let t = self.lower_expr(&f.value)?;
+                    let declared = info.as_ref().and_then(|s| {
+                        s.fields
+                            .iter()
+                            .find(|(n, _)| n == &f.name.name)
+                            .map(|(_, t)| t)
+                    });
+                    if info.is_some() && declared.is_none() {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            f.name.span,
+                            format!("unknown field `{}` on `{head}`", f.name.name),
+                        )
+                        .with_subcode("TYPE_MISMATCH"));
+                    }
+                    let ft = declared.map(|t| substitute(t, &subs));
+                    let t = self.lower_expr_expected(&f.value, ft.as_ref())?;
+                    if let Some(ft) = ft {
+                        self.check_typed(&ft, &t, &f.value)?;
+                    }
+                    if let Some(declared) = declared {
+                        infer_types(declared, &t.ty, &names, &mut subs);
+                    }
                     label = label.join(t.label);
                     ops.push(self.materialise(&t));
                 }
+                if !names.is_empty() {
+                    args = names
+                        .iter()
+                        .map(|n| {
+                            subs.get(n)
+                                .cloned()
+                                .unwrap_or_else(|| TypeArg::Type(path_type("?", e.span)))
+                        })
+                        .collect();
+                }
+                let ty = Type::new(
+                    TypeKind::Path {
+                        path: path.clone(),
+                        args,
+                    },
+                    e.span,
+                );
                 if let Some(b) = base {
                     let t = self.lower_expr(b)?;
+                    self.check_typed(&ty, &t, b)?;
                     label = label.join(t.label);
                     ops.push(self.materialise(&t));
                 }
@@ -2478,7 +2938,46 @@ impl<'a> Lowerer<'a> {
                 handler,
             } => {
                 let t = self.lower_expr(expr)?;
+                if !self.unknown_type(&t.ty)
+                    && !matches!(head_name(&t.ty).as_str(), "Result" | "Option")
+                {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        expr.span,
+                        format!(
+                            "`try` requires `Result` or `Option`, got `{}`",
+                            type_key(&t.ty)
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
                 let base = self.materialise(&t);
+                let (ok_ty, err_ty) = match (&t.ty.kind, head_name(&t.ty).as_str()) {
+                    (TypeKind::Path { args, .. }, "Result") => (
+                        args.first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| path_type("?", e.span)),
+                        args.get(1)
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| path_type("?", e.span)),
+                    ),
+                    (TypeKind::Path { args, .. }, "Option") => (
+                        args.first()
+                            .and_then(|a| match a {
+                                TypeArg::Type(t) => Some(t.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| path_type("?", e.span)),
+                        Type::unit(e.span),
+                    ),
+                    _ => (path_type("?", e.span), path_type("?", e.span)),
+                };
                 let okv = self.emit(
                     Op::Project {
                         index: 0,
@@ -2495,15 +2994,29 @@ impl<'a> Lowerer<'a> {
                     vec![base],
                     vec![LitVal::Sym("Err".into())],
                 );
-                // Lower the handler in a fresh region guarded by "not Ok".
                 let join = self.new_region("try.join");
                 let ok_reg = self.new_region("try.ok");
                 let err_reg = self.new_region("try.err");
                 let cur = self.regions[self.cur].id;
+                let tag = self.emit_to(
+                    cur,
+                    Op::Field {
+                        index: 0,
+                        ty: "variant".into(),
+                    },
+                    vec![base],
+                    vec![],
+                );
+                let tag_name = if head_name(&t.ty) == "Option" {
+                    "Some"
+                } else {
+                    "Ok"
+                };
+                let sym = self.sym_operand(tag_name, e.span);
                 let is_ok = self.emit_to(
                     cur,
                     Op::Cmp(lattice_ast::core::CmpPred::Eq),
-                    vec![okv, base],
+                    vec![tag, sym],
                     vec![],
                 );
                 self.set_term(
@@ -2516,20 +3029,35 @@ impl<'a> Lowerer<'a> {
                         else_region: err_reg,
                     },
                 );
+                let saved = self.env.clone();
                 self.cur = self.index_of(err_reg);
                 self.push_scope();
                 if let Some(p) = pattern {
-                    self.bind_pattern(p, t.ty.clone(), Operand::Value(errv), t.label)?;
+                    self.bind_pattern(p, err_ty, Operand::Value(errv), t.label)?;
                 }
                 let hv = self.lower_block(handler)?;
                 self.pop_scope();
-                let harg = self.materialise(&hv);
-                self.set_term(
-                    err_reg,
-                    Terminator::Jmp {
-                        target: join,
-                        args: vec![harg],
-                    },
+                let handler_end = self.regions[self.cur].id;
+                let handler_open = matches!(self.current_term(), Terminator::Unreachable)
+                    && !matches!(hv.ty.kind, TypeKind::Never);
+                let handler_env = self.env.clone();
+                let harg = if handler_open {
+                    Some(self.materialise(&hv))
+                } else {
+                    None
+                };
+                if let Some(arg) = harg {
+                    self.set_term(
+                        handler_end,
+                        Terminator::Jmp {
+                            target: join,
+                            args: vec![arg],
+                        },
+                    );
+                }
+                self.env = merge_branch_envs(
+                    &saved,
+                    &[(true, saved.clone()), (handler_open, handler_env)],
                 );
                 self.cur = self.index_of(ok_reg);
                 self.set_term(
@@ -2540,12 +3068,31 @@ impl<'a> Lowerer<'a> {
                     },
                 );
                 self.cur = self.index_of(join);
+                let ty = if handler_open && !self.types_match(&ok_ty, &hv.ty) {
+                    self.diags.push(
+                        Diagnostic::new(
+                            ErrorCode::Type,
+                            handler.span,
+                            format!(
+                                "try success and handler have different types: `{}` and `{}`",
+                                type_key(&ok_ty),
+                                type_key(&hv.ty)
+                            ),
+                        )
+                        .with_subcode("TYPE_MISMATCH"),
+                    );
+                    merge_type(&ok_ty, &hv.ty, e.span)
+                } else if handler_open {
+                    merge_type(&ok_ty, &hv.ty, e.span)
+                } else {
+                    ok_ty
+                };
                 let pv = self.fresh_value();
-                self.regions[self.cur].params.push((pv, t.ty.clone()));
+                self.regions[self.cur].params.push((pv, ty.clone()));
                 Ok(Typed {
                     op: Operand::Value(pv),
-                    ty: t.ty,
-                    label: t.label,
+                    ty,
+                    label: t.label.join(hv.label),
                 })
             }
             ExprKind::Propagate(inner) => {
@@ -2746,11 +3293,11 @@ impl<'a> Lowerer<'a> {
                     Some("u8") => "u8",
                     Some("u16") => "u16",
                     Some("u32") => "u32",
-                    Some("u64") => "u64",
+                    Some("u64") | Some("usize") => "u64",
                     Some("i8") => "i8",
                     Some("i16") => "i16",
                     Some("i32") => "i32",
-                    Some("i64") => "i64",
+                    Some("i64") | Some("isize") => "i64",
                     _ => "u64",
                 };
                 Typed::lit(LitVal::Int(*value), path_type(ty, span))
@@ -2765,16 +3312,34 @@ impl<'a> Lowerer<'a> {
                 Typed::lit(LitVal::Float(*value), path_type(ty, span))
             }
             Lit::Bool(b) => Typed::lit(LitVal::Bool(*b), path_type("bool", span)),
-            Lit::Str(s) => Typed::lit(LitVal::Str(s.clone()), path_type("&str", span)),
-            Lit::ByteStr(b) => Typed::lit(LitVal::Bytes(b.clone()), path_type("&[u8]", span)),
+            Lit::Str(s) => Typed::lit(
+                LitVal::Str(s.clone()),
+                borrowed_type(path_type("str", span), span),
+            ),
+            Lit::ByteStr(b) => Typed::lit(
+                LitVal::Bytes(b.clone()),
+                borrowed_type(
+                    Type::new(TypeKind::Slice(Box::new(path_type("u8", span))), span),
+                    span,
+                ),
+            ),
             Lit::Char(c) => Typed::lit(LitVal::Char(*c), path_type("char", span)),
-            Lit::Hash(h) => Typed::lit(LitVal::Hash(h.clone()), path_type("&str", span)),
-            Lit::HashIdent(h) => Typed::lit(LitVal::Sym(h.clone()), path_type("&str", span)),
+            Lit::Hash(h) => Typed::lit(
+                LitVal::Hash(h.clone()),
+                borrowed_type(path_type("str", span), span),
+            ),
+            Lit::HashIdent(h) => Typed::lit(
+                LitVal::Sym(h.clone()),
+                borrowed_type(path_type("str", span), span),
+            ),
         }
     }
 
     fn lower_unary(&mut self, op: &UnOp, expr: &Expr, span: Span) -> Result<Typed, Diagnostic> {
-        let t = self.lower_expr(expr)?;
+        let t = match op {
+            UnOp::Deref | UnOp::MutRef => self.lower_borrowed_receiver(expr)?,
+            _ => self.lower_expr(expr)?,
+        };
         match op {
             UnOp::Neg => {
                 let operand = self.materialise(&t);
@@ -2798,15 +3363,42 @@ impl<'a> Lowerer<'a> {
                 })
             }
             UnOp::Not => {
+                self.check_typed(&path_type("bool", span), &t, expr)?;
                 let operand = self.materialise(&t);
                 let v = self.emit(Op::Not, vec![operand], vec![]);
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: t.ty,
+                    ty: path_type("bool", span),
                     label: t.label,
                 })
             }
-            UnOp::Deref | UnOp::MutRef => Ok(t),
+            UnOp::Deref | UnOp::MutRef => {
+                let ty = match &t.ty.kind {
+                    TypeKind::Borrow { mutable: false, .. } if *op == UnOp::Deref => t.ty.clone(),
+                    TypeKind::Borrow { .. } if *op == UnOp::MutRef => t.ty.clone(),
+                    TypeKind::Own(inner) => Type::new(
+                        TypeKind::Borrow {
+                            lifetime: None,
+                            mutable: *op == UnOp::MutRef,
+                            inner: inner.clone(),
+                        },
+                        span,
+                    ),
+                    _ => Type::new(
+                        TypeKind::Borrow {
+                            lifetime: None,
+                            mutable: *op == UnOp::MutRef,
+                            inner: Box::new(t.ty.clone()),
+                        },
+                        span,
+                    ),
+                };
+                Ok(Typed {
+                    op: t.op,
+                    ty,
+                    label: t.label,
+                })
+            }
         }
     }
 
@@ -2916,6 +3508,44 @@ impl<'a> Lowerer<'a> {
         v
     }
 
+    fn check_binary(&self, op: &BinOp, a: &Typed, b: &Typed, span: Span) -> Result<(), Diagnostic> {
+        if self.unknown_type(&a.ty) || self.unknown_type(&b.ty) {
+            return Ok(());
+        }
+        let numeric = |t: &Type| {
+            scalar_primitive(t).is_some_and(|n| n != "bool" && n != "char")
+                || matches!(head_name(t).as_str(), "Fin" | "Nat" | "Int")
+        };
+        let integer = |t: &Type| int_bits(t).is_some();
+        let valid = match op {
+            BinOp::And | BinOp::Or => head_name(&a.ty) == "bool" && head_name(&b.ty) == "bool",
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                numeric(&a.ty) && numeric(&b.ty)
+            }
+            BinOp::Shl | BinOp::Shr | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                integer(&a.ty) && integer(&b.ty)
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                (numeric(&a.ty) && numeric(&b.ty)) || self.types_match(&a.ty, &b.ty)
+            }
+            BinOp::In => elem_of(&b.ty).is_none_or(|t| self.types_match(&t, &a.ty)),
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "operator `{op:?}` is not valid for `{}` and `{}`",
+                    type_key(&a.ty),
+                    type_key(&b.ty)
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"))
+        }
+    }
+
     fn lower_binary(
         &mut self,
         op: &BinOp,
@@ -2927,6 +3557,7 @@ impl<'a> Lowerer<'a> {
             BinOp::And | BinOp::Or => {
                 let short = *op == BinOp::And;
                 let l = self.lower_expr(lhs)?;
+                self.check_typed(&path_type("bool", span), &l, lhs)?;
                 let lval = self.materialise(&l);
                 let join = self.new_region("bool.join");
                 let eval_reg = self.new_region("bool.eval");
@@ -2948,6 +3579,7 @@ impl<'a> Lowerer<'a> {
                 );
                 self.cur = self.index_of(eval_reg);
                 let r = self.lower_expr(rhs)?;
+                self.check_typed(&path_type("bool", span), &r, rhs)?;
                 let rval = self.materialise(&r);
                 self.set_term(
                     eval_reg,
@@ -2981,6 +3613,7 @@ impl<'a> Lowerer<'a> {
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
+                self.check_binary(op, &a, &b, span)?;
                 // `i < n` with `i: u64`, `n: u32`: the comparison runs at one
                 // width, so the narrow side is widened here (§4).
                 let (ao, bo, oty) = self.unify_operands(&a, &b, span);
@@ -3006,6 +3639,7 @@ impl<'a> Lowerer<'a> {
             BinOp::In => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
+                self.check_binary(op, &a, &b, span)?;
                 let (ao, bo) = (self.materialise(&a), self.materialise(&b));
                 let v = self.emit(
                     Op::Read {
@@ -3023,6 +3657,7 @@ impl<'a> Lowerer<'a> {
             BinOp::Div | BinOp::Rem => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
+                self.check_binary(op, &a, &b, span)?;
                 // The literal-divisor decision below reads the operand *before*
                 // unification turns a literal into a cast constant (§2: an
                 // unsuffixed literal is typed by its context).
@@ -3127,6 +3762,7 @@ impl<'a> Lowerer<'a> {
             BinOp::Shl | BinOp::Shr => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
+                self.check_binary(op, &a, &b, span)?;
                 // Both sides of a shift are the shifted type in LLVM; the value's
                 // width decides.
                 let (ao, bo, oty) = self.unify_operands(&a, &b, span);
@@ -3170,6 +3806,7 @@ impl<'a> Lowerer<'a> {
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
+                self.check_binary(op, &a, &b, span)?;
                 let (ao, bo, oty) = self.unify_operands(&a, &b, span);
                 let kind = bit_kind_of(op).unwrap_or(lattice_ast::core::BitKind::And);
                 let v = self.emit(Op::Bit(kind, scalar_of(&oty)), vec![ao, bo], vec![]);
@@ -3182,6 +3819,7 @@ impl<'a> Lowerer<'a> {
             _ => {
                 let a = self.lower_expr(lhs)?;
                 let b = self.lower_expr(rhs)?;
+                self.check_binary(op, &a, &b, span)?;
                 // Arithmetic runs at one width (§4): `b + a` with `b: u64`,
                 // `a: u32` widens `a` here instead of reaching the backend as a
                 // mixed `add`.
@@ -3357,6 +3995,131 @@ fn elem_of(ty: &Type) -> Option<Type> {
     }
 }
 
+fn borrowed_type(inner: Type, span: Span) -> Type {
+    Type::new(
+        TypeKind::Borrow {
+            lifetime: Some("static".to_string()),
+            mutable: false,
+            inner: Box::new(inner),
+        },
+        span,
+    )
+}
+
+fn is_unsuffixed_literal(expr: &Option<Box<Expr>>) -> bool {
+    expr.as_ref().is_some_and(|e| {
+        matches!(
+            &e.kind,
+            ExprKind::Lit(Lit::Int { suffix: None, .. } | Lit::Float { suffix: None, .. })
+        )
+    })
+}
+
+fn merge_type(a: &Type, b: &Type, span: Span) -> Type {
+    if matches!(a.kind, TypeKind::Never) {
+        return b.clone();
+    }
+    if matches!(b.kind, TypeKind::Never) {
+        return a.clone();
+    }
+    if head_name(a) == "?" {
+        return b.clone();
+    }
+    if head_name(b) == "?" {
+        return a.clone();
+    }
+    match (&a.kind, &b.kind) {
+        (TypeKind::Path { path, args: aa }, TypeKind::Path { args: ba, .. })
+            if head_name(a) == head_name(b) && aa.len() == ba.len() =>
+        {
+            let args = aa
+                .iter()
+                .zip(ba)
+                .map(|(a, b)| match (a, b) {
+                    (TypeArg::Type(a), TypeArg::Type(b)) => TypeArg::Type(merge_type(a, b, span)),
+                    _ => a.clone(),
+                })
+                .collect();
+            Type::new(
+                TypeKind::Path {
+                    path: path.clone(),
+                    args,
+                },
+                span,
+            )
+        }
+        (TypeKind::Tuple(aa), TypeKind::Tuple(ba)) if aa.len() == ba.len() => Type::new(
+            TypeKind::Tuple(
+                aa.iter()
+                    .zip(ba)
+                    .map(|(a, b)| merge_type(a, b, span))
+                    .collect(),
+            ),
+            span,
+        ),
+        _ => a.clone(),
+    }
+}
+
+fn builtin_call(name: &str, span: Span) -> Option<Type> {
+    match name {
+        "mid" | "min" | "max" | "abs" | "clamp" | "len" | "bitlen" => Some(path_type("u64", span)),
+        "sqrt" | "sigmoid" | "math::sigmoid" => Some(path_type("f64", span)),
+        // Known operation, but its signature/typing is separately tracked in D-21.
+        "vec_splat" => Some(path_type("vec_splat", span)),
+        _ => None,
+    }
+}
+
+fn associated_constructor(
+    path: &Path,
+    explicit: &[TypeArg],
+    expected: &Option<Type>,
+    span: Span,
+) -> Option<Type> {
+    let owner = path
+        .segments
+        .get(path.segments.len().checked_sub(2)?)?
+        .name
+        .as_str();
+    let name = path.segments.last()?.name.as_str();
+    match (owner, name) {
+        ("StringBuf", "new") => {
+            let inner = expected
+                .as_ref()
+                .map(|t| t.strip_mode())
+                .filter(|t| head_name(t) == owner)
+                .cloned();
+            Some(Type::new(
+                TypeKind::Own(Box::new(
+                    inner.unwrap_or_else(|| named_type(owner, explicit.to_vec(), span)),
+                )),
+                span,
+            ))
+        }
+        ("Str", "new") => Some(path_type(owner, span)),
+        ("Arr", "from_static") => {
+            let inner = expected
+                .as_ref()
+                .map(|t| t.strip_mode())
+                .filter(|t| head_name(t) == owner)
+                .cloned();
+            Some(inner.unwrap_or_else(|| {
+                named_type(
+                    owner,
+                    vec![
+                        TypeArg::Type(path_type("u8", span)),
+                        TypeArg::Type(path_type("?", span)),
+                    ],
+                    span,
+                )
+            }))
+        }
+        ("Region", "merge") => Some(path_type("Region", span)),
+        _ => None,
+    }
+}
+
 fn path_type(name: &str, span: Span) -> Type {
     Type::new(
         TypeKind::Path {
@@ -3394,62 +4157,207 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        // Method-style callee (`x.f(...)` handled by `lower_method`).
-        let name = match &callee.kind {
-            ExprKind::Path { path, .. } => path
-                .segments
-                .last()
-                .map(|i| i.name.clone())
-                .unwrap_or_default(),
-            _ => {
-                let t = self.lower_expr(callee)?;
-                let base = self.materialise(&t);
-                let _ = base;
-                "#call".to_string()
-            }
-        };
-        if let ExprKind::Path { path, .. } = &callee.kind {
-            if self.lookup(&name).is_none() {
-                if let Some((en, vn)) = self.variant_of(path) {
-                    let mut payload = Vec::new();
-                    let mut label = Label::Public;
-                    for a in args {
-                        let t = self.lower_expr(a)?;
-                        label = label.join(t.label);
-                        payload.push(self.materialise(&t));
+        let (name, target, sig, explicit, external, constructor) = match &callee.kind {
+            ExprKind::Path {
+                path,
+                args: explicit,
+            } => {
+                let name = path.text();
+                if path.segments.len() == 1 {
+                    if let Some(b) = self.lookup(&name) {
+                        if head_name(&b.ty) != "FnPtr" {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Name,
+                                callee.span,
+                                format!("`{name}` is not callable"),
+                            )
+                            .with_subcode("UNKNOWN_NAME"));
+                        }
+                        (
+                            name.clone(),
+                            format!("fnptr:{name}"),
+                            None,
+                            explicit.clone(),
+                            false,
+                            None,
+                        )
+                    } else if let Some((en, vn)) = self.variant_of(path) {
+                        return self.lower_variant_call(&en, &vn, args, explicit, span);
+                    } else if let Some(sig) = self.table.function(&self.module, path) {
+                        (
+                            name,
+                            sig.symbol.clone(),
+                            Some(sig.clone()),
+                            explicit.clone(),
+                            false,
+                            None,
+                        )
+                    } else if let Some(ty) = self.table.constructor(path) {
+                        (name.clone(), name, None, explicit.clone(), false, Some(ty))
+                    } else if builtin_call(&name, span).is_some() {
+                        (name.clone(), name, None, explicit.clone(), false, None)
+                    } else if let Some(sig) = self.table.standard_in(&self.module, path) {
+                        (
+                            name,
+                            sig.symbol.clone(),
+                            Some(sig.clone()),
+                            explicit.clone(),
+                            false,
+                            None,
+                        )
+                    } else if self.table.external(&self.module, path) {
+                        (name.clone(), name, None, explicit.clone(), true, None)
+                    } else {
+                        return Err(self.unknown_name(&name, callee.span));
                     }
-                    return Ok(self.construct_variant(&en, &vn, payload, label, span));
+                } else if let Some((en, vn)) = self.variant_of(path) {
+                    return self.lower_variant_call(&en, &vn, args, explicit, span);
+                } else if let Some(sig) = self.table.function(&self.module, path) {
+                    (
+                        name,
+                        sig.symbol.clone(),
+                        Some(sig.clone()),
+                        explicit.clone(),
+                        false,
+                        None,
+                    )
+                } else if let Some(sig) = self.table.standard_in(&self.module, path) {
+                    (
+                        name,
+                        sig.symbol.clone(),
+                        Some(sig.clone()),
+                        explicit.clone(),
+                        false,
+                        None,
+                    )
+                } else if let Some(sig) = path
+                    .segments
+                    .get(path.segments.len().saturating_sub(2))
+                    .and_then(|i| {
+                        self.table
+                            .trait_method(&i.name, &path.segments.last().unwrap().name)
+                            .or_else(|| {
+                                self.table
+                                    .standard_trait(&i.name, &path.segments.last().unwrap().name)
+                            })
+                    })
+                {
+                    (
+                        name,
+                        sig.symbol.clone(),
+                        Some(sig.clone()),
+                        explicit.clone(),
+                        false,
+                        None,
+                    )
+                } else if let Some(ty) =
+                    associated_constructor(path, explicit, &self.expected, span)
+                {
+                    (name.clone(), name, None, explicit.clone(), false, Some(ty))
+                } else if let Some(ty) = self.table.constructor(path) {
+                    (name.clone(), name, None, explicit.clone(), false, Some(ty))
+                } else if builtin_call(&name, span).is_some() {
+                    (name.clone(), name, None, explicit.clone(), false, None)
+                } else if self.table.external(&self.module, path) {
+                    (name.clone(), name, None, explicit.clone(), true, None)
+                } else {
+                    return Err(self.unknown_name(&name, callee.span));
                 }
             }
-        }
-        // D-44: a negative constant cannot be passed for an unsigned parameter.
-        if self.lookup(&name).is_none() {
-            self.check_args(&name, 0, args)?;
-        }
+            _ => {
+                let t = self.lower_expr(callee)?;
+                if head_name(&t.ty) != "FnPtr" && head_name(&t.ty) != "?" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        callee.span,
+                        "expression is not callable",
+                    )
+                    .with_subcode("UNKNOWN_NAME"));
+                }
+                let base = self.materialise(&t);
+                (
+                    format!("#call{base}"),
+                    format!("#call{base}"),
+                    None,
+                    Vec::new(),
+                    false,
+                    None,
+                )
+            }
+        };
         let mut ops = Vec::new();
         let mut label = Label::Public;
+        let mut actual = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            let t = self.lower_expr(a)?;
-            if self.lookup(&name).is_none() {
-                self.check_arg_type(&name, i, a, &t)?;
+            let formal = sig.as_ref().and_then(|s| {
+                self.instantiate(s, &explicit, &actual, None)
+                    .1
+                    .get(i)
+                    .cloned()
+                    .flatten()
+            });
+            if let Some(t) = &formal {
+                check_literal_against(t, a)?;
             }
+            let t = self.lower_expr_expected(a, formal.as_ref())?;
+            if let Some(tformal) = &formal {
+                self.check_typed(tformal, &t, a)?;
+            }
+            actual.push(t.ty.clone());
             label = label.join(t.label);
             ops.push(self.materialise(&t));
         }
-        let target = if self.lookup(&name).is_some() {
-            CallTarget::Builtin(format!("fnptr:{name}"))
-        } else {
-            CallTarget::Builtin(name.clone())
-        };
+        if let Some(sig) = &sig {
+            let count = sig
+                .params
+                .iter()
+                .filter(|p| !matches!(p.kind, ParamKind::AttrOnly(_)))
+                .count();
+            if count != args.len()
+                && !sig
+                    .params
+                    .iter()
+                    .any(|p| matches!(p.kind, ParamKind::AttrOnly(_)))
+            {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`{name}` expects {count} argument(s), got {}", args.len()),
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+        }
         let v = self.emit(
             Op::Call {
-                target,
+                target: CallTarget::Builtin(target),
                 nargs: args.len() as u32,
             },
             ops,
             vec![],
         );
-        let ty = self.call_result_type(&name, span);
+        let ty = if let Some(sig) = sig {
+            let (ret, _) = self.instantiate(&sig, &explicit, &actual, None);
+            ret
+        } else if let Some(ty) = constructor {
+            ty
+        } else if let Some(ty) = builtin_call(&name, span) {
+            ty
+        } else if external {
+            path_type("?", span)
+        } else if let Some(b) = self.lookup(&name) {
+            match &b.ty.kind {
+                TypeKind::Path { args, .. } => args
+                    .last()
+                    .and_then(|a| match a {
+                        TypeArg::Type(t) => Some(t.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| path_type("?", span)),
+                _ => path_type("?", span),
+            }
+        } else {
+            path_type("?", span)
+        };
         Ok(Typed {
             op: Operand::Value(v),
             ty,
@@ -3457,40 +4365,148 @@ impl<'a> Lowerer<'a> {
         })
     }
 
-    /// Type of a call's result.
-    ///
-    /// The declared return type of the callee comes first: typing `let x = g();`
-    /// by the *name* `g` made every call result look like an unknown owned value
-    /// — which is how a `Copy` scalar started being consumed on its first use
-    /// (and how a struct built from a call's result got a nonsense field type).
-    fn call_result_type(&self, name: &str, span: Span) -> Type {
-        if let Some(ret) = self.table.sigs.get(name) {
-            return ret.clone();
+    fn instantiate(
+        &self,
+        sig: &FnSignature,
+        explicit: &[TypeArg],
+        actual: &[Type],
+        recv: Option<&Type>,
+    ) -> (Type, Vec<Option<Type>>) {
+        let names: Vec<String> = sig.generics.iter().map(|g| g.name()).collect();
+        let mut map = BTreeMap::new();
+        for (n, a) in names.iter().zip(explicit) {
+            map.insert(n.clone(), a.clone());
         }
-        // Known signatures from `core`/`std` that the lowering needs; anything
-        // else is an opaque named type.
-        match name {
-            "mid" | "min" | "max" | "abs" | "clamp" => path_type("u64", span),
-            "sqrt" | "sigmoid" => path_type("f64", span),
-            "len" => path_type("u64", span),
-            _ => path_type(name, span),
+        if let Some(recv) = recv {
+            map.insert("Self".into(), TypeArg::Type(recv.strip_mode().clone()));
+        } else if let Some(owner) = &sig.owner {
+            if self.table.trait_methods.contains_key(owner)
+                || self
+                    .table
+                    .standard_trait(owner, sig.symbol.rsplit("::").next().unwrap_or_default())
+                    .is_some()
+            {
+                if let Some(expected) = &self.expected {
+                    if head_name(expected) != "?" {
+                        map.insert("Self".into(), TypeArg::Type(expected.strip_mode().clone()));
+                    }
+                }
+            } else {
+                map.insert("Self".into(), TypeArg::Type(path_type(owner, sig.ret.span)));
+            }
         }
+        if let Some(recv) = recv {
+            if let Some(owner) = &sig.owner {
+                let names = self
+                    .table
+                    .structs
+                    .get(owner)
+                    .map(|s| s.generic_arities.clone())
+                    .unwrap_or_default();
+                for (n, a) in names.iter().zip(type_args(recv)) {
+                    map.entry(n.clone()).or_insert(a.clone());
+                }
+            }
+        }
+        let offset = usize::from(sig.has_self() && recv.is_some());
+        for (i, p) in sig.params.iter().enumerate().skip(offset) {
+            if let Some(formal) = p.ty() {
+                if let Some(a) = actual.get(i - offset) {
+                    infer_types(formal, a, &names, &mut map);
+                }
+            }
+        }
+        let ret = substitute(&sig.ret, &map);
+        let params = sig
+            .params
+            .iter()
+            .map(|p| p.ty().map(|t| substitute(t, &map)))
+            .collect();
+        (ret, params)
     }
 
-    /// A value of a trusted scalar type checked against a declared type (D-47).
-    /// Only expressions whose type is certain are checked: declared bindings,
-    /// free functions with a single signature, casts, comparisons, fields.
-    /// Literals are checked by `check_literal_against`.
+    fn lower_variant_call(
+        &mut self,
+        en: &str,
+        vn: &str,
+        args: &[Expr],
+        explicit: &[TypeArg],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let info = self.table.enums.get(en).cloned().unwrap_or_default();
+        let fields = info
+            .variants
+            .iter()
+            .find(|(n, _)| n == vn)
+            .map(|(_, fs)| fs.clone())
+            .unwrap_or_default();
+        if fields.len() != args.len() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "variant `{en}::{vn}` expects {} argument(s), got {}",
+                    fields.len(),
+                    args.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let mut subs: BTreeMap<String, TypeArg> = info
+            .generics
+            .iter()
+            .zip(explicit)
+            .map(|(n, a)| (n.clone(), a.clone()))
+            .collect();
+        if let Some(expected) = &self.expected {
+            if head_name(expected) == en {
+                for (n, a) in info.generics.iter().zip(type_args(expected)) {
+                    subs.entry(n.clone()).or_insert(a.clone());
+                }
+            }
+        }
+        let mut payload = Vec::new();
+        let mut label = Label::Public;
+        let mut actual = Vec::new();
+        for (i, a) in args.iter().enumerate() {
+            let formal = fields.get(i).map(|f| substitute(f, &subs));
+            let t = self.lower_expr_expected(a, formal.as_ref())?;
+            if let Some(f) = &formal {
+                self.check_typed(f, &t, a)?;
+            }
+            if let Some(f) = fields.get(i) {
+                infer_types(f, &t.ty, &info.generics, &mut subs);
+            }
+            actual.push(t.ty.clone());
+            label = label.join(t.label);
+            payload.push(self.materialise(&t));
+        }
+        let _ = actual;
+        let mut out = self.construct_variant(en, vn, payload, label, span);
+        if !info.generics.is_empty() {
+            let args = info
+                .generics
+                .iter()
+                .map(|n| {
+                    subs.get(n)
+                        .cloned()
+                        .unwrap_or_else(|| TypeArg::Type(path_type("?", span)))
+                })
+                .collect();
+            out.ty = named_type(en, args, span);
+        }
+        Ok(out)
+    }
+
+    /// Types are checked at their use site, not only for a hand-picked set of
+    /// expression shapes. Unknown external/generic types are genuinely unknown;
+    /// all other types (including references and aggregates) are comparable.
     fn check_typed(&self, declared: &Type, t: &Typed, e: &Expr) -> Result<(), Diagnostic> {
-        let Some(want) = scalar_primitive(declared) else {
-            return Ok(());
-        };
-        let Some(have) = self.trusted_scalar(e, t) else {
-            return Ok(());
-        };
-        if want == have {
+        if self.types_match(declared, &t.ty) {
             return Ok(());
         }
+        let want = scalar_primitive(declared).unwrap_or_else(|| type_key(declared));
+        let have = scalar_primitive(&t.ty).unwrap_or_else(|| type_key(&t.ty));
         Err(Diagnostic::new(
             ErrorCode::Type,
             e.span,
@@ -3499,122 +4515,378 @@ impl<'a> Lowerer<'a> {
         .with_subcode("TYPE_MISMATCH"))
     }
 
-    fn trusted_scalar(&self, e: &Expr, t: &Typed) -> Option<String> {
-        match &e.kind {
+    fn unknown_type(&self, ty: &Type) -> bool {
+        if let TypeKind::Path { path, args } = &ty.kind {
+            if args.is_empty() && path.segments.len() == 1 {
+                let n = &path.segments[0].name;
+                let declared = self.table.structs.contains_key(n)
+                    || self.table.enums.contains_key(n)
+                    || self.table.opaque.contains_key(n)
+                    || self.table.foreign.contains_key(n)
+                    || self.table.aliases.contains_key(n);
+                // An undeclared lowercase name is not a nominal type: it can be
+                // the provisional result of an intrinsic whose signature is not
+                // implemented (D-21). It must not masquerade as a known type in
+                // D-47, and it must not hide the independent ownership diagnostic.
+                let provisional = n != "str"
+                    && n.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    && scalar_primitive(ty).is_none()
+                    && !declared;
+                return n == "?"
+                    || self.generic_names.contains(n)
+                    || (self.table.generics.contains(n) && !declared)
+                    || provisional;
+            }
+            if path.segments.first().is_some_and(|i| i.name == "Self") {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn types_match(&self, a: &Type, b: &Type) -> bool {
+        if self.unknown_type(a)
+            || self.unknown_type(b)
+            || matches!(a.kind, TypeKind::Never)
+            || matches!(b.kind, TypeKind::Never)
+        {
+            return true;
+        }
+        if let (Some(x), Some(y)) = (scalar_primitive(a), scalar_primitive(b)) {
+            return x == y;
+        }
+        if type_key(a) == type_key(b) {
+            return true;
+        }
+        if (matches!(head_name(a).as_str(), "Fin" | "Nat")
+            && scalar_primitive(b).as_deref() == Some("u64"))
+            || (matches!(head_name(b).as_str(), "Fin" | "Nat")
+                && scalar_primitive(a).as_deref() == Some("u64"))
+        {
+            return true;
+        }
+        if let (TypeKind::Path { path: pa, args: aa }, TypeKind::Path { path: pb, args: ba }) =
+            (&a.kind, &b.kind)
+        {
+            let ha = head_name(a);
+            let hb = head_name(b);
+            if ha != hb
+                && (self
+                    .table
+                    .aliases
+                    .get(&ha)
+                    .is_some_and(|t| self.types_match(t, b))
+                    || self
+                        .table
+                        .aliases
+                        .get(&hb)
+                        .is_some_and(|t| self.types_match(a, t)))
+            {
+                return true;
+            }
+            if ha != hb {
+                return false;
+            }
+            if pa.text() != pb.text()
+                && !(self.table.structs.contains_key(&ha)
+                    || self.table.enums.contains_key(&ha)
+                    || self.table.opaque.contains_key(&ha)
+                    || self.table.foreign.contains_key(&ha))
+            {
+                return false;
+            }
+            if aa.len() != ba.len() {
+                return aa.is_empty() || ba.is_empty();
+            }
+            return aa.iter().zip(ba).all(|(a, b)| match (a, b) {
+                (TypeArg::Type(a), TypeArg::Type(b)) => self.types_match(a, b),
+                (TypeArg::Const(a), TypeArg::Const(b)) => match (const_int(a), const_int(b)) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => expr_text(a) == expr_text(b),
+                    _ => false,
+                },
+                (TypeArg::Type(a), TypeArg::Const(b)) | (TypeArg::Const(b), TypeArg::Type(a)) => {
+                    const_int(b).is_some()
+                        && type_arg_expr(&TypeArg::Type(a.clone())).and_then(|e| const_int(&e))
+                            == const_int(b)
+                }
+                (TypeArg::Lifetime(a), TypeArg::Lifetime(b)) => a == b,
+                _ => false,
+            });
+        }
+        match (&a.kind, &b.kind) {
+            (
+                TypeKind::Borrow {
+                    mutable: x,
+                    inner: a,
+                    ..
+                },
+                TypeKind::Borrow {
+                    mutable: y,
+                    inner: b,
+                    ..
+                },
+            ) => x == y && self.types_match(a, b),
+            (TypeKind::Own(a), TypeKind::Own(b)) => self.types_match(a, b),
+            (TypeKind::Own(a), _) => self.table.owns(a) && self.types_match(a, b),
+            (_, TypeKind::Own(b)) => self.table.owns(b) && self.types_match(a, b),
+            (TypeKind::Tuple(a), TypeKind::Tuple(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.types_match(a, b))
+            }
+            (TypeKind::Slice(a), TypeKind::Slice(b)) => self.types_match(a, b),
+            (TypeKind::Unit, TypeKind::Unit) => true,
+            _ => false,
+        }
+    }
+
+    fn method_signature(&self, recv: &Type, name: &str) -> Option<FnSignature> {
+        if let Some(sig) = self.table.method(&self.module, recv, name) {
+            return Some(sig.clone());
+        }
+        let head = head_name(recv);
+        if scalar_primitive(recv).is_some() || self.table.foreign.contains_key(&head) {
+            let tr = match name {
+                "clone" => Some("Clone"),
+                "eq" => Some("Eq"),
+                "cmp" => Some("Ord"),
+                _ => None,
+            };
+            if let Some(sig) = tr.and_then(|tr| self.table.standard_trait(tr, name)) {
+                return Some(sig.clone());
+            }
+        }
+        if let Some(bounds) = self.generic_bounds.get(&head) {
+            for tr in bounds {
+                if let Some(sig) = self
+                    .table
+                    .trait_method(tr, name)
+                    .or_else(|| self.table.standard_trait(tr, name))
+                {
+                    return Some(sig.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn receiver_type(&self, recv: &Expr) -> Option<Type> {
+        match &recv.kind {
             ExprKind::Path { path, .. } if path.segments.len() == 1 => {
-                let b = self.lookup(&path.segments[0].name)?;
-                if b.declared {
-                    scalar_primitive(&b.ty)
-                } else {
-                    None
-                }
+                self.lookup(&path.segments[0].name).map(|b| b.ty.clone())
             }
-            ExprKind::Call { callee, .. } => {
-                let ExprKind::Path { path, .. } = &callee.kind else {
-                    return None;
-                };
-                if path.segments.len() != 1 {
-                    return None;
-                }
-                let name = &path.segments[0].name;
-                if self.lookup(name).is_some() || self.table.ambiguous_sigs.contains(name) {
-                    return None;
-                }
-                scalar_primitive(self.table.sigs.get(name)?)
+            ExprKind::Field { recv, name } => {
+                let ty = self.receiver_type(recv)?;
+                let info = self.table.structs.get(&head_name(&ty))?;
+                let field = info.fields.iter().find(|(n, _)| n == &name.name)?.1.clone();
+                let subs = info
+                    .generic_arities
+                    .iter()
+                    .zip(type_args(&ty))
+                    .map(|(n, a)| (n.clone(), a.clone()))
+                    .collect();
+                Some(substitute(&field, &subs))
             }
-            ExprKind::Cast { ty, .. } => scalar_primitive(ty),
-            ExprKind::Binary {
-                op:
-                    BinOp::Eq
-                    | BinOp::Ne
-                    | BinOp::Lt
-                    | BinOp::Le
-                    | BinOp::Gt
-                    | BinOp::Ge
-                    | BinOp::And
-                    | BinOp::Or,
-                ..
-            } => Some("bool".to_string()),
-            ExprKind::Field { .. } => scalar_primitive(&t.ty),
             _ => None,
         }
     }
 
-    /// Argument `i` (parameter slot `slot`) against the callee's declared type.
-    fn check_arg_type(
-        &self,
-        name: &str,
-        slot: usize,
-        a: &Expr,
-        t: &Typed,
-    ) -> Result<(), Diagnostic> {
-        let Some(sig) = self.table.unsigned_params.get(name) else {
-            return Ok(());
-        };
-        match sig.ty(slot) {
-            Some(ty) => self.check_typed(ty, t, a),
-            None => Ok(()),
+    fn lower_borrowed_receiver(&mut self, recv: &Expr) -> Result<Typed, Diagnostic> {
+        match &recv.kind {
+            ExprKind::Path { path, args }
+                if args.is_empty()
+                    && path.segments.len() == 1
+                    && self.lookup(&path.segments[0].name).is_some() =>
+            {
+                self.use_binding(&path.segments[0].name, recv.span, false)
+            }
+            ExprKind::Field { recv: base, name } => {
+                self.lower_field(base, &name.name, recv.span, true)
+            }
+            _ => self.lower_expr(recv),
         }
     }
 
-    /// Literal-typed arguments of a call against the declared parameter types.
-    /// `first_slot` is the parameter index of `args[0]` (1 for a method call,
-    /// whose receiver is slot 0).
-    fn check_args(&self, name: &str, first_slot: usize, args: &[Expr]) -> Result<(), Diagnostic> {
-        let Some(sig) = self.table.unsigned_params.get(name) else {
-            return Ok(());
+    fn lower_field(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        span: Span,
+        borrow: bool,
+    ) -> Result<Typed, Diagnostic> {
+        let t = if borrow
+            || self
+                .receiver_type(recv)
+                .is_some_and(|ty| !self.table.owns(&ty))
+        {
+            self.lower_borrowed_receiver(recv)?
+        } else {
+            self.lower_expr(recv)?
         };
-        for (i, a) in args.iter().enumerate() {
-            if let Some(ty) = sig.ty(first_slot + i) {
-                check_literal_against(ty, a)?;
-            }
+        let base = self.materialise(&t);
+        let head = head_name(&t.ty);
+        let info = self.table.structs.get(&head);
+        let index = info.and_then(|s| s.fields.iter().position(|(n, _)| n == name));
+        if (info.is_some() && index.is_none())
+            || (scalar_primitive(&t.ty).is_some() && !self.unknown_type(&t.ty))
+        {
+            return Err(self.unknown_name(&format!("{head}.{name}"), span));
         }
-        Ok(())
+        let field_ty = info
+            .and_then(|s| index.map(|i| (s, &s.fields[i].1)))
+            .map(|(s, ty)| {
+                let subs = s
+                    .generic_arities
+                    .iter()
+                    .zip(type_args(&t.ty))
+                    .map(|(n, a)| (n.clone(), a.clone()))
+                    .collect();
+                substitute(ty, &subs)
+            })
+            .unwrap_or_else(|| path_type("?", span));
+        let index = index.unwrap_or(0) as u32;
+        let v = self.emit(
+            Op::Field { index, ty: head },
+            vec![base],
+            vec![LitVal::Sym(name.to_string())],
+        );
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: field_ty,
+            label: t.label,
+        })
     }
 
     fn lower_method(
         &mut self,
         recv: &Expr,
         name: &str,
+        type_args: &[TypeArg],
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        // Methods take their receiver in slot 0 of the signature. A method with
-        // no `self` (an associated function) is not called with `.`.
-        let has_self = self
-            .table
-            .unsigned_params
-            .get(name)
-            .is_some_and(|s| s.has_self);
-        if has_self {
-            self.check_args(name, 1, args)?;
-        }
-        // A method that only borrows its receiver (`&self`) reads the binding
-        // without moving it, as indexing does (§4.3). Unknown names consume.
-        let borrows =
-            self.table.ref_methods.contains(name) && !self.table.own_methods.contains(name);
-        let r = match &recv.kind {
-            ExprKind::Path { path, args }
-                if borrows
-                    && args.is_empty()
-                    && path.segments.len() == 1
-                    && self.lookup(&path.segments[0].name).is_some() =>
-            {
-                self.use_binding(&path.segments[0].name, recv.span, false)?
-            }
-            _ => self.lower_expr(recv)?,
+        let preliminary = self
+            .receiver_type(recv)
+            .and_then(|t| self.method_signature(&t, name));
+        let intrinsic_borrow = matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp");
+        let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
+        let r = if borrows {
+            self.lower_borrowed_receiver(recv)?
+        } else {
+            self.lower_expr(recv)?
         };
+        let head = head_name(&r.ty);
+        let sig = preliminary.or_else(|| self.method_signature(&r.ty, name));
+        let known_intrinsic = matches!(
+            name,
+            "len"
+                | "with"
+                | "sqrt"
+                | "abs"
+                | "free"
+                | "close"
+                | "drop"
+                | "expose_raw"
+                | "split"
+                | "merge"
+                | "rebuild"
+                | "vec_load"
+                | "vec_store"
+                | "read"
+                | "write"
+                | "add"
+                | "set"
+                | "get"
+                | "is_some"
+                | "is_none"
+                | "as_str"
+                | "cmp"
+        );
+        if sig.is_none()
+            && !known_intrinsic
+            && head != "?"
+            && (self.table.structs.contains_key(&head)
+                || self.table.enums.contains_key(&head)
+                || self.table.foreign.contains_key(&head)
+                || self.table.opaque.contains_key(&head)
+                || scalar_primitive(&r.ty).is_some()
+                || self.generic_bounds.contains_key(&head))
+        {
+            return Err(Diagnostic::new(
+                ErrorCode::Name,
+                span,
+                format!("unknown method `{head}::{name}`"),
+            )
+            .with_subcode("UNKNOWN_NAME"));
+        }
         let base = self.materialise(&r);
         let mut ops = vec![base];
         let mut label = r.label;
-        let first_slot = usize::from(has_self);
+        let mut actual = Vec::new();
+        let offset = usize::from(sig.as_ref().is_some_and(|s| s.has_self()));
         for (i, a) in args.iter().enumerate() {
-            let t = self.lower_expr(a)?;
-            self.check_arg_type(name, first_slot + i, a, &t)?;
+            let formal = sig.as_ref().and_then(|s| {
+                self.instantiate(s, type_args, &actual, Some(&r.ty))
+                    .1
+                    .get(offset + i)
+                    .cloned()
+                    .flatten()
+            });
+            if let Some(t) = &formal {
+                check_literal_against(t, a)?;
+            }
+            let t = self.lower_expr_expected(a, formal.as_ref())?;
+            if let Some(tformal) = &formal {
+                if name == "cmp"
+                    && scalar_primitive(&r.ty).is_some()
+                    && matches!(tformal.kind, TypeKind::Borrow { .. })
+                    && scalar_primitive(&t.ty).is_some()
+                {
+                    self.check_typed(tformal.strip_mode(), &t, a)?;
+                } else {
+                    self.check_typed(tformal, &t, a)?;
+                }
+            }
+            actual.push(t.ty.clone());
             label = label.join(t.label);
             ops.push(self.materialise(&t));
         }
-        let head = head_name(&r.ty);
+        if let Some(sig) = &sig {
+            let count = sig.params.len().saturating_sub(offset);
+            if count != args.len() {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{head}::{name}` expects {count} argument(s), got {}",
+                        args.len()
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+        }
+        if let Some(sig) = &sig {
+            if !matches!(name, "free" | "close" | "drop") {
+                let (ret, _) = self.instantiate(sig, type_args, &actual, Some(&r.ty));
+                let target = if sig.symbol.starts_with("core::") {
+                    format!("{head}::{name}")
+                } else {
+                    sig.symbol.clone()
+                };
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(target),
+                        nargs: ops.len() as u32,
+                    },
+                    ops,
+                    vec![],
+                );
+                return Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: ret,
+                    label,
+                });
+            }
+        }
         match name {
             "len" => {
                 let v = self.emit(Op::Len, vec![base], vec![]);
@@ -3651,6 +4923,77 @@ impl<'a> Lowerer<'a> {
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: r.ty,
+                    label,
+                })
+            }
+            "is_some" | "is_none" => {
+                let tag = self.emit(
+                    Op::Field {
+                        index: 0,
+                        ty: "variant".into(),
+                    },
+                    vec![base],
+                    vec![],
+                );
+                let sym = self.sym_operand(if name == "is_some" { "Some" } else { "None" }, span);
+                let v = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![tag, sym],
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("bool", span),
+                    label,
+                })
+            }
+            "as_str" => Ok(Typed {
+                op: Operand::Value(base),
+                ty: borrowed_type(path_type("str", span), span),
+                label,
+            }),
+            "cmp" => {
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(format!("{head}::{name}")),
+                        nargs: ops.len() as u32,
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("Ordering", span),
+                    label,
+                })
+            }
+            "set" => {
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(format!("{head}::{name}")),
+                        nargs: ops.len() as u32,
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: r.ty,
+                    label,
+                })
+            }
+            "get" => {
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(format!("{head}::{name}")),
+                        nargs: ops.len() as u32,
+                    },
+                    ops,
+                    vec![],
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: elem_of(&r.ty).unwrap_or_else(|| path_type("?", span)),
                     label,
                 })
             }
@@ -3707,7 +5050,11 @@ impl<'a> Lowerer<'a> {
                 );
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: self.call_result_type(name, span),
+                    ty: if matches!(name, "read" | "write" | "add") {
+                        path_type(name, span)
+                    } else {
+                        path_type("?", span)
+                    },
                     label,
                 })
             }
@@ -3726,18 +5073,9 @@ impl<'a> Lowerer<'a> {
         // an `own` array, so `let arr = arr.with(i, v)` is legal after reading
         // elements of the old one. Moving an element out of an array of owned
         // values is not modelled here (see REVIEW.md).
-        let r = match &recv.kind {
-            ExprKind::Path { path, args }
-                if args.is_empty()
-                    && path.segments.len() == 1
-                    && self.lookup(&path.segments[0].name).is_some() =>
-            {
-                self.use_binding(&path.segments[0].name, recv.span, false)?
-            }
-            _ => self.lower_expr(recv)?,
-        };
+        let r = self.lower_borrowed_receiver(recv)?;
         let base = self.materialise(&r);
-        let idx = self.lower_expr(index)?;
+        let idx = self.lower_borrowed_receiver(index)?;
         let idx_op = self.materialise(&idx);
         // The element type comes from the *array*, seen through `own` and `&`:
         // `arr[i]` on an `own Arr[u64, 2]` used to fall through to `u8`, which
@@ -3828,6 +5166,7 @@ impl<'a> Lowerer<'a> {
         span: Span,
     ) -> Result<Typed, Diagnostic> {
         let c = self.lower_expr(cond)?;
+        self.check_typed(&path_type("bool", span), &c, cond)?;
         let cval = self.materialise(&c);
         let then_r = self.new_region("if.then");
         let else_r = self.new_region("if.else");
@@ -3854,22 +5193,13 @@ impl<'a> Lowerer<'a> {
             self.hyps.extend(cs);
         }
         self.cur = self.index_of(then_r);
-        let t = self.lower_block(then_block)?;
+        let mut t = self.lower_block(then_block)?;
         self.materialise_arm_literals(&saved_env);
-        // Control may have moved on: a nested `if`/`match` at the end of the
-        // block installs its own terminator and leaves `self.cur` pointing at
-        // *its* join region. The jump to this `if`'s join therefore belongs in
-        // the region control actually sits in — writing it into `then_r` both
-        // clobbered the nested branch and left the nested join dangling
-        // (`reached unreachable` for `if a { if b { … } else { … } } else { … }`).
+        // The nested block can move control to its own join. The outer edge
+        // must leave from that region, not overwrite the nested terminator.
         let then_end = self.regions[self.cur].id;
-        let then_open = matches!(self.regions[self.cur].term, Terminator::Unreachable);
-        let then_v = if then_open {
-            Some(self.materialise(&t))
-        } else {
-            None
-        };
-        let then_val = Some(t);
+        let then_open = matches!(self.regions[self.cur].term, Terminator::Unreachable)
+            && !matches!(t.ty.kind, TypeKind::Never);
         let then_env = self.env.clone();
         // else-branch
         self.env = saved_env.clone();
@@ -3878,30 +5208,109 @@ impl<'a> Lowerer<'a> {
             self.hyps.extend(cs);
         }
         self.cur = self.index_of(else_r);
+        let inferred = if self.expected.as_ref().is_none_or(|t| head_name(t) == "?")
+            && (is_unsuffixed_literal(&then_block.tail) || matches!(t.ty.kind, TypeKind::Never))
+        {
+            None
+        } else {
+            Some(t.ty.clone())
+        };
         let e = match else_block {
             Some(Expr {
                 kind: ExprKind::Block(b),
                 ..
-            }) => self.lower_block(b)?,
-            Some(other) => self.lower_expr(other)?,
+            }) => {
+                let old = self.expected.clone();
+                if self.expected.as_ref().is_none_or(|t| head_name(t) == "?") {
+                    self.expected = inferred.clone();
+                }
+                let r = self.lower_block(b);
+                self.expected = old;
+                r?
+            }
+            Some(other) => self.lower_expr_expected(other, inferred.as_ref())?,
             None => Typed::unit(span),
         };
+        if is_unsuffixed_literal(&then_block.tail)
+            && !matches!(e.ty.kind, TypeKind::Never | TypeKind::Unit)
+            && self.expected.as_ref().is_none_or(|ty| head_name(ty) == "?")
+        {
+            match t.op {
+                Operand::Lit(LitVal::Int(n)) => {
+                    if is_float(&e.ty) {
+                        t.op = Operand::Lit(LitVal::Float(n as f64));
+                    }
+                    t.ty = e.ty.clone();
+                }
+                Operand::Lit(LitVal::Float(_)) if is_float(&e.ty) => t.ty = e.ty.clone(),
+                _ => {}
+            }
+        }
         self.materialise_arm_literals(&saved_env);
         let else_end = self.regions[self.cur].id;
-        let else_open = matches!(self.regions[self.cur].term, Terminator::Unreachable);
-        let else_v = if else_open {
+        let else_open = matches!(self.regions[self.cur].term, Terminator::Unreachable)
+            && !matches!(e.ty.kind, TypeKind::Never);
+        let missing_else_value =
+            else_block.is_none() && then_open && !matches!(t.ty.kind, TypeKind::Unit);
+        if missing_else_value {
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Type,
+                    then_block.span,
+                    format!(
+                        "an `if` without `else` must have type `()`, not `{}`",
+                        type_key(&t.ty)
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"),
+            );
+        }
+        let else_v = if else_open && !missing_else_value {
             Some(self.materialise(&e))
         } else {
             None
         };
+        let then_v = if then_open && !missing_else_value {
+            self.cur = self.index_of(then_end);
+            let v = self.materialise(&t);
+            self.cur = self.index_of(else_end);
+            Some(v)
+        } else {
+            None
+        };
+        let then_val = Some(t);
         let else_val = Some(e);
-        // join: a binding consumed in either arm is consumed after the join.
-        self.env = merge_branch_envs(&saved_env, &then_env, &self.env);
+        let else_env = self.env.clone();
+        self.env = merge_branch_envs(
+            &saved_env,
+            &[(then_open, then_env.clone()), (else_open, else_env.clone())],
+        );
         self.hyps = saved_hyps;
         self.cur = self.index_of(join);
-        let (ty, label) = match (&then_val, &else_val) {
-            (Some(a), Some(b)) => (a.ty.clone(), a.label.join(b.label)),
-            (Some(a), None) => (a.ty.clone(), a.label),
+        let (ty, label) = match (then_open, else_open, &then_val, &else_val) {
+            (true, true, Some(a), Some(b)) if missing_else_value => {
+                (Type::unit(span), a.label.join(b.label))
+            }
+            (true, true, Some(a), Some(b)) => {
+                if else_block.is_some() && !self.types_match(&a.ty, &b.ty) {
+                    self.diags.push(
+                        Diagnostic::new(
+                            ErrorCode::Type,
+                            else_block.map(|e| e.span).unwrap_or(span),
+                            format!(
+                                "if branches have different types: `{}` and `{}`",
+                                type_key(&a.ty),
+                                type_key(&b.ty)
+                            ),
+                        )
+                        .with_subcode("TYPE_MISMATCH"),
+                    );
+                }
+                (merge_type(&a.ty, &b.ty, span), a.label.join(b.label))
+            }
+            (true, false, Some(a), _) => (a.ty.clone(), a.label),
+            (false, true, _, Some(b)) => (b.ty.clone(), b.label),
+            (false, false, _, _) => (Type::new(TypeKind::Never, span), Label::Public),
             _ => (Type::unit(span), Label::Public),
         };
         let mut then_args: Vec<ValueId> = Vec::new();
@@ -3954,8 +5363,9 @@ impl<'a> Lowerer<'a> {
                     Operand::Value(v) => Some(v),
                     Operand::Lit(_) => None,
                 };
-                if let (Some(x), Some(y)) = (arm(&then_env), arm(&self.env)) {
-                    if x != y && (Some(x) != before || Some(y) != before) {
+                if let (Some(x), Some(y)) = (arm(&then_env), arm(&else_env)) {
+                    if then_open && else_open && x != y && (Some(x) != before || Some(y) != before)
+                    {
                         merged_bindings.push((name.clone(), bind.ty.clone(), x, y));
                     }
                 }
@@ -4012,7 +5422,13 @@ impl<'a> Lowerer<'a> {
         let saved_env = self.env.clone();
         let mut arm_envs = Vec::new();
         let mut arm_args = Vec::new();
+        let mut arm_literals = Vec::new();
+        let mut result_literal = false;
+        let mut bool_seen = BTreeSet::new();
+        let mut fallthrough = None;
         let mut result_ty: Option<Type> = None;
+        let mut seen_variants = BTreeSet::new();
+        let mut exhaustive = false;
         let mut label = Label::Public;
         let mut any_unconditional = false;
         for (i, arm) in arms.iter().enumerate() {
@@ -4027,6 +5443,28 @@ impl<'a> Lowerer<'a> {
             match &arm.pattern {
                 Pattern::Lit(lit, _) => {
                     let lv = self.lower_lit(lit, span);
+                    if let Lit::Bool(b) = lit {
+                        if arm.guard.is_none() {
+                            bool_seen.insert(*b);
+                        }
+                    }
+                    let numeric = int_bits(&s.ty).is_some() || is_float(&s.ty);
+                    if !(matches!(lit, Lit::Int { suffix: None, .. }) && numeric)
+                        && !self.types_match(&s.ty, &lv.ty)
+                    {
+                        self.diags.push(
+                            Diagnostic::new(
+                                ErrorCode::Type,
+                                arm.span,
+                                format!(
+                                    "match pattern has type `{}`, but scrutinee is `{}`",
+                                    type_key(&lv.ty),
+                                    type_key(&s.ty)
+                                ),
+                            )
+                            .with_subcode("TYPE_MISMATCH"),
+                        );
+                    }
                     let lval = self.materialise(&lv);
                     let cond = self.emit(
                         Op::Cmp(lattice_ast::core::CmpPred::Eq),
@@ -4045,16 +5483,40 @@ impl<'a> Lowerer<'a> {
                         },
                     );
                 }
-                Pattern::Path { .. } => {
-                    // variant (unit or with payload): the tag, and the tags of
-                    // any refutable sub-patterns (`Err(E::B(n))`, §4.1).
+                Pattern::Path { path, .. } => {
+                    if let Some((en, v)) = self.variant_of(path) {
+                        if self.table.enums.contains_key(&head_name(&s.ty))
+                            && head_name(&s.ty) != en
+                        {
+                            self.diags.push(
+                                Diagnostic::new(
+                                    ErrorCode::Type,
+                                    arm.span,
+                                    format!(
+                                        "variant `{en}::{v}` does not belong to `{}`",
+                                        head_name(&s.ty)
+                                    ),
+                                )
+                                .with_subcode("TYPE_MISMATCH"),
+                            );
+                        }
+                        if arm.guard.is_none() {
+                            seen_variants.insert(v);
+                        }
+                    }
                     self.test_pattern(&arm.pattern, sval, span, arm_reg, next_reg);
                 }
-                Pattern::Bind(id) if id.name == "None" => {
-                    self.tag_branch(sval, "None", span, arm_reg, next_reg);
+                Pattern::Bind(id) if self.variant_of(&Path::single(id.clone())).is_some() => {
+                    if let Some((_, v)) = self.variant_of(&Path::single(id.clone())) {
+                        if arm.guard.is_none() {
+                            seen_variants.insert(v);
+                        }
+                    }
+                    self.tag_branch(sval, &id.name, span, arm_reg, next_reg);
                 }
                 _ => {
-                    any_unconditional = true;
+                    any_unconditional = arm.guard.is_none();
+                    exhaustive |= any_unconditional;
                     let cur = self.regions[self.cur].id;
                     self.set_term(
                         cur,
@@ -4071,23 +5533,78 @@ impl<'a> Lowerer<'a> {
             self.bind_pattern(&arm.pattern, s.ty.clone(), Operand::Value(sval), s.label)?;
             if let Some(g) = &arm.guard {
                 let gv = self.lower_expr(g)?;
-                let _ = gv;
+                self.check_typed(&path_type("bool", g.span), &gv, g)?;
+                let gv = self.materialise(&gv);
+                let ok = self.new_region("match.guard");
+                let cur = self.regions[self.cur].id;
+                self.set_term(
+                    cur,
+                    Terminator::Br {
+                        cond: gv,
+                        then_args: vec![],
+                        then_region: ok,
+                        else_args: vec![],
+                        else_region: next_reg,
+                    },
+                );
+                self.cur = self.index_of(ok);
             }
-            let body = self.lower_block(&arm.body)?;
+            let old = self.expected.clone();
+            if self.expected.as_ref().is_none_or(|t| head_name(t) == "?")
+                && !result_literal
+                && is_unsuffixed_literal(&arm.body.tail)
+            {
+                self.expected = result_ty.clone();
+            }
+            let body = self.lower_block(&arm.body);
+            self.expected = old;
+            let body = body?;
             self.pop_scope();
-            result_ty = Some(body.ty.clone());
             label = label.join(body.label);
-            if !matches!(
-                self.current_term(),
-                Terminator::Ret(_)
-                    | Terminator::Jmp { .. }
-                    | Terminator::Stop(_)
-                    | Terminator::Yield(_)
-            ) {
+            let open = matches!(self.current_term(), Terminator::Unreachable)
+                && !matches!(body.ty.kind, TypeKind::Never);
+            if open {
+                let literal = is_unsuffixed_literal(&arm.body.tail);
+                if let Some(prev) = &result_ty {
+                    if result_literal
+                        && !literal
+                        && self.expected.as_ref().is_none_or(|t| head_name(t) == "?")
+                        && (int_bits(&body.ty).is_some() || is_float(&body.ty))
+                    {
+                        for v in &arm_literals {
+                            self.retype_literal(*v, &body.ty);
+                        }
+                        result_ty = Some(body.ty.clone());
+                    } else if !self.types_match(prev, &body.ty) {
+                        self.diags.push(
+                            Diagnostic::new(
+                                ErrorCode::Type,
+                                arm.body.span,
+                                format!(
+                                    "match arms have different types: `{}` and `{}`",
+                                    type_key(prev),
+                                    type_key(&body.ty)
+                                ),
+                            )
+                            .with_subcode("TYPE_MISMATCH"),
+                        );
+                        result_ty = Some(merge_type(prev, &body.ty, span));
+                    } else {
+                        result_ty = Some(merge_type(prev, &body.ty, span));
+                    }
+                } else {
+                    result_ty = Some(body.ty.clone());
+                }
                 let a = self.materialise(&body);
+                if literal {
+                    arm_literals.push(a);
+                }
+                result_literal = literal && result_literal
+                    || result_ty.as_ref().is_some_and(|t| head_name(t) == "?");
+                if arm_args.is_empty() {
+                    result_literal = literal;
+                }
                 arm_args.push(a);
-                // The body may have ended in a nested region (an `if` join):
-                // the edge leaves from the region that is current now.
                 let end = self.regions[self.cur].id;
                 self.set_term(
                     end,
@@ -4097,31 +5614,58 @@ impl<'a> Lowerer<'a> {
                     },
                 );
             }
-            arm_envs.push(self.env.clone());
+            arm_envs.push((open, self.env.clone()));
             self.cur = self.index_of(next_reg);
+            fallthrough = Some(next_reg);
             if any_unconditional {
                 // fallthrough arm: the test region is unreachable
                 self.set_term(next_reg, Terminator::Unreachable);
             }
         }
         self.hyps = saved_hyps;
-        // A binding consumed in any arm is consumed after the match.
-        let mut merged = saved_env.clone();
-        for arm_env in &arm_envs {
-            for (si, scope) in arm_env.iter().enumerate() {
-                for (name, b) in scope {
-                    if b.moved {
-                        if let Some(m) = merged.get_mut(si).and_then(|sc| sc.get_mut(name)) {
-                            m.moved = true;
-                        }
-                    }
-                }
-            }
+        if head_name(&s.ty) == "bool" && bool_seen.contains(&true) && bool_seen.contains(&false) {
+            exhaustive = true;
         }
-        self.env = merged;
+        if let Some(e) = self.table.enums.get(&head_name(&s.ty)) {
+            exhaustive |= e.variants.iter().all(|(n, _)| seen_variants.contains(n));
+        }
+        if !exhaustive {
+            arm_envs.push((true, saved_env.clone()));
+        }
+        self.env = merge_branch_envs(&saved_env, &arm_envs);
         self.cur = self.index_of(join);
-        let ty = result_ty.unwrap_or_else(|| Type::unit(span));
-        if arm_args.len() == arms.len() {
+        let ty = if !exhaustive {
+            if result_ty.is_some() {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "non-exhaustive match with a value requires a wildcard arm",
+                    )
+                    .with_subcode("TYPE_MISMATCH"),
+                );
+            }
+            result_ty.unwrap_or_else(|| Type::unit(span))
+        } else {
+            result_ty.unwrap_or_else(|| Type::new(TypeKind::Never, span))
+        };
+        if let Some(fallthrough) = fallthrough.filter(|_| !exhaustive) {
+            let args = if arm_args.is_empty() {
+                vec![]
+            } else {
+                let v = self.emit_to(
+                    fallthrough,
+                    Op::Ghost {
+                        note: "match fallthrough".into(),
+                    },
+                    vec![],
+                    vec![],
+                );
+                vec![v]
+            };
+            self.set_term(fallthrough, Terminator::Jmp { target: join, args });
+        }
+        if !arm_args.is_empty() {
             let pv = self.fresh_value();
             self.regions[self.cur].params.push((pv, ty.clone()));
             Ok(Typed {
@@ -4163,7 +5707,11 @@ impl<'a> Lowerer<'a> {
         let mut slot_vals = Vec::new();
         let mut slot_names = Vec::new();
         for st in state {
-            let t = self.lower_expr(&st.value)?;
+            let expected = self.state_expected(st);
+            let t = self.lower_expr_expected(&st.value, expected.as_ref())?;
+            if let Some(ty) = &st.ty {
+                self.check_typed(ty, &t, &st.value)?;
+            }
             slot_vals.push(self.materialise(&t));
             slot_names.push((
                 st.name.name.clone(),
@@ -4484,9 +6032,16 @@ impl<'a> Lowerer<'a> {
         let mut slot_vals = Vec::new();
         let mut slot_names = Vec::new();
         for st in state {
-            let t = self.lower_expr(&st.value)?;
+            let expected = self.state_expected(st);
+            let t = self.lower_expr_expected(&st.value, expected.as_ref())?;
+            if let Some(ty) = &st.ty {
+                self.check_typed(ty, &t, &st.value)?;
+            }
             slot_vals.push(self.materialise(&t));
-            slot_names.push((st.name.name.clone(), t.ty.clone()));
+            slot_names.push((
+                st.name.name.clone(),
+                st.ty.clone().unwrap_or_else(|| t.ty.clone()),
+            ));
         }
         let head = self.new_region("while.head");
         let body_r = self.new_region("while.body");
@@ -4564,6 +6119,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         let c = self.lower_expr(cond)?;
+        self.check_typed(&path_type("bool", span), &c, cond)?;
         let cval = self.materialise(&c);
         self.set_term(
             head,
@@ -4663,6 +6219,23 @@ impl<'a> Lowerer<'a> {
         Ok(result)
     }
 
+    fn state_expected(&self, st: &lattice_ast::surface::StateInit) -> Option<Type> {
+        if let Some(ty) = &st.ty {
+            return Some(ty.clone());
+        }
+        if matches!(
+            &st.value.kind,
+            ExprKind::Lit(Lit::Int { suffix: None, .. } | Lit::Float { suffix: None, .. })
+        ) {
+            return self
+                .expected
+                .as_ref()
+                .filter(|ty| scalar_primitive(ty).is_some())
+                .cloned();
+        }
+        None
+    }
+
     fn lower_fold(
         &mut self,
         state: &[lattice_ast::surface::StateInit],
@@ -4675,9 +6248,16 @@ impl<'a> Lowerer<'a> {
         let mut slot_vals = Vec::new();
         let mut slot_tys = Vec::new();
         for st in state {
-            let t = self.lower_expr(&st.value)?;
+            let expected = self.state_expected(st);
+            let t = self.lower_expr_expected(&st.value, expected.as_ref())?;
+            if let Some(ty) = &st.ty {
+                self.check_typed(ty, &t, &st.value)?;
+            }
             slot_vals.push(self.materialise(&t));
-            slot_tys.push((st.name.name.clone(), t.ty.clone()));
+            slot_tys.push((
+                st.name.name.clone(),
+                st.ty.clone().unwrap_or_else(|| t.ty.clone()),
+            ));
         }
         let decay = match meas.map(|(_, d)| d.as_str()) {
             Some("HALF") | Some("half") => Decay::Half,
@@ -4790,6 +6370,11 @@ impl<'a> Lowerer<'a> {
         for (name, ty) in slot_tys.iter() {
             self.push_binding_facts(name, ty);
         }
+        if let Some(inv) = inv {
+            if let Some(cs) = constraints_of(inv, true) {
+                self.hyps.extend(cs);
+            }
+        }
         let saved_ctx = self.ctx.clone();
         self.ctx.push(Ctx::Fold);
         let prev_head = self.loop_head;
@@ -4882,6 +6467,23 @@ impl<'a> Lowerer<'a> {
     /// Literal-valued bindings an arm changed have to become values *inside that
     /// arm*, before control leaves it: the join merges values, not literals, and
     /// materialising afterwards would put the constant in the wrong region.
+    fn retype_literal(&mut self, value: ValueId, ty: &Type) {
+        self.value_ty.insert(value, ty.clone());
+        for r in &mut self.regions {
+            if let Some(i) = r.instrs.iter_mut().find(|i| i.result == Some(value)) {
+                if is_float(ty) && matches!(i.op, Op::Ghost { .. }) {
+                    let n = match i.lits.first() {
+                        Some(LitVal::Int(n)) => Some(*n),
+                        _ => None,
+                    };
+                    if let Some(n) = n {
+                        i.lits[0] = LitVal::Float(n as f64);
+                    }
+                }
+            }
+        }
+    }
+
     fn materialise_arm_literals(&mut self, base: &[BTreeMap<String, Bind>]) {
         let mut updates: Vec<(usize, String, ValueId)> = Vec::new();
         for (i, scope) in base.iter().enumerate() {
@@ -5285,7 +6887,32 @@ impl<'a> Lowerer<'a> {
             vec![],
             vec![LitVal::Sym(analysis.free.join(","))],
         );
-        let ret_ty = ret.cloned().unwrap_or_else(|| Type::unit(span));
+        let mut probe = Lowerer::new(self.table, self.module.clone(), self.fn_name.clone());
+        let entry = probe.new_region("closure.probe");
+        probe.cur = probe.index_of(entry);
+        probe.env = self.env.clone();
+        probe.generic_names = self.generic_names.clone();
+        probe.generic_bounds = self.generic_bounds.clone();
+        probe.self_ty = self.self_ty.clone();
+        probe.push_scope();
+        for p in params {
+            let ty = p.ty.clone().unwrap_or_else(|| path_type("?", span));
+            probe.bind_pattern(&p.pattern, ty, Operand::Lit(LitVal::Unit), Label::Public)?;
+        }
+        let result = probe.lower_expr_expected(body, ret);
+        if let (Some(ret), Ok(t)) = (ret, &result) {
+            if let Err(d) = probe.check_typed(ret, t, body) {
+                probe.diags.push(d);
+            }
+        }
+        self.diags.append(&mut probe.diags);
+        let ret_ty = match result {
+            Ok(t) => ret.cloned().unwrap_or(t.ty),
+            Err(d) => {
+                self.diags.push(d);
+                ret.cloned().unwrap_or_else(|| path_type("?", span))
+            }
+        };
         Ok(Typed {
             op: Operand::Value(v),
             ty: Type::new(

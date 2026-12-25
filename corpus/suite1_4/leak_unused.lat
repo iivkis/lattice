@@ -1,5 +1,5 @@
-// The leak that §4.2 also forbids — an own parameter that is never consumed —
-// is *not* diagnosed yet (D-27). The row exists so the day it is, it flips.
+// The leak that §4.2 forbids: an own parameter that is never consumed.
+// D-27 must diagnose it as E3003/LEAK.
 pub struct Handle {
   pub fd: u64,
 }

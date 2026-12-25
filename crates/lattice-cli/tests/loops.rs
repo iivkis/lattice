@@ -108,7 +108,7 @@ fn a_for_loop_bound_is_evaluated_once() {
 pub fn upto(n: u64) -> u64
   eff() cost(time <= 8 * (n + 1), work <= 8 * (n + 1), mem = 0)
 {
-  let s = for i in 0..n with (n0 = n, acc = 0) inv(n0 == n) { acc = acc + 1; };
+  let (_, s) = for i in 0..n with (n0 = n, acc = 0) inv(n0 == n) { acc = acc + 1; };
   s
 }
 "#;

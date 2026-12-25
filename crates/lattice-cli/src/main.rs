@@ -938,9 +938,9 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
 /// fails, because the trace names events the program did not produce.
 /// `lat conformance --op-matrix all [--fp-mode strict|fast] [--json]` (§11.4).
 /// Exit 0: every case agrees with the reference and the native side was
-/// checked. Exit 1: a VM case disagrees. Exit 3: nothing disagrees, but a
-/// required side (LLVM, or fast-mode γ sampling) was not checked, so the gate
-/// cannot be claimed green.
+/// checked. Exit 1: VM/LLVM disagree or an available backend fails. Exit 3:
+/// nothing disagrees, but a required side (LLVM, or fast-mode γ sampling) was
+/// not checked, so the gate cannot be claimed green.
 fn cmd_conformance(args: &Args) -> Result<i32, String> {
     let matrix = args
         .value("op-matrix")
@@ -980,6 +980,7 @@ fn cmd_conformance(args: &Args) -> Result<i32, String> {
             ("status", Json::Str(status.into())),
             ("passed", Json::Int(report.passed() as i64)),
             ("failed", Json::Int(report.failed() as i64)),
+            ("native_checked", Json::Int(report.native_checked as i64)),
             (
                 "unchecked",
                 json_array(unchecked.iter().map(|u| Json::Str(u.clone())).collect()),
@@ -1016,6 +1017,9 @@ fn cmd_conformance(args: &Args) -> Result<i32, String> {
             report.passed(),
             report.failed()
         );
+        if report.native_skipped.is_none() {
+            println!("LLVM: {} native cases compared", report.native_checked);
+        }
         for c in failures.iter().take(20) {
             println!(
                 "  FAIL {} {} {:?}: expected {}, got {}",
