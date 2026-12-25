@@ -26,14 +26,14 @@
 | `check <file\|lat.toml> [--triple] [--json] [--first] [--mod]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьюту 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic] [--mod]` | **частично** | `.latb` как вход не поддержан; `--fp-mode` и `--trusted-pubkey` принимаются, но не применяются | `run f.lat --entry main --caps stdio` → 0; `run f.lat --fp-mode strict` → 0 (без эффекта) |
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | проверка подписи по ключу реализована; нет шага «caps ⊆ манифест» (команда не принимает манифест, D-38) и TCB-верификатора: без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
-| `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] [--mod] -o` | **частично** | `--target lbc` и `--sign-key` не реализованы; `--emit-header` записывает C11-заголовок export table; `c-lib` собирается через `clang` + `ar` как статическая библиотека | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header h.h` → 0 и создаёт `h.h` |
-| `test [<file\|lat.toml>] [--suite <1..32\|all>] [--caps] [--json] [--mod]` | **частично** | `--suite N` принимает только `all` или целое `1..=32` и выбирает `#[test]` по позиции mod 32; семантические сьюты §16 ещё не реализованы; `--caps` ограничивает grant через манифест; файл обязателен; успешный результат не JSON, даже при `--json` | `test f.lat --suite 3` → 0; `test` без файла → 1 `E1001/USAGE`; `--caps sql` применяется и отвергает несогласованный grant |
-| `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | Предыдущая измеренная матрица: 6480 случаев в `strict`, 6942 в `fast`, 0 расхождений; в текущем проходе она не перезапускалась. `strict` с clang → `green`; без clang → `unchecked`; `fast` без γ-выборки редукций остаётся `unchecked`. 0 — полный прогон, 3 — непроверенная сторона, 1 — расхождение/ошибка clang; сьюта 20 не закрыта | `conformance --op-matrix all` → 0 с clang, 3 без него; `--fp-mode fast` → 3; `--op-matrix some` → 2 |
+| `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] [--mod] -o` | **частично** | `--target lbc` и `--sign-key` не реализованы; внутренние multi-return вызовы используют caller-owned result storage, export multi-value C ABI отклоняется `E5001/RAW_ESCAPE`; `--emit-header` записывает C11-заголовок export table; `c-lib` собирается через `clang` + `ar` как статическая библиотека | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header h.h` → 0 и создаёт `h.h` |
+| `test [<file\|lat.toml>] [--suite <1..33\|all>] [--caps] [--json] [--mod]` | **частично** | С исходным файлом `#[test(suite = N)]` назначает тест семантической сьюте §16, обычный `#[test]` остаётся в `all`; без файла `--suite all` последовательно запускает 33 semantic acceptance groups через их Cargo targets. `--caps` ограничивает grant через манифест для source mode; `--json` emits one suite object with `suite`, `passed`, `failed` and `failures[{code,span,message}]` | `test f.lat --suite 3` → 0; `test --suite all` → `33/33 semantic suites passed` в этом workspace; `--json` → one JSON object |
+| `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | Текущая matrix: 13266 случаев в `strict`, 13728 в `fast`, 0 расхождений на host; оба режима `green` с clang, без clang → `unchecked`. Fast выполняет 36 ordered scalar reduction γ-сэмплов с exact rational reference; four-input samples различают `seq`/`tree`, а VM и LLVM используют общий `reduction_plan` для structured scalar `Reduce`. 0 — полный проверенный прогон, 3 — непроверенная обязательная сторона, 1 — расхождение/ошибка clang. Полная suite 20 не закрыта: нет aarch64/bf16, source-level tensor lowering и моноидных `AxiomApp` certificate для source reduction functions | `conformance --op-matrix all` → 0 с clang, 3 без него; `--fp-mode fast` → 0 с clang, 3 без него; `--op-matrix some` → 2 |
 | `audit-repo [--std-dir] [--runtime-dir] [--json]` | **частично** | `--std-dir` и `--runtime-dir` добавляют проверки существования и читаемости указанных каталогов; корень — cwd, `--root` — расширение | `audit-repo` → 0; `--std-dir stdlib --runtime-dir crates/lattice-runtime` → 0 с дополнительными checks |
 | `doc <file\|std/> -o <dir>` | **частично** | каталог (`std/`) как аргумент; `-o` необязателен (без него — markdown в stdout) | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc stdlib/std` → 1 `E1001/IO` |
 | `mcp [--mask] [--stats]` | **частично** | JSON-RPC: `CHECK`, `GET_MASK`, `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE`; индекс только по написанному `stdlib/`; `GET_EXAMPLE` возвращает ошибку, если `#[example]` нет | `mcp --mask surface` → JSON; `tools/list` → 6 инструментов |
 | `lsp` | **частично** | JSON-RPC framing, initialize, full-sync didOpen/didChange, publishDiagnostics, shutdown/exit; hover/completion и другие LSP-возможности не анонсируются | `lsp` → 0 на EOF; framed initialize/didOpen → diagnostics |
-| `replay <file.lat> <file.latr> [--entry] [--arg]` | **частично** | `--entry` и типизированные `--arg` используют тот же разбор аргументов, что и `run`; framing/число/плотность записей проверяются для v2 и v3, записи и длина сравниваются до вердикта `E8003` для старой версии. Трассы пишет только библиотека; VM записывает `CapCheck`, источник их пока не порождает | `replay f.lat t.latr` → 0 для пустой трассы; `replay f.lat t.latr --arg 41` → 0 для entry с одним `u64`; без нужного аргумента → 2; v2 → 0 с `E8003`; мусор → 1 `E8001` |
+| `replay <file.lat> <file.latr> [--entry] [--arg]` | **частично** | `--entry` и типизированные `--arg` используют тот же разбор аргументов, что и `run`; framing/число/плотность записей проверяются для v2 и v3, записи и длина сравниваются до вердикта `E8003` для старой версии. Трассы пишет только библиотека; VM записывает `CapCheck` и `Schedule` для valued `par`, но `lat run` флага записи не имеет. Позитивный one-record replay для `par:1`/`par:2` и отказ на изменённом payload проверены | `replay f.lat t.latr` → 0 для пустой трассы; `replay f.lat t.latr --arg 41` → 0 для entry с одним `u64`; без нужного аргумента → 2; v2 → 0 с `E8003`; мусор/расхождение → 1 `E8001`/`REPLAY` |
 | `format <file> [--surface\|--ssmf]` | **частично** | surface — режим по умолчанию, `--ssmf` печатает Core; форматирование SSMF не редактирует исходник | `format f.lat --surface` → 0; `format f.lat --ssmf` → 0 |
 | `view <file> [--human\|--skel\|--core\|--lir]` | **есть** | `--ssmf` перенесён в `format` и здесь отвергается; `--skel` показывает SSMF, `--core` — lowered Core с регионами, `--lir` — сигнатуры LIR | `view f.lat --human` → 0; `--skel` → 0; `--core` → 0 и region graph; `--ssmf` → 2 |
 | `hash <file>` / `--domain constants` / `--regression <prev>` | **есть** | `#H` по функциям (§2.4), константы, проверка регрессии (exit 1) | `hash --domain bogus` → 2 |
@@ -48,10 +48,10 @@
 | нет | **0** | — |
 | **сумма** | **16** | = числу команд §15.2 |
 
-«Заглушка» — категория *флага*, а не команды: `test` остаётся «частично», потому
-что семантические сьюты §16 для `--suite N` ещё не реализованы; валидация
-значения и positional-отбор уже применяются, а `--caps` ограничивает grant.
-Поэтому складывать «есть + частично + заглушка + нет» по командам нельзя;
+«Заглушка» — категория *флага*, а не команды. `test` остаётся «частично»,
+потому source mode и repository mode имеют разные входные данные и `--caps`
+применяется к source mode. Семантический отбор и все 33 groups реализованы;
+поэтому складывать «есть + частично + заглушка + нет» по командам нельзя;
 партиция по флагам — в следующем разделе.
 
 Проверяется тестом `crates/lattice-cli/tests/cli_inventory.rs`
@@ -61,7 +61,7 @@
 ## Флаги §15.2
 
 В измеряемой таблице `tests/cli_inventory.rs` — **34** исходные пары
-«команда + флаг»: **есть 30**, **заглушка 1** (`test --suite`), **нет 3**;
+«команда + флаг»: **есть 31**, **заглушка 0**, **нет 3**;
 сумма 34. Это не полный whitelist текущего CLI: дополнительные и отдельно
 учитываемые флаги перечислены ниже; полный список — `lat --help --json`.
 
@@ -83,7 +83,7 @@
 | `run` | `--entry`, `--caps`, `--deterministic` | — | `--fp-mode`, `--trusted-pubkey` |
 | `verify-bundle` | `--trusted-pubkey` | — | — |
 | `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--fp-mode`, `--emit-header`, `-o` | — | `--sign-key` |
-| `test` | `--caps` | `--suite` | — |
+| `test` | `--suite`, `--caps` | — | — |
 | `conformance` | `--op-matrix`, `--fp-mode` | — | — |
 | `audit-repo` | `--std-dir`, `--runtime-dir` | — | — |
 | `doc` | `-o` (необязателен) | — | — |
@@ -95,8 +95,8 @@
 
 | | Сколько |
 |---|---|
-| есть | **30** |
-| заглушка | **1** (`test --suite`) |
+| есть | **31** |
+| заглушка | **0** |
 | нет | **3** (`run --fp-mode`, `run --trusted-pubkey`, `build --sign-key`) |
 | **сумма** | **34** |
 
@@ -109,7 +109,7 @@
 |---|---|
 | `stats`, `mask` | инструментальные команды §13; не входят в 16 команд §15.2 |
 | `audit-repo --root <dir>` | расширение; позволяет выбрать корень репозитория |
-| `--json` у `doc`, `format` | расширения; `--json` у `conformance`, `audit-repo`, `mod` и `test` также есть в текущем whitelist, но не входил в 34 пары; успешный `test --json` пока печатает обычный текст |
+| `--json` у `doc`, `format` | расширения; `--json` у `conformance`, `audit-repo`, `mod` и `test` также есть в текущем whitelist, но не входил в 34 пары; `test --json` печатает один suite object (§15.2) и возвращает 0 только без failed tests |
 | `--mod cache\|vendor` у `check`, `build`, `run`, `test`; `mod --offline` | принимаются текущим CLI; `--mod` проверяет lock/источники, `--offline` управляет пакетным fetch |
 | `format --check`, `--write` | расширения; проверка/запись surface-формата |
 | `run --arg`, `replay --arg`, `build --quiet` | расширения для типизированных entry-аргументов и тихой сборки |
@@ -127,4 +127,5 @@
 Сьюта 31 (грамматика/конфиг) измерена; файловые `mod foo;` реализованы (D-42),
 а загрузка элементов внешних модулей и чтение исходников из `vendor/` остаются
 открытыми (D-39). Path/replace имеют частичное покрытие в `tests/mod_pkg.rs`;
-авторитетный текст §11.3/§16 и полное соответствие им ещё не установлены. Полный список ограничений — в `STATUS.md`.
+нормативный текст §11.3/§16 сохранён в `docs/LATTICE_v3.0.6_SPEC.md`; полное
+соответствие ему не заявляется. Полный список ограничений — в `STATUS.md`.

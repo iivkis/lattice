@@ -186,6 +186,7 @@ fn the_vm_refuses_a_capability_call_it_was_not_granted() {
                 target: "cap:sql".into(),
                 args: Vec::new(),
                 rets: vec![LirTy::Unit],
+                aggregate: false,
             }],
             results: vec![None],
             term: LirTerm::Ret(vec![]),

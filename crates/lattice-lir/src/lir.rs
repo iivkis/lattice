@@ -1,7 +1,8 @@
 //! The LIR datatypes: an SSA region graph like Core, minus everything erased.
 
-use lattice_ast::core::{Decay, LitVal, RegionId};
+use lattice_ast::core::{Decay, LitVal, ReduceOrder, RegionId};
 use lattice_ast::Hash;
+pub use lattice_core::{reduction_plan, ReduceStep};
 
 /// A LIR value: Core's `ValueId` renumbered after erasure.
 pub type LirValue = u32;
@@ -222,9 +223,22 @@ pub enum LirInstr {
         target: String,
         args: Vec<(LirValue, LirTy)>,
         rets: Vec<LirTy>,
+        /// The Core call had multiple flattened return components. Its SSA
+        /// result is an aggregate even when erasure leaves only one LIR return;
+        /// the backends use this to preserve tuple-field projection.
+        aggregate: bool,
     },
     /// `ExplicitZeroize`: overwrite a `Secret` temporary before it dies.
     Zeroize(LirValue),
+    /// An ordered scalar reduction. Unlike `Runtime`, this is a real LIR
+    /// operation: VM and LLVM both lower the same `reduction_plan` below, so
+    /// `seq` and `tree` cannot silently acquire different evaluation orders.
+    Reduce {
+        op: String,
+        args: Vec<LirValue>,
+        order: ReduceOrder,
+        ty: LirTy,
+    },
     /// A call into the runtime recorder (binds, channels, atomics).
     Runtime {
         primitive: String,
@@ -242,6 +256,17 @@ pub enum LirInstr {
     ParJoin {
         lanes: u32,
     },
+    /// A valued `par` join. Unlike the void marker above, this retains the
+    /// lane operands so the VM can construct the result and record the join.
+    /// `ty`/`fields` describe a multi-lane aggregate; a single lane returns
+    /// its operand directly. An erased single-lane result has no operand and
+    /// `ty == None`, and therefore has no LIR result value.
+    ValuedParJoin {
+        lanes: u32,
+        args: Vec<LirValue>,
+        ty: Option<LirTy>,
+        fields: Vec<LirField>,
+    },
 }
 
 impl LirInstr {
@@ -257,9 +282,10 @@ impl LirInstr {
             LirInstr::Construct { .. } | LirInstr::Field { .. } => "aggregate",
             LirInstr::Call { .. } => "call",
             LirInstr::Zeroize(_) => "zeroize",
+            LirInstr::Reduce { .. } => "reduce",
             LirInstr::Runtime { .. } => "runtime",
             LirInstr::FoldBegin { .. } | LirInstr::FoldNext { .. } => "fold",
-            LirInstr::ParJoin { .. } => "join",
+            LirInstr::ParJoin { .. } | LirInstr::ValuedParJoin { .. } => "join",
         }
     }
 }

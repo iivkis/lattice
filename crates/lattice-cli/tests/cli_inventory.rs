@@ -102,7 +102,7 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("build", "--fp-mode", Flag::Present),
     ("build", "--sign-key", Flag::Absent),
     ("build", "-o", Flag::Present),
-    ("test", "--suite", Flag::Stub),
+    ("test", "--suite", Flag::Present),
     ("test", "--caps", Flag::Present),
     ("conformance", "--op-matrix", Flag::Present),
     ("conformance", "--fp-mode", Flag::Present),
@@ -145,7 +145,7 @@ fn the_categories_are_a_partition() {
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (30, 1, 3), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (31, 0, 3), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -161,7 +161,7 @@ fn the_categories_are_a_partition() {
         format!("| есть | **{present}** | `check`, `view`, `hash` |"),
         format!("| частично | **{partial}** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |"),
         format!("| нет | **{absent}** | — |"),
-        format!("**есть {f_present}**, **заглушка {f_stub}** (`test --suite`), **нет {f_absent}**"),
+        format!("**есть {f_present}**, **заглушка {f_stub}**, **нет {f_absent}**"),
     ] {
         assert!(
             DOC.contains(&line),
@@ -363,21 +363,38 @@ fn present_flags_reach_their_command() {
     assert_eq!(build.status.code(), Some(0), "build: {build:?}");
 }
 
-/// `test --suite` runs the existing test selector and validates its argument;
-/// it does not claim to implement the semantic §16 suites.
+/// `test --suite` selects explicit semantic assignments, never test positions.
 #[test]
-fn suite_selection_is_positional_not_semantic() {
-    let p = file("suite.lat", PROGRAM);
-    let p = p.to_str().unwrap();
-    for args in [
-        vec!["test", p, "--suite", "all"],
-        vec!["test", p, "--suite", "1"],
-    ] {
-        let o = lat(&args);
-        assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+fn suite_selection_is_semantic_and_validated() {
+    let first = file(
+        "suite-first.lat",
+        &PROGRAM.replace("#[test]", "#[test(suite = 1)]"),
+    );
+    let second = file(
+        "suite-second.lat",
+        &PROGRAM.replace("#[test]", "#[test(suite = 2)]"),
+    );
+    let first = first.to_str().unwrap();
+    let second = second.to_str().unwrap();
+    for path in [first, second] {
+        let all = lat(&["test", path, "--suite", "all"]);
+        assert_eq!(all.status.code(), Some(0), "{all:?}");
+        assert!(String::from_utf8_lossy(&all.stdout).contains("t_add"));
     }
-    for invalid in ["bogus", "0", "33"] {
-        let o = lat(&["test", p, "--suite", invalid]);
+    let one = lat(&["test", first, "--suite", "1"]);
+    assert_eq!(one.status.code(), Some(0), "{one:?}");
+    assert!(String::from_utf8_lossy(&one.stdout).contains("t_add"));
+    let two = lat(&["test", second, "--suite", "2"]);
+    assert_eq!(two.status.code(), Some(0), "{two:?}");
+    assert!(String::from_utf8_lossy(&two.stdout).contains("t_add"));
+    let wrong = lat(&["test", first, "--suite", "2"]);
+    assert_eq!(wrong.status.code(), Some(0), "{wrong:?}");
+    assert!(
+        !String::from_utf8_lossy(&wrong.stdout).contains("ok      t_add"),
+        "a suite-1 test ran in suite 2"
+    );
+    for invalid in ["bogus", "0", "34"] {
+        let o = lat(&["test", first, "--suite", invalid]);
         assert_eq!(o.status.code(), Some(2), "{invalid}: {o:?}");
         assert!(
             String::from_utf8_lossy(&o.stderr).contains("`test --suite`"),

@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod acceptance;
 mod args;
 mod lsp;
 mod mcp;
@@ -399,7 +400,7 @@ fn build_with(
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
         strict_fp: args.value("fp-mode") != Some("fast"),
-        emit_main: matches!(target, BuildTarget::Exe | BuildTarget::FreestandingObj),
+        emit_main: target == BuildTarget::Exe,
     };
     let toolchain = Toolchain::detect();
     match build(&lir, &emit, target, &toolchain, out) {
@@ -594,13 +595,13 @@ fn suite_selection(value: Option<&str>) -> Result<Option<usize>, String> {
         None | Some("all") => Ok(None),
         Some(text) => {
             let suite = text.parse::<usize>().map_err(|_| {
-                usage_error("`test --suite` expects `all` or an integer from 1 to 32")
+                usage_error("`test --suite` expects `all` or an integer from 1 to 33")
             })?;
-            if (1..=32).contains(&suite) {
+            if (1..=33).contains(&suite) {
                 Ok(Some(suite))
             } else {
                 Err(usage_error(
-                    "`test --suite` expects `all` or an integer from 1 to 32",
+                    "`test --suite` expects `all` or an integer from 1 to 33",
                 ))
             }
         }
@@ -672,27 +673,11 @@ fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
 /// Erasure options for an analysed program: the enum names of its type table,
 /// so enum values keep a layout when they cross a region boundary (§11.1).
 fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
-    let mut layout = lattice_lir::LayoutEnv::default();
-    if let Some(x) = &a.expansion {
-        for name in x.types.enums.keys() {
-            layout.add_aggregate(name.clone());
-        }
-        for (name, s) in &x.types.structs {
-            let fields = s.fields.iter().map(|(_, t)| t.clone()).collect();
-            // Keep declarations even without repr(C): fieldwise LIR layout is
-            // required for projections, while repr(C) additionally controls C
-            // ABI assertions. Non-struct aggregates stay opaque-word values.
-            layout.add_struct(
-                name.clone(),
-                if s.repr_c {
-                    lattice_lir::Repr::C
-                } else {
-                    lattice_lir::Repr::None
-                },
-                fields,
-            );
-        }
-    }
+    let layout = a
+        .expansion
+        .as_ref()
+        .map(pipeline::layout_env)
+        .unwrap_or_default();
     let mut opts = EraseOptions::new(layout);
     if let Some(x) = &a.expansion {
         collect_exports(&x.items, &mut Vec::new(), &a.core, &mut opts);
@@ -776,41 +761,166 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
     }
 }
 
+/// The failure shape used by `test --json` (§15.2). Keep the span identical
+/// to `check --json`, but do not add unrelated diagnostic fields to this
+/// smaller suite-result schema.
+fn test_failure_json(d: &Diagnostic, path: &str, src: &str) -> Json {
+    let (line, col) = lattice_tool::json::line_col(src, d.span.start);
+    let (end_line, end_col) = lattice_tool::json::line_col(src, d.span.end);
+    json_object(vec![
+        ("code", Json::Str(d.code.code().to_string())),
+        (
+            "span",
+            json_object(vec![
+                ("file", Json::Str(path.to_string())),
+                ("line", Json::Int(line as i64)),
+                ("col", Json::Int(col as i64)),
+                ("end_line", Json::Int(end_line as i64)),
+                ("end_col", Json::Int(end_col as i64)),
+            ]),
+        ),
+        ("message", Json::Str(d.message.clone())),
+    ])
+}
+
+fn test_suite_json(suite: &str, passed: usize, failed: usize, failures: Vec<Json>) -> Json {
+    json_object(vec![
+        ("suite", Json::Str(suite.to_string())),
+        ("passed", Json::Int(passed as i64)),
+        ("failed", Json::Int(failed as i64)),
+        ("failures", json_array(failures)),
+    ])
+}
+
 fn cmd_test(args: &Args) -> Result<i32, String> {
     let suite = args.value("suite").unwrap_or("all");
     let suite_index = suite_selection(args.value("suite"))?;
+    if args.positional.is_empty() {
+        let numbers = match suite_index {
+            Some(number) => vec![number],
+            None => (1..=33).collect(),
+        };
+        return cmd_test_acceptance(suite, &numbers, args.flag("json"));
+    }
+    cmd_test_source(args, suite, suite_index)
+}
+
+fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32, String> {
+    let results = acceptance::run(numbers).map_err(|error| usage_error(&error))?;
+    let passed = results.iter().filter(|result| result.passed).count();
+    let failed = results.len() - passed;
+    let mut failures = Vec::new();
+    for result in &results {
+        if result.passed {
+            if !json {
+                println!("ok      suite {:02}  {}", result.number, result.area);
+            }
+            continue;
+        }
+        let message = format!(
+            "semantic suite {} ({}) failed\n{}",
+            result.number, result.area, result.output
+        );
+        let diagnostic = Diagnostic::new(ErrorCode::Type, lattice_ast::Span::dummy(), message)
+            .with_subcode("SUITE_FAILED");
+        failures.push(test_failure_json(&diagnostic, "acceptance", ""));
+        if !json {
+            println!("FAILED  suite {:02}  {}", result.number, result.area);
+            eprint!("{}", result.output);
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            test_suite_json(suite, passed, failed, failures).compact()
+        );
+    } else if numbers.len() == 33 {
+        println!("\n{passed}/33 semantic suites passed, {failed} failed");
+    } else {
+        println!("\n{passed} passed, {failed} failed (suite {suite})");
+    }
+    Ok(if failed == 0 { OK } else { REJECTED })
+}
+
+fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Result<i32, String> {
+    let json = args.flag("json");
     let a = load(args)?;
     if a.failed() {
-        return Ok(report(&a, args.flag("json"), args.flag("first")));
+        if json {
+            let failures = a
+                .diagnostics
+                .iter()
+                .map(|d| test_failure_json(d, &a.path, &a.src))
+                .collect();
+            println!(
+                "{}",
+                test_suite_json(suite, 0, a.diagnostics.len(), failures).compact()
+            );
+            return Ok(REJECTED);
+        }
+        return Ok(report(&a, false, args.flag("first")));
     }
     let st = match settings_for(args) {
         Ok(st) => st,
-        Err(d) => return Ok(report_diagnostic(&d, args.flag("json"))),
+        Err(d) => {
+            if json {
+                println!(
+                    "{}",
+                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, "", "")],).compact()
+                );
+                return Ok(REJECTED);
+            }
+            return Ok(report_diagnostic(&d, false));
+        }
     };
     let rs = match settings::resolve_run(&st, args.value("caps"), false) {
         Ok(rs) => rs,
-        Err(d) => return Ok(report_diagnostic(&d, args.flag("json"))),
+        Err(d) => {
+            if json {
+                println!(
+                    "{}",
+                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, "", "")],).compact()
+                );
+                return Ok(REJECTED);
+            }
+            return Ok(report_diagnostic(&d, false));
+        }
     };
-    let names = pipeline::test_names(&a);
-    if names.is_empty() {
-        println!("no #[test] functions in {}", a.path);
+    let cases = pipeline::test_cases(&a);
+    if cases.is_empty() {
+        if json {
+            println!("{}", test_suite_json(suite, 0, 0, Vec::new()).compact());
+        } else {
+            println!("no #[test] functions in {}", a.path);
+        }
         return Ok(OK);
     }
-    let selected: Vec<(usize, String)> = names
+    let selected: Vec<(usize, String)> = cases
         .iter()
         .enumerate()
-        .filter(|(i, _)| match suite_index {
+        .filter(|(_, case)| match suite_index {
             None => true,
-            Some(k) => i % 32 == k - 1,
+            Some(k) => case.suites.contains(&k),
         })
-        .map(|(i, n)| (i, n.clone()))
+        .map(|(i, case)| (i, case.name.clone()))
         .collect();
     let (lir, _erase) = match erase_checked(&a) {
         Ok(value) => value,
-        Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+        Err(d) => {
+            if json {
+                println!(
+                    "{}",
+                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, &a.path, &a.src)],)
+                        .compact()
+                );
+                return Ok(REJECTED);
+            }
+            return Ok(report_one(&a.path, &a.src, &d, false));
+        }
     };
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let mut failures = Vec::new();
     for (_, name) in &selected {
         let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
         match machine.run(name, Vec::new()) {
@@ -822,24 +932,45 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
                 };
                 if verdict {
                     passed += 1;
-                    println!("ok      {name}");
+                    if !json {
+                        println!("ok      {name}");
+                    }
                 } else {
                     failed += 1;
-                    println!("FAILED  {name} (returned a non-`true` value)");
+                    let d = Diagnostic::new(
+                        ErrorCode::Type,
+                        lattice_ast::Span::dummy(),
+                        format!("test `{name}` returned a non-`true` value"),
+                    )
+                    .with_subcode("TEST_RESULT");
+                    failures.push(test_failure_json(&d, &a.path, &a.src));
+                    if !json {
+                        println!("FAILED  {name} (returned a non-`true` value)");
+                    }
                 }
             }
             Err(d) => {
                 failed += 1;
-                println!("FAILED  {name} ({} {})", d.code.code(), d.message);
+                failures.push(test_failure_json(&d, &a.path, &a.src));
+                if !json {
+                    println!("FAILED  {name} ({} {})", d.code.code(), d.message);
+                }
             }
         }
     }
-    println!(
-        "\n{} passed, {} failed, {} not selected (suite {suite})",
-        passed,
-        failed,
-        names.len() - selected.len()
-    );
+    if json {
+        println!(
+            "{}",
+            test_suite_json(suite, passed, failed, failures).compact()
+        );
+    } else {
+        println!(
+            "\n{} passed, {} failed, {} not selected (suite {suite})",
+            passed,
+            failed,
+            cases.len() - selected.len()
+        );
+    }
     Ok(if failed == 0 { OK } else { REJECTED })
 }
 

@@ -4,9 +4,101 @@
 //! types. A bind that returns a buffer gets a trampoline that owns the out-buffer
 //! lifetime, so the C side never sees a LATTICE linear value.
 
-use crate::erase::EraseOptions;
+use crate::erase::{definitely_erased_type, stored_lir_ty, EraseOptions};
+use crate::layout::{Layout, LayoutEnv, Repr};
 use crate::lir::{LirFn, LirTy};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// A field in the C representation of an exported aggregate.
+///
+/// LIR deliberately keeps aggregates as memory objects.  The export table is
+/// the place where the source-level field names and C11 offsets are retained,
+/// so the LLVM backend and the generated header describe the same object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CField {
+    pub name: String,
+    pub offset: u32,
+    pub ty: LirTy,
+}
+
+/// A C11 struct layout needed by an export signature.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CStruct {
+    pub name: String,
+    pub size: u32,
+    pub align: u32,
+    pub fields: Vec<CField>,
+}
+
+impl CStruct {
+    pub fn c_declaration(&self) -> String {
+        let mut out = format!("typedef struct {} {{\n", self.name);
+        for field in &self.fields {
+            out.push_str(&format!("  {} {};\n", field.ty.c_name(), field.name));
+        }
+        out.push_str(&format!("}} {};\n", self.name));
+        out
+    }
+}
+
+fn c_structs(layout: &LayoutEnv) -> BTreeMap<String, CStruct> {
+    let mut out = BTreeMap::new();
+    for (name, (repr, fields)) in &layout.structs {
+        if *repr != Repr::C {
+            continue;
+        }
+        let mut c_fields = Vec::new();
+        let mut offset = 0u32;
+        let mut align = 1u32;
+        let mut valid = true;
+        for (index, field_ty) in fields.iter().enumerate() {
+            let field_name = layout
+                .field_names
+                .get(name)
+                .and_then(|names| names.get(index))
+                .cloned()
+                .unwrap_or_else(|| format!("f{index}"));
+            if definitely_erased_type(field_ty) {
+                continue;
+            }
+            let Some(ty) = stored_lir_ty(field_ty, layout) else {
+                valid = false;
+                break;
+            };
+            let (Some(size), Some(field_align)) = (ty.size(), ty.align()) else {
+                valid = false;
+                break;
+            };
+            offset = Layout::round_up(offset, field_align);
+            c_fields.push(CField {
+                name: field_name.clone(),
+                offset,
+                ty,
+            });
+            offset = match offset.checked_add(size) {
+                Some(value) => value,
+                None => {
+                    valid = false;
+                    break;
+                }
+            };
+            align = align.max(field_align);
+        }
+        if !valid || c_fields.is_empty() {
+            continue;
+        }
+        out.insert(
+            name.clone(),
+            CStruct {
+                name: name.clone(),
+                size: Layout::round_up(offset, align),
+                align,
+                fields: c_fields,
+            },
+        );
+    }
+    out
+}
 
 /// One exported symbol.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,11 +115,16 @@ pub struct ExportEntry {
 
 impl ExportEntry {
     /// The C prototype, e.g. `uint32_t lat_uart_tx_byte(uint8_t tx)`.
-    pub fn prototype(&self) -> String {
-        let ret = match self.rets.len() {
-            0 => "void".to_string(),
-            1 => self.rets[0].c_name(),
-            _ => "lat_status".to_string(),
+    ///
+    /// §7.1 has no multi-value C return ABI. Return `None` for that invalid
+    /// shape instead of inventing a `lat_status` declaration or dropping all
+    /// but the first result. Callers must validate the export table before
+    /// emitting a header.
+    pub fn prototype(&self) -> Option<String> {
+        let ret = match self.rets.as_slice() {
+            [] => "void".to_string(),
+            [ret] => ret.c_name(),
+            _ => return None,
         };
         let params = if self.params.is_empty() {
             "void".to_string()
@@ -39,7 +136,7 @@ impl ExportEntry {
                 .collect::<Vec<_>>()
                 .join(", ")
         };
-        format!("{ret} {}({params})", self.symbol)
+        Some(format!("{ret} {}({params})", self.symbol))
     }
 }
 
@@ -74,6 +171,9 @@ impl Trampoline {
 pub struct ExportTable {
     pub entries: Vec<ExportEntry>,
     pub trampolines: Vec<Trampoline>,
+    /// C layouts referenced by exported parameters and results.  Keeping these
+    /// beside the entries prevents a header from naming an undeclared type.
+    pub structs: BTreeMap<String, CStruct>,
 }
 
 impl ExportTable {
@@ -104,6 +204,7 @@ impl ExportTable {
         ExportTable {
             entries,
             trampolines: Vec::new(),
+            structs: c_structs(&opts.layout),
         }
     }
 
@@ -125,9 +226,25 @@ impl ExportTable {
 
     /// All C symbols declared by the table, for the generated header.
     pub fn header(&self) -> String {
-        let mut s = String::from("/* generated by lat: export table */\n");
+        let mut s = String::from(
+            "/* generated by lat: export table */\n#include <stdint.h>\n#include <stdbool.h>\n\n",
+        );
+        for c in self.structs.values() {
+            s.push_str(&c.c_declaration());
+            s.push('\n');
+        }
         for e in &self.entries {
-            s.push_str(&format!("{};\n", e.prototype()));
+            if let Some(prototype) = e.prototype() {
+                s.push_str(&format!("{prototype};\n"));
+            } else {
+                // Do not emit a fabricated declaration for an invalid export.
+                // `validate_program` rejects the program before this header is
+                // used by the normal build pipeline.
+                s.push_str(&format!(
+                    "/* rejected multi-value export {}; see E5001 */\n",
+                    e.symbol
+                ));
+            }
         }
         for t in &self.trampolines {
             s.push_str(&t.c_source());
@@ -204,7 +321,24 @@ mod tests {
             rets: vec![LirTy::int(32, false)],
             hash: "00".into(),
         };
-        assert_eq!(e.prototype(), "uint32_t lat_f(uint8_t a0)");
+        assert_eq!(e.prototype().as_deref(), Some("uint32_t lat_f(uint8_t a0)"));
+    }
+
+    #[test]
+    fn multi_value_exports_have_no_fabricated_c_prototype() {
+        let e = ExportEntry {
+            name: "pair".into(),
+            symbol: "lat_pair".into(),
+            params: vec![],
+            rets: vec![LirTy::int(64, false), LirTy::int(64, false)],
+            hash: "00".into(),
+        };
+        assert_eq!(e.prototype(), None);
+        let mut table = ExportTable::default();
+        table.entries.push(e);
+        let header = table.header();
+        assert!(!header.contains("lat_status"));
+        assert!(header.contains("rejected multi-value export"));
     }
 
     #[test]

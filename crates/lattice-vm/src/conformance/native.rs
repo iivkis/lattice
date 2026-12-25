@@ -5,6 +5,7 @@
 
 use super::{Case, FpMode};
 use crate::value::Value;
+use lattice_ast::core::ReduceOrder;
 use lattice_ast::Hash;
 use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
 use lattice_llvm::emit::{emit_module, EmitOptions};
@@ -22,6 +23,16 @@ pub(super) enum Op {
     Tern(&'static str, LirTy),
     Un(&'static str, LirTy),
     FloatCmp(&'static str, LirTy),
+    /// A structured scalar reduction over `count` inputs. The native harness
+    /// supplies up to four inputs; both backends lower this one LIR operation
+    /// through the shared ordered plan rather than a runtime primitive. `order`
+    /// is part of the operation because seq and tree are not interchangeable.
+    Reduce {
+        op: &'static str,
+        ty: LirTy,
+        count: usize,
+        order: ReduceOrder,
+    },
     Cast(LirTy, LirTy),
 }
 
@@ -31,20 +42,35 @@ impl Op {
             Op::Bin(_, ty) | Op::FloatCmp(_, ty) => vec![ty.clone(), ty.clone()],
             Op::Tern(_, ty) => vec![ty.clone(), ty.clone(), ty.clone()],
             Op::Un(_, ty) => vec![ty.clone()],
+            Op::Reduce { ty, count, .. } => vec![ty.clone(); *count],
             Op::Cast(from, _) => vec![from.clone()],
         }
     }
 
     fn output(&self) -> LirTy {
         match self {
-            Op::Bin(_, ty) | Op::Tern(_, ty) | Op::Un(_, ty) => ty.clone(),
+            Op::Bin(_, ty) | Op::Tern(_, ty) | Op::Un(_, ty) | Op::Reduce { ty, .. } => ty.clone(),
             Op::FloatCmp(_, _) => LirTy::Bool,
             Op::Cast(_, to) => to.clone(),
         }
     }
 
-    fn instruction(&self) -> LirInstr {
-        match self {
+    fn instructions(&self) -> Vec<LirInstr> {
+        if let Op::Reduce {
+            op,
+            ty,
+            count,
+            order,
+        } = self
+        {
+            return vec![LirInstr::Reduce {
+                op: (*op).into(),
+                args: (0..*count).map(|value| value as u32).collect(),
+                order: *order,
+                ty: ty.clone(),
+            }];
+        }
+        let instruction = match self {
             Op::Bin(op, ty) => LirInstr::Bin {
                 op: (*op).into(),
                 lhs: 0,
@@ -74,7 +100,9 @@ impl Op {
                 to: to.clone(),
                 value: 0,
             },
-        }
+            Op::Reduce { .. } => unreachable!("reductions returned above"),
+        };
+        vec![instruction]
     }
 
     fn function(&self, index: usize) -> LirFn {
@@ -84,6 +112,8 @@ impl Op {
             .enumerate()
             .map(|(i, ty)| (i as u32, ty))
             .collect();
+        // A structured Reduce is one LIR instruction with one result, even
+        // though its lowering contains several binary steps.
         let result = params.len() as u32;
         let mut f = LirFn {
             name: format!("matrix_{index}"),
@@ -96,7 +126,7 @@ impl Op {
                 id: 0,
                 label: "entry".into(),
                 params: Vec::new(),
-                instrs: vec![self.instruction()],
+                instrs: self.instructions(),
                 results: vec![Some(result)],
                 term: LirTerm::Ret(vec![result]),
             }],
@@ -114,6 +144,18 @@ impl Op {
                 format!("{op} {}", ty_label(ty))
             }
             Op::FloatCmp(pred, ty) => format!("fcmp:{pred} {}", ty_label(ty)),
+            Op::Reduce {
+                op,
+                ty,
+                count,
+                order,
+            } => {
+                let order = match order {
+                    ReduceOrder::Seq => "seq",
+                    ReduceOrder::Tree => "tree",
+                };
+                format!("reduce{count} {order} {op} {}", ty_label(ty))
+            }
             Op::Cast(from, to) => format!("{}->{}", ty_label(from), ty_label(to)),
         }
     }
@@ -237,6 +279,7 @@ struct Request {
     a: u64,
     b: u64,
     c: u64,
+    d: u64,
     vm: NativeValue,
 }
 
@@ -248,7 +291,7 @@ pub(super) struct Native {
 
 impl Native {
     pub(super) fn record(&mut self, case: usize, op: Op, a: u64, b: u64, vm: Option<&Value>) {
-        self.record_with_third(case, op, a, b, 0, vm);
+        self.record_with_operands(case, op, [a, b, 0, 0], vm);
     }
 
     pub(super) fn record3(
@@ -260,18 +303,21 @@ impl Native {
         c: u64,
         vm: Option<&Value>,
     ) {
-        self.record_with_third(case, op, a, b, c, vm);
+        self.record_with_operands(case, op, [a, b, c, 0], vm);
     }
 
-    fn record_with_third(
+    pub(super) fn record4(&mut self, case: usize, op: Op, operands: [u64; 4], vm: Option<&Value>) {
+        self.record_with_operands(case, op, operands, vm);
+    }
+
+    fn record_with_operands(
         &mut self,
         case: usize,
         op: Op,
-        a: u64,
-        b: u64,
-        c: u64,
+        operands: [u64; 4],
         vm: Option<&Value>,
     ) {
+        let [a, b, c, d] = operands;
         let index = self.ops.iter().position(|o| o == &op).unwrap_or_else(|| {
             self.ops.push(op.clone());
             self.ops.len() - 1
@@ -282,6 +328,7 @@ impl Native {
             a,
             b,
             c,
+            d,
             vm: vm.map_or(NativeValue::Trap, |v| op.vm_value(v)),
         });
     }
@@ -327,8 +374,8 @@ impl Native {
         for (i, request) in self.requests.iter().enumerate() {
             let _ = writeln!(
                 data,
-                "{i} {} {:016x} {:016x} {:016x}",
-                request.op, request.a, request.b, request.c
+                "{i} {} {:016x} {:016x} {:016x} {:016x}",
+                request.op, request.a, request.b, request.c, request.d
             );
         }
         fs::write(&input, data).map_err(|e| format!("cannot write LLVM matrix input: {e}"))?;
@@ -368,11 +415,12 @@ impl Native {
                 .get(next)
                 .map(|r| {
                     format!(
-                        "case {next} ({}, operands {:016x} {:016x} {:016x})",
+                        "case {next} ({}, operands {:016x} {:016x} {:016x} {:016x})",
                         self.ops[r.op].label(),
                         r.a,
                         r.b,
-                        r.c
+                        r.c,
+                        r.d
                     )
                 })
                 .unwrap_or_else(|| format!("after {} cases", self.requests.len()));
@@ -446,7 +494,7 @@ impl Native {
                 c_type(&op.output())
             );
         }
-        out.push_str("\nint main(void) {\n  setvbuf(stdout, NULL, _IONBF, 0);\n  size_t index, op; uint64_t x, y, z;\n  while (1) {\n    int n = scanf(\"%zu %zu %\" SCNx64 \" %\" SCNx64 \" %\" SCNx64, &index, &op, &x, &y, &z);\n    if (n == EOF) break;\n    if (n != 5) return 2;\n    uint64_t out = 0; int trap = 0;\n    switch (op) {\n");
+        out.push_str("\nint main(void) {\n  setvbuf(stdout, NULL, _IONBF, 0);\n  size_t index, op; uint64_t x, y, z, w;\n  while (1) {\n    int n = scanf(\"%zu %zu %\" SCNx64 \" %\" SCNx64 \" %\" SCNx64 \" %\" SCNx64, &index, &op, &x, &y, &z, &w);\n    if (n == EOF) break;\n    if (n != 6) return 2;\n    uint64_t out = 0; int trap = 0;\n    switch (op) {\n");
         for (index, op) in self.ops.iter().enumerate() {
             let _ = writeln!(out, "      case {index}: {{");
             if let Some(guard) = op.guard() {
@@ -470,7 +518,9 @@ impl Op {
                 let raw = match i {
                     0 => "x",
                     1 => "y",
-                    _ => "z",
+                    2 => "z",
+                    3 => "w",
+                    _ => unreachable!("matrix native ABI supports at most four inputs"),
                 };
                 match ty {
                     LirTy::Float { bits: 32 } => format!("f32((uint32_t){raw})"),

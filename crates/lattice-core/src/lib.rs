@@ -9,16 +9,17 @@ pub mod cert_check;
 pub mod cost;
 pub mod linear_ifc;
 pub mod nbe;
+pub mod reduce;
 pub mod term;
 
 pub use cert_check::{
     check_arr, check_capture, check_const, check_effect, check_ffi_boundary, check_predicate,
     check_proof, check_strand, check_visibility, derive_predicate, verify_bundle, ArrCert,
-    ArrModel, ArrRule, BitCert, BitFact, BitRule, BundleError, BundleItem, Capture, CaptureCert,
-    CaptureMode, CertError, CongCert, CongStep, ConstCert, EffectCert, Farkas, FfiBoundaryCert,
-    FfiSlot, FfiSlotKind, LemmaFact, LemmaTable, LiaTree, PredicateCert, ProofCert,
-    ProofCertBundle, SepCert, SetCert, SetFact, SetRule, StrandCert, TypeDefEnv, VisKind,
-    VisibilityCert,
+    ArrModel, ArrRule, AxiomApp, BitCert, BitFact, BitRule, BundleError, BundleItem, Capture,
+    CaptureCert, CaptureMode, CertError, CongCert, CongStep, ConstCert, EffectCert, Farkas,
+    FfiBoundaryCert, FfiSlot, FfiSlotKind, LemmaFact, LemmaTable, LiaTree, PredicateCert,
+    ProofCert, ProofCertBundle, SepCert, SetCert, SetFact, SetRule, StrandCert, TypeDefEnv,
+    VisKind, VisibilityCert,
 };
 pub use cost::{body_runs, iter_count, Cost, CostCert, IterFact, Monomial, Poly, Progress};
 pub use linear_ifc::{
@@ -26,4 +27,5 @@ pub use linear_ifc::{
     Residual,
 };
 pub use nbe::{round_up, Fuel, Ghost, NbeEnv, NbeError, Shape, Value};
-pub use term::{Constraint, Fraction, Goal, Interval, LinExpr, RLinExpr, VarRange};
+pub use reduce::{reduction_plan, ReduceStep};
+pub use term::{Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, RLinExpr, VarRange};

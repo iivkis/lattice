@@ -8,7 +8,6 @@
 
 use crate::layout::{Layout, LayoutEnv};
 use crate::lir::{LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
-use crate::promote::{plan_frame, PromotePlan};
 use lattice_ast::core::{
     ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, FnKind, LitVal, Op, PrimTy,
     RegionId, Terminator,
@@ -92,6 +91,50 @@ pub fn is_erased_type(ty: &Type) -> bool {
             )
         }
         TypeKind::Own(inner) => is_erased_type(inner),
+        _ => false,
+    }
+}
+
+/// A type known to have no runtime representation in a value position.
+///
+/// This is deliberately narrower than `stored_lir_ty(...) == None`: unknown
+/// runtime pseudo-types such as `variant` use the historical opaque fallback
+/// and must not be erased merely because their layout is unavailable. `Fin`
+/// and `Nat` are different from tokens here: a stored or returned occurrence
+/// has the §4.1 `u64` representation, even though their type-only occurrences
+/// are erased by `is_erased_type`.
+pub(crate) fn definitely_erased_type(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Unit | TypeKind::Never => true,
+        TypeKind::Path { path, args } => {
+            let Some(name) = path.segments.last().map(|id| id.name.as_str()) else {
+                return false;
+            };
+            if matches!(name, "Fin" | "Nat") {
+                return false;
+            }
+            if matches!(
+                name,
+                "Cap"
+                    | "LockLevel"
+                    | "Region"
+                    | "CellTicket"
+                    | "Escrow"
+                    | "Mmio"
+                    | "Prop"
+                    | "Proof"
+            ) {
+                return true;
+            }
+            if name == "Secret" {
+                return args.iter().any(|arg| match arg {
+                    lattice_ast::surface::TypeArg::Type(inner) => definitely_erased_type(inner),
+                    _ => false,
+                });
+            }
+            false
+        }
+        TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => definitely_erased_type(inner),
         _ => false,
     }
 }
@@ -245,9 +288,7 @@ fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
         for (i, field) in fields.iter().enumerate() {
             // Zero-sized tokens do not occupy a field in the erased aggregate.
             // Fin/Nat are different: a stored occurrence is a u64 value.
-            if is_erased_type(field)
-                && !matches!(head_name_for_erase(field).as_str(), "Fin" | "Nat")
-            {
+            if definitely_erased_type(field) {
                 continue;
             }
             let ft = stored_lir_ty(field, env)?;
@@ -279,22 +320,6 @@ fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
         });
     }
     None
-}
-
-fn head_name_for_erase(ty: &Type) -> String {
-    match &ty.kind {
-        TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => head_name_for_erase(inner),
-        TypeKind::Path { path, .. } => path
-            .segments
-            .last()
-            .map(|i| i.name.clone())
-            .unwrap_or_default(),
-        TypeKind::Tuple(_) => "(tuple)".into(),
-        TypeKind::Slice(_) => "[T]".into(),
-        TypeKind::Unit => "()".into(),
-        TypeKind::Never => "!".into(),
-        _ => "?".into(),
-    }
 }
 
 /// The LIR type of a Core type, or `None` when it is erased.
@@ -331,15 +356,7 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 other => return struct_lir_ty(other, ty, env),
             })
         }
-        TypeKind::Borrow { mutable, inner, .. } => {
-            // `&Cap[c]` is a reference to something that does not exist at run
-            // time, so the reference disappears with its pointee.
-            let to = stored_lir_ty(inner, env)?;
-            Some(LirTy::Ptr {
-                to: Box::new(to),
-                mutable: *mutable,
-            })
-        }
+        TypeKind::Borrow { mutable, inner, .. } => borrow_lir_ty(inner, *mutable, env),
         TypeKind::Slice(_) => Some(LirTy::Ptr {
             to: Box::new(LirTy::int(8, false)),
             mutable: false,
@@ -347,7 +364,7 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
         TypeKind::Tuple(ts) => {
             let mut layouts = Vec::new();
             for (i, t) in ts.iter().enumerate() {
-                if is_erased_type(t) && !matches!(head_name_for_erase(t).as_str(), "Fin" | "Nat") {
+                if definitely_erased_type(t) {
                     continue;
                 }
                 let lt = stored_lir_ty(t, env)?;
@@ -367,6 +384,21 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
 
 /// Type of a value in a runtime position. Unlike a type-only `Fin`/`Nat`, a
 /// stored field, returned value, or runtime argument has a `u64` representation.
+/// Scalar borrow modes currently reuse their operand in Surface lowering.
+/// Keep the LIR type consistent with that representation instead of labelling
+/// an integer SSA value as `ptr`. Aggregates retain the existing pointer
+/// representation; this is not a general runtime-reference implementation.
+fn borrow_lir_ty(inner: &Type, mutable: bool, env: &LayoutEnv) -> Option<LirTy> {
+    let to = stored_lir_ty(inner, env)?;
+    match to {
+        LirTy::Int { .. } | LirTy::Float { .. } | LirTy::Bool => Some(to),
+        _ => Some(LirTy::Ptr {
+            to: Box::new(to),
+            mutable,
+        }),
+    }
+}
+
 pub fn stored_lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     if matches!(&ty.kind, TypeKind::Path { path, .. }
         if matches!(path.segments.last().map(|i| i.name.as_str()), Some("Fin" | "Nat")))
@@ -375,13 +407,7 @@ pub fn stored_lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     }
     match &ty.kind {
         TypeKind::Own(inner) => stored_lir_ty(inner, env),
-        TypeKind::Borrow { mutable, inner, .. } => {
-            let to = stored_lir_ty(inner, env)?;
-            Some(LirTy::Ptr {
-                to: Box::new(to),
-                mutable: *mutable,
-            })
-        }
+        TypeKind::Borrow { mutable, inner, .. } => borrow_lir_ty(inner, *mutable, env),
         TypeKind::Path { .. } => lir_ty(ty, env),
         TypeKind::Tuple(_) => lir_ty(ty, env),
         _ => lir_ty(ty, env),
@@ -408,12 +434,51 @@ pub fn is_secret(ty: &Type) -> bool {
 /// Types attached to Core values by lowering. Parameters and region parameters
 /// carry their declarations; instruction results carry the metadata added at
 /// the corresponding lowering site.
+/// Parameter value ids in declaration order, using ghost notes when present
+/// and the same used-minus-defined positional convention as `remap_params` for
+/// hand-built Core. Keeping this in one place lets type-directed lowering (including
+/// scalar reductions) work without requiring ghost notes in test Core programs.
+fn parameter_candidates(core: &CoreFn) -> Vec<ValueId> {
+    if let Some(ids) = ghost_param_ids(core) {
+        return ids;
+    }
+    let mut defined = BTreeSet::new();
+    let mut used = BTreeSet::new();
+    for r in &core.regions {
+        for (v, _) in &r.params {
+            defined.insert(*v);
+        }
+        for ins in &r.instrs {
+            if let Some(v) = ins.result {
+                defined.insert(v);
+            }
+            used.extend(ins.operands.iter().copied());
+        }
+        match &r.term {
+            Terminator::Br {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                used.insert(*cond);
+                used.extend(then_args.iter().copied());
+                used.extend(else_args.iter().copied());
+            }
+            Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
+            Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+                used.extend(vs.iter().copied());
+            }
+            _ => {}
+        }
+    }
+    used.difference(&defined).copied().collect()
+}
+
 fn core_value_types(core: &CoreFn) -> BTreeMap<ValueId, Type> {
     let mut out = BTreeMap::new();
-    if let Some(ids) = ghost_param_ids(core) {
-        for (id, p) in ids.into_iter().zip(&core.params) {
-            out.insert(id, p.ty.clone());
-        }
+    for (id, p) in parameter_candidates(core).into_iter().zip(&core.params) {
+        out.insert(id, p.ty.clone());
     }
     for r in &core.regions {
         for (v, ty) in &r.params {
@@ -440,6 +505,54 @@ fn strip_value_mode(ty: &Type) -> &Type {
     }
 }
 
+/// Collection element for the scalar reduction lowering. Aggregate/tensor
+/// operands deliberately do not get a fabricated scalar type: they remain on
+/// the explicit runtime fallback until their representation is lowered.
+fn collection_element(ty: &Type) -> Option<&Type> {
+    match &ty.strip_mode().kind {
+        TypeKind::Slice(inner) => Some(inner),
+        TypeKind::Path { path, args } => {
+            if !matches!(
+                path.segments.last().map(|id| id.name.as_str()),
+                Some("Arr" | "Vec")
+            ) {
+                return None;
+            }
+            args.iter().find_map(|arg| match arg {
+                lattice_ast::surface::TypeArg::Type(ty) => Some(ty),
+                _ => None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Type of a structured scalar reduction. `None` means that erasure must keep
+/// the old explicit runtime fallback rather than inventing an operand type.
+fn reduction_ty(
+    ins: &CoreInstr,
+    value_types: &BTreeMap<ValueId, Type>,
+    opts: &EraseOptions,
+) -> Option<LirTy> {
+    let operands = ins
+        .operands
+        .iter()
+        .map(|value| value_types.get(value))
+        .collect::<Option<Vec<_>>>()?;
+    if operands.iter().any(|ty| collection_element(ty).is_some()) {
+        return None;
+    }
+    let candidate = ins
+        .result_ty
+        .as_ref()
+        .or_else(|| operands.first().copied())?;
+    let ty = stored_lir_ty(candidate, &opts.layout)?;
+    match ty {
+        LirTy::Int { .. } | LirTy::Float { .. } => Some(ty),
+        _ => None,
+    }
+}
+
 fn aggregate_fields<'a>(ty: &'a Type, env: &'a LayoutEnv) -> Option<Vec<Type>> {
     match &strip_value_mode(ty).kind {
         TypeKind::Tuple(fields) => Some(fields.clone()),
@@ -452,18 +565,21 @@ fn aggregate_fields<'a>(ty: &'a Type, env: &'a LayoutEnv) -> Option<Vec<Type>> {
 }
 
 /// Resolve a field projection against the declared aggregate, including its
-/// byte offset. `index` is the source declaration index; erased zero-sized
-/// fields do not consume an offset.
+/// byte offset and its index in the erased aggregate. `index` is the source
+/// declaration index; erased zero-sized fields consume neither an offset nor a
+/// VM aggregate slot. The third result is therefore the compacted LIR/VM index,
+/// which can differ from the source index after a unit or capability field.
 fn field_projection(
     base_ty: &Type,
     index: u32,
     result_ty: Option<&Type>,
     env: &LayoutEnv,
-) -> Option<(LirTy, u32)> {
+) -> Option<(LirTy, u32, u32)> {
     let fields = aggregate_fields(base_ty, env)?;
     let mut offset = 0u32;
+    let mut retained_index = 0u32;
     for (i, field) in fields.iter().enumerate() {
-        if is_erased_type(field) && !matches!(head_name_for_erase(field).as_str(), "Fin" | "Nat") {
+        if definitely_erased_type(field) {
             continue;
         }
         let field_lir = stored_lir_ty(field, env)?;
@@ -473,9 +589,10 @@ fn field_projection(
             let result = result_ty
                 .and_then(|t| stored_lir_ty(t, env))
                 .unwrap_or(field_lir);
-            return Some((result, offset));
+            return Some((result, offset, retained_index));
         }
         offset = offset.checked_add(layout.size)?;
+        retained_index = retained_index.checked_add(1)?;
     }
     None
 }
@@ -504,7 +621,8 @@ fn constructor_parts(
         let Some(value) = ctx.value(*operand) else {
             continue;
         };
-        let Some((field_lir, offset)) = field_projection(result_ty, i as u32, Some(field_ty), env)
+        let Some((field_lir, offset, _)) =
+            field_projection(result_ty, i as u32, Some(field_ty), env)
         else {
             continue;
         };
@@ -562,10 +680,13 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     let mut params = Vec::new();
     remap_params(core, opts, &mut ctx, &mut params);
 
+    // A return is a runtime occurrence, just like a stored field or a call
+    // result. In particular, a returned `Fin`/`Nat` has its u64 representation;
+    // a capability or unit still has no representation at all.
     let rets: Vec<LirTy> = core
         .rets
         .iter()
-        .filter_map(|t| lir_ty(t, &opts.layout))
+        .filter_map(|t| stored_lir_ty(t, &opts.layout))
         .collect();
 
     let value_types = core_value_types(core);
@@ -663,6 +784,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         calls,
     };
     f.compute_hash();
+    ctx.promoted += crate::promote::promote(&mut f, &|ty| ty.size().unwrap_or(8));
     report.functions += 1;
     report.dropped_ghost_ops += ctx.dropped_ghost;
     report.dropped_token_params += ctx.dropped_tokens;
@@ -860,7 +982,15 @@ fn translate(
     // A value defined by a literal alone is a `Const`: the literal keeps its type
     // through erasure, and the VM needs it (§11.1).
     if let (Some(_), None, Some(l)) = (ins.result, ins.operands.first(), ins.lits.first()) {
-        let lir = LirInstr::Const(l.clone(), lit_ty(l));
+        // `lit_ty` is only the fallback for Core without result metadata.  A
+        // declared `u8`/`f32` literal must not become an `i64`/`f64` value just
+        // because its spelling is unsuffixed.
+        let ty = ins
+            .result_ty
+            .as_ref()
+            .and_then(|ty| stored_lir_ty(ty, &opts.layout))
+            .unwrap_or_else(|| lit_ty(l));
+        let lir = LirInstr::Const(l.clone(), ty);
         let result = out_val(ctx, ins);
         return Some((lir, result));
     }
@@ -1113,17 +1243,18 @@ fn translate(
                     size: l.size,
                     align: l.align,
                 })
-                .unwrap_or(LirTy::Int {
-                    bits: 64,
-                    signed: false,
-                });
-            let plan = PromotePlan {
-                elem_size: elem.size().unwrap_or(8),
-                count: *count,
-            };
-            let chosen = plan_frame(&plan);
-            ctx.promoted += usize::from(chosen == crate::promote::FramePlan::Stack);
-            (chosen.instr(elem), true)
+                .unwrap_or_else(|| elem_lir_ty(ty));
+            // Keep the allocation on the heap until the whole LIR function is
+            // available. `promote` then applies the §11.1 non-escaping rule to
+            // actual SSA uses; choosing `alloca` here could not see a later
+            // return or call and could return dangling stack storage.
+            (
+                LirInstr::Alloc {
+                    ty: elem,
+                    count: *count,
+                },
+                true,
+            )
         }
         Free => (LirInstr::Free(a(ctx, 0)?), false),
         Len => (LirInstr::Len(a(ctx, 0)?), true),
@@ -1243,21 +1374,33 @@ fn translate(
                 .result_ty
                 .as_ref()
                 .or_else(|| ins.result.and_then(|v| value_types.get(&v)));
-            let projected =
-                base_ty.and_then(|base| field_projection(base, *index, declared, &opts.layout));
-            let (result_ty, offset) = projected.unwrap_or_else(|| {
-                let fallback = declared
+            // A projection of an erased field is erased too. Emitting a
+            // fallback scalar here would manufacture a value that the
+            // constructor deliberately omitted (notably Cap and unit fields).
+            let source_field_ty = base_ty.and_then(|base| {
+                aggregate_fields(base, &opts.layout)
+                    .and_then(|fields| fields.get(*index as usize).cloned())
+            });
+            let effective_declared = declared.or(source_field_ty.as_ref());
+            if effective_declared.is_some_and(definitely_erased_type) {
+                drop_value(ctx, ins);
+                return None;
+            }
+            let projected = base_ty
+                .and_then(|base| field_projection(base, *index, effective_declared, &opts.layout));
+            let (result_ty, offset, retained_index) = projected.unwrap_or_else(|| {
+                let fallback = effective_declared
                     .and_then(|t| stored_lir_ty(t, &opts.layout))
                     .unwrap_or_else(|| elem_lir_ty(ty));
                 let offset = index
                     .checked_mul(fallback.size().unwrap_or(1).max(1))
                     .unwrap_or(0);
-                (fallback, offset)
+                (fallback, offset, *index)
             });
             (
                 LirInstr::Field {
                     base: a(ctx, 0)?,
-                    index: *index,
+                    index: retained_index,
                     ty: result_ty,
                     offset,
                 },
@@ -1361,11 +1504,7 @@ fn translate(
                 let Some(lir_ty) = lir_ty else {
                     // A genuinely erased formal has no operand in LIR. Anything
                     // else is a missing Φ entry, not permission to invent a value.
-                    let erased = formal_ty.map(is_erased_type).unwrap_or(false)
-                        && !matches!(
-                            formal_ty.map(head_name_for_erase).as_deref(),
-                            Some("Fin" | "Nat")
-                        );
+                    let erased = formal_ty.map(definitely_erased_type).unwrap_or(false);
                     if erased {
                         continue;
                     }
@@ -1374,16 +1513,13 @@ fn translate(
                 if let Some(value) = ctx.value(*operand) {
                     args.push((value, lir_ty));
                 } else {
-                    let erased = formal_ty.map(is_erased_type).unwrap_or(false)
-                        && !matches!(
-                            formal_ty.map(head_name_for_erase).as_deref(),
-                            Some("Fin" | "Nat")
-                        );
+                    let erased = formal_ty.map(definitely_erased_type).unwrap_or(false);
                     if !erased {
                         return None;
                     }
                 }
             }
+            let aggregate = returns.len() > 1;
             let rets = returns
                 .iter()
                 .filter_map(|t| stored_lir_ty(t, &opts.layout))
@@ -1393,6 +1529,7 @@ fn translate(
                     target: sym,
                     args,
                     rets,
+                    aggregate,
                 },
                 ins.result.is_some(),
             )
@@ -1437,6 +1574,36 @@ fn translate(
                 true,
             )
         }
+        Reduce { op, order } => {
+            let args = ins
+                .operands
+                .iter()
+                .map(|value| ctx.value(*value))
+                .collect::<Option<Vec<_>>>();
+            if let (Some(args), Some(ty)) = (args, reduction_ty(ins, value_types, opts)) {
+                (
+                    LirInstr::Reduce {
+                        op: op.clone(),
+                        args,
+                        order: *order,
+                        ty,
+                    },
+                    true,
+                )
+            } else {
+                // Aggregate/tensor representations are not scalar LIR values.
+                // Retain the existing explicit runtime fallback; it is not a
+                // tensor implementation and must not be mistaken for one.
+                ctx.runtime += 1;
+                (
+                    LirInstr::Runtime {
+                        primitive: op_primitive(&ins.op),
+                        args: ctx.values(&ins.operands),
+                    },
+                    true,
+                )
+            }
+        }
         FoldBegin { decay, state_slots } => (
             LirInstr::FoldBegin {
                 decay: *decay,
@@ -1455,7 +1622,71 @@ fn translate(
             drop_value(ctx, ins);
             return None;
         }
-        ParJoin { lanes } => (LirInstr::ParJoin { lanes: *lanes }, false),
+        ParJoin { lanes } => {
+            if ins.result.is_none() {
+                // A void join is only a scheduling marker. Source lowering uses
+                // a valued join, so ordinary programs never execute this stub.
+                (LirInstr::ParJoin { lanes: *lanes }, false)
+            } else if *lanes == 1 {
+                // §4.6.5: one lane yields its binding, not a one-element tuple.
+                // An erased unit/proof lane has no operand; its result is erased
+                // with it rather than being replaced by a fabricated value.
+                let operand = a(ctx, 0);
+                let result_ty = ins
+                    .result_ty
+                    .clone()
+                    .or_else(|| ins.result.and_then(|v| value_types.get(&v)).cloned())
+                    .and_then(|ty| stored_lir_ty(&ty, &opts.layout));
+                let has_result = operand.is_some();
+                (
+                    LirInstr::ValuedParJoin {
+                        lanes: *lanes,
+                        args: operand.into_iter().collect(),
+                        ty: result_ty,
+                        fields: Vec::new(),
+                    },
+                    has_result,
+                )
+            } else {
+                // A valued multi-lane join is exactly the tuple constructor's
+                // representation. Reuse its layout/field metadata so VM `Agg`
+                // values and LLVM memory objects agree.
+                let tuple_ty = ins
+                    .result_ty
+                    .clone()
+                    .or_else(|| ins.result.and_then(|v| value_types.get(&v)).cloned())
+                    .unwrap_or_else(|| {
+                        Type::new(
+                            TypeKind::Tuple(
+                                ins.operands
+                                    .iter()
+                                    .map(|v| {
+                                        value_types.get(v).cloned().unwrap_or_else(|| {
+                                            Type::unit(lattice_ast::Span::dummy())
+                                        })
+                                    })
+                                    .collect(),
+                            ),
+                            lattice_ast::Span::dummy(),
+                        )
+                    });
+                let result_ty = stored_lir_ty(&tuple_ty, &opts.layout).unwrap_or(LirTy::Struct {
+                    name: "tuple".into(),
+                    size: 8,
+                    align: 8,
+                });
+                let (args, fields) = constructor_parts(ins, Some(&tuple_ty), ctx, &opts.layout);
+                (
+                    LirInstr::ValuedParJoin {
+                        lanes: *lanes,
+                        args,
+                        ty: Some(result_ty),
+                        fields,
+                    },
+                    true,
+                )
+            }
+        }
         other => {
             // Everything else (tensors, vector lanes, gradients) is a runtime
             // primitive: the VM and the LLVM backend implement the same set.
@@ -1573,7 +1804,23 @@ fn translate_term(
             target: *target,
             args: args_to(*target, args),
         },
-        Terminator::Ret(vs) => LirTerm::Ret(ctx.values(vs)),
+        Terminator::Ret(vs) => {
+            // Core returns are positional. Filter both sides by the declared
+            // return types: an erased field must not leave a hole or shift a
+            // later scalar into the wrong C/LIR return slot. If the lists have
+            // different lengths, retain the values so validation reports the
+            // malformed lowering instead of silently repairing it.
+            let values = if core.rets.len() == vs.len() {
+                vs.iter()
+                    .zip(&core.rets)
+                    .filter(|(_, ty)| stored_lir_ty(ty, &opts.layout).is_some())
+                    .filter_map(|(v, _)| ctx.value(*v))
+                    .collect()
+            } else {
+                ctx.values(vs)
+            };
+            LirTerm::Ret(values)
+        }
         Terminator::Unreachable => LirTerm::Unreachable,
         Terminator::Suspend(target) => LirTerm::Jmp {
             target: *target,
@@ -1692,6 +1939,62 @@ fn check_lir_values(
 /// targets are checked as well: a missing SSA definition is an erasure error,
 /// not an invitation for the VM or LLVM backend to substitute zero.
 pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
+    // §7.1: never let an invalid export reach a C header or backend as a
+    // multi-value ABI. This is also a defense for library clients that call
+    // `erase_program` directly instead of the CLI pipeline.
+    for export in &program.exports.entries {
+        if export.rets.len() > 1 {
+            return Err(
+                Diagnostic::new(
+                    ErrorCode::RawEscape,
+                    Span::dummy(),
+                    format!(
+                        "multi-value export `{}` has {} returns; §7.1 permits at most one. Wrap the results in a `#[repr(\"C\")]` struct",
+                        export.name,
+                        export.rets.len()
+                    ),
+                )
+                .with_subcode("RAW_ESCAPE"),
+            );
+        }
+        for ty in export.params.iter().chain(export.rets.iter()) {
+            if let LirTy::Struct { name, size, align } = ty {
+                let Some(c) = program.exports.structs.get(name) else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::NotPodCabi,
+                        Span::dummy(),
+                        format!(
+                            "export `{}` uses aggregate `{name}`, which is not a non-empty #[repr(\"C\")] C ABI struct",
+                            export.name
+                        ),
+                    )
+                    .with_subcode("NOT_CABI"));
+                };
+                if *size == 0 || c.size == 0 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::NotPodCabi,
+                        Span::dummy(),
+                        format!(
+                            "export `{}` has a zero-sized C aggregate `{name}`",
+                            export.name
+                        ),
+                    )
+                    .with_subcode("NOT_CABI"));
+                }
+                if *size != c.size || *align != c.align {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Erasure,
+                        Span::dummy(),
+                        format!(
+                            "export `{}` has inconsistent layout for C aggregate `{name}`",
+                            export.name
+                        ),
+                    )
+                    .with_subcode("LAYOUT_MISMATCH"));
+                }
+            }
+        }
+    }
     for f in &program.functions {
         let poll = f.is_poll;
         let mut defined = BTreeSet::new();
@@ -1789,7 +2092,7 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                     } => {
                         check_lir_values(defined, &f.name, r.id, [*ptr, *index, *value], &site)?;
                     }
-                    LirInstr::Construct { args, .. } => {
+                    LirInstr::Construct { args, .. } | LirInstr::ValuedParJoin { args, .. } => {
                         check_lir_values(defined, &f.name, r.id, args.iter().copied(), &site)?;
                     }
                     LirInstr::Field { base, .. } => {
@@ -1804,7 +2107,7 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                             &site,
                         )?;
                     }
-                    LirInstr::Runtime { args, .. } => {
+                    LirInstr::Reduce { args, .. } | LirInstr::Runtime { args, .. } => {
                         check_lir_values(defined, &f.name, r.id, args.iter().copied(), &site)?;
                     }
                 }
@@ -1935,6 +2238,43 @@ mod tests {
     }
 
     #[test]
+    fn scalar_reduce_is_structured_not_a_runtime_primitive() {
+        let mut f = add_fn();
+        f.params = vec![param("a", "f64"), param("b", "f64")];
+        f.rets = vec![crate::test_type("f64")];
+        f.regions[0].instrs = vec![CoreInstr {
+            result: Some(2),
+            op: Op::Reduce {
+                op: "fsub".into(),
+                order: lattice_ast::core::ReduceOrder::Tree,
+            },
+            operands: vec![0, 1],
+            lits: Vec::new(),
+            cert: None,
+            result_ty: Some(crate::test_type("f64")),
+            signature: None,
+        }];
+        f.regions[0].term = Terminator::Ret(vec![2]);
+        let mut report = EraseReport::default();
+        let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
+        assert_eq!(report.runtime_primitives, 0);
+        match &lir.regions[0].instrs[0] {
+            LirInstr::Reduce {
+                op,
+                args,
+                order,
+                ty,
+            } => {
+                assert_eq!(op, "fsub");
+                assert_eq!(args, &vec![0, 1]);
+                assert_eq!(*order, lattice_ast::core::ReduceOrder::Tree);
+                assert_eq!(ty, &LirTy::Float { bits: 64 });
+            }
+            other => panic!("expected structured reduce, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn ghost_assert_and_capcheck_disappear() {
         let mut report = EraseReport::default();
         let lir = erase_fn(&add_fn(), &EraseOptions::default(), &mut report);
@@ -2015,6 +2355,28 @@ mod tests {
         for t in ["u32", "&u8", "(u8, u8)"] {
             assert!(!is_erased_type(&crate::test_type(t)), "{t} must survive");
         }
+    }
+
+    #[test]
+    fn value_position_erasure_keeps_runtime_indices_and_unknown_fallbacks() {
+        let env = LayoutEnv::default();
+        for t in ["Cap[x]", "()", "&Cap[x]", "Secret[Cap[x]]"] {
+            assert!(
+                definitely_erased_type(&crate::test_type(t)),
+                "{t} must be absent in a value position"
+            );
+        }
+        for t in ["Fin[8]", "Nat", "&Fin[8]", "variant"] {
+            assert!(
+                !definitely_erased_type(&crate::test_type(t)),
+                "{t} must not be treated as an unknown erased value"
+            );
+        }
+        assert_eq!(
+            stored_lir_ty(&crate::test_type("Fin[8]"), &env),
+            Some(LirTy::u64())
+        );
+        assert!(stored_lir_ty(&crate::test_type("variant"), &env).is_none());
     }
 
     #[test]

@@ -10,16 +10,17 @@
 //! none is available the matrix reports the native side as `skipped` and does
 //! not claim it. The VM side is always checked.
 
-use crate::machine::{bin_op, cast_op, tern_op, un_op};
+use crate::machine::{bin_op, cast_op, reduce_trace, tern_op, un_op, Trap};
 use crate::value::Value;
+use lattice_ast::core::ReduceOrder;
 use lattice_lir::lir::LirTy;
 use lattice_llvm::toolchain::Toolchain;
 
 mod native;
 use native::{float_bits, Native, Op};
 
-/// The two §15.2 FP modes. `Strict` is the CONFORMANCE gate; `Fast` samples
-/// the γ bounds only.
+/// The two §15.2 FP modes. `Strict` is the CONFORMANCE gate; `Fast` additionally
+/// samples the per-operation and reduction γ bounds from §11.3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FpMode {
     Strict,
@@ -62,8 +63,8 @@ pub struct Report {
     pub native_checked: usize,
     /// The LLVM side of `VM ≡ LLVM` was not run (no clang on this host).
     pub native_skipped: Option<String>,
-    /// `fast` mode: the γ-bound sampling of §11.3 is not implemented, so the
-    /// fast run records that it did not check the bounds.
+    /// `fast` mode: reduction γ-bound sampling could not be represented. An
+    /// empty sample set is never treated as a successful check.
     pub gamma_skipped: Option<String>,
 }
 
@@ -167,6 +168,179 @@ fn same_float(a: f64, b: f64) -> bool {
         return a.is_nan() && b.is_nan();
     }
     a.to_bits() == b.to_bits()
+}
+
+/// An exact binary rational used only by the gamma reference. `num * 2^exp`
+/// avoids asking an f64 to represent the exact sum/product of its own inputs.
+/// The sampled operands are deliberately small enough for checked i128
+/// arithmetic; unsupported samples are rejected rather than approximated.
+#[derive(Clone, Copy, Debug)]
+struct BinaryRational {
+    num: i128,
+    exp: i32,
+}
+
+impl BinaryRational {
+    fn zero() -> Self {
+        Self { num: 0, exp: 0 }
+    }
+
+    fn from_int(value: i128) -> Self {
+        let mut out = Self { num: value, exp: 0 };
+        out.normalize();
+        out
+    }
+
+    fn from_f64(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        let bits = value.to_bits();
+        let negative = bits >> 63 != 0;
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & 0x000f_ffff_ffff_ffff;
+        let (mantissa, exp) = if exponent == 0 {
+            (fraction, -1074)
+        } else {
+            (fraction | (1u64 << 52), exponent - 1023 - 52)
+        };
+        if mantissa == 0 {
+            return Some(Self::zero());
+        }
+        let mut out = Self {
+            num: (mantissa as i128) * if negative { -1 } else { 1 },
+            exp,
+        };
+        out.normalize();
+        Some(out)
+    }
+
+    fn normalize(&mut self) {
+        while self.num != 0 && self.num % 2 == 0 {
+            self.num /= 2;
+            self.exp += 1;
+        }
+        if self.num == 0 {
+            self.exp = 0;
+        }
+    }
+
+    fn add(self, other: Self) -> Option<Self> {
+        if self.num == 0 {
+            return Some(other);
+        }
+        if other.num == 0 {
+            return Some(self);
+        }
+        let exp = self.exp.min(other.exp);
+        let a_shift = self.exp - exp;
+        let b_shift = other.exp - exp;
+        // Keeping the shifts bounded makes the reference conservative: an
+        // unsupported sample is not silently rounded into a passing case.
+        if a_shift > 120 || b_shift > 120 {
+            return None;
+        }
+        let a = self.num.checked_mul(1i128.checked_shl(a_shift as u32)?)?;
+        let b = other.num.checked_mul(1i128.checked_shl(b_shift as u32)?)?;
+        let mut out = Self {
+            num: a.checked_add(b)?,
+            exp,
+        };
+        out.normalize();
+        Some(out)
+    }
+
+    fn sub(self, other: Self) -> Option<Self> {
+        self.add(Self {
+            num: other.num.checked_neg()?,
+            exp: other.exp,
+        })
+    }
+
+    fn mul(self, other: Self) -> Option<Self> {
+        let mut out = Self {
+            num: self.num.checked_mul(other.num)?,
+            exp: self.exp.checked_add(other.exp)?,
+        };
+        out.normalize();
+        Some(out)
+    }
+
+    fn abs(self) -> Option<Self> {
+        Some(Self {
+            num: self.num.checked_abs()?,
+            exp: self.exp,
+        })
+    }
+
+    fn to_f64(self) -> f64 {
+        self.num as f64 * 2f64.powi(self.exp)
+    }
+
+    /// Compare absolute values without rounding either operand to f64.
+    ///
+    /// First compare the exact binary orders of magnitude. Only when they are
+    /// equal can alignment overflow; in that case the required shifted
+    /// significands have at most 127 bits and checked i128 arithmetic suffices.
+    fn cmp_abs(self, other: Self) -> Option<std::cmp::Ordering> {
+        let a = self.abs()?;
+        let b = other.abs()?;
+        if a.num == 0 || b.num == 0 {
+            return Some(a.num.cmp(&b.num));
+        }
+        let a_bits = (i128::BITS - a.num.leading_zeros()) as i64;
+        let b_bits = (i128::BITS - b.num.leading_zeros()) as i64;
+        let a_order = a.exp as i64 + a_bits - 1;
+        let b_order = b.exp as i64 + b_bits - 1;
+        match a_order.cmp(&b_order) {
+            std::cmp::Ordering::Less => return Some(std::cmp::Ordering::Less),
+            std::cmp::Ordering::Greater => return Some(std::cmp::Ordering::Greater),
+            std::cmp::Ordering::Equal => {}
+        }
+        let exp = a.exp.min(b.exp);
+        let a_shift = a.exp - exp;
+        let b_shift = b.exp - exp;
+        let a_num = a.num.checked_mul(1i128.checked_shl(a_shift as u32)?)?;
+        let b_num = b.num.checked_mul(1i128.checked_shl(b_shift as u32)?)?;
+        Some(a_num.cmp(&b_num))
+    }
+}
+
+/// Check §11.3's reduction bound
+/// `|actual-exact| <= γ_ops · Σ|y_i|`, with
+/// `γ_ops = ops·u / (1 - ops·u)` and IEEE unit roundoff `u = 2^-p`.
+/// Cross-multiplication gives the exact rational comparison
+/// `|actual-exact|·(2^p-ops) <= ops·Σ|y_i|`. In particular, the right-hand
+/// side is the sum of absolute *inputs*, not the exact reduction result.
+fn gamma_within(
+    actual: BinaryRational,
+    exact: BinaryRational,
+    abs_sum: BinaryRational,
+    ops: usize,
+    p: u8,
+) -> bool {
+    let Some(error) = actual.sub(exact) else {
+        return false;
+    };
+    let denominator = (1i128 << p) - ops as i128;
+    if denominator <= 0 || ops == 0 {
+        return false;
+    }
+    let Some(error_abs) = error.abs() else {
+        return false;
+    };
+    let Some(lhs) = error_abs.mul(BinaryRational::from_int(denominator)) else {
+        return false;
+    };
+    let Some(abs_sum_abs) = abs_sum.abs() else {
+        return false;
+    };
+    let Some(rhs) = abs_sum_abs.mul(BinaryRational::from_int(ops as i128)) else {
+        return false;
+    };
+    lhs.cmp_abs(rhs)
+        .map(|ordering| ordering != std::cmp::Ordering::Greater)
+        .unwrap_or(false)
 }
 
 fn show_value(v: &Value) -> String {
@@ -710,6 +884,293 @@ fn fast_bound_family(report: &mut Report, native: &mut Native, bits: u8) {
     }
 }
 
+fn exact_reduction(values: &[f64], op: &str) -> Option<(BinaryRational, BinaryRational)> {
+    let mut exact = BinaryRational::from_int(if op == "fadd" { 0 } else { 1 });
+    let mut abs_sum = BinaryRational::zero();
+    for value in values {
+        let value = BinaryRational::from_f64(*value)?;
+        exact = if op == "fadd" {
+            exact.add(value)?
+        } else {
+            exact.mul(value)?
+        };
+        abs_sum = abs_sum.add(value.abs()?)?;
+    }
+    Some((exact, abs_sum))
+}
+
+/// Small, exactly representable inputs for the reduction samples. The first
+/// sum family exercises ordinary rounding; the second has cancellation, which
+/// distinguishes Σ|y_i| from the exact sum. Product inputs use a 31-bit
+/// significand for f64 (and 24 bits for f32), so four exact products still fit
+/// the checked i128 reference while rounding in the operation width.
+fn gamma_samples(bits: u8, op: &str, len: usize, variant: usize) -> Vec<f64> {
+    let eps = if bits == 32 {
+        2f64.powi(-23)
+    } else if op == "fmul" {
+        // Keeping the significand to 31 bits keeps four products within i128.
+        2f64.powi(-30)
+    } else {
+        2f64.powi(-53)
+    };
+    let raw: Vec<f64> = match (op, variant) {
+        // At four inputs, these make the left fold and the balanced tree
+        // round differently. Keeping the first three cases ordinary also
+        // exercises the shorter plans without changing their sample count.
+        ("fadd", 0) if len == 4 => {
+            let large = 2f64.powi(if bits == 32 { 24 } else { 53 });
+            vec![large, 1.0, -large, -1.0]
+        }
+        ("fadd", 0) => vec![0.1, 0.2, 0.3, 0.4][..len].to_vec(),
+        ("fadd", _) => {
+            let half_ulp = if bits == 32 { 2f64.powi(-24) } else { eps };
+            vec![1.0, half_ulp, -1.0, half_ulp][..len].to_vec()
+        }
+        // These dyadic inputs have at most 24 (f32) or 31 (f64) significand
+        // bits. Their fourfold exact product still fits the i128 reference,
+        // while the two evaluation orders produce different rounded results.
+        ("fmul", _) if len == 4 => {
+            if bits == 32 {
+                vec![
+                    1.0 + 2f64.powi(-23),
+                    1.0 + 2f64.powi(-23),
+                    1.0 + 3.0 * 2f64.powi(-23),
+                    1.0 + 1_048_575.0 * 2f64.powi(-23),
+                ]
+            } else {
+                vec![
+                    1.0 + 2f64.powi(-30),
+                    1.0 + 2f64.powi(-30),
+                    1.0 + 2f64.powi(-30),
+                    1.0 + 63.0 * 2f64.powi(-30),
+                ]
+            }
+        }
+        ("fmul", _) => {
+            let plus = 1.0 + eps;
+            let minus = 1.0 - eps;
+            vec![plus, minus, plus, minus][..len].to_vec()
+        }
+        _ => return Vec::new(),
+    };
+    raw.into_iter().map(|x| to_width(x, bits)).collect()
+}
+
+/// Every intermediate result of the selected order, in evaluation order.
+/// Keeping the trace lets the gamma check enforce §11.3's no-overflow and
+/// no-subnormal hypotheses instead of checking only the final value.
+fn reduction_intermediates(
+    op: &str,
+    ty: &LirTy,
+    values: &[Value],
+    order: ReduceOrder,
+) -> Result<Vec<Value>, Trap> {
+    reduce_trace(op, ty, values, order)
+}
+
+/// Sample both reduction orders against an exact reference and against LLVM.
+/// `Op::Reduce` is the shared structured LIR operation used by VM and LLVM.
+/// This is scalar reduction conformance, not a claim that source-level tensor
+/// reduction has already been lowered.
+fn gamma_reduction_family(
+    report: &mut Report,
+    native: &mut Native,
+    bits: u8,
+    op: &'static str,
+    order: ReduceOrder,
+) {
+    let ty = if bits == 32 { F32 } else { F64 };
+    let p = if bits == 32 { 24 } else { 53 };
+    let min_normal = if bits == 32 {
+        f32::MIN_POSITIVE as f64
+    } else {
+        f64::MIN_POSITIVE
+    };
+    let order_name = match order {
+        ReduceOrder::Seq => "seq",
+        ReduceOrder::Tree => "tree",
+    };
+    let variants = if op == "fadd" { 2 } else { 1 };
+    for variant in 0..variants {
+        for len in 2..=4usize {
+            let values = gamma_samples(bits, op, len, variant);
+            let input_values: Vec<Value> = values.iter().map(|x| Value::float(*x)).collect();
+            let trace = reduction_intermediates(op, &ty, &input_values, order).ok();
+            let actual = trace
+                .as_ref()
+                .and_then(|trace| trace.last().or_else(|| input_values.first()))
+                .cloned();
+            let exact = exact_reduction(&values, op);
+            let actual_rational = actual
+                .as_ref()
+                .and_then(|v| v.as_float())
+                .and_then(BinaryRational::from_f64);
+            let safe = trace.as_ref().is_some_and(|trace| {
+                input_values.iter().chain(trace.iter()).all(|value| {
+                    value
+                        .as_float()
+                        .is_some_and(|x| x.is_finite() && (x == 0.0 || x.abs() >= min_normal))
+                })
+            });
+            let (exact, abs_sum) = match exact {
+                Some(value) => value,
+                None => {
+                    report.gamma_skipped =
+                        Some("a reduction sample exceeded the exact reference domain".into());
+                    continue;
+                }
+            };
+            if !safe || actual_rational.is_none() {
+                report.gamma_skipped = Some(
+                    "a reduction sample violated the §11.3 no-overflow/underflow hypotheses".into(),
+                );
+                continue;
+            }
+            let actual_rational = actual_rational.expect("checked above");
+            let ok = gamma_within(actual_rational, exact, abs_sum, len - 1, p);
+            let mut raw = [0u64; 4];
+            for (i, value) in values.iter().enumerate() {
+                raw[i] = float_bits(*value, bits);
+            }
+            native.record4(
+                report.cases.len(),
+                Op::Reduce {
+                    op,
+                    ty: ty.clone(),
+                    count: len,
+                    order,
+                },
+                raw,
+                actual.as_ref(),
+            );
+            report.cases.push(Case {
+                family: "gamma-reduction",
+                ty: format!("f{bits}"),
+                operands: values.iter().map(|x| format!("{x:?}")).collect(),
+                expected: format!(
+                    "{order_name} {op} exact {:?} within γ_{}·Σ|y_i|",
+                    exact.to_f64(),
+                    len - 1
+                ),
+                actual: actual.as_ref().map_or("trap".into(), show_value),
+                ok,
+            });
+        }
+    }
+}
+
+/// Independent host-IEEE evaluation used by the strict reduction family. The
+/// VM's `bin_op` is deliberately not used here: this reference performs each
+/// operation at the declared width and then applies the requested order.
+fn reference_reduce<T: Copy>(
+    values: &[T],
+    order: ReduceOrder,
+    op: impl Fn(T, T) -> T + Copy,
+) -> Option<T> {
+    let first = *values.first()?;
+    match order {
+        ReduceOrder::Seq => {
+            let mut acc = first;
+            for value in &values[1..] {
+                acc = op(acc, *value);
+            }
+            Some(acc)
+        }
+        ReduceOrder::Tree => {
+            let mut current = values.to_vec();
+            while current.len() > 1 {
+                let mut next = Vec::with_capacity(current.len().div_ceil(2));
+                for pair in current.chunks(2) {
+                    if pair.len() == 2 {
+                        next.push(op(pair[0], pair[1]));
+                    } else {
+                        next.push(pair[0]);
+                    }
+                }
+                current = next;
+            }
+            current.first().copied()
+        }
+    }
+}
+
+fn strict_reference(values: &[f64], op: &str, bits: u8, order: ReduceOrder) -> Option<f64> {
+    if bits == 32 {
+        let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
+        reference_reduce(&values, order, |a, b| match op {
+            "fadd" => a + b,
+            "fmul" => a * b,
+            _ => f32::NAN,
+        })
+        .map(|x| x as f64)
+    } else {
+        reference_reduce(values, order, |a, b| match op {
+            "fadd" => a + b,
+            "fmul" => a * b,
+            _ => f64::NAN,
+        })
+    }
+}
+
+/// Strict reduction cases use the ordered IEEE result, not a gamma interval.
+/// The native request is the same structured scalar operation as in fast mode;
+/// VM and LLVM both lower it through `reduction_plan`.
+fn strict_reduction_family(report: &mut Report, native: &mut Native) {
+    for bits in [64, 32] {
+        let ty = if bits == 32 { F32 } else { F64 };
+        for op in ["fadd", "fmul"] {
+            for order in [ReduceOrder::Seq, ReduceOrder::Tree] {
+                let order_name = match order {
+                    ReduceOrder::Seq => "seq",
+                    ReduceOrder::Tree => "tree",
+                };
+                let variants = if op == "fadd" { 2 } else { 1 };
+                for variant in 0..variants {
+                    for len in 2..=4usize {
+                        let values = gamma_samples(bits, op, len, variant);
+                        let input_values: Vec<Value> =
+                            values.iter().map(|x| Value::float(*x)).collect();
+                        let actual = reduction_intermediates(op, &ty, &input_values, order)
+                            .ok()
+                            .and_then(|trace| trace.last().cloned());
+                        let expected = strict_reference(&values, op, bits, order);
+                        let ok = match (actual.as_ref().and_then(|v| v.as_float()), expected) {
+                            (Some(actual), Some(expected)) => same_float(actual, expected),
+                            _ => false,
+                        };
+                        let mut raw = [0u64; 4];
+                        for (i, value) in values.iter().enumerate() {
+                            raw[i] = float_bits(*value, bits);
+                        }
+                        native.record4(
+                            report.cases.len(),
+                            Op::Reduce {
+                                op,
+                                ty: ty.clone(),
+                                count: len,
+                                order,
+                            },
+                            raw,
+                            actual.as_ref(),
+                        );
+                        report.cases.push(Case {
+                            family: "reduction-strict",
+                            ty: format!("f{bits}"),
+                            operands: values.iter().map(|x| format!("{x:?}")).collect(),
+                            expected: format!(
+                                "{order_name} {op} ordered IEEE {:?}",
+                                expected.unwrap_or(f64::NAN)
+                            ),
+                            actual: actual.as_ref().map_or("trap".into(), show_value),
+                            ok,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Run the matrix. `op_matrix` must be `all` (§15.2 accepts only that value).
 pub fn run(op_matrix: &str, mode: FpMode) -> Result<Report, String> {
     if op_matrix != "all" {
@@ -741,12 +1202,23 @@ fn run_with_toolchain(
     cast_family(&mut report, &mut native, 64);
     cast_family(&mut report, &mut native, 32);
     int_to_float_family(&mut report, &mut native);
+    if mode == FpMode::Strict {
+        strict_reduction_family(&mut report, &mut native);
+    }
     if mode == FpMode::Fast {
         fast_bound_family(&mut report, &mut native, 64);
         fast_bound_family(&mut report, &mut native, 32);
-        // Reductions carry the γ_n bound (§11.3); the matrix has no reduce
-        // family, so that part is not sampled and `fast` stays red.
-        report.gamma_skipped = Some("fast-mode reduction γ-bound sampling not run".into());
+        let before_gamma = report.cases.len();
+        for bits in [64, 32] {
+            for op in ["fadd", "fmul"] {
+                for order in [ReduceOrder::Seq, ReduceOrder::Tree] {
+                    gamma_reduction_family(&mut report, &mut native, bits, op, order);
+                }
+            }
+        }
+        if report.cases.len() == before_gamma {
+            report.gamma_skipped = Some("no reduction samples could be represented exactly".into());
+        }
     }
     if !toolchain.can_build_native() {
         report.native_skipped = Some("no clang on PATH: LLVM side of VM ≡ LLVM not run".into());
@@ -839,12 +1311,65 @@ mod tests {
     }
 
     #[test]
-    fn fast_mode_is_never_green() {
+    fn exact_absolute_comparison_handles_wide_exponent_alignment() {
+        // The operands have the same binary order, but aligning them requires
+        // a 126-bit shift. An f64 fallback or a fixed 120-bit cutoff would
+        // incorrectly report that the exact comparison is unavailable.
+        let a = BinaryRational::from_f64(2f64.powi(100)).expect("exact power of two");
+        let b = BinaryRational {
+            num: i128::MAX,
+            exp: -26,
+        };
+        assert_eq!(a.cmp_abs(b), Some(std::cmp::Ordering::Less));
+        assert_eq!(b.cmp_abs(a), Some(std::cmp::Ordering::Greater));
+    }
+
+    #[test]
+    fn fast_mode_samples_reduction_gamma_bounds() {
+        // The four-input samples must be sensitive to evaluation order;
+        // otherwise a backend could accidentally use the same order for both
+        // `Seq` and `Tree` and still pass every gamma comparison.
+        for bits in [32, 64] {
+            let ty = if bits == 32 { F32 } else { F64 };
+            for op in ["fadd", "fmul"] {
+                let values = gamma_samples(bits, op, 4, 0);
+                let inputs: Vec<Value> = values.iter().map(|x| Value::float(*x)).collect();
+                let seq = reduction_intermediates(op, &ty, &inputs, ReduceOrder::Seq)
+                    .expect("sequential reduction")
+                    .last()
+                    .cloned();
+                let tree = reduction_intermediates(op, &ty, &inputs, ReduceOrder::Tree)
+                    .expect("tree reduction")
+                    .last()
+                    .cloned();
+                assert_ne!(
+                    seq, tree,
+                    "{bits}-bit {op} samples do not distinguish orders"
+                );
+            }
+        }
         let r = run("all", FpMode::Fast).expect("runs");
-        assert!(
-            !r.green(),
-            "fast mode must stay red until γ bounds are sampled"
+        assert!(r.gamma_skipped.is_none(), "{:?}", r.gamma_skipped);
+        let gamma: Vec<_> = r
+            .cases
+            .iter()
+            .filter(|c| c.family == "gamma-reduction")
+            .collect();
+        assert_eq!(
+            gamma.len(),
+            36,
+            "both widths, operations, orders and samples"
         );
+        assert!(gamma.iter().all(|c| c.ok), "{gamma:?}");
+        let toolchain = Toolchain::detect();
+        if toolchain.can_build_native() {
+            assert!(
+                r.green(),
+                "fast mode should be green after native and gamma checks"
+            );
+        } else {
+            assert!(!r.green(), "an unchecked native side is still red");
+        }
     }
 
     #[test]

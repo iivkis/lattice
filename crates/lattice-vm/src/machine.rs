@@ -8,10 +8,10 @@
 
 use crate::value::{canonicalize_nan, Value};
 use crate::ARENA_ALIGN;
-use lattice_ast::core::{CmpPred, LitVal};
+use lattice_ast::core::{CmpPred, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
-use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
 use std::collections::BTreeMap;
@@ -271,6 +271,13 @@ pub struct Machine<'p> {
 }
 
 const MAX_DEPTH: usize = 256;
+
+fn record_par_schedule(trace: &Option<Arc<Recorder>>, lanes: u32) {
+    if let Some(trace) = trace {
+        let payload = lattice_ast::hash::hash_str(&format!("par:{lanes}")).to_string();
+        trace.record(TraceRecord::new(0, RecordKind::Schedule, payload));
+    }
+}
 
 impl<'p> Machine<'p> {
     pub fn new(program: &'p LirProgram) -> Machine<'p> {
@@ -601,7 +608,12 @@ impl<'p> Machine<'p> {
                     _ => return Err(Trap::Unsupported("update of a non-aggregate".into())),
                 }
             }
-            LirInstr::Call { target, args, .. } => {
+            LirInstr::Call {
+                target,
+                args,
+                aggregate,
+                ..
+            } => {
                 if let Some(cap) = target.strip_prefix("cap:") {
                     let granted = self.caps.iter().any(|c| c == cap);
                     if let Some(t) = &self.trace {
@@ -628,7 +640,28 @@ impl<'p> Machine<'p> {
                     return Err(Trap::NoSuchFunction(target.clone()));
                 };
                 let out = self.call(callee, vals)?;
-                Some(out.rets.first().cloned().unwrap_or(Value::Unit))
+                let return_count = out.rets.len();
+                let value = match return_count {
+                    0 => Value::Unit,
+                    1 => out.rets.first().cloned().unwrap_or(Value::Unit),
+                    // Core calls have one SSA result even when their ABI has
+                    // several returns. Preserve that aggregate instead of
+                    // silently dropping every return after the first.
+                    _ => Value::Agg(out.rets),
+                };
+                // Erasure may reduce a flattened multi-return call to zero or
+                // one LIR result. Its Core result is still an aggregate, so
+                // field projections must see a singleton (or empty) Agg rather
+                // than a scalar or unit value.
+                if *aggregate && return_count <= 1 {
+                    Some(match value {
+                        Value::Agg(_) => value,
+                        Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
+                        other => Value::Agg(vec![other]),
+                    })
+                } else {
+                    Some(value)
+                }
             }
             LirInstr::Zeroize(v) => {
                 let p = self.value(env, *v)?;
@@ -636,6 +669,18 @@ impl<'p> Machine<'p> {
                     self.arena.zeroize(p)?;
                 }
                 None
+            }
+            LirInstr::Reduce {
+                op,
+                args,
+                order,
+                ty,
+            } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.value(env, *a)?);
+                }
+                Some(reduce_op(op, ty, &vals, *order)?)
             }
             LirInstr::Runtime { primitive, args } => {
                 let mut vals = Vec::with_capacity(args.len());
@@ -655,9 +700,25 @@ impl<'p> Machine<'p> {
                 None
             }
             LirInstr::ParJoin { lanes } => {
-                // Lanes already ran in the executor; the join is a barrier.
-                let _ = lanes;
+                // Void joins are scheduling markers too.
+                record_par_schedule(&self.trace, *lanes);
                 None
+            }
+            LirInstr::ValuedParJoin { lanes, args, .. } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.value(env, *a)?);
+                }
+                record_par_schedule(&self.trace, *lanes);
+                if *lanes == 1 {
+                    if vals.is_empty() {
+                        Some(Value::Unit)
+                    } else {
+                        vals.first().cloned()
+                    }
+                } else {
+                    Some(Value::Agg(vals))
+                }
             }
         })
     }
@@ -757,6 +818,82 @@ pub(crate) fn tern_op(
 
 pub(crate) fn cast_op(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
     cast(from, to, v)
+}
+
+/// Evaluate every binary step of an ordered reduction. This is shared by the
+/// VM's structured `Reduce` instruction and the conformance reference; the
+/// LLVM emitter uses the same `reduction_plan` from `lattice-lir`.
+pub(crate) fn reduce_trace(
+    op: &str,
+    ty: &LirTy,
+    values: &[Value],
+    order: ReduceOrder,
+) -> Result<Vec<Value>, Trap> {
+    if values.is_empty() {
+        return Err(Trap::Runtime("empty reduction".into()));
+    }
+    let value_has_type = |value: &Value| match ty {
+        LirTy::Float { .. } => matches!(value, Value::Float(_)),
+        LirTy::Int { .. } => matches!(value, Value::Int(_)),
+        _ => false,
+    };
+    if !matches!(ty, LirTy::Float { .. } | LirTy::Int { .. }) {
+        return Err(Trap::Unsupported(
+            "reduction requires a numeric scalar operand type".into(),
+        ));
+    }
+    if values.iter().any(|value| !value_has_type(value)) {
+        return Err(Trap::Unsupported(
+            "reduction operands do not match its declared type".into(),
+        ));
+    }
+    let steps = reduction_plan(values.len(), order)
+        .ok_or_else(|| Trap::Runtime("empty reduction".into()))?;
+    let mut extended = values.to_vec();
+    let mut trace = Vec::with_capacity(steps.len());
+    for step in steps {
+        // `reduction_plan` numbers intermediate results consecutively after
+        // the inputs, so pushing in plan order makes every index valid.
+        debug_assert_eq!(step.result, extended.len());
+        let lhs = extended
+            .get(step.lhs)
+            .cloned()
+            .ok_or(Trap::UnboundValue(step.lhs as u32))?;
+        let rhs = extended
+            .get(step.rhs)
+            .cloned()
+            .ok_or(Trap::UnboundValue(step.rhs as u32))?;
+        let result = bin_op(op, ty, &lhs, &rhs)?;
+        if !value_has_type(&result) {
+            return Err(Trap::Unsupported(format!(
+                "reduction operation `{op}` does not produce the declared operand type"
+            )));
+        }
+        extended.push(result.clone());
+        trace.push(result);
+    }
+    Ok(trace)
+}
+
+/// Evaluate a structured reduction, including the one-input identity case.
+pub(crate) fn reduce_op(
+    op: &str,
+    ty: &LirTy,
+    values: &[Value],
+    order: ReduceOrder,
+) -> Result<Value, Trap> {
+    if values.len() == 1 {
+        // Validate the type even when there is no binary step.
+        reduce_trace(op, ty, values, order)?;
+        return values
+            .first()
+            .cloned()
+            .ok_or_else(|| Trap::Runtime("empty reduction".into()));
+    }
+    reduce_trace(op, ty, values, order)?
+        .last()
+        .cloned()
+        .ok_or_else(|| Trap::Runtime("empty reduction".into()))
 }
 
 fn round_to_width(v: Value, ty: &LirTy) -> Value {
@@ -1265,6 +1402,70 @@ mod tests {
     }
 
     #[test]
+    fn structured_reduction_preserves_seq_and_tree_order() {
+        for (order, expected) in [(ReduceOrder::Seq, 4.0), (ReduceOrder::Tree, 6.0)] {
+            let float = LirTy::Float { bits: 64 };
+            let program = LirProgram {
+                functions: vec![LirFn {
+                    name: "main".into(),
+                    core_hash: Hash::zero(),
+                    hash: Hash::zero(),
+                    params: (0..4).map(|value| (value, float.clone())).collect(),
+                    rets: vec![float.clone()],
+                    entry: 0,
+                    regions: vec![LirRegion {
+                        id: 0,
+                        label: "entry".into(),
+                        params: Vec::new(),
+                        instrs: vec![LirInstr::Reduce {
+                            op: "fsub".into(),
+                            args: vec![0, 1, 2, 3],
+                            order,
+                            ty: float.clone(),
+                        }],
+                        results: vec![Some(4)],
+                        term: LirTerm::Ret(vec![4]),
+                    }],
+                    is_poll: false,
+                    state_slots: Vec::new(),
+                    calls: Vec::new(),
+                }],
+                exports: Default::default(),
+            };
+            let values = [10.0, 3.0, 2.0, 1.0]
+                .into_iter()
+                .map(Value::float)
+                .collect();
+            let out = Machine::new(&program)
+                .run("main", values)
+                .expect("structured reduction");
+            assert_eq!(out.rets[0].as_float(), Some(expected), "{order:?}");
+        }
+
+        assert!(reduce_op(
+            "add",
+            &LirTy::Bool,
+            &[Value::Bool(true), Value::Bool(false)],
+            ReduceOrder::Seq,
+        )
+        .is_err());
+        assert!(reduce_op(
+            "add",
+            &ty(),
+            &[Value::float(1.0), Value::float(2.0)],
+            ReduceOrder::Seq,
+        )
+        .is_err());
+        assert!(reduce_op(
+            "cmp:Eq",
+            &ty(),
+            &[Value::Int(1), Value::Int(1)],
+            ReduceOrder::Seq,
+        )
+        .is_err());
+    }
+
+    #[test]
     fn division_by_zero_is_a_trap() {
         let prog = fn_with(
             vec![
@@ -1411,6 +1612,7 @@ mod tests {
                 target: "add1".into(),
                 args: vec![(0, ty())],
                 rets: vec![ty()],
+                aggregate: false,
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
@@ -1456,6 +1658,7 @@ mod tests {
                 target: "cap:sql".into(),
                 args: vec![],
                 rets: vec![LirTy::Unit],
+                aggregate: false,
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![]),
@@ -1523,6 +1726,7 @@ mod tests {
                 target: "cap:sql".into(),
                 args: vec![],
                 rets: vec![LirTy::Unit],
+                aggregate: false,
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![]),
@@ -1542,6 +1746,54 @@ mod tests {
         let mut m = Machine::new(&prog).with_trace(rec.clone());
         assert!(m.run("main", vec![Value::Int(0)]).is_err());
         assert_eq!(rec.records()[0].ret, 1);
+    }
+
+    #[test]
+    fn valued_par_join_records_schedule_and_preserves_lane_order() {
+        let aggregate = LirTy::Struct {
+            name: "tuple".into(),
+            size: 16,
+            align: 8,
+        };
+        let mut prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(20), ty()),
+                LirInstr::Const(LitVal::Int(22), ty()),
+                LirInstr::ValuedParJoin {
+                    lanes: 2,
+                    args: vec![1, 2],
+                    ty: Some(aggregate.clone()),
+                    fields: vec![
+                        lattice_lir::lir::LirField {
+                            offset: 0,
+                            ty: ty(),
+                        },
+                        lattice_lir::lir::LirField {
+                            offset: 8,
+                            ty: ty(),
+                        },
+                    ],
+                },
+            ],
+            vec![Some(1), Some(2), Some(3)],
+            LirTerm::Ret(vec![3]),
+        );
+        prog.functions[0].rets = vec![aggregate];
+        let rec = Arc::new(Recorder::new(7));
+        let mut machine = Machine::new(&prog).with_trace(rec.clone());
+        let out = machine.run("main", vec![Value::Int(0)]).expect("join");
+        assert_eq!(
+            out.rets,
+            vec![Value::Agg(vec![Value::Int(20), Value::Int(22)])]
+        );
+        let records = rec.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, RecordKind::Schedule);
+        assert_eq!((records[0].seq, records[0].worker), (1, 0));
+        assert_eq!(
+            records[0].payload_hash,
+            lattice_ast::hash::hash_str("par:2").to_string()
+        );
     }
 
     #[test]

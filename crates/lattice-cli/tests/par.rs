@@ -1,0 +1,798 @@
+//! Source-level `par` semantics (§4.6.5): valued joins, erased lane fields,
+//! diagnostics, and deterministic replay. These tests assert values and
+//! diagnostics, not merely that a command exited successfully.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn both(output: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn scratch(test: &str, source: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-par-{}-{test}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("program.lat");
+    std::fs::write(&path, source).unwrap();
+    path
+}
+
+fn check(path: &Path) -> Output {
+    lat(&["check", path.to_str().unwrap()])
+}
+
+fn run(path: &Path) -> Output {
+    lat(&["run", path.to_str().unwrap()])
+}
+
+fn native(path: &Path) -> Output {
+    let executable = path.with_extension("native");
+    let build = lat(&[
+        "build",
+        path.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        executable.to_str().unwrap(),
+    ]);
+    assert_eq!(build.status.code(), Some(0), "{}", both(&build));
+    Command::new(executable)
+        .output()
+        .expect("run native program")
+}
+
+fn llvm_ir(path: &Path) -> String {
+    let output = path.with_extension("ll");
+    let build = lat(&[
+        "build",
+        path.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(build.status.code(), Some(0), "{}", both(&build));
+    std::fs::read_to_string(output).expect("read emitted LLVM IR")
+}
+
+const VALUED: &str = r#"
+pub fn main() -> u64 {
+  let (a, b) = par {
+    let a = 20;
+    || let b = 22;
+  };
+  a + b
+}
+"#;
+
+const SINGLE: &str = r#"
+pub fn main() -> u64 {
+  let a = par { let a = 42; };
+  a
+}
+"#;
+
+#[test]
+fn valued_par_has_the_same_result_in_vm_and_native_code() {
+    for (test, source, expected) in [
+        ("valued", VALUED, 42),
+        (
+            "valued-lane-order",
+            r#"
+pub fn main() -> u64 {
+  let (a, b) = par { let a = 20; || let b = 22; };
+  a * 10 + b
+}
+"#,
+            222,
+        ),
+    ] {
+        let path = scratch(test, source);
+        let vm = run(&path);
+        assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+        assert_eq!(
+            String::from_utf8_lossy(&vm.stdout).trim(),
+            expected.to_string()
+        );
+
+        let native = native(&path);
+        // A native `main() -> u64` returns its value as the process status.
+        assert_eq!(native.status.code(), Some(expected), "{}", both(&native));
+    }
+}
+
+#[test]
+fn unit_lanes_do_not_shift_runtime_tuple_fields() {
+    for (test, source) in [
+        (
+            "unit-first",
+            r#"
+pub fn main() -> u64 {
+  let (a, b) = par { let a = (); || let b = 42; };
+  b
+}
+"#,
+        ),
+        (
+            "unit-last",
+            r#"
+pub fn main() -> u64 {
+  let (a, b) = par { let a = 20; || let b = (); };
+  a + 22
+}
+"#,
+        ),
+    ] {
+        let path = scratch(test, source);
+        let vm = run(&path);
+        assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+        assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+        let native = native(&path);
+        assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+    }
+}
+
+#[test]
+fn statement_par_discards_only_unit_results() {
+    let valued = scratch(
+        "discard-valued",
+        r#"
+pub fn main() -> u64 {
+  par { let a = 20; || let b = 22; };
+  42
+}
+"#,
+    );
+    let rejected = check(&valued);
+    assert_eq!(rejected.status.code(), Some(1), "{}", both(&rejected));
+    assert!(
+        both(&rejected).contains("E7002/USELESS_VALUE"),
+        "{}",
+        both(&rejected)
+    );
+
+    let unit = scratch(
+        "discard-unit",
+        r#"
+pub fn main() -> u64 {
+  par { let a = (); || let b = (); };
+  42
+}
+"#,
+    );
+    let accepted = run(&unit);
+    assert_eq!(accepted.status.code(), Some(0), "{}", both(&accepted));
+    assert_eq!(String::from_utf8_lossy(&accepted.stdout).trim(), "42");
+}
+
+#[test]
+fn duplicate_names_and_overlapping_linear_footprints_are_rejected() {
+    let duplicate = scratch(
+        "duplicate",
+        r#"
+pub fn main() -> u64 {
+  let (a, b) = par { let a = 20; || let a = 22; };
+  42
+}
+"#,
+    );
+    let rejected = check(&duplicate);
+    assert_eq!(rejected.status.code(), Some(1), "{}", both(&rejected));
+    assert!(
+        both(&rejected).contains("E1004/PAR_DUPLICATE"),
+        "{}",
+        both(&rejected)
+    );
+
+    let alias = scratch(
+        "alias",
+        r#"
+fn f(x: own u64) -> u64 {
+  let (a, b) = par { let a = x; || let b = x; };
+  a + b
+}
+pub fn main() -> u64 { 42 }
+"#,
+    );
+    let rejected = check(&alias);
+    assert_eq!(rejected.status.code(), Some(1), "{}", both(&rejected));
+    assert!(
+        both(&rejected).contains("E3003/PAR_ALIAS"),
+        "{}",
+        both(&rejected)
+    );
+}
+
+#[test]
+fn single_lane_unwraps_and_unit_join_has_no_runtime_result() {
+    for (test, source) in [
+        ("single-value", SINGLE),
+        (
+            "single-unit-statement",
+            r#"
+pub fn main() -> u64 {
+  par { let a = (); };
+  42
+}
+"#,
+        ),
+        (
+            "single-unit-value",
+            r#"
+pub fn main() -> u64 {
+  let a = par { let a = (); };
+  42
+}
+"#,
+        ),
+    ] {
+        let path = scratch(test, source);
+        let vm = run(&path);
+        assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+        assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+        let native = native(&path);
+        assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+    }
+}
+
+#[test]
+fn copy_arguments_and_disjoint_linear_footprints_are_not_aliases() {
+    let copy_calls = scratch(
+        "copy-calls",
+        r#"
+fn add(x: u64, y: u64) -> u64 { x + y }
+pub fn main() -> u64 {
+  let x = 20;
+  let (a, b) = par { let a = add(x, 1); || let b = add(x, 2); };
+  a + b
+}
+"#,
+    );
+    let vm = run(&copy_calls);
+    assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+    assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "43");
+    let native_copy_calls = native(&copy_calls);
+    assert_eq!(
+        native_copy_calls.status.code(),
+        Some(43),
+        "{}",
+        both(&native_copy_calls)
+    );
+
+    let disjoint = scratch(
+        "disjoint-linear",
+        r#"
+pub fn f(x: own u64, y: own u64) -> (own u64, own u64) {
+  let (a, b) = par { let a = x; || let b = y; };
+  (a, b)
+}
+pub fn main() -> u64 { 42 }
+"#,
+    );
+    let accepted = check(&disjoint);
+    assert_eq!(accepted.status.code(), Some(0), "{}", both(&accepted));
+
+    // Owned scalar occurrences do not make u64 linear, but their tuple return
+    // still has a multi-value ABI. Exercise every return and require valid IR.
+    let tuple = lat(&[
+        "run",
+        disjoint.to_str().unwrap(),
+        "--entry",
+        "f",
+        "--arg",
+        "20",
+        "--arg",
+        "22",
+    ]);
+    assert_eq!(tuple.status.code(), Some(0), "{}", both(&tuple));
+    assert_eq!(String::from_utf8_lossy(&tuple.stdout).trim(), "20, 22");
+    let native = native(&disjoint);
+    assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+}
+
+#[test]
+fn multi_value_calls_preserve_all_returns_in_vm_and_native_code() {
+    for (test, source) in [
+        (
+            "multi-return-call",
+            r#"
+fn pair(x: u64, y: u64) -> (u64, u64) {
+  let (a, b) = par { let a = x; || let b = y; };
+  (a, b)
+}
+pub fn main() -> u64 {
+  let x = 20;
+  let y = 22;
+  let (a, b) = pair(x, y);
+  a + b
+}
+"#,
+        ),
+        (
+            "multi-return-multiple-regions",
+            r#"
+fn pair(x: u64, y: u64, flag: bool) -> (u64, u64) {
+  if flag {
+    let (a, b) = par { let a = x; || let b = y; };
+    return (a, b);
+  }
+  let (a, b) = par { let a = y; || let b = x; };
+  (a, b)
+}
+pub fn main() -> u64 {
+  let (a, b) = pair(20, 22, true);
+  a + b
+}
+"#,
+        ),
+    ] {
+        let path = scratch(test, source);
+        let vm = run(&path);
+        assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+        assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+        let native = native(&path);
+        assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+    }
+}
+
+#[test]
+fn exported_multi_value_returns_are_rejected_instead_of_emitting_bad_abi() {
+    let path = scratch(
+        "export-multi-return",
+        r#"
+#[export("pair")]
+fn pair(x: u64, y: u64) -> (u64, u64) {
+  (x, y)
+}
+pub fn main() -> u64 { 42 }
+"#,
+    );
+    let checked = check(&path);
+    assert_eq!(checked.status.code(), Some(1), "{}", both(&checked));
+    assert!(
+        both(&checked).contains("E5001/RAW_ESCAPE")
+            && both(&checked).contains("MULTI_VALUE_EXPORT")
+            && both(&checked).contains("multi-value export"),
+        "{}",
+        both(&checked)
+    );
+
+    // Checking and building share the pipeline: a backend must never be asked
+    // to invent a multi-value C ABI after the source boundary has been rejected.
+    let output = lat(&[
+        "build",
+        path.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        path.with_extension("ll").to_str().unwrap(),
+    ]);
+    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert!(
+        both(&output).contains("E5001/RAW_ESCAPE") && both(&output).contains("MULTI_VALUE_EXPORT"),
+        "{}",
+        both(&output)
+    );
+}
+
+#[test]
+fn shared_and_mutable_borrows_have_distinct_footprint_modes() {
+    for (test, source) in [
+        (
+            "shared-twice",
+            r#"
+pub fn main() -> u64 {
+  let x = 1;
+  let (a, b) = par { let a = &x; || let b = &x; };
+  42
+}
+"#,
+        ),
+        (
+            "disjoint-mut",
+            r#"
+pub fn main() -> u64 {
+  let x = 1;
+  let y = 2;
+  let (a, b) = par { let a = &mut x; || let b = &mut y; };
+  42
+}
+"#,
+        ),
+    ] {
+        let path = scratch(test, source);
+        let vm = run(&path);
+        assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+        assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+        let native = native(&path);
+        assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+    }
+
+    for (test, source) in [
+        (
+            "shared-mut-alias",
+            r#"
+pub fn main() -> u64 {
+  let x = 1;
+  let (a, b) = par { let a = &x; || let b = &mut x; };
+  42
+}
+"#,
+        ),
+        (
+            "mut-alias",
+            r#"
+pub fn main() -> u64 {
+  let x = 1;
+  let (a, b) = par { let a = &mut x; || let b = &mut x; };
+  42
+}
+"#,
+        ),
+    ] {
+        let path = scratch(test, source);
+        let rejected = check(&path);
+        assert_eq!(rejected.status.code(), Some(1), "{}", both(&rejected));
+        assert!(
+            both(&rejected).contains("E3003/PAR_ALIAS"),
+            "{}",
+            both(&rejected)
+        );
+    }
+
+    let shared_owner = scratch(
+        "shared-owner",
+        r#"
+pub fn f(x: own u64) -> own u64 {
+  let (a, b) = par { let a = &x; || let b = &x; };
+  x
+}
+pub fn main() -> u64 { 42 }
+"#,
+    );
+    let accepted = check(&shared_owner);
+    assert_eq!(accepted.status.code(), Some(0), "{}", both(&accepted));
+}
+
+#[test]
+fn scalar_borrow_calls_keep_the_same_vm_and_native_abi() {
+    for (test, source) in [
+        (
+            "borrow-call",
+            r#"
+fn take(x: &u64) -> u64 { 1 }
+pub fn main() -> u64 {
+  let a = 7;
+  take(&a) + 41
+}
+"#,
+        ),
+        (
+            "unit-borrow-component",
+            r#"
+fn take(x: &u64) -> u64 { 1 }
+pub fn main() -> u64 {
+  let x = 7;
+  let (a, b) = par { let a = (); || let b = &x; };
+  take(b) + 41
+}
+"#,
+        ),
+        (
+            "mutable-reborrow-call",
+            r#"
+fn take(x: &mut u64) -> u64 { 1 }
+pub fn main() -> u64 {
+  let x = 7;
+  let r = &mut x;
+  take(r) + take(r) + 40
+}
+"#,
+        ),
+    ] {
+        let path = scratch(test, source);
+        let vm = run(&path);
+        assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+        assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+        let native = native(&path);
+        assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+    }
+
+    let moved = scratch(
+        "mutable-borrow-move",
+        r#"
+fn take(x: &mut u64) -> u64 { 1 }
+pub fn main() -> u64 {
+  let x = 7;
+  let r = &mut x;
+  let s = r;
+  take(s) + take(r)
+}
+"#,
+    );
+    let rejected = check(&moved);
+    assert_eq!(rejected.status.code(), Some(1), "{}", both(&rejected));
+    assert!(
+        both(&rejected).contains("E3001/DOUBLE_CONSUME"),
+        "{}",
+        both(&rejected)
+    );
+}
+
+#[test]
+fn erased_return_components_preserve_export_and_call_shape() {
+    // One non-erased result is the §7.1 boundary, even when the source tuple
+    // also contains a zero-sized token. Both the callee and its caller must
+    // retain the surviving field's aggregate shape in VM and LLVM.
+    let path = scratch(
+        "erased-return-call",
+        r#"
+#[export("erased_pair")]
+fn erased_pair() -> ((), u64) { ((), 42) }
+pub fn main() -> u64 {
+  let (unit, value) = erased_pair();
+  value
+}
+"#,
+    );
+    let checked = check(&path);
+    assert_eq!(checked.status.code(), Some(0), "{}", both(&checked));
+    let vm = run(&path);
+    assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+    assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+    let native = native(&path);
+    assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+
+    let capability = scratch(
+        "erased-return-export",
+        r#"
+#[export("cap_pair")]
+fn cap_pair(cap: Cap) -> (Cap, u64) { (cap, 42) }
+pub fn main() -> u64 { 42 }
+"#,
+    );
+    let checked = check(&capability);
+    assert_eq!(checked.status.code(), Some(0), "{}", both(&checked));
+    let built = lat(&[
+        "build",
+        capability.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        capability.with_extension("ll").to_str().unwrap(),
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", both(&built));
+}
+
+#[test]
+fn erased_call_components_keep_aggregate_shape_in_vm_and_native_code() {
+    for (test, source, signature) in [
+        (
+            "cap-first-call",
+            r#"
+fn f(cap: Cap) -> (Cap, u64) { (cap, 42) }
+pub fn main(cap: Cap) -> (Cap, u64) {
+  let (c, x) = f(cap);
+  (c, x)
+}
+"#,
+            "fn f() -> u64",
+        ),
+        (
+            "cap-middle-call",
+            r#"
+fn f(cap: Cap) -> (u64, Cap, u64) { (20, cap, 22) }
+pub fn main(cap: Cap) -> (Cap, u64) {
+  let (x, c, y) = f(cap);
+  (c, x + y)
+}
+"#,
+            "fn f() -> u64, u64",
+        ),
+        (
+            "unit-positions-call",
+            r#"
+fn f() -> (u64, (), u64, (), u64) { (20, (), 22, (), 0) }
+pub fn main() -> u64 {
+  let (x, a, y, b, z) = f();
+  x + y + z
+}
+"#,
+            "fn f() -> u64, u64, u64",
+        ),
+    ] {
+        let path = scratch(test, source);
+        let core = lat(&["view", path.to_str().unwrap(), "--core"]);
+        assert_eq!(core.status.code(), Some(0), "{}", both(&core));
+        let core_text = String::from_utf8_lossy(&core.stdout);
+        assert!(core_text.contains("call (Call)"), "{core_text}");
+        assert!(core_text.contains("field (Field)"), "{core_text}");
+
+        let lir = lat(&["view", path.to_str().unwrap(), "--lir"]);
+        assert_eq!(lir.status.code(), Some(0), "{}", both(&lir));
+        let lir_text = String::from_utf8_lossy(&lir.stdout);
+        assert!(lir_text.contains(signature), "{lir_text}");
+
+        let vm = run(&path);
+        assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+        assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+
+        let ir = llvm_ir(&path);
+        assert!(ir.contains("multi-return"), "{ir}");
+        assert!(!ir.contains("ret ptr %v"), "{ir}");
+        let native = native(&path);
+        assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+    }
+}
+
+#[test]
+fn valued_par_replays_a_deterministic_schedule_trace() {
+    for (test, source, payload) in [
+        ("replay-multi", VALUED, "par:2"),
+        ("replay-single", SINGLE, "par:1"),
+    ] {
+        let path = scratch(test, source);
+        let trace = path.with_extension("latr");
+        // Produce the trace through the actual VM, not by manufacturing the
+        // expected Schedule record in the test. This is the end-to-end replay
+        // evidence needed by §16 suites 23–24.
+        let file = lattice_expand::parse_file(source);
+        assert!(file.diagnostics.is_empty(), "{:?}", file.diagnostics);
+        let expansion =
+            lattice_expand::expand_module(&file.items, &lattice_expand::ExpandConfig::default());
+        assert!(
+            expansion.diagnostics.is_empty(),
+            "{:?}",
+            expansion.diagnostics
+        );
+        let core = lattice_ast::core::CoreProgram {
+            functions: expansion.lowered.funcs.clone(),
+        };
+        let (lir, _) =
+            lattice_lir::erase::erase_program(&core, &lattice_lir::erase::EraseOptions::default());
+        let recorder = std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(7));
+        let mut machine = lattice_vm::machine::Machine::new(&lir).with_trace(recorder.clone());
+        let outcome = machine.run("main", Vec::new()).expect("VM run");
+        assert_eq!(outcome.rets.len(), 1);
+        assert_eq!(recorder.len(), 1);
+        let payload_hash = lattice_ast::hash::hash_str(payload).to_string();
+        assert_eq!(recorder.records()[0].payload_hash, payload_hash);
+        recorder.close();
+        let encoded = String::from_utf8(recorder.encode()).unwrap();
+        std::fs::write(&trace, &encoded).unwrap();
+        let output = lat(&["replay", path.to_str().unwrap(), trace.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("replay identical over 1 records"),
+            "{}",
+            both(&output)
+        );
+
+        let bad_trace = path.with_extension("bad.latr");
+        std::fs::write(&bad_trace, encoded.replacen(&payload_hash, "00", 1)).unwrap();
+        let rejected = lat(&[
+            "replay",
+            path.to_str().unwrap(),
+            bad_trace.to_str().unwrap(),
+        ]);
+        assert_eq!(rejected.status.code(), Some(1), "{}", both(&rejected));
+        assert!(
+            both(&rejected).contains("replay diverges"),
+            "{}",
+            both(&rejected)
+        );
+    }
+}
+
+#[test]
+fn fixed_array_par_map_and_reduce_match_vm_and_native_code() {
+    for (test, source, expected) in [
+        (
+            "fixed-par-map",
+            r#"
+fn twice(x: u8) -> u8 { x * 2 }
+fn main() -> u8 {
+  let xs: Arr[u8, 4] = Arr::from_static("abcd");
+  let ys = par_map(xs, twice);
+  ys[1]
+}
+"#,
+            196,
+        ),
+        (
+            "fixed-par-reduce",
+            r#"
+#[diff(associative = "add")]
+fn add(a: u8, b: u8) -> u8 { a + b }
+fn main() -> u8 {
+  let xs: Arr[u8, 4] = Arr::from_static("0123");
+  par_reduce(xs, 0, add)
+}
+"#,
+            198,
+        ),
+    ] {
+        let path = scratch(test, source);
+        let vm = run(&path);
+        assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+        assert_eq!(
+            String::from_utf8_lossy(&vm.stdout).trim(),
+            expected.to_string()
+        );
+        let native = native(&path);
+        assert_eq!(native.status.code(), Some(expected), "{}", both(&native));
+    }
+}
+
+#[test]
+fn exported_par_map_does_not_return_a_callee_local_array() {
+    let path = scratch(
+        "exported-par-map-storage",
+        r#"
+fn twice(x: u8) -> u8 { x * 2 }
+#[export("mapped")]
+fn mapped(xs: Arr[u8, 4]) -> Arr[u8, 4] { par_map(xs, twice) }
+fn main() -> u8 { 0 }
+"#,
+    );
+    let ir = llvm_ir(&path);
+    assert!(ir.contains("call ptr @lat_alloc(i64 4)"), "{ir}");
+    let mapped = ir.split("; mapped").nth(1).unwrap_or(&ir);
+    assert!(!mapped.contains("alloca i8, i64 4"), "{mapped}");
+}
+
+#[test]
+fn exported_par_map_preserves_wide_element_type_and_allocation_length() {
+    let path = scratch(
+        "exported-par-map-u64",
+        r#"
+fn twice64(x: u64) -> u64 { x * 2 }
+#[export("mapped64")]
+fn mapped64(xs: Arr[u64, 4]) -> Arr[u64, 4] { par_map(xs, twice64) }
+fn main() -> u8 { 0 }
+"#,
+    );
+    let ir = llvm_ir(&path);
+    assert!(ir.contains("call ptr @lat_alloc(i64 32)"), "{ir}");
+    assert!(ir.contains("load i64"), "{ir}");
+    assert!(ir.contains("store i64"), "{ir}");
+    assert!(ir.contains("align 8"), "{ir}");
+    assert!(!ir.contains("load i8"), "{ir}");
+    let mapped = ir.split("; mapped64").nth(1).unwrap_or(&ir);
+    assert!(!mapped.contains("alloca i8, i64 32"), "{mapped}");
+}
+
+#[test]
+fn strict_fixed_array_par_probe_is_reachable_in_vm_and_native_code() {
+    let path = scratch(
+        "strict-fixed-par-probe",
+        r#"
+#[diff(associative = "add")]
+fn add(a: u8, b: u8) -> u8 { a + b }
+fn bump(x: u8) -> u8 { x + 1 }
+fn main() -> u8 {
+  let xs: Arr[u8, 4] = Arr::from_static("0123");
+  let ys = par_map(xs, bump);
+  par_reduce(ys, 0, add)
+}
+"#,
+    );
+    let checked = lat(&["check", path.to_str().unwrap(), "--json"]);
+    assert_eq!(checked.status.code(), Some(0), "{}", both(&checked));
+    assert_eq!(String::from_utf8_lossy(&checked.stdout).trim(), "[]");
+    let vm = run(&path);
+    assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+    assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "202");
+    let native = native(&path);
+    assert_eq!(native.status.code(), Some(202), "{}", both(&native));
+}

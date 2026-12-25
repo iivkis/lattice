@@ -29,7 +29,8 @@ use lattice_ast::surface::{
     TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
-use lattice_core::{CaptureCert, Goal, Label, LinExpr, VarRange};
+use lattice_core::cert_check::{AxiomApp, ProofCert};
+use lattice_core::{CaptureCert, Goal, Label, LinExpr, MonoidProp, VarRange};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,12 +74,16 @@ pub struct CertSite {
 #[derive(Clone, Debug)]
 pub struct ObligationRequest {
     pub function: String,
+    pub id: u32,
     pub tag: String,
     pub kind: ObligationKind,
     pub goal: Goal,
     pub tactic: String,
     pub span: Span,
     pub site: Option<CertSite>,
+    /// A proposed certificate for non-arithmetic obligations.  The pipeline
+    /// re-checks it before attaching a `CertRef` to the Core instruction.
+    pub proof: Option<ProofCert>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -89,6 +94,9 @@ pub struct Lowered {
     pub captures: Vec<(String, CaptureCert)>,
     /// Contract clauses that could not be translated into the linear fragment.
     pub contract_skips: Vec<(String, String)>,
+    /// Statement-position `par` results whose lane values are not all `()`.
+    /// The policy gate turns these into E7002 when `UselessValue` is enabled.
+    pub par_discards: Vec<(Span, String)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -796,6 +804,10 @@ pub struct Lowerer<'a> {
     /// taken by that block so nested blocks do not see it (D-47).
     fn_body_ret: Option<Type>,
     expected: Option<Type>,
+    /// The pattern of the `let` whose value is being lowered. A `par` uses this
+    /// only to avoid declaring the same lane name twice when the surrounding
+    /// tuple pattern is about to bind it; nested expressions clear it.
+    destination_pattern: Option<lattice_ast::surface::Pattern>,
     generic_names: BTreeSet<String>,
     generic_bounds: BTreeMap<String, Vec<String>>,
     leaked: BTreeSet<(String, u32, u32)>,
@@ -816,6 +828,7 @@ pub struct Lowerer<'a> {
     loop_exit: Option<RegionId>,
     loop_state_args: Vec<ValueId>,
     policy_notes: Vec<(String, String)>,
+    par_discards: Vec<(Span, String)>,
     reqs: Vec<ObligationRequest>,
     diags: Vec<Diagnostic>,
     captures: Vec<(String, CaptureCert)>,
@@ -843,6 +856,7 @@ impl<'a> Lowerer<'a> {
             self_ty: None,
             fn_body_ret: None,
             expected: None,
+            destination_pattern: None,
             generic_names: BTreeSet::new(),
             generic_bounds: BTreeMap::new(),
             leaked: BTreeSet::new(),
@@ -862,6 +876,7 @@ impl<'a> Lowerer<'a> {
             loop_exit: None,
             loop_state_args: Vec::new(),
             policy_notes: Vec::new(),
+            par_discards: Vec::new(),
             reqs: Vec::new(),
             diags: Vec::new(),
             captures: Vec::new(),
@@ -888,6 +903,11 @@ impl<'a> Lowerer<'a> {
     /// Contract clauses whose translation left the linear fragment.
     pub fn take_contract_skips(&mut self) -> Vec<(String, String)> {
         std::mem::take(&mut self.contract_skips)
+    }
+
+    /// Statement-position `par` discards collected for the policy gate.
+    pub fn take_par_discards(&mut self) -> Vec<(Span, String)> {
+        std::mem::take(&mut self.par_discards)
     }
 
     /// Diagnostics accumulated by lowering.
@@ -1187,6 +1207,18 @@ impl<'a> Lowerer<'a> {
                     .collect::<Option<Vec<_>>>()?;
                 Some(Type::new(TypeKind::Tuple(fields), span))
             }
+            Op::ParJoin { lanes } => {
+                let fields = ins
+                    .operands
+                    .iter()
+                    .map(|v| types.get(v).cloned())
+                    .collect::<Option<Vec<_>>>()?;
+                if *lanes == 1 {
+                    fields.first().cloned()
+                } else {
+                    Some(Type::new(TypeKind::Tuple(fields), span))
+                }
+            }
             Op::Construct { ty, .. } => {
                 let head = ty.split(['[', '<']).next()?.trim();
                 if is_plain_type_name(head) {
@@ -1467,12 +1499,14 @@ impl<'a> Lowerer<'a> {
         let tag = format!("{}#{}", kind.name(), self.obligations);
         self.reqs.push(ObligationRequest {
             function: self.fn_name.clone(),
+            id: self.obligations,
             tag: tag.clone(),
             kind,
             goal,
             tactic: tactic.to_string(),
             span,
             site,
+            proof: None,
         });
         tag
     }
@@ -2109,6 +2143,31 @@ impl<'a> Lowerer<'a> {
         );
     }
 
+    /// The source-level operands of a valued `par` join. During lowering the
+    /// join still names every lane, including lanes whose runtime representation
+    /// is erased. Destructuring must use these operands directly: projecting the
+    /// constructed tuple by the original lane index is invalid when an earlier
+    /// lane was unit/never and therefore has no field.
+    fn par_components(&self, value: ValueId) -> Option<Vec<(Operand, Type)>> {
+        let ins = self
+            .regions
+            .iter()
+            .flat_map(|r| r.instrs.iter())
+            .find(|ins| ins.result == Some(value) && matches!(ins.op, Op::ParJoin { .. }))?;
+        if !matches!(ins.op, Op::ParJoin { lanes } if lanes as usize == ins.operands.len()) {
+            return None;
+        }
+        ins.operands
+            .iter()
+            .map(|operand| {
+                Some((
+                    Operand::Value(*operand),
+                    self.value_ty.get(operand)?.clone(),
+                ))
+            })
+            .collect()
+    }
+
     fn materialise(&mut self, v: &Typed) -> ValueId {
         match v.op.clone() {
             Operand::Value(x) => {
@@ -2181,7 +2240,13 @@ impl<'a> Lowerer<'a> {
                 if let Some(t) = ty {
                     check_literal_against(t, value)?;
                 }
-                let v = self.lower_expr_expected(value, ty.as_ref())?;
+                // A `par` introduces its lane names in the enclosing scope. If
+                // this `let` pattern binds those same names, let the pattern do
+                // the binding instead of declaring each name a second time.
+                self.destination_pattern = Some(pattern.clone());
+                let lowered = self.lower_expr_expected(value, ty.as_ref());
+                self.destination_pattern = None;
+                let v = lowered?;
                 if let Some(t) = ty {
                     self.check_typed(t, &v, value)?;
                 }
@@ -2562,6 +2627,12 @@ impl<'a> Lowerer<'a> {
             }
             Stmt::Expr(e) => {
                 let v = self.lower_expr(e)?;
+                // §4.6.5: a statement-position `par` may discard only unit
+                // lane results. The tuple of all-unit lanes is also a valid
+                // discard; a tuple containing a runtime value is not.
+                if matches!(e.kind, ExprKind::Par { .. }) && !par_result_is_unit(&v.ty) {
+                    self.par_discards.push((e.span, v.ty.describe()));
+                }
                 // A discarded non-unit expression is the `E7002` policy case;
                 // record the fact so the gate can report it.
                 if !matches!(v.ty.kind, TypeKind::Unit | TypeKind::Never)
@@ -2630,11 +2701,22 @@ impl<'a> Lowerer<'a> {
             Pattern::Wild(_) | Pattern::Range { .. } | Pattern::PathRange { .. } => {}
             Pattern::Lit(_, _) => {}
             Pattern::Tuple(ps, _) => {
-                let base = self.materialise(&Typed {
-                    op,
-                    ty: ty.clone(),
-                    label,
-                });
+                // A par join is not necessarily represented as a runtime tuple
+                // after erasure. Keep its lane operands for source-level
+                // destructuring instead of manufacturing field projections.
+                let par_components = match op {
+                    Operand::Value(value) => self.par_components(value),
+                    Operand::Lit(_) => None,
+                };
+                let base = if par_components.is_some() {
+                    None
+                } else {
+                    Some(self.materialise(&Typed {
+                        op: op.clone(),
+                        ty: ty.clone(),
+                        label,
+                    }))
+                };
                 // Each element is bound to *its* component type, never to the
                 // tuple type: `let (rc, st, db) = f();` with `f` returning
                 // `(c_int, Option[Stmt], own Db)` must not make `rc` an owned
@@ -2645,18 +2727,46 @@ impl<'a> Lowerer<'a> {
                     _ => None,
                 };
                 for (i, p) in ps.iter().enumerate() {
+                    let elem_ty = comps
+                        .as_ref()
+                        .map(|ts| ts[i].clone())
+                        .unwrap_or_else(|| ty.clone());
+                    if let Some((component_op, component_ty)) = par_components
+                        .as_ref()
+                        .and_then(|components| components.get(i))
+                        .cloned()
+                    {
+                        let component_ty =
+                            if matches!(elem_ty.kind, TypeKind::Unit | TypeKind::Never) {
+                                elem_ty
+                            } else {
+                                component_ty
+                            };
+                        self.bind_pattern(p, component_ty, component_op, label)?;
+                        continue;
+                    }
+                    // Unit/never fields have no runtime representation. Keep
+                    // the source-level binding as a ghost value instead of
+                    // emitting a projection into an empty aggregate.
+                    if matches!(elem_ty.kind, TypeKind::Unit | TypeKind::Never) {
+                        self.bind_pattern(p, elem_ty, Operand::Lit(LitVal::Unit), label)?;
+                        continue;
+                    }
                     let v = self.emit(
                         Op::Field {
                             index: i as u32,
                             ty: type_key(&ty),
                         },
-                        vec![base],
+                        vec![base.ok_or_else(|| {
+                            Diagnostic::new(
+                                ErrorCode::Erasure,
+                                ty.span,
+                                "par lane component has no runtime operand".to_string(),
+                            )
+                            .with_subcode("PAR_COMPONENT")
+                        })?],
                         vec![],
                     );
-                    let elem_ty = comps
-                        .as_ref()
-                        .map(|ts| ts[i].clone())
-                        .unwrap_or_else(|| ty.clone());
                     self.set_result_ty(v, elem_ty.clone());
                     self.bind_pattern(p, elem_ty, Operand::Value(v), label)?;
                 }
@@ -2805,7 +2915,80 @@ fn line_of(span: Span) -> u32 {
     span.start
 }
 
+/// Whether a `par` result contains no runtime value. For multiple lanes the
+/// result is a tuple in lane order, so every component must be unit/never.
+fn par_result_is_unit(ty: &Type) -> bool {
+    fn unit_or_never(ty: &Type) -> bool {
+        matches!(ty.kind, TypeKind::Unit | TypeKind::Never)
+    }
+    unit_or_never(ty)
+        || matches!(&ty.kind, TypeKind::Tuple(fields) if fields.iter().all(unit_or_never))
+}
+
+/// Names bound by a pattern, used only to coalesce a `par` lane binding with
+/// the surrounding destructuring pattern. Variant names are not value bindings
+/// and are deliberately not included.
+fn pattern_binding_names(pattern: &lattice_ast::surface::Pattern, out: &mut BTreeSet<String>) {
+    use lattice_ast::surface::Pattern;
+    match pattern {
+        Pattern::Bind(id) | Pattern::Ref(id) | Pattern::Own(id) => {
+            out.insert(id.name.clone());
+        }
+        Pattern::Tuple(patterns, _) => {
+            for pattern in patterns {
+                pattern_binding_names(pattern, out);
+            }
+        }
+        Pattern::Path { args, .. } => {
+            if let Some(args) = args {
+                for pattern in args {
+                    pattern_binding_names(pattern, out);
+                }
+            }
+        }
+        Pattern::Struct { fields, .. } => {
+            for (_, pattern) in fields {
+                if let Some(pattern) = pattern {
+                    pattern_binding_names(pattern, out);
+                }
+            }
+        }
+        Pattern::Range { lo, hi, .. } => {
+            pattern_binding_names(lo, out);
+            pattern_binding_names(hi, out);
+        }
+        Pattern::Wild(_) | Pattern::Lit(_, _) | Pattern::PathRange { .. } => {}
+    }
+}
+
 impl<'a> Lowerer<'a> {
+    fn lower_call_argument(
+        &mut self,
+        e: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<Typed, Diagnostic> {
+        // §4.2: passing an existing `&mut T` to a `&mut T` parameter is an
+        // implicit reborrow, not a move. Keep ordinary path lowering (and thus
+        // `let r2 = r;`) as a move; only call arguments get this exception.
+        let reborrow = match (&e.kind, expected.map(|t| &t.kind)) {
+            (ExprKind::Path { path, args }, Some(TypeKind::Borrow { mutable: true, .. }))
+                if args.is_empty() && path.segments.len() == 1 =>
+            {
+                let name = &path.segments[0].name;
+                self.lookup(name)
+                    .is_some_and(|b| matches!(b.ty.kind, TypeKind::Borrow { mutable: true, .. }))
+            }
+            _ => false,
+        };
+        if reborrow {
+            let ExprKind::Path { path, .. } = &e.kind else {
+                unreachable!()
+            };
+            return self.use_binding(&path.segments[0].name, e.span, false);
+        }
+        self.lower_expr_expected(e, expected)
+    }
+
     fn lower_expr_expected(
         &mut self,
         e: &Expr,
@@ -2822,6 +3005,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_expr(&mut self, e: &Expr) -> Result<Typed, Diagnostic> {
+        // Destination patterns apply only to the top-level `par` being lowered.
+        // Taking the option here also prevents a nested `par` in a call or
+        // tuple from accidentally inheriting its parent's pattern.
+        let par_destination = if matches!(&e.kind, ExprKind::Par { .. }) {
+            self.destination_pattern.take()
+        } else {
+            self.destination_pattern.take();
+            None
+        };
         match &e.kind {
             ExprKind::Lit(l) => {
                 let mut t = self.lower_lit(l, e.span);
@@ -3233,7 +3425,9 @@ impl<'a> Lowerer<'a> {
                 body,
                 e.span,
             ),
-            ExprKind::Par { with, lanes } => self.lower_par(with.as_ref(), lanes, e.span),
+            ExprKind::Par { with, lanes } => {
+                self.lower_par(with.as_ref(), lanes, par_destination.as_ref(), e.span)
+            }
             ExprKind::Closure {
                 is_async,
                 is_move,
@@ -4507,12 +4701,403 @@ fn ty_var(t: &Typed) -> String {
 }
 
 impl<'a> Lowerer<'a> {
+    fn fixed_array(ty: &Type) -> Option<(Type, u32)> {
+        let args = type_args(ty);
+        let elem = match args.first() {
+            Some(TypeArg::Type(ty)) => ty.clone(),
+            _ => return None,
+        };
+        let len = args
+            .get(1)
+            .and_then(type_arg_expr)
+            .and_then(|e| const_int(&e))?;
+        Some((elem, u32::try_from(len).ok()?))
+    }
+
+    fn array_type(elem: &Type, len: u32, span: Span) -> Type {
+        let length = Expr::new(
+            ExprKind::Lit(Lit::Int {
+                value: len as i128,
+                suffix: None,
+            }),
+            span,
+        );
+        Type::new(
+            TypeKind::Path {
+                path: Path::single(Ident::new("Arr", span)),
+                args: vec![TypeArg::Type(elem.clone()), TypeArg::Const(length)],
+            },
+            span,
+        )
+    }
+
+    fn path_function(&self, expr: &Expr) -> Option<(String, FnSignature)> {
+        let ExprKind::Path { path, .. } = &expr.kind else {
+            return None;
+        };
+        let sig = self
+            .table
+            .function(&self.module, path)
+            .or_else(|| self.table.standard_in(&self.module, path))?
+            .clone();
+        if sig.has_self() {
+            return None;
+        }
+        Some((sig.symbol.clone(), sig))
+    }
+
+    fn const_operand(&mut self, value: i128, ty: Type) -> ValueId {
+        self.materialise(&Typed {
+            op: Operand::Lit(LitVal::Int(value)),
+            ty,
+            label: Label::Public,
+        })
+    }
+
+    fn emit_function_call(
+        &mut self,
+        symbol: &str,
+        sig: &FnSignature,
+        args: Vec<ValueId>,
+        actual: Vec<Type>,
+        span: Span,
+    ) -> (ValueId, Type) {
+        let (ret, instantiated) = self.instantiate(sig, &[], &actual, None);
+        let params = instantiated
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !matches!(sig.params[*i].kind, ParamKind::AttrOnly(_)))
+            .map(|(i, ty)| {
+                ty.or_else(|| actual.get(i).cloned())
+                    .unwrap_or_else(|| path_type("?", span))
+            })
+            .collect();
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(symbol.to_string()),
+                nargs: args.len() as u32,
+            },
+            args,
+            Vec::new(),
+        );
+        self.annotate_call(value, params, vec![ret.clone()]);
+        self.set_result_ty(value, ret.clone());
+        (value, ret)
+    }
+
+    fn reduction_law(&self, symbol: &str) -> Option<(String, usize, MonoidProp)> {
+        let short = symbol.rsplit("::").next().unwrap_or(symbol);
+        for key in [symbol.to_string(), self.fn_name.clone(), short.to_string()] {
+            if let Some(laws) = self.table.diff_laws.get(&key) {
+                for (clause, law) in laws.iter().enumerate() {
+                    if matches!(law, MonoidProp::Associative { op } if op.rsplit("::").next() == Some(short))
+                    {
+                        return Some((key, clause, law.clone()));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Lower `Arr::from_static("…")` to an owned fixed array. The constructor
+    /// was previously recognized only for its result type, leaving a call to a
+    /// nonexistent `Arr::from_static` symbol in Core. Byte stores give both
+    /// backends the same concrete array representation and let the normal
+    /// non-escaping promotion pass handle local temporaries.
+    fn lower_arr_from_static(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`Arr::from_static` expects one string or byte-string literal",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let bytes = match &args[0].kind {
+            ExprKind::Lit(Lit::Str(text)) => text.as_bytes().to_vec(),
+            ExprKind::Lit(Lit::ByteStr(bytes)) => bytes.clone(),
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    args[0].span,
+                    "`Arr::from_static` requires a string or byte-string literal",
+                )
+                .with_subcode("TYPE_MISMATCH"))
+            }
+        };
+        let len = u32::try_from(bytes.len()).map_err(|_| {
+            Diagnostic::new(ErrorCode::Type, span, "static array is too large")
+                .with_subcode("TENSOR_SHAPE")
+        })?;
+        let expected = self.expected.as_ref().and_then(|ty| {
+            (head_name(ty) == "Arr")
+                .then(|| Self::fixed_array(ty))
+                .flatten()
+        });
+        let (elem_ty, len) = if let Some((expected_elem, expected_len)) = expected {
+            if head_name(&expected_elem) != "u8" || expected_len != len {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "static literal has {} byte(s), but the expected array has type {}",
+                        bytes.len(),
+                        expected_elem.describe()
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            (expected_elem, expected_len)
+        } else {
+            (path_type("u8", span), len)
+        };
+        let out_ty = Self::array_type(&elem_ty, len, span);
+        let output = self.emit_typed(
+            Op::Alloc {
+                ty: type_key(&elem_ty),
+                count: len,
+            },
+            Vec::new(),
+            Vec::new(),
+            out_ty.clone(),
+        );
+        for (index, byte) in bytes.into_iter().enumerate() {
+            let index_value = self.const_operand(index as i128, path_type("u64", span));
+            let byte_value =
+                self.materialise(&Typed::lit(LitVal::Int(byte as i128), elem_ty.clone()));
+            self.emit_void(
+                Op::Write {
+                    ty: type_key(&elem_ty),
+                },
+                vec![output, index_value, byte_value],
+                Vec::new(),
+            );
+        }
+        Ok(Typed {
+            op: Operand::Value(output),
+            ty: out_ty,
+            label: Label::Public,
+        })
+    }
+
+    fn lower_fixed_par(
+        &mut self,
+        array: &Expr,
+        function: &Expr,
+        init: Option<&Expr>,
+        reduce: bool,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let array_value = self.lower_expr(array)?;
+        let Some((elem_ty, len)) = Self::fixed_array(&array_value.ty) else {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                array.span,
+                "parallel iterator lowering currently requires a fixed-size `Arr[T, N]`",
+            )
+            .with_subcode("TENSOR_SHAPE"));
+        };
+        let Some((symbol, sig)) = self.path_function(function) else {
+            return Err(Diagnostic::new(
+                ErrorCode::Name,
+                function.span,
+                "parallel iterator lowering requires a named function",
+            )
+            .with_subcode("UNKNOWN_NAME"));
+        };
+        let base = self.materialise(&array_value);
+        let expected_params = if reduce { 2 } else { 1 };
+        if sig.params.len() != expected_params {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                function.span,
+                format!("parallel iterator function expects {expected_params} argument(s)"),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+
+        if !reduce {
+            // The return type is the signature result, not its first parameter.
+            let (out_elem, _) = self.instantiate(&sig, &[], std::slice::from_ref(&elem_ty), None);
+            let out_ty = Self::array_type(&out_elem, len, span);
+            let output = self.emit_typed(
+                Op::Alloc {
+                    ty: type_key(&out_elem),
+                    count: len,
+                },
+                Vec::new(),
+                Vec::new(),
+                out_ty.clone(),
+            );
+            for index in 0..len {
+                let i = self.const_operand(index as i128, path_type("u64", span));
+                let element = self.emit_typed(
+                    Op::Read {
+                        ty: type_key(&elem_ty),
+                    },
+                    vec![base, i],
+                    Vec::new(),
+                    elem_ty.clone(),
+                );
+                let (mapped, _) = self.emit_function_call(
+                    &symbol,
+                    &sig,
+                    vec![element],
+                    vec![elem_ty.clone()],
+                    span,
+                );
+                let i = self.const_operand(index as i128, path_type("u64", span));
+                self.emit_void(
+                    Op::Write {
+                        ty: type_key(&out_elem),
+                    },
+                    vec![output, i, mapped],
+                    Vec::new(),
+                );
+            }
+            return Ok(Typed {
+                op: Operand::Value(output),
+                ty: out_ty,
+                label: array_value.label,
+            });
+        }
+
+        let init_expr = init.ok_or_else(|| {
+            Diagnostic::new(ErrorCode::Type, span, "par_reduce requires an initializer")
+                .with_subcode("TYPE_MISMATCH")
+        })?;
+        let init_value = self.lower_expr(init_expr)?;
+        let init_ty = init_value.ty.clone();
+        let init = self.materialise(&init_value);
+        let mut values = vec![init];
+        let mut types = vec![init_ty.clone()];
+        for index in 0..len {
+            let i = self.const_operand(index as i128, path_type("u64", span));
+            let element = self.emit_typed(
+                Op::Read {
+                    ty: type_key(&elem_ty),
+                },
+                vec![base, i],
+                Vec::new(),
+                elem_ty.clone(),
+            );
+            values.push(element);
+            types.push(elem_ty.clone());
+        }
+        if values.len() == 1 {
+            return Ok(Typed {
+                op: Operand::Value(init),
+                ty: init_ty,
+                label: array_value.label.join(init_value.label),
+            });
+        }
+
+        let mut last_site = None;
+        for step in lattice_core::reduction_plan(values.len(), lattice_ast::core::ReduceOrder::Tree)
+            .expect("nonempty reduction has a plan")
+        {
+            let lhs_ty = types[step.lhs].clone();
+            let rhs_ty = types[step.rhs].clone();
+            let region = self.regions[self.cur].id;
+            let instruction = self.regions[self.cur].instrs.len();
+            let (value, ret) = self.emit_function_call(
+                &symbol,
+                &sig,
+                vec![values[step.lhs], values[step.rhs]],
+                vec![lhs_ty, rhs_ty],
+                span,
+            );
+            if type_key(&ret) != type_key(&types[step.lhs]) {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    function.span,
+                    "par_reduce function must return its accumulator type",
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            values.push(value);
+            types.push(ret);
+            last_site = Some(CertSite {
+                region,
+                instr: instruction,
+            });
+        }
+        let result = *values.last().expect("reduction result");
+        let result_ty = types.last().expect("reduction result type").clone();
+        let short = symbol.rsplit("::").next().unwrap_or(&symbol).to_string();
+        let declared = self.reduction_law(&symbol);
+        let law = declared
+            .as_ref()
+            .map(|(_, _, law)| law.clone())
+            .unwrap_or_else(|| MonoidProp::associative(short.clone()));
+        let proof = declared.as_ref().map(|(owner, clause, law)| {
+            ProofCert::AxiomApp(AxiomApp {
+                lemma: owner.clone(),
+                args: Vec::new(),
+                clause: *clause,
+                monoid: Some(law.clone()),
+            })
+        });
+        self.obligations += 1;
+        let id = self.obligations;
+        self.reqs.push(ObligationRequest {
+            function: self.fn_name.clone(),
+            id,
+            tag: format!("contract#{id}"),
+            kind: ObligationKind::Contract,
+            goal: Goal::new(format!("associative reduction for `{short}`")).with_monoid(law),
+            tactic: "auto".to_string(),
+            span,
+            site: last_site,
+            proof,
+        });
+        Ok(Typed {
+            op: Operand::Value(result),
+            ty: result_ty,
+            label: array_value.label.join(init_value.label),
+        })
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        if let ExprKind::Path { path, .. } = &callee.kind {
+            let owner = path
+                .segments
+                .len()
+                .checked_sub(2)
+                .and_then(|index| path.segments.get(index))
+                .map(|id| id.name.as_str());
+            let name = path
+                .segments
+                .last()
+                .map(|id| id.name.as_str())
+                .unwrap_or("");
+            if owner == Some("Arr") && name == "from_static" {
+                return self.lower_arr_from_static(args, span);
+            }
+            match name {
+                "par_map" if args.len() == 2 => {
+                    return self.lower_fixed_par(&args[0], &args[1], None, false, span);
+                }
+                "par_reduce" if args.len() == 3 => {
+                    return self.lower_fixed_par(&args[0], &args[2], Some(&args[1]), true, span);
+                }
+                "par_map" | "par_reduce" => {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`par_map(array, f)` expects two arguments; `par_reduce(array, init, f)` expects three",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                _ => {}
+            }
+        }
         let (name, target, sig, explicit, external, constructor) = match &callee.kind {
             ExprKind::Path {
                 path,
@@ -4655,9 +5240,21 @@ impl<'a> Lowerer<'a> {
             if let Some(t) = &formal {
                 check_literal_against(t, a)?;
             }
-            let t = self.lower_expr_expected(a, formal.as_ref())?;
-            if let Some(tformal) = &formal {
-                self.check_typed(tformal, &t, a)?;
+            let t = self.lower_call_argument(a, formal.as_ref())?;
+            if let (Some(signature), Some(tformal)) = (&sig, &formal) {
+                // Include the argument currently being checked when inferring
+                // the callee's generics. Otherwise a const-generic formal such
+                // as `&Arr[u8, n]` is compared with a concrete static array
+                // before `n` has had a chance to become its literal length.
+                let mut with_current = actual.clone();
+                with_current.push(t.ty.clone());
+                let inferred = self
+                    .instantiate(signature, &explicit, &with_current, None)
+                    .1
+                    .get(i)
+                    .cloned()
+                    .flatten();
+                self.check_typed(inferred.as_ref().unwrap_or(tformal), &t, a)?;
             }
             actual.push(t.ty.clone());
             label = label.join(t.label);
@@ -5140,6 +5737,23 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        match name {
+            "par_map" if args.len() == 1 => {
+                return self.lower_fixed_par(recv, &args[0], None, false, span);
+            }
+            "par_reduce" if args.len() == 2 => {
+                return self.lower_fixed_par(recv, &args[1], Some(&args[0]), true, span);
+            }
+            "par_map" | "par_reduce" => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "method arity does not match `par_map(f)` or `par_reduce(init, f)`",
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            _ => {}
+        }
         let preliminary = self
             .receiver_type(recv)
             .and_then(|t| self.method_signature(&t, name));
@@ -5210,7 +5824,7 @@ impl<'a> Lowerer<'a> {
             if let Some(t) = &formal {
                 check_literal_against(t, a)?;
             }
-            let t = self.lower_expr_expected(a, formal.as_ref())?;
+            let t = self.lower_call_argument(a, formal.as_ref())?;
             if let Some(tformal) = &formal {
                 if name == "cmp"
                     && scalar_primitive(&r.ty).is_some()
@@ -5486,7 +6100,15 @@ impl<'a> Lowerer<'a> {
         // values is not modelled here (see REVIEW.md).
         let r = self.lower_borrowed_receiver(recv)?;
         let base = self.materialise(&r);
-        let idx = self.lower_borrowed_receiver(index)?;
+        // An index is an index/length context, not a use of the array's
+        // element type or of the function's return type. In particular, the
+        // outer `-> u8` must not turn the literal in `xs[1]` into an i8 SSA
+        // value that LLVM then uses in an i64 address calculation.
+        let old_expected = self.expected.clone();
+        self.expected = Some(path_type("u64", span));
+        let idx_result = self.lower_borrowed_receiver(index);
+        self.expected = old_expected;
+        let idx = idx_result?;
         let idx_op = self.materialise(&idx);
         // The element type comes from the *array*, seen through `own` and `&`:
         // `arr[i]` on an `own Arr[u64, 2]` used to fall through to `u8`, which
@@ -7190,49 +7812,171 @@ impl<'a> Lowerer<'a> {
         &mut self,
         within: Option<&Ident>,
         lanes: &[lattice_ast::surface::Lane],
+        destination: Option<&lattice_ast::surface::Pattern>,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        let join = self.new_region("par.join");
-        let mut lane_args = Vec::new();
-        let mut result_ty = Type::unit(span);
-        let mut label = Label::Public;
-        for (i, lane) in lanes.iter().enumerate() {
-            let lane_reg = self.new_region(&format!("par.lane{i}"));
-            let cur = self.regions[self.cur].id;
-            self.set_term(
-                cur,
-                Terminator::Jmp {
-                    target: lane_reg,
-                    args: vec![],
-                },
-            );
-            self.cur = self.index_of(lane_reg);
-            let t = self.lower_expr(&lane.value)?;
-            result_ty = t.ty.clone();
-            label = label.join(t.label);
-            let a = self.materialise(&t);
-            lane_args.push(a);
-            self.set_term(
-                lane_reg,
-                Terminator::Jmp {
-                    target: join,
-                    args: vec![a],
-                },
-            );
-        }
-        self.cur = self.index_of(join);
-        self.emit_void(
-            Op::ParJoin {
-                lanes: lanes.len() as u32,
-            },
-            lane_args.clone(),
-            vec![],
-        );
+        // §4.6.5 explicitly permits a sequential schedule. Lower each lane in
+        // source order into the current region, then make the fork/join value
+        // explicit. Keeping the lane values on `ParJoin` (rather than jumping
+        // through an unbound join parameter) is what makes both the VM and the
+        // LLVM backend observe the same tuple.
         let _ = within;
-        let pv = self.fresh_value();
-        self.regions[self.cur].params.push((pv, result_ty.clone()));
+        if lanes.is_empty() {
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`par` needs at least one lane".to_string(),
+                )
+                .with_subcode("PAR_EMPTY"),
+            );
+            return Ok(Typed::unit(span));
+        }
+
+        let mut destination_names = BTreeSet::new();
+        if let Some(pattern) = destination {
+            pattern_binding_names(pattern, &mut destination_names);
+        }
+        let mut seen_names = BTreeSet::new();
+        let outer_names: BTreeSet<String> = self
+            .env
+            .iter()
+            .flat_map(|scope| scope.keys().cloned())
+            .collect();
+        // Shared reads may coexist; a move, mutation, or mutable borrow must
+        // not overlap any other lane's footprint. Keep the two sets separate:
+        // treating every free variable as an overlapping footprint would reject
+        // ordinary Copy arguments such as `consume(x)` in two lanes.
+        let mut footprints: Vec<(BTreeSet<String>, BTreeSet<String>)> =
+            Vec::with_capacity(lanes.len());
+        let mut lane_values = Vec::with_capacity(lanes.len());
+        let mut lane_types = Vec::with_capacity(lanes.len());
+        let mut label = Label::Public;
+        for lane in lanes {
+            // Lane result names become visible only after the join. Compute
+            // captures against the fixed outer environment so one lane cannot
+            // accidentally become another lane's input.
+            let analysis = capture::analyse(&[], &lane.value, &outer_names, false);
+            let mut shared = BTreeSet::new();
+            let mut exclusive = BTreeSet::new();
+            for name in &analysis.free {
+                let Some(bind) = self.lookup(name) else {
+                    continue;
+                };
+                let mutable_reference = matches!(
+                    bind.ty.strip_mode().kind,
+                    TypeKind::Borrow { mutable: true, .. }
+                );
+                let shared_borrow = analysis.borrowed.contains(name)
+                    && !analysis.mutated.contains(name)
+                    && !analysis.moved.contains(name);
+                let is_exclusive = analysis.mutated.contains(name)
+                    || mutable_reference
+                    || (bind.linear && !shared_borrow);
+                if is_exclusive {
+                    exclusive.insert(name.clone());
+                } else {
+                    shared.insert(name.clone());
+                }
+            }
+            let mut overlap = None;
+            for (previous_shared, previous_exclusive) in &footprints {
+                for name in &exclusive {
+                    if previous_shared.contains(name) || previous_exclusive.contains(name) {
+                        overlap = Some(name.clone());
+                        break;
+                    }
+                }
+                if overlap.is_none() {
+                    for name in &shared {
+                        if previous_exclusive.contains(name) {
+                            overlap = Some(name.clone());
+                            break;
+                        }
+                    }
+                }
+                if overlap.is_some() {
+                    break;
+                }
+            }
+            if let Some(name) = overlap {
+                return Err(Diagnostic::new(
+                    ErrorCode::Leak,
+                    lane.span,
+                    format!("par lane footprints overlap on `{name}`"),
+                )
+                .with_subcode("PAR_ALIAS"));
+            }
+            footprints.push((shared, exclusive));
+            if !seen_names.insert(lane.name.name.clone()) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Name,
+                        lane.span,
+                        format!("duplicate `par` lane binding `{}`", lane.name.name).to_string(),
+                    )
+                    .with_subcode("PAR_DUPLICATE"),
+                );
+            }
+            let typed = self.lower_expr(&lane.value)?;
+            if let Some(proof) = &lane.by {
+                self.record_proof(proof);
+            }
+            label = label.join(typed.label);
+            lane_values.push(self.materialise(&typed));
+            lane_types.push(typed.ty);
+        }
+
+        // A single-lane `par` yields that binding directly; multiple lanes
+        // yield their tuple in lane order (§4.6.5, G-13).
+        let result_ty = if lane_types.len() == 1 {
+            lane_types[0].clone()
+        } else {
+            Type::new(TypeKind::Tuple(lane_types.clone()), span)
+        };
+        let joined = self.emit_typed(
+            Op::ParJoin {
+                lanes: lane_values.len() as u32,
+            },
+            lane_values.clone(),
+            vec![],
+            result_ty.clone(),
+        );
+
+        // The lane names are visible after the expression. When the surrounding
+        // `let` pattern already binds a name, leave that binding to the pattern;
+        // otherwise project the corresponding component of the joined tuple.
+        for (index, (lane, ty)) in lanes.iter().zip(lane_types.iter()).enumerate() {
+            if destination_names.contains(&lane.name.name) {
+                continue;
+            }
+            let operand = if matches!(ty.kind, TypeKind::Unit | TypeKind::Never) {
+                Operand::Lit(LitVal::Unit)
+            } else if lane_values.len() == 1 {
+                Operand::Value(joined)
+            } else {
+                let field = self.emit(
+                    Op::Field {
+                        index: index as u32,
+                        ty: type_key(&result_ty),
+                    },
+                    vec![joined],
+                    vec![],
+                );
+                self.set_result_ty(field, ty.clone());
+                Operand::Value(field)
+            };
+            self.declare(&lane.name.name, ty.clone(), operand, label, false);
+            self.binding_span(&lane.name.name, lane.name.span);
+            self.push_binding_facts(&lane.name.name, ty);
+        }
+
         Ok(Typed {
-            op: Operand::Value(pv),
+            op: if matches!(result_ty.kind, TypeKind::Unit | TypeKind::Never) {
+                Operand::Lit(LitVal::Unit)
+            } else {
+                Operand::Value(joined)
+            },
             ty: result_ty,
             label,
         })

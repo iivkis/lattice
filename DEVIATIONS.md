@@ -11,10 +11,12 @@ LLVM/clang); помеченные **не сделано** — работа, ко
 не меняет семантику молча: если правило не проверяется, соответствующая
 диагностика отсутствует, а не подменяется успехом.
 
-Текущий проход (2026-12-25, ветка `arena/96a33477-lattice`) обновляет D-39 и
-D-48 и добавляет D-52/D-53. Это частичные реализации с регрессиями, а не заявка
-на полную conformance §11.3/§16: авторитетный текст этих разделов ещё нужно
-найти и сверить.
+Текущий проход (2026-12-25, ветка `arena/96a33477-lattice`) обновляет D-39,
+D-48, D-49 и D-52/D-53 и добавляет D-54…D-56 для source `par`, multi-return ABI
+и mutable-borrow предикатов/reborrow. Нормативный текст v3.0.6, включая §11.3/§11.4
+и §16, сохранён в `docs/LATTICE_v3.0.6_SPEC.md`; сверка выполняется по нему, а не
+по комментариям или описаниям PR. Это частичные реализации с регрессиями, а не
+заявка на полную conformance §11.3/§16 или 33/33 suites.
 
 ## D-01 — библиотека написана не полностью: `core` и чистые `std`-алгоритмы — **не сделано**
 
@@ -51,12 +53,16 @@ D-48 и добавляет D-52/D-53. Это частичные реализац
 
 ## D-02 — приёмочные сьюты §16: полное покрытие отсутствует — **не сделано**
 
-В v3.0.6 спецификация перечисляет 33 сьюты. `lat test --suite <1..32>` существует,
-но `--suite N` выбирает `#[test]`-функции по остатку индекса на 32 — это
+В v3.0.6 спецификация перечисляет 33 сьюты. `lat test --suite <1..33>` существует,
+но `--suite N` выбирает `#[test]`-функции по остатку индекса на 33 — это
 явная заглушка, документированная в `REVIEW.md` (этап 6), а не отображение
 §16. В репозитории есть частичные измерения (например, сьюты 31 и 33), но
-полностью не покрыта ни одна. Стресс-прогоны TSan/ASan (сьюты 23–24) не
-выполнялись, поэтому заявка «0 гонок/утечек» не подтверждена (см. `STATUS.md`).
+полностью не покрыта ни одна. `lat test --suite all` без source file по-прежнему
+возвращает usage error; это не заменяет семантический suite runner. Library-level
+multi/replay tests проходят; source-level valued `par` и его schedule replay
+проверены в `tests/par.rs`, но byte-identical replay для suites 23–24 не проверен.
+Стресс-прогоны TSan/ASan (сьюты 23–24) не выполнялись, поэтому заявка
+«0 гонок/утечек» не подтверждена (см. `STATUS.md` и D-54).
 
 ## D-03 — коды §15, не видимые статическому аудиту — **не сделано**
 
@@ -93,7 +99,8 @@ VM-fallback). Тулчейн теперь *воспроизводим*: `Contain
 Граница, которая была здесь, снята этапом 13: параметры блоков прошиты (D-15),
 поэтому многорегиональная программа даёт валидный IR — `scripts/native-check.sh`
 собирает две области и цикл, а `vm == llvm` сходится на одном примере
-`add(3, 4) = 7`. Отдельная матрица `lat conformance` сравнивает 6480 случаев.
+`add(3, 4) = 7`. Отдельная матрица `lat conformance` сейчас сравнивает 13266
+случаев в `strict` и 13728 в `fast`.
 `opt -passes=verify` недоступен (его нет даже в образе), поэтому структурная
 проверка IR выполняется внутри `lat`.
 
@@ -157,15 +164,18 @@ forward-over-reverse: цикла по шагам нет.
 
 ## D-11 — `VM ≡ LLVM` побитово — **частично измерено, глобально не заявлено**
 
-`lat conformance --op-matrix all` действительно компилирует LIR через clang и
-сравнивает 6480 случаев текущей матрицы (`strict`) с VM: float-арифметика,
-сравнения, унарные операции, целочисленная арифметика и касты на граничных
-операндах; NaN сравнивается по классу, знак нуля различается. `scripts/native-check.sh`
-дополнительно собирает `--target c-lib` для `add(a, b) = a + b`, вызывает её из C
-и сравнивает с VM: `add(3, 4)` даёт `7` на обеих сторонах; формат архива проверяется через `ar t`, а native `main` проверяет передачу аргументов и результат. Это не полная
-сьюта 20: `ffma` не входит в матрицу, γ-выборка редукций не выполняется, а
-полный корпус/набор опкодов §11.4 не покрыт. IR также проверяется структурно
-(использование до определения, терминаторы, скобки, дубли, глобальные декларации).
+`lat conformance --op-matrix all` компилирует LIR через clang и после текущих
+правок сравнивает 13266 случаев (`strict`) и 13728 случаев (`fast`) с VM:
+float-арифметика, сравнения, унарные операции, целочисленная арифметика, касты
+и ordered scalar reductions; NaN сравнивается по классу, знак нуля различается.
+Fast включает 36 γ-bound reduction cases с exact rational reference.
+`scripts/native-check.sh` дополнительно собирает `--target c-lib` для
+`add(a, b) = a + b`, вызывает её из C и сравнивает с VM: `add(3, 4)` даёт `7` на
+обеих сторонах; формат архива проверяется через `ar t`, а native `main` проверяет
+передачу аргументов и результат. Это не полная сьюта 20: aarch64/bf16 и полный
+корпус/набор опкодов §11.4 не покрыты, source-level tensor reductions не lowering.
+IR также проверяется структурно (использование до определения, терминаторы,
+скобки, дубли, глобальные декларации).
 
 ## D-12 — исполнитель детерминирован, но без OS-адаптеров — **осознанно**
 
@@ -642,7 +652,7 @@ ret i64 %v1
 Ревизия v3.0.6 (2030 строк) заменяет 3.0.5…2.3.7. Ниже — текущее состояние,
 не первоначальный снимок итерации. Проверяемые числа — в `STATUS.md`.
 
-**Сделано (локально: 688 тестов, 52 harness, включая пример без тестов):**
+**Сделано (локально: 706 тестов, 53 harness, включая пример без тестов):**
 - §15.1 таксономия: `ErrorCode` = 58 кодов (+`E1006 PACKAGE`, `E2008 DERIVE`,
   `E4008 COST_UNDERIVABLE`, `E7013 TRAP_SITE`, `E8004 LOCK`, `E8005 VENDOR`,
   `E8006 FETCH`); `pipeline::error_code` их отображает. `audit-repo` видит 45/58,
@@ -677,8 +687,9 @@ ret i64 %v1
 2. **`verify-bundle`** — частично: доверие по публичному ключу реализовано,
    TCB-верификатор нет (D-38). **`replay`** — частично: проверка/перезапуск и
    `--entry` есть, запись трассы в CLI и остальные события VM нет (D-48).
-   **`conformance`** — текущая матрица сравнивается с LLVM; `strict` зелёный
-   при наличии clang, `fast` без γ-выборки редукций (D-49, D-51). **`lsp`** —
+   **`conformance`** — текущая matrix сравнивается с LLVM; `strict` и `fast`
+   зелёные при наличии clang, fast включает 36 γ-bound reduction cases, но полная
+   suite 20 и source-level tensor lowering ещё не закрыты (D-49, D-51). **`lsp`** —
    частичная JSON-RPC/diagnostics реализация, не полный LSP.
    `lat hash` реализован: `<file>` печатает `name #H` по функциям
    (`CoreFn.hash` = `canonical_fn`, §2.4), `--domain constants` печатает
@@ -1126,14 +1137,13 @@ audit-repo и native-check). Текущий базовый коммит и со�
   Трасса с событиями, которых программа не произвела, отвергается кодом 1;
   для v2 сравнение записей и длины выполняется до предупреждения `E8003`.
 - **Производитель трассы.** §15.2 не даёт `lat run` флага записи, поэтому CLI
-  трассу не пишет; `.latr` создаёт хост через библиотеку. Из исходного кода
-  VM пока не порождает capability-вызовов (`cap:` появляется только в тестах
-  VM), поэтому для программ языка трасса пустая, и `replay` работает как проверка
-  отсутствия событий и формата.
+  трассу не пишет; `.latr` создаёт хост через библиотеку. VM порождает `CapCheck`
+  и `Schedule` для valued `par`; для программ без таких событий трасса может
+  оставаться пустой.
 - **Остальные события.** `Clock`, `Random`, `Lock`, `Channel`, `Timer`, `Bind`,
-  `Schedule`, `Resume`, `Alloc` VM не записывает: виртуальные часы и PRNG в VM
-  не используются, `bind` не исполняется, а планировщик — в `lattice-exec`,
-  который `lat` не вызывает.
+  `Resume`, `Alloc` VM не записывает: виртуальные часы и PRNG в VM не используются,
+  `bind` не исполняется, а остальной планировщик — в `lattice-exec`, который `lat`
+  не вызывает. `Schedule` для valued `par` записывается и покрыт D-54.
 
 Тесты: `tests/replay.rs` (10), `machine::tests::capability_checks_are_recorded_in_order`.
 Инвентарь: `replay` — «частично» (`tests/cli_inventory.rs`, `docs/cli-inventory.md`).
@@ -1146,8 +1156,9 @@ audit-repo и native-check). Текущий базовый коммит и со�
   `fneg fabs fsqrt ffloor fceil ftrunc`, `fcmp`, целочисленные `add/sub/mul/div/mod`
   и `*Wrap` для `i8/u8/i32/i64/u64`, касты `f32/f64 ↔ i8/i32/i64/u64`) ×
   граничные операнды §11.4 (`0, ±0, ±1, ±∞, MIN, MAX, qNaN, sNaN, subnormal`,
-  отфильтрованные по применимости). Всего 6480 случаев в `strict`, 6942 в `fast`;
-  эталон — IEEE-754 и точная арифметика хоста, `f32` округляется через `f32`.
+  отфильтрованные по применимости). После добавления ordered reduction текущая
+  matrix содержит 13266 случаев в `strict` и 13728 в `fast`; эталон — IEEE-754
+  и точная арифметика хоста, `f32` округляется через `f32`.
 - LLVM-сторона: одна LIR-функция на операцию/тип, `emit_module` → структурная
   проверка → `clang -c` → C-harness → один нативный процесс. Каждый результат
   сравнивается с VM; NaN игнорирует payload, знак нуля сравнивается побитово.
@@ -1158,8 +1169,9 @@ audit-repo и native-check). Текущий базовый коммит и со�
   расхождение или доступный clang не смог выполнить LLVM; 3 — расхождений нет,
   но обязательная сторона не проверена (`unchecked`). `--json` печатает
   `{command, op_matrix, fp_mode, status, passed, failed, native_checked,
-  unchecked[], failures[]}`. При наличии clang `strict` → 0; `fast` → 3 из-за γ.
-- Тесты: `lattice-vm` (`conformance::tests`, 7; `native::tests`, 4),
+  `unchecked[], failures[]}`. При наличии clang оба `strict` и `fast` сейчас → 0;
+  без clang остаётся 3, а unavailable fast γ-сэмпл не считается успешным.
+- Тесты: `lattice-vm` (`conformance::tests`, 9; `native::tests`, 4),
   `tests/conformance.rs` (6), включая отсутствие clang и сломанный clang.
 
 Найдено и исправлено (расхождения VM с §11.3 / §5, ловятся матрицей или пробой):
@@ -1189,12 +1201,23 @@ audit-repo и native-check). Текущий базовый коммит и со�
 
 Отступления (честно):
 
-- **Полная сьюта 20 не закрыта.** Текущая матрица — измеренный срез, не все
-  опкоды/цели/корпус §11.4; без clang она честно возвращает `unchecked`.
-- **`fast`: γ-выборка редукций не выполняется** (§11.3). Per-op граница `≤ 2u·|y|`
+- **Полная сьюта 20 не закрыта.** Текущая matrix — измеренный срез, не все
+  опкоды/цели/корпус §11.4; проверен только host target, aarch64/bf16 и
+  source-level tensor reductions ещё не покрыты. Без clang matrix честно
+  возвращает `unchecked`.
+- **`fast`: γ-выборка редукций выполняется** (§11.3). Per-op граница `≤ 2u·|y|`
   проверяется на краевых операндах (`fadd fsub fmul fdiv fsqrt`, f32 и f64; семейство
-  `fast-bound`). Значения субнормальные или переполняющие целевую ширину вне гипотез
-  §11.3 и не выбираются. Редукций в матрице нет, поэтому `fast` остаётся `unchecked`.
+  `fast-bound`). Дополнительно 36 reduction cases проверяют
+  `|actual-exact| ≤ γ_ops·Σ|y_i|` для `fadd`/`fmul`, f32/f64, `seq`/`tree` и lengths
+  2–4; exact binary-rational arithmetic избегает приближённого comparison при большой
+  разнице экспонент. Samples, violating no-overflow/no-subnormal hypotheses, не
+  засчитываются как green; unsupported exact reference domain также оставляет
+  `gamma_skipped`. Four-input samples намеренно различают `seq` и `tree`.
+  Native harness сохраняет structured `LirInstr::Reduce`; VM и LLVM используют
+  общий `reduction_plan`, а C ABI передаёт до четырёх операндов. Это scalar
+  harness и structured numeric-Core path, не source-level tensor lowering.
+  Source reduction functions ещё не несут моноидное side-condition
+  `AxiomApp` certificate, required by §11.3.
 - **`ffma` (латентно).** LIR кодирует `FFma` как `Bin` с двумя операндами, аддендо
   теряется, VM считает `x*y + 0.0`. Из исходников `fma` не достижима (нет в
   stdlib и корпусе), поэтому не исправлено: нужен LIR-вариант с тремя операндами.
@@ -1293,8 +1316,11 @@ step budget, а cumulative `RunReport` не блокирует resume. `jobs_run
 `run_bounded_stops_a_pending_job_without_losing_it`,
 `a_failed_parent_does_not_drop_its_spawned_child` и
 `a_budget_exit_requeues_the_job_and_its_child` в `lattice-exec` (29 тестов).
-Multi/replay semantic suite и authoritative §12.6/§11.3 проверка остаются
-отдельным follow-up scope.
+Library-level multi/replay tests и deterministic recorder проходят; source-level
+valued `par` в CLI также покрыт (`tests/par.rs`). 8-thread stress под TSan/ASan и
+byte-identical replay для suites 23–24 остаются отдельным follow-up scope.
+Нормативная сверка §12.6 выполняется
+по `docs/LATTICE_v3.0.6_SPEC.md`.
 
 ## D-53 — LIR validation, export symbols and arithmetic edges — **частично исправлено**
 
@@ -1312,5 +1338,65 @@ Multi/replay semantic suite и authoritative §12.6/§11.3 проверка ос
   `midpoint_and_signed_division_edges_match_their_contracts`.
 - `view --core` показывает lowered region graph; `replay --arg` покрыт тестом
   параметризованного entry. Это observable fixes, не доказательство полной
-  §11.1–§11.4 conformance; native/export end-to-end и authoritative §11.3/§16
-  review остаются открытыми.
+  §11.1–§11.4 conformance. Native/export probe подтвердил `main` ABI,
+  static/shared C libraries и их вызов из C; `--freestanding` на installed clang
+  wrapper пока не проходит. Source-level tensor reductions, multi-executor stress,
+  full semantic replay и все semantic §16 suites остаются отдельным follow-up scope;
+  numeric scalar Core
+  `Reduce` уже имеет structured LIR path. Нормативный текст —
+  `docs/LATTICE_v3.0.6_SPEC.md`.
+
+## D-54 — source `par`, valued joins and deterministic schedule replay — **частично сделано**
+
+Реализовано по §4.6.5/§12.6:
+
+- valued `ParJoin` сохраняется как `LirInstr::ValuedParJoin`; VM и LLVM возвращают
+  lane-результаты в исходном порядке, single-lane раскрывается без одноэлементного
+  tuple, а statement-position discard разрешён только для unit (иначе `E7002`).
+- Disjoint footprints принимаются, overlapping mutable/shared и linear aliases
+  отклоняются `E3003/PAR_ALIAS`; unit-поля не сдвигают runtime tuple fields.
+  Scalar-borrow erasure и ABI исправлены, включая mixed unit/borrow lanes.
+- VM записывает deterministic `Schedule` с payload `hash_str("par:N")`; тест
+  `valued_par_join_records_schedule_and_preserves_lane_order` проверяет и result,
+  и exact record. Реальный one-record v3 trace проходит replay для `par:1` и
+  `par:2`, изменённый payload отклоняется с `REPLAY`.
+- `tests/par.rs`: 13 регрессий; VM/LLVM/native значения проверяются, а не только
+  коды выхода сборки. Отдельные случаи проверяют capability/unit components в
+  разных позициях aggregate returns и struct projections, включая Core/LIR shape.
+
+Не сделано: surface/library `std::iter::par_map` и `par_reduce` (в normative text
+есть имена, но нет реализованных signatures/lowered source path), подключение
+source reduction functions к monoid `AxiomApp` side-condition certificate,
+TSan/ASan stress и byte-identical replay для semantic suites 23–24. CLI по-прежнему
+не имеет флага записи трассы; это остаётся D-48. Это не заявка на полную conformance
+§16.
+
+## D-55 — multi-value tuple-return ABI — **частично исправлено**
+
+Сопоставление tuple returns с несколькими LIR returns ранее приводило к
+`ret ptr %vN`, где `%vN` был скаляром, а VM call сохранял только первый return.
+Теперь internal multi-return ABI использует caller-owned result storage: callee получает
+скрытый `ptr %lat.ret`, записывает aligned fields и возвращает `void`; вызывающая
+сторона аллоцирует result storage и передаёт тот же pointer. VM пакует все returns
+в `Value::Agg`.
+
+Регрессии: ordinary `(u64,u64)` pair через valued `par` даёт `42` в VM и native;
+owned-scalar `f(own u64, own u64) -> (own u64, own u64)` при прямом entry печатает
+`20, 22`, а native build проходит. Старый invalid `ret ptr %scalar` больше не
+эмитится.
+
+Export multi-value C ABI ещё **не сделано**: header/table не определяют layout
+result storage, поэтому такая функция отклоняется `E5001/RAW_ESCAPE` вместо
+невалидного IR. Arithmetic на `own u64` по-прежнему даёт отдельный
+`E2001/TYPE_MISMATCH`; она не используется как доказательство ABI или disjoint
+footprint conformance.
+
+## D-56 — `&mut T` is not `Copy`; call arguments implicitly reborrow — **сделано**
+
+По §4.1/§4.2 `derive_predicate(..., "Copy")` теперь возвращает `None` для
+`&mut T`, а shared `&T` остаётся `Copy`. Ordinary path use по-прежнему consumes
+linear binding: `let s = r; take(s); take(r)` отклоняется `E3001/DOUBLE_CONSUME`.
+При передаче существующего `&mut T` в `&mut T` parameter direct и method call
+arguments делают implicit reborrow без move; repeated `take(r)` проходит в checker,
+VM и native. Регрессии: `mutable_borrows_are_not_copy`, scalar borrow/reborrow cases
+в `tests/par.rs` и существующие ownership suites.
