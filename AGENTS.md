@@ -1,0 +1,48 @@
+# AGENTS.md — Arena AI
+
+Проверено в Arena (Linux x86_64 GNU). Пропускай блок для уже работающего
+инструмента. `npm` и `python3` есть в окружении; `sudo` не нужен.
+
+## Cargo, rustc, rustfmt и Clippy
+
+```sh
+prefix="$HOME/.local"; rust="$prefix/share/lattice-rust-1.99"
+tmp=$(mktemp -d); mkdir -p "$rust" "$prefix/bin"
+p=@toolchain-bin; t=1.99.0-x86_64-unknown-linux-gnu
+npm pack --silent --pack-destination "$tmp" \
+  "$p/rustc-$t@1.99.0" "$p/rust-std-$t@1.99.0-1" \
+  "$p/cargo-$t@0.100.0" "$p/rustfmt-$t@1.10.0" "$p/clippy-$t@0.1.99"
+for archive in "$tmp"/*.tgz; do tar -xzf "$archive" -C "$rust" --strip-components=2; done
+chmod -R u+x "$rust/bin" "$rust/libexec" "$rust/lib/rustlib/x86_64-unknown-linux-gnu/bin"
+for tool in cargo rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy; do
+  ln -sfn "$rust/bin/$tool" "$prefix/bin/$tool"
+done
+rm -rf "$tmp"
+export PATH="$prefix/bin:$PATH"
+```
+
+## clang
+
+Zig 0.13.0 предоставляет clang-совместимый драйвер; `lat` ищет имя `clang`:
+
+```sh
+prefix="$HOME/.local"; mkdir -p "$prefix/bin" "$prefix/lib"
+python3 -m pip --disable-pip-version-check install --target "$prefix/lib/lattice-zig" ziglang==0.13.0
+printf '#!/bin/sh\nexec "%s/lib/lattice-zig/ziglang/zig" cc "$@"\n' "$prefix" > "$prefix/bin/clang"
+chmod +x "$prefix/bin/clang"
+export PATH="$prefix/bin:$PATH"
+```
+
+## Проверки и PR
+
+Проверь: `cargo --version`, `rustc --version`, `clang --version`.
+Внешних crates нет; из корня: `cargo fmt --all -- --check`,
+`cargo clippy --workspace --offline --all-targets -- -D warnings`,
+`cargo test --workspace --offline --all-targets`,
+`cargo run -p lattice-cli --offline --bin lat -- audit-repo --root .`,
+`cargo build -p lattice-cli --offline && scripts/native-check.sh`.
+
+Работай в текущей ветке; в `main` не пушь напрямую. Отправь ветку и, если PR
+ещё нет, открой его: `git push -u origin "$(git branch --show-current)"` и
+`gh pr create --base main --head "$(git branch --show-current)" --fill`.
+Если запрошено слияние, дождись зелёного CI: `gh pr merge <номер> --merge`.
