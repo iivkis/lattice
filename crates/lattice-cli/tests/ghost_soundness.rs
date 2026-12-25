@@ -795,6 +795,22 @@ pub fn f() -> ret: i64
         &source.replace("ret == 6", "ret == 7"),
         "E2002",
     );
+
+    let rounded = r#"
+pub fn f() -> ret: i64
+  ensures ret == 16777216
+  eff() cost(time <= 100, work <= 100, mem = 0)
+{
+  let f: f32 = 16777217.0;
+  f as i64
+}
+"#;
+    clean("float-cast-f32-ghost-good", rounded);
+    rejected(
+        "float-cast-f32-ghost-bad",
+        &rounded.replace("ret == 16777216", "ret == 16777217"),
+        "E2002",
+    );
 }
 
 #[test]

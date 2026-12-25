@@ -7125,9 +7125,18 @@ impl<'a> Lowerer<'a> {
             result
         }
 
-        match &typed.op {
-            Operand::Lit(LitVal::Float(value)) => Some(*value),
-            Operand::Value(value) => resolve(self, *value, &mut BTreeSet::new()),
+        let value = match &typed.op {
+            Operand::Lit(LitVal::Float(value)) => *value,
+            Operand::Value(value) => resolve(self, *value, &mut BTreeSet::new())?,
+            _ => return None,
+        };
+        // A literal is stored as f64 in the AST, but an f32 binding rounds it
+        // before the cast.  Without this rounding the verifier can prove a
+        // different integer than the VM produces.  f16/bf16 rounding is not
+        // implemented by the VM's scalar cast path, so stay uninterpreted there.
+        match head_name(&typed.ty).as_str() {
+            "f32" => Some(value as f32 as f64),
+            "f64" => Some(value),
             _ => None,
         }
     }
