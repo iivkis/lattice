@@ -10176,7 +10176,6 @@ impl<'a> Lowerer<'a> {
         if let Some(cs) = constraints_of(&full_inv, true) {
             self.hyps.extend(cs);
         }
-        let step_context = (self.hyps.clone(), self.ranges.clone());
         self.cur = self.index_of(body_r);
         self.push_scope();
         if let Some(spec) = self.fold_specs.last_mut() {
@@ -10190,6 +10189,7 @@ impl<'a> Lowerer<'a> {
             Label::Public,
             false,
         );
+        self.push_binding_facts(&var.name, &index_ty);
         for (i, (name, ty)) in slot_names.iter().enumerate() {
             self.declare(
                 name,
@@ -10198,7 +10198,12 @@ impl<'a> Lowerer<'a> {
                 Label::Public,
                 true,
             );
+            self.push_binding_facts(name, ty);
         }
+        // The induction hypotheses must include the actual types of the loop
+        // parameters.  In particular, an unsigned accumulator cannot take a
+        // negative value in a checked-arithmetic counterexample.
+        let step_context = (self.hyps.clone(), self.ranges.clone());
         self.fixed.push(var.name.clone());
         self.loop_state_args = {
             let mut v = vec![iv];
@@ -10470,7 +10475,6 @@ impl<'a> Lowerer<'a> {
                 self.hyps.extend(cs);
             }
         }
-        let step_context = (self.hyps.clone(), self.ranges.clone());
         self.cur = self.index_of(body_r);
         self.push_scope();
         if let Some(spec) = self.fold_specs.last_mut() {
@@ -10485,7 +10489,15 @@ impl<'a> Lowerer<'a> {
                 Label::Public,
                 true,
             );
+            // A loop parameter is a new binding, not an unconstrained integer.
+            // Keep its type range in the induction hypotheses as well as in the
+            // body; otherwise an unsigned slot can take a negative counterexample.
+            self.push_binding_facts(name, ty);
         }
+        // Capture the incoming state after adding the slot ranges.  The step
+        // obligations are proved over this context, not over facts produced by
+        // assignments later in the body.
+        let step_context = (self.hyps.clone(), self.ranges.clone());
         let body_res = self.lower_block(body);
         // See `lower_for`: the assignments and the slot values live at the body's
         // scope depth, so both are captured before the scope goes away.

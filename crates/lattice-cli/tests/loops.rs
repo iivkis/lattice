@@ -85,6 +85,26 @@ pub fn total(n: u64) -> u64
 }
 
 #[test]
+fn a_for_loop_state_keeps_its_type_bounds() {
+    // The accumulator and induction variable are unsigned loop parameters.
+    // Their ranges are needed to prove both the checked increment and the
+    // inductive invariant; without them the solver can choose negative values.
+    let src = r#"
+pub fn count(n: u64) -> u64
+  requires n <= 8
+  eff() cost(time <= 8 * (n + 1), work <= 8 * (n + 1), mem = 0)
+{
+  let s = for i in 0..n with (acc = 0) inv(acc == i) {
+    acc = acc + 1;
+  };
+  s
+}
+"#;
+    let (code, out) = check("for_state_ranges", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
 fn a_for_loop_index_is_not_assignable() {
     let src = r#"
 pub fn total(n: u64) -> u64
