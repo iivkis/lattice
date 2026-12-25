@@ -12,7 +12,7 @@ executor регрессии, а также частичная поддержка
 --workspace --all-targets --offline -- -D warnings`; `cargo test --workspace
 --offline --all-targets --no-fail-fast`; `target/debug/lat audit-repo --root .`;
 `LAT=target/debug/lat scripts/native-check.sh`. Все они завершились успешно:
-686 теста в 52 harness, 0 падений; Clippy без предупреждений; аудит — 10 проверок,
+688 теста в 52 harness, 0 падений; Clippy без предупреждений; аудит — 10 проверок,
 0 падений; нативный скрипт проверил IR, executable, entry ABI и `VM == LLVM` на
 одном примере. Полная матрица `lat conformance` в этом проходе **не перезапускалась**;
 её прежние числа не следует принимать за текущее доказательство полной conformance.
@@ -23,10 +23,10 @@ executor регрессии, а также частичная поддержка
 | Команды CLI (§15.2) | 3 полностью (`check`, `view`, `hash`), 13 частично (`init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance`), 0 отсутствуют | 16 | `tests/cli_inventory.rs`, `docs/cli-inventory.md` |
 | Флаги CLI | 30 реализованы, 1 заглушка (`test --suite`), 3 принимаются без эффекта в измеряемой таблице | 34 | `tests/cli_inventory.rs`; полный whitelist — `lat --help --json` |
 | Коды диагностик (§15.1) | 45 видит статический аудит; 13 в `NAMES_ONLY` | 58 | `lat audit-repo`, `diagnostic-reachability`; сканер исключает `lattice-cli` |
-| Тесты | 686 прошли, 0 падений; 52 тестовых harness, включая пример без тестов | — | `cargo test --workspace --offline --all-targets --no-fail-fast` |
+| Тесты | 688 прошли, 0 падений; 52 тестовых harness, включая пример без тестов | — | `cargo test --workspace --offline --all-targets --no-fail-fast` |
 | Аудит | 10 проверок, 0 падений | 10 | `lat audit-repo --root .` |
 | Константы формата (§2.4, §1.3.7) | 7 констант, совпадают с `docs/constants.md` | 7 | `lat hash --domain constants`, проверка `domain-constants` |
-| Сьюты §16 | 33 по спеке; полностью не покрыта ни одна. Сьюта 33 (`lat mod`) частично: 20 тестов в `tests/mod_pkg.rs` | 33 | `tests/` |
+| Сьюты §16 | 33 по спеке; полностью не покрыта ни одна. Сьюта 33 (`lat mod`) частично: 22 теста в `tests/mod_pkg.rs` | 33 | `tests/` |
 
 Что реализовано в этой версии: таксономия ошибок и константы; `lat.lock` и
 манифест (обязательные `name`/`edition`, `E8004/LOCK_STALE` до компиляции);
@@ -37,7 +37,9 @@ executor регрессии, а также частичная поддержка
 **Что осталось** (детали и обоснования — `DEVIATIONS.md`, D-33 и далее):
 
 1. `lat mod` (§1.3): реализованы 10 подкоманд (`init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`), MVS, pseudo-версии, git-выборка, кэш, vendor и `E8004/HASH_MISMATCH` при переносе тега. Теперь частично работают path-требования и root `[replace]`: локальные пакеты хешируются и vendor-ятся, вложенные path-пути разрешаются относительно своего manifest, а замена на тот же удалённый модуль выбирает указанную версию; root replacement
-поддерживает и path-требование Git-модуля. Не сделаны: `replace`, `dropreplace`, `release-check` (код 3), path-требования внутри Git-модулей без root replacement, импорт элементов пакета компилятором, чтение исходников из `vendor/` при сборке, `stdlib_tree`, сьюта 33 полностью. Решения и отступления — D-39.
+поддерживает и path-требование Git-модуля; `upgrade` сохраняет path-зависимости; смена Git/path-источника при том же
+version не ошибочно сообщается как перенос тега.
+Не сделаны: `replace`, `dropreplace`, `release-check` (код 3), path-требования внутри Git-модулей без root replacement, импорт элементов пакета компилятором, чтение исходников из `vendor/` при сборке, `stdlib_tree`, сьюта 33 полностью. Решения и отступления — D-39.
 2. `lat verify-bundle` (§11.4): шаг доверия реализован (D-38). Не сделано: шаг «caps ⊆ манифест» (команда не принимает манифест — решение по спецификации) и TCB-верификатор (`NoTcb`).
 3. `lat replay` (§12.6, `.latr` v3): проверка трассы и детерминированный перезапуск с побайтным сравнением событий; `--entry` и типизированные `--arg` реализованы тем же разбором аргументов, что и у `run`. Трассы пишет только библиотека: `lat run` флага записи не имеет (§15.2), VM порождает лишь `CapCheck`, а исходный код пока не доходит до capability-вызова. Отступление: длина не совпала → отказ. Тесты: `tests/replay.rs`, D-48.
 4. `lat conformance --op-matrix all [--fp-mode] [--json]` (§11.4): прежняя матрица содержала 6480 случаев в `strict` и 6942 в `fast`; в текущем проходе она не перезапускалась. `fast` по-прежнему не выполняет γ-выборку редукций и остаётся `unchecked`, exit 3. Полная сьюта 20 не закрыта. Тесты: `tests/conformance.rs`, D-49 и D-51.

@@ -245,13 +245,17 @@ fn commit_selection(
     effective.dependencies = as_dependencies(deps);
     let roots = resolve::root_requirements(&effective)?;
     let graph = resolve::resolve(ctx, &roots, &effective.replace, &p.dir)?;
-    // A locked `path@version` must keep its commit: a moved tag is a
-    // HASH_MISMATCH, never a silent re-pin (§1.3.7). Only a different version
-    // (add, upgrade) selects a new commit.
+    // A locked Git `path@version` must keep its commit: a moved tag is a
+    // HASH_MISMATCH, never a silent re-pin (§1.3.7). A Git ↔ path replacement
+    // is a different source, not a moved tag, and is allowed at the same version.
     if let Some(old) = read_lock(p)? {
         for m in &old.modules {
             if let Some(sel) = graph.selected.get(&m.path) {
-                if sel.version == m.version && sel.commit != m.commit {
+                if m.origin != "path"
+                    && sel.local.is_none()
+                    && sel.version == m.version
+                    && sel.commit != m.commit
+                {
                     return Err(PkgError::new(
                         ErrorCode::Lock,
                         "HASH_MISMATCH",
@@ -736,7 +740,14 @@ fn upgrade(args: &Args, ctx: &Ctx, named: &[String]) -> PkgResult<i32> {
     };
     let mut lines = Vec::new();
     for t in targets {
-        let current = deps[&t].0.clone();
+        let (current, local) = deps[&t].clone();
+        if local.is_some() {
+            // A path requirement names a local source, not a repository tag.
+            // Upgrade must not fetch it or silently turn it into a remote
+            // requirement when another dependency is upgraded.
+            lines.push(format!("path requirement {t} is unchanged"));
+            continue;
+        }
         let remote = fetch::open(ctx, &t)?;
         match latest_same_major(&remote, &t, &current)? {
             Some((v, _)) => {

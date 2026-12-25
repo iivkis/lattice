@@ -642,7 +642,7 @@ ret i64 %v1
 Ревизия v3.0.6 (2030 строк) заменяет 3.0.5…2.3.7. Ниже — текущее состояние,
 не первоначальный снимок итерации. Проверяемые числа — в `STATUS.md`.
 
-**Сделано (локально: 686 тестов, 52 harness, включая пример без тестов):**
+**Сделано (локально: 688 тестов, 52 harness, включая пример без тестов):**
 - §15.1 таксономия: `ErrorCode` = 58 кодов (+`E1006 PACKAGE`, `E2008 DERIVE`,
   `E4008 COST_UNDERIVABLE`, `E7013 TRAP_SITE`, `E8004 LOCK`, `E8005 VENDOR`,
   `E8006 FETCH`); `pipeline::error_code` их отображает. `audit-repo` видит 45/58,
@@ -663,7 +663,7 @@ ret i64 %v1
   (симлинк → `E1006/PACKAGE_SYMLINK`); `check_lock` даёт `E8004/LOCK_STALE`,
   `E8005/VENDOR_MISMATCH` (`vendor/modules.txt`).
 - §16: сьюты 15/31 обновлены под v3.0.6 (`cli_inventory.rs`, `suite31.rs`,
-  `manifest.rs`); сьюта 33 (`lat mod` offline) частично покрыта 20 тестами
+  `manifest.rs`); сьюта 33 (`lat mod` offline) частично покрыта 22 тестами
   `tests/mod_pkg.rs`, но не завершена (D-39).
 - Appendix I / §7.x: `docs/constants.md` и `domain-constants` в `audit-repo`
   сверяют 7 констант; всего аудит выполняет 10 проверок.
@@ -882,7 +882,7 @@ D-44; историческая ошибка `E5005 does not fit in u64` закр
 Код: `crates/lattice-cli/src/pkg/` (`version`, `git`, `fetch`, `resolve`,
 `imports`, `cmd`); проверка строковых импортов подключена в
 `main.rs::load` для `check`/`build`/`run`/`test`. Тесты:
-`crates/lattice-cli/tests/mod_pkg.rs` (20) — локальные `file://`-фикстуры через
+`crates/lattice-cli/tests/mod_pkg.rs` (22) — локальные `file://`-фикстуры через
 штатный `url.<base>.insteadOf` в `GIT_CONFIG_COUNT`, без сети и без хуков в коде.
 
 Реализовано: `init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`,
@@ -893,8 +893,11 @@ D-44; историческая ошибка `E5005 does not fit in u64` закр
 Частично добавлены path-зависимости и root `[replace]`: локальные пакеты получают
 `origin = "path"` и `local_path` в lock, их дерево перепроверяется при verify и
 vendor; вложенные локальные пути разрешаются относительно manifest владельца;
-замена на тот же удалённый модуль выбирает указанную версию; root `[replace]`
-также может заменить path-требование, объявленное Git-модулем. Отсутствующий
+замена на тот же удалённый модуль выбирает указанную версию; `upgrade` не
+затрагивает path-требования и не превращает их в remote-зависимости. Root
+`[replace]` также может заменить path-требование, объявленное Git-модулем.
+Переход Git ↔ path при том же version не считается переносом тега; перенос
+тега проверяется только при сохранении Git-источника. Отсутствующий
 локальный источник даёт `SOURCE_MISSING`, а не тихо пропускается.
 
 **Отступления (намеренные, с причиной):**

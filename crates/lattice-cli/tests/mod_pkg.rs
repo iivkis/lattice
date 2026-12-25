@@ -615,6 +615,58 @@ fn path_dependencies_are_locked_hashed_and_vendored() {
 }
 
 #[test]
+fn upgrade_preserves_path_requirements_while_upgrading_remotes() {
+    let sb = sandbox("upgrade-path");
+    httpie(&sb);
+    let a = app(&sb, "app", &[]);
+    let helper = a.join("helper");
+    std::fs::create_dir_all(&helper).unwrap();
+    std::fs::write(
+        helper.join("lat.toml"),
+        "[package]\nmodule = \"local/helper\"\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        helper.join("lib.lat"),
+        "pub fn value() -> i64 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.3.0\"\n\"local/helper\" = { path = \"helper\" }\n",
+    )
+    .unwrap();
+
+    let o = lat(&sb, &a, &["mod", "upgrade", "--all"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let manifest = lattice_ast::manifest::Manifest::parse(
+        &std::fs::read_to_string(a.join("lat.toml")).unwrap(),
+    )
+    .unwrap();
+    let remote = manifest
+        .dependencies
+        .iter()
+        .find(|d| d.0 == "github.com/acme/httpie")
+        .unwrap();
+    assert_eq!(remote.1, "v1.4.2");
+    assert_eq!(remote.2, None);
+    let local = manifest
+        .dependencies
+        .iter()
+        .find(|d| d.0 == "local/helper")
+        .unwrap();
+    assert_eq!(local.2.as_deref(), Some("helper"));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    let local = lock
+        .modules
+        .iter()
+        .find(|m| m.path == "local/helper")
+        .unwrap();
+    assert_eq!(local.origin, "path");
+    assert_eq!(local.local_path.as_deref(), Some("helper"));
+}
+
+#[test]
 fn root_replace_selects_the_replacement_version() {
     let sb = sandbox("replace-version");
     httpie(&sb);
@@ -692,6 +744,32 @@ fn a_local_replace_does_not_fetch_the_replaced_remote_module() {
     assert_eq!(lock.modules[0].origin, "path");
     assert_eq!(lock.modules[0].local_path.as_deref(), Some("local-httpie"));
     assert_eq!(code(&lat(&sb, &a, &["mod", "verify"])), 0);
+}
+
+#[test]
+fn changing_git_source_to_a_local_replacement_is_not_a_moved_tag() {
+    let sb = sandbox("replace-origin");
+    httpie(&sb);
+    let a = app(&sb, "app", &["github.com/acme/httpie"]);
+    assert_eq!(code(&lat(&sb, &a, &["mod", "tidy"])), 0);
+    let local = a.join("local-httpie");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(
+        local.join("lat.toml"),
+        "[package]\nmodule = \"github.com/acme/httpie\"\nname = \"httpie\"\nversion = \"1.4.2\"\nedition = \"3.0.6\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    std::fs::write(local.join("lib.lat"), "pub fn get() -> i64 {\n    7\n}\n").unwrap();
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.4.2\"\n\n[replace]\n\"github.com/acme/httpie\" = \"./local-httpie\"\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &a, &["mod", "tidy"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules[0].origin, "path");
+    assert_eq!(lock.modules[0].version, "v1.4.2");
 }
 
 #[test]
