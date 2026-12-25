@@ -4115,6 +4115,88 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Record source-level facts for the destination of a `par` expression.
+    ///
+    /// This runs after `bind_pattern`, so `rebound` has the same shadowing
+    /// treatment as an ordinary `let`.  Only simple destination bindings are
+    /// handled here; more complex patterns retain the existing conservative
+    /// behaviour.  Lane-only names are declared by `lower_par`, so an
+    /// initializer that mentions one is skipped rather than risking a circular
+    /// equality with the new binding.
+    fn record_par_binding_facts(
+        &mut self,
+        pattern: &Pattern,
+        value: &Expr,
+        typed: &Typed,
+        rebound: &BTreeMap<String, String>,
+    ) {
+        let ExprKind::Par { lanes, .. } = &value.kind else {
+            return;
+        };
+        let Operand::Value(joined) = typed.op.clone() else {
+            return;
+        };
+        let Some(components) = self.par_components(joined) else {
+            return;
+        };
+        let mut destination_names = BTreeSet::new();
+        pattern_binding_names(pattern, &mut destination_names);
+        let lane_only_names: BTreeSet<String> = lanes
+            .iter()
+            .filter(|lane| !destination_names.contains(&lane.name.name))
+            .map(|lane| lane.name.name.clone())
+            .collect();
+        let joined_symbol = format!("#v{joined}");
+        for (index, lane) in lanes.iter().enumerate() {
+            let Some((component_op, component_ty)) = components.get(index).cloned() else {
+                continue;
+            };
+            if !matches!(&component_op, Operand::Value(_)) {
+                continue;
+            }
+            let destination_component = if lanes.len() == 1 {
+                Some(pattern)
+            } else if let Pattern::Tuple(patterns, _) = pattern {
+                patterns.get(index)
+            } else {
+                None
+            };
+            let Some(destination_component) = destination_component else {
+                continue;
+            };
+            let Some(id) = (match destination_component {
+                Pattern::Bind(id) | Pattern::Ref(id) | Pattern::Own(id) => Some(id),
+                _ => None,
+            }) else {
+                continue;
+            };
+            if self.lookup(&id.name).is_none() || expr_mentions_any(&lane.value, &lane_only_names) {
+                continue;
+            }
+            let result_symbol = if lanes.len() == 1 {
+                joined_symbol.clone()
+            } else {
+                format!("#field({joined_symbol}, {index})")
+            };
+            let rewritten = retired_value_expr(&lane.value, rebound);
+            if let Some(lin) = lin_of(&rewritten) {
+                self.add_ghost_eq(LinExpr::var(result_symbol), lin);
+            }
+            self.record_value_facts(destination_component, &lane.value, &component_ty, rebound);
+            let lane_typed = Typed {
+                op: component_op,
+                ty: component_ty,
+                label: typed.label,
+            };
+            self.record_call_contract_facts(
+                destination_component,
+                &lane.value,
+                &lane_typed,
+                rebound,
+            );
+        }
+    }
+
     /// Facts for a simple source-level binding.  In particular, `.len()` is
     /// not an uninterpreted result: it is the length of its receiver, and a
     /// slice binding carries the length of that slice for later indexing.
@@ -5087,6 +5169,7 @@ impl<'a> Lowerer<'a> {
                 let rebound = self.rebound_ghost.clone();
                 self.record_value_facts(pattern, value, &ty, &rebound);
                 self.record_call_contract_facts(pattern, value, &v, &rebound);
+                self.record_par_binding_facts(pattern, value, &v, &rebound);
                 if let (true, Pattern::Bind(name)) = (annotated, pattern) {
                     self.mark_declared(&name.name);
                 }

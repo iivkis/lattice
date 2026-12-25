@@ -112,6 +112,27 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn par_lane_facts_survive_renamed_destination_pattern() {
+    let path = scratch(
+        "valued-renamed",
+        r#"
+pub fn main() -> u64 {
+  let (left, right) = par {
+    let a = 20;
+    || let b = 22;
+  };
+  left + right
+}
+"#,
+    );
+    let checked = check(&path);
+    assert_eq!(checked.status.code(), Some(0), "{}", both(&checked));
+    let vm = run(&path);
+    assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+    assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+}
+
+#[test]
 fn unit_lanes_do_not_shift_runtime_tuple_fields() {
     for (test, source) in [
         (
