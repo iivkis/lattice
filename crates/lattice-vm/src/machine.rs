@@ -315,6 +315,14 @@ impl<'p> Machine<'p> {
         let f = program
             .by_name(entry)
             .ok_or_else(|| Trap::NoSuchFunction(entry.to_string()).diagnostic())?;
+        if args.len() != f.params.len() {
+            return Err(Trap::Unsupported(format!(
+                "function `{entry}` expects {} argument(s), got {}",
+                f.params.len(),
+                args.len()
+            ))
+            .diagnostic());
+        }
         self.call(f, args).map_err(|t| t.diagnostic())
     }
 
@@ -322,10 +330,17 @@ impl<'p> Machine<'p> {
         if self.depth >= MAX_DEPTH {
             return Err(Trap::CallDepth);
         }
+        if args.len() != f.params.len() {
+            return Err(Trap::Unsupported(format!(
+                "function `{}` expects {} argument(s), got {}",
+                f.name,
+                f.params.len(),
+                args.len()
+            )));
+        }
         self.depth += 1;
         let mut env: BTreeMap<LirValue, Value> = BTreeMap::new();
-        for (i, (v, _ty)) in f.params.iter().enumerate() {
-            let val = args.get(i).cloned().unwrap_or(Value::Unit);
+        for ((v, _ty), val) in f.params.iter().zip(args) {
             env.insert(*v, val);
         }
         let mut region_id = f.entry;
@@ -451,7 +466,7 @@ impl<'p> Machine<'p> {
         env: &mut BTreeMap<LirValue, Value>,
     ) -> Result<Option<Value>, Trap> {
         Ok(match ins {
-            LirInstr::Const(lit, _ty) => Some(lit_value(lit)),
+            LirInstr::Const(lit, ty) => Some(round_to_width(lit_value(lit), ty)),
             LirInstr::Copy(v) => Some(self.value(env, *v)?),
             LirInstr::Bin { op, lhs, rhs, ty } => {
                 let a = self.value(env, *lhs)?;
@@ -503,7 +518,7 @@ impl<'p> Machine<'p> {
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
                 let bytes = self.arena.read(p, off, size)?;
-                Some(read_scalar(bytes, ty))
+                Some(read_scalar(bytes, ty)?)
             }
             LirInstr::Store {
                 ptr,
@@ -519,7 +534,7 @@ impl<'p> Machine<'p> {
                 };
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
-                let bytes = write_scalar(&v, ty, size);
+                let bytes = write_scalar(&v, ty, size)?;
                 self.arena.write(p, off, &bytes)?;
                 None
             }
@@ -553,7 +568,7 @@ impl<'p> Machine<'p> {
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
                         let bytes = self.arena.read(p, *offset as usize, size)?;
-                        Some(read_scalar(bytes, ty))
+                        Some(read_scalar(bytes, ty)?)
                     }
                     _ => return Err(Trap::Unsupported("field of a non-aggregate".into())),
                 }
@@ -571,7 +586,7 @@ impl<'p> Machine<'p> {
                 match base {
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
-                        let bytes = write_scalar(&v, ty, size);
+                        let bytes = write_scalar(&v, ty, size)?;
                         self.arena.write(p, i.saturating_mul(size), &bytes)?;
                         Some(Value::Ptr(p))
                     }
@@ -1036,48 +1051,120 @@ fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
     }
 }
 
-fn read_scalar(bytes: &[u8], ty: &LirTy) -> Value {
+fn scalar_array<const N: usize>(bytes: &[u8], ty: &LirTy) -> Result<[u8; N], Trap> {
+    bytes
+        .get(..N)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| Trap::Unsupported(format!("short memory read for {ty:?}")))
+}
+
+fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {
     match ty {
-        LirTy::Bool => Value::Bool(bytes.first().map(|b| *b != 0).unwrap_or(false)),
+        LirTy::Bool => {
+            let byte = *bytes
+                .first()
+                .ok_or_else(|| Trap::Unsupported("empty boolean memory read".into()))?;
+            Ok(Value::Bool(byte != 0))
+        }
         LirTy::Float { bits: 64 } => {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&bytes[..8]);
-            Value::Float(canonicalize_nan(u64::from_le_bytes(b)))
+            let b = scalar_array::<8>(bytes, ty)?;
+            Ok(Value::Float(canonicalize_nan(u64::from_le_bytes(b))))
+        }
+        LirTy::Float { bits: 32 } => {
+            let b = scalar_array::<4>(bytes, ty)?;
+            // Value::Float stores an f64 bit pattern. Convert through the
+            // actual f32 value rather than returning a zero integer or
+            // mistaking the four f32 bytes for an f64 value.
+            Ok(Value::float(f32::from_le_bytes(b) as f64))
         }
         LirTy::Int { bits, signed } => {
-            let n = (*bits as usize / 8).min(16).min(bytes.len());
+            let n = (*bits as usize / 8).min(16);
+            if n == 0 || bytes.len() < n {
+                return Err(Trap::Unsupported(format!("short memory read for {ty:?}")));
+            }
             let mut v: i128 = 0;
             for (i, byte) in bytes[..n].iter().enumerate() {
                 v |= (*byte as i128) << (8 * i);
             }
-            if *signed && n > 0 && n < 16 {
+            if *signed && n < 16 {
                 let sign = 1i128 << (8 * n - 1);
                 if v & sign != 0 {
                     v -= 1i128 << (8 * n);
                 }
             }
-            Value::Int(v)
+            Ok(Value::Int(v))
         }
-        _ => Value::Int(0),
+        _ => Err(Trap::Unsupported(format!("memory read of {ty:?}"))),
     }
 }
 
-fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Vec<u8> {
+fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
     let mut out = vec![0u8; size];
     match ty {
-        LirTy::Float { .. } => {
-            let bits = v.as_float().unwrap_or(0.0).to_bits();
-            let n = size.min(8);
-            out[..n].copy_from_slice(&bits.to_le_bytes()[..n]);
+        LirTy::Unit => {}
+        LirTy::Bool => {
+            let value = match v {
+                Value::Bool(b) => *b,
+                Value::Int(i) if *i == 0 || *i == 1 => *i == 1,
+                _ => {
+                    return Err(Trap::Unsupported(
+                        "boolean store requires a boolean value".into(),
+                    ))
+                }
+            };
+            if size == 0 {
+                return Err(Trap::Unsupported("zero-sized boolean store".into()));
+            }
+            out[0] = value as u8;
         }
-        _ => {
-            let i = v.as_int().unwrap_or(0);
-            for (k, b) in out.iter_mut().enumerate().take(size.min(16)) {
+        LirTy::Float { bits: 32 } => {
+            if size < 4 {
+                return Err(Trap::Unsupported("short f32 memory store".into()));
+            }
+            let f = v
+                .as_float()
+                .ok_or_else(|| Trap::Unsupported("f32 store requires a float".into()))?
+                as f32;
+            // Store the f32 representation, not the low bytes of the f64
+            // representation held by Value::Float.
+            out[..4].copy_from_slice(&f.to_bits().to_le_bytes());
+        }
+        LirTy::Float { bits: 64 } => {
+            if size < 8 {
+                return Err(Trap::Unsupported("short f64 memory store".into()));
+            }
+            let f = v
+                .as_float()
+                .ok_or_else(|| Trap::Unsupported("f64 store requires a float".into()))?;
+            out[..8].copy_from_slice(&f.to_bits().to_le_bytes());
+        }
+        LirTy::Float { .. } => return Err(Trap::Unsupported(format!("memory store of {ty:?}"))),
+        LirTy::Int { bits, .. } => {
+            let i = v
+                .as_int()
+                .ok_or_else(|| Trap::Unsupported("integer store requires an integer".into()))?;
+            let n = (*bits as usize / 8).min(16);
+            if n == 0 || size < n {
+                return Err(Trap::Unsupported(format!(
+                    "short integer memory store for {ty:?}"
+                )));
+            }
+            for (k, b) in out.iter_mut().enumerate().take(n) {
                 *b = ((i >> (8 * k)) & 0xff) as u8;
             }
         }
+        LirTy::Ptr { .. } => {
+            let Value::Ptr(p) = v else {
+                return Err(Trap::Unsupported("pointer store requires a pointer".into()));
+            };
+            if size < 4 {
+                return Err(Trap::Unsupported("short pointer memory store".into()));
+            }
+            out[..4].copy_from_slice(&p.to_le_bytes());
+        }
+        _ => return Err(Trap::Unsupported(format!("memory store of {ty:?}"))),
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1481,5 +1568,59 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn entry_arity_is_checked_by_the_vm_too() {
+        let prog = fn_with(
+            vec![LirInstr::Copy(0)],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        let mut m = Machine::new(&prog);
+        assert!(m.run("main", Vec::new()).is_err());
+        assert!(m.run("main", vec![Value::Int(1), Value::Int(2)]).is_err());
+        assert!(m.run("main", vec![Value::Int(1)]).is_ok());
+    }
+
+    #[test]
+    fn f32_memory_uses_f32_bytes_and_reads_f32_values() {
+        let f32ty = LirTy::Float { bits: 32 };
+        let i32ty = LirTy::int(32, false);
+        let mut prog = fn_with(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        {
+            let f = &mut prog.functions[0];
+            f.params.clear();
+            f.rets = vec![i32ty.clone()];
+            f.regions[0].params.clear();
+            f.regions[0].instrs = vec![
+                LirInstr::Alloca {
+                    ty: f32ty.clone(),
+                    align: 64,
+                },
+                LirInstr::Const(LitVal::Float(1.0), f32ty.clone()),
+                LirInstr::Const(LitVal::Int(0), LirTy::int(64, true)),
+                LirInstr::Store {
+                    ptr: 0,
+                    index: 2,
+                    value: 1,
+                    ty: f32ty.clone(),
+                },
+                LirInstr::Load {
+                    ptr: 0,
+                    index: 2,
+                    ty: i32ty.clone(),
+                },
+            ];
+            f.regions[0].results = vec![Some(0), Some(1), Some(2), None, Some(3)];
+            f.regions[0].term = LirTerm::Ret(vec![3]);
+        }
+        let mut m = Machine::new(&prog);
+        let out = m.run("main", Vec::new()).expect("memory round trip");
+        assert_eq!(out.rets, vec![Value::Int(0x3f80_0000)]);
+
+        let bytes = 0x3f80_0000u32.to_le_bytes();
+        let value = read_scalar(&bytes, &f32ty).expect("f32 read");
+        assert_eq!(value.as_float(), Some(1.0));
     }
 }

@@ -5,6 +5,8 @@
 //! `getelementptr`, exactly as the layout module computed them.
 
 use lattice_ast::core::Decay;
+use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::Span;
 use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirTerm, LirTy};
 use std::fmt::Write;
 
@@ -31,6 +33,10 @@ impl Default for EmitOptions {
 
 struct Emitter {
     out: String,
+    /// The first unsupported operation encountered. Emission stops returning
+    /// an IR module as soon as this is set; a fallback must never become a
+    /// different, plausible operation.
+    error: Option<Diagnostic>,
     declared: Vec<(String, String)>,
     /// Type of every LIR value emitted so far.
     ///
@@ -44,6 +50,15 @@ struct Emitter {
 impl Emitter {
     fn ty_of(&self, v: &u32) -> LirTy {
         self.types.get(v).cloned().unwrap_or(LirTy::int(64, true))
+    }
+
+    fn fail(&mut self, message: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(
+                Diagnostic::new(ErrorCode::Erasure, Span::dummy(), message)
+                    .with_subcode("UNSUPPORTED_OP"),
+            );
+        }
     }
 }
 
@@ -109,9 +124,10 @@ fn mangle(name: &str) -> String {
 }
 
 /// Emit a whole program.
-pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> String {
+pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, Diagnostic> {
     let mut e = Emitter {
         out: String::new(),
+        error: None,
         declared: Vec::new(),
         types: std::collections::BTreeMap::new(),
     };
@@ -126,6 +142,9 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> String {
     let _ = writeln!(e.out);
     for f in &program.functions {
         emit_fn(&mut e, f, opts);
+        if let Some(error) = e.error.take() {
+            return Err(error);
+        }
         let _ = writeln!(e.out);
     }
     // Declarations are module-level even when first encountered in a function.
@@ -139,11 +158,11 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> String {
         );
     }
     if opts.emit_main {
-        if let Some(shim) = main_shim(program, "main") {
+        if let Some(shim) = main_shim(program, "main")? {
             let _ = write!(e.out, "{shim}");
         }
     }
-    e.out
+    Ok(e.out)
 }
 
 fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
@@ -323,8 +342,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "Gt" => "sgt",
                     "Ge" => "sge",
                     other => {
-                        let _ = writeln!(e.out, "; unsupported comparison {other}");
-                        "eq"
+                        e.fail(format!("unsupported comparison `{other}`"));
+                        return;
                     }
                 };
                 let _ = writeln!(e.out, "  {v} = icmp {p} {it} %v{lhs}, %v{rhs}");
@@ -339,8 +358,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "Gt" => "ogt",
                     "Ge" => "oge",
                     other => {
-                        let _ = writeln!(e.out, "; unsupported float comparison {other}");
-                        "oeq"
+                        e.fail(format!("unsupported float comparison `{other}`"));
+                        return;
                     }
                 };
                 let _ = writeln!(e.out, "  {v} = fcmp {p} {it} %v{lhs}, %v{rhs}");
@@ -382,7 +401,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "fceil" => "llvm.ceil",
                     "ftrunc" => "llvm.trunc",
                     _ => {
-                        let _ = writeln!(e.out, "; unsupported float op {op}");
+                        e.fail(format!("unsupported float op `{op}`"));
                         return;
                     }
                 };
@@ -398,11 +417,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             // Integer arithmetic. Note the `checked` modes: they lower to the plain
             // operation, because the overflow case is excluded by a discharged
             // certificate, not by a runtime branch (§11.2).
-            let instr = if op.starts_with("add") {
+            let instr = if matches!(op.as_str(), "add" | "addChecked" | "addWrap") {
                 "add"
-            } else if op.starts_with("sub") {
+            } else if matches!(op.as_str(), "sub" | "subChecked" | "subWrap") {
                 "sub"
-            } else if op.starts_with("mul") {
+            } else if matches!(op.as_str(), "mul" | "mulChecked" | "mulWrap") {
                 "mul"
             } else if op == "div" {
                 if matches!(ty, LirTy::Int { signed: false, .. }) {
@@ -433,8 +452,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "Shl" => "shl",
                     "Shr" => "ashr",
                     other => {
-                        let _ = writeln!(e.out, "; unsupported bit op {other}");
-                        ""
+                        e.fail(format!("unsupported bit op `{other}`"));
+                        return;
                     }
                 }
             } else if op == "min" || op == "max" || op == "mid" {
@@ -452,8 +471,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 );
                 return;
             } else {
-                let _ = writeln!(e.out, "; unsupported bin op {op}");
-                ""
+                e.fail(format!("unsupported bin op `{op}`"));
+                return;
             };
             if !instr.is_empty() {
                 let _ = writeln!(e.out, "  {v} = {instr} {it} %v{lhs}, %v{rhs}");
@@ -482,7 +501,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "  {v} = call {it} @{f}({it} %v{lhs}, {it} %v{rhs}, {it} %v{addend})"
                 );
             } else {
-                let _ = writeln!(e.out, "; unsupported tern op {op}");
+                e.fail(format!("unsupported tern op `{op}`"));
             }
         }
         LirInstr::Un { op, operand, ty } => {
@@ -539,7 +558,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         "Popcnt" => ("llvm.ctpop", false),
                         "Bswap" => ("llvm.bswap", false),
                         other => {
-                            let _ = writeln!(e.out, "; unsupported count op {other}");
+                            e.fail(format!("unsupported count op `{other}`"));
                             return;
                         }
                     };
@@ -560,7 +579,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     }
                 }
                 other => {
-                    let _ = writeln!(e.out, "; unsupported un op {other}");
+                    e.fail(format!("unsupported un op `{other}`"));
                 }
             }
         }
@@ -617,7 +636,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 (LirTy::Int { .. }, LirTy::Ptr { .. }) => {
                     format!("inttoptr {fi} %v{value} to {ti}")
                 }
-                _ => format!("bitcast {fi} %v{value} to {ti}"),
+                _ => {
+                    e.fail(format!("unsupported cast from {from:?} to {to:?}"));
+                    return;
+                }
             };
             let _ = writeln!(e.out, "  {v} = {body}");
         }
@@ -907,65 +929,282 @@ fn emit_term(e: &mut Emitter, t: &LirTerm, rets: &[LirTy]) {
     }
 }
 
+fn entry_error(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(ErrorCode::Backend, Span::dummy(), message).with_subcode("ENTRY_ABI")
+}
+
 /// The `main` wrapper a native target needs (§11.2).
 ///
-/// It must match the entry function's own signature: the first version emitted
-/// `call void @f()` for every entry and attached a `!lat.entry !0` metadata node
-/// it never defined, so clang rejected every native build with "use of undefined
-/// metadata '!0'" — a path no test covered. Arguments are zero values, because a
-/// native `main` has no way to supply them; the entry's result is discarded and
-/// the process exits 0. A program that wants a real exit code takes it up with
-/// the runtime, not with the C ABI.
-fn main_shim(program: &LirProgram, symbol: &str) -> Option<String> {
-    let entry_symbol = program
-        .exports
-        .entries
-        .first()
-        .map(|x| x.symbol.clone())
-        .or_else(|| program.functions.first().map(|f| mangle(&f.name)))?;
-    let f = program
-        .functions
-        .iter()
-        .find(|f| mangle(&f.name) == entry_symbol || f.name == entry_symbol)?;
-    let ret = match f.rets.len() {
-        0 => "void".to_string(),
-        1 => ir_ty(&f.rets[0]),
-        _ => "ptr".to_string(),
+/// C process arguments are strings, so the shim converts them to the entry's
+/// declared scalar types before calling it. Integer and float arguments are
+/// supported; pointers, aggregates and wider-than-64-bit integer parameters
+/// are rejected rather than being replaced with zero. The C return value is
+/// the entry's integer/bool result (converted to `i32`), or zero for unit.
+/// Bad argument counts, malformed strings and out-of-range integers return 2.
+fn main_shim(program: &LirProgram, symbol: &str) -> Result<Option<String>, Diagnostic> {
+    let (f, entry_symbol) = if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
+        (f, mangle(&f.name))
+    } else if let Some(export) = program.exports.entries.first() {
+        let f = program
+            .functions
+            .iter()
+            .find(|f| mangle(&f.name) == export.symbol || f.name == export.name)
+            .ok_or_else(|| entry_error(format!("export `{}` has no LIR function", export.name)))?;
+        (f, export.symbol.clone())
+    } else if let Some(f) = program.functions.first() {
+        (f, mangle(&f.name))
+    } else {
+        return Err(entry_error("native executable has no entry function"));
     };
-    let args: Vec<String> = f
-        .params
-        .iter()
-        .map(|(_, t)| format!("{} {}", ir_ty(t), zero_value(t)))
-        .collect();
-    let call = if ret == "void" {
-        format!("call void @{}({})", entry_symbol, args.join(", "))
+
+    for (_, ty) in &f.params {
+        match ty {
+            LirTy::Int { bits: 8 | 16 | 32 | 64, .. } => {}
+            LirTy::Bool => {}
+            LirTy::Float { bits: 32 | 64 } => {}
+            _ => {
+                return Err(entry_error(format!(
+                    "native entry `{}` has unsupported parameter type {ty:?}; use c-lib/c-shared for this signature",
+                    f.name
+                )))
+            }
+        }
+    }
+    if f.rets.len() > 1 {
+        return Err(entry_error(format!(
+            "native entry `{}` returns {} values; only void or one scalar result is supported",
+            f.name,
+            f.rets.len()
+        )));
+    }
+    if let Some(ty) = f.rets.first() {
+        match ty {
+            LirTy::Bool => {}
+            LirTy::Int { bits: 8 | 16 | 32 | 64 | 128, .. } => {}
+            _ => {
+                return Err(entry_error(format!(
+                    "native entry `{}` has unsupported result type {ty:?}; only void, bool, or an integer result can be returned by main",
+                    f.name
+                )))
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if !f.params.is_empty() {
+        // These are the C library conversion routines used by the shim.  Keep
+        // them as declarations in the same module so `llvm-ir` remains
+        // self-contained and clang/llc can link the executable normally.
+        let _ = writeln!(out, "declare i64 @strtoll(ptr, ptr, i32)");
+        let _ = writeln!(out, "declare i64 @strtoull(ptr, ptr, i32)");
+        let _ = writeln!(out, "declare double @strtod(ptr, ptr)");
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "define i32 @{symbol}(i32 %lat.argc, ptr %lat.argv) {{");
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(
+        out,
+        "  %lat.argc.ok = icmp eq i32 %lat.argc, {}",
+        f.params.len() + 1
+    );
+    let _ = writeln!(
+        out,
+        "  br i1 %lat.argc.ok, label %lat.invoke, label %lat.bad_args"
+    );
+    let _ = writeln!(out, "lat.invoke:");
+
+    let mut call_args = Vec::new();
+    for (index, (_, ty)) in f.params.iter().enumerate() {
+        let function = match ty {
+            LirTy::Int { signed: true, .. } => "strtoll",
+            LirTy::Int { signed: false, .. } | LirTy::Bool => "strtoull",
+            LirTy::Float { .. } => "strtod",
+            _ => unreachable!("parameter types were checked above"),
+        };
+        let _ = writeln!(
+            out,
+            "  %lat.argv{index}.slot = getelementptr inbounds ptr, ptr %lat.argv, i64 {}",
+            index + 1
+        );
+        let _ = writeln!(
+            out,
+            "  %lat.argv{index} = load ptr, ptr %lat.argv{index}.slot"
+        );
+        let _ = writeln!(out, "  %lat.end{index}.slot = alloca ptr, align 8");
+        let _ = writeln!(out, "  store ptr null, ptr %lat.end{index}.slot, align 8");
+        if function == "strtod" {
+            let _ = writeln!(
+                out,
+                "  %lat.raw{index} = call double @strtod(ptr %lat.argv{index}, ptr %lat.end{index}.slot)"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  %lat.raw{index} = call i64 @{function}(ptr %lat.argv{index}, ptr %lat.end{index}.slot, i32 10)"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  %lat.end{index} = load ptr, ptr %lat.end{index}.slot"
+        );
+        let _ = writeln!(
+            out,
+            "  %lat.nonempty{index} = icmp ne ptr %lat.end{index}, %lat.argv{index}"
+        );
+        let _ = writeln!(out, "  %lat.tail{index} = load i8, ptr %lat.end{index}");
+        let _ = writeln!(
+            out,
+            "  %lat.complete{index} = icmp eq i8 %lat.tail{index}, 0"
+        );
+        let _ = writeln!(
+            out,
+            "  %lat.valid{index} = and i1 %lat.nonempty{index}, %lat.complete{index}"
+        );
+        let mut accept = format!("%lat.valid{index}");
+
+        // strtoll/strtoull do not report range errors through their return
+        // value. Check the declared narrower widths explicitly. For unsigned
+        // values also reject a leading minus sign, which strtoull otherwise
+        // accepts with modular conversion.
+        match ty {
+            LirTy::Int { bits, signed: true } if *bits < 64 => {
+                let min = -(1i128 << (*bits - 1));
+                let max = (1i128 << (*bits - 1)) - 1;
+                let _ = writeln!(
+                    out,
+                    "  %lat.low{index} = icmp sge i64 %lat.raw{index}, {min}"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.high{index} = icmp sle i64 %lat.raw{index}, {max}"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.range{index} = and i1 %lat.low{index}, %lat.high{index}"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.accept{index} = and i1 {accept}, %lat.range{index}"
+                );
+                accept = format!("%lat.accept{index}");
+            }
+            LirTy::Int {
+                bits,
+                signed: false,
+            } => {
+                let _ = writeln!(out, "  %lat.first{index} = load i8, ptr %lat.argv{index}");
+                let _ = writeln!(
+                    out,
+                    "  %lat.not_negative{index} = icmp ne i8 %lat.first{index}, 45"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.accept{index}.sign = and i1 {accept}, %lat.not_negative{index}"
+                );
+                accept = format!("%lat.accept{index}.sign");
+                if *bits < 64 {
+                    let max = (1u128 << bits) - 1;
+                    let _ = writeln!(
+                        out,
+                        "  %lat.high{index} = icmp ule i64 %lat.raw{index}, {max}"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  %lat.accept{index}.range = and i1 {accept}, %lat.high{index}"
+                    );
+                    accept = format!("%lat.accept{index}.range");
+                }
+            }
+            LirTy::Bool => {
+                let _ = writeln!(out, "  %lat.first{index} = load i8, ptr %lat.argv{index}");
+                let _ = writeln!(
+                    out,
+                    "  %lat.not_negative{index} = icmp ne i8 %lat.first{index}, 45"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.accept{index}.sign = and i1 {accept}, %lat.not_negative{index}"
+                );
+                accept = format!("%lat.accept{index}.sign");
+                let _ = writeln!(out, "  %lat.high{index} = icmp ule i64 %lat.raw{index}, 1");
+                let _ = writeln!(
+                    out,
+                    "  %lat.accept{index}.range = and i1 {accept}, %lat.high{index}"
+                );
+                accept = format!("%lat.accept{index}.range");
+            }
+            _ => {}
+        }
+        let _ = writeln!(
+            out,
+            "  br i1 {accept}, label %lat.arg{index}.ok, label %lat.bad_args"
+        );
+        let _ = writeln!(out, "lat.arg{index}.ok:");
+        let argument = match ty {
+            LirTy::Int { bits, .. } if *bits < 64 => {
+                let _ = writeln!(
+                    out,
+                    "  %lat.arg{index} = trunc i64 %lat.raw{index} to i{bits}"
+                );
+                format!("%lat.arg{index}")
+            }
+            LirTy::Int { bits: 64, .. } => format!("%lat.raw{index}"),
+            LirTy::Bool => {
+                let _ = writeln!(out, "  %lat.arg{index} = icmp ne i64 %lat.raw{index}, 0");
+                format!("%lat.arg{index}")
+            }
+            LirTy::Float { bits: 32 } => {
+                let _ = writeln!(
+                    out,
+                    "  %lat.arg{index} = fptrunc double %lat.raw{index} to float"
+                );
+                format!("%lat.arg{index}")
+            }
+            LirTy::Float { bits: 64 } => format!("%lat.raw{index}"),
+            _ => unreachable!("parameter types were checked above"),
+        };
+        call_args.push(format!("{} {argument}", ir_ty(ty)));
+    }
+
+    let args = call_args.join(", ");
+    let call = if f.rets.is_empty() {
+        format!("call void @{entry_symbol}({args})")
     } else {
         format!(
-            "{} = call {} @{}({})",
-            "%lat.ret",
-            ret,
-            entry_symbol,
-            args.join(", ")
+            "%lat.ret = call {} @{entry_symbol}({args})",
+            ir_ty(&f.rets[0])
         )
     };
-    let mut out = String::new();
-    let _ = writeln!(out, "define i32 @{symbol}() {{");
-    let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  {call}, !lat.entry !0");
-    let _ = writeln!(out, "  ret i32 0");
+    if f.rets.is_empty() {
+        let _ = writeln!(out, "  ret i32 0");
+    } else {
+        let conversion = match &f.rets[0] {
+            LirTy::Int { bits: 32, .. } => None,
+            LirTy::Int { bits, .. } if *bits > 32 => {
+                Some(format!("trunc {} %lat.ret to i32", ir_ty(&f.rets[0])))
+            }
+            LirTy::Int { bits, signed } => Some(format!(
+                "{} i{} %lat.ret to i32",
+                if *signed { "sext" } else { "zext" },
+                bits
+            )),
+            LirTy::Bool => Some("zext i1 %lat.ret to i32".to_string()),
+            _ => unreachable!("result types were checked above"),
+        };
+        if let Some(conversion) = conversion {
+            let _ = writeln!(out, "  %lat.exit = {conversion}");
+            let _ = writeln!(out, "  ret i32 %lat.exit");
+        } else {
+            let _ = writeln!(out, "  ret i32 %lat.ret");
+        }
+    }
+    let _ = writeln!(out, "lat.bad_args:");
+    let _ = writeln!(out, "  ret i32 2");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     let _ = writeln!(out, "!0 = !{{!\"lat.entry: {entry_symbol}\"}}");
-    Some(out)
-}
-
-/// The zero value of a type, for an argument the wrapper cannot know.
-fn zero_value(t: &LirTy) -> &'static str {
-    match t {
-        LirTy::Bool | LirTy::Int { .. } => "0",
-        LirTy::Float { .. } => "0.0",
-        _ => "null",
-    }
+    Ok(Some(out))
 }
 
 /// The outgoing edges of a terminator: `(target, arguments)`.
@@ -992,6 +1231,10 @@ mod tests {
     use crate::verify::verify_ir;
     use lattice_ast::Hash;
     use lattice_lir::lir::LirRegion;
+
+    fn emit_for_test(program: &LirProgram, opts: &EmitOptions) -> String {
+        super::emit_module(program, opts).expect("test emission")
+    }
 
     fn ty() -> LirTy {
         LirTy::int(64, true)
@@ -1029,7 +1272,7 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("define i64 @lat_main(i64 %v0)"));
         assert!(ir.contains("R0:"));
         assert!(ir.contains("ret i64 %v1"));
@@ -1048,7 +1291,7 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("add i64 %v0, %v0"));
         assert!(!ir.contains("llvm.sadd.with.overflow"));
         assert!(!ir.contains("br i1"), "no overflow branch is generated");
@@ -1067,7 +1310,7 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("alloca i8, i64 16, align 64"));
     }
 
@@ -1091,7 +1334,7 @@ mod tests {
             vec![Some(1), Some(2)],
             LirTerm::Ret(vec![2]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(
             ir.contains("llvm.minimum.f64"),
             "fallback to minnum would drop NaN"
@@ -1117,7 +1360,7 @@ mod tests {
         let mut second = p.functions[0].clone();
         second.name = "other".into();
         p.functions.push(second);
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert_eq!(
             ir.matches("declare double @llvm.sqrt.f64(double)").count(),
             1
@@ -1161,7 +1404,7 @@ mod tests {
         let mut p = p;
         p.functions[0].params[0].1 = unsigned.clone();
         p.functions[0].rets = vec![unsigned];
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("uitofp i64 %v0 to double"));
         assert!(ir.contains("llvm.fptoui.sat.i64.f64"));
         assert!(ir.contains("udiv i64 %v0, %v0"));
@@ -1181,7 +1424,7 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("srem i64 %v0, %v1_den"));
         assert!(ir.contains("select i1 %v1_neg1, i64 1, i64 %v0"));
         assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
@@ -1200,7 +1443,7 @@ mod tests {
         );
         let mut p = p;
         p.functions[0].rets = vec![ft];
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("bitcast i64 -9223372036854775808 to double"));
         assert!(ir.contains("add i8 -1, 0"));
         assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
@@ -1217,14 +1460,14 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.fptosi.sat.i32.f64"));
     }
 
     #[test]
     fn zeroize_is_a_real_memset() {
         let p = program(vec![LirInstr::Zeroize(0)], vec![None], LirTerm::Ret(vec![]));
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.memset.p0.i64"));
         assert!(ir.contains(", i8 0,"));
     }
@@ -1232,8 +1475,8 @@ mod tests {
     #[test]
     fn fast_fp_mode_annotates_the_function() {
         let p = program(vec![], vec![], LirTerm::Ret(vec![0]));
-        let strict = emit_module(&p, &EmitOptions::default());
-        let fast = emit_module(
+        let strict = emit_for_test(&p, &EmitOptions::default());
+        let fast = emit_for_test(
             &p,
             &EmitOptions {
                 strict_fp: false,
@@ -1259,15 +1502,12 @@ mod tests {
             LirTerm::Ret(vec![1]),
         );
         assert_eq!(
-            emit_module(&p, &EmitOptions::default()),
-            emit_module(&p, &EmitOptions::default())
+            emit_for_test(&p, &EmitOptions::default()),
+            emit_for_test(&p, &EmitOptions::default())
         );
     }
     #[test]
-    fn the_main_shim_matches_the_entry_signature_and_defines_its_metadata() {
-        // Regression: the shim used to emit `call void @lat_main()` for every
-        // entry and reference `!0` without defining it, so clang rejected every
-        // `--target llvm` build with "use of undefined metadata '!0'".
+    fn native_main_passes_process_arguments_to_the_entry() {
         let p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty())],
             vec![Some(1)],
@@ -1277,16 +1517,63 @@ mod tests {
             emit_main: true,
             ..EmitOptions::default()
         };
-        let ir = emit_module(&p, &opts);
+        let ir = emit_for_test(&p, &opts);
         assert!(
-            ir.contains("%lat.ret = call i64 @lat_main(i64 0)"),
-            "call must use the entry's own return type and arguments:\n{ir}"
+            ir.contains("define i32 @main(i32 %lat.argc, ptr %lat.argv)"),
+            "{ir}"
+        );
+        assert!(ir.contains("call i64 @strtoll"), "{ir}");
+        assert!(ir.contains("call i64 @lat_main(i64 %lat.raw0)"), "{ir}");
+        assert!(
+            ir.contains("ret i32 2"),
+            "bad arguments must have a defined exit"
         );
         assert!(
-            ir.contains("!0 = !{!\"lat.entry: lat_main\"}"),
-            "the metadata node the call attaches must be defined:\n{ir}"
+            crate::verify::verify_ir(&ir).is_ok(),
+            "{:?}",
+            crate::verify::verify_ir(&ir)
         );
-        assert!(!ir.contains("call void @lat_main()"), "{ir}");
+    }
+
+    #[test]
+    fn native_main_rejects_an_unsupported_parameter_type() {
+        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        p.functions[0].params = vec![(
+            0,
+            LirTy::Ptr {
+                to: Box::new(ty()),
+                mutable: false,
+            },
+        )];
+        let opts = EmitOptions {
+            emit_main: true,
+            ..EmitOptions::default()
+        };
+        let error = super::emit_module(&p, &opts).expect_err("pointer native entry");
+        assert_eq!(error.code.code(), "E5005");
+        assert!(
+            error.message.contains("unsupported parameter type"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn native_main_propagates_an_integer_result() {
+        let mut p = program(
+            vec![LirInstr::Const(lattice_ast::core::LitVal::Int(42), ty())],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        p.functions[0].params.clear();
+        let opts = EmitOptions {
+            emit_main: true,
+            ..EmitOptions::default()
+        };
+        let ir = emit_for_test(&p, &opts);
+        assert!(ir.contains("%lat.ret = call i64 @lat_main()"), "{ir}");
+        assert!(ir.contains("trunc i64 %lat.ret to i32"), "{ir}");
+        assert!(ir.contains("ret i32 %lat.exit"), "{ir}");
+        assert!(ir.contains("!0 = !{!\"lat.entry: lat_main\"}"), "{ir}");
     }
 
     #[test]
@@ -1298,7 +1585,7 @@ mod tests {
             emit_main: true,
             ..EmitOptions::default()
         };
-        let ir = emit_module(&p, &opts);
+        let ir = emit_for_test(&p, &opts);
         assert!(ir.contains("call void @lat_main()"), "{ir}");
         assert!(ir.contains("!0 = !{!\"lat.entry: lat_main\"}"), "{ir}");
     }

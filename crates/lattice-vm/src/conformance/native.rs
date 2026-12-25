@@ -307,7 +307,8 @@ impl Native {
                 strict_fp: mode == FpMode::Strict,
                 ..EmitOptions::default()
             },
-        );
+        )
+        .map_err(|e| e.to_string())?;
         verify_ir(&ir)
             .map_err(|errors| format!("emitted LLVM IR failed verification: {:?}", errors))?;
         let temp =

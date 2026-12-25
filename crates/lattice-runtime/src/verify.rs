@@ -50,10 +50,10 @@ pub enum ReplayVerdict {
 
 impl ReplayVerdict {
     pub fn is_deterministic(&self) -> bool {
-        matches!(
-            self,
-            ReplayVerdict::Identical { .. } | ReplayVerdict::LengthMismatch { .. }
-        )
+        // A length mismatch is a failed comparison, not evidence of
+        // determinism. Old traces are compared too, but retain their explicit
+        // no-claim verdict even when every record agrees.
+        matches!(self, ReplayVerdict::Identical { .. })
     }
     pub fn message(&self) -> String {
         match self {
@@ -73,11 +73,9 @@ impl ReplayVerdict {
 
 /// Compare a recorded trace with the trace of a re-run.
 pub fn check_replay(recorded: &Replay, replayed: &Replay) -> Result<ReplayVerdict, TraceError> {
-    if recorded.declared_version < crate::LATR_VERSION {
-        return Ok(ReplayVerdict::VerifiedWithoutClaim {
-            records: recorded.len(),
-        });
-    }
+    // Version affects the claim we are allowed to make, not whether the
+    // records are compared. In particular, an old trace with extra, missing,
+    // or different events must not be accepted as a successful replay.
     let n = recorded.len().min(replayed.len());
     for i in 0..n {
         if !recorded.records[i].agrees_with(&replayed.records[i]) {
@@ -92,6 +90,11 @@ pub fn check_replay(recorded: &Replay, replayed: &Replay) -> Result<ReplayVerdic
         return Ok(ReplayVerdict::LengthMismatch {
             recorded: recorded.len(),
             replayed: replayed.len(),
+        });
+    }
+    if recorded.declared_version < crate::LATR_VERSION {
+        return Ok(ReplayVerdict::VerifiedWithoutClaim {
+            records: recorded.len(),
         });
     }
     Ok(ReplayVerdict::Identical {
@@ -151,7 +154,7 @@ mod tests {
     #[test]
     fn a_v2_trace_verifies_without_a_claim() {
         let r = Recorder::new(1);
-        r.event(RecordKind::Clock, "a");
+        r.event(RecordKind::Random, "00");
         let bytes = r.encode();
         let downgraded = String::from_utf8(bytes)
             .expect("utf8")
@@ -163,5 +166,16 @@ mod tests {
             check_replay(&old, &fresh),
             Ok(ReplayVerdict::VerifiedWithoutClaim { records: 1 })
         );
+
+        let mut different = run(1, 1);
+        different.records[0].payload_hash = "different".into();
+        assert!(matches!(
+            check_replay(&old, &different),
+            Ok(ReplayVerdict::Diverged(_))
+        ));
+        let short = run(1, 0);
+        let mismatch = check_replay(&old, &short).expect("compare old trace");
+        assert!(matches!(mismatch, ReplayVerdict::LengthMismatch { .. }));
+        assert!(!mismatch.is_deterministic());
     }
 }

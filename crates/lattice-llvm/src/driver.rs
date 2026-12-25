@@ -68,7 +68,7 @@ pub fn build(
     toolchain: &Toolchain,
     out: &str,
 ) -> Result<Artifacts, Diagnostic> {
-    let ir = emit_module(program, opts);
+    let ir = emit_module(program, opts)?;
     if std::env::var("LAT_DUMP_IR").is_ok() {
         eprintln!("{}", ir);
     }
@@ -113,6 +113,12 @@ pub fn build(
         opt_verified = true;
     }
 
+    let ar = if target == BuildTarget::StaticLib {
+        Some(toolchain.require(ToolKind::Ar)?)
+    } else {
+        None
+    };
+    let object_path = format!("{out}.o");
     let mut cmd = Command::new(clang);
     match target {
         BuildTarget::Exe => {
@@ -126,7 +132,10 @@ pub fn build(
                 .arg("-o")
                 .arg(out);
         }
-        BuildTarget::StaticLib | BuildTarget::SharedLib => {
+        BuildTarget::StaticLib => {
+            cmd.arg("-c").arg(&ll_path).arg("-o").arg(&object_path);
+        }
+        BuildTarget::SharedLib => {
             cmd.arg("-shared").arg(&ll_path).arg("-o").arg(out);
         }
         BuildTarget::LlvmIr => {}
@@ -140,6 +149,25 @@ pub fn build(
             String::from_utf8_lossy(&out_res.stderr).trim()
         ))
         .with_subcode("CLANG"));
+    }
+    if let Some(ar) = ar {
+        // `ar rcs` replaces named members but does not remove stale members
+        // from an older archive. Start from a fresh output file.
+        let _ = std::fs::remove_file(out);
+        let archived = Command::new(ar)
+            .arg("rcs")
+            .arg(out)
+            .arg(&object_path)
+            .output()
+            .map_err(|e| backend_error(format!("cannot run ar: {e}")))?;
+        if !archived.status.success() {
+            return Err(backend_error(format!(
+                "ar failed: {}",
+                String::from_utf8_lossy(&archived.stderr).trim()
+            ))
+            .with_subcode("AR"));
+        }
+        let _ = std::fs::remove_file(&object_path);
     }
     Ok(Artifacts {
         ir,
@@ -238,7 +266,7 @@ mod tests {
 
     #[test]
     fn emitted_ir_passes_local_verification() {
-        let ir = emit_module(&program(), &EmitOptions::default());
+        let ir = emit_module(&program(), &EmitOptions::default()).expect("emission");
         assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
     }
 
@@ -249,5 +277,74 @@ mod tests {
             .add_trampoline("sqlite3_step", 64, LirTy::int(32, true));
         let header = Artifacts::header(&p);
         assert!(header.contains("lat_sqlite3_step_safe"));
+    }
+}
+
+#[cfg(test)]
+mod static_archive_tests {
+    use super::*;
+    use crate::toolchain::Toolchain;
+    use lattice_ast::core::LitVal;
+    use lattice_ast::Hash;
+    use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
+    use std::process::Command;
+
+    fn program() -> LirProgram {
+        let ty = LirTy::int(64, true);
+        LirProgram {
+            functions: vec![LirFn {
+                name: "answer".into(),
+                core_hash: Hash::zero(),
+                hash: Hash::zero(),
+                params: vec![],
+                rets: vec![ty.clone()],
+                entry: 0,
+                regions: vec![LirRegion {
+                    id: 0,
+                    label: "entry".into(),
+                    params: vec![],
+                    instrs: vec![LirInstr::Const(LitVal::Int(42), ty)],
+                    results: vec![Some(0)],
+                    term: LirTerm::Ret(vec![0]),
+                }],
+                is_poll: false,
+                state_slots: vec![],
+                calls: vec![],
+            }],
+            exports: Default::default(),
+        }
+    }
+
+    #[test]
+    fn static_library_is_a_real_ar_archive_when_tools_exist() {
+        let toolchain = Toolchain::detect();
+        if toolchain.clang.is_none() || !toolchain.has(ToolKind::Ar) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lat-archive-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let archive = dir.join("libanswer.a");
+        let artifacts = build(
+            &program(),
+            &EmitOptions::default(),
+            BuildTarget::StaticLib,
+            &toolchain,
+            archive.to_str().unwrap(),
+        )
+        .expect("static archive");
+        assert_eq!(artifacts.output.as_deref(), Some(archive.to_str().unwrap()));
+        assert!(archive.exists());
+        let list = Command::new("ar")
+            .arg("t")
+            .arg(&archive)
+            .output()
+            .expect("ar");
+        assert!(
+            list.status.success(),
+            "ar rejected the artifact: {}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        assert!(!list.stdout.is_empty(), "archive contains no object");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

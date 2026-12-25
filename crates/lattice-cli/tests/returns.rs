@@ -31,11 +31,20 @@ fn scratch(name: &str, src: &str) -> PathBuf {
     p
 }
 
-fn run(name: &str, src: &str, entry: &str) -> String {
+fn run_with_args(name: &str, src: &str, entry: &str, args: &[&str]) -> String {
     let p = scratch(name, src);
-    let o = lat(&["run", p.to_str().unwrap(), "--entry", entry]);
+    let mut argv = vec!["run", p.to_str().unwrap(), "--entry", entry];
+    for arg in args {
+        argv.push("--arg");
+        argv.push(arg);
+    }
+    let o = lat(&argv);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     stdout(&o).trim().to_string()
+}
+
+fn run(name: &str, src: &str, entry: &str) -> String {
+    run_with_args(name, src, entry, &[])
 }
 
 const CONSTANTS: &str = r#"
@@ -81,7 +90,7 @@ fn a_unit_return_stays_empty() {
 
 #[test]
 fn a_literal_in_a_branch_is_returned() {
-    assert_eq!(run("pick", CONSTANTS, "pick"), "2");
+    assert_eq!(run_with_args("pick", CONSTANTS, "pick", &["0"]), "2");
 }
 
 #[test]

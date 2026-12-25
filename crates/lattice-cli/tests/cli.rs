@@ -243,3 +243,80 @@ fn an_unknown_flag_is_a_usage_error_not_a_default() {
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("unknown flag"));
 }
+
+#[test]
+fn run_rejects_missing_and_extra_entry_arguments() {
+    let p = scratch("arity", OK);
+    let path = p.to_str().unwrap();
+    for args in [
+        vec!["run", path, "--entry", "add", "--arg", "1"],
+        vec![
+            "run", path, "--entry", "add", "--arg", "1", "--arg", "2", "--arg", "3",
+        ],
+    ] {
+        let o = lat(&args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stdout(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("expects 2 argument(s)"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+#[test]
+fn run_enforces_declared_integer_and_float_widths() {
+    let src = r#"
+pub fn id(x: i8) -> i8
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ x }
+
+pub fn idu(x: u8) -> u8
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ x }
+
+pub fn idf(x: f32) -> f32
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ x }
+"#;
+    let p = scratch("widths", src);
+    let path = p.to_str().unwrap();
+    for (entry, arg) in [("id", "255"), ("id", "-129"), ("idu", "-1"), ("idu", "256")] {
+        let o = lat(&["run", path, "--entry", entry, "--arg", arg]);
+        assert_eq!(o.status.code(), Some(2), "{entry} {arg}: {}", stdout(&o));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("out of range"));
+    }
+    let o = lat(&["run", path, "--entry", "id", "--arg", "127"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "127");
+    let o = lat(&["run", path, "--entry", "idu", "--arg", "255"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "255");
+    let o = lat(&["run", path, "--entry", "idf", "--arg", "0.1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "0.10000000149011612");
+}
+
+#[test]
+fn invalid_test_suites_are_usage_errors() {
+    let src = r#"
+#[test]
+pub fn t_pass() -> bool
+  ensures true
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ true }
+
+#[test]
+pub fn t_fail() -> bool
+  ensures true
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ false }
+"#;
+    let p = scratch("suite-validation", src);
+    for suite in ["bogus", "0", "33"] {
+        let o = lat(&["test", p.to_str().unwrap(), "--suite", suite]);
+        assert_eq!(o.status.code(), Some(2), "suite {suite}: {}", stdout(&o));
+        assert!(!stdout(&o).contains("t_pass"), "suite {suite} ran tests");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("1 to 32"));
+    }
+}

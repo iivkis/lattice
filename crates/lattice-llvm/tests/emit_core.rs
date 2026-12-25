@@ -80,7 +80,7 @@ fn core_program() -> CoreProgram {
 #[test]
 fn an_erased_program_emits_verifiable_ir() {
     let (program, _report) = erase_program(&core_program(), &EraseOptions::default());
-    let ir = emit_module(&program, &EmitOptions::default());
+    let ir = emit_module(&program, &EmitOptions::default()).expect("emission");
     assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
     assert!(ir.contains("define i64 @lat_double"));
     // `Checked` arithmetic is the plain operation: the certificate carries the
@@ -95,8 +95,8 @@ fn emission_is_stable_across_runs() {
     let (a, _) = erase_program(&core_program(), &EraseOptions::default());
     let (b, _) = erase_program(&core_program(), &EraseOptions::default());
     assert_eq!(
-        emit_module(&a, &EmitOptions::default()),
-        emit_module(&b, &EmitOptions::default())
+        emit_module(&a, &EmitOptions::default()).expect("emission"),
+        emit_module(&b, &EmitOptions::default()).expect("emission")
     );
 }
 
@@ -121,4 +121,48 @@ fn the_driver_refuses_native_targets_without_llvm() {
     .expect_err("no clang in this environment");
     assert_eq!(d.code.code(), "E5005");
     let _ = std::fs::remove_file(dir.join("double.ll"));
+}
+
+#[test]
+fn unsupported_lir_is_an_error_not_a_fallback() {
+    use lattice_ast::Hash;
+    use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
+
+    let make = |op: &str, ty: LirTy, ret: LirTy| LirProgram {
+        functions: vec![LirFn {
+            name: "bad".into(),
+            core_hash: Hash::zero(),
+            hash: Hash::zero(),
+            params: vec![],
+            rets: vec![ret],
+            entry: 0,
+            regions: vec![LirRegion {
+                id: 0,
+                label: "entry".into(),
+                params: vec![],
+                instrs: vec![LirInstr::Bin {
+                    op: op.into(),
+                    lhs: 0,
+                    rhs: 0,
+                    ty: ty.clone(),
+                }],
+                results: vec![Some(0)],
+                term: LirTerm::Ret(vec![0]),
+            }],
+            is_poll: false,
+            state_slots: vec![],
+            calls: vec![],
+        }],
+        exports: Default::default(),
+    };
+    for (op, ty, ret) in [
+        ("cmp:Nope", LirTy::int(64, true), LirTy::Bool),
+        ("fExp", LirTy::Float { bits: 64 }, LirTy::Float { bits: 64 }),
+        ("addBogus", LirTy::int(64, true), LirTy::int(64, true)),
+    ] {
+        let error =
+            emit_module(&make(op, ty, ret), &EmitOptions::default()).expect_err("unsupported LIR");
+        assert_eq!(error.code.code(), "E5006", "{op}");
+        assert!(error.message.contains("unsupported"), "{op}: {error}");
+    }
 }

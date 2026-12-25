@@ -2,7 +2,29 @@
 
 Read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. `lat` was rebuilt with `cargo build -p lattice-cli --offline` (0.01 s, exit 0). Probe artifacts are under `/tmp`; this report is `REVIEW-FINDINGS.md`, the only new review artifact. These are targeted negative findings, not a full-suite result.
 
-## Highest-priority confirmed defects
+## Resolution pass (current branch, 2026-12-25 UTC)
+
+The findings below are the original read-only evidence, retained for audit. The
+current implementation addresses all seven highest-priority items:
+
+| Finding | Current resolution and regression coverage |
+|---|---|
+| Replay v2 structure and comparison | Both v2 and v3 use the same framing, declared-count and dense-sequence checks. Records and lengths are compared before the old-version `E8003` verdict; length mismatches are not deterministic successes. Covered by runtime and CLI replay tests, including the original v2 gap. |
+| Native entry ABI | `main(argc, argv)` converts and validates actual process arguments, calls the entry with them, and returns a defined integer/bool/unit result (bad arguments return 2). Unsupported signatures are diagnostics. `scripts/native-check.sh` executes `add(3,4) -> 7` and `20+22 -> 42`, and checks a missing argument returns 2. |
+| `c-lib` | `StaticLib` compiles an object and invokes `ar rcs`; `c-shared` remains a shared library. The native script checks `ar t` and links the archive from C. |
+| CLI arity | `run` and the VM require exactly the declared number of entry arguments; missing and extra arguments are usage errors. |
+| Numeric widths | CLI conversion checks signedness, width and range before conversion; f32 input is rounded to f32. Invalid values exit 2 rather than saturating or being truncated. |
+| Suite selection | `--suite` accepts only `all` or an integer in `1..=32`; invalid values exit 2 before tests run. The selector remains positional, not a claim of semantic §16 suite implementation. |
+| f32 memory and LLVM fallbacks | f32 stores use four-byte f32 representations and the original memory probe returns `0x3f800000`. Unsupported LLVM operations/casts return `E5006/UNSUPPORTED_OP` instead of substituting equality, comments, or `bitcast`. |
+
+Current validation: `cargo test --workspace --offline --all-targets` exits 0;
+`cargo clippy --workspace --all-targets --offline -- -D warnings` exits 0;
+`cargo fmt --all -- --check` and `git diff --check` exit 0; and
+`LAT=target/debug/lat scripts/native-check.sh` exits 0 with the native ABI and
+archive checks above. These are targeted validation results, not a full
+specification or acceptance-suite proof.
+
+## Original highest-priority findings (pre-fix evidence)
 
 | Priority | Defect | Reproduced evidence | Implementation location |
 |---|---|---|---|
@@ -17,26 +39,26 @@ Read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted so
 ## Other confirmed boundaries
 
 - `lat view scripts/smoke.lat --core` exits **0** but prints the same human signatures as the default/`--human` mode. `--skel` and `--lir` differ. There is no `--core` branch in `cmd_view` (`crates/lattice-cli/src/main.rs:687`); see `docs/cli-inventory.md:116`.
-- Empty v3 replay probes using `/tmp/review-empty.latr` with entries `add` and `id` both exit **0** with `replay identical over 0 records`; they do not validate entry arguments or results.
+- Empty zero-argument replay probes still validate only the event stream. `replay` has no `--arg` interface and now rejects parameterized entries instead of running them with substituted unit values.
 - `lat mod replace|dropreplace|release-check` remain unavailable (exit 3); path requirements and `[replace]` are rejected. See `STATUS.md:41`, `docs/cli-inventory.md:25`, and `DEVIATIONS.md` D-39.
 - Quantified/implication lowering reaches `Bool(true)`; `format!`/`print!` validation exists but expansion is not implemented; derives are limited. See `DEVIATIONS.md` D-34/D-35 and `crates/lattice-expand/src/{lower.rs,derive.rs}`; derive generators explicitly reject unimplemented names at `crates/lattice-expand/src/derive.rs:9-13,184-195`.
-- Erasure validation skips poll functions (`crates/lattice-lir/src/erase.rs:1656-1660`) and does not check all operands; LLVM emission has unsupported-operation substitutions/skips; `crates/lattice-runtime/src/verify.rs:52-56` classifies `LengthMismatch` as deterministic. These are source-confirmed paths, not all covered by the probes above.
+- Erasure validation still skips poll functions (`crates/lattice-lir/src/erase.rs:1656-1660`) and does not check every operand. The previously reported LLVM unsupported-operation substitutions and deterministic `LengthMismatch` classification are fixed; other erasure boundaries remain outside this pass.
 - `f16`/`bf16` source probes are rejected during type checking (`E2001/TYPE_MISMATCH`) and did not exercise LIR or either runtime backend.
 - Executor probe `/tmp/lattice-exec-review`: `spawns=1 jobs_run=1 steps=0 child_result=None`, exit 0, confirming closure jobs lose `Cx`. A bounded probe with an always-`Pending` job timed out with exit 124; it was not rerun. Do not treat either as successful async validation.
 - Signed-division overflow was **not** tested: `/tmp/review_div.lat` is rejected with exit 1, `E2002/UNPROVABLE`, `signed division needs a sign guard: divisor != 0 is not linear`.
 - `mid` is not execution coverage: the direct wrapper produced `E7004/VACUOUS_WRAPPER`; the `ensures ret >= 0` variant produced `E2002/UNPROVABLE`. Successful LLVM-IR emission is not native validation.
 
-## Validation status (do not overstate)
+## Historical validation status (pre-fix)
 
-- Current targeted tests are green: `lattice-exec` 24/24; `lattice-vm` 50 unit tests plus 6 PCC tests; CLI inventory 8/8 and replay 7/7. They do not cover the new negative findings above and are not full-suite/native coverage.
-- Historical strict matrix: `passed=13230`, `failed=0`, `native_checked=13230`, exit 0 (`/tmp/lat-strict-restored.json`). Historical fast matrix: `passed=13692`, unchecked, exit 3 (`/tmp/lat-fast-restored.json`). These are not current full-tree validation.
-- Earlier full workspace tests, Clippy, rustfmt, `audit-repo`, and `scripts/native-check.sh` were green, but the native script checks only one smoke slice; it does not validate entry ABI arguments/results or the `c-lib` archive format.
-- CLI inventory remains **3 present / 13 partial / 0 absent** commands and **30 implemented / 1 stub / 3 inert flags** among 34 pairs. Inert flags: `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key`; `test --suite` is documented as a stub. `STATUS.md` still conflicts with `docs/cli-inventory.md` and tests about LSP being absent versus partial.
-
-## Suggested next fixes, in order
-
-1. Make replay enforce dense sequence and length/entry semantics for both v2 and v3 before any success result; add negative tests for `/tmp/review-v2-gap.latr` and empty traces with arguments.
-2. Define and test the native `main` ABI: pass actual process arguments, propagate a defined exit/result convention, and reject unsupported entry signatures instead of silently zeroing/discarding.
-3. Split `c-lib` from `c-shared` in `driver.rs`; require `ar` for static archives and add a format/content assertion to `scripts/native-check.sh`.
-4. Enforce `run` argument count and declared-type conversion; reject invalid suites rather than falling back to all tests.
-5. Fix LIR memory bit preservation and make unsupported LLVM operations explicit errors; add differential tests for memory and unknown operations.
+- The targeted results and historical matrices below predate the resolution
+  pass. In particular, the old native script did not check entry ABI or archive
+  format; the current script does both.
+- Historical strict matrix: `passed=13230`, `failed=0`, `native_checked=13230`,
+  exit 0 (`/tmp/lat-strict-restored.json`). Historical fast matrix: `passed=13692`,
+  unchecked, exit 3 (`/tmp/lat-fast-restored.json`). Neither is current
+  fast-mode validation.
+- CLI inventory remains **3 present / 13 partial / 0 absent** commands and
+  **30 implemented / 1 stub / 3 inert flags** among 34 pairs. `test --suite`
+  still does not implement semantic §16 suites; its argument validation and
+  positional selection are now enforced. `STATUS.md` still contains unrelated
+  stale claims about LSP and other commands.

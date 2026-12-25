@@ -363,9 +363,8 @@ fn present_flags_reach_their_command() {
     assert_eq!(build.status.code(), Some(0), "build: {build:?}");
 }
 
-/// `test --suite` exists but is a stub: it selects `#[test]` functions by
-/// position modulo 32, not the semantic §16 suites. The document says so; the
-/// test pins the mechanical behaviour so the word "stub" stays accurate.
+/// `test --suite` runs the existing test selector and validates its argument;
+/// it does not claim to implement the semantic §16 suites.
 #[test]
 fn suite_selection_is_positional_not_semantic() {
     let p = file("suite.lat", PROGRAM);
@@ -377,15 +376,14 @@ fn suite_selection_is_positional_not_semantic() {
         let o = lat(&args);
         assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
     }
-    let o = lat(&["test", p, "--suite", "1"]);
-    let text = String::from_utf8_lossy(&o.stdout).to_string();
-    // One `#[test]` in the program: it is either selected (position 0 ⇒ suite 1)
-    // or not; what matters is that the command runs and reports, not that a
-    // semantic suite passed.
-    assert!(
-        text.contains("passed") || text.contains("no #[test]"),
-        "{text}"
-    );
+    for invalid in ["bogus", "0", "33"] {
+        let o = lat(&["test", p, "--suite", invalid]);
+        assert_eq!(o.status.code(), Some(2), "{invalid}: {o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("`test --suite`"),
+            "{invalid}: {o:?}"
+        );
+    }
 }
 
 /// `lat hash` is implemented (§2.4, §15.2): constants, per-item content

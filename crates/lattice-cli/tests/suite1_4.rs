@@ -195,17 +195,19 @@ fn the_swap_emits_no_bounds_guard_and_its_indices_are_parameters() {
     );
 
     // `arr.set` is a typed consuming write, not an undeclared `i64` call.
-    // Verify the actual native artifact as well as the IR shape.
+    // Verify the actual native artifact as well as the IR shape. This entry
+    // has an aggregate parameter, so it belongs to the C library ABI rather
+    // than the scalar process-argument `main` shim.
     assert!(
         !body.contains("@lat_Arr__set"),
         "typed update regressed:\n{body}"
     );
-    let native = std::env::temp_dir().join(format!("lat-suite14-swap-{}.bin", std::process::id()));
+    let native = std::env::temp_dir().join(format!("lat-suite14-swap-{}.so", std::process::id()));
     let o = lat(&[
         "build",
         p.to_str().unwrap(),
         "--target",
-        "llvm",
+        "c-shared",
         "-o",
         native.to_str().unwrap(),
     ]);

@@ -18,7 +18,7 @@ use args::{usage_error, Args};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_expand::gates::CrateShape;
 use lattice_lir::erase::{erase_program, validate_program, EraseOptions, EraseReport};
-use lattice_lir::lir::LirProgram;
+use lattice_lir::lir::{LirFn, LirProgram, LirTy};
 use lattice_llvm::driver::{build, Artifacts, BuildTarget};
 use lattice_llvm::emit::EmitOptions;
 use lattice_llvm::toolchain::Toolchain;
@@ -433,6 +433,7 @@ fn build_with(
 // run / test
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn value_of(text: &str) -> Result<lattice_vm::value::Value, String> {
     use lattice_vm::value::Value;
     match text {
@@ -458,15 +459,68 @@ fn value_of(text: &str) -> Result<lattice_vm::value::Value, String> {
 /// the conversion belongs here. Passing an integer where the program expects a
 /// float made every float operation on it fail with `unsupported LIR op fMul`,
 /// which is a property of the reader, not of the program.
-fn value_for(ty: &lattice_lir::lir::LirTy, text: &str) -> Result<lattice_vm::value::Value, String> {
-    use lattice_lir::lir::LirTy;
+fn int_in_range(i: i128, bits: u8, signed: bool) -> bool {
+    match (bits, signed) {
+        (128, true) => true,
+        (128, false) => i >= 0,
+        (bits, true) if matches!(bits, 8 | 16 | 32 | 64) => {
+            let min = -(1i128 << (bits - 1));
+            let max = (1i128 << (bits - 1)) - 1;
+            i >= min && i <= max
+        }
+        (bits, false) if matches!(bits, 8 | 16 | 32 | 64) => i >= 0 && i < (1i128 << bits),
+        _ => false,
+    }
+}
+
+/// Convert an integral floating-point spelling without allowing the `as`
+/// conversion to saturate an out-of-range value into a plausible integer.
+fn float_to_integer(f: f64, bits: u8, signed: bool) -> Option<i128> {
+    if !f.is_finite() || f.fract() != 0.0 || !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+        return None;
+    }
+    // For signed values the upper bound is exclusive; for unsigned values it
+    // is 2^bits. The VM stores integers in i128, so unsigned 128-bit input is
+    // accepted only through the representable i128::MAX boundary.
+    let exponent = if bits == 128 && !signed {
+        127
+    } else if signed {
+        bits - 1
+    } else {
+        bits
+    } as i32;
+    let upper = 2f64.powi(exponent);
+    let lower = if signed { -upper } else { 0.0 };
+    if f < lower || f >= upper {
+        return None;
+    }
+    let i = f as i128;
+    int_in_range(i, bits, signed).then_some(i)
+}
+
+fn value_for(ty: &LirTy, text: &str) -> Result<lattice_vm::value::Value, String> {
     use lattice_vm::value::Value;
     match ty {
         LirTy::Float { bits } => {
             let f = text
                 .parse::<f64>()
                 .map_err(|_| format!("cannot read `{text}` as `f{bits}`"))?;
-            Ok(Value::float(f))
+            let rounded = match bits {
+                32 => {
+                    let narrowed = f as f32;
+                    if f.is_finite() && narrowed.is_infinite() {
+                        return Err(format!("`{text}` is outside the range of `f32`"));
+                    }
+                    narrowed as f64
+                }
+                64 => f,
+                _ => {
+                    return Err(format!(
+                        "cannot read `{text}` as unsupported float `f{bits}`"
+                    ))
+                }
+            };
+            Ok(Value::float(rounded))
         }
         LirTy::Bool => match text {
             "true" | "1" => Ok(Value::Bool(true)),
@@ -474,15 +528,59 @@ fn value_for(ty: &lattice_lir::lir::LirTy, text: &str) -> Result<lattice_vm::val
             _ => Err(format!("cannot read `{text}` as `bool`")),
         },
         LirTy::Unit => Ok(Value::Unit),
-        LirTy::Int { .. } => match text.parse::<i128>() {
-            Ok(i) => Ok(Value::Int(i)),
-            // `--arg 3.0` for an integer parameter: accept it when it is integral.
-            Err(_) => match text.parse::<f64>() {
-                Ok(f) if f.fract() == 0.0 && f.is_finite() => Ok(Value::Int(f as i128)),
-                _ => Err(format!("cannot read `{text}` as an integer")),
-            },
-        },
-        _ => value_of(text),
+        LirTy::Int { bits, signed } => {
+            let type_name = ty.c_name();
+            let invalid =
+                || format!("cannot read `{text}` as `{type_name}`: integer is out of range");
+            if let Ok(i) = text.parse::<i128>() {
+                if int_in_range(i, *bits, *signed) {
+                    return Ok(Value::Int(i));
+                }
+                return Err(invalid());
+            }
+            if !signed {
+                if let Ok(u) = text.parse::<u128>() {
+                    if u <= i128::MAX as u128 && int_in_range(u as i128, *bits, *signed) {
+                        return Ok(Value::Int(u as i128));
+                    }
+                    return Err(invalid());
+                }
+            }
+            // `--arg 3.0` for an integer parameter remains accepted when it is
+            // integral, but range checking happens before the cast.
+            let f = text.parse::<f64>().map_err(|_| invalid())?;
+            let i = float_to_integer(f, *bits, *signed).ok_or_else(invalid)?;
+            Ok(Value::Int(i))
+        }
+        _ => Err(format!(
+            "cannot read `{text}` as unsupported entry type `{}`",
+            ty.c_name()
+        )),
+    }
+}
+
+fn entry_function<'a>(lir: &'a LirProgram, entry: &str) -> Result<&'a LirFn, String> {
+    lir.functions
+        .iter()
+        .find(|f| f.name == entry)
+        .ok_or_else(|| usage_error(&format!("unknown entry `{entry}`")))
+}
+
+fn suite_selection(value: Option<&str>) -> Result<Option<usize>, String> {
+    match value {
+        None | Some("all") => Ok(None),
+        Some(text) => {
+            let suite = text.parse::<usize>().map_err(|_| {
+                usage_error("`test --suite` expects `all` or an integer from 1 to 32")
+            })?;
+            if (1..=32).contains(&suite) {
+                Ok(Some(suite))
+            } else {
+                Err(usage_error(
+                    "`test --suite` expects `all` or an integer from 1 to 32",
+                ))
+            }
+        }
     }
 }
 
@@ -499,19 +597,19 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
-    let params: Vec<lattice_lir::lir::LirTy> = lir
-        .functions
-        .iter()
-        .find(|f| f.name == entry)
-        .map(|f| f.params.iter().map(|(_, t)| t.clone()).collect())
-        .unwrap_or_default();
+    let function = entry_function(&lir, &entry)?;
+    let params: Vec<LirTy> = function.params.iter().map(|(_, t)| t.clone()).collect();
+    let raw_args = args.values("arg");
+    if raw_args.len() != params.len() {
+        return Err(usage_error(&format!(
+            "entry `{entry}` expects {} argument(s), but {} were supplied",
+            params.len(),
+            raw_args.len()
+        )));
+    }
     let mut vals = Vec::new();
-    for (i, raw) in args.values("arg").iter().enumerate() {
-        let v = match params.get(i) {
-            Some(ty) => value_for(ty, raw),
-            None => value_of(raw),
-        };
-        vals.push(v.map_err(|e| usage_error(&e))?);
+    for (raw, ty) in raw_args.iter().zip(params.iter()) {
+        vals.push(value_for(ty, raw).map_err(|e| usage_error(&e))?);
     }
     // §4.4: the runtime grant ⊆ manifest `[capabilities] allowed` (E8002), and
     // §1.2/§12.6: `deterministic` selects the single-thread schedule. Both come
@@ -612,6 +710,8 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
 }
 
 fn cmd_test(args: &Args) -> Result<i32, String> {
+    let suite = args.value("suite").unwrap_or("all");
+    let suite_index = suite_selection(args.value("suite"))?;
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -624,7 +724,6 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
         Ok(rs) => rs,
         Err(d) => return Ok(report_diagnostic(&d, args.flag("json"))),
     };
-    let suite = args.value("suite").unwrap_or("all");
     let names = pipeline::test_names(&a);
     if names.is_empty() {
         println!("no #[test] functions in {}", a.path);
@@ -633,12 +732,9 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
     let selected: Vec<(usize, String)> = names
         .iter()
         .enumerate()
-        .filter(|(i, _)| match suite {
-            "all" => true,
-            n => match n.parse::<usize>() {
-                Ok(k) if (1..=32).contains(&k) => i % 32 == k - 1,
-                _ => true,
-            },
+        .filter(|(i, _)| match suite_index {
+            None => true,
+            Some(k) => i % 32 == k - 1,
         })
         .map(|(i, n)| (i, n.clone()))
         .collect();
@@ -1118,6 +1214,13 @@ fn cmd_replay(args: &Args) -> Result<i32, String> {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
     };
+    let function = entry_function(&lir, &entry)?;
+    if !function.params.is_empty() {
+        return Err(usage_error(&format!(
+            "`replay` entry `{entry}` has {} parameter(s); replay supports only zero-argument entries",
+            function.params.len()
+        )));
+    }
     let trace = std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(recorded.seed));
     let mut machine = lattice_vm::machine::Machine::new(&lir)
         .with_caps(rs.caps.clone())
@@ -1317,5 +1420,10 @@ mod tests {
         assert_eq!(value_of("true").unwrap(), Value::Bool(true));
         assert!(matches!(value_of("1.5").unwrap(), Value::Float(_)));
         assert!(value_of("nope").is_err());
+        let ptr = LirTy::Ptr {
+            to: Box::new(LirTy::int(8, false)),
+            mutable: false,
+        };
+        assert!(value_for(&ptr, "1").is_err());
     }
 }

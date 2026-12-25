@@ -13,6 +13,8 @@ pub enum ToolKind {
     Clang,
     Opt,
     Llc,
+    /// Static archive builder used by `--target c-lib`.
+    Ar,
 }
 
 impl ToolKind {
@@ -21,6 +23,7 @@ impl ToolKind {
             ToolKind::Clang => "clang",
             ToolKind::Opt => "opt",
             ToolKind::Llc => "llc",
+            ToolKind::Ar => "ar",
         }
     }
 }
@@ -75,6 +78,7 @@ impl Toolchain {
             ToolKind::Clang => self.clang.is_some(),
             ToolKind::Opt => self.opt.is_some(),
             ToolKind::Llc => self.llc.is_some(),
+            ToolKind::Ar => which("ar").is_some(),
         }
     }
 
@@ -84,6 +88,7 @@ impl Toolchain {
             ToolKind::Clang => self.clang.clone(),
             ToolKind::Opt => self.opt.clone(),
             ToolKind::Llc => self.llc.clone(),
+            ToolKind::Ar => which("ar"),
         }
         .ok_or_else(|| {
             Diagnostic::new(
