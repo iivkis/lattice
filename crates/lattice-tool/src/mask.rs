@@ -232,6 +232,8 @@ mod tests {
             operands: Vec::new(),
             lits: Vec::new(),
             cert: None,
+            result_ty: None,
+            signature: None,
         }
     }
 

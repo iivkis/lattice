@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Op {
     Bin(&'static str, LirTy),
+    Tern(&'static str, LirTy),
     Un(&'static str, LirTy),
     FloatCmp(&'static str, LirTy),
     Cast(LirTy, LirTy),
@@ -28,6 +29,7 @@ impl Op {
     fn inputs(&self) -> Vec<LirTy> {
         match self {
             Op::Bin(_, ty) | Op::FloatCmp(_, ty) => vec![ty.clone(), ty.clone()],
+            Op::Tern(_, ty) => vec![ty.clone(), ty.clone(), ty.clone()],
             Op::Un(_, ty) => vec![ty.clone()],
             Op::Cast(from, _) => vec![from.clone()],
         }
@@ -35,7 +37,7 @@ impl Op {
 
     fn output(&self) -> LirTy {
         match self {
-            Op::Bin(_, ty) | Op::Un(_, ty) => ty.clone(),
+            Op::Bin(_, ty) | Op::Tern(_, ty) | Op::Un(_, ty) => ty.clone(),
             Op::FloatCmp(_, _) => LirTy::Bool,
             Op::Cast(_, to) => to.clone(),
         }
@@ -47,6 +49,13 @@ impl Op {
                 op: (*op).into(),
                 lhs: 0,
                 rhs: 1,
+                ty: ty.clone(),
+            },
+            Op::Tern(op, ty) => LirInstr::Tern {
+                op: (*op).into(),
+                lhs: 0,
+                rhs: 1,
+                addend: 2,
                 ty: ty.clone(),
             },
             Op::Un(op, ty) => LirInstr::Un {
@@ -69,12 +78,13 @@ impl Op {
     }
 
     fn function(&self, index: usize) -> LirFn {
-        let params = self
+        let params: Vec<(u32, LirTy)> = self
             .inputs()
             .into_iter()
             .enumerate()
             .map(|(i, ty)| (i as u32, ty))
             .collect();
+        let result = params.len() as u32;
         let mut f = LirFn {
             name: format!("matrix_{index}"),
             core_hash: Hash::zero(),
@@ -87,8 +97,8 @@ impl Op {
                 label: "entry".into(),
                 params: Vec::new(),
                 instrs: vec![self.instruction()],
-                results: vec![Some(2)],
-                term: LirTerm::Ret(vec![2]),
+                results: vec![Some(result)],
+                term: LirTerm::Ret(vec![result]),
             }],
             is_poll: false,
             state_slots: Vec::new(),
@@ -100,7 +110,9 @@ impl Op {
 
     fn label(&self) -> String {
         match self {
-            Op::Bin(op, ty) | Op::Un(op, ty) => format!("{op} {}", ty_label(ty)),
+            Op::Bin(op, ty) | Op::Tern(op, ty) | Op::Un(op, ty) => {
+                format!("{op} {}", ty_label(ty))
+            }
             Op::FloatCmp(pred, ty) => format!("fcmp:{pred} {}", ty_label(ty)),
             Op::Cast(from, to) => format!("{}->{}", ty_label(from), ty_label(to)),
         }
@@ -224,6 +236,7 @@ struct Request {
     op: usize,
     a: u64,
     b: u64,
+    c: u64,
     vm: NativeValue,
 }
 
@@ -235,6 +248,30 @@ pub(super) struct Native {
 
 impl Native {
     pub(super) fn record(&mut self, case: usize, op: Op, a: u64, b: u64, vm: Option<&Value>) {
+        self.record_with_third(case, op, a, b, 0, vm);
+    }
+
+    pub(super) fn record3(
+        &mut self,
+        case: usize,
+        op: Op,
+        a: u64,
+        b: u64,
+        c: u64,
+        vm: Option<&Value>,
+    ) {
+        self.record_with_third(case, op, a, b, c, vm);
+    }
+
+    fn record_with_third(
+        &mut self,
+        case: usize,
+        op: Op,
+        a: u64,
+        b: u64,
+        c: u64,
+        vm: Option<&Value>,
+    ) {
         let index = self.ops.iter().position(|o| o == &op).unwrap_or_else(|| {
             self.ops.push(op.clone());
             self.ops.len() - 1
@@ -244,6 +281,7 @@ impl Native {
             op: index,
             a,
             b,
+            c,
             vm: vm.map_or(NativeValue::Trap, |v| op.vm_value(v)),
         });
     }
@@ -288,8 +326,8 @@ impl Native {
         for (i, request) in self.requests.iter().enumerate() {
             let _ = writeln!(
                 data,
-                "{i} {} {:016x} {:016x}",
-                request.op, request.a, request.b
+                "{i} {} {:016x} {:016x} {:016x}",
+                request.op, request.a, request.b, request.c
             );
         }
         fs::write(&input, data).map_err(|e| format!("cannot write LLVM matrix input: {e}"))?;
@@ -329,10 +367,11 @@ impl Native {
                 .get(next)
                 .map(|r| {
                     format!(
-                        "case {next} ({}, operands {:016x} {:016x})",
+                        "case {next} ({}, operands {:016x} {:016x} {:016x})",
                         self.ops[r.op].label(),
                         r.a,
-                        r.b
+                        r.b,
+                        r.c
                     )
                 })
                 .unwrap_or_else(|| format!("after {} cases", self.requests.len()));
@@ -406,7 +445,7 @@ impl Native {
                 c_type(&op.output())
             );
         }
-        out.push_str("\nint main(void) {\n  setvbuf(stdout, NULL, _IONBF, 0);\n  size_t index, op; uint64_t x, y;\n  while (1) {\n    int n = scanf(\"%zu %zu %\" SCNx64 \" %\" SCNx64, &index, &op, &x, &y);\n    if (n == EOF) break;\n    if (n != 4) return 2;\n    uint64_t out = 0; int trap = 0;\n    switch (op) {\n");
+        out.push_str("\nint main(void) {\n  setvbuf(stdout, NULL, _IONBF, 0);\n  size_t index, op; uint64_t x, y, z;\n  while (1) {\n    int n = scanf(\"%zu %zu %\" SCNx64 \" %\" SCNx64 \" %\" SCNx64, &index, &op, &x, &y, &z);\n    if (n == EOF) break;\n    if (n != 5) return 2;\n    uint64_t out = 0; int trap = 0;\n    switch (op) {\n");
         for (index, op) in self.ops.iter().enumerate() {
             let _ = writeln!(out, "      case {index}: {{");
             if let Some(guard) = op.guard() {
@@ -427,7 +466,11 @@ impl Op {
             .iter()
             .enumerate()
             .map(|(i, ty)| {
-                let raw = if i == 0 { "x" } else { "y" };
+                let raw = match i {
+                    0 => "x",
+                    1 => "y",
+                    _ => "z",
+                };
                 match ty {
                     LirTy::Float { bits: 32 } => format!("f32((uint32_t){raw})"),
                     LirTy::Float { .. } => format!("f64({raw})"),

@@ -283,11 +283,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
         }
         LirInstr::Copy(v) => {
+            let t = e.ty_of(v);
             if let Some(dst) = dst {
-                let t = e.ty_of(v);
-                e.types.insert(dst, t);
+                e.types.insert(dst, t.clone());
             }
-            let _ = writeln!(e.out, "  {} = add i64 %v{v}, 0", d("copy"));
+            if ir_ty(&t) == "ptr" {
+                let _ = writeln!(
+                    e.out,
+                    "  {} = getelementptr inbounds i8, ptr %v{v}, i64 0",
+                    d("copy")
+                );
+            } else {
+                let _ = writeln!(e.out, "  {} = add {} %v{v}, 0", d("copy"), ir_ty(&t));
+            }
         }
         LirInstr::Bin { op, lhs, rhs, ty } => {
             let v = d("bin");
@@ -451,6 +459,32 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 let _ = writeln!(e.out, "  {v} = {instr} {it} %v{lhs}, %v{rhs}");
             }
         }
+        LirInstr::Tern {
+            op,
+            lhs,
+            rhs,
+            addend,
+            ty,
+        } => {
+            let v = d("tern");
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
+            if op == "ffma" {
+                let it = ir_ty(ty);
+                let f = e.need_intrinsic(
+                    &format!("llvm.fma.{}", suffix(ty)),
+                    &it.clone(),
+                    &[&it, &it, &it],
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = call {it} @{f}({it} %v{lhs}, {it} %v{rhs}, {it} %v{addend})"
+                );
+            } else {
+                let _ = writeln!(e.out, "; unsupported tern op {op}");
+            }
+        }
         LirInstr::Un { op, operand, ty } => {
             if let Some(dst) = dst {
                 let result = if matches!(op.as_str(), "isnan" | "isfinite") {
@@ -480,6 +514,16 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 "fsqrt" => {
                     let f =
                         e.need_intrinsic(&format!("llvm.sqrt.{}", suffix(ty)), &it.clone(), &[&it]);
+                    let _ = writeln!(e.out, "  {v} = call {} @{f}({it} %v{operand})", it);
+                }
+                "ffloor" | "fceil" | "ftrunc" => {
+                    let name = match op.as_str() {
+                        "ffloor" => "llvm.floor",
+                        "fceil" => "llvm.ceil",
+                        _ => "llvm.trunc",
+                    };
+                    let f =
+                        e.need_intrinsic(&format!("{name}.{}", suffix(ty)), &it.clone(), &[&it]);
                     let _ = writeln!(e.out, "  {v} = call {} @{f}({it} %v{operand})", it);
                 }
                 "isnan" => {
@@ -579,6 +623,15 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Alloca { ty, align } => {
             let v = d("alloca");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Ptr {
+                        to: Box::new(ty.clone()),
+                        mutable: true,
+                    },
+                );
+            }
             let size = ty.size().unwrap_or(0).max(1);
             let _ = writeln!(
                 e.out,
@@ -588,6 +641,15 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Alloc { ty, count } => {
             let v = d("alloc");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Ptr {
+                        to: Box::new(ty.clone()),
+                        mutable: true,
+                    },
+                );
+            }
             let size = ty.size().unwrap_or(1).max(1) * (*count).max(1);
             let f = e.need_intrinsic("lat_alloc", "ptr", &["i64"]);
             let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
@@ -598,6 +660,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Load { ptr, index, ty } => {
             let v = d("load");
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
             let size = ty.size().unwrap_or(1).max(1);
             let _ = writeln!(
                 e.out,
@@ -637,43 +702,137 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Len(v0) => {
             let v = d("len");
+            if let Some(dst) = dst {
+                e.types.insert(dst, LirTy::u64());
+            }
             let f = e.need_intrinsic("lat_alloc_len", "i64", &["ptr"]);
             let _ = writeln!(e.out, "  {v} = call i64 @{f}(ptr %v{v0})");
         }
-        LirInstr::Construct { ty, nargs, .. } => {
-            // An aggregate is a memory object: allocate and leave the fields to the
-            // stores the constructor is followed by.
+        LirInstr::Construct {
+            ty,
+            nargs,
+            args,
+            fields,
+            ..
+        } => {
+            // An aggregate is a memory object. Constructor fields, when present,
+            // are initialized at their declared offsets; no opaque `i64` value is
+            // used as an aggregate SSA value.
             let v = d("agg");
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
             let size = ty.size().unwrap_or(8).max(1);
             let _ = writeln!(
                 e.out,
                 "  {v} = alloca i8, i64 {size}, align 64 ; nargs {nargs}"
             );
+            for (field_index, (value, field)) in args.iter().zip(fields.iter()).enumerate() {
+                let field_ty = &field.ty;
+                let tag = dst.unwrap_or(0);
+                let _ = writeln!(
+                    e.out,
+                    "  %aggfield{tag}_{field_index} = getelementptr inbounds i8, ptr {v}, i64 {}",
+                    field.offset
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %v{value}, ptr %aggfield{tag}_{field_index}, align {}",
+                    ir_ty(field_ty),
+                    field_ty.align().unwrap_or(1).max(1)
+                );
+            }
         }
-        LirInstr::Field { base, index, ty } => {
+        LirInstr::Field {
+            base,
+            index,
+            ty,
+            offset,
+        } => {
             let v = d("field");
-            let off = index * ty.size().unwrap_or(1).max(1);
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
             let _ = writeln!(
                 e.out,
                 "  %foff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {off}",
-                tag = dst.unwrap_or(0)
+                tag = dst.unwrap_or(0),
+                off = offset
             );
             let _ = writeln!(
                 e.out,
-                "  {v} = load {}, ptr %foff{tag}, align 1",
+                "  {v} = load {}, ptr %foff{tag}, align {}",
                 ir_ty(ty),
+                ty.align().unwrap_or(1).max(1),
                 tag = dst.unwrap_or(0)
             );
+            let _ = index; // the source index is retained for the VM's Agg view
         }
-        LirInstr::Call { target, args } => {
+        LirInstr::Update {
+            ptr,
+            index,
+            value,
+            ty,
+            result,
+        } => {
+            let v = d("update");
+            if let Some(dst) = dst {
+                e.types.insert(dst, result.clone());
+            }
+            let size = ty.size().unwrap_or(1).max(1);
+            let tag = dst.unwrap_or(0);
+            let _ = writeln!(e.out, "  %usoff{tag} = mul i64 %v{index}, {size}");
+            let _ = writeln!(
+                e.out,
+                "  %uaddr{tag} = getelementptr inbounds i8, ptr %v{ptr}, i64 %usoff{tag}"
+            );
+            let _ = writeln!(
+                e.out,
+                "  store {} %v{value}, ptr %uaddr{tag}, align {}",
+                ir_ty(ty),
+                ty.align().unwrap_or(1).max(1)
+            );
+            if ir_ty(result) == "ptr" {
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = getelementptr inbounds i8, ptr %v{ptr}, i64 0"
+                );
+            } else {
+                let _ = writeln!(e.out, "  {v} = add {} %v{ptr}, 0", ir_ty(result));
+            }
+        }
+        LirInstr::Call { target, args, rets } => {
             let sym = if let Some(hex) = target.strip_prefix('#') {
                 format!("lat_fn_{}", &hex[..hex.len().min(16)])
             } else {
                 mangle(target)
             };
-            let v = d("call");
-            let a: Vec<String> = args.iter().map(|x| format!("i64 %v{x}")).collect();
-            let _ = writeln!(e.out, "  {v} = call i64 @{sym}({})", a.join(", "));
+            let ret = match rets.len() {
+                0 => "void".to_string(),
+                1 => ir_ty(&rets[0]),
+                _ => "ptr".to_string(),
+            };
+            let a: Vec<String> = args
+                .iter()
+                .map(|(x, ty)| format!("{} %v{x}", ir_ty(ty)))
+                .collect();
+            if ret == "void" {
+                let _ = writeln!(e.out, "  call void @{sym}({})", a.join(", "));
+            } else {
+                let v = d("call");
+                if let Some(dst) = dst {
+                    let result_ty = if rets.len() == 1 {
+                        rets[0].clone()
+                    } else {
+                        LirTy::Ptr {
+                            to: Box::new(LirTy::int(8, false)),
+                            mutable: false,
+                        }
+                    };
+                    e.types.insert(dst, result_ty);
+                }
+                let _ = writeln!(e.out, "  {v} = call {ret} @{sym}({})", a.join(", "));
+            }
         }
         LirInstr::Zeroize(v0) => {
             // `ExplicitZeroize` is a real memset, not an optimisation hint.

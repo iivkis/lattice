@@ -20,8 +20,8 @@ use crate::types::{
     type_args, type_key, FnSignature, TypeTable,
 };
 use lattice_ast::core::{
-    ArithKind, ArithMode, CallTarget, CoreFn, CoreInstr, CoreParam, CoreRegion, Decay, FnKind,
-    LitVal, Op, PrimTy, RegionId, Terminator, ValueId,
+    ArithKind, ArithMode, CallTarget, CoreFn, CoreInstr, CoreParam, CoreRegion, CoreSignature,
+    Decay, FnKind, LitVal, Op, PrimTy, RegionId, Terminator, ValueId,
 };
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
@@ -933,6 +933,8 @@ impl<'a> Lowerer<'a> {
             operands,
             lits,
             cert: None,
+            result_ty: None,
+            signature: None,
         });
         v
     }
@@ -951,7 +953,303 @@ impl<'a> Lowerer<'a> {
             operands,
             lits,
             cert: None,
+            result_ty: None,
+            signature: None,
         });
+    }
+
+    /// Emit a result with its declared Core type. Keeping this on the instruction
+    /// is what makes erasure a mechanical operation rather than a type guesser.
+    fn emit_typed(
+        &mut self,
+        op: Op,
+        operands: Vec<ValueId>,
+        lits: Vec<LitVal>,
+        ty: Type,
+    ) -> ValueId {
+        let region = self.regions[self.cur].id;
+        self.emit_typed_to(region, op, operands, lits, ty)
+    }
+
+    fn emit_typed_to(
+        &mut self,
+        region: RegionId,
+        op: Op,
+        operands: Vec<ValueId>,
+        lits: Vec<LitVal>,
+        ty: Type,
+    ) -> ValueId {
+        let v = self.emit_to(region, op, operands, lits);
+        self.value_ty.insert(v, ty.clone());
+        let idx = self.index_of(region);
+        if let Some(ins) = self.regions[idx].instrs.last_mut() {
+            ins.result_ty = Some(ty);
+        }
+        v
+    }
+
+    /// Attach the resolved call signature to an already emitted call. The call
+    /// sites already have the instantiated formal types; this avoids reconstructing
+    /// them from a symbol name in `lattice-lir`.
+    fn annotate_call(&mut self, value: ValueId, params: Vec<Type>, rets: Vec<Type>) {
+        let rets = normalize_return_types(rets);
+        let result_ty = signature_result_type(&CoreSignature {
+            params: params.clone(),
+            rets: rets.clone(),
+        })
+        .unwrap_or_else(|| Type::unit(Span::dummy()));
+        self.value_ty.insert(value, result_ty.clone());
+        for region in &mut self.regions {
+            for ins in &mut region.instrs {
+                if ins.result == Some(value) {
+                    ins.result_ty = Some(result_ty);
+                    ins.signature = Some(CoreSignature { params, rets });
+                    return;
+                }
+            }
+        }
+    }
+
+    fn annotate_method_call(&mut self, value: ValueId, receiver: &Type, args: &[Type], ret: Type) {
+        let mut params = Vec::with_capacity(args.len() + 1);
+        params.push(receiver.clone());
+        params.extend(args.iter().cloned());
+        self.annotate_call(value, params, vec![ret]);
+    }
+
+    fn set_result_ty(&mut self, value: ValueId, ty: Type) {
+        self.value_ty.insert(value, ty.clone());
+        for region in &mut self.regions {
+            for ins in &mut region.instrs {
+                if ins.result == Some(value) {
+                    ins.result_ty = Some(ty);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Fill metadata for operations whose result type is already determined by
+    /// their opcode and operands. This is deliberately a second pass: lowering
+    /// often emits a value before its first use, and `materialise` may not have
+    /// seen it yet (notably enum payload projections and conversion calls).
+    fn finalize_metadata(&mut self, f: &mut CoreFn) {
+        let mut types = self.value_ty.clone();
+        for _ in 0..16 {
+            let mut grew = false;
+            for region in &mut f.regions {
+                for (v, ty) in &region.params {
+                    if let std::collections::btree_map::Entry::Vacant(e) = types.entry(*v) {
+                        e.insert(ty.clone());
+                        grew = true;
+                    }
+                }
+                for ins in &mut region.instrs {
+                    if matches!(ins.op, Op::Call { .. }) && ins.signature.is_none() {
+                        if let Some(signature) = self.infer_call_signature(ins, &types) {
+                            ins.signature = Some(signature);
+                            grew = true;
+                        }
+                    }
+                    let Some(value) = ins.result else {
+                        continue;
+                    };
+                    if ins.result_ty.is_none() {
+                        if let Some(signature) = &ins.signature {
+                            if let Some(ty) = signature_result_type(signature) {
+                                ins.result_ty = Some(ty);
+                                grew = true;
+                            }
+                        } else if let Some(ty) = self.infer_result_type(ins, &types) {
+                            ins.result_ty = Some(ty);
+                            grew = true;
+                        }
+                    }
+                    if let Some(ty) = &ins.result_ty {
+                        if let std::collections::btree_map::Entry::Vacant(e) = types.entry(value) {
+                            e.insert(ty.clone());
+                            grew = true;
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+        self.value_ty = types;
+    }
+
+    fn infer_result_type(&self, ins: &CoreInstr, types: &BTreeMap<ValueId, Type>) -> Option<Type> {
+        let span = Span::dummy();
+        let operand = |i: usize| ins.operands.get(i).and_then(|v| types.get(v)).cloned();
+        match &ins.op {
+            Op::Arith { ty, .. }
+            | Op::Div { ty }
+            | Op::Mod { ty }
+            | Op::Neg { ty }
+            | Op::Mid { ty }
+            | Op::Min { ty }
+            | Op::Max { ty }
+            | Op::Bit(_, ty)
+            | Op::Cnt(_, ty) => Some(path_type(ty.name(), span)),
+            Op::Not | Op::Cmp(_) | Op::FCmp { .. } | Op::IsNan(_) | Op::IsFinite(_) => {
+                Some(path_type("bool", span))
+            }
+            Op::FArith { ty, .. }
+            | Op::FNeg(ty)
+            | Op::FAbs(ty)
+            | Op::FSqrt(ty)
+            | Op::FMin(ty)
+            | Op::FMax(ty)
+            | Op::FFloor(ty)
+            | Op::FCeil(ty)
+            | Op::FTrunc(ty)
+            | Op::FFma(ty) => Some(path_type(ty.name(), span)),
+            Op::Cast { to, .. } if is_plain_type_name(to) => Some(path_type(to, span)),
+            Op::Read { .. } | Op::PtrLoad { .. } | Op::VolatileLoad { .. } => {
+                operand(0).and_then(|t| elem_of(&t))
+            }
+            Op::Write { .. } => operand(0),
+            Op::Len => Some(path_type("u64", span)),
+            Op::Field { index, .. } => {
+                let base = operand(0)?;
+                let head = head_name(&base);
+                if *index == 0 && self.table.enums.contains_key(&head) {
+                    // Enum tags are symbols, represented by the same pointer
+                    // width as string/symbol literals in LIR.
+                    return Some(path_type("variant", span));
+                }
+                match &base.kind {
+                    TypeKind::Tuple(fields) => fields.get(*index as usize).cloned(),
+                    TypeKind::Path { args, .. } => {
+                        let info = self.table.structs.get(&head)?;
+                        let (_, ty) = info.fields.get(*index as usize)?;
+                        let subs = info
+                            .generic_arities
+                            .iter()
+                            .zip(args.iter())
+                            .map(|(n, a)| (n.clone(), a.clone()))
+                            .collect();
+                        Some(substitute(ty, &subs))
+                    }
+                    _ => None,
+                }
+            }
+            Op::Project { index, .. } => {
+                let base = operand(0)?;
+                let head = head_name(&base);
+                let info = self.table.enums.get(&head)?;
+                let variant = ins.lits.iter().find_map(|lit| match lit {
+                    LitVal::Sym(name) => Some(name.as_str()),
+                    _ => None,
+                });
+                let fields = if let Some(variant) = variant {
+                    info.variants
+                        .iter()
+                        .find(|(name, _)| name == variant)
+                        .map(|(_, fields)| fields)
+                } else if info.variants.len() == 1 {
+                    info.variants.first().map(|(_, fields)| fields)
+                } else {
+                    None
+                }?;
+                let declared = fields.get(*index as usize)?;
+                let args: Vec<Type> = match &base.kind {
+                    TypeKind::Path { args, .. } => args
+                        .iter()
+                        .filter_map(|a| match a {
+                            TypeArg::Type(t) => Some(t.clone()),
+                            _ => None,
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let generics = &info.generics;
+                if let TypeKind::Path {
+                    path,
+                    args: decl_args,
+                } = &declared.kind
+                {
+                    if decl_args.is_empty() && path.segments.len() == 1 {
+                        if let Some(k) = generics.iter().position(|g| g == &path.segments[0].name) {
+                            return args.get(k).cloned();
+                        }
+                    }
+                }
+                Some(declared.clone())
+            }
+            Op::Tuple(_) => {
+                let fields = ins
+                    .operands
+                    .iter()
+                    .map(|v| types.get(v).cloned())
+                    .collect::<Option<Vec<_>>>()?;
+                Some(Type::new(TypeKind::Tuple(fields), span))
+            }
+            Op::Construct { ty, .. } => {
+                let head = ty.split(['[', '<']).next()?.trim();
+                if is_plain_type_name(head) {
+                    Some(path_type(head, span))
+                } else {
+                    None
+                }
+            }
+            Op::Call { .. } => ins.signature.as_ref().and_then(signature_result_type),
+            _ => None,
+        }
+    }
+
+    fn infer_call_signature(
+        &self,
+        ins: &CoreInstr,
+        types: &BTreeMap<ValueId, Type>,
+    ) -> Option<CoreSignature> {
+        let Op::Call { target, nargs } = &ins.op else {
+            return None;
+        };
+        let name = match target {
+            CallTarget::Builtin(name) | CallTarget::Bind(name) => name.clone(),
+            CallTarget::Hash(_) => return None,
+        };
+        let signature = self
+            .table
+            .functions
+            .get(&name)
+            .or_else(|| {
+                self.table.functions.values().find(|sig| {
+                    sig.symbol == name
+                        || sig
+                            .symbol
+                            .strip_prefix(&name)
+                            .is_some_and(|rest| rest.starts_with('@'))
+                })
+            })?
+            .clone();
+        let actual = ins
+            .operands
+            .iter()
+            .take(*nargs as usize)
+            .map(|v| types.get(v).cloned())
+            .collect::<Option<Vec<_>>>()?;
+        let recv = signature.has_self().then(|| actual.first()).flatten();
+        let (ret, instantiated) = self.instantiate(&signature, &[], &actual, recv);
+        let mut params = Vec::new();
+        let mut arg_index = 0usize;
+        for (p, ty) in signature.params.iter().zip(instantiated) {
+            if matches!(p.kind, ParamKind::AttrOnly(_)) {
+                continue;
+            }
+            let ty = ty
+                .or_else(|| p.ty().cloned())
+                .or_else(|| actual.get(arg_index).cloned());
+            params.push(ty?);
+            arg_index += 1;
+        }
+        Some(CoreSignature {
+            params,
+            rets: signature_return_types(&ret),
+        })
     }
 
     fn set_term(&mut self, region: RegionId, term: Terminator) {
@@ -1553,6 +1851,7 @@ impl<'a> Lowerer<'a> {
             }
         }
         crate::sew::thread_region_params(&mut f, &self.value_ty);
+        self.finalize_metadata(&mut f);
         if std::env::var_os("LAT_DUMP_CORE").is_some() {
             eprintln!(
                 "fn {} params {:?}",
@@ -1592,13 +1891,15 @@ impl<'a> Lowerer<'a> {
             let base = self.materialise(v);
             return (0..self.rets.len())
                 .map(|i| {
-                    self.emit(
+                    let field_ty = self.rets.get(i).cloned().unwrap_or_else(|| v.ty.clone());
+                    self.emit_typed(
                         Op::Field {
                             index: i as u32,
                             ty: type_key(&v.ty),
                         },
                         vec![base],
                         vec![],
+                        field_ty,
                     )
                 })
                 .collect();
@@ -1675,7 +1976,8 @@ impl<'a> Lowerer<'a> {
     ) -> Typed {
         let mut ops = vec![self.sym_operand(vn, span)];
         ops.extend(payload);
-        let v = self.emit(
+        let result_ty = path_type(en, span);
+        let v = self.emit_typed(
             Op::Construct {
                 ty: en.to_string(),
                 variant: None,
@@ -1683,10 +1985,11 @@ impl<'a> Lowerer<'a> {
             },
             ops,
             vec![],
+            result_ty.clone(),
         );
         Typed {
             op: Operand::Value(v),
-            ty: path_type(en, span),
+            ty: result_ty,
             label,
         }
     }
@@ -1812,6 +2115,7 @@ impl<'a> Lowerer<'a> {
                 // The threading pass needs the type of a captured value; this is
                 // the one point where every value passes through with its type.
                 self.value_ty.entry(x).or_insert_with(|| v.ty.clone());
+                self.set_result_ty(x, v.ty.clone());
                 x
             }
             Operand::Lit(l) => {
@@ -1822,7 +2126,7 @@ impl<'a> Lowerer<'a> {
                     vec![],
                     vec![l],
                 );
-                self.value_ty.insert(x, v.ty.clone());
+                self.set_result_ty(x, v.ty.clone());
                 x
             }
         }
@@ -2353,6 +2657,7 @@ impl<'a> Lowerer<'a> {
                         .as_ref()
                         .map(|ts| ts[i].clone())
                         .unwrap_or_else(|| ty.clone());
+                    self.set_result_ty(v, elem_ty.clone());
                     self.bind_pattern(p, elem_ty, Operand::Value(v), label)?;
                 }
             }
@@ -2426,6 +2731,7 @@ impl<'a> Lowerer<'a> {
                             vec![base],
                             vec![],
                         );
+                        self.set_result_ty(projected, elem_ty.clone());
                         self.bind_pattern(p, elem_ty, Operand::Value(projected), label)?;
                     }
                 }
@@ -2459,13 +2765,14 @@ impl<'a> Lowerer<'a> {
                         .get(index as usize)
                         .map(|(_, t)| substitute(t, &subs))
                         .unwrap_or_else(|| ty.clone());
-                    let v = self.emit(
+                    let v = self.emit_typed(
                         Op::Field {
                             index,
                             ty: type_key(&ty),
                         },
                         vec![base],
                         vec![LitVal::Sym(name.name.clone())],
+                        field_ty.clone(),
                     );
                     let p = p.clone().unwrap_or_else(|| Pattern::Bind(name.clone()));
                     self.bind_pattern(&p, field_ty, Operand::Value(v), label)?;
@@ -2760,13 +3067,14 @@ impl<'a> Lowerer<'a> {
                     }
                     _ => path_type("?", e.span),
                 };
-                let v = self.emit(
+                let v = self.emit_typed(
                     Op::Field {
                         index: *index,
                         ty: type_key(&t.ty),
                     },
                     vec![base],
                     vec![],
+                    ty.clone(),
                 );
                 Ok(Typed {
                     op: Operand::Value(v),
@@ -2863,7 +3171,7 @@ impl<'a> Lowerer<'a> {
                     label = label.join(t.label);
                     ops.push(self.materialise(&t));
                 }
-                let v = self.emit(
+                let v = self.emit_typed(
                     Op::Construct {
                         ty: head,
                         variant: None,
@@ -2871,6 +3179,7 @@ impl<'a> Lowerer<'a> {
                     },
                     ops,
                     vec![],
+                    ty.clone(),
                 );
                 Ok(Typed {
                     op: Operand::Value(v),
@@ -2994,6 +3303,8 @@ impl<'a> Lowerer<'a> {
                     vec![base],
                     vec![LitVal::Sym("Err".into())],
                 );
+                self.set_result_ty(okv, ok_ty.clone());
+                self.set_result_ty(errv, err_ty.clone());
                 let join = self.new_region("try.join");
                 let ok_reg = self.new_region("try.ok");
                 let err_reg = self.new_region("try.err");
@@ -3203,6 +3514,15 @@ impl<'a> Lowerer<'a> {
                             vec![base],
                             vec![],
                         );
+                        let source_error_ty = match &t.ty.kind {
+                            TypeKind::Path { args, .. } => args.get(1).and_then(|a| match a {
+                                TypeArg::Type(ty) => Some(ty.clone()),
+                                _ => None,
+                            }),
+                            _ => None,
+                        }
+                        .unwrap_or_else(|| path_type(&src_ty, e.span));
+                        self.set_result_ty(payload, source_error_ty.clone());
                         let converted = self.emit(
                             Op::Call {
                                 target: CallTarget::Builtin(method_symbol(
@@ -3236,6 +3556,7 @@ impl<'a> Lowerer<'a> {
                     vec![base],
                     vec![],
                 );
+                self.set_result_ty(okv, inner_ty.clone());
                 Ok(Typed {
                     op: Operand::Value(okv),
                     ty: inner_ty,
@@ -4133,6 +4454,41 @@ fn path_type(name: &str, span: Span) -> Type {
     )
 }
 
+fn is_plain_type_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))
+}
+
+/// A Core call has one SSA result even when its ABI has several return values.
+/// Keep the aggregate Core type, but store the individual ABI returns in the
+/// signature.
+fn signature_return_types(ty: &Type) -> Vec<Type> {
+    match &ty.kind {
+        TypeKind::Unit | TypeKind::Never => Vec::new(),
+        TypeKind::Tuple(fields) if !fields.is_empty() => fields.clone(),
+        _ => vec![ty.clone()],
+    }
+}
+
+fn normalize_return_types(rets: Vec<Type>) -> Vec<Type> {
+    if rets.len() == 1 {
+        signature_return_types(&rets[0])
+    } else {
+        rets
+    }
+}
+
+fn signature_result_type(signature: &CoreSignature) -> Option<Type> {
+    let span = Span::dummy();
+    match signature.rets.as_slice() {
+        [] => Some(Type::unit(span)),
+        [one] => Some(one.clone()),
+        many => Some(Type::new(TypeKind::Tuple(many.to_vec()), span)),
+    }
+}
+
 fn float_of(ty: &Type) -> lattice_ast::core::FloatTy {
     use lattice_ast::core::FloatTy;
     match head_name(ty).as_str() {
@@ -4327,6 +4683,24 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("TYPE_MISMATCH"));
             }
         }
+        let call_params = if let Some(sig) = &sig {
+            let (_, instantiated) = self.instantiate(sig, &explicit, &actual, None);
+            let mut params = Vec::new();
+            for (p, ty) in sig.params.iter().zip(instantiated) {
+                if matches!(p.kind, ParamKind::AttrOnly(_)) {
+                    continue;
+                }
+                params.push(ty.unwrap_or_else(|| {
+                    actual
+                        .get(params.len())
+                        .cloned()
+                        .unwrap_or_else(|| path_type("?", span))
+                }));
+            }
+            params
+        } else {
+            actual.to_vec()
+        };
         let v = self.emit(
             Op::Call {
                 target: CallTarget::Builtin(target),
@@ -4358,6 +4732,7 @@ impl<'a> Lowerer<'a> {
         } else {
             path_type("?", span)
         };
+        self.annotate_call(v, call_params, vec![ty.clone()]);
         Ok(Typed {
             op: Operand::Value(v),
             ty,
@@ -4744,10 +5119,11 @@ impl<'a> Lowerer<'a> {
             })
             .unwrap_or_else(|| path_type("?", span));
         let index = index.unwrap_or(0) as u32;
-        let v = self.emit(
+        let v = self.emit_typed(
             Op::Field { index, ty: head },
             vec![base],
             vec![LitVal::Sym(name.to_string())],
+            field_ty.clone(),
         );
         Ok(Typed {
             op: Operand::Value(v),
@@ -4866,12 +5242,19 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(sig) = &sig {
             if !matches!(name, "free" | "close" | "drop") {
-                let (ret, _) = self.instantiate(sig, type_args, &actual, Some(&r.ty));
+                let (ret, instantiated) = self.instantiate(sig, type_args, &actual, Some(&r.ty));
                 let target = if sig.symbol.starts_with("core::") {
                     format!("{head}::{name}")
                 } else {
                     sig.symbol.clone()
                 };
+                let call_params = sig
+                    .params
+                    .iter()
+                    .zip(instantiated)
+                    .filter(|(p, _)| !matches!(p.kind, ParamKind::AttrOnly(_)))
+                    .map(|(_, ty)| ty.unwrap_or_else(|| path_type("?", span)))
+                    .collect();
                 let v = self.emit(
                     Op::Call {
                         target: CallTarget::Builtin(target),
@@ -4880,6 +5263,7 @@ impl<'a> Lowerer<'a> {
                     ops,
                     vec![],
                 );
+                self.annotate_call(v, call_params, vec![ret.clone()]);
                 return Ok(Typed {
                     op: Operand::Value(v),
                     ty: ret,
@@ -4889,20 +5273,38 @@ impl<'a> Lowerer<'a> {
         }
         match name {
             "len" => {
-                let v = self.emit(Op::Len, vec![base], vec![]);
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: path_type("u64", span),
-                    label,
-                })
+                // §11.1 L5: `len(x)` where `x : &Arr[T, const n]` folds to the
+                // constant `n : u64` at lowering — no field read, no parameter.
+                // A slice/`Vec`/`StringBuf` length is a stored runtime `u64`
+                // (`Op::Len`), which is the other half of L5.
+                let folded = match head_name(&r.ty).as_str() {
+                    "Arr" | "Bytes" => bound_of(&r.ty).and_then(|e| e.as_constant()),
+                    _ => None,
+                };
+                if let Some(n) = folded {
+                    Ok(Typed {
+                        op: Operand::Lit(LitVal::Int(n)),
+                        ty: path_type("u64", span),
+                        label,
+                    })
+                } else {
+                    let v = self.emit(Op::Len, vec![base], vec![]);
+                    Ok(Typed {
+                        op: Operand::Value(v),
+                        ty: path_type("u64", span),
+                        label,
+                    })
+                }
             }
             "with" => {
-                let v = self.emit(
+                let elem_ty = elem_of(&r.ty).unwrap_or_else(|| path_type("?", span));
+                let v = self.emit_typed(
                     Op::Write {
-                        ty: type_key(&r.ty),
+                        ty: type_key(&elem_ty),
                     },
                     ops,
                     vec![],
+                    r.ty.clone(),
                 );
                 Ok(Typed {
                     op: Operand::Value(v),
@@ -4961,6 +5363,7 @@ impl<'a> Lowerer<'a> {
                     ops,
                     vec![],
                 );
+                self.annotate_method_call(v, &r.ty, &actual, path_type("Ordering", span));
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: path_type("Ordering", span),
@@ -4968,13 +5371,17 @@ impl<'a> Lowerer<'a> {
                 })
             }
             "set" => {
-                let v = self.emit(
-                    Op::Call {
-                        target: CallTarget::Builtin(format!("{head}::{name}")),
-                        nargs: ops.len() as u32,
+                // `set` is the mutable spelling of the same consuming array
+                // update as `with`; it is a typed Write, never a call to an
+                // undeclared `Arr::set` symbol (L3/L4).
+                let elem_ty = elem_of(&r.ty).unwrap_or_else(|| path_type("?", span));
+                let v = self.emit_typed(
+                    Op::Write {
+                        ty: type_key(&elem_ty),
                     },
                     ops,
                     vec![],
+                    r.ty.clone(),
                 );
                 Ok(Typed {
                     op: Operand::Value(v),
@@ -4983,6 +5390,7 @@ impl<'a> Lowerer<'a> {
                 })
             }
             "get" => {
+                let result_ty = elem_of(&r.ty).unwrap_or_else(|| path_type("?", span));
                 let v = self.emit(
                     Op::Call {
                         target: CallTarget::Builtin(format!("{head}::{name}")),
@@ -4991,9 +5399,10 @@ impl<'a> Lowerer<'a> {
                     ops,
                     vec![],
                 );
+                self.annotate_method_call(v, &r.ty, &actual, result_ty.clone());
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: elem_of(&r.ty).unwrap_or_else(|| path_type("?", span)),
+                    ty: result_ty,
                     label,
                 })
             }
@@ -5040,6 +5449,11 @@ impl<'a> Lowerer<'a> {
                 })
             }
             _ => {
+                let result_ty = if matches!(name, "read" | "write" | "add") {
+                    path_type(name, span)
+                } else {
+                    path_type("?", span)
+                };
                 let v = self.emit(
                     Op::Call {
                         target: CallTarget::Builtin(format!("{head}::{name}")),
@@ -5048,13 +5462,10 @@ impl<'a> Lowerer<'a> {
                     ops,
                     vec![],
                 );
+                self.annotate_method_call(v, &r.ty, &actual, result_ty.clone());
                 Ok(Typed {
                     op: Operand::Value(v),
-                    ty: if matches!(name, "read" | "write" | "add") {
-                        path_type(name, span)
-                    } else {
-                        path_type("?", span)
-                    },
+                    ty: result_ty,
                     label,
                 })
             }
@@ -5144,12 +5555,13 @@ impl<'a> Lowerer<'a> {
                 instr: before,
             }),
         );
-        let v = self.emit(
+        let v = self.emit_typed(
             Op::Read {
                 ty: type_key(&elem_ty),
             },
             vec![base, idx_op],
             vec![],
+            elem_ty.clone(),
         );
         Ok(Typed {
             op: Operand::Value(v),

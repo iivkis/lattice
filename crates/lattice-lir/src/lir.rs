@@ -125,6 +125,13 @@ impl LirTy {
     }
 }
 
+/// One initialized field of an aggregate constructor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LirField {
+    pub offset: u32,
+    pub ty: LirTy,
+}
+
 /// The arithmetic and memory operations LIR keeps.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LirInstr {
@@ -136,6 +143,15 @@ pub enum LirInstr {
         op: String,
         lhs: LirValue,
         rhs: LirValue,
+        ty: LirTy,
+    },
+    /// A three-operand arithmetic operation. In particular, `ffma` must keep
+    /// its addend; lowering it to `Bin` silently changes the operation.
+    Tern {
+        op: String,
+        lhs: LirValue,
+        rhs: LirValue,
+        addend: LirValue,
         ty: LirTy,
     },
     Un {
@@ -172,6 +188,15 @@ pub enum LirInstr {
         value: LirValue,
         ty: LirTy,
     },
+    /// Consuming aggregate update (`arr.with`/`arr.set`): store the element and
+    /// return the updated aggregate value.
+    Update {
+        ptr: LirValue,
+        index: LirValue,
+        value: LirValue,
+        ty: LirTy,
+        result: LirTy,
+    },
     Len(LirValue),
     /// Aggregate construction from `nargs` values.
     Construct {
@@ -179,16 +204,24 @@ pub enum LirInstr {
         variant: Option<String>,
         nargs: u32,
         args: Vec<LirValue>,
+        /// `(byte offset, erased type)` for each retained constructor argument.
+        /// The VM uses the aggregate value directly; LLVM uses these stores.
+        fields: Vec<LirField>,
     },
     Field {
         base: LirValue,
         index: u32,
         ty: LirTy,
+        /// Byte offset in the declared aggregate layout (L4).
+        offset: u32,
     },
     /// Direct call by canonical hash, a runtime builtin, or a bind symbol.
+    /// Both sides of the ABI are explicit: no argument or result is inferred
+    /// from the spelling of `target` (L3).
     Call {
         target: String,
-        args: Vec<LirValue>,
+        args: Vec<(LirValue, LirTy)>,
+        rets: Vec<LirTy>,
     },
     /// `ExplicitZeroize`: overwrite a `Secret` temporary before it dies.
     Zeroize(LirValue),
@@ -216,10 +249,10 @@ impl LirInstr {
     pub fn family(&self) -> &'static str {
         match self {
             LirInstr::Const(..) | LirInstr::Copy(_) => "move",
-            LirInstr::Bin { .. } | LirInstr::Un { .. } => "arith",
+            LirInstr::Bin { .. } | LirInstr::Tern { .. } | LirInstr::Un { .. } => "arith",
             LirInstr::Cast { .. } => "cast",
             LirInstr::Alloca { .. } | LirInstr::Alloc { .. } | LirInstr::Free(_) => "alloc",
-            LirInstr::Load { .. } | LirInstr::Store { .. } => "mem",
+            LirInstr::Load { .. } | LirInstr::Store { .. } | LirInstr::Update { .. } => "mem",
             LirInstr::Len(_) => "len",
             LirInstr::Construct { .. } | LirInstr::Field { .. } => "aggregate",
             LirInstr::Call { .. } => "call",

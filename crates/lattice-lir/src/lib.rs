@@ -21,7 +21,7 @@ pub mod layout;
 pub mod lir;
 pub mod promote;
 
-pub use erase::{erase_fn, erase_program, EraseOptions, EraseReport};
+pub use erase::{erase_fn, erase_program, validate_program, EraseOptions, EraseReport};
 pub use exports::{ExportEntry, ExportTable, Trampoline};
 pub use layout::{Layout, LayoutEnv, Repr};
 pub use lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};

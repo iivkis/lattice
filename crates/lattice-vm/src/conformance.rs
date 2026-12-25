@@ -10,7 +10,7 @@
 //! none is available the matrix reports the native side as `skipped` and does
 //! not claim it. The VM side is always checked.
 
-use crate::machine::{bin_op, cast_op, un_op};
+use crate::machine::{bin_op, cast_op, tern_op, un_op};
 use crate::value::Value;
 use lattice_lir::lir::LirTy;
 use lattice_llvm::toolchain::Toolchain;
@@ -195,20 +195,31 @@ fn record_float(
     actual: Option<Value>,
 ) {
     let family = match &op {
-        Op::Bin(name, _) | Op::Un(name, _) => family_name(name),
+        Op::Bin(name, _) | Op::Tern(name, _) | Op::Un(name, _) => family_name(name),
         _ => "float",
     };
     let ty = format!("f{bits}");
     let shown: Vec<String> = operands.iter().map(|x| format!("{x:?}")).collect();
     let x = operands.first().copied().unwrap_or(0.0);
     let y = operands.get(1).copied().unwrap_or(x);
-    native.record(
-        report.cases.len(),
-        op,
-        float_bits(x, bits),
-        float_bits(y, bits),
-        actual.as_ref(),
-    );
+    if let Some(z) = operands.get(2).copied() {
+        native.record3(
+            report.cases.len(),
+            op,
+            float_bits(x, bits),
+            float_bits(y, bits),
+            float_bits(z, bits),
+            actual.as_ref(),
+        );
+    } else {
+        native.record(
+            report.cases.len(),
+            op,
+            float_bits(x, bits),
+            float_bits(y, bits),
+            actual.as_ref(),
+        );
+    }
     let (actual_s, ok) = match actual {
         Some(v) => {
             let got = v.as_float().unwrap_or(f64::NAN);
@@ -351,8 +362,8 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
         }
     }
 
-    // `ffloor/fceil/ftrunc` are lowered as binary LIR (erase.rs), so they go
-    // through `bin_op` with two float operands, as the generated code does.
+    // These are genuinely unary LIR operations; no fictitious second operand
+    // is needed (or allowed) in either the VM or the native harness.
     for &x in &edges {
         for (name, want) in [
             ("ffloor", x.floor()),
@@ -360,16 +371,46 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
             ("ftrunc", x.trunc()),
         ] {
             let want = to_width(want, bits);
-            let got = bin_op(name, &ty, &Value::float(x), &Value::float(x));
+            let got = un_op(name, &ty, &Value::float(x));
             record_float(
                 report,
                 native,
-                Op::Bin(name, ty.clone()),
+                Op::Un(name, ty.clone()),
                 bits,
                 vec![x],
                 want,
                 got.ok(),
             );
+        }
+    }
+
+    // FMA has three operands. Use the operation width for both the reference
+    // and the VM so the third operand cannot be lost or double-rounded.
+    for &x in &edges {
+        for &y in &edges {
+            for &z in &edges {
+                let want = if bits == 32 {
+                    (x as f32).mul_add(y as f32, z as f32) as f64
+                } else {
+                    x.mul_add(y, z)
+                };
+                let got = tern_op(
+                    "ffma",
+                    &ty,
+                    &Value::float(x),
+                    &Value::float(y),
+                    &Value::float(z),
+                );
+                record_float(
+                    report,
+                    native,
+                    Op::Tern("ffma", ty.clone()),
+                    bits,
+                    vec![x, y, z],
+                    to_width(want, bits),
+                    got.ok(),
+                );
+            }
         }
     }
 
@@ -405,6 +446,7 @@ fn family_name(op: &str) -> &'static str {
         "ffloor" => "ffloor",
         "fceil" => "fceil",
         "ftrunc" => "ftrunc",
+        "ffma" => "ffma",
         _ => "float",
     }
 }
@@ -740,6 +782,24 @@ mod tests {
         }
         assert_eq!(r.failed(), 0, "{} cases disagree", r.failed());
         assert!(r.passed() > 1000, "matrix too small: {}", r.passed());
+    }
+
+    #[test]
+    fn fma_uses_its_addend_and_unary_rounding_ops_are_unary() {
+        let got = tern_op(
+            "ffma",
+            &F64,
+            &Value::float(2.0),
+            &Value::float(3.0),
+            &Value::float(4.0),
+        )
+        .expect("fma")
+        .as_float();
+        assert_eq!(got, Some(10.0));
+        let got = un_op("ffloor", &F64, &Value::float(2.75))
+            .expect("floor")
+            .as_float();
+        assert_eq!(got, Some(2.0));
     }
 
     #[test]

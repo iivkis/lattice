@@ -45,6 +45,8 @@ fn core_add42() -> CoreProgram {
         operands,
         lits,
         cert: None,
+        result_ty: None,
+        signature: None,
     };
     CoreProgram {
         functions: vec![CoreFn {
@@ -183,6 +185,7 @@ fn the_vm_refuses_a_capability_call_it_was_not_granted() {
             instrs: vec![LirInstr::Call {
                 target: "cap:sql".into(),
                 args: Vec::new(),
+                rets: vec![LirTy::Unit],
             }],
             results: vec![None],
             term: LirTerm::Ret(vec![]),

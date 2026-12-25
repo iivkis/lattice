@@ -458,6 +458,18 @@ impl<'p> Machine<'p> {
                 let b = self.value(env, *rhs)?;
                 Some(bin(op, ty, &a, &b)?)
             }
+            LirInstr::Tern {
+                op,
+                lhs,
+                rhs,
+                addend,
+                ty,
+            } => {
+                let x = self.value(env, *lhs)?;
+                let y = self.value(env, *rhs)?;
+                let z = self.value(env, *addend)?;
+                Some(tern(op, ty, &x, &y, &z)?)
+            }
             LirInstr::Un { op, operand, ty } => {
                 let a = self.value(env, *operand)?;
                 Some(round_to_width(un(op, ty, &a)?, ty))
@@ -525,7 +537,12 @@ impl<'p> Machine<'p> {
                 }
                 Some(Value::Agg(vals))
             }
-            LirInstr::Field { base, index, ty } => {
+            LirInstr::Field {
+                base,
+                index,
+                ty,
+                offset,
+            } => {
                 let b = self.value(env, *base)?;
                 match b {
                     Value::Agg(vs) => vs
@@ -535,13 +552,41 @@ impl<'p> Machine<'p> {
                         .map(Some)?,
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
-                        let bytes = self.arena.read(p, *index as usize * size, size)?;
+                        let bytes = self.arena.read(p, *offset as usize, size)?;
                         Some(read_scalar(bytes, ty))
                     }
                     _ => return Err(Trap::Unsupported("field of a non-aggregate".into())),
                 }
             }
-            LirInstr::Call { target, args } => {
+            LirInstr::Update {
+                ptr,
+                index,
+                value,
+                ty,
+                ..
+            } => {
+                let base = self.value(env, *ptr)?;
+                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
+                let v = self.value(env, *value)?;
+                match base {
+                    Value::Ptr(p) => {
+                        let size = ty.size().unwrap_or(1) as usize;
+                        let bytes = write_scalar(&v, ty, size);
+                        self.arena.write(p, i.saturating_mul(size), &bytes)?;
+                        Some(Value::Ptr(p))
+                    }
+                    Value::Agg(mut values) => {
+                        let len = values.len();
+                        let slot = values
+                            .get_mut(i)
+                            .ok_or(Trap::OutOfBounds { offset: i, len })?;
+                        *slot = v;
+                        Some(Value::Agg(values))
+                    }
+                    _ => return Err(Trap::Unsupported("update of a non-aggregate".into())),
+                }
+            }
+            LirInstr::Call { target, args, .. } => {
                 if let Some(cap) = target.strip_prefix("cap:") {
                     let granted = self.caps.iter().any(|c| c == cap);
                     if let Some(t) = &self.trace {
@@ -560,7 +605,7 @@ impl<'p> Machine<'p> {
                     return Ok(Some(Value::Unit));
                 }
                 let mut vals = Vec::with_capacity(args.len());
-                for a in args {
+                for (a, _) in args {
                     vals.push(self.value(env, *a)?);
                 }
                 let program = self.program;
@@ -683,6 +728,16 @@ pub(crate) fn bin_op(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value
 
 pub(crate) fn un_op(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
     un(op, ty, a).map(|v| round_to_width(v, ty))
+}
+
+pub(crate) fn tern_op(
+    op: &str,
+    ty: &LirTy,
+    a: &Value,
+    b: &Value,
+    c: &Value,
+) -> Result<Value, Trap> {
+    tern(op, ty, a, b, c)
 }
 
 pub(crate) fn cast_op(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
@@ -822,10 +877,6 @@ fn fbin(op: &str, x: f64, y: f64) -> Result<Value, Trap> {
         // NaN-propagating, with -0 below +0 (IEEE 754-2019 minimum/maximum).
         "fmin" => fmin_ieee(x, y),
         "fmax" => fmax_ieee(x, y),
-        "ffloor" => x.floor(),
-        "fceil" => x.ceil(),
-        "ftrunc" => x.trunc(),
-        "ffma" => x.mul_add(y, 0.0),
         other if other.starts_with("fcmp:") => {
             let r = match &other[5..] {
                 "Eq" => x == y,
@@ -887,6 +938,9 @@ fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
         "fneg" => Ok(Value::float(-a.as_float().unwrap_or(0.0))),
         "fabs" => Ok(Value::float(a.as_float().unwrap_or(0.0).abs())),
         "fsqrt" => Ok(Value::float(a.as_float().unwrap_or(0.0).sqrt())),
+        "ffloor" => Ok(Value::float(a.as_float().unwrap_or(0.0).floor())),
+        "fceil" => Ok(Value::float(a.as_float().unwrap_or(0.0).ceil())),
+        "ftrunc" => Ok(Value::float(a.as_float().unwrap_or(0.0).trunc())),
         "isnan" => Ok(Value::Bool(a.as_float().unwrap_or(0.0).is_nan())),
         "isfinite" => Ok(Value::Bool(a.as_float().unwrap_or(0.0).is_finite())),
         o if o.starts_with("cnt:") => {
@@ -901,6 +955,27 @@ fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
         }
         other => Err(Trap::Unsupported(other.to_string())),
     }
+}
+
+fn tern(op: &str, ty: &LirTy, a: &Value, b: &Value, c: &Value) -> Result<Value, Trap> {
+    if op != "ffma" {
+        return Err(Trap::Unsupported(op.to_string()));
+    }
+    let (Some(x), Some(y), Some(z)) = (a.as_float(), b.as_float(), c.as_float()) else {
+        return Err(Trap::Unsupported(
+            "ffma expects three float operands".into(),
+        ));
+    };
+    let value = match ty {
+        LirTy::Float { bits: 32 } => {
+            // Fuse at the operation's own width. Doing this in f64 and rounding
+            // afterwards can double-round the result.
+            Value::float((x as f32).mul_add(y as f32, z as f32) as f64)
+        }
+        LirTy::Float { bits: 64 } => Value::float(x.mul_add(y, z)),
+        _ => return Err(Trap::Unsupported("ffma expects f32 or f64".into())),
+    };
+    Ok(round_to_width(value, ty))
 }
 
 fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
@@ -1206,7 +1281,8 @@ mod tests {
         let mut main = fn_with(
             vec![LirInstr::Call {
                 target: "add1".into(),
-                args: vec![0],
+                args: vec![(0, ty())],
+                rets: vec![ty()],
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
@@ -1251,6 +1327,7 @@ mod tests {
             vec![LirInstr::Call {
                 target: "cap:sql".into(),
                 args: vec![],
+                rets: vec![LirTy::Unit],
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![]),
@@ -1293,6 +1370,7 @@ mod tests {
             vec![LirInstr::Call {
                 target: "cap:sql".into(),
                 args: vec![],
+                rets: vec![LirTy::Unit],
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![]),

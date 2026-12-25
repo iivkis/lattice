@@ -71,7 +71,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("audit-repo", Cmd::Partial),
     ("doc", Cmd::Partial),
     ("mcp", Cmd::Partial),
-    ("lsp", Cmd::Absent),
+    ("lsp", Cmd::Partial),
     ("replay", Cmd::Partial),
     ("format", Cmd::Partial),
     ("view", Cmd::Present),
@@ -98,16 +98,16 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("build", "--target", Flag::Present),
     ("build", "--triple", Flag::Present),
     ("build", "--freestanding", Flag::Present),
-    ("build", "--emit-header", Flag::Absent),
+    ("build", "--emit-header", Flag::Present),
     ("build", "--fp-mode", Flag::Present),
     ("build", "--sign-key", Flag::Absent),
     ("build", "-o", Flag::Present),
     ("test", "--suite", Flag::Stub),
-    ("test", "--caps", Flag::Absent),
+    ("test", "--caps", Flag::Present),
     ("conformance", "--op-matrix", Flag::Present),
     ("conformance", "--fp-mode", Flag::Present),
-    ("audit-repo", "--std-dir", Flag::Absent),
-    ("audit-repo", "--runtime-dir", Flag::Absent),
+    ("audit-repo", "--std-dir", Flag::Present),
+    ("audit-repo", "--runtime-dir", Flag::Present),
     ("doc", "-o", Flag::Present),
     ("mcp", "--mask", Flag::Present),
     ("mcp", "--stats", Flag::Present),
@@ -138,14 +138,14 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (3, 12, 1), "command partition");
+    assert_eq!((present, partial, absent), (3, 13, 0), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (26, 1, 7), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (30, 1, 3), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -159,8 +159,8 @@ fn the_categories_are_a_partition() {
     // The prose states exactly these numbers.
     for line in [
         format!("| есть | **{present}** | `check`, `view`, `hash` |"),
-        format!("| частично | **{partial}** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`, `replay`, `conformance` |"),
-        format!("| нет | **{absent}** | `lsp` |"),
+        format!("| частично | **{partial}** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |"),
+        format!("| нет | **{absent}** | — |"),
         format!("**есть {f_present}**, **заглушка {f_stub}** (`test --suite`), **нет {f_absent}**"),
     ] {
         assert!(
@@ -170,15 +170,14 @@ fn the_categories_are_a_partition() {
     }
 }
 
-/// Commands the v3.0.6 inventory lists but this build does not implement yet
-/// (`verify-bundle` is partial and is covered by `tests/verify_bundle.rs`):
-/// they exit 3 ("fetch/backend unavailable" / not available here, §15.2) with a
-/// message that names the command, so a script can tell "absent" from "rejected
-/// program" (exit 1) and from "bad arguments" (exit 2).
+/// The LSP endpoint is a real command, not the old exit-3 placeholder. Empty
+/// stdio is a clean EOF; the unit tests in `src/lsp.rs` cover initialize,
+/// diagnostics and Content-Length framing.
 #[test]
-fn absent_commands_are_unavailable() {
+fn lsp_is_available() {
     let o = lat(&["lsp"]);
-    assert_eq!(o.status.code(), Some(3), "lsp is not absent: {o:?}");
+    assert_eq!(o.status.code(), Some(0), "lsp is unavailable: {o:?}");
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("not implemented"));
 }
 
 /// Flags outside the command whitelist are rejected with exit 2 even when the
@@ -202,19 +201,16 @@ fn flags_outside_the_command_whitelist_are_usage_errors() {
     }
 }
 
-/// The parser currently accepts seven unimplemented flags without applying
-/// them. Pin that distinction so the document cannot call them rejected or
-/// silently promote them to implemented.
+/// Three flags still have no normative implementation. Keep their historical
+/// accepted-but-inert behavior pinned rather than silently calling them done;
+/// the other flags are tested by their observable effects below.
 #[test]
 fn unimplemented_flags_are_accepted_without_effect() {
     let p = file("accepted-flags.lat", PROGRAM);
     let p = p.to_str().unwrap();
     let dir = std::env::temp_dir().join(format!("lat-inventory-flags-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let header = dir.join("not-emitted.h");
     let output = dir.join("flags.ll");
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let root = root.to_str().unwrap();
     for args in [
         vec![
             "run",
@@ -245,38 +241,63 @@ fn unimplemented_flags_are_accepted_without_effect() {
             p,
             "--target",
             "llvm-ir",
-            "--emit-header",
-            header.to_str().unwrap(),
-            "-o",
-            output.to_str().unwrap(),
-        ],
-        vec![
-            "build",
-            p,
-            "--target",
-            "llvm-ir",
             "--sign-key",
             "abc",
             "-o",
             output.to_str().unwrap(),
         ],
-        vec!["test", p, "--caps", "sql"],
-        vec![
-            "audit-repo",
-            "--root",
-            root,
-            "--std-dir",
-            "missing-std",
-            "--runtime-dir",
-            "missing-runtime",
-        ],
     ] {
         let o = lat(&args);
         assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
     }
+}
+
+#[test]
+fn implemented_flags_have_observable_effects() {
+    let dir = std::env::temp_dir().join(format!("lat-inventory-effects-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("program.lat");
+    std::fs::write(&p, PROGRAM).unwrap();
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"inventory\"\nedition = \"3.0.6\"\n\n[capabilities]\nallowed = [\"sql\"]\n",
+    )
+    .unwrap();
+    let header = dir.join("program.h");
+    let output = dir.join("program.ll");
+    let build = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "--emit-header",
+        header.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(build.status.code(), Some(0), "{build:?}");
+    let header_text = std::fs::read_to_string(&header).unwrap();
+    assert!(header_text.contains("export table"), "{header_text}");
+
+    let test = lat(&["test", p.to_str().unwrap(), "--caps", "sql"]);
+    assert_eq!(test.status.code(), Some(0), "test --caps: {test:?}");
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let audit = lat(&[
+        "audit-repo",
+        "--root",
+        root.to_str().unwrap(),
+        "--std-dir",
+        "stdlib",
+        "--runtime-dir",
+        "crates/lattice-runtime",
+        "--json",
+    ]);
+    assert_eq!(audit.status.code(), Some(0), "audit dirs: {audit:?}");
+    let json = String::from_utf8_lossy(&audit.stdout);
     assert!(
-        !header.exists(),
-        "--emit-header must not claim to emit a header"
+        json.contains("stdlib-dir") && json.contains("runtime-dir"),
+        "{json}"
     );
 }
 

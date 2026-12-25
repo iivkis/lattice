@@ -128,8 +128,8 @@ fn the_matrix_reads_the_same_at_the_core_and_lir_layers() {
             "const_len.lat",
             "first",
             "fn first(a: &Arr[...]) -> u64",
-            "fn first(%0: &[u64; 0]) -> u64",
-            "a const generic is not a value parameter (and its length is lost — D-31)",
+            "E5006/LIR_INVALID",
+            "D-30: an unresolved const generic must be rejected, not lowered to [u64; 0]",
         ),
         (
             "len_const.lat",
@@ -149,6 +149,13 @@ fn the_matrix_reads_the_same_at_the_core_and_lir_layers() {
     for (file, name, core, lir, why) in rows {
         let c = core_line(file, name);
         assert!(c.contains(core), "{file}: core line `{c}` lacks `{core}`");
+        if *lir == "E5006/LIR_INVALID" {
+            let o = lat(&["view", &corpus(file), "--lir"]);
+            assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
+            let text = format!("{}{}", out(&o), err(&o));
+            assert!(text.contains(lir), "{file}: expected {lir}, got {text}");
+            continue;
+        }
         let l = lir_line(file, name);
         assert!(
             l.starts_with(lir),
@@ -191,23 +198,23 @@ fn the_backend_gets_a_machine_index_and_a_scalar_element() {
     );
 }
 
-/// The rows that are still red, with the entry that owns them.
+/// The rows outside D-28 keep an explicit, checked status.
 ///
-/// A test that only asserted the green rows would let "D-28 fixed" imply more
-/// than it does: `swap` and `14.1` do not build, and the corpus `build` column
-/// stays 0 of 10.
+/// This prevents a green D-28 row from hiding a regression in constant
+/// lengths, struct fields, or typed aggregate updates.
 #[test]
-fn the_rows_outside_d28_are_still_red_and_named() {
-    // `len()` of a statically sized array loads a "length field" through a null
-    // offset instead of folding to the constant (D-33).
-    match llvm_ir("len_const.lat") {
-        Ok(ir) => assert!(
-            ir.contains("load ptr") || ir.contains("@lat_alloc_len") || ir.contains("ret i64 4"),
-            "D-32 len(): IR {}",
-            ir.replace('\n', " ; ")
-        ),
-        Err(d) => assert!(d.contains("E5005"), "unexpected diagnostic: {d}"),
-    }
+fn the_rows_outside_d28_have_explicit_status() {
+    // A statically sized array's `len()` is folded from its type. Do not
+    // accept a runtime length-field load or an unresolved allocation symbol.
+    let len_ir = llvm_ir("len_const.lat").expect("constant array length folds");
+    assert!(
+        !len_ir.contains("load ptr") && !len_ir.contains("@lat_alloc_len"),
+        "D-32 len() still reads a runtime length field:\n{len_ir}"
+    );
+    assert!(
+        len_ir.contains("add i64 4, 0") || len_ir.contains("ret i64 4"),
+        "D-32 len() did not fold to 4:\n{len_ir}"
+    );
     // D-47 resolves struct fields by declaration. The former `Slot::base`
     // symbol is gone; a `Fin` field still loads as `ptr` instead of `i64`, so
     // native compilation remains open (D-31's field layout).
@@ -220,15 +227,11 @@ fn the_rows_outside_d28_are_still_red_and_named() {
         ),
         Err(d) => assert!(d.contains("E5005"), "unexpected diagnostic: {d}"),
     }
-    // §14.1's swap: the body now has a correct index and a correct element, and
-    // still fails on `arr.set`, whose argument is an aggregate passed as `i64`
-    // because LIR calls carry no types (D-30).
-    let swap = llvm_ir("../suite1_4/swap.lat");
-    match swap {
-        Ok(ir) => assert!(
-            ir.contains("@lat_Arr__set(i64 %v0"),
-            "D-30 is expected here:\n{ir}"
-        ),
-        Err(d) => assert!(d.contains("E5005"), "unexpected diagnostic: {d}"),
-    }
+    // §14.1's `arr.set` is a typed consuming write now, not an undeclared
+    // `i64` call. The direct stores are the observable ABI fix.
+    let swap_ir = llvm_ir("../suite1_4/swap.lat").expect("typed array updates compile");
+    assert!(
+        !swap_ir.contains("@lat_Arr__set") && swap_ir.contains("store i64"),
+        "D-29 typed update regression:\n{swap_ir}"
+    );
 }

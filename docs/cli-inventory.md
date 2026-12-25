@@ -13,10 +13,9 @@
 
 Обозначения: **есть** — реализовано; **частично** — реализовано подмножество,
 остальное перечислено; **заглушка** — флаг принимается, но семантика §15.2
-не реализована; **нет** — отсутствует реализация. Для семи флагов ниже
+не реализована; **нет** — отсутствует реализация. Для трёх флагов ниже
 парсер принимает имя, но команда его не применяет; это отдельно отмечено.
-`lsp` и неподдерживаемые подкоманды `mod` возвращают 3, а неизвестные
-команды/флаги — 2.
+Неподдерживаемые подкоманды `mod` возвращают 3, а неизвестные команды/флаги — 2.
 
 ## Команды
 
@@ -27,13 +26,13 @@
 | `check <file\|lat.toml> [--triple] [--json] [--first] [--mod]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьюту 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic] [--mod]` | **частично** | `.latb` как вход не поддержан; `--fp-mode` и `--trusted-pubkey` принимаются, но не применяются | `run f.lat --entry main --caps stdio` → 0; `run f.lat --fp-mode strict` → 0 (без эффекта) |
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | проверка подписи по ключу реализована; нет шага «caps ⊆ манифест» (команда не принимает манифест, D-38) и TCB-верификатора: без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
-| `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] [--mod] -o` | **частично** | `--target lbc` отвергается; `--emit-header` и `--sign-key` принимаются, но не применяются | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header h.h` / `--sign-key abc` → 0 без эффекта |
-| `test [<file\|lat.toml>] [--suite <1..32\|all>] [--caps] [--json] [--mod]` | **частично** | `--suite N` — **заглушка** (отбор `#[test]` по позиции mod 32); `--caps` принимается, но не применяется; файл обязателен; успешный результат не JSON, даже при `--json` | `test f.lat --suite 3` → 0; `test` без файла → 1 `E1001/USAGE`; `--caps sql` → 0 (без эффекта) |
+| `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] [--mod] -o` | **частично** | `--target lbc` и `--sign-key` не реализованы; `--emit-header` записывает C11-заголовок export table | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header h.h` → 0 и создаёт `h.h` |
+| `test [<file\|lat.toml>] [--suite <1..32\|all>] [--caps] [--json] [--mod]` | **частично** | `--suite N` — **заглушка** (отбор `#[test]` по позиции mod 32); `--caps` ограничивает grant через манифест; файл обязателен; успешный результат не JSON, даже при `--json` | `test f.lat --suite 3` → 0; `test` без файла → 1 `E1001/USAGE`; `--caps sql` применяется и отвергает несогласованный grant |
 | `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | VM и LLVM: 6480 случаев в `strict`, 6942 в `fast`; 0 расхождений. `strict` с clang → `green`; без clang → `unchecked`; `fast` без γ-выборки редукций остаётся `unchecked`. 0 — полный прогон, 3 — непроверенная сторона, 1 — расхождение/ошибка clang; сьюта 20 не закрыта | `conformance --op-matrix all` → 0 с clang, 3 без него; `--fp-mode fast` → 3; `--op-matrix some` → 2 |
-| `audit-repo [--std-dir] [--runtime-dir] [--json]` | **частично** | `--std-dir` и `--runtime-dir` принимаются, но не применяются; корень — cwd, `--root` — расширение | `audit-repo` → 0, `10 checks, 0 failed`; `--std-dir std/` → 0 (без эффекта) |
+| `audit-repo [--std-dir] [--runtime-dir] [--json]` | **частично** | `--std-dir` и `--runtime-dir` добавляют проверки существования и читаемости указанных каталогов; корень — cwd, `--root` — расширение | `audit-repo` → 0; `--std-dir stdlib --runtime-dir crates/lattice-runtime` → 0 с дополнительными checks |
 | `doc <file\|std/> -o <dir>` | **частично** | каталог (`std/`) как аргумент; `-o` необязателен (без него — markdown в stdout) | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc stdlib/std` → 1 `E1001/IO` |
 | `mcp [--mask] [--stats]` | **частично** | JSON-RPC: `CHECK`, `GET_MASK`, `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE`; индекс только по написанному `stdlib/`; `GET_EXAMPLE` возвращает ошибку, если `#[example]` нет | `mcp --mask surface` → JSON; `tools/list` → 6 инструментов |
-| `lsp` | **нет** | всё | `lsp` → 3 |
+| `lsp` | **частично** | JSON-RPC framing, initialize, full-sync didOpen/didChange, publishDiagnostics, shutdown/exit; hover/completion и другие LSP-возможности не анонсируются | `lsp` → 0 на EOF; framed initialize/didOpen → diagnostics |
 | `replay <file.lat> <file.latr> [--entry]` | **частично** | `--entry` реализован; проверка framing/числа/плотности записей, v2 → предупреждение `E8003`, перезапуск и сравнение событий. Трассы пишет только библиотека; VM записывает `CapCheck`, источник их пока не порождает | `replay f.lat t.latr` → 0 для пустой трассы; v2 → 0 с `E8003`; мусор → 1 `E8001`; без трассы → 2 |
 | `format <file> [--surface\|--ssmf]` | **частично** | surface — режим по умолчанию, `--ssmf` печатает Core; форматирование SSMF не редактирует исходник | `format f.lat --surface` → 0; `format f.lat --ssmf` → 0 |
 | `view <file> [--human\|--skel]` | **есть** | `--ssmf` перенесён в `format` и здесь отвергается; `--skel` показывает SSMF | `view f.lat --human` → 0; `--skel` → 0; `--ssmf` → 2 |
@@ -45,12 +44,12 @@
 | Категория | Сколько | Какие |
 |---|---|---|
 | есть | **3** | `check`, `view`, `hash` |
-| частично | **12** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`, `replay`, `conformance` |
-| нет | **1** | `lsp` |
+| частично | **13** | `init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |
+| нет | **0** | — |
 | **сумма** | **16** | = числу команд §15.2 |
 
 «Заглушка» — категория *флага*, а не команды: `test` остаётся «частично», потому
-что внутри него один флаг-заглушка (`--suite N`) и один отсутствующий (`--caps`).
+что внутри него один флаг-заглушка (`--suite N`); `--caps` уже применяется.
 Поэтому складывать «есть + частично + заглушка + нет» по командам нельзя;
 партиция по флагам — в следующем разделе.
 
@@ -61,15 +60,16 @@
 ## Флаги §15.2
 
 В измеряемой таблице `tests/cli_inventory.rs` — **34** исходные пары
-«команда + флаг»: **есть 26**, **заглушка 1** (`test --suite`), **нет 7**;
+«команда + флаг»: **есть 30**, **заглушка 1** (`test --suite`), **нет 3**;
 сумма 34. Это не полный whitelist текущего CLI: дополнительные и отдельно
 учитываемые флаги перечислены ниже; полный список — `lat --help --json`.
 
-Семь флагов в столбце «Нет» принимаются `validate()`, но команда их не читает:
-`run --fp-mode/--trusted-pubkey`, `build --emit-header/--sign-key`, `test --caps`,
-`audit-repo --std-dir/--runtime-dir`. Их нельзя считать отвергнутыми: в отличие
-от неизвестных флагов, они могут возвращать 0 без эффекта. `format --surface`
-эквивалентен режиму по умолчанию; `format --ssmf` и `replay --entry` реализованы.
+Три флага в столбце «Нет» принимаются `validate()`, но команда их не читает:
+`run --fp-mode/--trusted-pubkey` и `build --sign-key`. Их нельзя считать
+отвергнутыми: в отличие от неизвестных флагов, они могут возвращать 0 без
+эффекта. `build --emit-header`, `test --caps` и оба `--…-dir` флагов audit имеют
+проверяемые эффекты. `format --surface` эквивалентен режиму по умолчанию;
+`format --ssmf` и `replay --entry` реализованы.
 
 Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`,
 которого нет (флаг есть, значение — нет, exit 2); `doc -o` существует, но
@@ -81,10 +81,10 @@
 | `check` | `--json`, `--first`, `--triple` | — | — |
 | `run` | `--entry`, `--caps`, `--deterministic` | — | `--fp-mode`, `--trusted-pubkey` |
 | `verify-bundle` | `--trusted-pubkey` | — | — |
-| `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--fp-mode`, `-o` | — | `--emit-header`, `--sign-key` |
-| `test` | — | `--suite` | `--caps` |
+| `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--fp-mode`, `--emit-header`, `-o` | — | `--sign-key` |
+| `test` | `--caps` | `--suite` | — |
 | `conformance` | `--op-matrix`, `--fp-mode` | — | — |
-| `audit-repo` | — | — | `--std-dir`, `--runtime-dir` |
+| `audit-repo` | `--std-dir`, `--runtime-dir` | — | — |
 | `doc` | `-o` (необязателен) | — | — |
 | `mcp` | `--mask`, `--stats` | — | — |
 | `replay` | `--entry` | — | — |
@@ -94,9 +94,9 @@
 
 | | Сколько |
 |---|---|
-| есть | **26** |
+| есть | **30** |
 | заглушка | **1** (`test --suite`) |
-| нет | **7** |
+| нет | **3** (`run --fp-mode`, `run --trusted-pubkey`, `build --sign-key`) |
 | **сумма** | **34** |
 
 ## Дополнительные и отдельно учитываемые флаги

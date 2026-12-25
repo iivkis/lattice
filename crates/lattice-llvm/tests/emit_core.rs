@@ -28,6 +28,8 @@ fn core_program() -> CoreProgram {
         operands,
         lits,
         cert: None,
+        result_ty: None,
+        signature: None,
     };
     CoreProgram {
         functions: vec![CoreFn {

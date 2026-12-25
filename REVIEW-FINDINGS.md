@@ -1,0 +1,42 @@
+# Lattice: confirmed defects and validation boundaries (2026-12-25 UTC)
+
+Read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. `lat` was rebuilt with `cargo build -p lattice-cli --offline` (0.01 s, exit 0). Probe artifacts are under `/tmp`; this report is `REVIEW-FINDINGS.md`, the only new review artifact. These are targeted negative findings, not a full-suite result.
+
+## Highest-priority confirmed defects
+
+| Priority | Defect | Reproduced evidence | Implementation location |
+|---|---|---|---|
+| P0 | `lat replay` accepts a v2 trace with a non-dense record sequence; the format claim in `docs/cli-inventory.md` is false for v2. | `/tmp/review-v2-gap.latr` on `/tmp/review_program.lat --entry main`: exit **0**, `trace verified over 1 records; no determinism claim`, warning `E8003/LATR_TOO_OLD`. A v3 extra record instead gives exit 1 (`replay length differs: 1 recorded, 0 replayed`), showing that only v3 length checking works. | `crates/lattice-runtime/src/replay.rs:123-155` (`read_v2` bypasses `parse` count/sequence checks); `crates/lattice-runtime/src/verify.rs:75-92` (`check_replay` returns `VerifiedWithoutClaim` before record comparison); inventory claim: `docs/cli-inventory.md:36`. |
+| P0 | Native entry-point ABI is not implemented: the executable `main` shim supplies zero arguments and discards the result. | `/tmp/review_main_args.lat` has two `u64` parameters and returns `u64`; `/tmp/review_main_args_native.ll` contains a `main` shim calling `lat_main(i64 0, i64 0)` and returning `i32 0`. `/tmp/review_main_args_native` exits **0** with no output. Both executables exited 0 without output. | `crates/lattice-llvm/src/emit.rs:909-917,952-960` documents and implements the behavior; shim regression tests at `emit.rs:1267-1305` assert zero arguments/discarded result. Native build success is not ABI validation. |
+| P0 | `--target c-lib` and `--target c-shared` use the same shared-library command; `c-lib` does not produce a static archive. | Fresh `lat build scripts/smoke.lat --target c-lib -o /tmp/final-smoke.a`: exit **0**, but `readelf -h` reports `Type: DYN (Shared object file)` and `ar t` reports `file format not recognized`. | `crates/lattice-llvm/src/driver.rs:19` says clang + ar; lines 129-130 send both `StaticLib` and `SharedLib` through `clang -shared`, with no `ar`. |
+| P1 | `lat run` does not enforce entry arity. | `scripts/smoke.lat --entry add --arg 3`: exit **0**, prints `3`. Adding `--arg 4 --arg 5`: exit **0**, prints `7`. The invalid entry `nope` correctly exits 2. | `cmd_run` (`crates/lattice-cli/src/main.rs:489`) does not check argument count; `Machine::call` substitutes `Value::Unit` for missing arguments and ignores extras (`crates/lattice-vm/src/machine.rs:328`). |
+| P1 | CLI conversion ignores declared integer width/signedness and float width. | `/tmp/review_i8.lat`: `id --arg 255` prints `255`; `-129` prints `-129`; `idu --arg -1` prints `-1`; `256` prints `256` (all exit 0). `/tmp/review_i64.lat --arg 1e100` prints `170141183460469231731687303715884105727` (`i128::MAX`). `/tmp/review_f32.lat --arg 0.1` prints `0.1`; `add(0.1,0.2)` prints `0.30000001192092896`. | `value_for` (`crates/lattice-cli/src/main.rs:461`); VM `Value` representation does not apply source declared widths on CLI input. |
+| P1 | Test suite selection is not validated or correctly implemented. | `/tmp/review_suite.lat`: `--suite 1` runs only `t_pass`, exit 0; `--suite 2` runs only `t_fail`, exit 1. `bogus`, `0`, and `33` are not rejected; each runs both tests and exits 1 because `t_fail` runs. | `cmd_test` (`crates/lattice-cli/src/main.rs:614`) fallback `_ => true`; inventory says `--suite N` is a stub (`docs/cli-inventory.md:30`). |
+| P1 | The f32 memory probe returns a zero integer instead of the stored bit pattern; an unsupported comparison silently becomes equality. | Hand-built LIR storing `f32(1.0)` and loading as `i32`: VM returns `Int(0)`, not bits `0x3f800000` (1065353216), after 4 steps. This probe does not establish f64 behavior. Unknown comparison `cmp:Nope` emits `icmp eq`; unknown float op emits a comment and `ret double %v2`, caught only as undefined value. | `crates/lattice-vm/src/machine.rs` memory value model; `crates/lattice-llvm/src/emit.rs` unsupported operation fallbacks. |
+
+## Other confirmed boundaries
+
+- `lat view scripts/smoke.lat --core` exits **0** but prints the same human signatures as the default/`--human` mode. `--skel` and `--lir` differ. There is no `--core` branch in `cmd_view` (`crates/lattice-cli/src/main.rs:687`); see `docs/cli-inventory.md:116`.
+- Empty v3 replay probes using `/tmp/review-empty.latr` with entries `add` and `id` both exit **0** with `replay identical over 0 records`; they do not validate entry arguments or results.
+- `lat mod replace|dropreplace|release-check` remain unavailable (exit 3); path requirements and `[replace]` are rejected. See `STATUS.md:41`, `docs/cli-inventory.md:25`, and `DEVIATIONS.md` D-39.
+- Quantified/implication lowering reaches `Bool(true)`; `format!`/`print!` validation exists but expansion is not implemented; derives are limited. See `DEVIATIONS.md` D-34/D-35 and `crates/lattice-expand/src/{lower.rs,derive.rs}`; derive generators explicitly reject unimplemented names at `crates/lattice-expand/src/derive.rs:9-13,184-195`.
+- Erasure validation skips poll functions (`crates/lattice-lir/src/erase.rs:1656-1660`) and does not check all operands; LLVM emission has unsupported-operation substitutions/skips; `crates/lattice-runtime/src/verify.rs:52-56` classifies `LengthMismatch` as deterministic. These are source-confirmed paths, not all covered by the probes above.
+- `f16`/`bf16` source probes are rejected during type checking (`E2001/TYPE_MISMATCH`) and did not exercise LIR or either runtime backend.
+- Executor probe `/tmp/lattice-exec-review`: `spawns=1 jobs_run=1 steps=0 child_result=None`, exit 0, confirming closure jobs lose `Cx`. A bounded probe with an always-`Pending` job timed out with exit 124; it was not rerun. Do not treat either as successful async validation.
+- Signed-division overflow was **not** tested: `/tmp/review_div.lat` is rejected with exit 1, `E2002/UNPROVABLE`, `signed division needs a sign guard: divisor != 0 is not linear`.
+- `mid` is not execution coverage: the direct wrapper produced `E7004/VACUOUS_WRAPPER`; the `ensures ret >= 0` variant produced `E2002/UNPROVABLE`. Successful LLVM-IR emission is not native validation.
+
+## Validation status (do not overstate)
+
+- Current targeted tests are green: `lattice-exec` 24/24; `lattice-vm` 50 unit tests plus 6 PCC tests; CLI inventory 8/8 and replay 7/7. They do not cover the new negative findings above and are not full-suite/native coverage.
+- Historical strict matrix: `passed=13230`, `failed=0`, `native_checked=13230`, exit 0 (`/tmp/lat-strict-restored.json`). Historical fast matrix: `passed=13692`, unchecked, exit 3 (`/tmp/lat-fast-restored.json`). These are not current full-tree validation.
+- Earlier full workspace tests, Clippy, rustfmt, `audit-repo`, and `scripts/native-check.sh` were green, but the native script checks only one smoke slice; it does not validate entry ABI arguments/results or the `c-lib` archive format.
+- CLI inventory remains **3 present / 13 partial / 0 absent** commands and **30 implemented / 1 stub / 3 inert flags** among 34 pairs. Inert flags: `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key`; `test --suite` is documented as a stub. `STATUS.md` still conflicts with `docs/cli-inventory.md` and tests about LSP being absent versus partial.
+
+## Suggested next fixes, in order
+
+1. Make replay enforce dense sequence and length/entry semantics for both v2 and v3 before any success result; add negative tests for `/tmp/review-v2-gap.latr` and empty traces with arguments.
+2. Define and test the native `main` ABI: pass actual process arguments, propagate a defined exit/result convention, and reject unsupported entry signatures instead of silently zeroing/discarding.
+3. Split `c-lib` from `c-shared` in `driver.rs`; require `ar` for static archives and add a format/content assertion to `scripts/native-check.sh`.
+4. Enforce `run` argument count and declared-type conversion; reject invalid suites rather than falling back to all tests.
+5. Fix LIR memory bit preservation and make unsupported LLVM operations explicit errors; add differential tests for memory and unknown operations.

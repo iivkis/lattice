@@ -3,6 +3,25 @@
 Проверено в Arena (Linux x86_64 GNU). Пропускай блок для уже работающего
 инструмента. `npm` и `python3` есть в окружении; `sudo` не нужен.
 
+## context-mode MCP — обязательно
+
+Для Arena AI установи и проверь пакеты (нужен Node ≥24.15.0):
+```sh
+npx -y -p node@24.15.0 -p context-mode@2.2.24 context-mode --version
+```
+Добавь в MCP-конфигурацию Arena AI stdio-сервер `context-mode`
+с `cwd=/home/user/lattice` и командой:
+```sh
+npx -y -p node@24.15.0 -p context-mode@2.2.24 context-mode server --agent codex
+```
+Сделай MCP `initialize`/`tools/list`, затем обязательно проиндексируй проект:
+```text
+ctx_index({path:"/home/user/lattice"})
+```
+При разработке обязательно используй `ctx_search` для поиска по коду и
+документации, а `ctx_execute`/`ctx_batch` — для больших выводов команд.
+Без успешного handshake и индексирования работу не начинай.
+
 ## Cargo, rustc, rustfmt и Clippy
 
 ```sh

@@ -18,7 +18,7 @@ fn strict_matrix_is_green_only_when_llvm_is_available() {
     assert!(out.contains("0 failed"), "VM/LLVM mismatch: {out}");
     if Toolchain::detect().can_build_native() {
         assert_eq!(o.status.code(), Some(0), "{out}");
-        assert!(out.contains("LLVM: 6480 native cases compared"), "{out}");
+        assert!(out.contains("LLVM: 13230 native cases compared"), "{out}");
         assert!(out.contains("status: green"), "{out}");
     } else {
         assert_eq!(o.status.code(), Some(3), "{out}");
@@ -41,7 +41,7 @@ fn json_has_the_contract_fields() {
     }
     if Toolchain::detect().can_build_native() {
         assert!(out.contains("\"status\":\"green\""), "{out}");
-        assert!(out.contains("\"native_checked\":6480"), "{out}");
+        assert!(out.contains("\"native_checked\":13230"), "{out}");
         assert!(out.contains("\"unchecked\":[]"), "{out}");
     } else {
         assert!(out.contains("\"status\":\"unchecked\""), "{out}");
@@ -57,7 +57,7 @@ fn fast_mode_is_never_green() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("γ-bound"), "{err}");
     if Toolchain::detect().can_build_native() {
-        assert!(out.contains("LLVM: 6942 native cases compared"), "{out}");
+        assert!(out.contains("LLVM: 13692 native cases compared"), "{out}");
     }
 }
 

@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod args;
+mod lsp;
 mod mcp;
 mod pipeline;
 mod pkg;
@@ -16,8 +17,9 @@ mod settings;
 use args::{usage_error, Args};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_expand::gates::CrateShape;
-use lattice_lir::erase::{erase_program, EraseOptions};
-use lattice_llvm::driver::{build, BuildTarget};
+use lattice_lir::erase::{erase_program, validate_program, EraseOptions, EraseReport};
+use lattice_lir::lir::LirProgram;
+use lattice_llvm::driver::{build, Artifacts, BuildTarget};
 use lattice_llvm::emit::EmitOptions;
 use lattice_llvm::toolchain::Toolchain;
 use lattice_runtime::replay::Replay;
@@ -90,10 +92,7 @@ fn run(argv: &[String]) -> i32 {
         "mod" => pkg::cmd::run_mod(&args),
         "replay" => cmd_replay(&args),
         "conformance" => cmd_conformance(&args),
-        "lsp" => Err(format!(
-            "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
-            args.command
-        )),
+        "lsp" => cmd_lsp(),
         other => Err(usage_error(&format!("unknown command `{other}`"))),
     };
     match result {
@@ -393,7 +392,10 @@ fn build_with(
     out: &str,
     args: &Args,
 ) -> Result<i32, String> {
-    let (lir, _erase) = erase_program(&a.core, &erase_options(a));
+    let (lir, _erase) = match erase_checked(a) {
+        Ok(value) => value,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
+    };
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
         strict_fp: args.value("fp-mode") != Some("fast"),
@@ -402,6 +404,19 @@ fn build_with(
     let toolchain = Toolchain::detect();
     match build(&lir, &emit, target, &toolchain, out) {
         Ok(artifacts) => {
+            if let Some(header) = args.value("emit-header") {
+                if let Err(e) = std::fs::write(header, Artifacts::header(&lir)) {
+                    let d = tool_diagnostic(
+                        ErrorCode::Backend,
+                        "HEADER",
+                        format!("cannot write `{header}`: {e}"),
+                    );
+                    return Ok(report_one(&a.path, &a.src, &d, false));
+                }
+                if !args.flag("quiet") {
+                    println!("wrote {header}");
+                }
+            }
             if !args.flag("quiet") {
                 match &artifacts.output {
                     Some(p) => println!("wrote {p}"),
@@ -480,7 +495,10 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Some(e) => e.to_string(),
         None => default_entry(&a)?,
     };
-    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
+    let (lir, _erase) = match erase_checked(&a) {
+        Ok(value) => value,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+    };
     let params: Vec<lattice_lir::lir::LirTy> = lir
         .functions
         .iter()
@@ -551,15 +569,29 @@ fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
             layout.add_aggregate(name.clone());
         }
         for (name, s) in &x.types.structs {
-            if s.repr_c {
-                let fields = s.fields.iter().map(|(_, t)| t.clone()).collect();
-                layout.add_struct(name.clone(), lattice_lir::Repr::C, fields);
-            } else {
-                layout.add_aggregate(name.clone());
-            }
+            let fields = s.fields.iter().map(|(_, t)| t.clone()).collect();
+            // Keep declarations even without repr(C): fieldwise LIR layout is
+            // required for projections, while repr(C) additionally controls C
+            // ABI assertions. Non-struct aggregates stay opaque-word values.
+            layout.add_struct(
+                name.clone(),
+                if s.repr_c {
+                    lattice_lir::Repr::C
+                } else {
+                    lattice_lir::Repr::None
+                },
+                fields,
+            );
         }
     }
     EraseOptions::new(layout)
+}
+
+/// Erase and reject an inconsistent LIR before it reaches an executor/backend.
+fn erase_checked(a: &pipeline::Analyzed) -> Result<(LirProgram, EraseReport), Diagnostic> {
+    let (lir, report) = erase_program(&a.core, &erase_options(a));
+    validate_program(&lir)?;
+    Ok((lir, report))
 }
 
 fn value_text(v: &lattice_vm::value::Value) -> String {
@@ -584,6 +616,14 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
     }
+    let st = match settings_for(args) {
+        Ok(st) => st,
+        Err(d) => return Ok(report_diagnostic(&d, args.flag("json"))),
+    };
+    let rs = match settings::resolve_run(&st, args.value("caps"), false) {
+        Ok(rs) => rs,
+        Err(d) => return Ok(report_diagnostic(&d, args.flag("json"))),
+    };
     let suite = args.value("suite").unwrap_or("all");
     let names = pipeline::test_names(&a);
     if names.is_empty() {
@@ -602,11 +642,14 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
         })
         .map(|(i, n)| (i, n.clone()))
         .collect();
-    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
+    let (lir, _erase) = match erase_checked(&a) {
+        Ok(value) => value,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+    };
     let mut passed = 0usize;
     let mut failed = 0usize;
     for (_, name) in &selected {
-        let mut machine = lattice_vm::machine::Machine::new(&lir);
+        let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
         match machine.run(name, Vec::new()) {
             Ok(outcome) => {
                 let verdict = match outcome.rets.first() {
@@ -651,7 +694,10 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
         // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
         // layer in between except `LAT_DUMP_ERASE` on stderr.
-        let (lir, _report) = erase_program(&a.core, &erase_options(&a));
+        let (lir, _report) = match erase_checked(&a) {
+            Ok(value) => value,
+            Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+        };
         for f in &lir.functions {
             let ps = f
                 .params
@@ -1068,7 +1114,10 @@ fn cmd_replay(args: &Args) -> Result<i32, String> {
         Ok(rs) => rs,
         Err(d) => return Ok(report_diagnostic(&d, false)),
     };
-    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
+    let (lir, _erase) = match erase_checked(&a) {
+        Ok(value) => value,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
+    };
     let trace = std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(recorded.seed));
     let mut machine = lattice_vm::machine::Machine::new(&lir)
         .with_caps(rs.caps.clone())
@@ -1166,6 +1215,13 @@ fn cmd_mcp(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
+fn cmd_lsp() -> Result<i32, String> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    lsp::serve(stdin.lock(), stdout.lock()).map_err(|e| format!("lat lsp: {e}"))?;
+    Ok(OK)
+}
+
 fn cmd_audit(args: &Args) -> Result<i32, String> {
     let root = match args.value("root") {
         Some(r) => std::path::PathBuf::from(r),
@@ -1177,7 +1233,38 @@ fn cmd_audit(args: &Args) -> Result<i32, String> {
             root.display()
         )));
     }
-    let report = lattice_tool::audit::audit_repo(&root);
+    let mut report = lattice_tool::audit::audit_repo(&root);
+    for (flag, id, label) in [
+        ("std-dir", "stdlib-dir", "standard library directory"),
+        ("runtime-dir", "runtime-dir", "runtime source directory"),
+    ] {
+        if let Some(raw) = args.value(flag) {
+            let supplied = std::path::PathBuf::from(raw);
+            let dir = if supplied.is_absolute() {
+                supplied
+            } else {
+                root.join(supplied)
+            };
+            let ok = dir.is_dir();
+            let entries = if ok {
+                std::fs::read_dir(&dir)
+                    .map(|entries| entries.count())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            report.checks.push(lattice_tool::audit::Check {
+                id,
+                claim: format!("`{label}` exists and is readable ({flag})"),
+                ok,
+                detail: if ok {
+                    format!("{} ({entries} entries)", dir.display())
+                } else {
+                    format!("{} does not exist or is not a directory", dir.display())
+                },
+            });
+        }
+    }
     if args.flag("json") {
         println!("{}", report.to_json().compact());
     } else {
@@ -1196,8 +1283,8 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_sec_15_2_commands_exit_three() {
-        assert_eq!(run(&argv("lsp")), 3);
+    fn unimplemented_mod_subcommands_exit_three() {
+        assert_eq!(run(&argv("mod replace")), UNAVAILABLE);
     }
 
     fn argv(s: &str) -> Vec<String> {

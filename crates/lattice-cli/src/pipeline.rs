@@ -247,6 +247,7 @@ fn error_code(code: &str) -> ErrorCode {
         "E5003" => HeaderMismatch,
         "E5004" => Shim,
         "E5005" => Backend,
+        "E5006" => Erasure,
         "E6001" => ChorLocality,
         "E6002" => ChorKoc,
         "E6003" => ChorShape,
@@ -293,7 +294,7 @@ pub fn order(diags: &mut [Diagnostic]) {
 fn class(code: ErrorCode) -> u8 {
     match code.code() {
         c if c.starts_with("E1") => 0,
-        "E5005" | "E5004" => 7,
+        "E5005" | "E5006" | "E5004" => 7,
         c if c.starts_with("E5") => 1,
         c if c.starts_with("E2") => 2,
         c if c.starts_with("E3") => 3,
