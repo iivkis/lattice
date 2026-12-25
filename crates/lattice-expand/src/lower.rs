@@ -422,11 +422,7 @@ fn div_rewrite_with_sign(
                 .checked_sub(&num)?
                 .checked_sub(&offset.clone())?,
         );
-        ax.push(
-            num.clone()
-                .checked_sub(&scaled)?
-                .checked_sub(&offset)?,
-        );
+        ax.push(num.clone().checked_sub(&scaled)?.checked_sub(&offset)?);
         let division_sign = sign(&num);
         match division_sign {
             DivisionSign::Nonnegative | DivisionSign::Positive => {
@@ -444,10 +440,7 @@ fn div_rewrite_with_sign(
         if division_sign == DivisionSign::Positive && k >= 2 {
             // For n >= 1 and k >= 2, trunc(n/k) <= n-1.  This is a
             // sound strict bound, not an unconditional floor identity.
-            ax.push(
-                q.checked_sub(&num)?
-                    .checked_add(&LinExpr::constant(1))?,
-            );
+            ax.push(q.checked_sub(&num)?.checked_add(&LinExpr::constant(1))?);
         }
         let mut out = e.clone();
         out.kind = ExprKind::Path {
@@ -1236,13 +1229,7 @@ fn normalize_contract_expr(
         ExprKind::Field { recv, name } => {
             if let ExprKind::StructLit { fields, .. } = &recv.kind {
                 if let Some(field) = fields.iter().find(|field| field.name.name == name.name) {
-                    return normalize_contract_expr(
-                        &field.value,
-                        defs,
-                        bound,
-                        fuel - 1,
-                        inline,
-                    );
+                    return normalize_contract_expr(&field.value, defs, bound, fuel - 1, inline);
                 }
             }
         }
@@ -3933,12 +3920,7 @@ impl<'a> Lowerer<'a> {
     /// callee's body.  Aggregate values are linked field by field so their
     /// numeric projections can use the same ghost symbols as source field
     /// accesses.
-    fn link_call_result_pattern(
-        &mut self,
-        pattern: &Pattern,
-        ty: &Type,
-        result_symbol: String,
-    ) {
+    fn link_call_result_pattern(&mut self, pattern: &Pattern, ty: &Type, result_symbol: String) {
         match pattern {
             Pattern::Bind(id) | Pattern::Ref(id) | Pattern::Own(id) => {
                 self.link_value_symbols(&ghost_name(&id.name), ty, &result_symbol);
@@ -4098,11 +4080,7 @@ impl<'a> Lowerer<'a> {
 
         for req in &sig.clauses.requires {
             let instantiated = subst(req, &map);
-            let statement = format!(
-                "requires of {}: {}",
-                sig.symbol,
-                expr_text(&instantiated)
-            );
+            let statement = format!("requires of {}: {}", sig.symbol, expr_text(&instantiated));
             let Some(normalized) = self.normalize_contract_expr_versioned(&instantiated) else {
                 self.reject_unsupported_contract(
                     value.span,
@@ -4110,14 +4088,7 @@ impl<'a> Lowerer<'a> {
                 );
                 continue;
             };
-            if !self.prove_contract_expr(
-                &normalized,
-                true,
-                &[],
-                value.span,
-                &statement,
-                "auto",
-            ) {
+            if !self.prove_contract_expr(&normalized, true, &[], value.span, &statement, "auto") {
                 self.reject_unsupported_contract(
                     value.span,
                     format!("requires: {}", expr_text(&instantiated)),
@@ -6135,10 +6106,7 @@ impl<'a> Lowerer<'a> {
                     vec![],
                     ty.clone(),
                 );
-                self.push_value_range_facts(
-                    format!("#field({}, {})", expr_text(recv), index),
-                    &ty,
-                );
+                self.push_value_range_facts(format!("#field({}, {})", expr_text(recv), index), &ty);
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty,
@@ -6885,11 +6853,7 @@ impl<'a> Lowerer<'a> {
     /// Each `require` alternative is extended with the *same* local context.
     /// Alternative cases are never concatenated, and an empty alternative set
     /// does not manufacture a sign assumption.
-    fn arithmetic_operand(
-        &self,
-        expr: &Expr,
-        fallback: LinExpr,
-    ) -> (LinExpr, Vec<LinExpr>) {
+    fn arithmetic_operand(&self, expr: &Expr, fallback: LinExpr) -> (LinExpr, Vec<LinExpr>) {
         // A pure `let` definition is an expression, not an additional
         // assumption.  Inline it for the obligation so a local such as
         // `m = lo + (hi-lo)/2` does not hide the quotient facts behind two
@@ -6898,10 +6862,7 @@ impl<'a> Lowerer<'a> {
         // malformed cycle conservatively fall back to the SSA variable.
         let mut expr = expr.clone();
         let mut visited = BTreeSet::new();
-        loop {
-            let ExprKind::Path { path, args } = &expr.kind else {
-                break;
-            };
+        while let ExprKind::Path { path, args } = &expr.kind {
             if !args.is_empty() || path.segments.len() != 1 {
                 break;
             }
@@ -7102,6 +7063,7 @@ impl<'a> Lowerer<'a> {
     /// Check the mathematical result of a linear integer operation before
     /// emitting its Core instruction.  The result does not yet have a range
     /// hypothesis; both endpoints are goals over the operands instead.
+    #[allow(clippy::too_many_arguments)] // the operation site and operand context are explicit
     fn checked_arithmetic_goals(
         &mut self,
         kind: ArithKind,
@@ -7457,14 +7419,8 @@ impl<'a> Lowerer<'a> {
                 } else {
                     let conn = self.regions[self.cur].id;
                     let site_idx = self.regions[self.cur].instrs.len();
-                    let lhs_fallback = LinExpr::var(format!(
-                        "#v{}",
-                        self.obligation_var(&a, ao)
-                    ));
-                    let rhs_fallback = LinExpr::var(format!(
-                        "#v{}",
-                        self.obligation_var(&b, bo)
-                    ));
+                    let lhs_fallback = LinExpr::var(format!("#v{}", self.obligation_var(&a, ao)));
+                    let rhs_fallback = LinExpr::var(format!("#v{}", self.obligation_var(&b, bo)));
                     let (lhs_v, mut axioms) = self.arithmetic_operand(lhs, lhs_fallback);
                     let (rhs_v, rhs_axioms) = self.arithmetic_operand(rhs, rhs_fallback);
                     axioms.extend(rhs_axioms);
@@ -8804,10 +8760,7 @@ impl<'a> Lowerer<'a> {
             vec![LitVal::Sym(name.to_string())],
             field_ty.clone(),
         );
-        self.push_value_range_facts(
-            format!("#field({}, {})", expr_text(recv), name),
-            &field_ty,
-        );
+        self.push_value_range_facts(format!("#field({}, {})", expr_text(recv), name), &field_ty);
         Ok(Typed {
             op: Operand::Value(v),
             ty: field_ty,

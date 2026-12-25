@@ -18,9 +18,8 @@ pub use cert_check::{
     ArrModel, ArrRule, AxiomApp, BitCert, BitFact, BitRule, BundleError, BundleItem, Capture,
     CaptureCert, CaptureMode, CertError, CongCert, CongStep, ConstCert, EffectCert, Farkas,
     FfiBoundaryCert, FfiSlot, FfiSlotKind, LemmaFact, LemmaTable, LiaTree, PredicateCert,
-    ProofCert, ProofCertBundle, ProductCert, SepCert, SetCert, SetFact, SetRule, StrandCert,
-    TypeDefEnv,
-    VisKind, VisibilityCert,
+    ProductCert, ProofCert, ProofCertBundle, SepCert, SetCert, SetFact, SetRule, StrandCert,
+    TypeDefEnv, VisKind, VisibilityCert,
 };
 pub use cost::{body_runs, iter_count, Cost, CostCert, IterFact, Monomial, Poly, Progress};
 pub use linear_ifc::{

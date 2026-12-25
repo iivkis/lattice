@@ -13,7 +13,7 @@ use crate::omega::{decide, LiaResult};
 use crate::simplex::Budget;
 use lattice_core::{
     check_arr, check_proof, ArrCert, ArrRule, AxiomApp, CongCert, CostCert, Goal, LemmaTable,
-    ProofCert, ProductCert, SepCert, SetCert, SetFact,
+    ProductCert, ProofCert, SepCert, SetCert, SetFact,
 };
 use std::collections::BTreeSet;
 
@@ -211,7 +211,11 @@ pub fn solve(ob: &Obligation) -> SolveOutcome {
 /// bounds are only a search heuristic: every selected bound is proved by
 /// `decide`, and the final certificate is re-checked by the TCB.
 fn prove_product(ob: &Obligation, budget: &mut Budget) -> SolveOutcome {
-    let product = ob.goal.product.as_ref().expect("product goal checked above");
+    let product = ob
+        .goal
+        .product
+        .as_ref()
+        .expect("product goal checked above");
     let mut candidates = BTreeSet::new();
     candidates.insert(0i128);
     candidates.insert(1i128);
@@ -250,7 +254,8 @@ fn prove_product(ob: &Obligation, budget: &mut Budget) -> SolveOutcome {
     for (index, factor) in product.factors.iter().enumerate() {
         let mut selected = None;
         for bound in &ordered {
-            let Some(conclusion) = lattice_core::LinExpr::constant(*bound).checked_sub(factor) else {
+            let Some(conclusion) = lattice_core::LinExpr::constant(*bound).checked_sub(factor)
+            else {
                 continue;
             };
             let mut subgoal = Goal::new(format!("product factor {index} lower bound"))
@@ -265,10 +270,7 @@ fn prove_product(ob: &Obligation, budget: &mut Budget) -> SolveOutcome {
                 }
                 LiaResult::Counterexample(_) | LiaResult::Rejected(_) => {
                     if budget.remaining() == 0 {
-                        return SolveOutcome::Rejected(Reject::budget(
-                            &ob.goal,
-                            budget.used,
-                        ));
+                        return SolveOutcome::Rejected(Reject::budget(&ob.goal, budget.used));
                     }
                 }
             }

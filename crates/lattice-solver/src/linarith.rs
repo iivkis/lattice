@@ -139,10 +139,7 @@ fn relevant_hypothesis_indices(hyps: &[Constraint], conclusion: &LinExpr) -> Vec
         .collect()
 }
 
-fn solve_square(
-    mut matrix: Vec<Vec<Fraction>>,
-    mut rhs: Vec<Fraction>,
-) -> Option<Vec<Fraction>> {
+fn solve_square(mut matrix: Vec<Vec<Fraction>>, mut rhs: Vec<Fraction>) -> Option<Vec<Fraction>> {
     // The number of equations may exceed the number of unknown weights.  A
     // consistent overdetermined system still has a unique certificate; an
     // underdetermined one is left to the LP fallback.
@@ -161,10 +158,11 @@ fn solve_square(
         matrix.swap(col, pivot);
         rhs.swap(col, pivot);
         let pivot_value = matrix[col][col];
-        for j in col..columns {
-            matrix[col][j] = matrix[col][j].checked_div(pivot_value)?;
+        for value in matrix[col].iter_mut().skip(col) {
+            *value = (*value).checked_div(pivot_value)?;
         }
         rhs[col] = rhs[col].checked_div(pivot_value)?;
+        let pivot_row = matrix[col].clone();
         for row in 0..rows {
             if row == col {
                 continue;
@@ -173,9 +171,13 @@ fn solve_square(
             if factor.is_zero() {
                 continue;
             }
-            for j in col..columns {
-                let product = factor.checked_mul(matrix[col][j])?;
-                matrix[row][j] = matrix[row][j].checked_sub(product)?;
+            for (value, pivot) in matrix[row]
+                .iter_mut()
+                .skip(col)
+                .zip(pivot_row.iter().skip(col))
+            {
+                let product = factor.checked_mul(*pivot)?;
+                *value = (*value).checked_sub(product)?;
             }
             let product = factor.checked_mul(rhs[col])?;
             rhs[row] = rhs[row].checked_sub(product)?;
@@ -208,9 +210,7 @@ fn try_small_subset(
     for variable in &variables {
         let row = subset
             .iter()
-            .map(|&index| {
-                Fraction::from_int(*hyps[index].expr.coeffs.get(variable).unwrap_or(&0))
-            })
+            .map(|&index| Fraction::from_int(*hyps[index].expr.coeffs.get(variable).unwrap_or(&0)))
             .collect();
         matrix.push(row);
         rhs.push(Fraction::from_int(
@@ -218,16 +218,22 @@ fn try_small_subset(
         ));
     }
     let weights = solve_square(matrix, rhs)?;
-    if weights.iter().any(|weight| !weight.is_valid() || weight.is_negative()) {
+    if weights
+        .iter()
+        .any(|weight| !weight.is_valid() || weight.is_negative())
+    {
         return None;
     }
     let mut constant = Fraction::zero();
     for (&index, weight) in subset.iter().zip(&weights) {
-        constant = constant.checked_add(
-            Fraction::from_int(hyps[index].expr.constant).checked_mul(*weight)?,
-        )?;
+        constant = constant
+            .checked_add(Fraction::from_int(hyps[index].expr.constant).checked_mul(*weight)?)?;
     }
-    if constant.checked_sub(Fraction::from_int(conclusion.constant))?.num < 0 {
+    if constant
+        .checked_sub(Fraction::from_int(conclusion.constant))?
+        .num
+        < 0
+    {
         return None;
     }
     let mut full = vec![Fraction::zero(); hyps.len()];
@@ -284,8 +290,7 @@ fn small_farkas_weights(hyps: &[Constraint], conclusion: &LinExpr) -> Option<Vec
                 .coeffs
                 .keys()
                 .any(|name| frontier.contains(name));
-            let contradiction =
-                hypothesis.expr.coeffs.is_empty() && hypothesis.expr.constant > 0;
+            let contradiction = hypothesis.expr.coeffs.is_empty() && hypothesis.expr.constant > 0;
             if touches || contradiction {
                 selected[index] = true;
                 newly_selected.push(index);
@@ -322,14 +327,9 @@ fn small_farkas_weights(hyps: &[Constraint], conclusion: &LinExpr) -> Option<Vec
         })
         .collect();
     if pair_candidates.len() <= 48 {
-        if let Some(weights) = small_subset_search(
-            hyps,
-            conclusion,
-            &pair_candidates,
-            0,
-            2,
-            &mut Vec::new(),
-        ) {
+        if let Some(weights) =
+            small_subset_search(hyps, conclusion, &pair_candidates, 0, 2, &mut Vec::new())
+        {
             return Some(weights);
         }
     }
@@ -507,15 +507,12 @@ pub fn integer_model(goal: &Goal, budget: &mut Budget) -> Option<BTreeMap<String
     // is a genuine counterexample.
     let mut hyps = goal.hypotheses.clone();
     // ¬(g <= 0) over the integers is `g >= 1`, i.e. `-g + 1 <= 0`.
-    let Some(neg) = goal
+    let neg = goal
         .conclusion
         .expr
         .clone()
         .checked_neg()
-        .and_then(|expr| expr.checked_add(&LinExpr::constant(1)))
-    else {
-        return None;
-    };
+        .and_then(|expr| expr.checked_add(&LinExpr::constant(1)))?;
     hyps.push(Constraint::le(neg, "¬goal"));
     let m = rational_model(&hyps, &goal.ranges, budget).ok()??;
     if m.values.values().all(|v| v.den == 1) {

@@ -135,16 +135,6 @@ pub struct FnSignature {
 }
 
 impl FnSignature {
-    fn new(
-        generics: &Generics,
-        params: &[Param],
-        ret: &Option<RetTy>,
-        owner: Option<String>,
-        symbol: String,
-    ) -> Self {
-        Self::new_with_clauses(generics, params, ret, &Clauses::default(), owner, symbol)
-    }
-
     fn new_with_clauses(
         generics: &Generics,
         params: &[Param],
@@ -159,9 +149,11 @@ impl FnSignature {
                 ret.components
                     .iter()
                     .map(|component| {
-                        component.name.as_ref().map(|name| name.name.clone()).or_else(|| {
-                            (ret.components.len() == 1).then(|| "ret".to_string())
-                        })
+                        component
+                            .name
+                            .as_ref()
+                            .map(|name| name.name.clone())
+                            .or_else(|| (ret.components.len() == 1).then(|| "ret".to_string()))
                     })
                     .collect()
             })

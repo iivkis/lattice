@@ -475,11 +475,7 @@ pub fn f(a: i64) -> i64
   -a
 }
 "#;
-    rejected(
-        "checked-negation-min",
-        negation,
-        "checked Sub upper bound",
-    );
+    rejected("checked-negation-min", negation, "checked Sub upper bound");
     let guarded_negation = negation.replace(
         "pub fn f(a: i64) -> i64\n",
         "pub fn f(a: i64) -> i64\n  requires a > -9223372036854775808\n",

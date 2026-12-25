@@ -159,19 +159,13 @@ impl Fraction {
         if !self.is_valid() || !o.is_valid() {
             return None;
         }
-        Fraction::try_new(
-            self.num.checked_mul(o.num)?,
-            self.den.checked_mul(o.den)?,
-        )
+        Fraction::try_new(self.num.checked_mul(o.num)?, self.den.checked_mul(o.den)?)
     }
     pub fn checked_div(self, o: Fraction) -> Option<Fraction> {
         if !self.is_valid() || !o.is_valid() || o.num == 0 {
             return None;
         }
-        Fraction::try_new(
-            self.num.checked_mul(o.den)?,
-            self.den.checked_mul(o.num)?,
-        )
+        Fraction::try_new(self.num.checked_mul(o.den)?, self.den.checked_mul(o.num)?)
     }
     pub fn checked_neg(self) -> Option<Fraction> {
         if !self.is_valid() {
@@ -437,8 +431,7 @@ impl RLinExpr {
         self.checked_scale(Fraction::from_int(-1))
     }
     pub fn is_valid(&self) -> bool {
-        self.constant.is_valid()
-            && self.coeffs.values().all(|v| v.is_valid())
+        self.constant.is_valid() && self.coeffs.values().all(|v| v.is_valid())
     }
     pub fn is_zero(&self) -> bool {
         self.coeffs.is_empty() && self.constant.is_zero()
@@ -624,8 +617,7 @@ impl Goal {
         for (name, r) in &self.ranges {
             if let Some(hi) = r.hi {
                 v.push(Constraint::le(
-                    LinExpr::var(name.clone())
-                        .checked_sub(&LinExpr::constant(hi))?,
+                    LinExpr::var(name.clone()).checked_sub(&LinExpr::constant(hi))?,
                     format!("range {name} <= {hi}"),
                 ));
             }
@@ -733,7 +725,10 @@ mod tests {
 
     #[test]
     fn certificate_arithmetic_rejects_overflow() {
-        assert_eq!(Fraction::try_new(i128::MIN, 1), Some(Fraction::from_int(i128::MIN)));
+        assert_eq!(
+            Fraction::try_new(i128::MIN, 1),
+            Some(Fraction::from_int(i128::MIN))
+        );
         assert_eq!(Fraction::try_new(i128::MIN, -1), None);
         assert_eq!(Fraction::from_int(i128::MIN).checked_neg(), None);
         assert!(LinExpr::var("x")
@@ -741,15 +736,14 @@ mod tests {
             .and_then(|e| e.checked_add(&LinExpr::var("x")))
             .is_none());
 
-        let goal = Goal::new("extreme range")
-            .with_range(
-                "x",
-                VarRange {
-                    lo: None,
-                    hi: Some(i128::MIN),
-                    integer: true,
-                },
-            );
+        let goal = Goal::new("extreme range").with_range(
+            "x",
+            VarRange {
+                lo: None,
+                hi: Some(i128::MIN),
+                integer: true,
+            },
+        );
         assert!(goal.checked_context_constraints().is_none());
     }
 }

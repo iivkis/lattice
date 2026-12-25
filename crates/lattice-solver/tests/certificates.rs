@@ -189,12 +189,7 @@ fn one_sided_congruence_hypothesis_cannot_be_symmetrized() {
         steps: vec![CongStep::Hypothesis(0)],
         conclusion: x.clone(),
     });
-    assert!(check_proof(
-        &mismatched_goal,
-        &mismatched_cert,
-        &LemmaTable::default()
-    )
-    .is_err());
+    assert!(check_proof(&mismatched_goal, &mismatched_cert, &LemmaTable::default()).is_err());
 }
 
 #[test]
@@ -221,10 +216,7 @@ fn product_lower_bound_is_a_checked_cong_certificate() {
     ];
     let product = ProductGoal::new(factors, 1).expect("product goal");
     let goal = Goal::new("acc * (i + 1) >= 1")
-        .assume(
-            LinExpr::constant(1).sub(&LinExpr::var("acc")),
-            "acc >= 1",
-        )
+        .assume(LinExpr::constant(1).sub(&LinExpr::var("acc")), "acc >= 1")
         .with_range(
             "i",
             VarRange {
@@ -250,10 +242,7 @@ fn product_certificate_tampering_is_rejected() {
     )
     .expect("product goal");
     let goal = Goal::new("acc * (i + 1) >= 1")
-        .assume(
-            LinExpr::constant(1).sub(&LinExpr::var("acc")),
-            "acc >= 1",
-        )
+        .assume(LinExpr::constant(1).sub(&LinExpr::var("acc")), "acc >= 1")
         .with_range(
             "i",
             VarRange {

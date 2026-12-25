@@ -440,9 +440,12 @@ fn check_farkas(hyps: &[Constraint], conclusion: &Constraint, f: &Farkas) -> Res
     //     this gives `g <= -C <= 0`.
     let diff = combined
         .clone()
-        .checked_add(&target.clone().checked_neg().ok_or_else(|| {
-            CertError::new("negating the Farkas conclusion overflowed")
-        })?)
+        .checked_add(
+            &target
+                .clone()
+                .checked_neg()
+                .ok_or_else(|| CertError::new("negating the Farkas conclusion overflowed"))?,
+        )
         .ok_or_else(|| CertError::new("Farkas implication difference overflowed"))?;
     if diff.coeffs.is_empty() && diff.constant.is_nonneg() && f.goal_weight.is_zero() {
         return Ok(());
@@ -451,9 +454,10 @@ fn check_farkas(hyps: &[Constraint], conclusion: &Constraint, f: &Farkas) -> Res
     //     If `g >= 1` held, the left side would be `<= 0`, so `g <= 0`.
     let w = f.goal_weight;
     let scaled_target = target
-        .checked_scale(w.checked_neg().ok_or_else(|| {
-            CertError::new("negating the Farkas goal weight overflowed")
-        })?)
+        .checked_scale(
+            w.checked_neg()
+                .ok_or_else(|| CertError::new("negating the Farkas goal weight overflowed"))?,
+        )
         .ok_or_else(|| CertError::new("Farkas goal scaling overflowed"))?;
     let residual = combined
         .checked_add(&scaled_target)
@@ -504,9 +508,9 @@ fn check_lia(goal: &Goal, tree: &LiaTree, hyps: &[Constraint]) -> Result<(), Cer
                 ))
                 .with_residual(goal.conclusion.describe()));
             }
-            let pivot_next = pivot.checked_add(1).ok_or_else(|| {
-                CertError::new("integer case split pivot overflowed")
-            })?;
+            let pivot_next = pivot
+                .checked_add(1)
+                .ok_or_else(|| CertError::new("integer case split pivot overflowed"))?;
             let then_expr = LinExpr::var(var.clone())
                 .checked_sub(&LinExpr::constant(*pivot))
                 .ok_or_else(|| CertError::new("integer case split hypothesis overflowed"))?;
@@ -515,10 +519,7 @@ fn check_lia(goal: &Goal, tree: &LiaTree, hyps: &[Constraint]) -> Result<(), Cer
                 .and_then(|e| e.checked_add(&LinExpr::constant(pivot_next)))
                 .ok_or_else(|| CertError::new("integer case split hypothesis overflowed"))?;
             let mut then_hyps = hyps.to_vec();
-            then_hyps.push(Constraint::le(
-                then_expr,
-                format!("case {var} <= {pivot}"),
-            ));
+            then_hyps.push(Constraint::le(then_expr, format!("case {var} <= {pivot}")));
             check_lia(goal, then_tree, &then_hyps)?;
             let mut else_hyps = hyps.to_vec();
             else_hyps.push(Constraint::le(
@@ -850,18 +851,12 @@ fn linear_expr_eq(a: &LinExpr, b: &LinExpr) -> bool {
 fn is_linear_factor_cert(cert: &ProofCert) -> bool {
     match cert {
         ProofCert::FarkasLia(_) | ProofCert::CongChain(_) => true,
-        ProofCert::Compose(parts) => {
-            !parts.is_empty() && parts.iter().all(is_linear_factor_cert)
-        }
+        ProofCert::Compose(parts) => !parts.is_empty() && parts.iter().all(is_linear_factor_cert),
         _ => false,
     }
 }
 
-fn check_product(
-    goal: &Goal,
-    cert: &ProductCert,
-    lemmas: &LemmaTable,
-) -> Result<(), CertError> {
+fn check_product(goal: &Goal, cert: &ProductCert, lemmas: &LemmaTable) -> Result<(), CertError> {
     let product = goal
         .product
         .as_ref()
@@ -892,9 +887,7 @@ fn check_product(
     let mut bound_product = 1i128;
     for bound in &cert.bounds {
         if *bound < 0 {
-            return Err(CertError::new(
-                "product factor bounds must be non-negative",
-            ));
+            return Err(CertError::new("product factor bounds must be non-negative"));
         }
         bound_product = bound_product
             .checked_mul(*bound)
@@ -915,8 +908,8 @@ fn check_product(
         let conclusion = LinExpr::constant(*bound)
             .checked_sub(factor)
             .ok_or_else(|| CertError::new("factor lower-bound goal overflowed"))?;
-        let mut subgoal = Goal::new(format!("product factor {index} lower bound"))
-            .with_conclusion(conclusion);
+        let mut subgoal =
+            Goal::new(format!("product factor {index} lower bound")).with_conclusion(conclusion);
         subgoal.hypotheses = goal.hypotheses.clone();
         subgoal.ranges = goal.ranges.clone();
         if !is_linear_factor_cert(proof) {
@@ -973,9 +966,9 @@ fn check_cong(goal: &Goal, cert: &CongCert) -> Result<(), CertError> {
                     ));
                 }
                 (
-                    expr.clone().checked_neg().ok_or_else(|| {
-                        CertError::new("congruence symmetry overflowed")
-                    })?,
+                    expr.clone()
+                        .checked_neg()
+                        .ok_or_else(|| CertError::new("congruence symmetry overflowed"))?,
                     true,
                 )
             }
@@ -989,9 +982,9 @@ fn check_cong(goal: &Goal, cert: &CongCert) -> Result<(), CertError> {
                 // If both are equalities the sum is an equality; otherwise
                 // the sum is still a valid `<= 0` constraint.
                 (
-                    ea.clone().checked_add(eb).ok_or_else(|| {
-                        CertError::new("congruence transitivity overflowed")
-                    })?,
+                    ea.clone()
+                        .checked_add(eb)
+                        .ok_or_else(|| CertError::new("congruence transitivity overflowed"))?,
                     *ea_equality && *eb_equality,
                 )
             }

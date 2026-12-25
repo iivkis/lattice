@@ -190,9 +190,7 @@ pub fn prove_bounded(goal: &Goal, budget: &mut Budget) -> Option<LiaTree> {
         return None;
     }
     let vars: Vec<String> = ranges.keys().cloned().collect();
-    let Some(hyps) = goal.checked_context_constraints() else {
-        return None;
-    };
+    let hyps = goal.checked_context_constraints()?;
     match boxed(&vars, &ranges, 0, goal, &hyps, budget) {
         Some(tree) => {
             // Only yield a proof the TCB accepts.
@@ -232,16 +230,11 @@ fn boxed(
     if lo >= hi {
         return None;
     }
-    let Some(mid) = hi
+    let mid = hi
         .checked_sub(lo)
         .map(|width| width / 2)
-        .and_then(|half| lo.checked_add(half))
-    else {
-        return None;
-    };
-    let Some(next_mid) = mid.checked_add(1) else {
-        return None;
-    };
+        .and_then(|half| lo.checked_add(half))?;
+    let next_mid = mid.checked_add(1)?;
     let (Some(then_expr), Some(else_expr)) = (
         LinExpr::var(var.clone()).checked_sub(&LinExpr::constant(mid)),
         LinExpr::var(var.clone())
