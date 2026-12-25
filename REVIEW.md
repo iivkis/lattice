@@ -1,5 +1,11 @@
 # Review log
 
+> **Как читать этот файл.** Этапы и датированные измерения ниже — исторический
+> журнал, а не текущий статус реализации. Актуальные числа и открытые границы —
+> в [`STATUS.md`](STATUS.md); расхождения со спекой — в
+> [`DEVIATIONS.md`](DEVIATIONS.md). Предисправительные findings сохранены в
+> [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md).
+
 ## Этап 1 — фундамент (`lattice-ast`, `lattice-parser`)
 
 Проверено:
@@ -1502,7 +1508,7 @@ IR (`build --target llvm-ir`).
 
 ---
 
-## Текущий conformance pass — 2026-12-25
+## Conformance pass — 2026-12-25 (исторический снимок)
 
 Нормативный источник: `docs/LATTICE_v3.0.6_SPEC.md` (§11.3/§11.4/§16), а не
 прежние комментарии или описания PR.
@@ -1544,6 +1550,8 @@ IR (`build --target llvm-ir`).
   this is not a 33/33 §16 claim. TSan/ASan stress, byte-identical replay for
   suites 23–24, aarch64/bf16, source-level tensor/`par_map`/`par_reduce` lowering
   and source reduction monoid `AxiomApp` certificates remain open. `lat test
-  --suite all` without a source file still returns a usage error. `lat test --json`
+  --suite all` without a source file returned a usage error at that snapshot. The
+  later dispatcher runs the 33 groups; current results and its boundary are in
+  `STATUS.md`. `lat test --json`
   now emits the §15.2 suite object for success, test failures and compile rejections;
   this does not implement source-less semantic suite dispatch.

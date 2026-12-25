@@ -10,6 +10,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 const OK: &str = "\
 pub fn add(a: u64, b: u64) -> u64
+  requires a + b <= 18446744073709551615
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   a + b
@@ -341,7 +342,7 @@ fn format_is_idempotent_and_checkable() {
 
 #[test]
 fn doc_writes_markdown_for_the_module() {
-    let src = "/// Adds two numbers.\npub fn add(a: u64, b: u64) -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let src = "/// Adds two numbers.\npub fn add(a: u64, b: u64) -> u64\n  requires a + b <= 18446744073709551615\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
     let p = scratch("doc", src);
     let dir = p.parent().unwrap().join("docs");
     let o = lat(&["doc", p.to_str().unwrap(), "-o", dir.to_str().unwrap()]);
@@ -475,6 +476,7 @@ fn source_exports_reach_the_llvm_symbol_and_c_header() {
         r#"
 #[export("answer")]
 pub fn answer(x: u64) -> u64
+  requires x < 18446744073709551615
   eff() cost(time <= 4, work <= 4, mem = 0)
 { x + 1 }
 "#,

@@ -60,16 +60,48 @@ impl Lp {
             rows: Vec::new(),
         }
     }
+    fn mark_overflow(&mut self) {
+        // An invalid denominator is a fail-closed sentinel. phase_one checks
+        // every row before doing arithmetic and returns BudgetExceeded.
+        self.leq(
+            vec![Fraction::zero(); self.nvars],
+            Fraction { num: 0, den: 0 },
+        );
+    }
     pub fn leq(&mut self, coeffs: Vec<Fraction>, rhs: Fraction) {
         debug_assert_eq!(coeffs.len(), self.nvars);
         self.rows.push((coeffs, rhs));
     }
     pub fn eq(&mut self, coeffs: Vec<Fraction>, rhs: Fraction) {
         self.leq(coeffs.clone(), rhs);
-        self.leq(coeffs.iter().map(|c| c.neg()).collect(), rhs.neg());
+        let negated = coeffs
+            .iter()
+            .map(|c| (*c).checked_neg())
+            .collect::<Option<Vec<_>>>();
+        let Some(negated) = negated else {
+            self.mark_overflow();
+            return;
+        };
+        let Some(negated_rhs) = rhs.checked_neg() else {
+            self.mark_overflow();
+            return;
+        };
+        self.leq(negated, negated_rhs);
     }
     pub fn geq(&mut self, coeffs: Vec<Fraction>, rhs: Fraction) {
-        self.leq(coeffs.iter().map(|c| c.neg()).collect(), rhs.neg());
+        let negated = coeffs
+            .iter()
+            .map(|c| (*c).checked_neg())
+            .collect::<Option<Vec<_>>>();
+        let Some(negated) = negated else {
+            self.mark_overflow();
+            return;
+        };
+        let Some(negated_rhs) = rhs.checked_neg() else {
+            self.mark_overflow();
+            return;
+        };
+        self.leq(negated, negated_rhs);
     }
 }
 
@@ -80,6 +112,11 @@ impl Lp {
 /// variable so the initial basis is the identity. Phase I minimises the sum of
 /// artificials; optimum zero means feasible.
 pub fn phase_one(lp: &Lp, budget: &mut Budget) -> Outcome {
+    if lp.rows.iter().any(|(coeffs, rhs)| {
+        !rhs.is_valid() || coeffs.iter().any(|coefficient| !coefficient.is_valid())
+    }) {
+        return Outcome::BudgetExceeded;
+    }
     let m = lp.rows.len();
     let n = lp.nvars;
     if m == 0 {
@@ -90,7 +127,17 @@ pub fn phase_one(lp: &Lp, budget: &mut Budget) -> Outcome {
     let mut rows: Vec<(Vec<Fraction>, i128, Fraction)> = Vec::with_capacity(m);
     for (coeffs, rhs) in &lp.rows {
         if rhs.is_negative() {
-            rows.push((coeffs.iter().map(|c| c.neg()).collect(), -1, rhs.neg()));
+            let Some(negated) = coeffs
+                .iter()
+                .map(|coefficient| coefficient.checked_neg())
+                .collect::<Option<Vec<_>>>()
+            else {
+                return Outcome::BudgetExceeded;
+            };
+            let Some(negated_rhs) = rhs.checked_neg() else {
+                return Outcome::BudgetExceeded;
+            };
+            rows.push((negated, -1, negated_rhs));
         } else {
             rows.push((coeffs.clone(), 1, *rhs));
         }
@@ -149,14 +196,23 @@ pub fn phase_one(lp: &Lp, budget: &mut Budget) -> Outcome {
                 for (i, row_i) in tab.iter().enumerate().take(m) {
                     let a = row_i[entering];
                     if a.num > 0 {
-                        let ratio = match row_i[total].div(a) {
+                        let ratio = match row_i[total].checked_div(a) {
                             Some(r) => r,
-                            None => continue,
+                            // `a` is positive, so a failed checked division
+                            // means the exact ratio left the i128 domain.
+                            None => return Outcome::BudgetExceeded,
                         };
-                        match &best {
-                            None => best = Some((i, ratio)),
-                            Some((_, r)) if ratio < *r => best = Some((i, ratio)),
-                            _ => {}
+                        let smaller = match &best {
+                            None => true,
+                            Some((_, current)) => {
+                                let Some(difference) = ratio.checked_sub(*current) else {
+                                    return Outcome::BudgetExceeded;
+                                };
+                                difference.is_negative()
+                            }
+                        };
+                        if smaller {
+                            best = Some((i, ratio));
                         }
                     }
                 }
@@ -325,5 +381,13 @@ mod tests {
             Outcome::Feasible(x) => assert_eq!(x[0], Fraction::new(1, 3)),
             other => panic!("expected feasible, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn overflowing_rows_fail_closed() {
+        let mut lp = Lp::new(1);
+        lp.geq(vec![f(i128::MIN)], f(1));
+        let mut b = Budget::new(1000);
+        assert_eq!(phase_one(&lp, &mut b), Outcome::BudgetExceeded);
     }
 }

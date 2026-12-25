@@ -22,7 +22,7 @@ members = [
 result_large_err = "allow"
 
 [workspace.package]
-version = "3.0.1"
+version = "3.0.6"
 edition = "2021"
 license = "MIT"
 

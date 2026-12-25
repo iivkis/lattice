@@ -5,8 +5,8 @@
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    ExprKind, GenericParam, Generics, Ident, ImplItem, Item, ItemKind, Param, ParamKind, Path,
-    RetTy, TraitItem, Type, TypeArg, TypeKind, UseDecl,
+    Clauses, ExprKind, GenericParam, Generics, Ident, ImplItem, Item, ItemKind, Param, ParamKind,
+    Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UseDecl,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::{BTreeMap, BTreeSet};
@@ -125,8 +125,13 @@ pub struct FnSignature {
     pub generics: Vec<GenericParam>,
     pub params: Vec<Param>,
     pub ret: Type,
+    pub return_names: Vec<Option<String>>,
     pub owner: Option<String>,
     pub symbol: String,
+    /// Contract clauses are part of the resolved signature.  Keeping them here
+    /// lets a caller prove a callee's preconditions and instantiate its
+    /// postconditions instead of silently dropping the contract at a call.
+    pub clauses: Clauses,
 }
 
 impl FnSignature {
@@ -137,12 +142,38 @@ impl FnSignature {
         owner: Option<String>,
         symbol: String,
     ) -> Self {
+        Self::new_with_clauses(generics, params, ret, &Clauses::default(), owner, symbol)
+    }
+
+    fn new_with_clauses(
+        generics: &Generics,
+        params: &[Param],
+        ret: &Option<RetTy>,
+        clauses: &Clauses,
+        owner: Option<String>,
+        symbol: String,
+    ) -> Self {
+        let return_names = ret
+            .as_ref()
+            .map(|ret| {
+                ret.components
+                    .iter()
+                    .map(|component| {
+                        component.name.as_ref().map(|name| name.name.clone()).or_else(|| {
+                            (ret.components.len() == 1).then(|| "ret".to_string())
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Self {
             generics: generics.params.clone(),
             params: params.to_vec(),
             ret: ret_type_of(ret),
+            return_names,
             owner,
             symbol,
+            clauses: clauses.clone(),
         }
     }
 
@@ -543,7 +574,14 @@ impl TypeTable {
                     let symbol = qualified(module, &f.name.name);
                     self.functions.insert(
                         symbol.clone(),
-                        FnSignature::new(&f.generics, &f.params, &f.ret, None, symbol),
+                        FnSignature::new_with_clauses(
+                            &f.generics,
+                            &f.params,
+                            &f.ret,
+                            &f.clauses,
+                            None,
+                            symbol,
+                        ),
                     );
                 }
                 ItemKind::Extern(b) => {
@@ -551,7 +589,14 @@ impl TypeTable {
                         let symbol = qualified(module, &f.name.name);
                         self.functions.insert(
                             symbol.clone(),
-                            FnSignature::new(&f.generics, &f.params, &f.ret, None, symbol),
+                            FnSignature::new_with_clauses(
+                                &f.generics,
+                                &f.params,
+                                &f.ret,
+                                &f.clauses,
+                                None,
+                                symbol,
+                            ),
                         );
                     }
                 }
@@ -570,10 +615,11 @@ impl TypeTable {
                             let symbol = qualified(module, &format!("{name}::{}", f.name.name));
                             self.trait_methods.entry(name.clone()).or_default().insert(
                                 f.name.name.clone(),
-                                FnSignature::new(
+                                FnSignature::new_with_clauses(
                                     &generics,
                                     &f.params,
                                     &f.ret,
+                                    &f.clauses,
                                     Some(name.clone()),
                                     symbol,
                                 ),
@@ -608,10 +654,11 @@ impl TypeTable {
                             let symbol = qualified(module, &name);
                             self.functions.insert(
                                 symbol.clone(),
-                                FnSignature::new(
+                                FnSignature::new_with_clauses(
                                     &generics,
                                     &f.params,
                                     &f.ret,
+                                    &f.clauses,
                                     Some(owner.clone()),
                                     symbol.clone(),
                                 ),
@@ -621,10 +668,11 @@ impl TypeTable {
                                 // resolution; runtime selection still uses the full key.
                                 let key = qualified(module, &format!("{owner}::{}", f.name.name));
                                 self.functions.entry(key).or_insert_with(|| {
-                                    FnSignature::new(
+                                    FnSignature::new_with_clauses(
                                         &generics,
                                         &f.params,
                                         &f.ret,
+                                        &f.clauses,
                                         Some(owner.clone()),
                                         symbol.clone(),
                                     )
@@ -944,8 +992,14 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
                     ItemKind::Fn(f) => {
                         let name = f.name.name.clone();
                         let symbol = format!("{module}::{name}");
-                        let sig =
-                            FnSignature::new(&f.generics, &f.params, &f.ret, None, symbol.clone());
+                        let sig = FnSignature::new_with_clauses(
+                            &f.generics,
+                            &f.params,
+                            &f.ret,
+                            &f.clauses,
+                            None,
+                            symbol.clone(),
+                        );
                         out.insert(symbol, sig.clone());
                         if module.starts_with("core::") {
                             out.entry(name).or_insert(sig);
@@ -957,10 +1011,11 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
                             if let TraitItem::Fn(f) = item {
                                 let name = f.name.name.clone();
                                 let symbol = format!("{module}::{owner}::{name}");
-                                let sig = FnSignature::new(
+                                let sig = FnSignature::new_with_clauses(
                                     &f.generics,
                                     &f.params,
                                     &f.ret,
+                                    &f.clauses,
                                     Some(owner.clone()),
                                     symbol.clone(),
                                 );

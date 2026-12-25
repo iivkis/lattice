@@ -1,6 +1,6 @@
-// A branchy function: two regions and a block parameter. The LLVM backend is
-// expected to *reject* this today (`IR_INVALID`, DEVIATIONS D-15), which is what
-// `scripts/native-check.sh` reports rather than hides.
+// A branchy function: two regions and a block parameter. `scripts/native-check.sh`
+// builds it as a regression check for real incoming-edge parameters and SSA phi
+// nodes (DEVIATIONS D-15); a backend rejection is a failed check, not a claim.
 pub fn pick(x: u64) -> u64
   eff() cost(time <= 8, work <= 8, mem = 0)
 {

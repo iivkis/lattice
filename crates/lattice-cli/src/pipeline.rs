@@ -272,10 +272,19 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
             }
             continue;
         }
-        let mut ob = Obligation::new(req.goal.clone(), tactic_for(req.kind));
+        let tactic = if req.goal.product.is_some() {
+            match Tactic::parse(&req.tactic) {
+                Some(Tactic::Auto | Tactic::Cong) => Tactic::Cong,
+                _ => Tactic::Lia,
+            }
+        } else {
+            tactic_for(req.kind)
+        };
+        let mut ob = Obligation::new(req.goal.clone(), tactic);
         ob.budget_steps = opts.budget_steps;
         ob.lemmas = lemmas.clone();
-        if let SolveOutcome::Rejected(r) = solve(&ob) {
+        let outcome = solve(&ob);
+        if let SolveOutcome::Rejected(r) = outcome {
             diagnostics.push(reject_diagnostic(req, r));
         }
     }
@@ -557,8 +566,7 @@ pub fn test_cases(a: &Analyzed) -> Vec<TestCase> {
 mod tests {
     use super::*;
 
-    const OK: &str =
-        "pub fn add(a: u64, b: u64) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { a + b }\n";
+    const OK: &str = "pub fn add(a: u64, b: u64) -> u64\n  requires a + b <= 18446744073709551615\n  eff() cost(time <= 4, work <= 4, mem = 0) { a + b }\n";
 
     #[test]
     fn a_clean_program_has_no_diagnostics_and_one_core_function() {

@@ -11,7 +11,9 @@
 use crate::cost::CostCert;
 use crate::linear_ifc::{EffectSet, Label};
 use crate::nbe::{Fuel, Ghost, NbeEnv, Value};
-use crate::term::{Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, RLinExpr};
+use crate::term::{
+    Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, ProductGoal, RLinExpr,
+};
 use lattice_ast::core::PREDICATES;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -203,6 +205,17 @@ pub struct CongCert {
     pub conclusion: LinExpr,
 }
 
+/// A `cong` monotonicity certificate for a product lower bound.  Each
+/// `proofs[i]` proves `bounds[i] <= factors[i]` in the original linear
+/// context.  Nonnegative bounds make the product monotone; the checker also
+/// verifies the exact expanded product and the bound product.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProductCert {
+    pub factors: Vec<LinExpr>,
+    pub bounds: Vec<i128>,
+    pub proofs: Vec<ProofCert>,
+}
+
 /// Read-over-write certificate for `arr` obligations (§6.3).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArrCert {
@@ -239,6 +252,8 @@ pub enum ProofCert {
     ArrFrame(ArrCert),
     SepInterval(SepCert),
     CongChain(CongCert),
+    /// Product monotonicity, discharged through the `cong` tactic family.
+    CongProduct(ProductCert),
     CostMonotone(CostCert),
     ConstEval(ConstCert),
     AxiomApp(AxiomApp),
@@ -253,7 +268,7 @@ impl ProofCert {
             ProofCert::SetNorm(_) => "SetNorm",
             ProofCert::ArrFrame(_) => "ArrFrame",
             ProofCert::SepInterval(_) => "SepInterval",
-            ProofCert::CongChain(_) => "CongChain",
+            ProofCert::CongChain(_) | ProofCert::CongProduct(_) => "CongChain",
             ProofCert::CostMonotone(_) => "CostMonotone",
             ProofCert::ConstEval(_) => "ConstEval",
             ProofCert::AxiomApp(_) => "AxiomApp",
@@ -317,9 +332,31 @@ impl LemmaTable {
 /// Check a `ProofCert` against a goal. Returns `Ok(())` only when every step of
 /// the derivation has been re-derived; no variant may be accepted vacuously.
 pub fn check_proof(goal: &Goal, cert: &ProofCert, lemmas: &LemmaTable) -> Result<(), CertError> {
+    if goal.product.is_some() {
+        // A product goal has its conclusion in `ProductGoal`; do not allow a
+        // caller to hide a different, unrelated linear conclusion here.
+        if !linear_expr_eq(&goal.conclusion.expr, &LinExpr::constant(0)) {
+            return Err(CertError::new(
+                "a product goal cannot also have a separate linear conclusion",
+            ));
+        }
+        return match cert {
+            ProofCert::CongProduct(c) => check_product(goal, c, lemmas),
+            _ => Err(CertError::new(
+                "a nonlinear product goal requires a `cong` product certificate",
+            )),
+        };
+    }
+    if matches!(cert, ProofCert::CongProduct(_)) {
+        return Err(CertError::new(
+            "a product certificate cannot discharge a linear goal",
+        ));
+    }
     match cert {
         ProofCert::FarkasLia(tree) => {
-            let context = goal.context_constraints();
+            let context = goal.checked_context_constraints().ok_or_else(|| {
+                CertError::new("goal range hypothesis overflowed during certificate checking")
+            })?;
             check_lia(goal, tree, &context)
         }
         ProofCert::BitInterval(c) => check_bit(goal, c),
@@ -327,6 +364,9 @@ pub fn check_proof(goal: &Goal, cert: &ProofCert, lemmas: &LemmaTable) -> Result
         ProofCert::SepInterval(c) => check_sep(goal, c),
         ProofCert::ArrFrame(c) => check_arr(&c.steps, c.read_index, c.expected),
         ProofCert::CongChain(c) => check_cong(goal, c),
+        ProofCert::CongProduct(_) => Err(CertError::new(
+            "a product certificate requires an explicit product goal",
+        )),
         ProofCert::CostMonotone(c) => c.check().map_err(CertError::new),
         ProofCert::ConstEval(c) => check_const(goal, c),
         ProofCert::AxiomApp(a) => check_axiom(goal, a, lemmas),
@@ -362,6 +402,12 @@ fn combine(hyps: &[Constraint], weights: &[Fraction]) -> Result<RLinExpr, CertEr
     }
     let mut acc = RLinExpr::default();
     for (h, w) in hyps.iter().zip(weights) {
+        if !w.is_valid() {
+            return Err(CertError::new(format!(
+                "Farkas weight for `{}` has an invalid denominator",
+                h.origin
+            )));
+        }
         if w.is_negative() {
             return Err(CertError::new(format!(
                 "Farkas weight {} for `{}` is negative",
@@ -372,15 +418,17 @@ fn combine(hyps: &[Constraint], weights: &[Fraction]) -> Result<RLinExpr, CertEr
             .expr
             .scale_fraction(*w)
             .ok_or_else(|| CertError::new("weight scaling failed"))?;
-        acc = acc.add(&scaled);
+        acc = acc
+            .checked_add(&scaled)
+            .ok_or_else(|| CertError::new("Farkas combination overflowed"))?;
     }
     Ok(acc)
 }
 
 fn check_farkas(hyps: &[Constraint], conclusion: &Constraint, f: &Farkas) -> Result<(), CertError> {
-    if f.goal_weight.is_negative() {
+    if !f.goal_weight.is_valid() || f.goal_weight.is_negative() {
         return Err(CertError::new(
-            "goal_weight in a Farkas certificate must be non-negative",
+            "goal_weight in a Farkas certificate must be non-negative with a valid denominator",
         ));
     }
     let combined = combine(hyps, &f.weights)?;
@@ -392,17 +440,30 @@ fn check_farkas(hyps: &[Constraint], conclusion: &Constraint, f: &Farkas) -> Res
     //     this gives `g <= -C <= 0`.
     let diff = combined
         .clone()
-        .add(&target.clone().scale(Fraction::from_int(-1)));
+        .checked_add(&target.clone().checked_neg().ok_or_else(|| {
+            CertError::new("negating the Farkas conclusion overflowed")
+        })?)
+        .ok_or_else(|| CertError::new("Farkas implication difference overflowed"))?;
     if diff.coeffs.is_empty() && diff.constant.is_nonneg() && f.goal_weight.is_zero() {
         return Ok(());
     }
     // (b) Integer contradiction: `Σλ_i h_i - w·(g - 1) = C` with `C > 0`.
     //     If `g >= 1` held, the left side would be `<= 0`, so `g <= 0`.
     let w = f.goal_weight;
-    let residual = combined.add(&target.scale(w.neg())).add(&RLinExpr {
-        coeffs: BTreeMap::new(),
-        constant: w,
-    });
+    let scaled_target = target
+        .checked_scale(w.checked_neg().ok_or_else(|| {
+            CertError::new("negating the Farkas goal weight overflowed")
+        })?)
+        .ok_or_else(|| CertError::new("Farkas goal scaling overflowed"))?;
+    let residual = combined
+        .checked_add(&scaled_target)
+        .and_then(|r| {
+            r.checked_add(&RLinExpr {
+                coeffs: BTreeMap::new(),
+                constant: w,
+            })
+        })
+        .ok_or_else(|| CertError::new("Farkas integer-contradiction residual overflowed"))?;
     if residual.coeffs.is_empty() && residual.constant.num > 0 {
         return Ok(());
     }
@@ -443,18 +504,26 @@ fn check_lia(goal: &Goal, tree: &LiaTree, hyps: &[Constraint]) -> Result<(), Cer
                 ))
                 .with_residual(goal.conclusion.describe()));
             }
+            let pivot_next = pivot.checked_add(1).ok_or_else(|| {
+                CertError::new("integer case split pivot overflowed")
+            })?;
+            let then_expr = LinExpr::var(var.clone())
+                .checked_sub(&LinExpr::constant(*pivot))
+                .ok_or_else(|| CertError::new("integer case split hypothesis overflowed"))?;
+            let else_expr = LinExpr::var(var.clone())
+                .checked_neg()
+                .and_then(|e| e.checked_add(&LinExpr::constant(pivot_next)))
+                .ok_or_else(|| CertError::new("integer case split hypothesis overflowed"))?;
             let mut then_hyps = hyps.to_vec();
             then_hyps.push(Constraint::le(
-                LinExpr::var(var.clone()).sub(&LinExpr::constant(*pivot)),
+                then_expr,
                 format!("case {var} <= {pivot}"),
             ));
             check_lia(goal, then_tree, &then_hyps)?;
             let mut else_hyps = hyps.to_vec();
             else_hyps.push(Constraint::le(
-                LinExpr::var(var.clone())
-                    .neg()
-                    .add(&LinExpr::constant(*pivot + 1)),
-                format!("case {var} >= {}", *pivot + 1),
+                else_expr,
+                format!("case {var} >= {pivot_next}"),
             ));
             check_lia(goal, else_tree, &else_hyps)?;
             Ok(())
@@ -576,11 +645,16 @@ fn single_var(e: &LinExpr) -> Option<String> {
 /// the expression is monotone in each variable with a single variable.
 fn check_interval_implies(e: &LinExpr, var: &str, iv: Interval) -> Result<(), CertError> {
     let coeff = *e.coeffs.get(var).unwrap_or(&0);
-    let eval = |x: i128| coeff * x + e.constant;
+    let eval = |x: i128| {
+        coeff
+            .checked_mul(x)
+            .and_then(|value| value.checked_add(e.constant))
+            .ok_or_else(|| CertError::new("interval endpoint evaluation overflowed"))
+    };
     let (lo_ok, hi_ok) = match (iv.lo, iv.hi) {
-        (Some(lo), Some(hi)) => (eval(lo) <= 0, eval(hi) <= 0),
-        (Some(lo), None) => (coeff <= 0 && eval(lo) <= 0, true),
-        (None, Some(hi)) => (true, coeff >= 0 && eval(hi) <= 0),
+        (Some(lo), Some(hi)) => (eval(lo)? <= 0, eval(hi)? <= 0),
+        (Some(lo), None) => (coeff <= 0 && eval(lo)? <= 0, true),
+        (None, Some(hi)) => (true, coeff >= 0 && eval(hi)? <= 0),
         (None, None) => (false, false),
     };
     if lo_ok && hi_ok {
@@ -759,57 +833,178 @@ fn check_sep(_goal: &Goal, cert: &SepCert) -> Result<(), CertError> {
     Ok(())
 }
 
-fn check_cong(goal: &Goal, cert: &CongCert) -> Result<(), CertError> {
-    // Each step derives an equality; the conclusion must be the last one.
-    let mut equalities: Vec<LinExpr> = Vec::new();
-    for (i, h) in goal.hypotheses.iter().enumerate() {
-        let _ = i;
-        equalities.push(h.expr.clone());
+/// Compare linear expressions after removing zero coefficients.  This is a
+/// normal-form comparison, not an arithmetic operation, so even extreme
+/// coefficients cannot overflow while checking a certificate.
+fn linear_expr_eq(a: &LinExpr, b: &LinExpr) -> bool {
+    let mut a = a.clone();
+    let mut b = b.clone();
+    a.normalize();
+    b.normalize();
+    a == b
+}
+
+/// Product factor obligations are linear arithmetic.  In particular, do not
+/// let a certificate intended for an unrelated goal kind (for example a
+/// constant evaluation or a cost certificate) discharge a factor bound.
+fn is_linear_factor_cert(cert: &ProofCert) -> bool {
+    match cert {
+        ProofCert::FarkasLia(_) | ProofCert::CongChain(_) => true,
+        ProofCert::Compose(parts) => {
+            !parts.is_empty() && parts.iter().all(is_linear_factor_cert)
+        }
+        _ => false,
     }
-    let mut derived: Vec<LinExpr> = Vec::new();
+}
+
+fn check_product(
+    goal: &Goal,
+    cert: &ProductCert,
+    lemmas: &LemmaTable,
+) -> Result<(), CertError> {
+    let product = goal
+        .product
+        .as_ref()
+        .ok_or_else(|| CertError::new("product certificate has no product goal"))?;
+    if goal.monoid.is_some() {
+        return Err(CertError::new(
+            "a product certificate cannot also be a monoid certificate",
+        ));
+    }
+    if cert.factors.is_empty()
+        || cert.factors != product.factors
+        || cert.bounds.len() != cert.factors.len()
+        || cert.proofs.len() != cert.factors.len()
+    {
+        return Err(CertError::new(
+            "product certificate factors, bounds, and proofs must have the same nonempty length",
+        ));
+    }
+    // Re-expand with checked arithmetic.  In particular, an overflowing
+    // polynomial must not compare equal after wrapping.
+    let expected = ProductGoal::new(cert.factors.clone(), product.target)
+        .ok_or_else(|| CertError::new("product expansion overflowed"))?;
+    if expected.product != product.product {
+        return Err(CertError::new(
+            "product certificate does not match the goal's expanded polynomial",
+        ));
+    }
+    let mut bound_product = 1i128;
+    for bound in &cert.bounds {
+        if *bound < 0 {
+            return Err(CertError::new(
+                "product factor bounds must be non-negative",
+            ));
+        }
+        bound_product = bound_product
+            .checked_mul(*bound)
+            .ok_or_else(|| CertError::new("product of factor bounds overflowed"))?;
+    }
+    if bound_product < product.target {
+        return Err(CertError::new(format!(
+            "product of factor bounds {bound_product} is below the goal target {}",
+            product.target
+        )));
+    }
+    for (index, (factor, (bound, proof))) in cert
+        .factors
+        .iter()
+        .zip(cert.bounds.iter().zip(cert.proofs.iter()))
+        .enumerate()
+    {
+        let conclusion = LinExpr::constant(*bound)
+            .checked_sub(factor)
+            .ok_or_else(|| CertError::new("factor lower-bound goal overflowed"))?;
+        let mut subgoal = Goal::new(format!("product factor {index} lower bound"))
+            .with_conclusion(conclusion);
+        subgoal.hypotheses = goal.hypotheses.clone();
+        subgoal.ranges = goal.ranges.clone();
+        if !is_linear_factor_cert(proof) {
+            return Err(CertError::new(
+                "a product factor bound requires an independent linear arithmetic proof",
+            ));
+        }
+        check_proof(&subgoal, proof, lemmas)?;
+    }
+    Ok(())
+}
+
+fn check_cong(goal: &Goal, cert: &CongCert) -> Result<(), CertError> {
+    // The certificate must prove the goal, not merely some other expression
+    // with a plausible-looking chain.  `CongCert::conclusion` is not a
+    // substitute for the goal's conclusion.
+    if !linear_expr_eq(&goal.conclusion.expr, &cert.conclusion) {
+        return Err(CertError::new(
+            "congruence certificate conclusion does not match the goal",
+        ));
+    }
+    // A derived expression denotes `expr <= 0`.  Adding two such constraints
+    // is sound, but symmetry is sound only when the expression is known to be
+    // an equality (both `expr <= 0` and `-expr <= 0` are available).
+    // Tracking that distinction prevents a one-sided hypothesis from being
+    // turned into an equality by a forged `Symmetry` step.
+    let mut derived: Vec<(LinExpr, bool)> = Vec::new();
     for step in &cert.steps {
-        let e = match step {
-            CongStep::Hypothesis(i) => equalities.get(*i).cloned().ok_or_else(|| {
-                CertError::new(format!("congruence step references missing hypothesis {i}"))
-            })?,
-            CongStep::Refl(e) => e.clone().sub(e),
-            CongStep::Symmetry(i) => derived
-                .get(*i)
-                .map(|e| e.clone().neg())
-                .ok_or_else(|| CertError::new("symmetry references missing step"))?,
+        let (expr, equality) = match step {
+            CongStep::Hypothesis(i) => {
+                let h = goal.hypotheses.get(*i).ok_or_else(|| {
+                    CertError::new(format!("congruence step references missing hypothesis {i}"))
+                })?;
+                let negated = h.expr.clone().checked_neg();
+                let equality = (negated.as_ref().is_some_and(|neg| {
+                    goal.hypotheses
+                        .iter()
+                        .any(|other| linear_expr_eq(&other.expr, neg))
+                })) || (h.expr.coeffs.is_empty() && h.expr.constant == 0);
+                (h.expr.clone(), equality)
+            }
+            CongStep::Refl(_) => {
+                // Reflexivity derives the normal form `0 <= 0` without doing
+                // unchecked arithmetic on the supplied expression.
+                (LinExpr::constant(0), true)
+            }
+            CongStep::Symmetry(i) => {
+                let (expr, equality) = derived
+                    .get(*i)
+                    .ok_or_else(|| CertError::new("symmetry references missing step"))?;
+                if !equality {
+                    return Err(CertError::new(
+                        "symmetry requires an equality, not a one-sided inequality",
+                    ));
+                }
+                (
+                    expr.clone().checked_neg().ok_or_else(|| {
+                        CertError::new("congruence symmetry overflowed")
+                    })?,
+                    true,
+                )
+            }
             CongStep::Transitivity(a, b) => {
-                let ea = derived
+                let (ea, ea_equality) = derived
                     .get(*a)
                     .ok_or_else(|| CertError::new("transitivity references missing step"))?;
-                let eb = derived
+                let (eb, eb_equality) = derived
                     .get(*b)
                     .ok_or_else(|| CertError::new("transitivity references missing step"))?;
-                // (x - y) + (y - z) = x - z; we require the intermediate to
-                // cancel, which is checked by adding the two normal forms.
-                ea.clone().add(eb)
+                // If both are equalities the sum is an equality; otherwise
+                // the sum is still a valid `<= 0` constraint.
+                (
+                    ea.clone().checked_add(eb).ok_or_else(|| {
+                        CertError::new("congruence transitivity overflowed")
+                    })?,
+                    *ea_equality && *eb_equality,
+                )
             }
         };
-        derived.push(e);
+        derived.push((expr, equality));
     }
     match derived.last() {
-        Some(last) => {
-            let diff = last.clone().add(&cert.conclusion.clone().neg());
-            if diff.coeffs.is_empty() && diff.constant == 0 {
-                Ok(())
-            } else {
-                Err(CertError::new(
-                    "congruence chain does not reach the conclusion",
-                ))
-            }
-        }
-        None => {
-            let diff = cert.conclusion.clone();
-            if diff.coeffs.is_empty() && diff.constant == 0 {
-                Ok(())
-            } else {
-                Err(CertError::new("empty congruence chain cannot prove a goal"))
-            }
-        }
+        Some((last, _)) if linear_expr_eq(last, &cert.conclusion) => Ok(()),
+        Some(_) => Err(CertError::new(
+            "congruence chain does not reach the conclusion",
+        )),
+        None if linear_expr_eq(&LinExpr::constant(0), &cert.conclusion) => Ok(()),
+        None => Err(CertError::new("empty congruence chain cannot prove a goal")),
     }
 }
 
@@ -887,11 +1082,20 @@ fn check_axiom(goal: &Goal, app: &AxiomApp, lemmas: &LemmaTable) -> Result<(), C
     })?;
     let mut substituted = ensures.clone();
     for (p, v) in lemma.params.iter().zip(&app.args) {
-        substituted = substituted.substitute(p, &LinExpr::constant(*v));
+        substituted = substituted
+            .checked_substitute(p, &LinExpr::constant(*v))
+            .ok_or_else(|| {
+                CertError::new(format!(
+                    "axiom `{}` instantiation overflowed while substituting `{p}`",
+                    app.lemma
+                ))
+            })?;
     }
     // The instantiated ensures may be used only if it is exactly the goal, or
     // if the leftover hypotheses close it.
-    let diff = substituted.sub(&goal.conclusion.expr);
+    let diff = substituted
+        .checked_sub(&goal.conclusion.expr)
+        .ok_or_else(|| CertError::new("axiom instantiation residual overflowed"))?;
     if diff.coeffs.is_empty() && diff.constant == 0 {
         Ok(())
     } else {
@@ -1713,6 +1917,19 @@ mod tests {
                 },
             );
         assert!(check_proof(&g2, &stronger, &LemmaTable::default()).is_err());
+    }
+
+    #[test]
+    fn interval_endpoint_overflow_is_rejected_without_panicking() {
+        let expression = LinExpr {
+            coeffs: BTreeMap::from([("x".to_string(), i128::MAX)]),
+            constant: i128::MAX,
+        };
+        let interval = Interval {
+            lo: Some(2),
+            hi: Some(2),
+        };
+        assert!(check_interval_implies(&expression, "x", interval).is_err());
     }
 
     #[test]

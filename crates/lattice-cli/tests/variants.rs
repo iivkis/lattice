@@ -61,6 +61,13 @@ pub fn main() -> i64 {\n    code(twice(4)) + code(twice(0)) * 1000 + getor(first
 }
 
 #[test]
+fn try_else_projects_the_error_payload_at_runtime() {
+    let src = "pub fn choice(c: bool) -> Result[i64, i64] {\n    if c { Ok(1) } else { Err(2) }\n}\n\n\
+pub fn main() -> i64 {\n    let ok = try choice(true) else |e| { e };\n    let err = try choice(false) else |e| { e };\n    ok + err * 10\n}\n";
+    assert_eq!(run("try_payload", src), (0, "21".to_string()));
+}
+
+#[test]
 fn struct_values_cross_region_boundaries() {
     let src = "pub struct P {\n    x: i64,\n    y: i64,\n}\n\n\
 pub fn main() -> i64 {\n    let p = P { x: 4, y: 5 };\n    let v = if p.x > 3 { p.x + p.y } else { 0 };\n    v\n}\n";

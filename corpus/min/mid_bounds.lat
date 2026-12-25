@@ -1,7 +1,7 @@
-// MIN §6.3 (`bit`/`mid_half`) / 14.2 — `mid(lo, hi)` has no bounds axiom.
-// Open: E2002 at `a[mid]` with counterexample `mid = 2, hi = 1`. The spec makes
-// `mid` a primitive with `a <= b` and the TCB lemma `mid_half` (`lo <= mid < hi`
-// when `lo < hi`); neither the precondition nor the lemma is generated here.
+// MIN §6.3 (`bit`/`mid_half`) / 14.2 — `mid(lo, hi)` has bounds facts.
+// Closed: the precondition is proved from `lo < hi`; the floor-average
+// identities relate the binding to `#mid(lo,hi)` and imply `lo <= mid < hi`.
+// A reversed precondition or a false upper index bound still fails with E2002.
 pub fn probe[const n: Nat](a: &Arr[u64, n], lo: u64, hi: u64) -> u64
   requires n >= 1 && lo < hi && hi <= n
   eff() cost(time <= 8, work <= 8, mem = 0)

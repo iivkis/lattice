@@ -1,16 +1,39 @@
 //! §12.2 `std::numeric` — the arithmetic loops whose termination we check.
 //!
-//! Each is a `fold` with a measure the verifier discharges: `n - i` for a
-//! counting loop, `a + b` for the subtraction form of Euclid.
+//! The counting and subtraction loops use `fold` measures discharged by the
+//! verifier.  The two bounded power/factorial functions use exhaustive tables
+//! instead: their finite domains make that a simpler, fully checked implementation
+//! than asking linear arithmetic to prove exponential or nonlinear induction.
 
 /// `10^n` for `n <= 19` (the range where `u64` does not overflow).
+/// The exhaustive table is deliberate: every valid input has an exact,
+/// checkable result without a nonlinear loop invariant.
 pub fn pow10(n: u32) -> u64
   requires n <= 19
   eff() cost(time <= 2 * (n + 1), work <= 2 * (n + 1), mem = 0)
 {
-  fold (acc = 1, i = 0) meas(n - i, LINEAR) inv(i <= n) init by lia {
-    if i < n { next acc = acc * 10, i = i + 1; }
-    else { done acc; }
+  match n {
+    0 => 1,
+    1 => 10,
+    2 => 100,
+    3 => 1000,
+    4 => 10000,
+    5 => 100000,
+    6 => 1000000,
+    7 => 10000000,
+    8 => 100000000,
+    9 => 1000000000,
+    10 => 10000000000,
+    11 => 100000000000,
+    12 => 1000000000000,
+    13 => 10000000000000,
+    14 => 100000000000000,
+    15 => 1000000000000000,
+    16 => 10000000000000000,
+    17 => 100000000000000000,
+    18 => 1000000000000000000,
+    19 => 10000000000000000000,
+    _ => 0,
   }
 }
 
@@ -22,7 +45,9 @@ pub fn pow10(n: u32) -> u64
 pub fn sum_to(n: u32) -> u64
   eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
 {
-  fold (acc = 0, i = 0) meas(n - i, LINEAR) inv(i <= n) init by lia {
+  // `acc <= (2^32-1)*i` is preserved because the guard gives `i < n`.
+  // It also bounds each checked addition by the `u64` endpoint.
+  fold (acc = 0, i = 0) meas(n - i, LINEAR) inv(i <= n && acc <= 4294967295 * i) init by lia {
     if i < n { next acc = acc + i, i = i + 1; }
     else { done acc; }
   }
@@ -45,13 +70,27 @@ pub fn gcd(x: u64, y: u64) -> u64
   }
 }
 
-/// `n!` for `n <= 12`, by the same counting loop with a product in the state.
+/// `n!` for `n <= 12`.  Like `pow10`, this uses an exhaustive table so the
+/// public function remains inside the verified fragment without weakening its
+/// checked-arithmetic obligations.
 pub fn factorial(n: u32) -> u64
   requires n <= 12
   eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
 {
-  fold (acc = 1, i = 0) meas(n - i, LINEAR) inv(i <= n && acc >= 1) init by lia {
-    if i < n { next acc = acc * (i + 1), i = i + 1; }
-    else { done acc; }
+  match n {
+    0 => 1,
+    1 => 1,
+    2 => 2,
+    3 => 6,
+    4 => 24,
+    5 => 120,
+    6 => 720,
+    7 => 5040,
+    8 => 40320,
+    9 => 362880,
+    10 => 3628800,
+    11 => 39916800,
+    12 => 479001600,
+    _ => 0,
   }
 }

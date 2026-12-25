@@ -5,7 +5,7 @@ for two documented normalisations. `corpus/min/` holds one minimal reproduction
 per *distinct cause*, so a row in the table below can be re-checked in isolation.
 
 **Status: the harness is ready; the corpus is not green — 2 of 10 pass `lat
-check`, 0 of 10 build (see the two columns below).** The number that
+check`, 1 of 10 builds (see the two columns below).** The number that
 matters is not "how many of the ten pass" — it is **how many causes are still
 unexplained**, and those are listed by name at the end of this file. Every row is
 classified, so the count of open defects is a measurement and not a score.
@@ -13,8 +13,12 @@ classified, so the count of open defects is a measurement and not a score.
 ```bash
 lat check corpus/spec/14.2_bin_search.lat      # first diagnostic, one line
 lat check corpus/min/slice_bounds_goal.lat     # the cause, isolated
-cargo test -p lattice-cli --test corpus14      # the table below, pinned
+lat build corpus/spec/14.1_safe_swap.lat --target llvm -o /tmp/14.1_safe_swap
+cargo test -p lattice-cli --test corpus14      # first diagnostics pinned; build snapshot measured separately
 ```
+
+The build column uses an explicit `-o`. Omitting `-o` is a usage error (exit 2),
+not a compiler verdict, and is not counted in the build snapshot.
 
 ## Conventions
 
@@ -30,54 +34,39 @@ cargo test -p lattice-cli --test corpus14      # the table below, pinned
 
 ## The ten programs
 
-Two independent measurements per program, because they fail at different layers:
-`lat check` (the checker) and `lat build --target llvm` (checker **and**
-backend, clang actually runs). "Class" is the defect family, not the symptom.
+Two independent measurements per program: `lat check` (the checker) and
+`lat build --target llvm` (checker **and** backend, with clang when available).
+The snapshot below was measured on 2026-12-25; the first-diagnostic column is
+also pinned by `crates/lattice-cli/tests/corpus14.rs`.
 
-**check-only: 2 of 10** (14.1, 14.10). **build: 0 of 10** — the two that
-pass the checker fail in codegen: 14.1 reaches D-29 (LIR calls pass an aggregate
-as `i64`), and 14.10 emits `add ptr 0, 0` (a constant typed as a pointer).
-14.4 now stops earlier on an undeclared helper; its historical `chor` backend
-failure (D-09) is not reached by the verbatim fixture anymore. "2/10" without
-the word *check* would claim the backend half.
+**check: 2 of 10** (14.1, 14.10). **build: 1 of 10** (14.1). Thus 14.1 passes
+both frontend and backend build for this fixture, while 14.10 remains only a
+frontend pass:
+its build stops with `E5006/LIR_INVALID` (`sql::exec_raw` returns zero values
+where the LIR signature requires one). The other eight programs stop at their
+checker diagnostic, so no codegen claim is made for them.
 
-| § | `check` | `build` | First diagnostic | Class | Isolated by | Status |
-|---|---|---|---|---|---|---|
-| 14.1 | clean | **`E5005` clang** | — | D-28 fixed (the `Fin` params survive, the index is a parameter); what remains is D-29: `arr.set` reaches the backend as `call i64 @lat_Arr__set(i64 %v0, …)` with `%v0` a `ptr` | `corpus/suite1_4/swap.lat`, `corpus/d28/` | check closed; build open (D-29) |
-| 14.2 | `E2002` | (check) | loop invariant holds at entry | checker gap: `a.len()` has no axiom; `mid` has no bounds | `arr_len_axiom`, `mid_bounds` | open |
-| 14.3 | `E3001` | (check) | `mask` is used after it was consumed | compiler bug: an unknown (builtin) callee's result is typed by the callee's name — D-18 closed *declared* signatures, not builtins | `unknown_callee_type` | open (D-21) |
-| 14.4 | `E1004` | (check) | `try_debit` is undeclared | D-26 fixed: the helper exists only in a comment; D-22's EPP rule is fixed, but this fixture cannot reach the historical D-09 backend failure | `effect_without_cap` (D-22) | fixture gap; D-26 closed |
-| 14.5 | `E1004` | (check) | `http::parse_id_and_bearer` is undeclared | D-26 fixed: the external path has no import or declaration; D-20's divergent ownership is fixed separately | `divergent_free` (D-20) | fixture gap; D-26/D-20 closed |
-| 14.6 | `E2002` | (check) | slice bounds within the array | compiler bug: the goal names `#v<id>`, not the source `hi` | `slice_bounds_goal` | open |
-| 14.7 | `E3001` | (check) | `st` is used after it was consumed | same as 14.3: `mmio.read[u32]` has no declared signature to resolve | `unknown_callee_type` | open (D-21) |
-| 14.8 | `E3005` | (check) | effect `sql` has no reachable `&Cap` | D-20 fixed; `register_user` declares `eff(sql)` without a reachable capability (§4.4) | `divergent_free` (D-20) | fixture gap; D-20 closed |
-| 14.9 | `E3005` | (check) | effect `net` has no reachable `&Cap` | **(a) implementation defect D-21b**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | (a) counter 1, (b) counter 2 |
-| 14.10 | clean | **`E5005` clang** | — | codegen: `add ptr 0, 0` (same family as 14.4's historical failure, tracked under D-28) | `copy_let_bound` | check closed; build open |
+| § | `check` | `build --target llvm` | First diagnostic / boundary | Isolated by | Status |
+|---|---|---|---|---|---|
+| 14.1 | clean | **clean; native executable emitted** | D-28 fixed; the typed aggregate-update path works for this fixture | `corpus/d28/`; `suite1_4/swap.lat` (c-shared) | check and build pass for this fixture |
+| 14.2 | `E2002` | stops at the same checker diagnostic | loop invariant; `a.len()`/`mid` obligations remain open | `arr_len_axiom`, `mid_bounds` | open (D-19) |
+| 14.3 | `E3001` | stops at the same checker diagnostic | `ptr` is used after it was consumed; builtin result typing remains open | `unknown_callee_type` | open (D-21) |
+| 14.4 | `E1004` | stops at the same checker diagnostic | `try_debit` is undeclared; the helper exists only in a comment | D-26; no dedicated fixture | fixture gap; D-26 rejects the unknown call correctly |
+| 14.5 | `E1004` | stops at the same checker diagnostic | `http::parse_id_and_bearer` is undeclared | D-26; no dedicated fixture | fixture gap; D-26 rejects the unknown call correctly |
+| 14.6 | `E2002` | stops at the same checker diagnostic | slice bounds; the goal names an internal value rather than the source `hi` | `slice_bounds_goal` | open (D-19) |
+| 14.7 | `E3001` | stops at the same checker diagnostic | `st` is used after it was consumed; builtin signature remains open | `unknown_callee_type` | open (D-21) |
+| 14.8 | `E3005` | stops at the same checker diagnostic | `sql` has no reachable `&Cap` | `effect_without_cap` (rule; `net`) | open capability gap; D-20 is separate |
+| 14.9 | `E3005` | stops at the same checker diagnostic | **(a)** D-21b: `&Cap` in `stream fn state(…)` is not counted; **(b)** E-02: the normative example has no capability | `cap_in_stream_state` | (a) counter 1, (b) counter 2 |
+| 14.10 | clean | **`E5006/LIR_INVALID`** | frontend passes, but `sql::exec_raw` has a region/signature return-count mismatch | `sql::exec_raw`; no dedicated fixture | check closed; build open |
 
-(`(check)` in the `build` column means the build stops at the same diagnostic as
-`check` — there is nothing to say about codegen for a program the checker
-rejects.)
+(`(check)` in an older snapshot meant that build stopped at the same diagnostic
+as `check`; it never meant that codegen was tested.) Two programs check cleanly,
+but only 14.1 also builds. The D-20 ownership gap and D-26 unknown-call handling
+are closed for their own reproductions; they do not make the whole corpus green.
 
-| § | First diagnostic | Class | Isolated by | Status |
-|---|---|---|---|---|
-| 14.1 | — (clean) | fixture defect: no root | `corpus/spec/14.1` | **closed** |
-| 14.2 | `E2002` loop invariant holds at entry | checker gap: `a.len()` has no axiom; `mid` has no bounds | `arr_len_axiom`, `mid_bounds` | open |
-| 14.3 | `E3001` `mask` is used after it was consumed | compiler bug: an unknown (builtin) callee's result is typed by the callee's name — D-18 closed *declared* signatures, not builtins | `unknown_callee_type` | open (D-21) |
-| 14.4 | `E1004` `try_debit` is undeclared | D-26 fixed; the helper is only in a comment. D-22's `chor`-only EPP injection remains fixed | `effect_without_cap` (D-22) | fixture gap (Core projection still D-09) |
-| 14.5 | `E1004` `http::parse_id_and_bearer` is undeclared | D-26 fixed; the external path has no import or declaration | `divergent_free` (D-20) | fixture gap; D-20 closed |
-| 14.6 | `E2002` slice bounds within the array | compiler bug: the goal names `#v<id>`, not the source `hi` | `slice_bounds_goal` | open |
-| 14.7 | `E3001` `st` is used after it was consumed | same as 14.3: `mmio.read[u32]` has no declared signature to resolve | `unknown_callee_type` | open (D-21) |
-| 14.8 | `E3005` effect `sql` has no reachable `&Cap` | D-20 fixed; `register_user` declares `eff(sql)` without a capability | `divergent_free` (D-20) | fixture gap; D-20 closed |
-| 14.9 | `E3005` effect `net` has no reachable `&Cap` | **(a) implementation defect D-21b**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4 — confirmed by experiment; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | **(a) counter 1, (b) counter 2** |
-| 14.10 | — (**check-pass on the fixture**) | compiler bug: call results typed by callee name (fixed) | `copy_let_bound`, `copy_tuple_bound` | **closed for `lat check`** |
-
-Two programs check cleanly (14.1, 14.10) — **check-only**; the build column is
-0 of 10. Eight do not check: five have open implementation causes, and three
-(14.4/5/8) have missing fixture inputs or capabilities. The D-20 ownership gap
-is closed; its minimal reproduction now checks cleanly. D-26 is also closed:
-undeclared calls are now rejected instead of silently receiving a type.
-
-**Counter 1 — implementation defects: 5 causes, 5 unique rows.**
+**Front-end counter 1 — implementation defects: 5 causes, 5 unique rows.**
+These counters classify checker diagnostics; the 14.10 LIR/backend mismatch is
+an additional backend-only boundary, not a sixth front-end cause.
 
 | # | Cause | Where | Rows |
 |---|---|---|---|
@@ -99,10 +88,11 @@ accepted: 14.9(a) is a defect in this implementation (a `&Cap` that *is* in
 14.9(b) is a hole in the spec's own example, which no amount of code can close.
 Closing counter 1 does not close 14.9; accepting E-02 does not either.
 
-D-22 was closed at source level (see the row below) and D-23 — a literal tail
-expression was dropped on the way out of a function, so `pub fn seven() -> u64
-{ 7 }` returned nothing — was found while writing the `E8002` end-to-end test and
-is fixed. Neither moved any row off counter 1 by itself.
+D-22's historical source-level check is recorded in `DEVIATIONS.md`; it does
+not make the current 14.4 fixture clean. D-23 — a literal tail expression was
+dropped on the way out of a function, so `pub fn seven() -> u64 { 7 }` returned
+nothing — was found while writing the `E8002` end-to-end test and is fixed.
+Neither moved any row off counter 1 by itself.
 
 ## Minimal reproductions
 
@@ -119,18 +109,21 @@ Each file states its expectation in its header comment.
 | `mid_bounds.lat` | `E2002` (open) | `mid(lo,hi)` needs `lo <= mid < hi` (§6.3 `mid_half`) |
 | `unknown_callee_type.lat` | `E3001` (open) | builtin results (`read[u32]`, `vec_splat`) typed by name |
 | `cap_in_stream_state.lat` | `E3005` (open) | a `&Cap` carried in `stream fn state(…)` |
-| `effect_without_cap.lat` | `E3005` (**correct**) | the §4.4 rule; shows E-02 is a spec contradiction, not a checker gap |
+| `effect_without_cap.lat` | `E3005` (**correct**) | the §4.4 capability rule; it does not reproduce 14.4's current unknown-name diagnostic |
 
 ## Errata
 
-**E-01 (§14.4) — withdrawn.** This was filed as an errata on the strength of
-§4.4 alone. It is not one: §9 states that "*`eff(net)` at chor level is
-discharged by EPP injection; other caps are per-node parameters*", so a
-`chor fn` needs no `&Cap[net]` parameter. The diagnostic is raised on the
-function itself — `E3005` at `14.4_atomic_transfer.lat:9:5`, the `chor fn`
-declaration, not on a helper (the fixture has no helper bodies at all, only the
-signatures in a comment) — and `EffectCert`/`check_effect` in the TCB have no
-notion of an injected capability. That is an implementation defect, D-22.
+**E-01 (§14.4) — withdrawn; historical snapshot.** This was filed as an errata
+on the strength of §4.4 alone. It is not one: §9 states that "*`eff(net)` at
+chor level is discharged by EPP injection; other caps are per-node parameters*",
+so a `chor fn` needs no `&Cap[net]` parameter. At the snapshot when this
+erratum was filed, the diagnostic was `E3005` at
+`14.4_atomic_transfer.lat:9:5`, the `chor fn` declaration, and was treated as
+an implementation defect (D-22). That observation is retained as history, not
+as the current verdict: the current fixture stops earlier at line 15 with
+`E1004/UNKNOWN_NAME` for `try_debit`, so the old `E3005` observation is not
+reproduced by the current program. The table row above is authoritative;
+withdrawing E-01 neither makes 14.4 clean nor proves EPP/backend conformance.
 
 **E-02 (§14.9).** `stream fn bot_step` declares `eff(net)` and its `state(…)`
 carries no capability at all, so §4.4's requirement has nothing to attach to.
@@ -151,13 +144,15 @@ reproduction, and the canonical fixture keeps the spec's text until the errata i
 accepted — `corpus/min/cap_in_stream_state.lat` is the isolated variant, not a
 patch to §14.9.
 
-## 14.10 is a check-pass, nothing more
+## 14.10 is a check-pass, not a build-pass
 
 `lat check corpus/spec/14.10_sqlite_zero_unsafe_basis.lat --json` → `[]`. That
 verdict covers the front end only: the six `bind` signatures, the two
 `#[foreign]` opaque types, the sealed `Tx` alias, and the `try`-recovery bodies.
-It says **nothing about FFI**: §7.2's header validation (`clang -fsyntax-only`
-against a real `sqlite3.h`) is not implemented and `E5003/HEADER_MISMATCH` is not
-raised by anything (D-08). The fixture has no header at all — the binds declare
+The current native build instead stops with `E5006/LIR_INVALID` because
+`sql::exec_raw` has a region/signature return-count mismatch. It says **nothing
+about FFI**: §7.2's header validation (`clang -fsyntax-only` against a real
+`sqlite3.h`) is not implemented and `E5003/HEADER_MISMATCH` is not raised by
+anything (D-08). The fixture has no header at all — the binds declare
 `header = "sqlite3.h"` but no preflight runs, so this is neither a stub nor a
 real header check.

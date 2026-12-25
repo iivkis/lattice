@@ -45,6 +45,19 @@ fn main() {
 }
 
 fn run(argv: &[String]) -> i32 {
+    // §15.2: `--version` is a meta-flag, not a subcommand and not a flag with
+    // a value. `mod release-check --version <v>` is parsed separately below.
+    if argv
+        .first()
+        .is_some_and(|arg| arg == "--version" || arg.starts_with("--version="))
+    {
+        if argv.len() == 1 && argv[0] == "--version" {
+            println!("lat {}", env!("CARGO_PKG_VERSION"));
+            return OK;
+        }
+        eprintln!("lat: --version is a meta-flag and takes no arguments");
+        return USAGE;
+    }
     let args = match Args::parse(argv) {
         Ok(a) => a,
         Err(e) => {
@@ -57,7 +70,7 @@ fn run(argv: &[String]) -> i32 {
         println!("{}", Args::inventory_json().compact());
         return OK;
     }
-    if args.command.is_empty() || args.command == "help" || args.flag("help") {
+    if args.command.is_empty() || args.flag("help") {
         print!("{}", Args::help_text());
         return if args.command.is_empty() && !args.flag("help") {
             USAGE
@@ -82,10 +95,6 @@ fn run(argv: &[String]) -> i32 {
         "audit-repo" => cmd_audit(&args),
         "hash" => cmd_hash(&args),
         "mcp" => cmd_mcp(&args),
-        "version" | "--version" => {
-            println!("lat {}", env!("CARGO_PKG_VERSION"));
-            Ok(OK)
-        }
         // §15.2 commands whose implementation has not landed yet. They are
         // named explicitly (exit 3 = unavailable) rather than treated as typos.
         "verify-bundle" => cmd_verify_bundle(&args),
@@ -1595,9 +1604,17 @@ mod tests {
     }
 
     #[test]
+    fn version_is_a_meta_flag_not_a_legacy_command() {
+        assert_eq!(run(&argv("--version")), OK);
+        assert_eq!(run(&argv("--version=3.0.6")), USAGE);
+        assert_eq!(run(&argv("version")), USAGE);
+        assert_eq!(run(&argv("help")), USAGE);
+    }
+
+    #[test]
     fn no_command_is_a_usage_error() {
         assert_eq!(run(&[]), USAGE);
-        assert_eq!(run(&argv("help")), OK);
+        assert_eq!(run(&argv("--help")), OK);
     }
 
     #[test]

@@ -29,6 +29,7 @@ fn file(name: &str, src: &str) -> PathBuf {
 
 const PROGRAM: &str = r#"
 pub fn add(a: u64, b: u64) -> u64
+  requires a + b <= 18446744073709551615
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   a + b
@@ -81,7 +82,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
 
 /// The 34 measured command+flag pairs (not the full current CLI whitelist).
 /// `--target lbc` is a missing *value* of a present flag, not a 35th flag;
-/// `doc -o` is present but optional. The seven `Absent` entries are accepted
+/// `doc -o` is present but optional. The three `Absent` entries are accepted
 /// by the parser but have no implementation; `--surface` is the default mode.
 const FLAGS: &[(&str, &str, Flag)] = &[
     ("init", "--lib", Flag::Present),
@@ -181,7 +182,7 @@ fn lsp_is_available() {
 }
 
 /// Flags outside the command whitelist are rejected with exit 2 even when the
-/// command exists. The seven listed but unimplemented flags are a separate
+/// command exists. The three listed but unimplemented flags are a separate
 /// category: the parser accepts them, but the command does not read them.
 #[test]
 fn flags_outside_the_command_whitelist_are_usage_errors() {
@@ -407,7 +408,7 @@ fn suite_selection_is_semantic_and_validated() {
 /// addresses, and `--regression` that exits 1 on any changed item.
 #[test]
 fn hash_is_present_and_checks_regressions() {
-    let src = "pub fn add(a: u64, b: u64) -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let src = "pub fn add(a: u64, b: u64) -> u64\n  requires a + b <= 18446744073709551615\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
     let p = file("hashed.lat", src);
     let p = p.to_str().unwrap();
     let c = lat(&["hash", "--domain", "constants"]);

@@ -5,6 +5,7 @@
 //! as well. Everything is exact: `Fraction` never rounds, and `LinExpr` keeps
 //! integer coefficients.
 
+use crate::cost::Poly;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -23,6 +24,38 @@ fn gcd(mut a: i128, mut b: i128) -> i128 {
         b = t;
     }
     a.max(1)
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
+/// Divide a signed integer by a positive unsigned gcd without ever
+/// negating `i128::MIN` in `i128` arithmetic.
+fn div_signed_magnitude(value: i128, divisor: u128) -> Option<i128> {
+    if divisor == 0 {
+        return None;
+    }
+    let negative = value < 0;
+    let quotient = value.unsigned_abs() / divisor;
+    let min_magnitude = (i128::MAX as u128) + 1;
+    if (!negative && quotient > i128::MAX as u128) || (negative && quotient > min_magnitude) {
+        return None;
+    }
+    if negative {
+        if quotient == min_magnitude {
+            Some(i128::MIN)
+        } else {
+            Some(-(quotient as i128))
+        }
+    } else {
+        Some(quotient as i128)
+    }
 }
 
 impl Default for Fraction {
@@ -49,6 +82,27 @@ impl Fraction {
     }
     pub fn from_int(i: i128) -> Fraction {
         Fraction { num: i, den: 1 }
+    }
+    /// Construct a canonical fraction without overflowing on signs or gcd.
+    /// `None` means that the exact value cannot be represented in `i128`.
+    pub fn try_new(num: i128, den: i128) -> Option<Fraction> {
+        if den == 0 {
+            return None;
+        }
+        let (num, den) = if den < 0 {
+            (num.checked_neg()?, den.checked_neg()?)
+        } else {
+            (num, den)
+        };
+        let divisor = gcd_u128(num.unsigned_abs(), den.unsigned_abs());
+        Some(Fraction {
+            num: div_signed_magnitude(num, divisor)?,
+            den: div_signed_magnitude(den, divisor)?,
+        })
+    }
+    /// Certificate representations must have a positive, nonzero denominator.
+    pub fn is_valid(self) -> bool {
+        self.den > 0
     }
     pub fn is_zero(self) -> bool {
         self.num == 0
@@ -88,31 +142,42 @@ impl Fraction {
     /// when the arithmetic leaves `i128`. That can only lose a proof, never
     /// manufacture one.
     pub fn checked_add(self, o: Fraction) -> Option<Fraction> {
+        if !self.is_valid() || !o.is_valid() {
+            return None;
+        }
         let num = self
             .num
             .checked_mul(o.den)?
             .checked_add(o.num.checked_mul(self.den)?)?;
         let den = self.den.checked_mul(o.den)?;
-        Some(Fraction::new(num, den))
+        Fraction::try_new(num, den)
     }
     pub fn checked_sub(self, o: Fraction) -> Option<Fraction> {
-        self.checked_add(o.neg())
+        self.checked_add(o.checked_neg()?)
     }
     pub fn checked_mul(self, o: Fraction) -> Option<Fraction> {
-        Some(Fraction::new(
+        if !self.is_valid() || !o.is_valid() {
+            return None;
+        }
+        Fraction::try_new(
             self.num.checked_mul(o.num)?,
             self.den.checked_mul(o.den)?,
-        ))
+        )
     }
     pub fn checked_div(self, o: Fraction) -> Option<Fraction> {
-        if o.num == 0 {
-            None
-        } else {
-            Some(Fraction::new(
-                self.num.checked_mul(o.den)?,
-                self.den.checked_mul(o.num)?,
-            ))
+        if !self.is_valid() || !o.is_valid() || o.num == 0 {
+            return None;
         }
+        Fraction::try_new(
+            self.num.checked_mul(o.den)?,
+            self.den.checked_mul(o.num)?,
+        )
+    }
+    pub fn checked_neg(self) -> Option<Fraction> {
+        if !self.is_valid() {
+            return None;
+        }
+        Fraction::try_new(self.num.checked_neg()?, self.den)
     }
     #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn neg(self) -> Fraction {
@@ -199,6 +264,38 @@ impl LinExpr {
         self.constant *= k;
         self
     }
+    /// Checked arithmetic for source-derived ghost expressions.  A wrapped
+    /// coefficient must never become a hypothesis or a contradiction: callers
+    /// that need fail-closed normalization use these constructors instead.
+    pub fn checked_add(mut self, o: &LinExpr) -> Option<LinExpr> {
+        for (k, v) in &o.coeffs {
+            let old = self.coeffs.get(k).copied().unwrap_or(0);
+            self.coeffs.insert(k.clone(), old.checked_add(*v)?);
+        }
+        self.constant = self.constant.checked_add(o.constant)?;
+        self.normalize();
+        Some(self)
+    }
+    pub fn checked_sub(mut self, o: &LinExpr) -> Option<LinExpr> {
+        for (k, v) in &o.coeffs {
+            let old = self.coeffs.get(k).copied().unwrap_or(0);
+            self.coeffs.insert(k.clone(), old.checked_sub(*v)?);
+        }
+        self.constant = self.constant.checked_sub(o.constant)?;
+        self.normalize();
+        Some(self)
+    }
+    pub fn checked_scale(mut self, k: i128) -> Option<LinExpr> {
+        for v in self.coeffs.values_mut() {
+            *v = v.checked_mul(k)?;
+        }
+        self.constant = self.constant.checked_mul(k)?;
+        self.normalize();
+        Some(self)
+    }
+    pub fn checked_neg(self) -> Option<LinExpr> {
+        self.checked_scale(-1)
+    }
     #[allow(clippy::should_implement_trait)] // inherent API, method syntax
     pub fn neg(self) -> LinExpr {
         self.scale(-1)
@@ -234,14 +331,27 @@ impl LinExpr {
         base.add(&with.clone().scale(coeff))
     }
 
+    /// Checked substitution for proof certificates.  Unlike the legacy
+    /// convenience method above, overflow is reported instead of wrapping a
+    /// coefficient into a different arithmetic fact.
+    pub fn checked_substitute(&self, var: &str, with: &LinExpr) -> Option<LinExpr> {
+        let coeff = self.coeffs.get(var).copied().unwrap_or(0);
+        let mut base = self.clone();
+        base.coeffs.remove(var);
+        if coeff == 0 {
+            return Some(base);
+        }
+        base.checked_add(&with.clone().checked_scale(coeff)?)
+    }
+
     pub fn scale_fraction(&self, f: Fraction) -> Option<RLinExpr> {
+        let mut coeffs = BTreeMap::new();
+        for (k, v) in &self.coeffs {
+            coeffs.insert(k.clone(), Fraction::from_int(*v).checked_mul(f)?);
+        }
         Some(RLinExpr {
-            coeffs: self
-                .coeffs
-                .iter()
-                .map(|(k, v)| (k.clone(), Fraction::from_int(*v).mul(f)))
-                .collect(),
-            constant: Fraction::from_int(self.constant).mul(f),
+            coeffs,
+            constant: Fraction::from_int(self.constant).checked_mul(f)?,
         })
     }
 }
@@ -297,11 +407,44 @@ impl RLinExpr {
         self.constant = self.constant.mul(f);
         self
     }
+    /// Checked addition for certificate replay.  Invalid denominators and
+    /// overflow are errors rather than wrapped rational expressions.
+    pub fn checked_add(mut self, o: &RLinExpr) -> Option<RLinExpr> {
+        if !self.is_valid() || !o.is_valid() {
+            return None;
+        }
+        for (k, v) in &o.coeffs {
+            let old = self.coeffs.get(k).copied().unwrap_or_else(Fraction::zero);
+            let next = old.checked_add(*v)?;
+            self.coeffs.insert(k.clone(), next);
+        }
+        self.constant = self.constant.checked_add(o.constant)?;
+        self.coeffs.retain(|_, v| !v.is_zero());
+        Some(self)
+    }
+    pub fn checked_scale(mut self, f: Fraction) -> Option<RLinExpr> {
+        if !self.is_valid() || !f.is_valid() {
+            return None;
+        }
+        for v in self.coeffs.values_mut() {
+            *v = v.checked_mul(f)?;
+        }
+        self.constant = self.constant.checked_mul(f)?;
+        self.coeffs.retain(|_, v| !v.is_zero());
+        Some(self)
+    }
+    pub fn checked_neg(self) -> Option<RLinExpr> {
+        self.checked_scale(Fraction::from_int(-1))
+    }
+    pub fn is_valid(&self) -> bool {
+        self.constant.is_valid()
+            && self.coeffs.values().all(|v| v.is_valid())
+    }
     pub fn is_zero(&self) -> bool {
         self.coeffs.is_empty() && self.constant.is_zero()
     }
     pub fn is_nonneg(&self) -> bool {
-        self.is_zero()
+        self.coeffs.is_empty() && self.constant.is_nonneg()
     }
 }
 
@@ -372,6 +515,39 @@ impl MonoidProp {
     }
 }
 
+/// A product lower-bound goal.  The linear hypotheses and ranges are shared
+/// with `Goal`; the conclusion is `target - product <= 0`, where `product` is
+/// the exact expansion of `factors`.  The certificate proves non-negative
+/// lower bounds for every factor and checks the product bound separately.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductGoal {
+    pub product: Poly,
+    pub factors: Vec<LinExpr>,
+    pub target: i128,
+}
+
+impl ProductGoal {
+    pub fn new(factors: Vec<LinExpr>, target: i128) -> Option<ProductGoal> {
+        if factors.is_empty() {
+            return None;
+        }
+        let mut product = Poly::constant(1);
+        for factor in &factors {
+            let mut p = Poly::constant(factor.constant);
+            for (name, coefficient) in &factor.coeffs {
+                let term = Poly::var(name.clone()).checked_scale(*coefficient)?;
+                p = p.checked_add(&term)?;
+            }
+            product = product.checked_mul(&p)?;
+        }
+        Some(ProductGoal {
+            product,
+            factors,
+            target,
+        })
+    }
+}
+
 /// A proof obligation: `hypotheses ⊨ conclusion`.
 #[derive(Clone, Debug)]
 pub struct Goal {
@@ -383,6 +559,9 @@ pub struct Goal {
     /// A reduction monoid law, when this is a side-condition goal rather than
     /// a linear-arithmetic goal.
     pub monoid: Option<MonoidProp>,
+    /// A certified product lower bound, when this is not a linear goal.  The
+    /// ordinary linear conclusion is deliberately not used in this case.
+    pub product: Option<ProductGoal>,
 }
 
 impl Goal {
@@ -393,7 +572,12 @@ impl Goal {
             ranges: BTreeMap::new(),
             statement: statement.into(),
             monoid: None,
+            product: None,
         }
+    }
+    pub fn with_product(mut self, product: ProductGoal) -> Goal {
+        self.product = Some(product);
+        self
     }
     pub fn with_monoid(mut self, law: MonoidProp) -> Goal {
         self.monoid = Some(law);
@@ -432,11 +616,37 @@ impl Goal {
         }
         v
     }
+    /// Checked version of the full assumption context.  Certificate checking
+    /// uses this so an overflowing range expression is rejected rather than
+    /// silently replaced by a wrapped hypothesis.
+    pub fn checked_context_constraints(&self) -> Option<Vec<Constraint>> {
+        let mut v = self.hypotheses.clone();
+        for (name, r) in &self.ranges {
+            if let Some(hi) = r.hi {
+                v.push(Constraint::le(
+                    LinExpr::var(name.clone())
+                        .checked_sub(&LinExpr::constant(hi))?,
+                    format!("range {name} <= {hi}"),
+                ));
+            }
+            if let Some(lo) = r.lo {
+                v.push(Constraint::le(
+                    LinExpr::var(name.clone())
+                        .checked_neg()?
+                        .checked_add(&LinExpr::constant(lo))?,
+                    format!("range {name} >= {lo}"),
+                ));
+            }
+        }
+        Some(v)
+    }
 
     /// Every hypothesis and the conclusion materialised as constraint list.
     pub fn all_constraints(&self) -> Vec<Constraint> {
         let mut v = self.hypotheses.clone();
-        v.push(self.conclusion.clone());
+        if self.product.is_none() {
+            v.push(self.conclusion.clone());
+        }
         v
     }
 }
@@ -519,5 +729,27 @@ mod tests {
         let d = a.sub(&b);
         assert_eq!(d.constant, 5);
         assert!(d.coeffs.is_empty());
+    }
+
+    #[test]
+    fn certificate_arithmetic_rejects_overflow() {
+        assert_eq!(Fraction::try_new(i128::MIN, 1), Some(Fraction::from_int(i128::MIN)));
+        assert_eq!(Fraction::try_new(i128::MIN, -1), None);
+        assert_eq!(Fraction::from_int(i128::MIN).checked_neg(), None);
+        assert!(LinExpr::var("x")
+            .checked_scale(i128::MAX)
+            .and_then(|e| e.checked_add(&LinExpr::var("x")))
+            .is_none());
+
+        let goal = Goal::new("extreme range")
+            .with_range(
+                "x",
+                VarRange {
+                    lo: None,
+                    hi: Some(i128::MIN),
+                    integer: true,
+                },
+            );
+        assert!(goal.checked_context_constraints().is_none());
     }
 }

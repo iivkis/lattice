@@ -4,12 +4,12 @@
 //! parser decision points §3.1 (a)–(c), soft keywords as names, `#[cfg]`
 //! cross-target, the `lat.toml`/`lat.lock` multi-file build and `#[test]` runs.
 //! Each row is a fixture in `corpus/suite31/` with the verdict it must produce;
-//! "blocked" rows assert today's refusal, so the row flips the day the blocked
-//! thing lands rather than the day someone remembers to check.
+//! rows with an expected refusal or partial package state assert that boundary,
+//! so the row flips when the corresponding behaviour lands.
 //!
 //! What the suite does **not** claim: that the whole parser is LL(1)-conformant
-//! (only the three named decision points), and that packages build (they do not
-//! — the rest of D-06).
+//! (only the three named decision points), or that package git/vendor/MVS
+//! resolution is complete (the rest of D-06/D-39).
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -192,11 +192,12 @@ fn test_attributes_are_run_and_can_fail() {
     assert!(text.contains("1 passed, 1 failed"), "{text}");
 }
 
-/// The multi-file half of suite 31 is blocked on the rest of D-06 — and it is
-/// blocked *loudly*: a `mod x;` or a `[dependencies]` section is refused with a
-/// diagnostic that names D-06, rather than compiling as an empty module.
+/// The multi-file half of suite 31 distinguishes implemented file modules from
+/// incomplete package resolution. A path dependency without a lock is rejected
+/// loudly with `LOCK_STALE`; without that dependency, `mod x;` resolves and the
+/// package checks instead of silently becoming an empty module.
 #[test]
-fn the_multi_file_half_is_blocked_loudly() {
+fn file_modules_and_package_boundaries_are_checked() {
     let dir = std::env::temp_dir().join(format!("lat-suite31-pkg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();

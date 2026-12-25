@@ -40,7 +40,6 @@ pub const NAMES_ONLY: &[&str] = &[
     "E3004", // SECRET_LEAK — labels exist, the flow check does not
     "E3009", // CLEANUP — abortable futures do not exist yet
     "E4001", // CONTRACT — trait LSP checking not implemented
-    "E4003", // ASSERT — `assert` lowers, the obligation is not raised
     "E4006", // SEPARATION — region split/merge not implemented
     "E4007", // COST — cost model checks are partial
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented

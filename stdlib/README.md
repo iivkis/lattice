@@ -28,13 +28,23 @@ that stops checking cannot be merged.
 |---|---|
 | `std/search.lat` | `linear_search`, `binary_search` — the halving loop is `meas(hi - lo, HALF)` over `inv(lo <= hi && hi <= n)` |
 | `std/sort.lat` | `swap_at`, `argmin`, `selection_sort` — two nested counting `fold`s, the inner one carrying the `m < n` fact that keeps `a[k]` in bounds |
-| `std/numeric.lat` | `pow10`, `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` |
+| `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table) |
 
 Every loop in this layer is verified: the invariant is proved at entry and
 proved inductive at each `next`, and the measure is proved non-negative at entry
 and proved decreasing (strictly for `LINEAR`, by half for `HALF`). A loop whose
 measure cannot be shown to decrease is rejected (`E4002`), so none of these
 files can be "fixed" by relaxing the obligation.
+
+### Bounded numeric tables
+
+`pow10` and `factorial` use exhaustive `match` tables on their declared domains
+(`n <= 19` and `n <= 12`). This is an intentional implementation deviation from
+the original loop presentation: it keeps the public signatures and preconditions,
+but avoids asking the linear verifier to prove exponential or nonlinear induction.
+Every valid table entry is checked by the compiler and covered by a runtime
+reference-value regression. The wildcard is outside the function precondition;
+it is not an assumption used to discharge an arithmetic obligation.
 
 ## What is deliberately missing
 
@@ -53,7 +63,7 @@ Writing any of these before the obligation shapes are right would mean either
 weakening the measure or shipping library code that does not check — both worse
 than an honest gap.
 
-Conformance (§12.4, suite 26) requires every public item to have a reachable
+Conformance (§12.4/§16) requires every public item to have a reachable
 signature, an `#[example]` program and validated `cost`/`eff`. Of those three,
 the signatures are reachable today (`lat doc`, and `lat check` on the files
 themselves); `#[example]` programs and cost validation are not implemented.

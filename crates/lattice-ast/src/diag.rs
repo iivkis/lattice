@@ -77,7 +77,7 @@ pub enum ErrorCode {
 }
 
 impl ErrorCode {
-    /// The complete §15.1 taxonomy in numeric order (57 codes in 3.0.6).
+    /// The complete §15.1 taxonomy in numeric order (58 codes in 3.0.6).
     pub const ALL: &'static [ErrorCode] = &[
         ErrorCode::Lex,
         ErrorCode::Parse,

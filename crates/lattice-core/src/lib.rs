@@ -18,7 +18,8 @@ pub use cert_check::{
     ArrModel, ArrRule, AxiomApp, BitCert, BitFact, BitRule, BundleError, BundleItem, Capture,
     CaptureCert, CaptureMode, CertError, CongCert, CongStep, ConstCert, EffectCert, Farkas,
     FfiBoundaryCert, FfiSlot, FfiSlotKind, LemmaFact, LemmaTable, LiaTree, PredicateCert,
-    ProofCert, ProofCertBundle, SepCert, SetCert, SetFact, SetRule, StrandCert, TypeDefEnv,
+    ProofCert, ProofCertBundle, ProductCert, SepCert, SetCert, SetFact, SetRule, StrandCert,
+    TypeDefEnv,
     VisKind, VisibilityCert,
 };
 pub use cost::{body_runs, iter_count, Cost, CostCert, IterFact, Monomial, Poly, Progress};
@@ -28,4 +29,6 @@ pub use linear_ifc::{
 };
 pub use nbe::{round_up, Fuel, Ghost, NbeEnv, NbeError, Shape, Value};
 pub use reduce::{reduction_plan, ReduceStep};
-pub use term::{Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, RLinExpr, VarRange};
+pub use term::{
+    Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, ProductGoal, RLinExpr, VarRange,
+};

@@ -1,8 +1,8 @@
 # LATTICE v3.0.6 — reference implementation
 
-> **Статус.** Реализация частичная: CLI — 3 команды полностью, 12 частично,
-> 1 нет (`lsp`, exit 3). `lat mod`, `verify-bundle`, `replay` и `conformance`
-> реализованы частично; 44 из 57 кодов видит статический аудит (он не сканирует
+> **Статус.** Реализация частичная: CLI — 3 команды полностью, 13 частично,
+> 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
+> реализованы частично; статический аудит видит 46 из 58 кодов (он не сканирует
 > `lattice-cli`). Актуальные проверки и ограничения — в [`STATUS.md`](STATUS.md)
 > и [`DEVIATIONS.md`](DEVIATIONS.md) (D-33 и далее).
 
@@ -28,10 +28,10 @@ lat check program.lat --json       # the §13 machine-readable contract
 lat run program.lat --entry main --arg 20 --arg 22
 lat test program.lat               # runs #[test] functions in the VM
 lat format program.lat --ssmf      # stable, unbounded SSA naming
-lat stats program.lat --json
-lat mask program.lat --stats
+lat stats program.lat --json       # developer helper (§13), outside the 16 commands
+lat mask program.lat --stats       # developer helper (§13)
 lat doc program.lat -o docs/
-lat format program.lat --check
+lat format program.lat --check     # documented formatting extension
 lat build program.lat --target llvm-ir -o out.ll
 lat conformance --op-matrix all    # VM vs LLVM; clang required
 ```
@@ -88,18 +88,20 @@ scripts/native-check.sh
 # compile IR (clang)           ok
 # emit IR (two regions)        ok
 # emit IR (loop)               ok
-# native exe (clang)           ok — built and exits 0
-# vm == llvm (clang)           ok (7)
+# native exe (clang)           ok — add(3, 4) => 7
+# native entry ABI             ok — 20 + 22 => 42; missing argument => 2
+# vm == llvm (clang)           ok (7; archive verified)
 # vm run pow10(3)              ok (1000)
 ```
 
 Without a container runtime or a package manager there is still a way to get a
 C/LLVM compiler: `pip install --user ziglang` ships `zig`, whose `zig cc` is a
 clang driver. The local check in `STATUS.md` used Zig 0.13.0 through a `clang`
-wrapper. `lat conformance --op-matrix all` now compares 6480 cases with LLVM
-when clang is present (`green`, exit 0); without clang it reports `unchecked`
-(exit 3). `--fp-mode fast` compares 6942 cases but remains `unchecked` because
-reduction γ-bound sampling is not implemented.
+wrapper. On the current host, `lat conformance --op-matrix all` compares
+**13266** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
+compares **13728** cases, including 36 ordered scalar reduction γ-samples.
+Without clang the required native side is reported as `unchecked` (exit 3).
+These are host measurements, not a claim of complete §11.4/§16 conformance.
 
 ## Layout
 
@@ -119,6 +121,8 @@ reduction γ-bound sampling is not implemented.
 - [`docs/cli-inventory.md`](docs/cli-inventory.md) — the §15.2 contract row by
   row: every command and flag, marked present / partial / stub / absent, with
   the command that shows it (pinned by `tests/cli_inventory.rs`).
-- [`REVIEW.md`](REVIEW.md) — the stage-by-stage review log, including defects
-  found and fixed by review.
-- [`PLAN.md`](PLAN.md) — the seven-stage plan.
+- [`REVIEW.md`](REVIEW.md) — the historical stage-by-stage review log, including
+  defects found and fixed by review.
+- [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md) — retained pre-fix review evidence;
+  use [`STATUS.md`](STATUS.md) for the current state.
+- [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.
