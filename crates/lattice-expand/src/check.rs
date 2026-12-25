@@ -259,12 +259,36 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
         }
     }
     ex.diagnostics.append(&mut lowered.diags);
-    ex.lowered = lowered;
 
     // 9. Policy.
     if config.policy {
         ex.policy = gates::run(&expanded, &tree, &types, &config.shape);
+        if config
+            .shape
+            .enables(lattice_ast::diag::ErrorCode::UselessValue)
+        {
+            for (span, ty) in &lowered.par_discards {
+                ex.policy.push(
+                    Diagnostic::new(
+                        lattice_ast::diag::ErrorCode::UselessValue,
+                        *span,
+                        format!(
+                            "`par` in statement position discards a non-`()` result of type `{ty}`"
+                        ),
+                    )
+                    .with_subcode("USELESS_VALUE"),
+                );
+            }
+        }
+        ex.policy.sort_by(|a, b| {
+            a.code
+                .precedence()
+                .cmp(&b.code.precedence())
+                .then(a.span.start.cmp(&b.span.start))
+                .then(a.message.cmp(&b.message))
+        });
     }
+    ex.lowered = lowered;
     ex.items = expanded;
     ex.tree = tree;
     ex.types = types;
@@ -365,6 +389,7 @@ fn lower_one(
     out.reqs.extend(lowerer.take_requests());
     out.captures.extend(lowerer.take_captures());
     out.contract_skips.extend(lowerer.take_contract_skips());
+    out.par_discards.extend(lowerer.take_par_discards());
 }
 
 /// Capture analysis entry point used by the tests and by `lat check`'s

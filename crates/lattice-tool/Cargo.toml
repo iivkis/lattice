@@ -9,7 +9,6 @@ lattice-ast.workspace = true
 lattice-parser.workspace = true
 lattice-expand.workspace = true
 lattice-core.workspace = true
-lattice-solver.workspace = true
 
 [lib]
 doctest = false

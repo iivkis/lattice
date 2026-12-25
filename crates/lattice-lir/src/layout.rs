@@ -69,6 +69,9 @@ impl Layout {
 pub struct LayoutEnv {
     /// `struct name -> (repr, field types in declaration order)`
     pub structs: BTreeMap<String, (Repr, Vec<Type>)>,
+    /// Source field names, when the environment came from parsed declarations.
+    /// The older `structs` map remains the layout source for programmatic users.
+    pub field_names: BTreeMap<String, Vec<String>>,
     /// Explicit layout overrides (`#[repr("C", size = 8)]`-style facts).
     pub fixed: BTreeMap<String, Layout>,
     /// Aggregates whose fields live in the value rather than in a layout
@@ -80,7 +83,28 @@ pub struct LayoutEnv {
 
 impl LayoutEnv {
     pub fn add_struct(&mut self, name: impl Into<String>, repr: Repr, fields: Vec<Type>) {
-        self.structs.insert(name.into(), (repr, fields));
+        let name = name.into();
+        self.field_names.insert(
+            name.clone(),
+            (0..fields.len()).map(|i| format!("f{i}")).collect(),
+        );
+        self.structs.insert(name, (repr, fields));
+    }
+
+    /// Add a declaration while retaining its source-level C member names.
+    pub fn add_named_struct(
+        &mut self,
+        name: impl Into<String>,
+        repr: Repr,
+        fields: Vec<(String, Type)>,
+    ) {
+        let name = name.into();
+        self.field_names.insert(
+            name.clone(),
+            fields.iter().map(|(field, _)| field.clone()).collect(),
+        );
+        self.structs
+            .insert(name, (repr, fields.into_iter().map(|(_, ty)| ty).collect()));
     }
 
     pub fn add_aggregate(&mut self, name: impl Into<String>) {

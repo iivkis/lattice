@@ -552,3 +552,265 @@ fn init_refuses_to_overwrite_and_writes_a_checkable_package() {
     assert_eq!(code(&o), 1, "{}", text(&o));
     assert!(text(&o).contains("MODULE_EXISTS"), "{}", text(&o));
 }
+
+#[test]
+fn path_dependencies_are_locked_hashed_and_vendored() {
+    let sb = sandbox("path-dependency");
+    let a = app(&sb, "app", &["local/helper"]);
+    let helper = a.join("helper");
+    std::fs::create_dir_all(&helper).unwrap();
+    std::fs::write(
+        helper.join("lat.toml"),
+        "[package]\nmodule = \"local/helper\"\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        helper.join("lib.lat"),
+        "pub fn value() -> i64 {\n    42\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"local/helper\" = { path = \"helper\" }\n",
+    )
+    .unwrap();
+
+    let o = lat(&sb, &a, &["mod", "tidy"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules.len(), 1);
+    let module = &lock.modules[0];
+    assert_eq!(module.path, "local/helper");
+    assert_eq!(module.origin, "path");
+    assert_eq!(module.local_path.as_deref(), Some("helper"));
+    assert!(module.tree.starts_with('#'));
+    assert_eq!(code(&lat(&sb, &a, &["mod", "verify"])), 0);
+
+    let missing = a.join("helper-missing");
+    std::fs::rename(&helper, &missing).unwrap();
+    let o = lat(&sb, &a, &["check", "lat.toml"]);
+    assert_eq!(code(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("SOURCE_MISSING"), "{}", text(&o));
+    std::fs::rename(&missing, &helper).unwrap();
+
+    std::fs::write(
+        helper.join("lib.lat"),
+        "pub fn value() -> i64 {\n    43\n}\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &a, &["mod", "verify"]);
+    assert_eq!(code(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("HASH_MISMATCH"), "{}", text(&o));
+
+    // Restore the pinned tree, then prove that vendor mode uses the local
+    // sources rather than trying to fetch a module named local/helper.
+    std::fs::write(
+        helper.join("lib.lat"),
+        "pub fn value() -> i64 {\n    42\n}\n",
+    )
+    .unwrap();
+    assert_eq!(code(&lat(&sb, &a, &["mod", "vendor"])), 0);
+    assert_eq!(code(&lat(&sb, &a, &["mod", "verify"])), 0);
+    assert!(a.join("vendor/local/helper/lib.lat").is_file());
+}
+
+#[test]
+fn upgrade_preserves_path_requirements_while_upgrading_remotes() {
+    let sb = sandbox("upgrade-path");
+    httpie(&sb);
+    let a = app(&sb, "app", &[]);
+    let helper = a.join("helper");
+    std::fs::create_dir_all(&helper).unwrap();
+    std::fs::write(
+        helper.join("lat.toml"),
+        "[package]\nmodule = \"local/helper\"\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        helper.join("lib.lat"),
+        "pub fn value() -> i64 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.3.0\"\n\"local/helper\" = { path = \"helper\" }\n",
+    )
+    .unwrap();
+
+    let o = lat(&sb, &a, &["mod", "upgrade", "--all"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let manifest = lattice_ast::manifest::Manifest::parse(
+        &std::fs::read_to_string(a.join("lat.toml")).unwrap(),
+    )
+    .unwrap();
+    let remote = manifest
+        .dependencies
+        .iter()
+        .find(|d| d.0 == "github.com/acme/httpie")
+        .unwrap();
+    assert_eq!(remote.1, "v1.4.2");
+    assert_eq!(remote.2, None);
+    let local = manifest
+        .dependencies
+        .iter()
+        .find(|d| d.0 == "local/helper")
+        .unwrap();
+    assert_eq!(local.2.as_deref(), Some("helper"));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    let local = lock
+        .modules
+        .iter()
+        .find(|m| m.path == "local/helper")
+        .unwrap();
+    assert_eq!(local.origin, "path");
+    assert_eq!(local.local_path.as_deref(), Some("helper"));
+}
+
+#[test]
+fn root_replace_selects_the_replacement_version() {
+    let sb = sandbox("replace-version");
+    httpie(&sb);
+    let a = app(&sb, "app", &["github.com/acme/httpie"]);
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.3.0\"\n\n[replace]\n\"github.com/acme/httpie\" = \"github.com/acme/httpie@v1.4.2\"\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &a, &["mod", "tidy"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules.len(), 1);
+    assert_eq!(lock.modules[0].version, "v1.4.2");
+    assert_eq!(lock.modules[0].origin, "git");
+}
+
+#[test]
+fn nested_path_dependencies_resolve_relative_to_their_own_module() {
+    let sb = sandbox("nested-path");
+    let a = app(&sb, "app", &["local/a"]);
+    for (dir, module) in [("a", "local/a"), ("b", "local/b")] {
+        std::fs::create_dir_all(a.join(dir)).unwrap();
+        let dependencies = if dir == "a" {
+            "\n[dependencies]\n\"local/b\" = { path = \"../b\" }\n"
+        } else {
+            ""
+        };
+        std::fs::write(
+            a.join(dir).join("lat.toml"),
+            format!("[package]\nmodule = \"{module}\"\nname = \"{dir}\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"lib\"\n{dependencies}"),
+        )
+        .unwrap();
+        std::fs::write(
+            a.join(dir).join("lib.lat"),
+            "pub fn value() -> i64 {\n    1\n}\n",
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"local/a\" = { path = \"a\" }\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &a, &["mod", "tidy"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules.len(), 2, "{}", lock_text(&a));
+    let b = lock.modules.iter().find(|m| m.path == "local/b").unwrap();
+    assert_eq!(b.local_path.as_deref(), Some("b"));
+    assert_eq!(b.origin, "path");
+}
+
+#[test]
+fn a_local_replace_does_not_fetch_the_replaced_remote_module() {
+    let sb = sandbox("local-replace");
+    let a = app(&sb, "app", &["github.com/acme/httpie"]);
+    let local = a.join("local-httpie");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(
+        local.join("lat.toml"),
+        "[package]\nmodule = \"github.com/acme/httpie\"\nname = \"httpie\"\nversion = \"1.4.2\"\nedition = \"3.0.6\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    std::fs::write(local.join("lib.lat"), "pub fn get() -> i64 {\n    7\n}\n").unwrap();
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.3.0\"\n\n[replace]\n\"github.com/acme/httpie\" = \"./local-httpie\"\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &a, &["mod", "tidy"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules.len(), 1);
+    assert_eq!(lock.modules[0].origin, "path");
+    assert_eq!(lock.modules[0].local_path.as_deref(), Some("local-httpie"));
+    assert_eq!(code(&lat(&sb, &a, &["mod", "verify"])), 0);
+}
+
+#[test]
+fn changing_git_source_to_a_local_replacement_is_not_a_moved_tag() {
+    let sb = sandbox("replace-origin");
+    httpie(&sb);
+    let a = app(&sb, "app", &["github.com/acme/httpie"]);
+    assert_eq!(code(&lat(&sb, &a, &["mod", "tidy"])), 0);
+    let local = a.join("local-httpie");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(
+        local.join("lat.toml"),
+        "[package]\nmodule = \"github.com/acme/httpie\"\nname = \"httpie\"\nversion = \"1.4.2\"\nedition = \"3.0.6\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    std::fs::write(local.join("lib.lat"), "pub fn get() -> i64 {\n    7\n}\n").unwrap();
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.4.2\"\n\n[replace]\n\"github.com/acme/httpie\" = \"./local-httpie\"\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &a, &["mod", "tidy"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules[0].origin, "path");
+    assert_eq!(lock.modules[0].version, "v1.4.2");
+}
+
+#[test]
+fn root_replace_can_cover_a_path_requirement_from_a_git_module() {
+    let sb = sandbox("remote-path-replace");
+    let remote = Repo::new(&sb, "acme/remote");
+    remote.write(
+        "lat.toml",
+        "[package]\nmodule = \"github.com/acme/remote\"\nname = \"remote\"\nversion = \"1.0.0\"\nedition = \"3.0.6\"\nkind = \"lib\"\n\n[dependencies]\n\"local/helper\" = { path = \"../helper\" }\n",
+    );
+    remote.write("lib.lat", "pub fn value() -> i64 {\n    1\n}\n");
+    remote.commit("remote");
+    remote.tag("v1.0.0");
+
+    let a = app(&sb, "app", &["github.com/acme/remote"]);
+    let helper = a.join("helper");
+    std::fs::create_dir_all(&helper).unwrap();
+    std::fs::write(
+        helper.join("lat.toml"),
+        "[package]\nmodule = \"local/helper\"\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        helper.join("lib.lat"),
+        "pub fn value() -> i64 {\n    2\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        a.join("lat.toml"),
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/remote\" = \"v1.0.0\"\n\n[replace]\n\"local/helper\" = \"./helper\"\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &a, &["mod", "tidy"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules.len(), 2, "{}", lock_text(&a));
+    let local = lock
+        .modules
+        .iter()
+        .find(|m| m.path == "local/helper")
+        .unwrap();
+    assert_eq!(local.origin, "path");
+    assert_eq!(local.local_path.as_deref(), Some("helper"));
+}

@@ -640,6 +640,14 @@ pub struct CoreParam {
     pub mode: Mode,
 }
 
+/// The resolved signature of a direct call, after instantiation and const-generic
+/// substitution. LIR uses this instead of guessing a call's ABI from its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoreSignature {
+    pub params: Vec<Type>,
+    pub rets: Vec<Type>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Terminator {
     /// `br %c(%args) -> T(%targs), F(%fargs)`
@@ -704,6 +712,12 @@ pub struct CoreInstr {
     pub operands: Vec<ValueId>,
     pub lits: Vec<LitVal>,
     pub cert: Option<CertRef>,
+    /// The declared type of the result, when the operation has one. This is
+    /// lowering metadata, not a second type inference rule: field projections,
+    /// accesses and calls are typed here precisely so L2–L4 can be checked.
+    pub result_ty: Option<Type>,
+    /// Resolved argument/result types for `Op::Call` (L3).
+    pub signature: Option<CoreSignature>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

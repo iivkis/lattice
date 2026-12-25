@@ -7,9 +7,8 @@
 //! move-vs-borrow, a forged `CaptureCert` rejected).
 //!
 //! The table below is that list. Unconsumed `own` bindings are diagnosed
-//! (D-27). The emitted IR for the swap still does not compile because of D-29,
-//! so the bounds-check claim is pinned as "no guard is emitted" rather than
-//! claiming that the guarded program builds.
+//! (D-27). The swap test checks both the absence of a bounds guard and a
+//! successful native build of the typed array updates.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -137,10 +136,7 @@ fn an_unconsumed_own_binding_is_diagnosed() {
 ///
 /// The audit is the assertion: a bounds check would be an `icmp` against the
 /// length followed by a branch to a trap. `safe_swap`'s body has neither. The
-/// second half of the test records D-28: the IR that carries this proof does not
-/// compile, because an array argument is used as an index and `Fin` parameters
-/// vanish from the signature — so the claim today is "no guard is emitted", not
-/// "the guarded program runs".
+/// test also checks the retained `Fin` parameters and a successful native build.
 #[test]
 fn the_swap_emits_no_bounds_guard_and_its_indices_are_parameters() {
     let dir = corpus().join("suite1_4");
@@ -198,13 +194,28 @@ fn the_swap_emits_no_bounds_guard_and_its_indices_are_parameters() {
         "the array's base pointer is being used as an index (D-28):\n{body}"
     );
 
-    // The module is still not valid, and this test says so instead of pretending
-    // otherwise: `arr.set` reaches the backend as a call whose aggregate
-    // argument is typed `i64` while the value is a `ptr`, and whose result is
-    // `i64` while the function returns `ptr`. LIR calls carry no types (D-30).
+    // `arr.set` is a typed consuming write, not an undeclared `i64` call.
+    // Verify the actual native artifact as well as the IR shape. This entry
+    // has an aggregate parameter, so it belongs to the C library ABI rather
+    // than the scalar process-argument `main` shim.
     assert!(
-        body.contains("@lat_Arr__set(i64 %v0"),
-        "D-30 may be fixed: check whether `lat build --target llvm` now succeeds \
-         for corpus/suite1_4/swap.lat and update corpus/suite1_4/README.md.\n{body}"
+        !body.contains("@lat_Arr__set"),
+        "typed update regressed:\n{body}"
+    );
+    let native = std::env::temp_dir().join(format!("lat-suite14-swap-{}.so", std::process::id()));
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "c-shared",
+        "-o",
+        native.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&o),
+        String::from_utf8_lossy(&o.stderr)
     );
 }

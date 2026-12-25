@@ -8,10 +8,10 @@
 
 use crate::value::{canonicalize_nan, Value};
 use crate::ARENA_ALIGN;
-use lattice_ast::core::{CmpPred, LitVal};
+use lattice_ast::core::{CmpPred, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
-use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
 use std::collections::BTreeMap;
@@ -272,6 +272,13 @@ pub struct Machine<'p> {
 
 const MAX_DEPTH: usize = 256;
 
+fn record_par_schedule(trace: &Option<Arc<Recorder>>, lanes: u32) {
+    if let Some(trace) = trace {
+        let payload = lattice_ast::hash::hash_str(&format!("par:{lanes}")).to_string();
+        trace.record(TraceRecord::new(0, RecordKind::Schedule, payload));
+    }
+}
+
 impl<'p> Machine<'p> {
     pub fn new(program: &'p LirProgram) -> Machine<'p> {
         Machine {
@@ -315,6 +322,14 @@ impl<'p> Machine<'p> {
         let f = program
             .by_name(entry)
             .ok_or_else(|| Trap::NoSuchFunction(entry.to_string()).diagnostic())?;
+        if args.len() != f.params.len() {
+            return Err(Trap::Unsupported(format!(
+                "function `{entry}` expects {} argument(s), got {}",
+                f.params.len(),
+                args.len()
+            ))
+            .diagnostic());
+        }
         self.call(f, args).map_err(|t| t.diagnostic())
     }
 
@@ -322,10 +337,17 @@ impl<'p> Machine<'p> {
         if self.depth >= MAX_DEPTH {
             return Err(Trap::CallDepth);
         }
+        if args.len() != f.params.len() {
+            return Err(Trap::Unsupported(format!(
+                "function `{}` expects {} argument(s), got {}",
+                f.name,
+                f.params.len(),
+                args.len()
+            )));
+        }
         self.depth += 1;
         let mut env: BTreeMap<LirValue, Value> = BTreeMap::new();
-        for (i, (v, _ty)) in f.params.iter().enumerate() {
-            let val = args.get(i).cloned().unwrap_or(Value::Unit);
+        for ((v, _ty), val) in f.params.iter().zip(args) {
             env.insert(*v, val);
         }
         let mut region_id = f.entry;
@@ -451,12 +473,24 @@ impl<'p> Machine<'p> {
         env: &mut BTreeMap<LirValue, Value>,
     ) -> Result<Option<Value>, Trap> {
         Ok(match ins {
-            LirInstr::Const(lit, _ty) => Some(lit_value(lit)),
+            LirInstr::Const(lit, ty) => Some(round_to_width(lit_value(lit), ty)),
             LirInstr::Copy(v) => Some(self.value(env, *v)?),
             LirInstr::Bin { op, lhs, rhs, ty } => {
                 let a = self.value(env, *lhs)?;
                 let b = self.value(env, *rhs)?;
                 Some(bin(op, ty, &a, &b)?)
+            }
+            LirInstr::Tern {
+                op,
+                lhs,
+                rhs,
+                addend,
+                ty,
+            } => {
+                let x = self.value(env, *lhs)?;
+                let y = self.value(env, *rhs)?;
+                let z = self.value(env, *addend)?;
+                Some(tern(op, ty, &x, &y, &z)?)
             }
             LirInstr::Un { op, operand, ty } => {
                 let a = self.value(env, *operand)?;
@@ -491,7 +525,7 @@ impl<'p> Machine<'p> {
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
                 let bytes = self.arena.read(p, off, size)?;
-                Some(read_scalar(bytes, ty))
+                Some(read_scalar(bytes, ty)?)
             }
             LirInstr::Store {
                 ptr,
@@ -507,7 +541,7 @@ impl<'p> Machine<'p> {
                 };
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
-                let bytes = write_scalar(&v, ty, size);
+                let bytes = write_scalar(&v, ty, size)?;
                 self.arena.write(p, off, &bytes)?;
                 None
             }
@@ -525,7 +559,12 @@ impl<'p> Machine<'p> {
                 }
                 Some(Value::Agg(vals))
             }
-            LirInstr::Field { base, index, ty } => {
+            LirInstr::Field {
+                base,
+                index,
+                ty,
+                offset,
+            } => {
                 let b = self.value(env, *base)?;
                 match b {
                     Value::Agg(vs) => vs
@@ -535,13 +574,46 @@ impl<'p> Machine<'p> {
                         .map(Some)?,
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
-                        let bytes = self.arena.read(p, *index as usize * size, size)?;
-                        Some(read_scalar(bytes, ty))
+                        let bytes = self.arena.read(p, *offset as usize, size)?;
+                        Some(read_scalar(bytes, ty)?)
                     }
                     _ => return Err(Trap::Unsupported("field of a non-aggregate".into())),
                 }
             }
-            LirInstr::Call { target, args } => {
+            LirInstr::Update {
+                ptr,
+                index,
+                value,
+                ty,
+                ..
+            } => {
+                let base = self.value(env, *ptr)?;
+                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
+                let v = self.value(env, *value)?;
+                match base {
+                    Value::Ptr(p) => {
+                        let size = ty.size().unwrap_or(1) as usize;
+                        let bytes = write_scalar(&v, ty, size)?;
+                        self.arena.write(p, i.saturating_mul(size), &bytes)?;
+                        Some(Value::Ptr(p))
+                    }
+                    Value::Agg(mut values) => {
+                        let len = values.len();
+                        let slot = values
+                            .get_mut(i)
+                            .ok_or(Trap::OutOfBounds { offset: i, len })?;
+                        *slot = v;
+                        Some(Value::Agg(values))
+                    }
+                    _ => return Err(Trap::Unsupported("update of a non-aggregate".into())),
+                }
+            }
+            LirInstr::Call {
+                target,
+                args,
+                aggregate,
+                ..
+            } => {
                 if let Some(cap) = target.strip_prefix("cap:") {
                     let granted = self.caps.iter().any(|c| c == cap);
                     if let Some(t) = &self.trace {
@@ -560,7 +632,7 @@ impl<'p> Machine<'p> {
                     return Ok(Some(Value::Unit));
                 }
                 let mut vals = Vec::with_capacity(args.len());
-                for a in args {
+                for (a, _) in args {
                     vals.push(self.value(env, *a)?);
                 }
                 let program = self.program;
@@ -568,7 +640,28 @@ impl<'p> Machine<'p> {
                     return Err(Trap::NoSuchFunction(target.clone()));
                 };
                 let out = self.call(callee, vals)?;
-                Some(out.rets.first().cloned().unwrap_or(Value::Unit))
+                let return_count = out.rets.len();
+                let value = match return_count {
+                    0 => Value::Unit,
+                    1 => out.rets.first().cloned().unwrap_or(Value::Unit),
+                    // Core calls have one SSA result even when their ABI has
+                    // several returns. Preserve that aggregate instead of
+                    // silently dropping every return after the first.
+                    _ => Value::Agg(out.rets),
+                };
+                // Erasure may reduce a flattened multi-return call to zero or
+                // one LIR result. Its Core result is still an aggregate, so
+                // field projections must see a singleton (or empty) Agg rather
+                // than a scalar or unit value.
+                if *aggregate && return_count <= 1 {
+                    Some(match value {
+                        Value::Agg(_) => value,
+                        Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
+                        other => Value::Agg(vec![other]),
+                    })
+                } else {
+                    Some(value)
+                }
             }
             LirInstr::Zeroize(v) => {
                 let p = self.value(env, *v)?;
@@ -576,6 +669,18 @@ impl<'p> Machine<'p> {
                     self.arena.zeroize(p)?;
                 }
                 None
+            }
+            LirInstr::Reduce {
+                op,
+                args,
+                order,
+                ty,
+            } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.value(env, *a)?);
+                }
+                Some(reduce_op(op, ty, &vals, *order)?)
             }
             LirInstr::Runtime { primitive, args } => {
                 let mut vals = Vec::with_capacity(args.len());
@@ -595,9 +700,25 @@ impl<'p> Machine<'p> {
                 None
             }
             LirInstr::ParJoin { lanes } => {
-                // Lanes already ran in the executor; the join is a barrier.
-                let _ = lanes;
+                // Void joins are scheduling markers too.
+                record_par_schedule(&self.trace, *lanes);
                 None
+            }
+            LirInstr::ValuedParJoin { lanes, args, .. } => {
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(self.value(env, *a)?);
+                }
+                record_par_schedule(&self.trace, *lanes);
+                if *lanes == 1 {
+                    if vals.is_empty() {
+                        Some(Value::Unit)
+                    } else {
+                        vals.first().cloned()
+                    }
+                } else {
+                    Some(Value::Agg(vals))
+                }
             }
         })
     }
@@ -685,8 +806,94 @@ pub(crate) fn un_op(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
     un(op, ty, a).map(|v| round_to_width(v, ty))
 }
 
+pub(crate) fn tern_op(
+    op: &str,
+    ty: &LirTy,
+    a: &Value,
+    b: &Value,
+    c: &Value,
+) -> Result<Value, Trap> {
+    tern(op, ty, a, b, c)
+}
+
 pub(crate) fn cast_op(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
     cast(from, to, v)
+}
+
+/// Evaluate every binary step of an ordered reduction. This is shared by the
+/// VM's structured `Reduce` instruction and the conformance reference; the
+/// LLVM emitter uses the same `reduction_plan` from `lattice-lir`.
+pub(crate) fn reduce_trace(
+    op: &str,
+    ty: &LirTy,
+    values: &[Value],
+    order: ReduceOrder,
+) -> Result<Vec<Value>, Trap> {
+    if values.is_empty() {
+        return Err(Trap::Runtime("empty reduction".into()));
+    }
+    let value_has_type = |value: &Value| match ty {
+        LirTy::Float { .. } => matches!(value, Value::Float(_)),
+        LirTy::Int { .. } => matches!(value, Value::Int(_)),
+        _ => false,
+    };
+    if !matches!(ty, LirTy::Float { .. } | LirTy::Int { .. }) {
+        return Err(Trap::Unsupported(
+            "reduction requires a numeric scalar operand type".into(),
+        ));
+    }
+    if values.iter().any(|value| !value_has_type(value)) {
+        return Err(Trap::Unsupported(
+            "reduction operands do not match its declared type".into(),
+        ));
+    }
+    let steps = reduction_plan(values.len(), order)
+        .ok_or_else(|| Trap::Runtime("empty reduction".into()))?;
+    let mut extended = values.to_vec();
+    let mut trace = Vec::with_capacity(steps.len());
+    for step in steps {
+        // `reduction_plan` numbers intermediate results consecutively after
+        // the inputs, so pushing in plan order makes every index valid.
+        debug_assert_eq!(step.result, extended.len());
+        let lhs = extended
+            .get(step.lhs)
+            .cloned()
+            .ok_or(Trap::UnboundValue(step.lhs as u32))?;
+        let rhs = extended
+            .get(step.rhs)
+            .cloned()
+            .ok_or(Trap::UnboundValue(step.rhs as u32))?;
+        let result = bin_op(op, ty, &lhs, &rhs)?;
+        if !value_has_type(&result) {
+            return Err(Trap::Unsupported(format!(
+                "reduction operation `{op}` does not produce the declared operand type"
+            )));
+        }
+        extended.push(result.clone());
+        trace.push(result);
+    }
+    Ok(trace)
+}
+
+/// Evaluate a structured reduction, including the one-input identity case.
+pub(crate) fn reduce_op(
+    op: &str,
+    ty: &LirTy,
+    values: &[Value],
+    order: ReduceOrder,
+) -> Result<Value, Trap> {
+    if values.len() == 1 {
+        // Validate the type even when there is no binary step.
+        reduce_trace(op, ty, values, order)?;
+        return values
+            .first()
+            .cloned()
+            .ok_or_else(|| Trap::Runtime("empty reduction".into()));
+    }
+    reduce_trace(op, ty, values, order)?
+        .last()
+        .cloned()
+        .ok_or_else(|| Trap::Runtime("empty reduction".into()))
 }
 
 fn round_to_width(v: Value, ty: &LirTy) -> Value {
@@ -772,10 +979,45 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
         if y == 0 {
             return Err(Trap::DivisionByZero);
         }
+        // `i128::MIN / -1` (and the same edge at a narrower signed width)
+        // is not a wrapping operation. Rust's `/` panics for the i128 edge;
+        // report the same checked-arithmetic trap used for the other widths.
+        if let LirTy::Int { bits, signed: true } = ty {
+            let min = if *bits == 128 {
+                i128::MIN
+            } else {
+                -(1i128 << (bits - 1))
+            };
+            if x == min && y == -1 {
+                let value = if *bits == 128 {
+                    i128::MAX // the positive quotient is not representable in i128
+                } else {
+                    1i128 << (bits - 1)
+                };
+                return Err(Trap::Overflow {
+                    value,
+                    bits: *bits as u32,
+                    signed: true,
+                });
+            }
+        }
         x / y
     } else if op == "mod" {
         if y == 0 {
             return Err(Trap::DivisionByZero);
+        }
+        // The remainder is zero at MIN % -1. Besides being the mathematical
+        // result, this avoids Rust's i128 remainder panic and agrees with the
+        // safe-denominator LLVM lowering.
+        if let LirTy::Int { bits, signed: true } = ty {
+            let min = if *bits == 128 {
+                i128::MIN
+            } else {
+                -(1i128 << (bits - 1))
+            };
+            if x == min && y == -1 {
+                return Ok(Value::Int(0));
+            }
         }
         x % y
     } else if op == "min" {
@@ -783,11 +1025,17 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
     } else if op == "max" {
         x.max(y)
     } else if op == "mid" {
-        if x <= y {
-            x
-        } else {
-            y
-        }
+        // The midpoint is `(a & b) + ((a ^ b) >> 1)`, not `min(a, b)`.
+        // Arithmetic shift for signed values gives the specified floor; a
+        // logical shift for unsigned values avoids sign extension. The final
+        // wrap is the operation's width, just like the other arithmetic ops.
+        let and = x & y;
+        let xor = x ^ y;
+        let shifted = match ty {
+            LirTy::Int { signed: true, .. } => xor >> 1,
+            _ => ((xor as u128) >> 1) as i128,
+        };
+        return Ok(Value::Int(wrap_to(and.wrapping_add(shifted), ty)));
     } else {
         return Err(Trap::Unsupported(op.to_string()));
     };
@@ -822,10 +1070,6 @@ fn fbin(op: &str, x: f64, y: f64) -> Result<Value, Trap> {
         // NaN-propagating, with -0 below +0 (IEEE 754-2019 minimum/maximum).
         "fmin" => fmin_ieee(x, y),
         "fmax" => fmax_ieee(x, y),
-        "ffloor" => x.floor(),
-        "fceil" => x.ceil(),
-        "ftrunc" => x.trunc(),
-        "ffma" => x.mul_add(y, 0.0),
         other if other.starts_with("fcmp:") => {
             let r = match &other[5..] {
                 "Eq" => x == y,
@@ -887,6 +1131,9 @@ fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
         "fneg" => Ok(Value::float(-a.as_float().unwrap_or(0.0))),
         "fabs" => Ok(Value::float(a.as_float().unwrap_or(0.0).abs())),
         "fsqrt" => Ok(Value::float(a.as_float().unwrap_or(0.0).sqrt())),
+        "ffloor" => Ok(Value::float(a.as_float().unwrap_or(0.0).floor())),
+        "fceil" => Ok(Value::float(a.as_float().unwrap_or(0.0).ceil())),
+        "ftrunc" => Ok(Value::float(a.as_float().unwrap_or(0.0).trunc())),
         "isnan" => Ok(Value::Bool(a.as_float().unwrap_or(0.0).is_nan())),
         "isfinite" => Ok(Value::Bool(a.as_float().unwrap_or(0.0).is_finite())),
         o if o.starts_with("cnt:") => {
@@ -901,6 +1148,27 @@ fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
         }
         other => Err(Trap::Unsupported(other.to_string())),
     }
+}
+
+fn tern(op: &str, ty: &LirTy, a: &Value, b: &Value, c: &Value) -> Result<Value, Trap> {
+    if op != "ffma" {
+        return Err(Trap::Unsupported(op.to_string()));
+    }
+    let (Some(x), Some(y), Some(z)) = (a.as_float(), b.as_float(), c.as_float()) else {
+        return Err(Trap::Unsupported(
+            "ffma expects three float operands".into(),
+        ));
+    };
+    let value = match ty {
+        LirTy::Float { bits: 32 } => {
+            // Fuse at the operation's own width. Doing this in f64 and rounding
+            // afterwards can double-round the result.
+            Value::float((x as f32).mul_add(y as f32, z as f32) as f64)
+        }
+        LirTy::Float { bits: 64 } => Value::float(x.mul_add(y, z)),
+        _ => return Err(Trap::Unsupported("ffma expects f32 or f64".into())),
+    };
+    Ok(round_to_width(value, ty))
 }
 
 fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
@@ -961,48 +1229,120 @@ fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
     }
 }
 
-fn read_scalar(bytes: &[u8], ty: &LirTy) -> Value {
+fn scalar_array<const N: usize>(bytes: &[u8], ty: &LirTy) -> Result<[u8; N], Trap> {
+    bytes
+        .get(..N)
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| Trap::Unsupported(format!("short memory read for {ty:?}")))
+}
+
+fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {
     match ty {
-        LirTy::Bool => Value::Bool(bytes.first().map(|b| *b != 0).unwrap_or(false)),
+        LirTy::Bool => {
+            let byte = *bytes
+                .first()
+                .ok_or_else(|| Trap::Unsupported("empty boolean memory read".into()))?;
+            Ok(Value::Bool(byte != 0))
+        }
         LirTy::Float { bits: 64 } => {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&bytes[..8]);
-            Value::Float(canonicalize_nan(u64::from_le_bytes(b)))
+            let b = scalar_array::<8>(bytes, ty)?;
+            Ok(Value::Float(canonicalize_nan(u64::from_le_bytes(b))))
+        }
+        LirTy::Float { bits: 32 } => {
+            let b = scalar_array::<4>(bytes, ty)?;
+            // Value::Float stores an f64 bit pattern. Convert through the
+            // actual f32 value rather than returning a zero integer or
+            // mistaking the four f32 bytes for an f64 value.
+            Ok(Value::float(f32::from_le_bytes(b) as f64))
         }
         LirTy::Int { bits, signed } => {
-            let n = (*bits as usize / 8).min(16).min(bytes.len());
+            let n = (*bits as usize / 8).min(16);
+            if n == 0 || bytes.len() < n {
+                return Err(Trap::Unsupported(format!("short memory read for {ty:?}")));
+            }
             let mut v: i128 = 0;
             for (i, byte) in bytes[..n].iter().enumerate() {
                 v |= (*byte as i128) << (8 * i);
             }
-            if *signed && n > 0 && n < 16 {
+            if *signed && n < 16 {
                 let sign = 1i128 << (8 * n - 1);
                 if v & sign != 0 {
                     v -= 1i128 << (8 * n);
                 }
             }
-            Value::Int(v)
+            Ok(Value::Int(v))
         }
-        _ => Value::Int(0),
+        _ => Err(Trap::Unsupported(format!("memory read of {ty:?}"))),
     }
 }
 
-fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Vec<u8> {
+fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
     let mut out = vec![0u8; size];
     match ty {
-        LirTy::Float { .. } => {
-            let bits = v.as_float().unwrap_or(0.0).to_bits();
-            let n = size.min(8);
-            out[..n].copy_from_slice(&bits.to_le_bytes()[..n]);
+        LirTy::Unit => {}
+        LirTy::Bool => {
+            let value = match v {
+                Value::Bool(b) => *b,
+                Value::Int(i) if *i == 0 || *i == 1 => *i == 1,
+                _ => {
+                    return Err(Trap::Unsupported(
+                        "boolean store requires a boolean value".into(),
+                    ))
+                }
+            };
+            if size == 0 {
+                return Err(Trap::Unsupported("zero-sized boolean store".into()));
+            }
+            out[0] = value as u8;
         }
-        _ => {
-            let i = v.as_int().unwrap_or(0);
-            for (k, b) in out.iter_mut().enumerate().take(size.min(16)) {
+        LirTy::Float { bits: 32 } => {
+            if size < 4 {
+                return Err(Trap::Unsupported("short f32 memory store".into()));
+            }
+            let f = v
+                .as_float()
+                .ok_or_else(|| Trap::Unsupported("f32 store requires a float".into()))?
+                as f32;
+            // Store the f32 representation, not the low bytes of the f64
+            // representation held by Value::Float.
+            out[..4].copy_from_slice(&f.to_bits().to_le_bytes());
+        }
+        LirTy::Float { bits: 64 } => {
+            if size < 8 {
+                return Err(Trap::Unsupported("short f64 memory store".into()));
+            }
+            let f = v
+                .as_float()
+                .ok_or_else(|| Trap::Unsupported("f64 store requires a float".into()))?;
+            out[..8].copy_from_slice(&f.to_bits().to_le_bytes());
+        }
+        LirTy::Float { .. } => return Err(Trap::Unsupported(format!("memory store of {ty:?}"))),
+        LirTy::Int { bits, .. } => {
+            let i = v
+                .as_int()
+                .ok_or_else(|| Trap::Unsupported("integer store requires an integer".into()))?;
+            let n = (*bits as usize / 8).min(16);
+            if n == 0 || size < n {
+                return Err(Trap::Unsupported(format!(
+                    "short integer memory store for {ty:?}"
+                )));
+            }
+            for (k, b) in out.iter_mut().enumerate().take(n) {
                 *b = ((i >> (8 * k)) & 0xff) as u8;
             }
         }
+        LirTy::Ptr { .. } => {
+            let Value::Ptr(p) = v else {
+                return Err(Trap::Unsupported("pointer store requires a pointer".into()));
+            };
+            if size < 4 {
+                return Err(Trap::Unsupported("short pointer memory store".into()));
+            }
+            out[..4].copy_from_slice(&p.to_le_bytes());
+        }
+        _ => return Err(Trap::Unsupported(format!("memory store of {ty:?}"))),
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1059,6 +1399,70 @@ mod tests {
         let mut m = Machine::new(&prog);
         let out = m.run("main", vec![Value::Int(40)]).expect("run");
         assert_eq!(out.rets, vec![Value::Int(42)]);
+    }
+
+    #[test]
+    fn structured_reduction_preserves_seq_and_tree_order() {
+        for (order, expected) in [(ReduceOrder::Seq, 4.0), (ReduceOrder::Tree, 6.0)] {
+            let float = LirTy::Float { bits: 64 };
+            let program = LirProgram {
+                functions: vec![LirFn {
+                    name: "main".into(),
+                    core_hash: Hash::zero(),
+                    hash: Hash::zero(),
+                    params: (0..4).map(|value| (value, float.clone())).collect(),
+                    rets: vec![float.clone()],
+                    entry: 0,
+                    regions: vec![LirRegion {
+                        id: 0,
+                        label: "entry".into(),
+                        params: Vec::new(),
+                        instrs: vec![LirInstr::Reduce {
+                            op: "fsub".into(),
+                            args: vec![0, 1, 2, 3],
+                            order,
+                            ty: float.clone(),
+                        }],
+                        results: vec![Some(4)],
+                        term: LirTerm::Ret(vec![4]),
+                    }],
+                    is_poll: false,
+                    state_slots: Vec::new(),
+                    calls: Vec::new(),
+                }],
+                exports: Default::default(),
+            };
+            let values = [10.0, 3.0, 2.0, 1.0]
+                .into_iter()
+                .map(Value::float)
+                .collect();
+            let out = Machine::new(&program)
+                .run("main", values)
+                .expect("structured reduction");
+            assert_eq!(out.rets[0].as_float(), Some(expected), "{order:?}");
+        }
+
+        assert!(reduce_op(
+            "add",
+            &LirTy::Bool,
+            &[Value::Bool(true), Value::Bool(false)],
+            ReduceOrder::Seq,
+        )
+        .is_err());
+        assert!(reduce_op(
+            "add",
+            &ty(),
+            &[Value::float(1.0), Value::float(2.0)],
+            ReduceOrder::Seq,
+        )
+        .is_err());
+        assert!(reduce_op(
+            "cmp:Eq",
+            &ty(),
+            &[Value::Int(1), Value::Int(1)],
+            ReduceOrder::Seq,
+        )
+        .is_err());
     }
 
     #[test]
@@ -1206,7 +1610,9 @@ mod tests {
         let mut main = fn_with(
             vec![LirInstr::Call {
                 target: "add1".into(),
-                args: vec![0],
+                args: vec![(0, ty())],
+                rets: vec![ty()],
+                aggregate: false,
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
@@ -1251,6 +1657,8 @@ mod tests {
             vec![LirInstr::Call {
                 target: "cap:sql".into(),
                 args: vec![],
+                rets: vec![LirTy::Unit],
+                aggregate: false,
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![]),
@@ -1288,11 +1696,37 @@ mod tests {
     }
 
     #[test]
+    fn midpoint_and_signed_division_edges_match_their_contracts() {
+        let signed = LirTy::int(8, true);
+        let midpoint =
+            bin("mid", &signed, &Value::Int(-5), &Value::Int(3)).expect("signed midpoint");
+        assert_eq!(midpoint.as_int(), Some(-1));
+        let unsigned = LirTy::int(8, false);
+        let midpoint =
+            bin("mid", &unsigned, &Value::Int(3), &Value::Int(7)).expect("unsigned midpoint");
+        assert_eq!(midpoint.as_int(), Some(5));
+
+        let overflow = bin("div", &signed, &Value::Int(-128), &Value::Int(-1))
+            .expect_err("MIN / -1 must trap, not wrap or panic");
+        assert!(matches!(overflow, Trap::Overflow { .. }), "{overflow:?}");
+        let remainder = bin(
+            "mod",
+            &LirTy::int(128, true),
+            &Value::Int(i128::MIN),
+            &Value::Int(-1),
+        )
+        .expect("MIN % -1 is zero");
+        assert_eq!(remainder.as_int(), Some(0));
+    }
+
+    #[test]
     fn capability_checks_are_recorded_in_order() {
         let prog = fn_with(
             vec![LirInstr::Call {
                 target: "cap:sql".into(),
                 args: vec![],
+                rets: vec![LirTy::Unit],
+                aggregate: false,
             }],
             vec![Some(1)],
             LirTerm::Ret(vec![]),
@@ -1312,6 +1746,54 @@ mod tests {
         let mut m = Machine::new(&prog).with_trace(rec.clone());
         assert!(m.run("main", vec![Value::Int(0)]).is_err());
         assert_eq!(rec.records()[0].ret, 1);
+    }
+
+    #[test]
+    fn valued_par_join_records_schedule_and_preserves_lane_order() {
+        let aggregate = LirTy::Struct {
+            name: "tuple".into(),
+            size: 16,
+            align: 8,
+        };
+        let mut prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(20), ty()),
+                LirInstr::Const(LitVal::Int(22), ty()),
+                LirInstr::ValuedParJoin {
+                    lanes: 2,
+                    args: vec![1, 2],
+                    ty: Some(aggregate.clone()),
+                    fields: vec![
+                        lattice_lir::lir::LirField {
+                            offset: 0,
+                            ty: ty(),
+                        },
+                        lattice_lir::lir::LirField {
+                            offset: 8,
+                            ty: ty(),
+                        },
+                    ],
+                },
+            ],
+            vec![Some(1), Some(2), Some(3)],
+            LirTerm::Ret(vec![3]),
+        );
+        prog.functions[0].rets = vec![aggregate];
+        let rec = Arc::new(Recorder::new(7));
+        let mut machine = Machine::new(&prog).with_trace(rec.clone());
+        let out = machine.run("main", vec![Value::Int(0)]).expect("join");
+        assert_eq!(
+            out.rets,
+            vec![Value::Agg(vec![Value::Int(20), Value::Int(22)])]
+        );
+        let records = rec.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].kind, RecordKind::Schedule);
+        assert_eq!((records[0].seq, records[0].worker), (1, 0));
+        assert_eq!(
+            records[0].payload_hash,
+            lattice_ast::hash::hash_str("par:2").to_string()
+        );
     }
 
     #[test]
@@ -1403,5 +1885,59 @@ mod tests {
             ),
             "{err:?}"
         );
+    }
+
+    #[test]
+    fn entry_arity_is_checked_by_the_vm_too() {
+        let prog = fn_with(
+            vec![LirInstr::Copy(0)],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        let mut m = Machine::new(&prog);
+        assert!(m.run("main", Vec::new()).is_err());
+        assert!(m.run("main", vec![Value::Int(1), Value::Int(2)]).is_err());
+        assert!(m.run("main", vec![Value::Int(1)]).is_ok());
+    }
+
+    #[test]
+    fn f32_memory_uses_f32_bytes_and_reads_f32_values() {
+        let f32ty = LirTy::Float { bits: 32 };
+        let i32ty = LirTy::int(32, false);
+        let mut prog = fn_with(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        {
+            let f = &mut prog.functions[0];
+            f.params.clear();
+            f.rets = vec![i32ty.clone()];
+            f.regions[0].params.clear();
+            f.regions[0].instrs = vec![
+                LirInstr::Alloca {
+                    ty: f32ty.clone(),
+                    align: 64,
+                },
+                LirInstr::Const(LitVal::Float(1.0), f32ty.clone()),
+                LirInstr::Const(LitVal::Int(0), LirTy::int(64, true)),
+                LirInstr::Store {
+                    ptr: 0,
+                    index: 2,
+                    value: 1,
+                    ty: f32ty.clone(),
+                },
+                LirInstr::Load {
+                    ptr: 0,
+                    index: 2,
+                    ty: i32ty.clone(),
+                },
+            ];
+            f.regions[0].results = vec![Some(0), Some(1), Some(2), None, Some(3)];
+            f.regions[0].term = LirTerm::Ret(vec![3]);
+        }
+        let mut m = Machine::new(&prog);
+        let out = m.run("main", Vec::new()).expect("memory round trip");
+        assert_eq!(out.rets, vec![Value::Int(0x3f80_0000)]);
+
+        let bytes = 0x3f80_0000u32.to_le_bytes();
+        let value = read_scalar(&bytes, &f32ty).expect("f32 read");
+        assert_eq!(value.as_float(), Some(1.0));
     }
 }

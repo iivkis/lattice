@@ -7,7 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+mod acceptance;
 mod args;
+mod lsp;
 mod mcp;
 mod pipeline;
 mod pkg;
@@ -16,8 +18,9 @@ mod settings;
 use args::{usage_error, Args};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_expand::gates::CrateShape;
-use lattice_lir::erase::{erase_program, EraseOptions};
-use lattice_llvm::driver::{build, BuildTarget};
+use lattice_lir::erase::{erase_program, validate_program, EraseOptions, EraseReport};
+use lattice_lir::lir::{LirFn, LirProgram, LirTy};
+use lattice_llvm::driver::{build, Artifacts, BuildTarget};
 use lattice_llvm::emit::EmitOptions;
 use lattice_llvm::toolchain::Toolchain;
 use lattice_runtime::replay::Replay;
@@ -90,10 +93,7 @@ fn run(argv: &[String]) -> i32 {
         "mod" => pkg::cmd::run_mod(&args),
         "replay" => cmd_replay(&args),
         "conformance" => cmd_conformance(&args),
-        "lsp" => Err(format!(
-            "lat {}: not implemented in this build (SPEC v3.0.6 §15.2 pending); exit 3",
-            args.command
-        )),
+        "lsp" => cmd_lsp(),
         other => Err(usage_error(&format!("unknown command `{other}`"))),
     };
     match result {
@@ -393,15 +393,31 @@ fn build_with(
     out: &str,
     args: &Args,
 ) -> Result<i32, String> {
-    let (lir, _erase) = erase_program(&a.core, &erase_options(a));
+    let (lir, _erase) = match erase_checked(a) {
+        Ok(value) => value,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
+    };
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
         strict_fp: args.value("fp-mode") != Some("fast"),
-        emit_main: matches!(target, BuildTarget::Exe | BuildTarget::FreestandingObj),
+        emit_main: target == BuildTarget::Exe,
     };
     let toolchain = Toolchain::detect();
     match build(&lir, &emit, target, &toolchain, out) {
         Ok(artifacts) => {
+            if let Some(header) = args.value("emit-header") {
+                if let Err(e) = std::fs::write(header, Artifacts::header(&lir)) {
+                    let d = tool_diagnostic(
+                        ErrorCode::Backend,
+                        "HEADER",
+                        format!("cannot write `{header}`: {e}"),
+                    );
+                    return Ok(report_one(&a.path, &a.src, &d, false));
+                }
+                if !args.flag("quiet") {
+                    println!("wrote {header}");
+                }
+            }
             if !args.flag("quiet") {
                 match &artifacts.output {
                     Some(p) => println!("wrote {p}"),
@@ -418,6 +434,7 @@ fn build_with(
 // run / test
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 fn value_of(text: &str) -> Result<lattice_vm::value::Value, String> {
     use lattice_vm::value::Value;
     match text {
@@ -443,15 +460,68 @@ fn value_of(text: &str) -> Result<lattice_vm::value::Value, String> {
 /// the conversion belongs here. Passing an integer where the program expects a
 /// float made every float operation on it fail with `unsupported LIR op fMul`,
 /// which is a property of the reader, not of the program.
-fn value_for(ty: &lattice_lir::lir::LirTy, text: &str) -> Result<lattice_vm::value::Value, String> {
-    use lattice_lir::lir::LirTy;
+fn int_in_range(i: i128, bits: u8, signed: bool) -> bool {
+    match (bits, signed) {
+        (128, true) => true,
+        (128, false) => i >= 0,
+        (bits, true) if matches!(bits, 8 | 16 | 32 | 64) => {
+            let min = -(1i128 << (bits - 1));
+            let max = (1i128 << (bits - 1)) - 1;
+            i >= min && i <= max
+        }
+        (bits, false) if matches!(bits, 8 | 16 | 32 | 64) => i >= 0 && i < (1i128 << bits),
+        _ => false,
+    }
+}
+
+/// Convert an integral floating-point spelling without allowing the `as`
+/// conversion to saturate an out-of-range value into a plausible integer.
+fn float_to_integer(f: f64, bits: u8, signed: bool) -> Option<i128> {
+    if !f.is_finite() || f.fract() != 0.0 || !matches!(bits, 8 | 16 | 32 | 64 | 128) {
+        return None;
+    }
+    // For signed values the upper bound is exclusive; for unsigned values it
+    // is 2^bits. The VM stores integers in i128, so unsigned 128-bit input is
+    // accepted only through the representable i128::MAX boundary.
+    let exponent = if bits == 128 && !signed {
+        127
+    } else if signed {
+        bits - 1
+    } else {
+        bits
+    } as i32;
+    let upper = 2f64.powi(exponent);
+    let lower = if signed { -upper } else { 0.0 };
+    if f < lower || f >= upper {
+        return None;
+    }
+    let i = f as i128;
+    int_in_range(i, bits, signed).then_some(i)
+}
+
+fn value_for(ty: &LirTy, text: &str) -> Result<lattice_vm::value::Value, String> {
     use lattice_vm::value::Value;
     match ty {
         LirTy::Float { bits } => {
             let f = text
                 .parse::<f64>()
                 .map_err(|_| format!("cannot read `{text}` as `f{bits}`"))?;
-            Ok(Value::float(f))
+            let rounded = match bits {
+                32 => {
+                    let narrowed = f as f32;
+                    if f.is_finite() && narrowed.is_infinite() {
+                        return Err(format!("`{text}` is outside the range of `f32`"));
+                    }
+                    narrowed as f64
+                }
+                64 => f,
+                _ => {
+                    return Err(format!(
+                        "cannot read `{text}` as unsupported float `f{bits}`"
+                    ))
+                }
+            };
+            Ok(Value::float(rounded))
         }
         LirTy::Bool => match text {
             "true" | "1" => Ok(Value::Bool(true)),
@@ -459,15 +529,82 @@ fn value_for(ty: &lattice_lir::lir::LirTy, text: &str) -> Result<lattice_vm::val
             _ => Err(format!("cannot read `{text}` as `bool`")),
         },
         LirTy::Unit => Ok(Value::Unit),
-        LirTy::Int { .. } => match text.parse::<i128>() {
-            Ok(i) => Ok(Value::Int(i)),
-            // `--arg 3.0` for an integer parameter: accept it when it is integral.
-            Err(_) => match text.parse::<f64>() {
-                Ok(f) if f.fract() == 0.0 && f.is_finite() => Ok(Value::Int(f as i128)),
-                _ => Err(format!("cannot read `{text}` as an integer")),
-            },
-        },
-        _ => value_of(text),
+        LirTy::Int { bits, signed } => {
+            let type_name = ty.c_name();
+            let invalid =
+                || format!("cannot read `{text}` as `{type_name}`: integer is out of range");
+            if let Ok(i) = text.parse::<i128>() {
+                if int_in_range(i, *bits, *signed) {
+                    return Ok(Value::Int(i));
+                }
+                return Err(invalid());
+            }
+            if !signed {
+                if let Ok(u) = text.parse::<u128>() {
+                    if u <= i128::MAX as u128 && int_in_range(u as i128, *bits, *signed) {
+                        return Ok(Value::Int(u as i128));
+                    }
+                    return Err(invalid());
+                }
+            }
+            // `--arg 3.0` for an integer parameter remains accepted when it is
+            // integral, but range checking happens before the cast.
+            let f = text.parse::<f64>().map_err(|_| invalid())?;
+            let i = float_to_integer(f, *bits, *signed).ok_or_else(invalid)?;
+            Ok(Value::Int(i))
+        }
+        _ => Err(format!(
+            "cannot read `{text}` as unsupported entry type `{}`",
+            ty.c_name()
+        )),
+    }
+}
+
+fn entry_function<'a>(lir: &'a LirProgram, entry: &str) -> Result<&'a LirFn, String> {
+    lir.functions
+        .iter()
+        .find(|f| f.name == entry)
+        .ok_or_else(|| usage_error(&format!("unknown entry `{entry}`")))
+}
+
+/// Parse process-style entry arguments according to the erased entry signature.
+/// `run` and `replay` must not disagree about integer widths, floats, booleans,
+/// or arity: both invoke the same VM entry point.
+fn entry_arguments(
+    function: &LirFn,
+    entry: &str,
+    raw_args: &[String],
+) -> Result<Vec<lattice_vm::value::Value>, String> {
+    if raw_args.len() != function.params.len() {
+        return Err(usage_error(&format!(
+            "entry `{entry}` expects {} argument(s), but {} were supplied",
+            function.params.len(),
+            raw_args.len()
+        )));
+    }
+    function
+        .params
+        .iter()
+        .zip(raw_args)
+        .map(|((_, ty), raw)| value_for(ty, raw).map_err(|e| usage_error(&e)))
+        .collect()
+}
+
+fn suite_selection(value: Option<&str>) -> Result<Option<usize>, String> {
+    match value {
+        None | Some("all") => Ok(None),
+        Some(text) => {
+            let suite = text.parse::<usize>().map_err(|_| {
+                usage_error("`test --suite` expects `all` or an integer from 1 to 33")
+            })?;
+            if (1..=33).contains(&suite) {
+                Ok(Some(suite))
+            } else {
+                Err(usage_error(
+                    "`test --suite` expects `all` or an integer from 1 to 33",
+                ))
+            }
+        }
     }
 }
 
@@ -480,21 +617,12 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Some(e) => e.to_string(),
         None => default_entry(&a)?,
     };
-    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
-    let params: Vec<lattice_lir::lir::LirTy> = lir
-        .functions
-        .iter()
-        .find(|f| f.name == entry)
-        .map(|f| f.params.iter().map(|(_, t)| t.clone()).collect())
-        .unwrap_or_default();
-    let mut vals = Vec::new();
-    for (i, raw) in args.values("arg").iter().enumerate() {
-        let v = match params.get(i) {
-            Some(ty) => value_for(ty, raw),
-            None => value_of(raw),
-        };
-        vals.push(v.map_err(|e| usage_error(&e))?);
-    }
+    let (lir, _erase) = match erase_checked(&a) {
+        Ok(value) => value,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+    };
+    let function = entry_function(&lir, &entry)?;
+    let vals = entry_arguments(function, &entry, &args.values("arg"))?;
     // §4.4: the runtime grant ⊆ manifest `[capabilities] allowed` (E8002), and
     // §1.2/§12.6: `deterministic` selects the single-thread schedule. Both come
     // from `settings::resolve_run`, which is unit-tested directly.
@@ -545,21 +673,75 @@ fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
 /// Erasure options for an analysed program: the enum names of its type table,
 /// so enum values keep a layout when they cross a region boundary (§11.1).
 fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
-    let mut layout = lattice_lir::LayoutEnv::default();
+    let layout = a
+        .expansion
+        .as_ref()
+        .map(pipeline::layout_env)
+        .unwrap_or_default();
+    let mut opts = EraseOptions::new(layout);
     if let Some(x) = &a.expansion {
-        for name in x.types.enums.keys() {
-            layout.add_aggregate(name.clone());
-        }
-        for (name, s) in &x.types.structs {
-            if s.repr_c {
-                let fields = s.fields.iter().map(|(_, t)| t.clone()).collect();
-                layout.add_struct(name.clone(), lattice_lir::Repr::C, fields);
-            } else {
-                layout.add_aggregate(name.clone());
+        collect_exports(&x.items, &mut Vec::new(), &a.core, &mut opts);
+    }
+    opts
+}
+
+/// Collect the source-level export declarations and attach them to the fully
+/// qualified Core names produced by lowering. Keeping this here, rather than
+/// in erasure itself, means `EraseOptions` remains useful to library clients
+/// that construct a Core program directly.
+fn collect_exports(
+    items: &[lattice_ast::surface::Item],
+    module: &mut Vec<String>,
+    core: &lattice_ast::core::CoreProgram,
+    opts: &mut EraseOptions,
+) {
+    use lattice_ast::surface::{AttrArg, AttrValue, ItemKind};
+    for item in items {
+        match &item.kind {
+            ItemKind::Mod(m) => {
+                if let Some(inner) = &m.items {
+                    module.push(m.name.name.clone());
+                    collect_exports(inner, module, core, opts);
+                    module.pop();
+                }
             }
+            ItemKind::Fn(decl) => {
+                let Some(attr) = item.attrs.iter().find(|a| a.name() == "export") else {
+                    continue;
+                };
+                let symbol = match attr {
+                    lattice_ast::surface::Attr::Plain { args, .. } => {
+                        args.iter().find_map(|arg| match arg {
+                            AttrArg::Lit(AttrValue::Str(s))
+                            | AttrArg::NameValue(_, AttrValue::Str(s)) => Some(s.clone()),
+                            _ => None,
+                        })
+                    }
+                    _ => None,
+                };
+                let qualified = if module.is_empty() {
+                    decl.name.name.clone()
+                } else {
+                    format!("{}::{}", module.join("::"), decl.name.name)
+                };
+                let Some(function) = core.functions.iter().find(|f| f.name == qualified) else {
+                    continue;
+                };
+                opts.exports.insert(function.name.clone());
+                if let Some(symbol) = symbol {
+                    opts.export_symbols.insert(function.name.clone(), symbol);
+                }
+            }
+            _ => {}
         }
     }
-    EraseOptions::new(layout)
+}
+
+/// Erase and reject an inconsistent LIR before it reaches an executor/backend.
+fn erase_checked(a: &pipeline::Analyzed) -> Result<(LirProgram, EraseReport), Diagnostic> {
+    let (lir, report) = erase_program(&a.core, &erase_options(a));
+    validate_program(&lir)?;
+    Ok((lir, report))
 }
 
 fn value_text(v: &lattice_vm::value::Value) -> String {
@@ -579,34 +761,168 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
     }
 }
 
+/// The failure shape used by `test --json` (§15.2). Keep the span identical
+/// to `check --json`, but do not add unrelated diagnostic fields to this
+/// smaller suite-result schema.
+fn test_failure_json(d: &Diagnostic, path: &str, src: &str) -> Json {
+    let (line, col) = lattice_tool::json::line_col(src, d.span.start);
+    let (end_line, end_col) = lattice_tool::json::line_col(src, d.span.end);
+    json_object(vec![
+        ("code", Json::Str(d.code.code().to_string())),
+        (
+            "span",
+            json_object(vec![
+                ("file", Json::Str(path.to_string())),
+                ("line", Json::Int(line as i64)),
+                ("col", Json::Int(col as i64)),
+                ("end_line", Json::Int(end_line as i64)),
+                ("end_col", Json::Int(end_col as i64)),
+            ]),
+        ),
+        ("message", Json::Str(d.message.clone())),
+    ])
+}
+
+fn test_suite_json(suite: &str, passed: usize, failed: usize, failures: Vec<Json>) -> Json {
+    json_object(vec![
+        ("suite", Json::Str(suite.to_string())),
+        ("passed", Json::Int(passed as i64)),
+        ("failed", Json::Int(failed as i64)),
+        ("failures", json_array(failures)),
+    ])
+}
+
 fn cmd_test(args: &Args) -> Result<i32, String> {
+    let suite = args.value("suite").unwrap_or("all");
+    let suite_index = suite_selection(args.value("suite"))?;
+    if args.positional.is_empty() {
+        let numbers = match suite_index {
+            Some(number) => vec![number],
+            None => (1..=33).collect(),
+        };
+        return cmd_test_acceptance(suite, &numbers, args.flag("json"));
+    }
+    cmd_test_source(args, suite, suite_index)
+}
+
+fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32, String> {
+    let results = acceptance::run(numbers).map_err(|error| usage_error(&error))?;
+    let passed = results.iter().filter(|result| result.passed).count();
+    let failed = results.len() - passed;
+    let mut failures = Vec::new();
+    for result in &results {
+        if result.passed {
+            if !json {
+                println!("ok      suite {:02}  {}", result.number, result.area);
+            }
+            continue;
+        }
+        let message = format!(
+            "semantic suite {} ({}) failed\n{}",
+            result.number, result.area, result.output
+        );
+        let diagnostic = Diagnostic::new(ErrorCode::Type, lattice_ast::Span::dummy(), message)
+            .with_subcode("SUITE_FAILED");
+        failures.push(test_failure_json(&diagnostic, "acceptance", ""));
+        if !json {
+            println!("FAILED  suite {:02}  {}", result.number, result.area);
+            eprint!("{}", result.output);
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            test_suite_json(suite, passed, failed, failures).compact()
+        );
+    } else if numbers.len() == 33 {
+        println!("\n{passed}/33 semantic suites passed, {failed} failed");
+    } else {
+        println!("\n{passed} passed, {failed} failed (suite {suite})");
+    }
+    Ok(if failed == 0 { OK } else { REJECTED })
+}
+
+fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Result<i32, String> {
+    let json = args.flag("json");
     let a = load(args)?;
     if a.failed() {
-        return Ok(report(&a, args.flag("json"), args.flag("first")));
+        if json {
+            let failures = a
+                .diagnostics
+                .iter()
+                .map(|d| test_failure_json(d, &a.path, &a.src))
+                .collect();
+            println!(
+                "{}",
+                test_suite_json(suite, 0, a.diagnostics.len(), failures).compact()
+            );
+            return Ok(REJECTED);
+        }
+        return Ok(report(&a, false, args.flag("first")));
     }
-    let suite = args.value("suite").unwrap_or("all");
-    let names = pipeline::test_names(&a);
-    if names.is_empty() {
-        println!("no #[test] functions in {}", a.path);
+    let st = match settings_for(args) {
+        Ok(st) => st,
+        Err(d) => {
+            if json {
+                println!(
+                    "{}",
+                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, "", "")],).compact()
+                );
+                return Ok(REJECTED);
+            }
+            return Ok(report_diagnostic(&d, false));
+        }
+    };
+    let rs = match settings::resolve_run(&st, args.value("caps"), false) {
+        Ok(rs) => rs,
+        Err(d) => {
+            if json {
+                println!(
+                    "{}",
+                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, "", "")],).compact()
+                );
+                return Ok(REJECTED);
+            }
+            return Ok(report_diagnostic(&d, false));
+        }
+    };
+    let cases = pipeline::test_cases(&a);
+    if cases.is_empty() {
+        if json {
+            println!("{}", test_suite_json(suite, 0, 0, Vec::new()).compact());
+        } else {
+            println!("no #[test] functions in {}", a.path);
+        }
         return Ok(OK);
     }
-    let selected: Vec<(usize, String)> = names
+    let selected: Vec<(usize, String)> = cases
         .iter()
         .enumerate()
-        .filter(|(i, _)| match suite {
-            "all" => true,
-            n => match n.parse::<usize>() {
-                Ok(k) if (1..=32).contains(&k) => i % 32 == k - 1,
-                _ => true,
-            },
+        .filter(|(_, case)| match suite_index {
+            None => true,
+            Some(k) => case.suites.contains(&k),
         })
-        .map(|(i, n)| (i, n.clone()))
+        .map(|(i, case)| (i, case.name.clone()))
         .collect();
-    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
+    let (lir, _erase) = match erase_checked(&a) {
+        Ok(value) => value,
+        Err(d) => {
+            if json {
+                println!(
+                    "{}",
+                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, &a.path, &a.src)],)
+                        .compact()
+                );
+                return Ok(REJECTED);
+            }
+            return Ok(report_one(&a.path, &a.src, &d, false));
+        }
+    };
     let mut passed = 0usize;
     let mut failed = 0usize;
+    let mut failures = Vec::new();
     for (_, name) in &selected {
-        let mut machine = lattice_vm::machine::Machine::new(&lir);
+        let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
         match machine.run(name, Vec::new()) {
             Ok(outcome) => {
                 let verdict = match outcome.rets.first() {
@@ -616,24 +932,45 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
                 };
                 if verdict {
                     passed += 1;
-                    println!("ok      {name}");
+                    if !json {
+                        println!("ok      {name}");
+                    }
                 } else {
                     failed += 1;
-                    println!("FAILED  {name} (returned a non-`true` value)");
+                    let d = Diagnostic::new(
+                        ErrorCode::Type,
+                        lattice_ast::Span::dummy(),
+                        format!("test `{name}` returned a non-`true` value"),
+                    )
+                    .with_subcode("TEST_RESULT");
+                    failures.push(test_failure_json(&d, &a.path, &a.src));
+                    if !json {
+                        println!("FAILED  {name} (returned a non-`true` value)");
+                    }
                 }
             }
             Err(d) => {
                 failed += 1;
-                println!("FAILED  {name} ({} {})", d.code.code(), d.message);
+                failures.push(test_failure_json(&d, &a.path, &a.src));
+                if !json {
+                    println!("FAILED  {name} ({} {})", d.code.code(), d.message);
+                }
             }
         }
     }
-    println!(
-        "\n{} passed, {} failed, {} not selected (suite {suite})",
-        passed,
-        failed,
-        names.len() - selected.len()
-    );
+    if json {
+        println!(
+            "{}",
+            test_suite_json(suite, passed, failed, failures).compact()
+        );
+    } else {
+        println!(
+            "\n{} passed, {} failed, {} not selected (suite {suite})",
+            passed,
+            failed,
+            cases.len() - selected.len()
+        );
+    }
     Ok(if failed == 0 { OK } else { REJECTED })
 }
 
@@ -646,12 +983,22 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
     }
+    if args.flag("core") {
+        // Core is a distinct layer, not just the human signature summary. SSMF
+        // rendering exposes its regions, operations and terminators while
+        // keeping internal SSA ids stable and readable.
+        print!("{}", ssmf_view(&a.core));
+        return Ok(OK);
+    }
     if args.flag("lir") {
         // The middle layer, made observable: Core → LIR is where ghost erasure
         // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
         // layer in between except `LAT_DUMP_ERASE` on stderr.
-        let (lir, _report) = erase_program(&a.core, &erase_options(&a));
+        let (lir, _report) = match erase_checked(&a) {
+            Ok(value) => value,
+            Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+        };
         for f in &lir.functions {
             let ps = f
                 .params
@@ -1068,12 +1415,17 @@ fn cmd_replay(args: &Args) -> Result<i32, String> {
         Ok(rs) => rs,
         Err(d) => return Ok(report_diagnostic(&d, false)),
     };
-    let (lir, _erase) = erase_program(&a.core, &erase_options(&a));
+    let (lir, _erase) = match erase_checked(&a) {
+        Ok(value) => value,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
+    };
+    let function = entry_function(&lir, &entry)?;
+    let vals = entry_arguments(function, &entry, &args.values("arg"))?;
     let trace = std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(recorded.seed));
     let mut machine = lattice_vm::machine::Machine::new(&lir)
         .with_caps(rs.caps.clone())
         .with_trace(trace.clone());
-    if let Err(d) = machine.run(&entry, Vec::new()) {
+    if let Err(d) = machine.run(&entry, vals) {
         return Ok(report_one(&a.path, &a.src, &d, false));
     }
     let replayed = Replay {
@@ -1166,6 +1518,13 @@ fn cmd_mcp(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
+fn cmd_lsp() -> Result<i32, String> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    lsp::serve(stdin.lock(), stdout.lock()).map_err(|e| format!("lat lsp: {e}"))?;
+    Ok(OK)
+}
+
 fn cmd_audit(args: &Args) -> Result<i32, String> {
     let root = match args.value("root") {
         Some(r) => std::path::PathBuf::from(r),
@@ -1177,7 +1536,38 @@ fn cmd_audit(args: &Args) -> Result<i32, String> {
             root.display()
         )));
     }
-    let report = lattice_tool::audit::audit_repo(&root);
+    let mut report = lattice_tool::audit::audit_repo(&root);
+    for (flag, id, label) in [
+        ("std-dir", "stdlib-dir", "standard library directory"),
+        ("runtime-dir", "runtime-dir", "runtime source directory"),
+    ] {
+        if let Some(raw) = args.value(flag) {
+            let supplied = std::path::PathBuf::from(raw);
+            let dir = if supplied.is_absolute() {
+                supplied
+            } else {
+                root.join(supplied)
+            };
+            let ok = dir.is_dir();
+            let entries = if ok {
+                std::fs::read_dir(&dir)
+                    .map(|entries| entries.count())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            report.checks.push(lattice_tool::audit::Check {
+                id,
+                claim: format!("`{label}` exists and is readable ({flag})"),
+                ok,
+                detail: if ok {
+                    format!("{} ({entries} entries)", dir.display())
+                } else {
+                    format!("{} does not exist or is not a directory", dir.display())
+                },
+            });
+        }
+    }
     if args.flag("json") {
         println!("{}", report.to_json().compact());
     } else {
@@ -1196,8 +1586,8 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_sec_15_2_commands_exit_three() {
-        assert_eq!(run(&argv("lsp")), 3);
+    fn unimplemented_mod_subcommands_exit_three() {
+        assert_eq!(run(&argv("mod replace")), UNAVAILABLE);
     }
 
     fn argv(s: &str) -> Vec<String> {
@@ -1230,5 +1620,10 @@ mod tests {
         assert_eq!(value_of("true").unwrap(), Value::Bool(true));
         assert!(matches!(value_of("1.5").unwrap(), Value::Float(_)));
         assert!(value_of("nope").is_err());
+        let ptr = LirTy::Ptr {
+            to: Box::new(LirTy::int(8, false)),
+            mutable: false,
+        };
+        assert!(value_for(&ptr, "1").is_err());
     }
 }

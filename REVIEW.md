@@ -1499,3 +1499,51 @@ IR (`build --target llvm-ir`).
 - 494 теста, 0 падений; `lat audit-repo` 9/0; `fmt` чистый;
 - §14: `check` 3 из 10, `build` 0 из 10 (14.1 теперь падает на D-29);
 - §16: 2 из 32 сьютов измерены; сьют 31 — cfg-by-triple, cross-codegen нет.
+
+---
+
+## Текущий conformance pass — 2026-12-25
+
+Нормативный источник: `docs/LATTICE_v3.0.6_SPEC.md` (§11.3/§11.4/§16), а не
+прежние комментарии или описания PR.
+
+- Исправлен exact binary-rational absolute comparison: wide exponent alignment
+  больше не превращается в approximate `f64` fallback или неопределённый `None`.
+  Добавлена regression на shift 126 бит.
+- Fast matrix теперь содержит 36 ordered scalar reduction γ cases
+  (`fadd`/`fmul`, f32/f64, `seq`/`tree`, lengths 2–4), с проверкой hypotheses
+  §11.3 и exact reference. Four-input samples намеренно различают evaluation
+  order. Native harness сохраняет structured `LirInstr::Reduce`; VM и LLVM
+  lowerят его через общий `reduction_plan`, а C ABI передаёт до четырёх операндов.
+- Strict matrix дополнена теми же ordered reduction cases с independent IEEE
+  reference. Текущие host results: strict 13266/13266, fast 13728/13728,
+  `native_checked == cases.len()`, `unchecked: []`, exit 0 при доступном clang.
+- `cargo test --workspace --offline --all-targets --no-fail-fast`: 713 passed,
+  0 failed, 53 harness; Clippy `-D warnings` and fmt pass. The earlier audit and
+  `native-check.sh` pass is historical; this run does not recheck those gates.
+  Native/export probe: `main` 20+22 → 42, missing arg → 2; static and
+  shared C libraries called from C successfully. `--freestanding` remains red
+  on this host because the clang wrapper rejects `none-none-eabi`.
+- Source-level valued `par` now preserves lane order, single-lane unwrapping and
+  unit-only statement discard. Disjoint-footprint and scalar-borrow regressions
+  pass in VM and native code. The VM records a deterministic `Schedule` with the
+  exact `par:N` payload hash; real one-record v3 traces replay for `par:1`/`par:2`,
+  and a tampered payload is rejected (`tests/par.rs`, D-54).
+- Internal multi-value tuple returns now use caller-owned result storage in LLVM
+  and preserve every return as `Value::Agg` in the VM. Erased capability/unit
+  components are removed without shifting surviving fields or returns in Core/LIR
+  metadata, VM values and LLVM/native execution; `Fin`/`Nat` keep their runtime `u64` representation and
+  unknown `variant` retains its opaque fallback. The owned-scalar tuple entry
+  prints `20, 22`; ordinary pair and erased-component probes return `42` in VM and
+  native. Exported multi-value C ABI remains explicitly rejected as
+  `E5001/RAW_ESCAPE` (D-55). This is not a multi-value C ABI/sret implementation.
+- Monoid `AxiomApp` retains exact goal/lemma law matching and rejects the
+  arithmetic vacuum. `&mut T` is no longer `Copy`, and direct/method call arguments implicitly
+  reborrow while ordinary `let` moves still reject a later use (D-56).
+- Multi/replay library tests and the existing partial semantic suite tests pass;
+  this is not a 33/33 §16 claim. TSan/ASan stress, byte-identical replay for
+  suites 23–24, aarch64/bf16, source-level tensor/`par_map`/`par_reduce` lowering
+  and source reduction monoid `AxiomApp` certificates remain open. `lat test
+  --suite all` without a source file still returns a usage error. `lat test --json`
+  now emits the §15.2 suite object for success, test failures and compile rejections;
+  this does not implement source-less semantic suite dispatch.

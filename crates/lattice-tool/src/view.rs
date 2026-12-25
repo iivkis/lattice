@@ -137,6 +137,8 @@ mod tests {
             operands,
             lits: vec![LitVal::Int(1)],
             cert: None,
+            result_ty: None,
+            signature: None,
         };
         CoreProgram {
             functions: vec![CoreFn {

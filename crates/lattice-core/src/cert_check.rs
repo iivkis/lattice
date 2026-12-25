@@ -11,7 +11,7 @@
 use crate::cost::CostCert;
 use crate::linear_ifc::{EffectSet, Label};
 use crate::nbe::{Fuel, Ghost, NbeEnv, Value};
-use crate::term::{Constraint, Fraction, Goal, Interval, LinExpr, RLinExpr};
+use crate::term::{Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, RLinExpr};
 use lattice_ast::core::PREDICATES;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -221,10 +221,14 @@ pub struct ConstCert {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxiomApp {
     pub lemma: String,
-    /// Instantiation of the lemma's parameters.
+    /// Instantiation of the lemma's parameters. Monoid laws are closed
+    /// declarations and therefore require an empty argument list.
     pub args: Vec<i128>,
     /// The lemma's `ensures` clause that is being used (index).
     pub clause: usize,
+    /// `Some` selects the monoid-law path; `None` selects the original linear
+    /// arithmetic path. The law must match both goal and lemma exactly.
+    pub monoid: Option<MonoidProp>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -290,6 +294,8 @@ pub struct LemmaFact {
     pub params: Vec<String>,
     pub requires: Vec<LinExpr>,
     pub ensures: Vec<LinExpr>,
+    /// Closed monoid laws available through the same `AxiomApp` clause index.
+    pub monoid_ensures: Vec<MonoidProp>,
 }
 
 /// Table of proven lemmas and bind axioms.
@@ -829,6 +835,42 @@ fn check_axiom(goal: &Goal, app: &AxiomApp, lemmas: &LemmaTable) -> Result<(), C
         .lemmas
         .get(&app.lemma)
         .ok_or_else(|| CertError::new(format!("unknown lemma or axiom `{}`", app.lemma)))?;
+
+    if let Some(law) = &app.monoid {
+        // Monoid side conditions are not linear arithmetic. Accept one only
+        // when the goal and the selected lemma clause declare precisely the
+        // same closed law; in particular, `0 <= 0` is never a monoid proof.
+        if goal.monoid.as_ref() != Some(law) {
+            return Err(CertError::new(format!(
+                "monoid axiom `{}` does not match the goal law",
+                app.lemma
+            )));
+        }
+        if !lemma.params.is_empty() || !app.args.is_empty() {
+            return Err(CertError::new(format!(
+                "monoid lemma `{}` is closed and takes no arguments",
+                app.lemma
+            )));
+        }
+        let ensures = lemma.monoid_ensures.get(app.clause).ok_or_else(|| {
+            CertError::new(format!(
+                "lemma `{}` has no monoid clause {}",
+                app.lemma, app.clause
+            ))
+        })?;
+        if ensures != law {
+            return Err(CertError::new(format!(
+                "monoid axiom `{}` clause {} does not match the requested law",
+                app.lemma, app.clause
+            )));
+        }
+        return Ok(());
+    }
+    if goal.monoid.is_some() {
+        return Err(CertError::new(
+            "a linear axiom application cannot discharge a monoid goal",
+        ));
+    }
     if lemma.params.len() != app.args.len() {
         return Err(CertError::new(format!(
             "lemma `{}` expects {} arguments, got {}",
@@ -977,6 +1019,11 @@ pub fn derive_predicate(
     use lattice_ast::surface::TypeKind;
     let head = type_head(ty);
     let is_scalar = SCALARS.contains(&head.as_str());
+    if pred == "Copy" && matches!(&ty.kind, TypeKind::Borrow { mutable: true, .. }) {
+        // §4.1/3.0.4: a unique mutable borrow is moved or implicitly
+        // reborrowed; it is never copied like a shared `&T`.
+        return None;
+    }
     match pred {
         "Copy" | "Pod" | "CAbi" | "Zeroize" | "Diff" => match &ty.kind {
             TypeKind::Borrow { .. } => Some(PredicateCert::Ref),
@@ -1570,6 +1617,27 @@ mod tests {
     }
 
     #[test]
+    fn mutable_borrows_are_not_copy() {
+        use lattice_ast::surface::{Type, TypeKind};
+
+        let inner = scalar_type("u64");
+        for (mutable, expected) in [(false, true), (true, false)] {
+            let ty = Type::new(
+                TypeKind::Borrow {
+                    lifetime: None,
+                    mutable,
+                    inner: Box::new(inner.clone()),
+                },
+                lattice_ast::Span::dummy(),
+            );
+            assert_eq!(
+                derive_predicate(&TypeDefEnv::default(), &ty, "Copy").is_some(),
+                expected
+            );
+        }
+    }
+
+    #[test]
     fn farkas_accepts_valid_and_rejects_forged() {
         // x <= 5 ⊢ x <= 7
         let g = goal_le(
@@ -1703,20 +1771,56 @@ mod tests {
             params: vec!["x".into()],
             requires: vec![],
             ensures: vec![LinExpr::constant(0)],
+            monoid_ensures: vec![],
         });
         let g = Goal::new("axiom").with_conclusion(LinExpr::constant(0));
         let ok = ProofCert::AxiomApp(AxiomApp {
             lemma: "sq_nonneg".into(),
             args: vec![3],
             clause: 0,
+            monoid: None,
         });
         assert!(check_proof(&g, &ok, &table).is_ok());
         let bad = ProofCert::AxiomApp(AxiomApp {
             lemma: "nope".into(),
             args: vec![],
             clause: 0,
+            monoid: None,
         });
         assert!(check_proof(&g, &bad, &table).is_err());
+    }
+
+    #[test]
+    fn monoid_axiom_requires_the_exact_law() {
+        let law = MonoidProp::associative("fadd");
+        let mut table = LemmaTable::default();
+        table.add(LemmaFact {
+            name: "fadd_assoc".into(),
+            params: vec![],
+            requires: vec![],
+            ensures: vec![],
+            monoid_ensures: vec![law.clone()],
+        });
+        let goal = Goal::new("reduction monoid side condition").with_monoid(law.clone());
+        let cert = ProofCert::AxiomApp(AxiomApp {
+            lemma: "fadd_assoc".into(),
+            args: vec![],
+            clause: 0,
+            monoid: Some(law.clone()),
+        });
+        assert!(check_proof(&goal, &cert, &table).is_ok());
+
+        let wrong_goal = Goal::new("wrong law").with_monoid(MonoidProp::commutative("fadd"));
+        assert!(check_proof(&wrong_goal, &cert, &table).is_err());
+        let linear_goal = Goal::new("not a monoid goal").with_conclusion(LinExpr::constant(0));
+        assert!(check_proof(&linear_goal, &cert, &table).is_err());
+        let linear_cert = ProofCert::AxiomApp(AxiomApp {
+            lemma: "fadd_assoc".into(),
+            args: vec![],
+            clause: 0,
+            monoid: None,
+        });
+        assert!(check_proof(&goal, &linear_cert, &table).is_err());
     }
 
     #[test]

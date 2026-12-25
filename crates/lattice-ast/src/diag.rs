@@ -47,6 +47,8 @@ pub enum ErrorCode {
     HeaderMismatch,
     Shim,
     Backend,
+    /// Internal Core → LIR erasure could not preserve a required value.
+    Erasure,
     // E6xxx
     ChorLocality,
     ChorKoc,
@@ -112,6 +114,7 @@ impl ErrorCode {
         ErrorCode::HeaderMismatch,
         ErrorCode::Shim,
         ErrorCode::Backend,
+        ErrorCode::Erasure,
         ErrorCode::ChorLocality,
         ErrorCode::ChorKoc,
         ErrorCode::ChorShape,
@@ -174,6 +177,7 @@ impl ErrorCode {
             HeaderMismatch => "E5003",
             Shim => "E5004",
             Backend => "E5005",
+            Erasure => "E5006",
             ChorLocality => "E6001",
             ChorKoc => "E6002",
             ChorShape => "E6003",
@@ -237,6 +241,7 @@ impl ErrorCode {
             HeaderMismatch => "HEADER_MISMATCH",
             Shim => "SHIM",
             Backend => "BACKEND",
+            Erasure => "ERASURE",
             ChorLocality => "CHOR_LOCALITY",
             ChorKoc => "CHOR_KOC",
             ChorShape => "CHOR_SHAPE",
@@ -305,7 +310,7 @@ impl ErrorCode {
             DeadDecl | UselessValue | Hollow | VacuousWrapper | ExternInApp | Clone
             | SchemaCoupling | LossyError | PrimitiveObsession | UnreachableArm | Disconnected
             | TrapSite => 7,
-            Backend => 8,
+            Backend | Erasure => 8,
             Bundle | RuntimeCap | LatrTooOld | Lock | Vendor | Fetch => 9,
         };
         (class, self.numeric())

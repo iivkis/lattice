@@ -127,7 +127,72 @@ fn a_sequence_gap_is_refused() {
 }
 
 #[test]
+fn a_v2_sequence_gap_is_refused_before_the_old_trace_warning() {
+    let lat = program("v2-gap");
+    let latr = write(
+        &dir("v2-gap"),
+        "t.latr",
+        "LATR\t2\t7\t1\n2\tsql\t0\tcap\tabc\t0\t-\t0\n",
+    );
+    let o = replay(&lat, Some(&latr));
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    assert!(
+        both(&o).contains("sequence gap: expected 1, found 2"),
+        "{}",
+        both(&o)
+    );
+    assert!(!both(&o).contains("E8003"), "{}", both(&o));
+}
+
+#[test]
+fn an_old_trace_is_compared_instead_of_returning_early() {
+    let lat = program("v2-compare");
+    let latr = write(
+        &dir("v2-compare"),
+        "t.latr",
+        "LATR\t2\t7\t1\n1\tsql\t0\tcap\tabc\t0\t-\t0\n",
+    );
+    let o = replay(&lat, Some(&latr));
+    assert_eq!(o.status.code(), Some(1), "{}", both(&o));
+    assert!(
+        both(&o).contains("replay length differs: 1 recorded, 0 replayed"),
+        "{}",
+        both(&o)
+    );
+    assert!(!both(&o).contains("no determinism claim"), "{}", both(&o));
+}
+
+#[test]
 fn a_missing_trace_is_a_usage_error() {
     let o = replay(&program("usage"), None);
     assert_eq!(o.status.code(), Some(2));
+}
+
+#[test]
+fn a_parameterized_entry_uses_the_same_typed_arguments_as_run() {
+    let lat = write(
+        &dir("args"),
+        "p.lat",
+        "pub fn main(x: u64) -> u64 {\n    x + 1\n}\n",
+    );
+    let latr = write(&dir("args"), "t.latr", "LATR\t3\t7\t0\n");
+    let o = Command::new(BIN)
+        .args(["replay"])
+        .arg(&lat)
+        .arg(&latr)
+        .args(["--entry", "main", "--arg", "41"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+    assert!(String::from_utf8_lossy(&o.stdout).contains("replay identical over 0 records"));
+
+    let missing = Command::new(BIN)
+        .args(["replay"])
+        .arg(&lat)
+        .arg(&latr)
+        .args(["--entry", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+    assert!(both(&missing).contains("expects 1 argument"));
 }

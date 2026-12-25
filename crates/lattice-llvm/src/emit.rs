@@ -5,7 +5,10 @@
 //! `getelementptr`, exactly as the layout module computed them.
 
 use lattice_ast::core::Decay;
-use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirTerm, LirTy};
+use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::Span;
+use lattice_lir::exports::CStruct;
+use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy};
 use std::fmt::Write;
 
 /// Emission options.
@@ -31,6 +34,10 @@ impl Default for EmitOptions {
 
 struct Emitter {
     out: String,
+    /// The first unsupported operation encountered. Emission stops returning
+    /// an IR module as soon as this is set; a fallback must never become a
+    /// different, plausible operation.
+    error: Option<Diagnostic>,
     declared: Vec<(String, String)>,
     /// Type of every LIR value emitted so far.
     ///
@@ -39,11 +46,64 @@ struct Emitter {
     /// them to type the *operands* of a comparison: `icmp sgt i1 %v0, %v1` was
     /// emitted for `x > 3` because the result type of a comparison is `bool`.
     types: std::collections::BTreeMap<u32, LirTy>,
+    /// Fresh SSA id for intermediate values introduced while lowering a
+    /// structured reduction. It is reset for each function.
+    next_value: Option<u32>,
+    /// Fresh id for backend-only temporary names. Unlike LIR values, these
+    /// names are not present in `results`; a per-function counter keeps two
+    /// void stores (or two void loads) from reusing `%soff0`/`%addr0`.
+    next_temp: u32,
+    /// Internal LIR name -> external C/LLVM symbol for `#[export]` functions.
+    export_symbols: std::collections::BTreeMap<String, String>,
+    /// Hash-based Core calls can name an exported function as well.
+    export_hashes: std::collections::BTreeMap<String, String>,
+    /// C layouts used by exported aggregate parameters and results.
+    export_structs: std::collections::BTreeMap<String, CStruct>,
 }
 
 impl Emitter {
+    fn symbol(&self, name: &str) -> String {
+        self.export_symbols
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| mangle(name))
+    }
+
+    /// Resolve both source-name calls and content-addressed Core calls to an
+    /// exported function.  Other hash calls retain their existing lowering.
+    fn export_call_name(&self, target: &str) -> Option<String> {
+        if self.export_symbols.contains_key(target) {
+            return Some(target.to_string());
+        }
+        target
+            .strip_prefix('#')
+            .and_then(|hash| self.export_hashes.get(hash))
+            .cloned()
+    }
+
     fn ty_of(&self, v: &u32) -> LirTy {
         self.types.get(v).cloned().unwrap_or(LirTy::int(64, true))
+    }
+
+    fn fresh_value(&mut self) -> Option<u32> {
+        let value = self.next_value?;
+        self.next_value = value.checked_add(1);
+        Some(value)
+    }
+
+    fn fresh_temp(&mut self) -> Option<u32> {
+        let value = self.next_temp;
+        self.next_temp = value.checked_add(1)?;
+        Some(value)
+    }
+
+    fn fail(&mut self, message: impl Into<String>) {
+        if self.error.is_none() {
+            self.error = Some(
+                Diagnostic::new(ErrorCode::Erasure, Span::dummy(), message)
+                    .with_subcode("UNSUPPORTED_OP"),
+            );
+        }
     }
 }
 
@@ -83,6 +143,53 @@ fn ir_ty(t: &LirTy) -> String {
     }
 }
 
+fn llvm_struct_name(name: &str) -> String {
+    let mut out = String::from("%struct.");
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            out.push(c);
+        } else {
+            out.push('_');
+        }
+    }
+    out
+}
+
+fn llvm_c_ty(ty: &LirTy) -> String {
+    match ty {
+        LirTy::Unit | LirTy::Erased => "i8".into(),
+        LirTy::Bool => "i1".into(),
+        LirTy::Int { bits, .. } => format!("i{bits}"),
+        LirTy::Float { bits: 16 } => "half".into(),
+        LirTy::Float { bits: 32 } => "float".into(),
+        LirTy::Float { .. } => "double".into(),
+        LirTy::Ptr { .. } | LirTy::Fn { .. } => "ptr".into(),
+        LirTy::Arr { elem, len } => format!("[{} x {}]", len, llvm_c_ty(elem)),
+        LirTy::Struct { name, .. } => llvm_struct_name(name),
+    }
+}
+
+/// Build an LLVM struct with explicit C padding.  LLVM's target data layout
+/// then sees the same size and field offsets as the C11 declaration.
+fn llvm_struct_body(c: &CStruct) -> String {
+    let mut fields = c.fields.iter().collect::<Vec<_>>();
+    fields.sort_by_key(|field| field.offset);
+    let mut parts = Vec::new();
+    let mut cursor = 0u32;
+    for field in fields {
+        if field.offset > cursor {
+            parts.push(format!("[{} x i8]", field.offset - cursor));
+        }
+        parts.push(llvm_c_ty(&field.ty));
+        let size = field.ty.size().unwrap_or(1).max(1);
+        cursor = field.offset.saturating_add(size);
+    }
+    if c.size > cursor {
+        parts.push(format!("[{} x i8]", c.size - cursor));
+    }
+    format!("{{ {} }}", parts.join(", "))
+}
+
 fn int_literal(i: i128, bits: u8) -> String {
     if bits >= 128 {
         return i.to_string();
@@ -109,11 +216,34 @@ fn mangle(name: &str) -> String {
 }
 
 /// Emit a whole program.
-pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> String {
+pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, Diagnostic> {
     let mut e = Emitter {
         out: String::new(),
+        error: None,
         declared: Vec::new(),
         types: std::collections::BTreeMap::new(),
+        next_value: Some(0),
+        next_temp: 0,
+        export_symbols: program
+            .exports
+            .entries
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.symbol.clone()))
+            .collect(),
+        export_hashes: program
+            .exports
+            .entries
+            .iter()
+            .flat_map(|entry| {
+                program
+                    .functions
+                    .iter()
+                    .filter(move |f| f.name == entry.name)
+                    .flat_map(move |f| [f.core_hash.hex.clone(), f.hash.hex.clone()])
+                    .map(move |hash| (hash, entry.name.clone()))
+            })
+            .collect(),
+        export_structs: program.exports.structs.clone(),
     };
     let _ = writeln!(e.out, "; generated by lat: LIR -> LLVM IR");
     let _ = writeln!(e.out, "; lir_hash: {}", program.hash().hex);
@@ -123,9 +253,23 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> String {
     if opts.strict_fp {
         let _ = writeln!(e.out, "; fp-mode strict: no fast-math, fp-contract=off");
     }
+    for c in program.exports.structs.values() {
+        let _ = writeln!(
+            e.out,
+            "{} = type {}",
+            llvm_struct_name(&c.name),
+            llvm_struct_body(c)
+        );
+    }
+    if !program.exports.structs.is_empty() {
+        let _ = writeln!(e.out);
+    }
     let _ = writeln!(e.out);
     for f in &program.functions {
         emit_fn(&mut e, f, opts);
+        if let Some(error) = e.error.take() {
+            return Err(error);
+        }
         let _ = writeln!(e.out);
     }
     // Declarations are module-level even when first encountered in a function.
@@ -139,26 +283,94 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> String {
         );
     }
     if opts.emit_main {
-        if let Some(shim) = main_shim(program, "main") {
+        if let Some(shim) = main_shim(program, "main")? {
             let _ = write!(e.out, "{shim}");
         }
     }
-    e.out
+    Ok(e.out)
 }
 
 fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
-    let name = mangle(&f.name);
+    let name = e.symbol(&f.name);
     e.types.clear();
+    // Every SSA operand is defined by a function parameter, region parameter,
+    // or instruction result. Allocate reduction temporaries above all of them;
+    // this avoids colliding with a sparse but valid LIR value numbering.
+    let mut max_defined = f.params.iter().map(|(v, _)| *v).max();
+    for r in &f.regions {
+        for (v, _) in &r.params {
+            max_defined = max_defined.max(Some(*v));
+        }
+        for v in r.results.iter().flatten() {
+            max_defined = max_defined.max(Some(*v));
+        }
+    }
+    e.next_value = max_defined.and_then(|v| v.checked_add(1));
+    e.next_temp = 0;
     for (v, t) in &f.params {
         e.types.insert(*v, t.clone());
     }
+    let export_struct = if e.export_symbols.contains_key(&f.name) {
+        match f.rets.as_slice() {
+            [LirTy::Struct { name, .. }] => {
+                let Some(c) = e.export_structs.get(name) else {
+                    e.fail(format!(
+                        "export `{}` has no C layout for aggregate `{name}`",
+                        f.name
+                    ));
+                    return;
+                };
+                Some(c.clone())
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let result_slots = if f.rets.len() > 1 {
+        if e.export_symbols.contains_key(&f.name) {
+            e.fail(format!(
+                "multi-value export `{}` has no defined C ABI; use scalar results or a C trampoline",
+                f.name
+            ));
+            return;
+        }
+        let Some(layout) = multi_return_layout(&f.rets) else {
+            e.fail(format!(
+                "multi-value return `{}` has no computable layout",
+                f.name
+            ));
+            return;
+        };
+        Some(layout)
+    } else {
+        None
+    };
     let ret = match f.rets.len() {
         0 => "void".to_string(),
+        1 if export_struct.is_some() => {
+            let LirTy::Struct { name, .. } = &f.rets[0] else {
+                unreachable!()
+            };
+            llvm_struct_name(name)
+        }
         1 => ir_ty(&f.rets[0]),
-        _ => "ptr".to_string(),
+        _ => "void".to_string(),
     };
     let mut params = Vec::new();
+    if result_slots.is_some() {
+        // Internal multi-return ABI: the caller owns the aggregate storage.
+        // Returning a pointer to a callee-local alloca would dangle.
+        params.push("ptr %lat.ret".to_string());
+    }
+    let export_params = e.export_symbols.contains_key(&f.name);
     for (v, t) in &f.params {
+        if export_params {
+            if let LirTy::Struct { name, .. } = t {
+                params.push(format!("{} %lat.arg{v}", llvm_struct_name(name)));
+                continue;
+            }
+        }
         params.push(format!("{} %v{v}", ir_ty(t)));
     }
     let _ = writeln!(e.out, "; {} (lir {})", f.name, f.hash.hex);
@@ -170,6 +382,37 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
         params.join(", "),
         if opts.strict_fp { "" } else { " #0" }
     );
+
+    let mut c_param_prologue = false;
+    if export_params {
+        for (v, t) in &f.params {
+            let LirTy::Struct { name, .. } = t else {
+                continue;
+            };
+            let Some(c) = e.export_structs.get(name).cloned() else {
+                e.fail(format!(
+                    "export `{}` has no C layout for aggregate parameter `{name}`",
+                    f.name
+                ));
+                return;
+            };
+            let ty = llvm_struct_name(name);
+            c_param_prologue = true;
+            let _ = writeln!(
+                e.out,
+                "  %v{v} = alloca i8, i64 {}, align 64 ; C aggregate parameter",
+                c.size
+            );
+            let _ = writeln!(
+                e.out,
+                "  store {ty} %lat.arg{v}, ptr %v{v}, align {}",
+                c.align
+            );
+        }
+    }
+    if c_param_prologue {
+        let _ = writeln!(e.out, "  br label %R{}", f.entry);
+    }
 
     // Which values each region receives, per parameter index, and from where.
     // `%vN = phi i64 [ 0, %RN ]` — a phi that names its own block as predecessor
@@ -228,15 +471,32 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
             let dst = r.result_of(i);
             emit_instr(e, ins, dst);
         }
-        emit_term(e, &r.term, &f.rets);
+        emit_term(
+            e,
+            &r.term,
+            r.id,
+            &f.rets,
+            result_slots.as_ref().map(|(_, slots)| slots.as_slice()),
+            export_struct.as_ref(),
+        );
     }
     let _ = writeln!(e.out, "}}");
 }
 
 fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
+    // A void instruction still needs distinct temporary names. In particular,
+    // `par_map` emits one store per element and all of those stores have no LIR
+    // result; using `dst.unwrap_or(0)` made every one of them `%soff0`.
+    let Some(temporary) = e.fresh_temp() else {
+        e.fail("no fresh temporary name for LLVM instruction");
+        return;
+    };
+    // Keep the established result-based spelling for valued instructions;
+    // only void instructions need the independent temporary counter.
+    let tag = dst.unwrap_or(temporary);
     let d = |n: &str| match dst {
         Some(v) => format!("%v{v}"),
-        None => format!("%{n}_tmp"),
+        None => format!("%{n}_tmp{temporary}"),
     };
     match ins {
         LirInstr::Const(lit, ty) => {
@@ -283,11 +543,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
         }
         LirInstr::Copy(v) => {
+            let t = e.ty_of(v);
             if let Some(dst) = dst {
-                let t = e.ty_of(v);
-                e.types.insert(dst, t);
+                e.types.insert(dst, t.clone());
             }
-            let _ = writeln!(e.out, "  {} = add i64 %v{v}, 0", d("copy"));
+            if ir_ty(&t) == "ptr" {
+                let _ = writeln!(
+                    e.out,
+                    "  {} = getelementptr inbounds i8, ptr %v{v}, i64 0",
+                    d("copy")
+                );
+            } else {
+                let _ = writeln!(e.out, "  {} = add {} %v{v}, 0", d("copy"), ir_ty(&t));
+            }
         }
         LirInstr::Bin { op, lhs, rhs, ty } => {
             let v = d("bin");
@@ -315,8 +583,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "Gt" => "sgt",
                     "Ge" => "sge",
                     other => {
-                        let _ = writeln!(e.out, "; unsupported comparison {other}");
-                        "eq"
+                        e.fail(format!("unsupported comparison `{other}`"));
+                        return;
                     }
                 };
                 let _ = writeln!(e.out, "  {v} = icmp {p} {it} %v{lhs}, %v{rhs}");
@@ -331,8 +599,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "Gt" => "ogt",
                     "Ge" => "oge",
                     other => {
-                        let _ = writeln!(e.out, "; unsupported float comparison {other}");
-                        "oeq"
+                        e.fail(format!("unsupported float comparison `{other}`"));
+                        return;
                     }
                 };
                 let _ = writeln!(e.out, "  {v} = fcmp {p} {it} %v{lhs}, %v{rhs}");
@@ -374,7 +642,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "fceil" => "llvm.ceil",
                     "ftrunc" => "llvm.trunc",
                     _ => {
-                        let _ = writeln!(e.out, "; unsupported float op {op}");
+                        e.fail(format!("unsupported float op `{op}`"));
                         return;
                     }
                 };
@@ -390,11 +658,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             // Integer arithmetic. Note the `checked` modes: they lower to the plain
             // operation, because the overflow case is excluded by a discharged
             // certificate, not by a runtime branch (§11.2).
-            let instr = if op.starts_with("add") {
+            let instr = if matches!(op.as_str(), "add" | "addChecked" | "addWrap") {
                 "add"
-            } else if op.starts_with("sub") {
+            } else if matches!(op.as_str(), "sub" | "subChecked" | "subWrap") {
                 "sub"
-            } else if op.starts_with("mul") {
+            } else if matches!(op.as_str(), "mul" | "mulChecked" | "mulWrap") {
                 "mul"
             } else if op == "div" {
                 if matches!(ty, LirTy::Int { signed: false, .. }) {
@@ -425,30 +693,72 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "Shl" => "shl",
                     "Shr" => "ashr",
                     other => {
-                        let _ = writeln!(e.out, "; unsupported bit op {other}");
-                        ""
+                        e.fail(format!("unsupported bit op `{other}`"));
+                        return;
                     }
                 }
-            } else if op == "min" || op == "max" || op == "mid" {
-                let name = if op == "min" {
-                    "llvm.smin"
+            } else if op == "mid" {
+                // `(a & b) + ((a ^ b) >> 1)` is overflow-free at the source
+                // width. Use an arithmetic shift for signed values and a
+                // logical shift for unsigned values; `min(a, b)` is a different
+                // operation and must never be used as a midpoint fallback.
+                let shift = if matches!(ty, LirTy::Int { signed: true, .. }) {
+                    "ashr"
                 } else {
-                    "llvm.smax"
+                    "lshr"
                 };
-                let f =
-                    e.need_intrinsic(&format!("{name}.{}", suffix(ty)), &it.clone(), &[&it, &it]);
+                let _ = writeln!(e.out, "  {v}_and = and {it} %v{lhs}, %v{rhs}");
+                let _ = writeln!(e.out, "  {v}_xor = xor {it} %v{lhs}, %v{rhs}");
+                let _ = writeln!(e.out, "  {v}_half = {shift} {it} {v}_xor, 1");
+                let _ = writeln!(e.out, "  {v} = add {it} {v}_and, {v}_half");
+                return;
+            } else if op == "min" || op == "max" {
+                let signed = matches!(ty, LirTy::Int { signed: true, .. });
+                let predicate = match (op.as_str(), signed) {
+                    ("min", true) => "slt",
+                    ("min", false) => "ult",
+                    ("max", true) => "sgt",
+                    ("max", false) => "ugt",
+                    _ => unreachable!(),
+                };
+                let _ = writeln!(e.out, "  {v}_cmp = icmp {predicate} {it} %v{lhs}, %v{rhs}");
                 let _ = writeln!(
                     e.out,
-                    "  {v} = call {} @{f}({it} %v{lhs}, {it} %v{rhs})",
-                    it
+                    "  {v} = select i1 {v}_cmp, {it} %v{lhs}, {it} %v{rhs}"
                 );
                 return;
             } else {
-                let _ = writeln!(e.out, "; unsupported bin op {op}");
-                ""
+                e.fail(format!("unsupported bin op `{op}`"));
+                return;
             };
             if !instr.is_empty() {
                 let _ = writeln!(e.out, "  {v} = {instr} {it} %v{lhs}, %v{rhs}");
+            }
+        }
+        LirInstr::Tern {
+            op,
+            lhs,
+            rhs,
+            addend,
+            ty,
+        } => {
+            let v = d("tern");
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
+            if op == "ffma" {
+                let it = ir_ty(ty);
+                let f = e.need_intrinsic(
+                    &format!("llvm.fma.{}", suffix(ty)),
+                    &it.clone(),
+                    &[&it, &it, &it],
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = call {it} @{f}({it} %v{lhs}, {it} %v{rhs}, {it} %v{addend})"
+                );
+            } else {
+                e.fail(format!("unsupported tern op `{op}`"));
             }
         }
         LirInstr::Un { op, operand, ty } => {
@@ -482,6 +792,16 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         e.need_intrinsic(&format!("llvm.sqrt.{}", suffix(ty)), &it.clone(), &[&it]);
                     let _ = writeln!(e.out, "  {v} = call {} @{f}({it} %v{operand})", it);
                 }
+                "ffloor" | "fceil" | "ftrunc" => {
+                    let name = match op.as_str() {
+                        "ffloor" => "llvm.floor",
+                        "fceil" => "llvm.ceil",
+                        _ => "llvm.trunc",
+                    };
+                    let f =
+                        e.need_intrinsic(&format!("{name}.{}", suffix(ty)), &it.clone(), &[&it]);
+                    let _ = writeln!(e.out, "  {v} = call {} @{f}({it} %v{operand})", it);
+                }
                 "isnan" => {
                     let _ = writeln!(e.out, "  {v} = fcmp uno {it} %v{operand}, %v{operand}");
                 }
@@ -495,7 +815,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         "Popcnt" => ("llvm.ctpop", false),
                         "Bswap" => ("llvm.bswap", false),
                         other => {
-                            let _ = writeln!(e.out, "; unsupported count op {other}");
+                            e.fail(format!("unsupported count op `{other}`"));
                             return;
                         }
                     };
@@ -516,7 +836,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     }
                 }
                 other => {
-                    let _ = writeln!(e.out, "; unsupported un op {other}");
+                    e.fail(format!("unsupported un op `{other}`"));
                 }
             }
         }
@@ -573,12 +893,24 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 (LirTy::Int { .. }, LirTy::Ptr { .. }) => {
                     format!("inttoptr {fi} %v{value} to {ti}")
                 }
-                _ => format!("bitcast {fi} %v{value} to {ti}"),
+                _ => {
+                    e.fail(format!("unsupported cast from {from:?} to {to:?}"));
+                    return;
+                }
             };
             let _ = writeln!(e.out, "  {v} = {body}");
         }
         LirInstr::Alloca { ty, align } => {
             let v = d("alloca");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Ptr {
+                        to: Box::new(ty.clone()),
+                        mutable: true,
+                    },
+                );
+            }
             let size = ty.size().unwrap_or(0).max(1);
             let _ = writeln!(
                 e.out,
@@ -588,6 +920,15 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Alloc { ty, count } => {
             let v = d("alloc");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Ptr {
+                        to: Box::new(ty.clone()),
+                        mutable: true,
+                    },
+                );
+            }
             let size = ty.size().unwrap_or(1).max(1) * (*count).max(1);
             let f = e.need_intrinsic("lat_alloc", "ptr", &["i64"]);
             let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
@@ -598,22 +939,21 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Load { ptr, index, ty } => {
             let v = d("load");
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
             let size = ty.size().unwrap_or(1).max(1);
-            let _ = writeln!(
-                e.out,
-                "  %off{d} = mul i64 %v{index}, {size}",
-                d = dst.unwrap_or(0)
-            );
+            let _ = writeln!(e.out, "  %off{d} = mul i64 %v{index}, {size}", d = tag);
             let _ = writeln!(
                 e.out,
                 "  %addr{d} = getelementptr inbounds i8, ptr %v{ptr}, i64 %off{d}",
-                d = dst.unwrap_or(0)
+                d = tag
             );
             let _ = writeln!(
                 e.out,
                 "  {v} = load {}, ptr %addr{d}, align {size}",
                 ir_ty(ty),
-                d = dst.unwrap_or(0)
+                d = tag
             );
         }
         LirInstr::Store {
@@ -623,7 +963,6 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             ty,
         } => {
             let size = ty.size().unwrap_or(1).max(1);
-            let tag = dst.unwrap_or(0);
             let _ = writeln!(e.out, "  %soff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,
@@ -637,43 +976,261 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Len(v0) => {
             let v = d("len");
+            if let Some(dst) = dst {
+                e.types.insert(dst, LirTy::u64());
+            }
             let f = e.need_intrinsic("lat_alloc_len", "i64", &["ptr"]);
             let _ = writeln!(e.out, "  {v} = call i64 @{f}(ptr %v{v0})");
         }
-        LirInstr::Construct { ty, nargs, .. } => {
-            // An aggregate is a memory object: allocate and leave the fields to the
-            // stores the constructor is followed by.
+        LirInstr::Construct {
+            ty,
+            nargs,
+            args,
+            fields,
+            ..
+        } => {
+            // An aggregate is a memory object. Constructor fields, when present,
+            // are initialized at their declared offsets; no opaque `i64` value is
+            // used as an aggregate SSA value.
             let v = d("agg");
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
             let size = ty.size().unwrap_or(8).max(1);
             let _ = writeln!(
                 e.out,
                 "  {v} = alloca i8, i64 {size}, align 64 ; nargs {nargs}"
             );
+            for (field_index, (value, field)) in args.iter().zip(fields.iter()).enumerate() {
+                let field_ty = &field.ty;
+                let _ = writeln!(
+                    e.out,
+                    "  %aggfield{tag}_{field_index} = getelementptr inbounds i8, ptr {v}, i64 {}",
+                    field.offset
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %v{value}, ptr %aggfield{tag}_{field_index}, align {}",
+                    ir_ty(field_ty),
+                    field_ty.align().unwrap_or(1).max(1)
+                );
+            }
         }
-        LirInstr::Field { base, index, ty } => {
+        LirInstr::Field {
+            base,
+            index,
+            ty,
+            offset,
+        } => {
             let v = d("field");
-            let off = index * ty.size().unwrap_or(1).max(1);
+            if let Some(dst) = dst {
+                e.types.insert(dst, ty.clone());
+            }
             let _ = writeln!(
                 e.out,
                 "  %foff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {off}",
-                tag = dst.unwrap_or(0)
+                tag = tag,
+                off = offset
             );
             let _ = writeln!(
                 e.out,
-                "  {v} = load {}, ptr %foff{tag}, align 1",
+                "  {v} = load {}, ptr %foff{tag}, align {}",
                 ir_ty(ty),
-                tag = dst.unwrap_or(0)
+                ty.align().unwrap_or(1).max(1),
+                tag = tag
             );
+            let _ = index; // the source index is retained for the VM's Agg view
         }
-        LirInstr::Call { target, args } => {
-            let sym = if let Some(hex) = target.strip_prefix('#') {
+        LirInstr::Update {
+            ptr,
+            index,
+            value,
+            ty,
+            result,
+        } => {
+            let v = d("update");
+            if let Some(dst) = dst {
+                e.types.insert(dst, result.clone());
+            }
+            let size = ty.size().unwrap_or(1).max(1);
+            let _ = writeln!(e.out, "  %usoff{tag} = mul i64 %v{index}, {size}");
+            let _ = writeln!(
+                e.out,
+                "  %uaddr{tag} = getelementptr inbounds i8, ptr %v{ptr}, i64 %usoff{tag}"
+            );
+            let _ = writeln!(
+                e.out,
+                "  store {} %v{value}, ptr %uaddr{tag}, align {}",
+                ir_ty(ty),
+                ty.align().unwrap_or(1).max(1)
+            );
+            if ir_ty(result) == "ptr" {
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = getelementptr inbounds i8, ptr %v{ptr}, i64 0"
+                );
+            } else {
+                let _ = writeln!(e.out, "  {v} = add {} %v{ptr}, 0", ir_ty(result));
+            }
+        }
+        LirInstr::Call {
+            target,
+            args,
+            rets,
+            aggregate,
+        } => {
+            let export_name = e.export_call_name(target);
+            let sym = if let Some(name) = &export_name {
+                e.symbol(name)
+            } else if let Some(hex) = target.strip_prefix('#') {
                 format!("lat_fn_{}", &hex[..hex.len().min(16)])
             } else {
-                mangle(target)
+                e.symbol(target)
             };
-            let v = d("call");
-            let a: Vec<String> = args.iter().map(|x| format!("i64 %v{x}")).collect();
-            let _ = writeln!(e.out, "  {v} = call i64 @{sym}({})", a.join(", "));
+            let export_return = if export_name.is_some() {
+                match rets.as_slice() {
+                    [LirTy::Struct { name, .. }] => e.export_structs.get(name).cloned(),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            // A flattened Core call is an aggregate at its SSA result even
+            // when erasure leaves only one (or zero) runtime returns. Ordinary
+            // multi-return calls already use this path; the aggregate flag is
+            // what makes the reduced case explicit instead of guessing from a
+            // scalar LIR type.
+            let flattened_aggregate = export_return.is_none() && (*aggregate || rets.len() > 1);
+            let result_slots = if flattened_aggregate {
+                let Some(layout) = multi_return_layout(rets) else {
+                    e.fail("multi-value call has no computable result layout");
+                    return;
+                };
+                Some(layout)
+            } else {
+                None
+            };
+            let ret = match rets.len() {
+                0 => "void".to_string(),
+                1 if export_return.is_some() => {
+                    let LirTy::Struct { name, .. } = &rets[0] else {
+                        unreachable!()
+                    };
+                    llvm_struct_name(name)
+                }
+                1 => ir_ty(&rets[0]),
+                _ => "void".to_string(),
+            };
+            let mut a: Vec<String> = Vec::new();
+            for (x, ty) in args {
+                if export_name.is_some() {
+                    if let LirTy::Struct { name, .. } = ty {
+                        let Some(c) = e.export_structs.get(name).cloned() else {
+                            e.fail(format!("call has no C layout for aggregate `{name}`"));
+                            return;
+                        };
+                        let Some(temp) = e.fresh_value() else {
+                            e.fail("no fresh SSA id for C aggregate argument");
+                            return;
+                        };
+                        let _ = writeln!(
+                            e.out,
+                            "  %v{temp} = load {}, ptr %v{x}, align {}",
+                            llvm_struct_name(name),
+                            c.align
+                        );
+                        a.push(format!("{} %v{temp}", llvm_struct_name(name)));
+                        continue;
+                    }
+                }
+                a.push(format!("{} %v{x}", ir_ty(ty)));
+            }
+            if let Some(c) = export_return {
+                let Some(temp) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for C aggregate call result");
+                    return;
+                };
+                if let Some(dst) = dst {
+                    e.types.insert(dst, rets[0].clone());
+                    let _ = writeln!(
+                        e.out,
+                        "  %v{dst} = alloca i8, i64 {}, align 64 ; C aggregate call result",
+                        c.size
+                    );
+                }
+                let _ = writeln!(e.out, "  %v{temp} = call {ret} @{sym}({})", a.join(", "));
+                if let Some(dst) = dst {
+                    let _ = writeln!(
+                        e.out,
+                        "  store {} %v{temp}, ptr %v{dst}, align {}",
+                        ret, c.align
+                    );
+                }
+            } else if let Some((size, slots)) = result_slots {
+                let slot = match dst {
+                    Some(value) => value,
+                    None => {
+                        let Some(value) = e.fresh_value() else {
+                            e.fail("no fresh SSA id for multi-value call result");
+                            return;
+                        };
+                        value
+                    }
+                };
+                let ptr = format!("%v{slot}");
+                let _ = writeln!(
+                    e.out,
+                    "  {ptr} = alloca i8, i64 {size}, align 64 ; multi-return"
+                );
+                if let Some(dst) = dst {
+                    e.types.insert(
+                        dst,
+                        LirTy::Ptr {
+                            to: Box::new(LirTy::int(8, false)),
+                            mutable: false,
+                        },
+                    );
+                }
+                if rets.len() > 1 {
+                    // The callee's internal multi-return ABI takes the caller's
+                    // storage as its first argument.
+                    a.insert(0, format!("ptr {ptr}"));
+                    let _ = writeln!(e.out, "  call void @{sym}({})", a.join(", "));
+                } else if rets.len() == 1 {
+                    // The callee returns the one surviving scalar normally.
+                    // Box it in the caller's compacted aggregate so a Core field
+                    // projection still sees the original tuple shape.
+                    let Some(temp) = e.fresh_value() else {
+                        e.fail("no fresh SSA id for aggregate call result");
+                        return;
+                    };
+                    let _ = writeln!(e.out, "  %v{temp} = call {ret} @{sym}({})", a.join(", "));
+                    let Some((offset, ty)) = slots.first() else {
+                        e.fail("aggregate call result has no return slot");
+                        return;
+                    };
+                    let _ = writeln!(
+                        e.out,
+                        "  %lat.call.slot{slot} = getelementptr inbounds i8, ptr {ptr}, i64 {offset}"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  store {} %v{temp}, ptr %lat.call.slot{slot}, align {}",
+                        ir_ty(ty),
+                        ty.align().unwrap_or(1).max(1)
+                    );
+                } else {
+                    let _ = writeln!(e.out, "  call void @{sym}({})", a.join(", "));
+                }
+            } else if ret == "void" {
+                let _ = writeln!(e.out, "  call void @{sym}({})", a.join(", "));
+            } else {
+                let v = d("call");
+                if let Some(dst) = dst {
+                    e.types.insert(dst, rets[0].clone());
+                }
+                let _ = writeln!(e.out, "  {v} = call {ret} @{sym}({})", a.join(", "));
+            }
         }
         LirInstr::Zeroize(v0) => {
             // `ExplicitZeroize` is a real memset, not an optimisation hint.
@@ -682,6 +1239,57 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.out,
                 "  call void @{f}(ptr %v{v0}, i8 0, i64 64, i1 false)"
             );
+        }
+        LirInstr::Reduce {
+            op,
+            args,
+            order,
+            ty,
+        } => {
+            if args.is_empty() {
+                e.fail("empty reduction has no result");
+                return;
+            }
+            let Some(steps) = reduction_plan(args.len(), *order) else {
+                e.fail("empty reduction has no result");
+                return;
+            };
+            if steps.is_empty() {
+                emit_instr(e, &LirInstr::Copy(args[0]), dst);
+                return;
+            }
+            let mut values = args.clone();
+            for (index, step) in steps.iter().enumerate() {
+                let result = if index + 1 == steps.len() {
+                    match dst {
+                        Some(value) => value,
+                        None => {
+                            let Some(value) = e.fresh_value() else {
+                                e.fail("no fresh SSA id for reduction result");
+                                return;
+                            };
+                            value
+                        }
+                    }
+                } else {
+                    let Some(value) = e.fresh_value() else {
+                        e.fail("no fresh SSA id for reduction intermediate");
+                        return;
+                    };
+                    value
+                };
+                let instruction = LirInstr::Bin {
+                    op: op.clone(),
+                    lhs: values[step.lhs],
+                    rhs: values[step.rhs],
+                    ty: ty.clone(),
+                };
+                // Reuse the ordinary binary emitter: comparison, NaN,
+                // rounding, integer and float dispatch stay identical to an
+                // explicitly written reduction chain.
+                emit_instr(e, &instruction, Some(result));
+                values.push(result);
+            }
         }
         LirInstr::Runtime { primitive, args } => {
             let sym = format!("lat_rt_{}", mangle(primitive.trim_start_matches("ffi:")));
@@ -694,6 +1302,35 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::FoldNext { state_slots } => {
             let _ = writeln!(e.out, "  ; fold next slots={state_slots}");
+        }
+        LirInstr::ValuedParJoin {
+            lanes,
+            args,
+            ty,
+            fields,
+        } => {
+            if *lanes == 1 {
+                if let Some(value) = args.first() {
+                    emit_instr(e, &LirInstr::Copy(*value), dst);
+                }
+            } else if let Some(ty) = ty {
+                // Use the same aggregate layout and field stores as an
+                // ordinary tuple constructor; only the scheduling marker is
+                // different, and LLVM does not execute the recorder.
+                emit_instr(
+                    e,
+                    &LirInstr::Construct {
+                        ty: ty.clone(),
+                        variant: None,
+                        nargs: args.len() as u32,
+                        args: args.clone(),
+                        fields: fields.clone(),
+                    },
+                    dst,
+                );
+            } else {
+                e.fail("valued multi-lane par join has no result layout");
+            }
         }
         LirInstr::ParJoin { lanes } => {
             let _ = writeln!(e.out, "  ; par join lanes={lanes}");
@@ -711,18 +1348,69 @@ fn suffix(t: &LirTy) -> String {
     }
 }
 
-fn emit_term(e: &mut Emitter, t: &LirTerm, rets: &[LirTy]) {
+fn multi_return_layout(rets: &[LirTy]) -> Option<(u32, Vec<(u32, LirTy)>)> {
+    let mut offset = 0u32;
+    let mut max_align = 1u32;
+    let mut slots = Vec::with_capacity(rets.len());
+    for ty in rets {
+        let align = ty.align()?;
+        let size = ty.size()?;
+        offset = offset.checked_add(align - 1)? / align * align;
+        slots.push((offset, ty.clone()));
+        offset = offset.checked_add(size)?;
+        max_align = max_align.max(align);
+    }
+    let size = offset.checked_add(max_align - 1)? / max_align * max_align;
+    Some((size.max(1), slots))
+}
+
+fn emit_term(
+    e: &mut Emitter,
+    t: &LirTerm,
+    region: u32,
+    rets: &[LirTy],
+    result_slots: Option<&[(u32, LirTy)]>,
+    export_struct: Option<&CStruct>,
+) {
     let _ = Decay::Half;
     match t {
-        LirTerm::Ret(vs) => match (vs.len(), rets.first()) {
-            (0, _) => {
+        LirTerm::Ret(vs) => match (vs.len(), rets.first(), result_slots) {
+            (0, _, _) => {
                 let _ = writeln!(e.out, "  ret void");
             }
-            (1, Some(ty)) => {
+            (1, Some(LirTy::Struct { .. }), None) if export_struct.is_some() => {
+                let c = export_struct.expect("checked export struct");
+                let ty = llvm_struct_name(&c.name);
+                // The internal aggregate is memory-backed, but the C ABI
+                // returns one struct value.  Load it before the local
+                // constructor storage goes out of scope.
+                let _ = writeln!(
+                    e.out,
+                    "  %lat.ret.value{region} = load {ty}, ptr %v{}, align {}",
+                    vs[0], c.align
+                );
+                let _ = writeln!(e.out, "  ret {ty} %lat.ret.value{region}");
+            }
+            (1, Some(ty), None) => {
                 let _ = writeln!(e.out, "  ret {} %v{}", ir_ty(ty), vs[0]);
             }
+            (len, _, Some(slots)) if len == slots.len() => {
+                for (index, (value, (offset, ty))) in vs.iter().zip(slots).enumerate() {
+                    let _ = writeln!(
+                        e.out,
+                        "  %lat.ret.slot{region}_{index} = getelementptr inbounds i8, ptr %lat.ret, i64 {offset}"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  store {} %v{value}, ptr %lat.ret.slot{region}_{index}, align {}",
+                        ir_ty(ty),
+                        ty.align().unwrap_or(1).max(1)
+                    );
+                }
+                let _ = writeln!(e.out, "  ret void");
+            }
             _ => {
-                let _ = writeln!(e.out, "  ret ptr %v{}", vs[0]);
+                e.fail("return values do not match the function's result layout");
             }
         },
         LirTerm::Jmp { target, .. } => {
@@ -748,65 +1436,289 @@ fn emit_term(e: &mut Emitter, t: &LirTerm, rets: &[LirTy]) {
     }
 }
 
+fn entry_error(message: impl Into<String>) -> Diagnostic {
+    Diagnostic::new(ErrorCode::Backend, Span::dummy(), message).with_subcode("ENTRY_ABI")
+}
+
 /// The `main` wrapper a native target needs (§11.2).
 ///
-/// It must match the entry function's own signature: the first version emitted
-/// `call void @f()` for every entry and attached a `!lat.entry !0` metadata node
-/// it never defined, so clang rejected every native build with "use of undefined
-/// metadata '!0'" — a path no test covered. Arguments are zero values, because a
-/// native `main` has no way to supply them; the entry's result is discarded and
-/// the process exits 0. A program that wants a real exit code takes it up with
-/// the runtime, not with the C ABI.
-fn main_shim(program: &LirProgram, symbol: &str) -> Option<String> {
-    let entry_symbol = program
-        .exports
-        .entries
-        .first()
-        .map(|x| x.symbol.clone())
-        .or_else(|| program.functions.first().map(|f| mangle(&f.name)))?;
-    let f = program
-        .functions
-        .iter()
-        .find(|f| mangle(&f.name) == entry_symbol || f.name == entry_symbol)?;
-    let ret = match f.rets.len() {
-        0 => "void".to_string(),
-        1 => ir_ty(&f.rets[0]),
-        _ => "ptr".to_string(),
+/// C process arguments are strings, so the shim converts them to the entry's
+/// declared scalar types before calling it. Integer and float arguments are
+/// supported; pointers, aggregates and wider-than-64-bit integer parameters
+/// are rejected rather than being replaced with zero. The C return value is
+/// the entry's integer/bool result (converted to `i32`), or zero for unit.
+/// Bad argument counts, malformed strings and out-of-range integers return 2.
+fn main_shim(program: &LirProgram, symbol: &str) -> Result<Option<String>, Diagnostic> {
+    let (f, entry_symbol) = if let Some(f) = program.functions.iter().find(|f| f.name == "main") {
+        let symbol = program
+            .exports
+            .entries
+            .iter()
+            .find(|export| export.name == f.name)
+            .map(|export| export.symbol.clone())
+            .unwrap_or_else(|| mangle(&f.name));
+        (f, symbol)
+    } else if let Some(export) = program.exports.entries.first() {
+        let f = program
+            .functions
+            .iter()
+            .find(|f| f.name == export.name || mangle(&f.name) == export.symbol)
+            .ok_or_else(|| entry_error(format!("export `{}` has no LIR function", export.name)))?;
+        (f, export.symbol.clone())
+    } else if let Some(f) = program.functions.first() {
+        (f, mangle(&f.name))
+    } else {
+        return Err(entry_error("native executable has no entry function"));
     };
-    let args: Vec<String> = f
-        .params
-        .iter()
-        .map(|(_, t)| format!("{} {}", ir_ty(t), zero_value(t)))
-        .collect();
-    let call = if ret == "void" {
-        format!("call void @{}({})", entry_symbol, args.join(", "))
+
+    for (_, ty) in &f.params {
+        match ty {
+            LirTy::Int { bits: 8 | 16 | 32 | 64, .. } => {}
+            LirTy::Bool => {}
+            LirTy::Float { bits: 32 | 64 } => {}
+            _ => {
+                return Err(entry_error(format!(
+                    "native entry `{}` has unsupported parameter type {ty:?}; use c-lib/c-shared for this signature",
+                    f.name
+                )))
+            }
+        }
+    }
+    if f.rets.len() > 1 {
+        return Err(entry_error(format!(
+            "native entry `{}` returns {} values; only void or one scalar result is supported",
+            f.name,
+            f.rets.len()
+        )));
+    }
+    if let Some(ty) = f.rets.first() {
+        match ty {
+            LirTy::Bool => {}
+            LirTy::Int { bits: 8 | 16 | 32 | 64 | 128, .. } => {}
+            _ => {
+                return Err(entry_error(format!(
+                    "native entry `{}` has unsupported result type {ty:?}; only void, bool, or an integer result can be returned by main",
+                    f.name
+                )))
+            }
+        }
+    }
+
+    let mut out = String::new();
+    if !f.params.is_empty() {
+        // These are the C library conversion routines used by the shim.  Keep
+        // them as declarations in the same module so `llvm-ir` remains
+        // self-contained and clang/llc can link the executable normally.
+        let _ = writeln!(out, "declare i64 @strtoll(ptr, ptr, i32)");
+        let _ = writeln!(out, "declare i64 @strtoull(ptr, ptr, i32)");
+        let _ = writeln!(out, "declare double @strtod(ptr, ptr)");
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "define i32 @{symbol}(i32 %lat.argc, ptr %lat.argv) {{");
+    let _ = writeln!(out, "entry:");
+    let _ = writeln!(
+        out,
+        "  %lat.argc.ok = icmp eq i32 %lat.argc, {}",
+        f.params.len() + 1
+    );
+    let _ = writeln!(
+        out,
+        "  br i1 %lat.argc.ok, label %lat.invoke, label %lat.bad_args"
+    );
+    let _ = writeln!(out, "lat.invoke:");
+
+    let mut call_args = Vec::new();
+    for (index, (_, ty)) in f.params.iter().enumerate() {
+        let function = match ty {
+            LirTy::Int { signed: true, .. } => "strtoll",
+            LirTy::Int { signed: false, .. } | LirTy::Bool => "strtoull",
+            LirTy::Float { .. } => "strtod",
+            _ => unreachable!("parameter types were checked above"),
+        };
+        let _ = writeln!(
+            out,
+            "  %lat.argv{index}.slot = getelementptr inbounds ptr, ptr %lat.argv, i64 {}",
+            index + 1
+        );
+        let _ = writeln!(
+            out,
+            "  %lat.argv{index} = load ptr, ptr %lat.argv{index}.slot"
+        );
+        let _ = writeln!(out, "  %lat.end{index}.slot = alloca ptr, align 8");
+        let _ = writeln!(out, "  store ptr null, ptr %lat.end{index}.slot, align 8");
+        if function == "strtod" {
+            let _ = writeln!(
+                out,
+                "  %lat.raw{index} = call double @strtod(ptr %lat.argv{index}, ptr %lat.end{index}.slot)"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  %lat.raw{index} = call i64 @{function}(ptr %lat.argv{index}, ptr %lat.end{index}.slot, i32 10)"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  %lat.end{index} = load ptr, ptr %lat.end{index}.slot"
+        );
+        let _ = writeln!(
+            out,
+            "  %lat.nonempty{index} = icmp ne ptr %lat.end{index}, %lat.argv{index}"
+        );
+        let _ = writeln!(out, "  %lat.tail{index} = load i8, ptr %lat.end{index}");
+        let _ = writeln!(
+            out,
+            "  %lat.complete{index} = icmp eq i8 %lat.tail{index}, 0"
+        );
+        let _ = writeln!(
+            out,
+            "  %lat.valid{index} = and i1 %lat.nonempty{index}, %lat.complete{index}"
+        );
+        let mut accept = format!("%lat.valid{index}");
+
+        // strtoll/strtoull do not report range errors through their return
+        // value. Check the declared narrower widths explicitly. For unsigned
+        // values also reject a leading minus sign, which strtoull otherwise
+        // accepts with modular conversion.
+        match ty {
+            LirTy::Int { bits, signed: true } if *bits < 64 => {
+                let min = -(1i128 << (*bits - 1));
+                let max = (1i128 << (*bits - 1)) - 1;
+                let _ = writeln!(
+                    out,
+                    "  %lat.low{index} = icmp sge i64 %lat.raw{index}, {min}"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.high{index} = icmp sle i64 %lat.raw{index}, {max}"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.range{index} = and i1 %lat.low{index}, %lat.high{index}"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.accept{index} = and i1 {accept}, %lat.range{index}"
+                );
+                accept = format!("%lat.accept{index}");
+            }
+            LirTy::Int {
+                bits,
+                signed: false,
+            } => {
+                let _ = writeln!(out, "  %lat.first{index} = load i8, ptr %lat.argv{index}");
+                let _ = writeln!(
+                    out,
+                    "  %lat.not_negative{index} = icmp ne i8 %lat.first{index}, 45"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.accept{index}.sign = and i1 {accept}, %lat.not_negative{index}"
+                );
+                accept = format!("%lat.accept{index}.sign");
+                if *bits < 64 {
+                    let max = (1u128 << bits) - 1;
+                    let _ = writeln!(
+                        out,
+                        "  %lat.high{index} = icmp ule i64 %lat.raw{index}, {max}"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  %lat.accept{index}.range = and i1 {accept}, %lat.high{index}"
+                    );
+                    accept = format!("%lat.accept{index}.range");
+                }
+            }
+            LirTy::Bool => {
+                let _ = writeln!(out, "  %lat.first{index} = load i8, ptr %lat.argv{index}");
+                let _ = writeln!(
+                    out,
+                    "  %lat.not_negative{index} = icmp ne i8 %lat.first{index}, 45"
+                );
+                let _ = writeln!(
+                    out,
+                    "  %lat.accept{index}.sign = and i1 {accept}, %lat.not_negative{index}"
+                );
+                accept = format!("%lat.accept{index}.sign");
+                let _ = writeln!(out, "  %lat.high{index} = icmp ule i64 %lat.raw{index}, 1");
+                let _ = writeln!(
+                    out,
+                    "  %lat.accept{index}.range = and i1 {accept}, %lat.high{index}"
+                );
+                accept = format!("%lat.accept{index}.range");
+            }
+            _ => {}
+        }
+        let _ = writeln!(
+            out,
+            "  br i1 {accept}, label %lat.arg{index}.ok, label %lat.bad_args"
+        );
+        let _ = writeln!(out, "lat.arg{index}.ok:");
+        let argument = match ty {
+            LirTy::Int { bits, .. } if *bits < 64 => {
+                let _ = writeln!(
+                    out,
+                    "  %lat.arg{index} = trunc i64 %lat.raw{index} to i{bits}"
+                );
+                format!("%lat.arg{index}")
+            }
+            LirTy::Int { bits: 64, .. } => format!("%lat.raw{index}"),
+            LirTy::Bool => {
+                let _ = writeln!(out, "  %lat.arg{index} = icmp ne i64 %lat.raw{index}, 0");
+                format!("%lat.arg{index}")
+            }
+            LirTy::Float { bits: 32 } => {
+                let _ = writeln!(
+                    out,
+                    "  %lat.arg{index} = fptrunc double %lat.raw{index} to float"
+                );
+                format!("%lat.arg{index}")
+            }
+            LirTy::Float { bits: 64 } => format!("%lat.raw{index}"),
+            _ => unreachable!("parameter types were checked above"),
+        };
+        call_args.push(format!("{} {argument}", ir_ty(ty)));
+    }
+
+    let args = call_args.join(", ");
+    let call = if f.rets.is_empty() {
+        format!("call void @{entry_symbol}({args})")
     } else {
         format!(
-            "{} = call {} @{}({})",
-            "%lat.ret",
-            ret,
-            entry_symbol,
-            args.join(", ")
+            "%lat.ret = call {} @{entry_symbol}({args})",
+            ir_ty(&f.rets[0])
         )
     };
-    let mut out = String::new();
-    let _ = writeln!(out, "define i32 @{symbol}() {{");
-    let _ = writeln!(out, "entry:");
     let _ = writeln!(out, "  {call}, !lat.entry !0");
-    let _ = writeln!(out, "  ret i32 0");
+    if f.rets.is_empty() {
+        let _ = writeln!(out, "  ret i32 0");
+    } else {
+        let conversion = match &f.rets[0] {
+            LirTy::Int { bits: 32, .. } => None,
+            LirTy::Int { bits, .. } if *bits > 32 => {
+                Some(format!("trunc {} %lat.ret to i32", ir_ty(&f.rets[0])))
+            }
+            LirTy::Int { bits, signed } => Some(format!(
+                "{} i{} %lat.ret to i32",
+                if *signed { "sext" } else { "zext" },
+                bits
+            )),
+            LirTy::Bool => Some("zext i1 %lat.ret to i32".to_string()),
+            _ => unreachable!("result types were checked above"),
+        };
+        if let Some(conversion) = conversion {
+            let _ = writeln!(out, "  %lat.exit = {conversion}");
+            let _ = writeln!(out, "  ret i32 %lat.exit");
+        } else {
+            let _ = writeln!(out, "  ret i32 %lat.ret");
+        }
+    }
+    let _ = writeln!(out, "lat.bad_args:");
+    let _ = writeln!(out, "  ret i32 2");
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     let _ = writeln!(out, "!0 = !{{!\"lat.entry: {entry_symbol}\"}}");
-    Some(out)
-}
-
-/// The zero value of a type, for an argument the wrapper cannot know.
-fn zero_value(t: &LirTy) -> &'static str {
-    match t {
-        LirTy::Bool | LirTy::Int { .. } => "0",
-        LirTy::Float { .. } => "0.0",
-        _ => "null",
-    }
+    Ok(Some(out))
 }
 
 /// The outgoing edges of a terminator: `(target, arguments)`.
@@ -833,6 +1745,10 @@ mod tests {
     use crate::verify::verify_ir;
     use lattice_ast::Hash;
     use lattice_lir::lir::LirRegion;
+
+    fn emit_for_test(program: &LirProgram, opts: &EmitOptions) -> String {
+        super::emit_module(program, opts).expect("test emission")
+    }
 
     fn ty() -> LirTy {
         LirTy::int(64, true)
@@ -870,7 +1786,7 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("define i64 @lat_main(i64 %v0)"));
         assert!(ir.contains("R0:"));
         assert!(ir.contains("ret i64 %v1"));
@@ -889,7 +1805,7 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("add i64 %v0, %v0"));
         assert!(!ir.contains("llvm.sadd.with.overflow"));
         assert!(!ir.contains("br i1"), "no overflow branch is generated");
@@ -908,8 +1824,50 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("alloca i8, i64 16, align 64"));
+    }
+
+    #[test]
+    fn void_stores_have_distinct_temporary_names() {
+        let mut p = program(
+            vec![
+                LirInstr::Const(lattice_ast::core::LitVal::Int(0), ty()),
+                LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty()),
+                LirInstr::Store {
+                    ptr: 0,
+                    index: 1,
+                    value: 2,
+                    ty: ty(),
+                },
+                LirInstr::Store {
+                    ptr: 0,
+                    index: 1,
+                    value: 2,
+                    ty: ty(),
+                },
+            ],
+            vec![Some(1), Some(2), None, None],
+            LirTerm::Ret(Vec::new()),
+        );
+        p.functions[0].params[0].1 = LirTy::Ptr {
+            to: Box::new(ty()),
+            mutable: true,
+        };
+        p.functions[0].rets.clear();
+        let ir = emit_for_test(&p, &EmitOptions::default());
+        let offsets: Vec<&str> = ir
+            .lines()
+            .filter(|line| line.contains("%soff") && line.contains(" = mul i64"))
+            .collect();
+        assert_eq!(offsets.len(), 2, "{ir}");
+        assert_ne!(offsets[0], offsets[1], "{ir}");
+        let addresses: Vec<&str> = ir
+            .lines()
+            .filter(|line| line.contains("%saddr") && line.contains("getelementptr"))
+            .collect();
+        assert_eq!(addresses.len(), 2, "{ir}");
+        assert_ne!(addresses[0], addresses[1], "{ir}");
     }
 
     #[test]
@@ -932,7 +1890,7 @@ mod tests {
             vec![Some(1), Some(2)],
             LirTerm::Ret(vec![2]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(
             ir.contains("llvm.minimum.f64"),
             "fallback to minnum would drop NaN"
@@ -958,7 +1916,7 @@ mod tests {
         let mut second = p.functions[0].clone();
         second.name = "other".into();
         p.functions.push(second);
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert_eq!(
             ir.matches("declare double @llvm.sqrt.f64(double)").count(),
             1
@@ -1002,7 +1960,7 @@ mod tests {
         let mut p = p;
         p.functions[0].params[0].1 = unsigned.clone();
         p.functions[0].rets = vec![unsigned];
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("uitofp i64 %v0 to double"));
         assert!(ir.contains("llvm.fptoui.sat.i64.f64"));
         assert!(ir.contains("udiv i64 %v0, %v0"));
@@ -1022,7 +1980,7 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("srem i64 %v0, %v1_den"));
         assert!(ir.contains("select i1 %v1_neg1, i64 1, i64 %v0"));
         assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
@@ -1041,7 +1999,7 @@ mod tests {
         );
         let mut p = p;
         p.functions[0].rets = vec![ft];
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("bitcast i64 -9223372036854775808 to double"));
         assert!(ir.contains("add i8 -1, 0"));
         assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
@@ -1058,14 +2016,14 @@ mod tests {
             vec![Some(1)],
             LirTerm::Ret(vec![1]),
         );
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.fptosi.sat.i32.f64"));
     }
 
     #[test]
     fn zeroize_is_a_real_memset() {
         let p = program(vec![LirInstr::Zeroize(0)], vec![None], LirTerm::Ret(vec![]));
-        let ir = emit_module(&p, &EmitOptions::default());
+        let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.memset.p0.i64"));
         assert!(ir.contains(", i8 0,"));
     }
@@ -1073,8 +2031,8 @@ mod tests {
     #[test]
     fn fast_fp_mode_annotates_the_function() {
         let p = program(vec![], vec![], LirTerm::Ret(vec![0]));
-        let strict = emit_module(&p, &EmitOptions::default());
-        let fast = emit_module(
+        let strict = emit_for_test(&p, &EmitOptions::default());
+        let fast = emit_for_test(
             &p,
             &EmitOptions {
                 strict_fp: false,
@@ -1100,15 +2058,12 @@ mod tests {
             LirTerm::Ret(vec![1]),
         );
         assert_eq!(
-            emit_module(&p, &EmitOptions::default()),
-            emit_module(&p, &EmitOptions::default())
+            emit_for_test(&p, &EmitOptions::default()),
+            emit_for_test(&p, &EmitOptions::default())
         );
     }
     #[test]
-    fn the_main_shim_matches_the_entry_signature_and_defines_its_metadata() {
-        // Regression: the shim used to emit `call void @lat_main()` for every
-        // entry and reference `!0` without defining it, so clang rejected every
-        // `--target llvm` build with "use of undefined metadata '!0'".
+    fn native_main_passes_process_arguments_to_the_entry() {
         let p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty())],
             vec![Some(1)],
@@ -1118,16 +2073,63 @@ mod tests {
             emit_main: true,
             ..EmitOptions::default()
         };
-        let ir = emit_module(&p, &opts);
+        let ir = emit_for_test(&p, &opts);
         assert!(
-            ir.contains("%lat.ret = call i64 @lat_main(i64 0)"),
-            "call must use the entry's own return type and arguments:\n{ir}"
+            ir.contains("define i32 @main(i32 %lat.argc, ptr %lat.argv)"),
+            "{ir}"
+        );
+        assert!(ir.contains("call i64 @strtoll"), "{ir}");
+        assert!(ir.contains("call i64 @lat_main(i64 %lat.raw0)"), "{ir}");
+        assert!(
+            ir.contains("ret i32 2"),
+            "bad arguments must have a defined exit"
         );
         assert!(
-            ir.contains("!0 = !{!\"lat.entry: lat_main\"}"),
-            "the metadata node the call attaches must be defined:\n{ir}"
+            crate::verify::verify_ir(&ir).is_ok(),
+            "{:?}",
+            crate::verify::verify_ir(&ir)
         );
-        assert!(!ir.contains("call void @lat_main()"), "{ir}");
+    }
+
+    #[test]
+    fn native_main_rejects_an_unsupported_parameter_type() {
+        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        p.functions[0].params = vec![(
+            0,
+            LirTy::Ptr {
+                to: Box::new(ty()),
+                mutable: false,
+            },
+        )];
+        let opts = EmitOptions {
+            emit_main: true,
+            ..EmitOptions::default()
+        };
+        let error = super::emit_module(&p, &opts).expect_err("pointer native entry");
+        assert_eq!(error.code.code(), "E5005");
+        assert!(
+            error.message.contains("unsupported parameter type"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn native_main_propagates_an_integer_result() {
+        let mut p = program(
+            vec![LirInstr::Const(lattice_ast::core::LitVal::Int(42), ty())],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        p.functions[0].params.clear();
+        let opts = EmitOptions {
+            emit_main: true,
+            ..EmitOptions::default()
+        };
+        let ir = emit_for_test(&p, &opts);
+        assert!(ir.contains("%lat.ret = call i64 @lat_main()"), "{ir}");
+        assert!(ir.contains("trunc i64 %lat.ret to i32"), "{ir}");
+        assert!(ir.contains("ret i32 %lat.exit"), "{ir}");
+        assert!(ir.contains("!0 = !{!\"lat.entry: lat_main\"}"), "{ir}");
     }
 
     #[test]
@@ -1139,8 +2141,71 @@ mod tests {
             emit_main: true,
             ..EmitOptions::default()
         };
-        let ir = emit_module(&p, &opts);
+        let ir = emit_for_test(&p, &opts);
         assert!(ir.contains("call void @lat_main()"), "{ir}");
         assert!(ir.contains("!0 = !{!\"lat.entry: lat_main\"}"), "{ir}");
+    }
+
+    #[test]
+    fn midpoint_and_min_max_use_their_signedness_and_formula() {
+        let signed = LirTy::int(8, true);
+        let p = program(
+            vec![LirInstr::Bin {
+                op: "mid".into(),
+                lhs: 0,
+                rhs: 0,
+                ty: signed.clone(),
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        let ir = emit_for_test(&p, &EmitOptions::default());
+        assert!(ir.contains("ashr i8"), "{ir}");
+        assert!(ir.contains(" xor i8 "), "{ir}");
+        assert!(!ir.contains("llvm.smin"), "{ir}");
+
+        let unsigned = LirTy::int(8, false);
+        let mut p = program(
+            vec![LirInstr::Bin {
+                op: "min".into(),
+                lhs: 0,
+                rhs: 0,
+                ty: unsigned,
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        p.functions[0].params[0].1 = LirTy::int(8, false);
+        p.functions[0].rets = vec![LirTy::int(8, false)];
+        let ir = emit_for_test(&p, &EmitOptions::default());
+        assert!(ir.contains("icmp ult i8"), "{ir}");
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
+    }
+
+    #[test]
+    fn exports_change_the_definition_and_native_call_symbol() {
+        let mut p = program(
+            vec![LirInstr::Const(lattice_ast::core::LitVal::Int(42), ty())],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        p.exports.entries.push(lattice_lir::exports::ExportEntry {
+            name: "main".into(),
+            symbol: "answer".into(),
+            params: vec![ty()],
+            rets: vec![ty()],
+            hash: Hash::zero().hex,
+        });
+        let ir = emit_for_test(
+            &p,
+            &EmitOptions {
+                emit_main: true,
+                ..EmitOptions::default()
+            },
+        );
+        assert!(ir.contains("define i64 @answer("), "{ir}");
+        assert!(ir.contains("call i64 @answer("), "{ir}");
+        assert!(!ir.contains("define i64 @lat_main("), "{ir}");
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
     }
 }

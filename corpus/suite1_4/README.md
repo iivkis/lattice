@@ -9,11 +9,11 @@ The suite asks for four things:
 
 Each row below is a fixture in this directory, pinned by
 `cargo test -p lattice-cli --test suite1_4`. The leak and double-consume rows
-are negatives; the swap's backend failure is still recorded separately.
+are negatives; the swap's native backend result is pinned separately.
 
 | Element | Fixture | Verdict | Note |
 |---|---|---|---|
-| §14.1 swap, no runtime bounds check | `swap.lat` | clean; IR contains no `icmp`, no `br`, no trap | the guard-absence half holds; the module still does not compile — D-28 is fixed, D-29 is what remains |
+| §14.1 swap, no runtime bounds check | `swap.lat` | clean; native build succeeds; IR contains no `icmp`, no `br`, no trap | typed array updates replace the former untyped call |
 | double consume | `double_consume.lat` | `E3001/DOUBLE_CONSUME` | §4.2 |
 | leak by overwriting a live binding | `leak_overwrite.lat` | `E3003/LEAK` | §4.2 |
 | leak by never consuming an `own` binding | `leak_unused.lat` | `E3003/LEAK` | **D-27**; §4.2 forbids it too |
@@ -54,11 +54,10 @@ erases (`corpus/d28/fin_proof_only.lat` pins that half). The element type of an
 array access came from a `u8` fallback for `own`/`&` receivers and is now the
 element of the array, so the stride is 8 and the load is `i64`.
 
-What the swap still shows is a *different* defect, and the test says so instead of
-going green: `arr.set(i, v)` reaches the backend as
-`call i64 @lat_Arr__set(i64 %v0, …)` with `%v0` a pointer, because LIR calls carry
-no types (D-29). `lat build --target llvm` is therefore still red for §14.1, and
-the §14 build column is still 0 of 10.
+The former D-29 call-ABI failure is also covered here: `arr.set(i, v)` now
+lowers to typed consuming writes and direct stores, and
+`lat build --target llvm` succeeds for this fixture. This is a result for
+`swap.lat`, not a claim that every §14 fixture builds.
 
 ## Still open after this suite
 
@@ -69,6 +68,5 @@ the §14 build column is still 0 of 10.
 - Recovery-on-error `Result` is covered by `tests/ownership_types.rs` with a
   declared helper. The verbatim §14.5 fixture now stops earlier on D-26's
   undeclared `http::parse_id_and_bearer`, not on D-20 ownership.
-- The `build` half of row 1: D-28 is fixed at its own layer, and §14.1 still does
-  not compile because of D-29 (untyped LIR calls). No row of this suite claims a
-  built artifact.
+- The `build` half of row 1 is now checked by a native build of `swap.lat`;
+  other §14 fixtures keep their own, separately measured status.

@@ -43,7 +43,6 @@ pub const NAMES_ONLY: &[&str] = &[
     "E4003", // ASSERT — `assert` lowers, the obligation is not raised
     "E4006", // SEPARATION — region split/merge not implemented
     "E4007", // COST — cost model checks are partial
-    "E5001", // RAW_ESCAPE — `unsafe` blocks are rejected by the language itself
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented
     "E1006", // PACKAGE — CLI-only package diagnostics; the scanner skips lattice-cli

@@ -128,7 +128,9 @@ fn collect(ir: &str) -> std::collections::BTreeMap<String, FunctionFacts> {
             let mut params = Vec::new();
             if let (Some(open), Some(close)) = (line.find('('), line.rfind(')')) {
                 for p in line[open + 1..close].split(',') {
-                    if let Some(pct) = p.find('%') {
+                    // Identified LLVM types also start with `%` (`%struct.Pair`);
+                    // the parameter value is the last marker on the parameter.
+                    if let Some(pct) = p.rfind('%') {
                         params.push(p[pct + 1..].trim().to_string());
                     }
                 }
@@ -175,6 +177,18 @@ fn collect(ir: &str) -> std::collections::BTreeMap<String, FunctionFacts> {
 pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
     let mut errors = Vec::new();
     let facts = collect(ir);
+    // LLVM named types live in a separate namespace from SSA values:
+    // `%struct.Pair = type { ... }` may be used as `ret %struct.Pair`.
+    let named_types: std::collections::BTreeSet<String> = ir
+        .lines()
+        .filter_map(|line| {
+            let (lhs, rhs) = line.trim().split_once(" = type ")?;
+            if rhs.is_empty() {
+                return None;
+            }
+            lhs.trim().strip_prefix('%').map(str::to_string)
+        })
+        .collect();
 
     let mut current: Option<FunctionFacts> = None;
     let mut current_name = String::new();
@@ -314,7 +328,7 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
             if name.is_empty() {
                 continue;
             }
-            if Some(name.to_string()) == defines {
+            if Some(name.to_string()) == defines || named_types.contains(name) {
                 continue;
             }
             if label_offsets.contains(&pos) {

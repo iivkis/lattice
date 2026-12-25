@@ -344,6 +344,34 @@ impl Default for VarRange {
     }
 }
 
+/// A non-arithmetic law that can be used by a reduction's side-condition
+/// certificate. These are declarations of the law, not boolean assertions:
+/// `AxiomApp` checks the goal and the lemma's instantiated law for exact
+/// equality before accepting the application.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MonoidProp {
+    Associative { op: String },
+    Identity { op: String, identity: String },
+    Commutative { op: String },
+}
+
+impl MonoidProp {
+    pub fn associative(op: impl Into<String>) -> MonoidProp {
+        MonoidProp::Associative { op: op.into() }
+    }
+
+    pub fn identity(op: impl Into<String>, identity: impl Into<String>) -> MonoidProp {
+        MonoidProp::Identity {
+            op: op.into(),
+            identity: identity.into(),
+        }
+    }
+
+    pub fn commutative(op: impl Into<String>) -> MonoidProp {
+        MonoidProp::Commutative { op: op.into() }
+    }
+}
+
 /// A proof obligation: `hypotheses ⊨ conclusion`.
 #[derive(Clone, Debug)]
 pub struct Goal {
@@ -352,6 +380,9 @@ pub struct Goal {
     pub ranges: BTreeMap<String, VarRange>,
     /// Human-readable goal for diagnostics.
     pub statement: String,
+    /// A reduction monoid law, when this is a side-condition goal rather than
+    /// a linear-arithmetic goal.
+    pub monoid: Option<MonoidProp>,
 }
 
 impl Goal {
@@ -361,7 +392,12 @@ impl Goal {
             conclusion: Constraint::le(LinExpr::constant(0), "goal"),
             ranges: BTreeMap::new(),
             statement: statement.into(),
+            monoid: None,
         }
+    }
+    pub fn with_monoid(mut self, law: MonoidProp) -> Goal {
+        self.monoid = Some(law);
+        self
     }
     pub fn with_conclusion(mut self, c: LinExpr) -> Goal {
         self.conclusion = Constraint::le(c, "goal");

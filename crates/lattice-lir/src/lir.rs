@@ -1,7 +1,8 @@
 //! The LIR datatypes: an SSA region graph like Core, minus everything erased.
 
-use lattice_ast::core::{Decay, LitVal, RegionId};
+use lattice_ast::core::{Decay, LitVal, ReduceOrder, RegionId};
 use lattice_ast::Hash;
+pub use lattice_core::{reduction_plan, ReduceStep};
 
 /// A LIR value: Core's `ValueId` renumbered after erasure.
 pub type LirValue = u32;
@@ -125,6 +126,13 @@ impl LirTy {
     }
 }
 
+/// One initialized field of an aggregate constructor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LirField {
+    pub offset: u32,
+    pub ty: LirTy,
+}
+
 /// The arithmetic and memory operations LIR keeps.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LirInstr {
@@ -136,6 +144,15 @@ pub enum LirInstr {
         op: String,
         lhs: LirValue,
         rhs: LirValue,
+        ty: LirTy,
+    },
+    /// A three-operand arithmetic operation. In particular, `ffma` must keep
+    /// its addend; lowering it to `Bin` silently changes the operation.
+    Tern {
+        op: String,
+        lhs: LirValue,
+        rhs: LirValue,
+        addend: LirValue,
         ty: LirTy,
     },
     Un {
@@ -172,6 +189,15 @@ pub enum LirInstr {
         value: LirValue,
         ty: LirTy,
     },
+    /// Consuming aggregate update (`arr.with`/`arr.set`): store the element and
+    /// return the updated aggregate value.
+    Update {
+        ptr: LirValue,
+        index: LirValue,
+        value: LirValue,
+        ty: LirTy,
+        result: LirTy,
+    },
     Len(LirValue),
     /// Aggregate construction from `nargs` values.
     Construct {
@@ -179,19 +205,40 @@ pub enum LirInstr {
         variant: Option<String>,
         nargs: u32,
         args: Vec<LirValue>,
+        /// `(byte offset, erased type)` for each retained constructor argument.
+        /// The VM uses the aggregate value directly; LLVM uses these stores.
+        fields: Vec<LirField>,
     },
     Field {
         base: LirValue,
         index: u32,
         ty: LirTy,
+        /// Byte offset in the declared aggregate layout (L4).
+        offset: u32,
     },
     /// Direct call by canonical hash, a runtime builtin, or a bind symbol.
+    /// Both sides of the ABI are explicit: no argument or result is inferred
+    /// from the spelling of `target` (L3).
     Call {
         target: String,
-        args: Vec<LirValue>,
+        args: Vec<(LirValue, LirTy)>,
+        rets: Vec<LirTy>,
+        /// The Core call had multiple flattened return components. Its SSA
+        /// result is an aggregate even when erasure leaves only one LIR return;
+        /// the backends use this to preserve tuple-field projection.
+        aggregate: bool,
     },
     /// `ExplicitZeroize`: overwrite a `Secret` temporary before it dies.
     Zeroize(LirValue),
+    /// An ordered scalar reduction. Unlike `Runtime`, this is a real LIR
+    /// operation: VM and LLVM both lower the same `reduction_plan` below, so
+    /// `seq` and `tree` cannot silently acquire different evaluation orders.
+    Reduce {
+        op: String,
+        args: Vec<LirValue>,
+        order: ReduceOrder,
+        ty: LirTy,
+    },
     /// A call into the runtime recorder (binds, channels, atomics).
     Runtime {
         primitive: String,
@@ -209,6 +256,17 @@ pub enum LirInstr {
     ParJoin {
         lanes: u32,
     },
+    /// A valued `par` join. Unlike the void marker above, this retains the
+    /// lane operands so the VM can construct the result and record the join.
+    /// `ty`/`fields` describe a multi-lane aggregate; a single lane returns
+    /// its operand directly. An erased single-lane result has no operand and
+    /// `ty == None`, and therefore has no LIR result value.
+    ValuedParJoin {
+        lanes: u32,
+        args: Vec<LirValue>,
+        ty: Option<LirTy>,
+        fields: Vec<LirField>,
+    },
 }
 
 impl LirInstr {
@@ -216,17 +274,18 @@ impl LirInstr {
     pub fn family(&self) -> &'static str {
         match self {
             LirInstr::Const(..) | LirInstr::Copy(_) => "move",
-            LirInstr::Bin { .. } | LirInstr::Un { .. } => "arith",
+            LirInstr::Bin { .. } | LirInstr::Tern { .. } | LirInstr::Un { .. } => "arith",
             LirInstr::Cast { .. } => "cast",
             LirInstr::Alloca { .. } | LirInstr::Alloc { .. } | LirInstr::Free(_) => "alloc",
-            LirInstr::Load { .. } | LirInstr::Store { .. } => "mem",
+            LirInstr::Load { .. } | LirInstr::Store { .. } | LirInstr::Update { .. } => "mem",
             LirInstr::Len(_) => "len",
             LirInstr::Construct { .. } | LirInstr::Field { .. } => "aggregate",
             LirInstr::Call { .. } => "call",
             LirInstr::Zeroize(_) => "zeroize",
+            LirInstr::Reduce { .. } => "reduce",
             LirInstr::Runtime { .. } => "runtime",
             LirInstr::FoldBegin { .. } | LirInstr::FoldNext { .. } => "fold",
-            LirInstr::ParJoin { .. } => "join",
+            LirInstr::ParJoin { .. } | LirInstr::ValuedParJoin { .. } => "join",
         }
     }
 }

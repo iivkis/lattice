@@ -187,6 +187,22 @@ fn path_root(e: &Expr) -> Option<String> {
     None
 }
 
+/// Root of a borrow expression. Field, index and dereference operations borrow
+/// their receiver's root; keeping that root is important for `&mut x.field`
+/// and `&mut *x`, which must not be mistaken for an unrelated temporary.
+fn borrow_root(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Unary {
+            op: lattice_ast::surface::UnOp::Deref | lattice_ast::surface::UnOp::MutRef,
+            expr,
+        } => borrow_root(expr),
+        ExprKind::Field { recv, .. }
+        | ExprKind::TupleIndex { recv, .. }
+        | ExprKind::Index { recv, .. } => borrow_root(recv),
+        _ => path_root(e),
+    }
+}
+
 fn collect_expr(
     e: &Expr,
     scope: &mut BTreeSet<String>,
@@ -269,7 +285,20 @@ fn collect_expr(
                 collect_expr(e, scope, uses, in_contract);
             }
         }
-        ExprKind::Unary { expr, .. } => collect_expr(expr, scope, uses, in_contract),
+        ExprKind::Unary { op, expr } => {
+            collect_expr(expr, scope, uses, in_contract);
+            if let Some(name) = borrow_root(expr) {
+                match op {
+                    lattice_ast::surface::UnOp::MutRef => {
+                        note(uses, &name, UseKind::Mutate);
+                    }
+                    lattice_ast::surface::UnOp::Deref => {
+                        note(uses, &name, UseKind::Borrow);
+                    }
+                    _ => {}
+                }
+            }
+        }
         ExprKind::Binary { lhs, rhs, .. } => {
             collect_expr(lhs, scope, uses, in_contract);
             collect_expr(rhs, scope, uses, in_contract);
@@ -313,22 +342,16 @@ fn collect_expr(
             }
         }
         ExprKind::Field { recv, .. } => {
+            // A field read is not automatically a shared borrow of an owned
+            // aggregate: the field may be moved. The footprint pass uses the
+            // binding type to distinguish that case from a Copy/shared read.
             collect_expr(recv, scope, uses, in_contract);
-            if let Some(name) = path_root(recv) {
-                note(uses, &name, UseKind::Borrow);
-            }
         }
         ExprKind::TupleIndex { recv, .. } => {
             collect_expr(recv, scope, uses, in_contract);
-            if let Some(name) = path_root(recv) {
-                note(uses, &name, UseKind::Borrow);
-            }
         }
         ExprKind::Index { recv, index, .. } => {
             collect_expr(recv, scope, uses, in_contract);
-            if let Some(name) = path_root(recv) {
-                note(uses, &name, UseKind::Borrow);
-            }
             collect_expr(index, scope, uses, in_contract);
         }
         ExprKind::MacroCall { .. } => {}

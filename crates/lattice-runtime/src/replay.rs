@@ -72,10 +72,23 @@ pub struct Replay {
 }
 
 impl Replay {
-    /// Parse and validate a trace. A v2 file yields `Err(TooOld)` *with* the
-    /// records attached through `Replay::read_v2`, because a v2 trace must still be
-    /// replayable for verification even though its ordering is not trustworthy.
+    /// Parse and validate a trace. A v2 file yields `Err(TooOld)` after its
+    /// framing, record count, and sequence have been checked. Use `read_v2` when
+    /// the caller needs the records of an old trace for verification without a
+    /// determinism claim.
     pub fn parse(bytes: &[u8]) -> Result<Replay, TraceError> {
+        let replay = Self::parse_validated(bytes)?;
+        if replay.version < LATR_VERSION {
+            Err(TraceError::TooOld(replay.version))
+        } else {
+            Ok(replay)
+        }
+    }
+
+    /// Parse the common wire format and enforce all structural invariants.
+    /// Older versions are returned here so `read_v2` can verify their records,
+    /// but they never bypass count or sequence validation.
+    fn parse_validated(bytes: &[u8]) -> Result<Replay, TraceError> {
         let text = std::str::from_utf8(bytes).map_err(|_| TraceError::NotATrace)?;
         let mut lines = text.lines();
         let head = lines.next().ok_or(TraceError::NotATrace)?;
@@ -110,47 +123,15 @@ impl Replay {
             records,
             declared_version: version,
         };
-        if version < LATR_VERSION {
-            // The records are well-formed; the format's guarantees are not.
-            return Err(TraceError::TooOld(version));
-        }
         replay.check_sequence()?;
         Ok(replay)
     }
 
-    /// Read an old trace for verification only. This is the only door through
-    /// which a `TooOld` trace becomes usable, and the caller must surface `E8003`.
+    /// Read a trace for verification. Old traces remain readable, but only
+    /// after the same count and dense-sequence checks as current traces. The
+    /// caller must surface `E8003` and must not make a determinism claim.
     pub fn read_v2(bytes: &[u8]) -> Result<Replay, TraceError> {
-        match Replay::parse(bytes) {
-            Ok(r) => Ok(r),
-            Err(TraceError::TooOld(_)) => {
-                let text = std::str::from_utf8(bytes).map_err(|_| TraceError::NotATrace)?;
-                let mut lines = text.lines();
-                let head = lines.next().ok_or(TraceError::NotATrace)?;
-                let hf: Vec<&str> = head.split('\t').collect();
-                if hf.len() != 4 || hf[0].as_bytes() != LATR_MAGIC {
-                    return Err(TraceError::NotATrace);
-                }
-                let version: u32 = hf[1].parse().map_err(|_| TraceError::NotATrace)?;
-                let seed: u64 = hf[2].parse().map_err(|_| TraceError::NotATrace)?;
-                let mut records = Vec::new();
-                for (i, line) in lines.enumerate() {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    records.push(
-                        TraceRecord::decode(line).ok_or(TraceError::Malformed { line: i + 2 })?,
-                    );
-                }
-                Ok(Replay {
-                    version: LATR_VERSION,
-                    seed,
-                    records,
-                    declared_version: version,
-                })
-            }
-            Err(e) => Err(e),
-        }
+        Self::parse_validated(bytes)
     }
 
     fn check_sequence(&self) -> Result<(), TraceError> {
@@ -217,6 +198,25 @@ mod tests {
         assert_eq!(d.code, ErrorCode::LatrTooOld);
         assert_eq!(d.code.code(), "E8003");
         assert!(!TraceError::TooOld(2).is_fatal());
+    }
+
+    #[test]
+    fn old_traces_also_validate_count_and_sequence() {
+        let text = String::from_utf8(trace()).expect("utf8");
+        let downgraded = text.replacen("LATR\t3\t", "LATR\t2\t", 1);
+        let bad_count = downgraded.replacen("LATR\t2\t11\t2", "LATR\t2\t11\t3", 1);
+        assert!(matches!(
+            Replay::read_v2(bad_count.as_bytes()),
+            Err(TraceError::CountMismatch { .. })
+        ));
+
+        let mut lines: Vec<String> = downgraded.lines().map(str::to_string).collect();
+        lines[1] = lines[1].replacen("1\t", "7\t", 1);
+        let bad_sequence = lines.join("\n") + "\n";
+        assert!(matches!(
+            Replay::read_v2(bad_sequence.as_bytes()),
+            Err(TraceError::SequenceGap { .. })
+        ));
     }
 
     #[test]

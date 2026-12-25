@@ -12,8 +12,8 @@ use crate::linarith::integer_model;
 use crate::omega::{decide, LiaResult};
 use crate::simplex::Budget;
 use lattice_core::{
-    check_arr, check_proof, ArrCert, ArrRule, CongCert, CostCert, Goal, LemmaTable, ProofCert,
-    SepCert, SetCert, SetFact,
+    check_arr, check_proof, ArrCert, ArrRule, AxiomApp, CongCert, CostCert, Goal, LemmaTable,
+    ProofCert, SepCert, SetCert, SetFact,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +75,9 @@ pub struct Obligation {
     pub sep: Option<SepCert>,
     pub cong: Option<CongCert>,
     pub cost: Option<CostCert>,
+    /// Explicit lemma application for a non-arithmetic side condition. Monoid
+    /// goals never fall through to the arithmetic cascade.
+    pub axiom: Option<AxiomApp>,
     pub lemmas: LemmaTable,
     pub budget_steps: u64,
 }
@@ -93,12 +96,18 @@ impl Obligation {
             sep: None,
             cong: None,
             cost: None,
+            axiom: None,
             lemmas: LemmaTable::default(),
             budget_steps: 20_000,
         }
     }
     pub fn with_budget(mut self, steps: u64) -> Obligation {
         self.budget_steps = steps;
+        self
+    }
+
+    pub fn with_axiom(mut self, axiom: AxiomApp) -> Obligation {
+        self.axiom = Some(axiom);
         self
     }
 }
@@ -117,6 +126,16 @@ impl SolveOutcome {
 
 /// Run one obligation to a verdict.
 pub fn solve(ob: &Obligation) -> SolveOutcome {
+    if ob.goal.monoid.is_some() {
+        return match &ob.axiom {
+            Some(axiom) => certify(ob, ProofCert::AxiomApp(axiom.clone())),
+            None => SolveOutcome::Rejected(Reject::new(
+                "E2002",
+                "UNPROVABLE",
+                "monoid side condition requires an explicit AxiomApp certificate",
+            )),
+        };
+    }
     let mut budget = Budget::new(ob.budget_steps);
     match ob.kind {
         Tactic::Lia | Tactic::Auto => auto(ob, &mut budget),
@@ -312,6 +331,31 @@ mod tests {
             }
             SolveOutcome::Proved(_) => panic!("must not prove a false goal"),
         }
+    }
+
+    #[test]
+    fn monoid_goals_never_use_the_arithmetic_vacuum() {
+        use lattice_core::{LemmaFact, MonoidProp};
+
+        let law = MonoidProp::associative("fadd");
+        let goal = Goal::new("reduction monoid side condition").with_monoid(law.clone());
+        let plain = Obligation::new(goal.clone(), Tactic::Auto);
+        assert!(matches!(solve(&plain), SolveOutcome::Rejected(_)));
+
+        let mut with_lemma = Obligation::new(goal, Tactic::Auto).with_axiom(AxiomApp {
+            lemma: "fadd_assoc".into(),
+            args: vec![],
+            clause: 0,
+            monoid: Some(law.clone()),
+        });
+        with_lemma.lemmas.add(LemmaFact {
+            name: "fadd_assoc".into(),
+            params: vec![],
+            requires: vec![],
+            ensures: vec![],
+            monoid_ensures: vec![law],
+        });
+        assert!(solve(&with_lemma).is_proved());
     }
 
     #[test]

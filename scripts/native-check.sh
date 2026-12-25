@@ -73,9 +73,15 @@ fi
 # 3. Native executable: this needs `clang` on PATH by name, because the backend
 #    probes for it (§11.2 toolchain detection). Rejects are reported, not hidden.
 if command -v clang >/dev/null 2>&1; then
-    if "$LAT" build "$root/scripts/smoke.lat" --target llvm -o "$tmp/exe" >"$tmp/exe.log" 2>&1 \
-        && "$tmp/exe"; then
-        say "native exe (clang)" "ok — built and exits 0"
+    if "$LAT" build "$root/scripts/smoke.lat" --target llvm -o "$tmp/exe" >"$tmp/exe.log" 2>&1; then
+        "$tmp/exe" 3 4 >/dev/null 2>&1
+        native_status=$?
+        if [ "$native_status" -eq 7 ]; then
+            say "native exe (clang)" "ok — add(3, 4) => 7"
+        else
+            say "native exe (clang)" "FAILED — add(3, 4) exit=$native_status"
+            fail=1
+        fi
     else
         say "native exe (clang)" "FAILED — see $tmp/exe.log"
         fail=1
@@ -84,25 +90,61 @@ else
     say "native exe (clang)" "skipped (clang not on PATH)"
 fi
 
+# 3b. The executable shim must pass process arguments and propagate the entry
+#     result, rather than calling every entry with zeroes. The OS exposes the
+#     low eight bits of the C `int` result as the process exit status.
+if command -v clang >/dev/null 2>&1; then
+    cat > "$tmp/native-args.lat" <<'LAT'
+pub fn main(a: u64, b: u64) -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  a + b
+}
+LAT
+    if "$LAT" build "$tmp/native-args.lat" --target llvm -o "$tmp/native-args" >"$tmp/native-args-build.log" 2>&1; then
+        "$tmp/native-args" 20 22 >/dev/null 2>&1
+        args_status=$?
+        "$tmp/native-args" 20 >/dev/null 2>&1
+        missing_status=$?
+        if [ "$args_status" -eq 42 ] && [ "$missing_status" -eq 2 ]; then
+            say "native entry ABI" "ok — 20 + 22 => 42; missing argument => 2"
+        else
+            say "native entry ABI" "FAILED — result=$args_status, missing=$missing_status"
+            fail=1
+        fi
+    else
+        say "native entry ABI" "FAILED — see $tmp/native-args-build.log"
+        fail=1
+    fi
+fi
+
 # 4. VM ≡ LLVM for a single-region function (§11.4, D-11): compile the emitted
 #    code, call it from C, and compare against the VM's own answer. This is a
 #    slice of the conformance claim, not the claim.
 vm=$("$LAT" run "$root/scripts/smoke.lat" --entry add --arg 3 --arg 4 2>/dev/null)
-if [ -n "$CC" ] && "$LAT" build "$root/scripts/smoke.lat" --target c-lib -o "$tmp/libsmoke.a" >/dev/null 2>&1; then
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/smoke.lat" --target c-lib -o "$tmp/libsmoke.a" >"$tmp/c-lib.log" 2>&1; then
+    say "vm == llvm ($CC)" "FAILED — c-lib build; see $tmp/c-lib.log"
+    fail=1
+else
     cat > "$tmp/harness.c" <<'C'
 #include <stdio.h>
 extern long lat_add(long, long);
 int main(void) { printf("%ld\n", lat_add(3, 4)); return 0; }
 C
-    if $CC -O1 "$tmp/harness.c" "$tmp/libsmoke.a" -o "$tmp/harness" >"$tmp/h.log" 2>&1 \
-        && [ "$("$tmp/harness")" = "$vm" ]; then
-        say "vm == llvm ($CC)" "ok ($vm)"
+    if ! ar t "$tmp/libsmoke.a" >"$tmp/ar.log" 2>&1 || [ ! -s "$tmp/ar.log" ]; then
+        say "c-lib archive" "FAILED — ar could not read the artifact; see $tmp/ar.log"
+        fail=1
+    elif ! $CC -O1 "$tmp/harness.c" "$tmp/libsmoke.a" -o "$tmp/harness" >"$tmp/h.log" 2>&1; then
+        say "vm == llvm ($CC)" "FAILED — C link; see $tmp/h.log"
+        fail=1
+    elif [ "$("$tmp/harness")" = "$vm" ]; then
+        say "vm == llvm ($CC)" "ok ($vm; archive verified)"
     else
-        say "vm == llvm ($CC)" "MISMATCH or failed — vm=$vm, see $tmp/h.log"
+        say "vm == llvm ($CC)" "MISMATCH — vm=$vm"
         fail=1
     fi
-else
-    say "vm == llvm" "skipped (needs an IR compiler and c-lib support)"
 fi
 
 # 5. The VM is the executor that works: prove it once per run.

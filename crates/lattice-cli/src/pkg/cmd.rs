@@ -139,13 +139,16 @@ fn write_all(files: &[(PathBuf, String)]) -> PkgResult<()> {
 }
 
 /// Replace the `[dependencies]` section with `deps`, keeping comments.
-pub fn set_dependencies(text: &str, deps: &[(String, String)]) -> String {
+pub fn set_dependencies(text: &str, deps: &[(String, String, Option<String>)]) -> String {
     let mut lines = Vec::new();
     let mut in_deps = false;
     let mut seen = false;
     let entries: Vec<String> = deps
         .iter()
-        .map(|(p, v)| format!("\"{p}\" = \"{v}\""))
+        .map(|(p, v, local)| match local {
+            Some(path) => format!("\"{p}\" = {{ path = \"{path}\", version = \"{v}\" }}"),
+            None => format!("\"{p}\" = \"{v}\""),
+        })
         .collect();
     for line in text.lines() {
         let t = line.trim();
@@ -184,12 +187,19 @@ fn covers(req: &str, path: &str) -> bool {
     path == req || path.starts_with(&format!("{req}/"))
 }
 
-fn deps_map(m: &Manifest) -> BTreeMap<String, String> {
-    resolve::deps_of(m).into_iter().collect()
+fn deps_map(m: &Manifest) -> BTreeMap<String, (String, Option<String>)> {
+    m.dependencies
+        .iter()
+        .map(|(p, v, local)| (p.clone(), (v.clone(), local.clone())))
+        .collect()
 }
 
-fn as_pairs(m: &BTreeMap<String, String>) -> Vec<(String, String)> {
-    m.iter().map(|(p, v)| (p.clone(), v.clone())).collect()
+fn as_dependencies(
+    m: &BTreeMap<String, (String, Option<String>)>,
+) -> Vec<(String, String, Option<String>)> {
+    m.iter()
+        .map(|(p, (v, local))| (p.clone(), v.clone(), local.clone()))
+        .collect()
 }
 
 /// Retraction (§1.3.2): listed in the target's own manifest or in the newest
@@ -229,19 +239,23 @@ fn retracted(remote: &Remote, version: &str, commit: &str) -> bool {
 fn commit_selection(
     ctx: &Ctx,
     p: &Project,
-    deps: &BTreeMap<String, String>,
+    deps: &BTreeMap<String, (String, Option<String>)>,
 ) -> PkgResult<(Graph, Lock)> {
-    // Path requirements and [replace] are refused until they are implemented.
-    resolve::root_requirements(&p.manifest)?;
-    let roots = as_pairs(deps);
-    let graph = resolve::resolve(ctx, &roots)?;
-    // A locked `path@version` must keep its commit: a moved tag is a
-    // HASH_MISMATCH, never a silent re-pin (§1.3.7). Only a different version
-    // (add, upgrade) selects a new commit.
+    let mut effective = p.manifest.clone();
+    effective.dependencies = as_dependencies(deps);
+    let roots = resolve::root_requirements(&effective)?;
+    let graph = resolve::resolve(ctx, &roots, &effective.replace, &p.dir)?;
+    // A locked Git `path@version` must keep its commit: a moved tag is a
+    // HASH_MISMATCH, never a silent re-pin (§1.3.7). A Git ↔ path replacement
+    // is a different source, not a moved tag, and is allowed at the same version.
     if let Some(old) = read_lock(p)? {
         for m in &old.modules {
             if let Some(sel) = graph.selected.get(&m.path) {
-                if sel.version == m.version && sel.commit != m.commit {
+                if m.origin != "path"
+                    && sel.local.is_none()
+                    && sel.version == m.version
+                    && sel.commit != m.commit
+                {
                     return Err(PkgError::new(
                         ErrorCode::Lock,
                         "HASH_MISMATCH",
@@ -254,7 +268,7 @@ fn commit_selection(
             }
         }
     }
-    let text = set_dependencies(&p.text, &roots);
+    let text = set_dependencies(&p.text, &effective.dependencies);
     let new_manifest = Manifest::parse(&text).map_err(|e| {
         PkgError::new(
             ErrorCode::Parse,
@@ -533,7 +547,7 @@ fn add(args: &Args, ctx: &Ctx, queries: &[String]) -> PkgResult<i32> {
                 format!("`{path}@{v}` is retracted; pass --allow-retracted to add it"),
             ));
         }
-        deps.insert(path.to_string(), v.clone());
+        deps.insert(path.to_string(), (v.clone(), None));
         added.push(format!("added {path} {v}"));
     }
     let (graph, lock) = commit_selection(ctx, &p, &deps)?;
@@ -639,7 +653,7 @@ fn tidy(args: &Args, ctx: &Ctx) -> PkgResult<i32> {
         match chosen {
             Some((m, v)) => {
                 added.push(format!("added {m} {v}"));
-                deps.insert(m, v);
+                deps.insert(m, (v, None));
             }
             None => {
                 return Err(PkgError::new(
@@ -726,12 +740,19 @@ fn upgrade(args: &Args, ctx: &Ctx, named: &[String]) -> PkgResult<i32> {
     };
     let mut lines = Vec::new();
     for t in targets {
-        let current = deps[&t].clone();
+        let (current, local) = deps[&t].clone();
+        if local.is_some() {
+            // A path requirement names a local source, not a repository tag.
+            // Upgrade must not fetch it or silently turn it into a remote
+            // requirement when another dependency is upgraded.
+            lines.push(format!("path requirement {t} is unchanged"));
+            continue;
+        }
         let remote = fetch::open(ctx, &t)?;
         match latest_same_major(&remote, &t, &current)? {
             Some((v, _)) => {
                 lines.push(format!("upgraded {t} {current} -> {v}"));
-                deps.insert(t, v);
+                deps.insert(t, (v, None));
             }
             None => lines.push(format!("{t} {current} is current")),
         }
@@ -747,6 +768,22 @@ fn upgrade(args: &Args, ctx: &Ctx, named: &[String]) -> PkgResult<i32> {
     Ok(OK)
 }
 
+fn path_tree(project: &Project, module: &lattice_ast::manifest::LockModule) -> PkgResult<String> {
+    let dir = resolve::local_source(&project.dir, module);
+    let tree = fetch::tree_of(&dir)?;
+    if tree != module.tree {
+        return Err(PkgError::new(
+            ErrorCode::Lock,
+            "HASH_MISMATCH",
+            format!(
+                "path module `{}` has tree {tree}, lat.lock pins {}",
+                module.path, module.tree
+            ),
+        ));
+    }
+    Ok(tree)
+}
+
 fn download(args: &Args, ctx: &Ctx, named: &[String]) -> PkgResult<i32> {
     let p = locate()?;
     let lock = require_lock(&p)?;
@@ -758,8 +795,12 @@ fn download(args: &Args, ctx: &Ctx, named: &[String]) -> PkgResult<i32> {
         if only.as_deref().map(|o| o != m.path).unwrap_or(false) {
             continue;
         }
-        let remote = fetch::open(ctx, &m.path)?;
-        let tree = fetch::install(ctx, &remote, &m.version, &m.commit, Some(&m.tree))?;
+        let tree = if m.origin == "path" {
+            path_tree(&p, m)?
+        } else {
+            let remote = fetch::open(ctx, &m.path)?;
+            fetch::install(ctx, &remote, &m.version, &m.commit, Some(&m.tree))?
+        };
         rows.push((m.path.clone(), m.version.clone(), m.commit.clone(), tree));
     }
     emit(
@@ -783,6 +824,10 @@ fn verify(args: &Args, ctx: &Ctx) -> PkgResult<i32> {
     }
     let mut lines = Vec::new();
     for m in &lock.modules {
+        if m.origin == "path" {
+            path_tree(&p, m)?;
+            continue;
+        }
         let dir = ctx.src_dir(&m.path, &m.version);
         if fetch::read_marker(&dir).is_some() {
             let tree = fetch::tree_of(&dir)?;
@@ -848,6 +893,9 @@ fn verify(args: &Args, ctx: &Ctx) -> PkgResult<i32> {
 fn lock_retractions(ctx: &Ctx, lock: &Lock) -> Vec<String> {
     let mut out = Vec::new();
     for m in &lock.modules {
+        if m.origin == "path" {
+            continue;
+        }
         let Ok(remote) = fetch::open(ctx, &m.path) else {
             continue;
         };
@@ -1048,9 +1096,14 @@ fn vendor(args: &Args, ctx: &Ctx) -> PkgResult<i32> {
     std::fs::create_dir_all(&tmp).map_err(fetch::io_err)?;
     let built = (|| -> PkgResult<()> {
         for m in &lock.modules {
-            let remote = fetch::open(ctx, &m.path)?;
-            fetch::install(ctx, &remote, &m.version, &m.commit, Some(&m.tree))?;
-            let src = ctx.src_dir(&m.path, &m.version);
+            let src = if m.origin == "path" {
+                path_tree(&p, m)?;
+                resolve::local_source(&p.dir, m)
+            } else {
+                let remote = fetch::open(ctx, &m.path)?;
+                fetch::install(ctx, &remote, &m.version, &m.commit, Some(&m.tree))?;
+                ctx.src_dir(&m.path, &m.version)
+            };
             let files =
                 package_files(&src).map_err(|s| PkgError::new(ErrorCode::Fetch, "FETCH", s))?;
             fetch::copy_files(&files, &tmp.join(&m.path))?;

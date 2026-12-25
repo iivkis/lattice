@@ -4,12 +4,16 @@
 //! Every command goes through the *same* function, so `lat stats` can never
 //! report on a program `lat check` would reject: there is one program.
 
+use lattice_ast::core::CertRef;
 use lattice_ast::core::CoreProgram;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
+use lattice_core::cert_check::{check_proof, LemmaFact, LemmaTable};
 use lattice_expand::check::{expand_module, ExpandConfig, Expansion};
 use lattice_expand::gates::CrateShape;
 use lattice_expand::lower::{ObligationKind, ObligationRequest};
+use lattice_lir::erase::stored_lir_ty;
+use lattice_lir::{lir::LirTy, LayoutEnv, Repr};
 use lattice_solver::counterexample::Reject;
 use lattice_solver::tactics::{solve, Obligation, SolveOutcome, Tactic};
 
@@ -31,6 +35,144 @@ impl Analyzed {
     pub fn function_names(&self) -> Vec<String> {
         self.core.functions.iter().map(|f| f.name.clone()).collect()
     }
+}
+
+/// Build the type layout used by both export validation and erasure. Keeping
+/// this in the shared pipeline prevents `lat check` from counting a runtime
+/// `Fin` return differently from the LIR backend.
+pub fn layout_env(expansion: &Expansion) -> LayoutEnv {
+    let mut layout = LayoutEnv::default();
+    for name in expansion.types.enums.keys() {
+        layout.add_aggregate(name.clone());
+    }
+    for (name, s) in &expansion.types.structs {
+        layout.add_named_struct(
+            name.clone(),
+            if s.repr_c { Repr::C } else { Repr::None },
+            s.fields.clone(),
+        );
+    }
+    layout
+}
+
+/// §7.1 permits at most one non-erased result at a C export boundary. Check
+/// the lowered Core signature, rather than just the source tuple spelling, so
+/// erased/proof-only components do not cause a false rejection. Module items
+/// are visited recursively because export symbols are qualified after lowering.
+fn validate_export_returns(core: &CoreProgram, expansion: &Expansion) -> Vec<Diagnostic> {
+    let layout = layout_env(expansion);
+    fn visit(
+        items: &[lattice_ast::surface::Item],
+        module: &mut Vec<String>,
+        core: &CoreProgram,
+        layout: &LayoutEnv,
+        out: &mut Vec<Diagnostic>,
+    ) {
+        for item in items {
+            match &item.kind {
+                lattice_ast::surface::ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        module.push(m.name.name.clone());
+                        visit(inner, module, core, layout, out);
+                        module.pop();
+                    }
+                }
+                lattice_ast::surface::ItemKind::Fn(decl) if item.has_attr("export") => {
+                    let qualified = if module.is_empty() {
+                        decl.name.name.clone()
+                    } else {
+                        format!("{}::{}", module.join("::"), decl.name.name)
+                    };
+                    let function = core.functions.iter().find(|f| f.name == qualified);
+                    let non_erased = function
+                        .map(|f| {
+                            f.rets
+                                .iter()
+                                .filter(|ty| stored_lir_ty(ty, layout).is_some())
+                                .count()
+                        })
+                        .unwrap_or_else(|| {
+                            decl.ret
+                                .as_ref()
+                                .map(|r| {
+                                    r.components
+                                        .iter()
+                                        .filter(|component| {
+                                            stored_lir_ty(&component.ty, layout).is_some()
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0)
+                        });
+                    let span = decl.ret.as_ref().map(|r| r.span).unwrap_or(decl.span);
+                    if non_erased == 1 {
+                        let return_ty = function
+                            .and_then(|f| {
+                                if f.rets.len() == 1 {
+                                    f.rets.first()
+                                } else {
+                                    None
+                                }
+                            })
+                            .or_else(|| {
+                                decl.ret.as_ref().and_then(|r| {
+                                    if r.components.len() == 1 {
+                                        r.components.first().map(|c| &c.ty)
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+                        if let Some(LirTy::Struct { name, size, .. }) =
+                            return_ty.and_then(|ty| stored_lir_ty(ty, layout))
+                        {
+                            let valid = size > 0
+                                && matches!(
+                                    layout.structs.get(&name),
+                                    Some((Repr::C, fields)) if !fields.is_empty()
+                                );
+                            if !valid {
+                                out.push(
+                                    Diagnostic::new(
+                                        ErrorCode::NotPodCabi,
+                                        span,
+                                        format!(
+                                            "export `{qualified}` returns aggregate `{name}`, but C aggregate returns require a non-empty #[repr(\"C\")] struct"
+                                        ),
+                                    )
+                                    .with_subcode("NOT_CABI"),
+                                );
+                            }
+                        }
+                    }
+                    if non_erased <= 1 {
+                        continue;
+                    }
+                    out.push(
+                        Diagnostic::new(
+                            ErrorCode::RawEscape,
+                            span,
+                            format!(
+                                "MULTI_VALUE_EXPORT: multi-value export `{qualified}` has {non_erased} non-erased return values; §7.1 permits at most one. Wrap the results in a `#[repr(\"C\")]` struct"
+                            ),
+                        )
+                        .with_subcode("RAW_ESCAPE"),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut diagnostics = Vec::new();
+    visit(
+        &expansion.items,
+        &mut Vec::new(),
+        core,
+        &layout,
+        &mut diagnostics,
+    );
+    diagnostics
 }
 
 /// Analysis options that map onto declared policy rather than convenience.
@@ -90,7 +232,7 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
         .facts
         .clone()
         .unwrap_or_else(lattice_expand::cfg::TargetFacts::linux_x86_64);
-    let ex = expand_module(
+    let mut ex = expand_module(
         &file.items,
         &ExpandConfig {
             policy: opts.policy,
@@ -104,17 +246,65 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
     diagnostics.extend(ex.policy.iter().cloned());
     // Obligations are solved by the same solver the compiler uses; a rejection
     // becomes an E4002/E4003/E4004-family diagnostic carrying its CE (§15).
+    // Non-arithmetic certificates are re-checked independently of the solver.
+    let mut lemmas = LemmaTable::default();
+    for (name, laws) in &ex.types.diff_laws {
+        lemmas.add(LemmaFact {
+            name: name.clone(),
+            params: Vec::new(),
+            requires: Vec::new(),
+            ensures: Vec::new(),
+            monoid_ensures: laws.clone(),
+        });
+    }
+    let mut proved = Vec::new();
     for req in &ex.lowered.reqs {
+        if let Some(proof) = &req.proof {
+            match check_proof(&req.goal, proof, &lemmas) {
+                Ok(()) => proved.push((req.clone(), proof.clone())),
+                Err(error) => {
+                    let mut reject = Reject::new("E2002", "CERT", error.message);
+                    if let Some(residual) = error.residual {
+                        reject = reject.with_residual(residual);
+                    }
+                    diagnostics.push(reject_diagnostic(req, reject));
+                }
+            }
+            continue;
+        }
         let mut ob = Obligation::new(req.goal.clone(), tactic_for(req.kind));
         ob.budget_steps = opts.budget_steps;
+        ob.lemmas = lemmas.clone();
         if let SolveOutcome::Rejected(r) = solve(&ob) {
             diagnostics.push(reject_diagnostic(req, r));
         }
     }
-    order(&mut diagnostics);
+    for (req, proof) in proved {
+        let Some(site) = req.site else {
+            continue;
+        };
+        if let Some(function) = ex
+            .lowered
+            .funcs
+            .iter_mut()
+            .find(|function| function.name == req.function)
+        {
+            if let Some(region) = function.regions.iter_mut().find(|r| r.id == site.region) {
+                if let Some(instruction) = region.instrs.get_mut(site.instr) {
+                    instruction.cert = Some(CertRef::new(
+                        req.id,
+                        proof.kind(),
+                        lattice_ast::hash::hash_str(&format!("{req:?}:{proof:?}")).to_string(),
+                    ));
+                }
+            }
+        }
+    }
     let core = CoreProgram {
         functions: ex.lowered.funcs.clone(),
     };
+    diagnostics.extend(validate_export_returns(&core, &ex));
+    order(&mut diagnostics);
     Analyzed {
         path: path.into(),
         src: src.into(),
@@ -247,6 +437,7 @@ fn error_code(code: &str) -> ErrorCode {
         "E5003" => HeaderMismatch,
         "E5004" => Shim,
         "E5005" => Backend,
+        "E5006" => Erasure,
         "E6001" => ChorLocality,
         "E6002" => ChorKoc,
         "E6003" => ChorShape,
@@ -293,7 +484,7 @@ pub fn order(diags: &mut [Diagnostic]) {
 fn class(code: ErrorCode) -> u8 {
     match code.code() {
         c if c.starts_with("E1") => 0,
-        "E5005" | "E5004" => 7,
+        "E5005" | "E5006" | "E5004" => 7,
         c if c.starts_with("E5") => 1,
         c if c.starts_with("E2") => 2,
         c if c.starts_with("E3") => 3,
@@ -309,18 +500,53 @@ pub fn tool_diagnostic(code: ErrorCode, sub: &'static str, msg: impl Into<String
     Diagnostic::new(code, Span::dummy(), msg).with_subcode(sub)
 }
 
-/// Names of `#[test]` functions in source order (attributes are visible on the
-/// expanded items, which is also what `lat test` runs).
-pub fn test_names(a: &Analyzed) -> Vec<String> {
+/// A source test and its explicit semantic §16 suite assignments.
+/// Plain `#[test]` has no numbered assignment and therefore runs in `all`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestCase {
+    pub name: String,
+    pub suites: Vec<usize>,
+}
+
+/// Tests in source order (attributes are visible on the expanded items).
+pub fn test_cases(a: &Analyzed) -> Vec<TestCase> {
+    use lattice_ast::surface::{AttrArg, AttrValue};
     let Some(ex) = &a.expansion else {
         return Vec::new();
     };
     let mut out = Vec::new();
     for item in &ex.items {
         if let lattice_ast::surface::ItemKind::Fn(f) = &item.kind {
-            let is_test = item.attrs.iter().any(|attr| attr.name() == "test");
+            let mut suites = Vec::new();
+            let mut is_test = false;
+            for attr in &item.attrs {
+                if attr.name() != "test" {
+                    continue;
+                }
+                is_test = true;
+                let lattice_ast::surface::Attr::Plain { args, .. } = attr else {
+                    continue;
+                };
+                for arg in args {
+                    let value = match arg {
+                        AttrArg::Lit(AttrValue::Int(value)) => Some(*value),
+                        AttrArg::NameValue(id, AttrValue::Int(value)) if id.name == "suite" => {
+                            Some(*value)
+                        }
+                        _ => None,
+                    };
+                    if let Some(value) = value.and_then(|v| usize::try_from(v).ok()) {
+                        if (1..=33).contains(&value) && !suites.contains(&value) {
+                            suites.push(value);
+                        }
+                    }
+                }
+            }
             if is_test {
-                out.push(f.name.name.clone());
+                out.push(TestCase {
+                    name: f.name.name.clone(),
+                    suites,
+                });
             }
         }
     }
@@ -367,7 +593,10 @@ mod tests {
     fn test_attributes_are_discovered() {
         let src = "#[test]\nfn t_one() eff() cost(time <= 2, work <= 2, mem = 0) { }\n";
         let a = analyze("t.lat", src, &Options::default());
-        assert_eq!(test_names(&a), vec!["t_one"]);
+        let cases = test_cases(&a);
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].name, "t_one");
+        assert!(cases[0].suites.is_empty());
     }
 
     fn messages(a: &Analyzed) -> Vec<String> {

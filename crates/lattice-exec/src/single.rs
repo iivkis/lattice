@@ -21,6 +21,13 @@ pub enum Poll {
 pub trait Job {
     fn poll(&mut self) -> Poll;
     fn name(&self) -> &str;
+
+    /// Poll with the executor's per-run context. Custom jobs that only implement
+    /// `poll` retain their old behavior; closure jobs override this hook so
+    /// `cx.spawn` and `cx.step` are not silently sent to a bare context.
+    fn poll_with_cx(&mut self, _cx: &mut Cx) -> Poll {
+        self.poll()
+    }
 }
 
 impl<F> Job for F
@@ -28,9 +35,13 @@ where
     F: FnMut(&mut Cx) -> Poll,
 {
     fn poll(&mut self) -> Poll {
-        // A bare closure gets no context; jobs that need one use `JobFn`.
+        // Direct calls still have a bare context. The executor uses
+        // `poll_with_cx`, which is the path that owns spawned work and steps.
         let mut cx = Cx::bare();
         self(&mut cx)
+    }
+    fn poll_with_cx(&mut self, cx: &mut Cx) -> Poll {
+        self(cx)
     }
     fn name(&self) -> &str {
         "<closure>"
@@ -134,37 +145,70 @@ impl Single {
 
     /// Drive the executor until every job has completed (or the budget is hit).
     pub fn run(&mut self) -> Result<RunReport, TaskError> {
-        while let Some(id) = self.ready.pop_front() {
+        self.drive(None)
+    }
+
+    /// Run with a hard bound on polls, for tests that must not hang.
+    ///
+    /// The bound applies to this invocation, including jobs requeued by
+    /// `Pending`. If work remains when the bound is reached, the jobs stay in
+    /// the queue and `TaskError::Budget` is returned; a completed queue returns
+    /// the report even when it finished on the final permitted poll.
+    pub fn run_bounded(&mut self, max_polls: usize) -> Result<RunReport, TaskError> {
+        self.drive(Some(max_polls))
+    }
+
+    fn drive(&mut self, max_polls: Option<usize>) -> Result<RunReport, TaskError> {
+        let mut polls = 0usize;
+        let mut steps = 0u64;
+        loop {
+            if self.ready.is_empty() {
+                return Ok(self.report.clone());
+            }
+            if max_polls.is_some_and(|max| polls >= max) {
+                return Err(TaskError::Budget);
+            }
+            let id = self.ready.pop_front().expect("ready queue checked above");
             let Some((name, mut job)) = self.jobs.remove(&id) else {
                 continue;
             };
             self.report.jobs_run += 1;
+            polls += 1;
             let mut cx = Cx::new();
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.poll()));
-            self.report.steps += cx.steps;
-            if self.report.steps > STEP_BUDGET {
-                self.report.panics += 0;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job.poll_with_cx(&mut cx)
+            }));
+
+            // Polls are counted by `jobs_run`; `steps` is the explicit work
+            // budget consumed through `Cx::step`.
+            steps = steps.saturating_add(cx.steps);
+            self.report.steps = self.report.steps.saturating_add(cx.steps);
+
+            // Children belong to the executor, not to the outcome variant.
+            // In particular, a panic, failure, or budget exit must not drop them.
+            for (child_name, child) in cx.take_spawned() {
+                self.spawn(child_name, child);
+            }
+
+            if steps > STEP_BUDGET {
                 self.jobs.insert(id, (name, job));
+                self.ready.push_front(id);
                 return Err(TaskError::Budget);
             }
             match outcome {
                 Err(_) => {
                     self.report.panics += 1;
+                    // A panicking job is finished, not resumable. Its children
+                    // have already been submitted and remain runnable.
                     return Err(TaskError::Panic(name));
                 }
                 Ok(Poll::Ready(v)) => {
                     self.results.insert(id, v);
-                    for (_n, child) in cx.take_spawned() {
-                        self.spawn("child", child);
-                    }
                 }
                 Ok(Poll::Pending) => {
                     // Suspended: the job goes back to the ready queue after the
                     // jobs that are already runnable (§12.6 "resumption order is
                     // suspension order").
-                    for (n, child) in cx.take_spawned() {
-                        self.spawn(n, child);
-                    }
                     self.jobs.insert(id, (name, job));
                     self.ready.push_back(id);
                 }
@@ -174,22 +218,6 @@ impl Single {
                 }
             }
         }
-        Ok(self.report.clone())
-    }
-
-    /// Run with a hard bound on polls, for tests that must not hang.
-    pub fn run_bounded(&mut self, max_polls: usize) -> Result<RunReport, TaskError> {
-        for _ in 0..max_polls {
-            let before = self.report.jobs_run;
-            self.run()?;
-            if self.ready.is_empty() {
-                return Ok(self.report.clone());
-            }
-            if self.report.jobs_run == before {
-                return Err(TaskError::Budget);
-            }
-        }
-        Err(TaskError::Budget)
     }
 
     pub fn report(&self) -> &RunReport {
@@ -262,6 +290,138 @@ mod tests {
             other => panic!("expected a panic report, got {other:?}"),
         }
         assert_eq!(ex.report().panics, 1);
+    }
+
+    #[test]
+    fn closure_jobs_receive_context_and_spawned_children_are_driven() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let child_ran = Rc::new(Cell::new(false));
+        let observed = Rc::clone(&child_ran);
+        let mut ex = Single::new(ExecutorMode::Deterministic);
+        ex.spawn(
+            "parent",
+            Box::new(move |cx: &mut Cx| {
+                cx.step();
+                let child_ran = Rc::clone(&observed);
+                cx.spawn(
+                    JobId(99),
+                    Box::new(move |_cx: &mut Cx| {
+                        child_ran.set(true);
+                        Poll::Ready(5)
+                    }),
+                );
+                Poll::Ready(7)
+            }),
+        );
+        let report = ex.run().expect("parent and child run");
+        assert!(child_ran.get(), "the spawned closure ran");
+        assert_eq!(report.spawns, 2);
+        assert_eq!(report.jobs_run, 2);
+        assert_eq!(report.steps, 1, "only the explicit Cx::step is work");
+    }
+
+    #[test]
+    fn a_panicking_parent_does_not_drop_its_spawned_child() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let child_ran = Rc::new(Cell::new(false));
+        let observed = Rc::clone(&child_ran);
+        let mut ex = Single::new(ExecutorMode::Deterministic);
+        ex.spawn(
+            "boom",
+            Box::new(move |cx: &mut Cx| -> Poll {
+                let child_ran = Rc::clone(&observed);
+                cx.spawn(
+                    JobId(99),
+                    Box::new(move |_cx: &mut Cx| {
+                        child_ran.set(true);
+                        Poll::Ready(1)
+                    }),
+                );
+                panic!("boom");
+            }),
+        );
+        assert!(matches!(ex.run(), Err(TaskError::Panic(name)) if name == "boom"));
+        assert_eq!(ex.report().spawns, 2);
+        ex.run().expect("the spawned child remains runnable");
+        assert!(child_ran.get());
+    }
+
+    #[test]
+    fn a_failed_parent_does_not_drop_its_spawned_child() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let child_ran = Rc::new(Cell::new(false));
+        let observed = Rc::clone(&child_ran);
+        let mut ex = Single::new(ExecutorMode::Deterministic);
+        ex.spawn(
+            "fail",
+            Box::new(move |cx: &mut Cx| {
+                let child_ran = Rc::clone(&observed);
+                cx.spawn(
+                    JobId(99),
+                    Box::new(move |_cx: &mut Cx| {
+                        child_ran.set(true);
+                        Poll::Ready(1)
+                    }),
+                );
+                Poll::Failed(TaskError::Closed)
+            }),
+        );
+        assert_eq!(ex.run(), Err(TaskError::Closed));
+        assert_eq!(ex.report().spawns, 2);
+        ex.run().expect("the child remains runnable after failure");
+        assert!(child_ran.get());
+    }
+
+    #[test]
+    fn a_budget_exit_requeues_the_job_and_its_child() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let first = Rc::new(Cell::new(true));
+        let child_ran = Rc::new(Cell::new(false));
+        let attempts = Rc::clone(&first);
+        let observed = Rc::clone(&child_ran);
+        let mut ex = Single::new(ExecutorMode::Deterministic);
+        ex.spawn(
+            "budget",
+            Box::new(move |cx: &mut Cx| {
+                let child_ran = Rc::clone(&observed);
+                cx.spawn(
+                    JobId(99),
+                    Box::new(move |_cx: &mut Cx| {
+                        child_ran.set(true);
+                        Poll::Ready(1)
+                    }),
+                );
+                if attempts.replace(false) {
+                    cx.steps = STEP_BUDGET;
+                    cx.step();
+                    Poll::Pending
+                } else {
+                    Poll::Ready(7)
+                }
+            }),
+        );
+        assert_eq!(ex.run(), Err(TaskError::Budget));
+        assert_eq!(ex.report().spawns, 2);
+        ex.run().expect("a new drive gets a fresh step budget");
+        assert!(child_ran.get());
+    }
+
+    #[test]
+    fn run_bounded_stops_a_pending_job_without_losing_it() {
+        let mut ex = Single::new(ExecutorMode::Deterministic);
+        ex.spawn("pending", Box::new(|_: &mut Cx| Poll::Pending));
+        let error = ex.run_bounded(3).expect_err("three polls are the bound");
+        assert_eq!(error, TaskError::Budget);
+        assert_eq!(ex.report().jobs_run, 3);
+        assert_eq!(ex.report().steps, 0, "polls are not step-budget work");
     }
 
     #[test]

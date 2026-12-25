@@ -8,7 +8,6 @@ license.workspace = true
 lattice-ast.workspace = true
 lattice-lir.workspace = true
 lattice-core.workspace = true
-lattice-exec.workspace = true
 lattice-runtime.workspace = true
 lattice-llvm.workspace = true
 

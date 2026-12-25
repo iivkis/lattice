@@ -7,7 +7,10 @@ use crate::verify::verify_ir;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::lir::LirProgram;
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// What to build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +56,117 @@ fn backend_error(msg: impl Into<String>) -> Diagnostic {
     Diagnostic::new(ErrorCode::Backend, Span::dummy(), msg).with_subcode("BACKEND")
 }
 
+/// Hosted allocation support linked into executables and shared libraries.
+///
+/// The first 64 bytes hold a private header; the returned pointer is another
+/// 64-byte boundary, so both the header and the user allocation are aligned.
+/// The header stores the byte length used by `lat_alloc_len`. `malloc` failure
+/// is a fail-stop, never a null pointer that safe LIR subsequently dereferences.
+/// Static libraries deliberately do not link this file: their C caller owns the
+/// runtime ABI and may provide a different allocator.
+const HOSTED_RUNTIME_C: &str = r#"#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define LAT_ALIGN 64u
+#define LAT_HEADER_BYTES 64u
+#define LAT_MAGIC UINT64_C(0x4c415454)
+
+typedef struct {
+  uint64_t len;
+  uint64_t magic;
+} LatHeader;
+
+static void lat_oom(void) { abort(); }
+
+void *lat_alloc(uint64_t n) {
+  if (n == 0) n = 1;
+  if (n > (uint64_t)(SIZE_MAX - LAT_HEADER_BYTES - (LAT_ALIGN - 1))) lat_oom();
+  size_t total = (size_t)n + LAT_HEADER_BYTES;
+  total = (total + (LAT_ALIGN - 1)) & ~(size_t)(LAT_ALIGN - 1);
+  void *raw = aligned_alloc(LAT_ALIGN, total);
+  if (raw == NULL) lat_oom();
+  LatHeader *h = (LatHeader *)raw;
+  h->len = n;
+  h->magic = LAT_MAGIC;
+  void *user = (char *)raw + LAT_HEADER_BYTES;
+  memset(user, 0, (size_t)n);
+  return user;
+}
+
+void lat_free(void *p) {
+  if (p == NULL) return;
+  LatHeader *h = (LatHeader *)((char *)p - LAT_HEADER_BYTES);
+  if (h->magic != LAT_MAGIC) abort();
+  h->magic = 0;
+  free(h);
+}
+
+uint64_t lat_alloc_len(const void *p) {
+  if (p == NULL) abort();
+  const LatHeader *h = (const LatHeader *)((const char *)p - LAT_HEADER_BYTES);
+  if (h->magic != LAT_MAGIC) abort();
+  return h->len;
+}
+"#;
+
+static RUNTIME_SOURCE_ID: AtomicU64 = AtomicU64::new(0);
+
+struct RuntimeSource {
+    path: PathBuf,
+}
+
+impl Drop for RuntimeSource {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn needs_hosted_runtime(ir: &str) -> bool {
+    const DECLARATIONS: [&str; 3] = [
+        "declare ptr @lat_alloc(i64)",
+        "declare void @lat_free(ptr)",
+        "declare i64 @lat_alloc_len(ptr)",
+    ];
+    ir.lines().any(|line| DECLARATIONS.contains(&line))
+}
+
+fn write_hosted_runtime() -> Result<RuntimeSource, Diagnostic> {
+    for _ in 0..128 {
+        let id = RUNTIME_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "lattice-hosted-runtime-{}-{id}.c",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(HOSTED_RUNTIME_C.as_bytes()) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(backend_error(format!(
+                        "cannot write hosted runtime `{}`: {error}",
+                        path.display()
+                    )));
+                }
+                return Ok(RuntimeSource { path });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(backend_error(format!(
+                    "cannot create hosted runtime `{}`: {error}",
+                    path.display()
+                )))
+            }
+        }
+    }
+    Err(backend_error(
+        "cannot allocate a unique hosted runtime source path",
+    ))
+}
+
 impl Artifacts {
     /// The C11 header for `#[export]` functions (§11.2).
     pub fn header(program: &LirProgram) -> String {
@@ -68,7 +182,13 @@ pub fn build(
     toolchain: &Toolchain,
     out: &str,
 ) -> Result<Artifacts, Diagnostic> {
-    let ir = emit_module(program, opts);
+    let mut emission_opts = opts.clone();
+    if target == BuildTarget::FreestandingObj {
+        // A freestanding object is linked by its platform runtime, not by a C
+        // process entry shim.
+        emission_opts.emit_main = false;
+    }
+    let ir = emit_module(program, &emission_opts)?;
     if std::env::var("LAT_DUMP_IR").is_ok() {
         eprintln!("{}", ir);
     }
@@ -94,6 +214,25 @@ pub fn build(
     std::fs::write(&ll_path, &ir)
         .map_err(|e| backend_error(format!("cannot write `{ll_path}`: {e}")))?;
 
+    let hosted_runtime = if needs_hosted_runtime(&ir) {
+        match target {
+            BuildTarget::Exe | BuildTarget::SharedLib => Some(write_hosted_runtime()?),
+            // A static archive deliberately retains the external allocation ABI;
+            // its C caller supplies the hosted or platform runtime. Allocation is
+            // forbidden in a freestanding object (§11.2), rather than being hidden
+            // as an unresolved symbol.
+            BuildTarget::FreestandingObj => {
+                return Err(
+                    backend_error("allocation is forbidden under --freestanding (§11.2)")
+                        .with_subcode("FREESTANDING_ALLOC"),
+                );
+            }
+            BuildTarget::StaticLib | BuildTarget::LlvmIr => None,
+        }
+    } else {
+        None
+    };
+
     // `opt -passes=verify` first, when `opt` exists: it is the authoritative check.
     let mut opt_verified = false;
     if let Ok(opt) = toolchain.require(ToolKind::Opt) {
@@ -113,21 +252,40 @@ pub fn build(
         opt_verified = true;
     }
 
+    let ar = if target == BuildTarget::StaticLib {
+        Some(toolchain.require(ToolKind::Ar)?)
+    } else {
+        None
+    };
+    let object_path = format!("{out}.o");
     let mut cmd = Command::new(clang);
     match target {
         BuildTarget::Exe => {
-            cmd.arg(&ll_path).arg("-o").arg(out);
+            cmd.arg(&ll_path);
+            if let Some(runtime) = &hosted_runtime {
+                cmd.arg(&runtime.path);
+            }
+            cmd.arg("-o").arg(out);
         }
         BuildTarget::FreestandingObj => {
-            cmd.arg("--target=none-none-eabi")
-                .arg("-ffreestanding")
+            if let Some(triple) = opts.triple.as_ref() {
+                cmd.arg(format!("--target={triple}"));
+            }
+            cmd.arg("-ffreestanding")
                 .arg("-c")
                 .arg(&ll_path)
                 .arg("-o")
                 .arg(out);
         }
-        BuildTarget::StaticLib | BuildTarget::SharedLib => {
-            cmd.arg("-shared").arg(&ll_path).arg("-o").arg(out);
+        BuildTarget::StaticLib => {
+            cmd.arg("-c").arg(&ll_path).arg("-o").arg(&object_path);
+        }
+        BuildTarget::SharedLib => {
+            cmd.arg("-shared").arg(&ll_path);
+            if let Some(runtime) = &hosted_runtime {
+                cmd.arg(&runtime.path);
+            }
+            cmd.arg("-o").arg(out);
         }
         BuildTarget::LlvmIr => {}
     }
@@ -140,6 +298,25 @@ pub fn build(
             String::from_utf8_lossy(&out_res.stderr).trim()
         ))
         .with_subcode("CLANG"));
+    }
+    if let Some(ar) = ar {
+        // `ar rcs` replaces named members but does not remove stale members
+        // from an older archive. Start from a fresh output file.
+        let _ = std::fs::remove_file(out);
+        let archived = Command::new(ar)
+            .arg("rcs")
+            .arg(out)
+            .arg(&object_path)
+            .output()
+            .map_err(|e| backend_error(format!("cannot run ar: {e}")))?;
+        if !archived.status.success() {
+            return Err(backend_error(format!(
+                "ar failed: {}",
+                String::from_utf8_lossy(&archived.stderr).trim()
+            ))
+            .with_subcode("AR"));
+        }
+        let _ = std::fs::remove_file(&object_path);
     }
     Ok(Artifacts {
         ir,
@@ -238,7 +415,7 @@ mod tests {
 
     #[test]
     fn emitted_ir_passes_local_verification() {
-        let ir = emit_module(&program(), &EmitOptions::default());
+        let ir = emit_module(&program(), &EmitOptions::default()).expect("emission");
         assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
     }
 
@@ -249,5 +426,351 @@ mod tests {
             .add_trampoline("sqlite3_step", 64, LirTy::int(32, true));
         let header = Artifacts::header(&p);
         assert!(header.contains("lat_sqlite3_step_safe"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hosted_runtime_tests {
+    use super::*;
+    use lattice_ast::core::LitVal;
+    use lattice_ast::Hash;
+    use lattice_lir::exports::ExportEntry;
+    use lattice_lir::lir::{LirFn, LirInstr, LirRegion, LirTerm, LirTy};
+
+    fn allocation_program() -> LirProgram {
+        let element = LirTy::int(64, false);
+        let pointer = LirTy::Ptr {
+            to: Box::new(element.clone()),
+            mutable: true,
+        };
+        let instructions = vec![
+            LirInstr::Alloc {
+                ty: element.clone(),
+                count: 2,
+            },
+            LirInstr::Const(LitVal::Int(63), LirTy::u64()),
+            LirInstr::Cast {
+                from: pointer,
+                to: LirTy::u64(),
+                value: 0,
+            },
+            LirInstr::Bin {
+                op: "bit:And".into(),
+                lhs: 2,
+                rhs: 1,
+                ty: LirTy::u64(),
+            },
+            LirInstr::Len(0),
+            LirInstr::Const(LitVal::Int(0), LirTy::u64()),
+            LirInstr::Load {
+                ptr: 0,
+                index: 5,
+                ty: element.clone(),
+            },
+            LirInstr::Bin {
+                op: "add".into(),
+                lhs: 3,
+                rhs: 4,
+                ty: LirTy::u64(),
+            },
+            LirInstr::Bin {
+                op: "add".into(),
+                lhs: 7,
+                rhs: 6,
+                ty: LirTy::u64(),
+            },
+            LirInstr::Const(LitVal::Int(42), LirTy::u64()),
+            LirInstr::Store {
+                ptr: 0,
+                index: 5,
+                value: 9,
+                ty: element.clone(),
+            },
+            LirInstr::Load {
+                ptr: 0,
+                index: 5,
+                ty: element,
+            },
+            LirInstr::Bin {
+                op: "add".into(),
+                lhs: 8,
+                rhs: 11,
+                ty: LirTy::u64(),
+            },
+            LirInstr::Free(0),
+        ];
+        let results = vec![
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(3),
+            Some(4),
+            Some(5),
+            Some(6),
+            Some(7),
+            Some(8),
+            Some(9),
+            None,
+            Some(11),
+            Some(12),
+            None,
+        ];
+        let mut exports = lattice_lir::exports::ExportTable::default();
+        exports.entries.push(ExportEntry {
+            name: "main".into(),
+            symbol: "lat_test_alloc".into(),
+            params: Vec::new(),
+            rets: vec![LirTy::u64()],
+            hash: Hash::zero().hex,
+        });
+        LirProgram {
+            functions: vec![LirFn {
+                name: "main".into(),
+                core_hash: Hash::zero(),
+                hash: Hash::zero(),
+                params: Vec::new(),
+                rets: vec![LirTy::u64()],
+                entry: 0,
+                regions: vec![LirRegion {
+                    id: 0,
+                    label: "entry".into(),
+                    params: Vec::new(),
+                    instrs: instructions,
+                    results,
+                    term: LirTerm::Ret(vec![12]),
+                }],
+                is_poll: false,
+                state_slots: Vec::new(),
+                calls: Vec::new(),
+            }],
+            exports,
+        }
+    }
+
+    fn run(command: &mut Command) -> std::process::Output {
+        command.output().expect("run native test command")
+    }
+
+    #[test]
+    fn hosted_exe_and_shared_library_provide_the_allocation_abi() {
+        let toolchain = Toolchain::detect();
+        if toolchain.clang.is_none() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lat-hosted-runtime-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let program = allocation_program();
+        let exe = dir.join("alloc-test");
+        build(
+            &program,
+            &EmitOptions {
+                emit_main: true,
+                ..EmitOptions::default()
+            },
+            BuildTarget::Exe,
+            &toolchain,
+            exe.to_str().unwrap(),
+        )
+        .expect("hosted executable");
+        let output = run(&mut Command::new(&exe));
+        assert_eq!(output.status.code(), Some(58), "{output:?}");
+
+        let shared = dir.join("liballoc-test.so");
+        build(
+            &program,
+            &EmitOptions::default(),
+            BuildTarget::SharedLib,
+            &toolchain,
+            shared.to_str().unwrap(),
+        )
+        .expect("hosted shared library");
+        let caller = dir.join("caller.c");
+        std::fs::write(
+            &caller,
+            "#include <stdint.h>\nuint64_t lat_test_alloc(void);\nint main(void) { return lat_test_alloc() == 58 ? 0 : 1; }\n",
+        )
+        .unwrap();
+        let caller_exe = dir.join("shared-caller");
+        let rpath = format!("-Wl,-rpath,{}", dir.display());
+        let linked = run(Command::new(toolchain.clang.as_ref().unwrap()).args([
+            caller.to_str().unwrap(),
+            shared.to_str().unwrap(),
+            rpath.as_str(),
+            "-o",
+            caller_exe.to_str().unwrap(),
+        ]));
+        assert!(linked.status.success(), "{linked:?}");
+        let output = run(&mut Command::new(&caller_exe));
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn freestanding_object_rejects_hosted_allocation() {
+        let toolchain = Toolchain::detect();
+        if toolchain.clang.is_none() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("lat-freestanding-alloc-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let object = dir.join("alloc-test.o");
+        let error = build(
+            &allocation_program(),
+            &EmitOptions::default(),
+            BuildTarget::FreestandingObj,
+            &toolchain,
+            object.to_str().unwrap(),
+        )
+        .expect_err("freestanding allocation must be rejected");
+        assert_eq!(error.code, ErrorCode::Backend);
+        assert_eq!(error.subcode, Some("FREESTANDING_ALLOC"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn freestanding_object_has_no_hosted_main_shim() {
+        let toolchain = Toolchain::detect();
+        if toolchain.clang.is_none() {
+            return;
+        }
+        let dir =
+            std::env::temp_dir().join(format!("lat-freestanding-object-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let object = dir.join("scalar-test.o");
+        let mut program = allocation_program();
+        program.functions[0].regions[0].instrs =
+            vec![LirInstr::Const(LitVal::Int(42), LirTy::u64())];
+        program.functions[0].regions[0].results = vec![Some(0)];
+        program.functions[0].regions[0].term = LirTerm::Ret(vec![0]);
+        build(
+            &program,
+            &EmitOptions {
+                emit_main: true,
+                ..EmitOptions::default()
+            },
+            BuildTarget::FreestandingObj,
+            &toolchain,
+            object.to_str().unwrap(),
+        )
+        .expect("freestanding scalar object");
+        let symbols = match Command::new("nm").arg("-g").arg(&object).output() {
+            Ok(output) => output,
+            Err(_) => return,
+        };
+        assert!(symbols.status.success(), "{symbols:?}");
+        let symbols = String::from_utf8_lossy(&symbols.stdout);
+        assert!(
+            !symbols.lines().any(|line| line.ends_with(" T main")),
+            "hosted main shim leaked into freestanding object: {symbols}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn static_archive_leaves_allocation_to_its_caller() {
+        let toolchain = Toolchain::detect();
+        if toolchain.clang.is_none() || !toolchain.has(ToolKind::Ar) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lat-static-runtime-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let archive = dir.join("liballoc-test.a");
+        build(
+            &allocation_program(),
+            &EmitOptions::default(),
+            BuildTarget::StaticLib,
+            &toolchain,
+            archive.to_str().unwrap(),
+        )
+        .expect("static archive");
+        let caller = dir.join("caller.c");
+        std::fs::write(
+            &caller,
+            format!(
+                "{HOSTED_RUNTIME_C}\nuint64_t lat_test_alloc(void);\nint main(void) {{ return lat_test_alloc() == 58 ? 0 : 1; }}\n"
+            ),
+        )
+        .unwrap();
+        let caller_exe = dir.join("static-caller");
+        let linked = run(Command::new(toolchain.clang.as_ref().unwrap()).args([
+            caller.to_str().unwrap(),
+            archive.to_str().unwrap(),
+            "-o",
+            caller_exe.to_str().unwrap(),
+        ]));
+        assert!(linked.status.success(), "{linked:?}");
+        let output = run(&mut Command::new(&caller_exe));
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod static_archive_tests {
+    use super::*;
+    use crate::toolchain::Toolchain;
+    use lattice_ast::core::LitVal;
+    use lattice_ast::Hash;
+    use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
+    use std::process::Command;
+
+    fn program() -> LirProgram {
+        let ty = LirTy::int(64, true);
+        LirProgram {
+            functions: vec![LirFn {
+                name: "answer".into(),
+                core_hash: Hash::zero(),
+                hash: Hash::zero(),
+                params: vec![],
+                rets: vec![ty.clone()],
+                entry: 0,
+                regions: vec![LirRegion {
+                    id: 0,
+                    label: "entry".into(),
+                    params: vec![],
+                    instrs: vec![LirInstr::Const(LitVal::Int(42), ty)],
+                    results: vec![Some(0)],
+                    term: LirTerm::Ret(vec![0]),
+                }],
+                is_poll: false,
+                state_slots: vec![],
+                calls: vec![],
+            }],
+            exports: Default::default(),
+        }
+    }
+
+    #[test]
+    fn static_library_is_a_real_ar_archive_when_tools_exist() {
+        let toolchain = Toolchain::detect();
+        if toolchain.clang.is_none() || !toolchain.has(ToolKind::Ar) {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("lat-archive-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let archive = dir.join("libanswer.a");
+        let artifacts = build(
+            &program(),
+            &EmitOptions::default(),
+            BuildTarget::StaticLib,
+            &toolchain,
+            archive.to_str().unwrap(),
+        )
+        .expect("static archive");
+        assert_eq!(artifacts.output.as_deref(), Some(archive.to_str().unwrap()));
+        assert!(archive.exists());
+        let list = Command::new("ar")
+            .arg("t")
+            .arg(&archive)
+            .output()
+            .expect("ar");
+        assert!(
+            list.status.success(),
+            "ar rejected the artifact: {}",
+            String::from_utf8_lossy(&list.stderr)
+        );
+        assert!(!list.stdout.is_empty(), "archive contains no object");
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

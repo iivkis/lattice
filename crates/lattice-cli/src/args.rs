@@ -219,6 +219,7 @@ const EXTRA_FLAGS: &[(&str, &[&str])] = &[
     ("check", &["--first"]),
     ("build", &["--quiet"]),
     ("run", &["--arg"]),
+    ("replay", &["--arg"]),
     ("audit-repo", &["--root"]),
     ("stats", &["--json", "--first"]),
     ("mask", &["--stats", "--json", "--first"]),

@@ -2,6 +2,7 @@
 //! contract (§13). The binary is the product, so these run it rather than call
 //! the library.
 
+use lattice_tool::json::Json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -37,6 +38,21 @@ fn lat(args: &[&str]) -> Output {
 
 fn stdout(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn object_fields(value: &Json) -> &[(String, Json)] {
+    let Json::Obj(fields) = value else {
+        panic!("expected a JSON object, got {value:?}");
+    };
+    fields
+}
+
+fn object_field<'a>(value: &'a Json, name: &str) -> &'a Json {
+    object_fields(value)
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| panic!("missing JSON field `{name}` in {value:?}"))
 }
 
 #[test]
@@ -112,6 +128,56 @@ fn test_runs_the_annotated_functions() {
 }
 
 #[test]
+fn test_suite_selection_uses_semantic_assignments() {
+    let p = scratch(
+        "semantic-suites",
+        r#"
+#[test(suite = 1)]
+pub fn ownership() -> bool { true }
+#[test(suite = 2)]
+pub fn arithmetic() -> bool { true }
+#[test(suite = 1)]
+pub fn types() -> bool { true }
+#[test]
+pub fn plain() -> bool { true }
+"#,
+    );
+    let path = p.to_str().unwrap();
+    let one = lat(&["test", path, "--suite", "1"]);
+    assert_eq!(one.status.code(), Some(0), "{}", stdout(&one));
+    let out = stdout(&one);
+    assert!(
+        out.contains("ok      ownership") && out.contains("ok      types"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("ok      arithmetic") && !out.contains("ok      plain"),
+        "{out}"
+    );
+    assert!(out.contains("2 passed, 0 failed, 2 not selected"), "{out}");
+
+    let all = lat(&["test", path, "--suite", "all"]);
+    assert_eq!(all.status.code(), Some(0), "{}", stdout(&all));
+    assert!(
+        stdout(&all).contains("4 passed, 0 failed"),
+        "{}",
+        stdout(&all)
+    );
+
+    let invalid = scratch(
+        "semantic-suite-invalid",
+        "#[test(suite = 34)]\npub fn invalid() -> bool { true }\n",
+    );
+    let rejected = lat(&["test", invalid.to_str().unwrap()]);
+    assert_eq!(rejected.status.code(), Some(1));
+    assert!(
+        stdout(&rejected).contains("1 to 33"),
+        "{}",
+        stdout(&rejected)
+    );
+}
+
+#[test]
 fn a_failing_test_exits_one() {
     let src = "\
 #[test]
@@ -126,6 +192,97 @@ pub fn t_wrong() -> bool
     let o = lat(&["test", p.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
     assert!(stdout(&o).contains("FAILED  t_wrong"), "{}", stdout(&o));
+}
+
+#[test]
+fn test_json_emits_one_suite_result_on_success() {
+    let p = scratch("test-json-success", OK);
+    let o = lat(&["test", p.to_str().unwrap(), "--json"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).is_empty());
+    let text = stdout(&o);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let result = Json::parse(text.trim()).expect("valid test-suite JSON");
+    let fields = object_fields(&result);
+    assert_eq!(
+        fields
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        ["suite", "passed", "failed", "failures"]
+    );
+    assert_eq!(object_field(&result, "suite"), &Json::Str("all".into()));
+    assert_eq!(object_field(&result, "passed"), &Json::Int(1));
+    assert_eq!(object_field(&result, "failed"), &Json::Int(0));
+    assert_eq!(object_field(&result, "failures"), &Json::Arr(Vec::new()));
+}
+
+#[test]
+fn test_json_reports_each_failed_test_with_its_diagnostic_shape() {
+    let src = r#"
+#[test]
+pub fn t_pass() -> bool
+  ensures true
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ true }
+#[test]
+pub fn t_fail() -> bool
+  ensures true
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ false }
+"#;
+    let p = scratch("test-json-failure", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--json"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(String::from_utf8_lossy(&o.stderr).is_empty());
+    let text = stdout(&o);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let result = Json::parse(text.trim()).expect("valid test-suite JSON");
+    assert_eq!(object_field(&result, "passed"), &Json::Int(1));
+    assert_eq!(object_field(&result, "failed"), &Json::Int(1));
+    let Json::Arr(failures) = object_field(&result, "failures") else {
+        panic!("failures must be an array");
+    };
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    let failure = &failures[0];
+    assert_eq!(
+        object_fields(failure)
+            .iter()
+            .map(|(key, _)| key.as_str())
+            .collect::<Vec<_>>(),
+        ["code", "span", "message"]
+    );
+    assert_eq!(object_field(failure, "code"), &Json::Str("E2001".into()));
+    assert!(object_field(failure, "message")
+        .compact()
+        .contains("t_fail"));
+    let span = object_field(failure, "span");
+    assert!(object_fields(span).iter().any(|(key, _)| key == "file"));
+    assert!(object_fields(span).iter().any(|(key, _)| key == "line"));
+}
+
+#[test]
+fn test_json_wraps_compile_rejections_in_the_suite_result() {
+    let p = scratch("test-json-reject", "fn broken( {\n");
+    let o = lat(&["test", p.to_str().unwrap(), "--json"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let text = stdout(&o);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    let result = Json::parse(text.trim()).expect("valid test-suite JSON");
+    assert_eq!(object_field(&result, "passed"), &Json::Int(0));
+    assert!(matches!(object_field(&result, "failed"), Json::Int(n) if *n > 0));
+    let Json::Arr(failures) = object_field(&result, "failures") else {
+        panic!("failures must be an array");
+    };
+    let Json::Int(failed) = object_field(&result, "failed") else {
+        panic!("failed must be a count");
+    };
+    assert_eq!(failures.len(), *failed as usize, "{failures:?}");
+    assert!(!failures.is_empty(), "{failures:?}");
+    assert_eq!(
+        object_field(&failures[0], "code"),
+        &Json::Str("E1002".into())
+    );
 }
 
 #[test]
@@ -242,4 +399,125 @@ fn an_unknown_flag_is_a_usage_error_not_a_default() {
     let o = lat(&["check", p.to_str().unwrap(), "--lenient"]);
     assert_eq!(o.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&o.stderr).contains("unknown flag"));
+}
+
+#[test]
+fn run_rejects_missing_and_extra_entry_arguments() {
+    let p = scratch("arity", OK);
+    let path = p.to_str().unwrap();
+    for args in [
+        vec!["run", path, "--entry", "add", "--arg", "1"],
+        vec![
+            "run", path, "--entry", "add", "--arg", "1", "--arg", "2", "--arg", "3",
+        ],
+    ] {
+        let o = lat(&args);
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {}", stdout(&o));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains("expects 2 argument(s)"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    }
+}
+
+#[test]
+fn run_enforces_declared_integer_and_float_widths() {
+    let src = r#"
+pub fn id(x: i8) -> i8
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ x }
+
+pub fn idu(x: u8) -> u8
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ x }
+
+pub fn idf(x: f32) -> f32
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ x }
+"#;
+    let p = scratch("widths", src);
+    let path = p.to_str().unwrap();
+    for (entry, arg) in [("id", "255"), ("id", "-129"), ("idu", "-1"), ("idu", "256")] {
+        let o = lat(&["run", path, "--entry", entry, "--arg", arg]);
+        assert_eq!(o.status.code(), Some(2), "{entry} {arg}: {}", stdout(&o));
+        assert!(String::from_utf8_lossy(&o.stderr).contains("out of range"));
+    }
+    let o = lat(&["run", path, "--entry", "id", "--arg", "127"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "127");
+    let o = lat(&["run", path, "--entry", "idu", "--arg", "255"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "255");
+    let o = lat(&["run", path, "--entry", "idf", "--arg", "0.1"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "0.10000000149011612");
+}
+
+#[test]
+fn view_core_exposes_the_lowered_region_graph() {
+    let p = scratch("view-core", OK);
+    let o = lat(&["view", p.to_str().unwrap(), "--core"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let text = stdout(&o);
+    assert!(text.contains("fn y0 add #"), "{text}");
+    assert!(text.contains("-> ret"), "{text}");
+    assert!(
+        !text.contains("fn add(a: u64"),
+        "the human signature is not the Core view"
+    );
+}
+
+#[test]
+fn source_exports_reach_the_llvm_symbol_and_c_header() {
+    let p = scratch(
+        "exports",
+        r#"
+#[export("answer")]
+pub fn answer(x: u64) -> u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ x + 1 }
+"#,
+    );
+    let header = p.with_extension("h");
+    let output = p.with_extension("ll");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "--emit-header",
+        header.to_str().unwrap(),
+        "-o",
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let ir = std::fs::read_to_string(output).unwrap();
+    let header = std::fs::read_to_string(header).unwrap();
+    assert!(ir.contains("define i64 @answer("), "{ir}");
+    assert!(header.contains("uint64_t answer(uint64_t a0);"), "{header}");
+}
+
+#[test]
+fn invalid_test_suites_are_usage_errors() {
+    let src = r#"
+#[test]
+pub fn t_pass() -> bool
+  ensures true
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ true }
+
+#[test]
+pub fn t_fail() -> bool
+  ensures true
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{ false }
+"#;
+    let p = scratch("suite-validation", src);
+    for suite in ["bogus", "0", "34"] {
+        let o = lat(&["test", p.to_str().unwrap(), "--suite", suite]);
+        assert_eq!(o.status.code(), Some(2), "suite {suite}: {}", stdout(&o));
+        assert!(!stdout(&o).contains("t_pass"), "suite {suite} ran tests");
+        assert!(String::from_utf8_lossy(&o.stderr).contains("1 to 33"));
+    }
 }

@@ -1,34 +1,48 @@
 # Состояние реализации LATTICE (спека v3.0.6)
 
-## Актуально: v3.0.6 (ветка `arena/174b2096-lattice`)
+## Актуально: v3.0.6 (ветка `arena/96a33477-lattice`)
 
-Снимок: 2026-12-24 (UTC), базовый коммит `b77ef3e` (`main`). В GitHub CI
-этот коммит прошёл все шаги; отдельного запуска для текущей ветки не было.
-Локально установлены Cargo/rustc 1.99.0, rustfmt 1.10.0, Clippy 0.1.99 и
-Zig 0.13.0 как clang-драйвер. Рабочее пространство собирается offline.
+Свежий снимок: 2026-12-25 (UTC), базовый коммит `9c105e96d204b8d3bb5653c0a9937c9f786c3753`;
+работа находится в незакоммиченных правках текущего прохода. Workspace собирается
+offline. В этом проходе добавлены наблюдаемые Core/LIR/LLVM/VM, replay/export и
+executor регрессии, частичная поддержка path-зависимостей и root `[replace]`,
+ordered scalar reduction и exact γ-bound sampling в conformance matrix. Отдельно
+завершены valued `par`: порядок lane-результатов, single-lane unwrap, discard только
+unit, непустой deterministic `Schedule` и replay с негативной проверкой; для внутренних
+multi-return вызовов исправлен ABI, а точное сопоставление monoid law и предикаты
+borrow проверены отрицательными тестами.
 
-Проверки: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets
---keep-going -- -D warnings`; `cargo test --workspace --all-targets` (с
-`RUSTFLAGS=-D warnings`); `cargo run -p lattice-cli --bin lat -- audit-repo
---root .`; `scripts/native-check.sh`; `lat conformance --op-matrix all`.
-Локально все прошли. Нативный скрипт проверяет IR, executable и `VM == LLVM`
-на одном примере; матрица дополнительно сравнивает 6480 случаев с LLVM.
-`llvm-as` отсутствует, но это необязательная проверка, IR проверяется внутри `lat`.
+Свежие проверки: `cargo fmt --all -- --check` и `cargo clippy --workspace
+--all-targets --offline -- -D warnings` — без ошибок и предупреждений;
+`cargo test --workspace --offline --all-targets --no-fail-fast` — **729 passed,
+0 failed в 53 harness**. `lat test --suite all` выполнил dispatcher и сообщил
+**33/33**, но это не заменяет Required evidence из §16. `lat audit-repo --json`
+вернул `passed:true` (10 проверок). `scripts/native-check.sh` прошёл IR, executable,
+entry ABI и `VM == LLVM` с реальным clang. Strict matrix: **13266/13266
+native-checked**; fast matrix: **13728/13728 native-checked**; обе `green`,
+`unchecked: []`. Strict `/tmp/par-reduce.lat`: check `[]`, VM `202`, native exit
+`202`. Fresh front-end checks: §14.10 и оба borrowed/generic `Arr::from_static`
+probe вернули `[]`; generic probes выполнились со значениями `97` и `99`.
 
-В этой ветке закрыты D-20 (владение на дивергентных путях), D-26 (неизвестные
-вызовы), D-27 (неиспользованный `own`) и D-47 (проверка типов выражений).
-Регрессии: `tests/ownership_types.rs`, `tests/type_checks.rs`, `tests/suite1_4.rs`;
-обновлённые вердикты нормативного корпуса — в `corpus/CASES.md`.
+Это **не** доказательство полной conformance §11.4/§16: проверен только host
+target, отсутствуют cross-target/bf16, TSan/ASan stress и другие Required evidence.
+`lat build corpus/spec/14.10_sqlite_zero_unsafe_basis.lat` ещё не является зелёным:
+foreign/opaque layout и неинстанцированный const-generic достигают LIR, поэтому
+текущий verdict — `E5006/LIR_INVALID`; свежий
+`lat check` этого fixture чист, как задекларировано в `corpus/CASES.md`. Hosted runtime
+подключается для executable/shared library; static archive оставляет allocation ABI
+внешнему caller, а freestanding object отклоняет allocation и не содержит hosted
+`main` shim. Полного соответствия §16 не заявляется.
 
 | Что | Сделано | Из | Где проверяется |
 |---|---|---|---|
-| Команды CLI (§15.2) | 3 полностью (`check`, `view`, `hash`), 12 частично (`init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `mod`, `replay`, `conformance`), 1 нет (`lsp`, exit 3) | 16 | `tests/cli_inventory.rs`, `docs/cli-inventory.md` |
-| Флаги CLI | 26 есть, 1 заглушка (`test --suite`), 7 без реализации, но принимаются парсером | 34 в измеряемой таблице | `tests/cli_inventory.rs`; полный whitelist — `lat --help --json` |
-| Коды диагностик (§15.1) | 44 видит статический аудит; 13 в `NAMES_ONLY` | 57 | `lat audit-repo`, `diagnostic-reachability`; сканер исключает `lattice-cli` |
-| Тесты | 649 прошли, 0 падений; 52 тестовых harness, включая пример без тестов | — | `cargo test --workspace --all-targets` |
-| Аудит | 10 проверок, 0 падений | 10 | `lat audit-repo --root .` |
+| Команды CLI (§15.2) | 3 полностью (`check`, `view`, `hash`), 13 частично (`init`, `run`, `verify-bundle`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance`), 0 отсутствуют | 16 | `tests/cli_inventory.rs`, `docs/cli-inventory.md` |
+| Флаги CLI | 30 реализованы, source-less `test --suite` выполняет dispatcher, 3 принимаются без эффекта в измеряемой таблице | 34 | `tests/cli_inventory.rs`; полный whitelist — `lat --help --json` |
+| Коды диагностик (§15.1) | 45 видит статический аудит; 13 в `NAMES_ONLY` | 58 | `lat audit-repo`, `diagnostic-reachability`; сканер исключает `lattice-cli` |
+| Тесты | 729 тестов прошло, 0 падений; 53 тестовых harness, включая пример без тестов | — | `cargo test --workspace --offline --all-targets --no-fail-fast` |
+| Аудит | 10 проверок, 0 падений | 10 | `lat audit-repo --json` |
 | Константы формата (§2.4, §1.3.7) | 7 констант, совпадают с `docs/constants.md` | 7 | `lat hash --domain constants`, проверка `domain-constants` |
-| Сьюты §16 | 33 по спеке; полностью не покрыта ни одна. Сьюта 33 (`lat mod`) частично: 15 тестов в `tests/mod_pkg.rs` | 33 | `tests/` |
+| Сьюты §16 | 33 по спеке; полностью не покрыта ни одна. Сьюта 33 (`lat mod`) частично: 22 теста в `tests/mod_pkg.rs` | 33 | `tests/` |
 
 Что реализовано в этой версии: таксономия ошибок и константы; `lat.lock` и
 манифест (обязательные `name`/`edition`, `E8004/LOCK_STALE` до компиляции);
@@ -38,18 +52,40 @@ Zig 0.13.0 как clang-драйвер. Рабочее пространство 
 
 **Что осталось** (детали и обоснования — `DEVIATIONS.md`, D-33 и далее):
 
-1. `lat mod` (§1.3): реализованы 10 подкоманд (`init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`), MVS, pseudo-версии, git-выборка, кэш, vendor, `E8004/HASH_MISMATCH` при переносе тега. Не сделаны: `replace`, `dropreplace`, `release-check` (код 3), path-требования и `[replace]` (E8006), импорт элементов пакета компилятором, чтение исходников из `vendor/` при сборке, `stdlib_tree`, сьюта 33 полностью. Решения и отступления — D-39. Строковые и содержательные импорты проверяются компилятором (`E1004/UNKNOWN_IMPORT`, `E1004/IMPORT_ALIAS`, `E1004/AMBIGUOUS_CONTENT_IMPORT`, D-40).
+1. `lat mod` (§1.3): реализованы 10 подкоманд (`init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`), MVS, pseudo-версии, git-выборка, кэш, vendor и `E8004/HASH_MISMATCH` при переносе тега. Теперь частично работают path-требования и root `[replace]`: локальные пакеты хешируются и vendor-ятся, вложенные path-пути разрешаются относительно своего manifest, а замена на тот же удалённый модуль выбирает указанную версию; root replacement
+поддерживает и path-требование Git-модуля; `upgrade` сохраняет path-зависимости; смена Git/path-источника при том же
+version не ошибочно сообщается как перенос тега.
+Не сделаны: `replace`, `dropreplace`, `release-check` (код 3), path-требования внутри Git-модулей без root replacement, импорт элементов пакета компилятором, чтение исходников из `vendor/` при сборке, `stdlib_tree`, сьюта 33 полностью. Решения и отступления — D-39.
 2. `lat verify-bundle` (§11.4): шаг доверия реализован (D-38). Не сделано: шаг «caps ⊆ манифест» (команда не принимает манифест — решение по спецификации) и TCB-верификатор (`NoTcb`).
-3. `lat replay` (§12.6, `.latr` v3): проверка трассы и детерминированный перезапуск с побайтным сравнением событий; `--entry` реализован. Трассы пишет только библиотека: `lat run` флага записи не имеет (§15.2), VM порождает лишь `CapCheck`, а исходный код пока не доходит до capability-вызова. Отступление: длина не совпала → отказ (библиотечное правило префикса строже не делает). Тесты: `tests/replay.rs`, D-48.
-4. `lat conformance --op-matrix all [--fp-mode] [--json]` (§11.4): 6480 случаев VM и LLVM в `strict`, 6942 в `fast`, 0 расхождений. `strict` с clang — `green`, exit 0; без clang — `unchecked`, exit 3; ошибка доступного clang — exit 1. `fast` также сравнивает LLVM, но не выполняет γ-выборку редукций и остаётся `unchecked`, exit 3. Полная сьюта 20 не закрыта. Тесты: `tests/conformance.rs`, D-49 и D-51.
-5. `lat lsp` (§13) — не начат; команда возвращает exit 3.
+3. `lat replay` (§12.6, `.latr` v3): проверка трассы и детерминированный перезапуск с побайтным сравнением событий; `--entry` и типизированные `--arg` реализованы тем же разбором аргументов, что и у `run`. Трассы пишет только библиотека: `lat run` флага записи не имеет (§15.2). VM порождает `CapCheck` и deterministic `Schedule` для valued `par`; остальные события и source-level capability-вызовы ещё не покрыты. Позитивный replay и отклонение изменённой записи проверены. Отступление: длина не совпала → отказ. Тесты: `tests/replay.rs`, `tests/par.rs`, D-48/D-54.
+4. `lat conformance --op-matrix all [--fp-mode] [--json]` (§11.4): текущая matrix содержит 13266 случая в `strict` и 13728 в `fast`; после правок оба прогона зелёные при доступном clang, все случаи проверены через LLVM. Fast выполняет 36 γ-сэмплов (`fadd`/`fmul`, f32/f64, `seq`/`tree`, lengths 2–4) с exact binary-rational reference и проверяет no-overflow/no-subnormal hypotheses; four-input samples намеренно различают sequential и tree evaluation. VM и LLVM lowerят structured `LirInstr::Reduce` через общий `reduction_plan`, а native C ABI принимает до четырёх операндов. Numeric scalar Core `Reduce` имеет structured erase path; aggregate/tensor и end-to-end source tensor lowering остаются открытыми, а source reduction functions ещё не несут моноидное side-condition `AxiomApp` certificate. Полная сьюта 20 всё ещё не закрыта: нет aarch64/bf16-матрицы. Тесты: `tests/conformance.rs`, D-49 и D-51.
+5. `lat lsp` (§13) — частично реализован JSON-RPC/framing и базовые diagnostics; hover/completion и остальные LSP-возможности не анонсируются.
 6. `lat mcp`: индекс покрывает только написанный `stdlib/`; `GET_EXAMPLE` возвращает ошибку, если `#[example]` нет (в репозитории таких программ пока нет, D-37).
 7. `lat init` (§1.2): скелет пакета реализован; `--module` — у `lat mod init`.
-8. Семь флагов принимаются, но не применяются: `run --fp-mode/--trusted-pubkey`, `build --emit-header/--sign-key`, `test --caps`, `audit-repo --std-dir/--runtime-dir`. `format --surface/--ssmf` и `replay --entry` реализованы. `--target lbc` — отдельное отсутствующее значение флага `--target` (exit 2). Подробности — `docs/cli-inventory.md`.
+8. Нормативные флаги без эффекта: `run --fp-mode/--trusted-pubkey` и `build --sign-key` (три пары в измеряемой таблице). `build --emit-header`, `test --caps`, `audit-repo --std-dir/--runtime-dir`, `format --surface/--ssmf`, `replay --entry` и `replay --arg` имеют эффекты; `view --core` печатает lowered Core. `--target lbc` — отдельное отсутствующее значение флага `--target` (exit 2). Подробности — `docs/cli-inventory.md`.
 9. Статический аудит исключает весь `lattice-cli`. `E1006`, `E8005`, `E8006` остаются в `NAMES_ONLY` по этому правилу, хотя пакетный CLI выдаёт их; остальные: `E2004`, `E3004`, `E3009`, `E4001`, `E4003`, `E4006`, `E4007`, `E5001`, `E4008`, `E7013`. Это не полная метрика выдачи диагностик в рантайме.
 10. **Языковые разделы v3.0.6 по коду не сверены полностью**: §3.3 (`TRAP_OP`), §12 (`format!`, `scope`, `for-in`), §14.10a/§14.11/§14.12, Appendix I-1…I-3. Сделано: сырые строки и `while` (§2, §3.3); `#[derive]` частично — `Clone`/`Eq`/`Ord`/`Default` (D-34); `Debug`/`Hash`/`Free`/`Serialize`/`Deserialize` отвергаются `E2008/DERIVE_NOT_IMPLEMENTED`; `format!`/`print!` проверяются (`FMT_SPEC`/`FMT_ARITY`/`SHADOW_BUILTIN`), раскрытие не сделано (`E1003/BUILTIN_UNLOWERED`, D-35). `?` на `Result`/`Option` исполняется; `impl From[E] for T` и конверсия через `?` реализованы (D-50); ограничения — прямой вызов `from` при нескольких реализациях и `Into`. Конструкторы вариантов и `match` по ним исполняются (D-36). Процент по языку неизвестен.
 11. `lat build --target lbc` не принимается (§15.1, exit 2).
 12. Версия крейта и MCP-сервера — 3.0.1, редакция спеки — 3.0.6. `lat version` печатает `lat 3.0.1`; `lat --version` сейчас возвращает exit 2 (`--version` разбирается как флаг со значением).
+13. Source `par`, aggregate returns и multi-return ABI: `tests/par.rs` содержит 13 регрессий для valued/single/unit lanes, disjoint footprints, scalar borrows и implicit `&mut` reborrow, erased capability/unit components и projections, VM/LLVM/native results и replay. Внутренние tuple-return вызовы используют caller-owned result storage; VM сохраняет все returns как `Agg`. Export multi-value C ABI ещё не определён и отклоняется `E5001/RAW_ESCAPE`; `std::iter::par_map/par_reduce` и полные semantic suites 23–24 не реализованы (D-54…D-56).
+
+**Граница conformance:** нормативный текст v3.0.6, включая §11.3/§11.4 и §16,
+сохранён в `docs/LATTICE_v3.0.6_SPEC.md` (SHA-256
+`29abb00fb0de19dcf30bfbbd6847fb081bb87bb945b3ca2c784969325d1acf11`). Полного
+соответствия ему не заявляется. Native/export probe подтвердил `main` ABI,
+static/shared C libraries и их вызов из C; freestanding object использует host
+triple, если `--triple` не задаёт другой явно (`none-none-eabi` не поддерживается
+installed clang wrapper). Source-level valued `par` исполняется
+в CLI и проверяется в VM и LLVM, а его `Schedule` записывается в v3 trace; это не
+dоказывает byte-identical replay для suites 23–24 или TSan/ASan stress. Semantic
+§16 сьюты частично покрыты (`suite1_4`, `suite31`, `corpus14` и related tests);
+source-less `lat test --suite all` теперь запускает dispatcher, но его 33/33 не
+являются полным Required evidence §16. Загрузка пакетов компилятором, полный
+lowering, `par_map/par_reduce`, export multi-value C ABI и все 33 сьюта остаются
+отдельным follow-up scope. `lat test --json` выдаёт один suite object, но это не
+реализует семантические сьюты §16. Arithmetic на `own u64` по-прежнему даёт
+`E2001/TYPE_MISMATCH`; она не используется как доказательство disjoint-footprint
+conformance.
 
 Оценка: по измеримым признакам поверхность v3.0.6 реализована примерно на
 35–50%; точный процент по языку (§3–§14) не посчитан.
@@ -213,7 +249,7 @@ CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs
 | 6 | `lattice-tool`, `lattice-cli` (`lat`) | готово |
 | 6 | `stdlib/core` (§12.1) — типы, трейты, чистые алгоритмы | частично: 4 файла, проверяются тестом `--test stdlib` |
 | 6 | `stdlib/std` (§12.2) — `search`, `sort`, `numeric` | частично: 3 файла, каждый `fold` с проверенной мерой; остальное → D-01 |
-| 6 | приёмочные сьюты §16 (32) | 2 из 32 измерены: сьют 31 (`corpus/suite31/`) и сьюты 1–4 (`corpus/suite1_4/`); остальные — D-02, сьют 20 не закрыт (матрица покрывает только подмножество, γ не измерена) |
+| 6 | приёмочные сьюты §16 (33) | частично измерены сьюты 1–4 (`corpus/suite1_4/`), 31 (`corpus/suite31/`) и 33 (`tests/mod_pkg.rs`); полных 33/33 нет, остальные — D-02, сьют 20 не закрыт (матрица покрывает только подмножество; scalar γ sampling измерена, source tensor lowering — нет) |
 | 7 | `STATUS.md`, `DEVIATIONS.md`, трассируемость заявок | готово (этот файл) |
 
 ## Заявки (§Appendix C) — честный статус
@@ -230,8 +266,8 @@ CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs
 | Верхние границы `#[cost]`, завершаемость fold/рекурсии | **в модели** | `lattice-core::cost`, `Iter_*`; границы тактик §6.3 |
 | Свобода от дедлоков (только порядок блокировок) | **в модели, условно** | ранги `E3006`; каналы/CondVar исключены — как и в спеке |
 | Детерминизм повтора | **THEOREM, условно** — как в §12.6 | виртуальные часы + seed + глобальная последовательность; тесты `runtime::replay`, `tests/replay.rs` |
-| `VM ≡ LLVM` побитово (`strict`) | **частично измерено; глобально не заявлено** | 6480 случаев текущей матрицы сравниваются с LLVM через clang; не полный набор опкодов/корпус, сьюта 20 не закрыта → D-05, D-11, D-49 |
-| Границы `fast`-FP, точность AD | **частично** | VJP против центральной разности (§10 tolerance), `within_fast_tolerance`; γ-модель §11.3 не измерялась |
+| `VM ≡ LLVM` побитово (`strict`) | **частично измерено; глобально не заявлено** | 13266 случаев текущей матрицы сравниваются с LLVM через clang; не полный набор опкодов/целей/корпус, сьюта 20 не закрыта → D-05, D-11, D-49 |
+| Границы `fast`-FP, точность AD | **частично** | VJP против центральной разности (§10 tolerance), `within_fast_tolerance`; 36 scalar reduction γ cases измерены, полный корпус §11.3 не покрыт |
 | Бюджеты LoC; 0 гонок/утечек в стресс-сьютах | **бюджеты — да, стресс — нет** | `lat audit-repo`; TSan/ASan не запускались → D-02 |
 | Вердикты policy §8 | **POLICY, как в спеке** | 12 кодов `E70xx`, детерминированные эвристики |
 | Отсутствие багов в `unsafe` и внешних библиотеках | **NOT CLAIMED** | `unsafe` в проекте нет вовсе — это проверяется, а не заявляется |
@@ -270,5 +306,6 @@ CLI (§15.2) измерен построчно в [`docs/cli-inventory.md`](docs
 FFI-биндинги не загружаются; хореография не генерирует Core; тензорный путь AD
 узкий. В v3.0.6 `conformance`/`hash`/`mcp` уже существуют (степень реализации
 указана выше); `lsp` остаётся не реализован. Локальные нативные проверки проходят
-через Zig 0.13.0; `conformance` сравнивает текущую матрицу с LLVM, но `fast`
-остаётся `unchecked` из-за γ-выборки редукций.
+через installed clang wrapper; `conformance` сравнивает текущую матрицу с LLVM,
+а `fast` с clang зелёный после γ-bound reduction sampling. Это не закрывает
+полные semantic suites §16.

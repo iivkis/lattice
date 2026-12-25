@@ -384,6 +384,28 @@ impl Parser {
     }
 
     fn validate_attr(&mut self, name: &Ident, args: &[AttrArg]) {
+        if name.name == "test" {
+            for arg in args {
+                let value = match arg {
+                    AttrArg::Lit(AttrValue::Int(value)) => Some(*value),
+                    AttrArg::NameValue(id, AttrValue::Int(value)) if id.name == "suite" => {
+                        Some(*value)
+                    }
+                    _ => None,
+                };
+                match value {
+                    Some(value) if (1..=33).contains(&value) => {}
+                    Some(_) => self.error(
+                        name.span,
+                        "`#[test(suite = N)]` expects an integer from 1 to 33",
+                    ),
+                    None => self.error(
+                        name.span,
+                        "`#[test]` arguments must be `suite = N` with N from 1 to 33",
+                    ),
+                }
+            }
+        }
         let needs_str = matches!(
             name.name.as_str(),
             "repr" | "export" | "header_sentinel" | "null_ptr" | "example"
@@ -403,6 +425,32 @@ impl Parser {
                         name.name
                     ),
                 );
+            }
+        }
+        if name.name == "diff" {
+            for arg in args {
+                let valid = match arg {
+                    AttrArg::NameValue(id, AttrValue::Str(value)) => {
+                        matches!(id.name.as_str(), "associative" | "commutative")
+                            && !value.is_empty()
+                            || id.name == "identity" && value.contains(':')
+                    }
+                    AttrArg::Lit(AttrValue::Str(value)) => match value.split_once(':') {
+                        Some((kind, payload)) => {
+                            !payload.is_empty()
+                                && (matches!(kind, "associative" | "commutative")
+                                    || kind == "identity" && payload.contains(':'))
+                        }
+                        None => false,
+                    },
+                    _ => false,
+                };
+                if !valid {
+                    self.error(
+                        name.span,
+                        "`#[diff]` expects `associative = \"op\"`, `commutative = \"op\"`, or `identity = \"op:identity\"`",
+                    );
+                }
             }
         }
         if name.name == "bind" {

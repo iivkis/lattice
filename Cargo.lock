@@ -19,7 +19,6 @@ version = "3.0.1"
 dependencies = [
  "lattice-ast",
  "lattice-core",
- "lattice-exec",
  "lattice-expand",
  "lattice-lir",
  "lattice-llvm",
@@ -59,7 +58,6 @@ dependencies = [
  "lattice-ast",
  "lattice-core",
  "lattice-parser",
- "lattice-solver",
 ]
 
 [[package]]
@@ -67,6 +65,7 @@ name = "lattice-lir"
 version = "3.0.1"
 dependencies = [
  "lattice-ast",
+ "lattice-core",
  "lattice-parser",
 ]
 
@@ -111,7 +110,6 @@ dependencies = [
  "lattice-core",
  "lattice-expand",
  "lattice-parser",
- "lattice-solver",
 ]
 
 [[package]]
@@ -120,7 +118,6 @@ version = "3.0.1"
 dependencies = [
  "lattice-ast",
  "lattice-core",
- "lattice-exec",
  "lattice-lir",
  "lattice-llvm",
  "lattice-parser",

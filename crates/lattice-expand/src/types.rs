@@ -5,8 +5,8 @@
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    GenericParam, Generics, Ident, ImplItem, Item, ItemKind, Param, ParamKind, Path, RetTy,
-    TraitItem, Type, TypeArg, TypeKind, UseDecl,
+    ExprKind, GenericParam, Generics, Ident, ImplItem, Item, ItemKind, Param, ParamKind, Path,
+    RetTy, TraitItem, Type, TypeArg, TypeKind, UseDecl,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::{BTreeMap, BTreeSet};
@@ -202,6 +202,10 @@ pub struct TypeTable {
     /// Function names declared more than once with different return types.
     /// A call to one of these has no trusted result type (D-47).
     pub ambiguous_sigs: std::collections::BTreeSet<String>,
+    /// Closed monoid laws declared by `#[diff(...)]` attributes.  The key is
+    /// the qualified item name; the vector is the declared clause order used
+    /// by `AxiomApp` certificates.
+    pub diff_laws: BTreeMap<String, Vec<lattice_core::MonoidProp>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -286,6 +290,7 @@ impl TypeTable {
     pub fn build(items: &[Item]) -> TypeTable {
         let mut t = TypeTable::default();
         t.collect_functions(items, &[]);
+        t.collect_diff_laws(items, &[]);
         for item in items {
             match &item.kind {
                 ItemKind::Struct(s) => {
@@ -471,6 +476,62 @@ impl TypeTable {
             );
         }
         t
+    }
+
+    fn collect_diff_laws(&mut self, items: &[Item], module: &[String]) {
+        use lattice_ast::surface::{AttrArg, AttrValue};
+        for item in items {
+            if let ItemKind::Mod(m) = &item.kind {
+                if let Some(inner) = &m.items {
+                    let mut child = module.to_vec();
+                    child.push(m.name.name.clone());
+                    self.collect_diff_laws(inner, &child);
+                }
+                continue;
+            }
+            let name = match &item.kind {
+                ItemKind::Fn(f) => Some(f.name.name.clone()),
+                ItemKind::Lemma(l) => Some(l.name.name.clone()),
+                _ => None,
+            };
+            let Some(name) = name else {
+                continue;
+            };
+            let key = qualified(module, &name);
+            for attr in &item.attrs {
+                if attr.name() != "diff" {
+                    continue;
+                }
+                let lattice_ast::surface::Attr::Plain { args, .. } = attr else {
+                    continue;
+                };
+                for arg in args {
+                    let (kind, payload) = match arg {
+                        AttrArg::NameValue(id, AttrValue::Str(value)) => {
+                            (id.name.as_str(), value.as_str())
+                        }
+                        AttrArg::Lit(AttrValue::Str(value)) => {
+                            let Some((kind, payload)) = value.split_once(':') else {
+                                continue;
+                            };
+                            (kind, payload)
+                        }
+                        _ => continue,
+                    };
+                    let law = match kind {
+                        "associative" => Some(lattice_core::MonoidProp::associative(payload)),
+                        "commutative" => Some(lattice_core::MonoidProp::commutative(payload)),
+                        "identity" => payload
+                            .split_once(':')
+                            .map(|(op, identity)| lattice_core::MonoidProp::identity(op, identity)),
+                        _ => None,
+                    };
+                    if let Some(law) = law {
+                        self.diff_laws.entry(key.clone()).or_default().push(law);
+                    }
+                }
+            }
+        }
     }
 
     fn collect_functions(&mut self, items: &[Item], module: &[String]) {
@@ -1000,8 +1061,39 @@ pub fn infer_types(
         }
         (TypeKind::Path { args: a, .. }, TypeKind::Path { args: b, .. }) => {
             for (x, y) in a.iter().zip(b) {
-                if let (TypeArg::Type(x), TypeArg::Type(y)) = (x, y) {
-                    infer_types(x, y, names, out);
+                match (x, y) {
+                    (TypeArg::Type(x), TypeArg::Type(y)) => {
+                        infer_types(x, y, names, out);
+                    }
+                    (TypeArg::Type(x), TypeArg::Const(constant))
+                    | (TypeArg::Const(constant), TypeArg::Type(x)) => {
+                        // The surface parser represents a const generic used in
+                        // a type position as `TypeArg::Type(Path(n))`, while a
+                        // literal length is `TypeArg::Const`. Infer that form
+                        // too: `Arr[u8, n]` with `Arr[u8, 15]` must determine
+                        // `n = 15`, not remain an opaque symbolic length.
+                        if let TypeKind::Path { path, args } = &x.kind {
+                            if args.is_empty()
+                                && path.segments.len() == 1
+                                && names.contains(&path.segments[0].name)
+                            {
+                                out.entry(path.segments[0].name.clone())
+                                    .or_insert_with(|| TypeArg::Const(constant.clone()));
+                            }
+                        }
+                    }
+                    (TypeArg::Const(x), TypeArg::Const(y)) => {
+                        if let ExprKind::Path { path, args } = &x.kind {
+                            if args.is_empty()
+                                && path.segments.len() == 1
+                                && names.contains(&path.segments[0].name)
+                            {
+                                out.entry(path.segments[0].name.clone())
+                                    .or_insert_with(|| TypeArg::Const(y.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
