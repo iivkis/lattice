@@ -884,4 +884,22 @@ pub fn f() -> i64 {
         &source.replace("assert p.x == 4", "assert p.x == 5"),
         "E2002",
     );
+
+    let assigned = r#"
+pub struct P { x: i64, y: i64 }
+pub fn f() -> ret: i64
+  ensures ret == 30
+  eff() cost(time <= 100, work <= 100, mem = 0)
+{
+  let mut p = P { x: 4, y: 5 };
+  p = P { x: 10, y: 20 };
+  p.x + p.y
+}
+"#;
+    clean("struct-field-assign-ghost-good", assigned);
+    rejected(
+        "struct-field-assign-ghost-bad",
+        &assigned.replace("ret == 30", "ret == 9"),
+        "E2002",
+    );
 }

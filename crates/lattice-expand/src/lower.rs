@@ -3963,13 +3963,33 @@ impl<'a> Lowerer<'a> {
         });
     }
 
+    /// Record the numeric fields of a pure struct construction under the
+    /// source-level field symbols used by later projections.
+    fn record_struct_literal_facts(&mut self, name: &str, value: &Expr) {
+        if let ExprKind::StructLit { fields, .. } = &value.kind {
+            for field in fields {
+                if let Some(lin) = lin_of(&field.value) {
+                    self.add_ghost_eq(
+                        LinExpr::var(format!("#field({name}, {})", field.name.name)),
+                        lin,
+                    );
+                }
+            }
+        }
+    }
+
     /// Record an assignment only when its value does not refer to the old
     /// binding.  For `x = x + 1`, using the same ghost name on both sides would
     /// assume `x = x + 1`; leaving the value unconstrained is sound, whereas
     /// that equality is not.  Derived facts for calls and slices are kept on
     /// `let` bindings, where the new name is distinct from its initializer.
+    /// Struct literals are also recorded field by field after invalidation.
     fn record_assignment_value_facts(&mut self, name: &str, value: &Expr) {
         if expr_mentions_any(value, &BTreeSet::from([name.to_string()])) {
+            return;
+        }
+        if matches!(value.kind, ExprKind::StructLit { .. }) {
+            self.record_struct_literal_facts(name, value);
             return;
         }
         let Some(lin) = lin_of(value) else {
@@ -4329,20 +4349,9 @@ impl<'a> Lowerer<'a> {
         if let Some(lin) = lin_of(value) {
             self.add_ghost_eq(LinExpr::var(name.clone()), lin);
         }
-        // A struct literal is a pure aggregate construction.  Preserve each
-        // explicitly known numeric field under the same source-level symbol
-        // used by `p.field`; later shadowing and assignment invalidate these
-        // facts through the ordinary ghost-fact machinery.
-        if let ExprKind::StructLit { fields, .. } = &value.kind {
-            for field in fields {
-                if let Some(lin) = lin_of(&field.value) {
-                    self.add_ghost_eq(
-                        LinExpr::var(format!("#field({name}, {})", field.name.name)),
-                        lin,
-                    );
-                }
-            }
-        }
+        // Later shadowing and assignment invalidate these facts through the
+        // ordinary ghost-fact machinery.
+        self.record_struct_literal_facts(&name, value);
     }
 
     /// The ghost name of `mid(a,b)` is derived from the two linear forms, not
