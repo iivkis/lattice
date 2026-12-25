@@ -776,3 +776,96 @@ pub fn f() -> u64
         "requires of len_is_n",
     );
 }
+
+#[test]
+fn float_cast_ghost_facts_reject_false_postconditions() {
+    let source = r#"
+pub fn f() -> ret: i64
+  ensures ret == 6
+  eff() cost(time <= 100, work <= 100, mem = 0)
+{
+  let f: f64 = 2.5;
+  let negative: f64 = -2.5;
+  f as i64 + negative as i64 + 6
+}
+"#;
+    clean("float-cast-ghost-good", source);
+    rejected(
+        "float-cast-ghost-bad",
+        &source.replace("ret == 6", "ret == 7"),
+        "E2002",
+    );
+}
+
+#[test]
+fn cast_ghost_facts_survive_contract_literal_inlining() {
+    let wrap = r#"
+pub fn f() -> ret: i8
+  ensures ret == -1
+  eff() cost(time <= 100, work <= 100, mem = 0)
+{
+  let x: u8 = 255;
+  x as i8
+}
+"#;
+    clean("cast-wrap-ghost-good", wrap);
+    rejected(
+        "cast-wrap-ghost-bad",
+        &wrap.replace("ret == -1", "ret == 1"),
+        "E2002",
+    );
+
+    let widen = r#"
+pub fn f() -> ret: i64
+  ensures ret == -2
+  eff() cost(time <= 100, work <= 100, mem = 0)
+{
+  let x: i8 = -2;
+  x as i64
+}
+"#;
+    clean("cast-wide-ghost-good", widen);
+    rejected(
+        "cast-wide-ghost-bad",
+        &widen.replace("ret == -2", "ret == 2"),
+        "E2002",
+    );
+}
+
+#[test]
+fn enum_payload_ghost_facts_reject_false_assertions() {
+    let source = r#"
+pub enum E { A, B(i64) }
+pub fn f() -> i64 {
+  let e = E::B(7);
+  match e {
+    E::B(x) => { assert x == 7; x + 1 },
+    E::A => 0,
+  }
+}
+"#;
+    clean("enum-payload-ghost-good", source);
+    rejected(
+        "enum-payload-ghost-bad",
+        &source.replace("assert x == 7", "assert x == 8"),
+        "E2002",
+    );
+}
+
+#[test]
+fn struct_field_ghost_facts_reject_false_assertions() {
+    let source = r#"
+pub struct P { x: i64, y: i64 }
+pub fn f() -> i64 {
+  let p = P { x: 4, y: 5 };
+  assert p.x == 4;
+  p.x + p.y
+}
+"#;
+    clean("struct-field-ghost-good", source);
+    rejected(
+        "struct-field-ghost-bad",
+        &source.replace("assert p.x == 4", "assert p.x == 5"),
+        "E2002",
+    );
+}

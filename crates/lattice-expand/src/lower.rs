@@ -370,6 +370,51 @@ fn is_float(ty: &Type) -> bool {
     matches!(head_name(ty).as_str(), "f16" | "bf16" | "f32" | "f64")
 }
 
+/// Whether an integer-to-integer cast preserves every value of the source
+/// type.  Narrowing casts are not identities: the VM wraps them, while the
+/// verifier separately emits the specification's narrowing obligation.
+fn integer_cast_preserves_value(from: &Type, to: &Type) -> bool {
+    if type_key(from) == type_key(to) {
+        return true;
+    }
+    match (fixed_integer_bounds(from), fixed_integer_bounds(to)) {
+        (Some((from_lo, from_hi)), Some((to_lo, to_hi))) => to_lo <= from_lo && from_hi <= to_hi,
+        _ => false,
+    }
+}
+
+/// Wrap an integer constant as the VM's int-to-int cast does.  This is used
+/// only when the source value is known exactly; unknown narrowing casts remain
+/// uninterpreted rather than being treated as identities.
+fn wrap_int_constant(value: i128, ty: &Type) -> Option<i128> {
+    let bits = int_bits(ty)?;
+    if bits == 0 || bits >= 127 {
+        return Some(value);
+    }
+    let mask = (1i128 << bits) - 1;
+    let wrapped = value & mask;
+    let signed = fixed_integer_bounds(ty).is_some_and(|(lo, _)| lo < 0);
+    if signed && (wrapped >> (bits - 1)) & 1 == 1 {
+        Some(wrapped - (1i128 << bits))
+    } else {
+        Some(wrapped)
+    }
+}
+
+/// The saturating float-to-int operation used by both execution backends.
+fn float_to_int_sat(value: f64, ty: &Type) -> Option<i128> {
+    let (lo, hi) = fixed_integer_bounds(ty)?;
+    if value.is_nan() {
+        Some(0)
+    } else if value >= hi as f64 {
+        Some(hi)
+    } else if value <= lo as f64 {
+        Some(lo)
+    } else {
+        Some(value.trunc() as i128)
+    }
+}
+
 /// The sign information available for a division numerator.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DivisionSign {
@@ -708,6 +753,34 @@ fn mid_ghost_name(a: &LinExpr, b: &LinExpr) -> String {
     format!("#mid({a},{b})")
 }
 
+/// A cast result is a distinct ghost value.  In particular, a float-to-int
+/// cast cannot be identified with its floating-point operand: the operation
+/// truncates toward zero and saturates (and NaN becomes zero).
+///
+/// The key is the source occurrence, not the operand's current text.  Contract
+/// normalization may inline a local into a cast (`x as i64` becomes `255 as
+/// i64`); both forms must denote the same result.  Synthesized expressions can
+/// have a dummy span, so retain their operand text as a fallback discriminator.
+fn cast_ghost_name(e: &Expr, source: &Expr, ty: &Type) -> String {
+    if e.span.is_empty() {
+        format!(
+            "#cast({}:{}:{} as {})",
+            e.span.start,
+            e.span.end,
+            expr_text(source),
+            type_key(ty)
+        )
+    } else {
+        format!("#cast({}:{} as {})", e.span.start, e.span.end, type_key(ty))
+    }
+}
+
+/// Ghost symbol for one payload field of an enum SSA value.  The payload
+/// index excludes the variant tag, matching `Op::Project`.
+fn variant_payload_ghost(base: ValueId, index: u32) -> String {
+    format!("#payload(#v{base}, {index})")
+}
+
 /// Return expressions corresponding to the declared result components.  A
 /// single tuple expression is the usual spelling for a multi-component return;
 /// a non-tuple value is projected positionally for contract instantiation.
@@ -777,11 +850,8 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
         }
         ExprKind::Cast { expr, ty } => {
             let head = head_name(ty);
-            if matches!(
-                head.as_str(),
-                "u64" | "i64" | "u32" | "i32" | "usize" | "Nat" | "Int"
-            ) {
-                lin_of(expr)
+            if fixed_integer_bounds(ty).is_some() || matches!(head.as_str(), "Nat" | "Int") {
+                Some(LinExpr::var(cast_ghost_name(e, expr, ty)))
             } else {
                 None
             }
@@ -4257,7 +4327,21 @@ impl<'a> Lowerer<'a> {
             }
         }
         if let Some(lin) = lin_of(value) {
-            self.add_ghost_eq(LinExpr::var(name), lin);
+            self.add_ghost_eq(LinExpr::var(name.clone()), lin);
+        }
+        // A struct literal is a pure aggregate construction.  Preserve each
+        // explicitly known numeric field under the same source-level symbol
+        // used by `p.field`; later shadowing and assignment invalidate these
+        // facts through the ordinary ghost-fact machinery.
+        if let ExprKind::StructLit { fields, .. } = &value.kind {
+            for field in fields {
+                if let Some(lin) = lin_of(&field.value) {
+                    self.add_ghost_eq(
+                        LinExpr::var(format!("#field({name}, {})", field.name.name)),
+                        lin,
+                    );
+                }
+            }
         }
     }
 
@@ -5062,6 +5146,16 @@ impl<'a> Lowerer<'a> {
             .collect()
     }
 
+    /// Whether an SSA value is an enum payload projection.  Such a projection
+    /// has a well-defined source value even when the aggregate itself has no
+    /// linear arithmetic representation.
+    fn is_enum_projection(&self, value: ValueId) -> bool {
+        self.regions
+            .iter()
+            .flat_map(|region| region.instrs.iter())
+            .any(|ins| ins.result == Some(value) && matches!(ins.op, Op::Project { .. }))
+    }
+
     fn materialise(&mut self, v: &Typed) -> ValueId {
         match v.op.clone() {
             Operand::Value(x) => {
@@ -5610,6 +5704,10 @@ impl<'a> Lowerer<'a> {
                 {
                     return Ok(());
                 }
+                let projected = match &op {
+                    Operand::Value(value) if self.is_enum_projection(*value) => Some(*value),
+                    _ => None,
+                };
                 let ty =
                     if matches!(pattern, Pattern::Own(_)) && !matches!(ty.kind, TypeKind::Own(_)) {
                         Type::new(TypeKind::Own(Box::new(ty.clone())), ty.span)
@@ -5622,6 +5720,12 @@ impl<'a> Lowerer<'a> {
                 self.declare(&name.name, ty.clone(), op, label, false);
                 self.binding_span(&name.name, name.span);
                 self.push_binding_facts(&name.name, &ty);
+                if let Some(projected) = projected {
+                    self.add_ghost_eq(
+                        LinExpr::var(ghost_name(&name.name)),
+                        LinExpr::var(format!("#v{projected}")),
+                    );
+                }
             }
             Pattern::Wild(_) | Pattern::Range { .. } | Pattern::PathRange { .. } => {}
             Pattern::Lit(_, _) => {}
@@ -5767,6 +5871,10 @@ impl<'a> Lowerer<'a> {
                             vec![],
                         );
                         self.set_result_ty(projected, elem_ty.clone());
+                        self.add_ghost_eq(
+                            LinExpr::var(variant_payload_ghost(base, i as u32)),
+                            LinExpr::var(format!("#v{projected}")),
+                        );
                         self.bind_pattern_inner(p, elem_ty, Operand::Value(projected), label)?;
                     }
                 }
@@ -6100,6 +6208,61 @@ impl<'a> Lowerer<'a> {
                         self.obligation(ObligationKind::Cast, g, e.span, "bit", None);
                         let _ = var;
                     }
+                }
+                // Keep the source-level cast ghost connected to the SSA result.
+                // The facts added here are after the cast's own obligation, so
+                // they cannot be used to discharge that obligation circularly.
+                let integer_result = fixed_integer_bounds(ty).is_some()
+                    || matches!(head_name(ty).as_str(), "Nat" | "Int");
+                if integer_result {
+                    let result_symbol = format!("#v{v}");
+                    let cast_symbol = cast_ghost_name(e, expr, ty);
+                    self.push_value_range_facts(result_symbol.clone(), ty);
+                    self.push_value_range_facts(cast_symbol.clone(), ty);
+                    let source_linear = lin_of(expr);
+                    let source_constant = match &t.op {
+                        Operand::Lit(LitVal::Int(value)) => Some(*value),
+                        _ => source_linear.as_ref().and_then(|linear| {
+                            self.resolve_linear_form(linear.clone()).as_constant()
+                        }),
+                    };
+                    match kind {
+                        lattice_ast::core::CastKind::IntToInt => {
+                            if fixed_integer_bounds(ty).is_some() {
+                                if let Some(value) = source_constant {
+                                    if let Some(wrapped) = wrap_int_constant(value, ty) {
+                                        self.add_ghost_eq(
+                                            LinExpr::var(cast_symbol.clone()),
+                                            LinExpr::constant(wrapped),
+                                        );
+                                    }
+                                } else if integer_cast_preserves_value(&t.ty, ty) {
+                                    if let Some(source) = source_linear {
+                                        self.add_ghost_eq(
+                                            LinExpr::var(cast_symbol.clone()),
+                                            source,
+                                        );
+                                    }
+                                }
+                            } else if integer_cast_preserves_value(&t.ty, ty) {
+                                if let Some(source) = source_linear {
+                                    self.add_ghost_eq(LinExpr::var(cast_symbol.clone()), source);
+                                }
+                            }
+                        }
+                        lattice_ast::core::CastKind::FloatToIntSat => {
+                            if let Some(value) = self.float_constant(&t) {
+                                if let Some(result) = float_to_int_sat(value, ty) {
+                                    self.add_ghost_eq(
+                                        LinExpr::var(cast_symbol.clone()),
+                                        LinExpr::constant(result),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    self.add_ghost_eq(LinExpr::var(result_symbol), LinExpr::var(cast_symbol));
                 }
                 Ok(Typed {
                     op: Operand::Value(v),
@@ -6925,6 +7088,47 @@ impl<'a> Lowerer<'a> {
                     label: t.label,
                 })
             }
+        }
+    }
+
+    /// Recover a float constant through the pure operations used by literal
+    /// lowering.  In particular, unary minus is an `FNeg` SSA instruction,
+    /// not a `LitVal::Float`, so handling only the latter would miss ordinary
+    /// negative float casts.  Other operations remain uninterpreted.
+    fn float_constant(&self, typed: &Typed) -> Option<f64> {
+        fn resolve(
+            lowerer: &Lowerer<'_>,
+            value: ValueId,
+            visiting: &mut BTreeSet<ValueId>,
+        ) -> Option<f64> {
+            if !visiting.insert(value) {
+                return None;
+            }
+            let ins = lowerer
+                .regions
+                .iter()
+                .flat_map(|region| region.instrs.iter())
+                .find(|ins| ins.result == Some(value))?;
+            let result = match &ins.op {
+                Op::Ghost { .. } => match ins.lits.first() {
+                    Some(LitVal::Float(value)) => Some(*value),
+                    _ => None,
+                },
+                Op::FNeg(_) => ins
+                    .operands
+                    .first()
+                    .and_then(|operand| resolve(lowerer, *operand, visiting))
+                    .map(|value| -value),
+                _ => None,
+            };
+            visiting.remove(&value);
+            result
+        }
+
+        match &typed.op {
+            Operand::Lit(LitVal::Float(value)) => Some(*value),
+            Operand::Value(value) => resolve(self, *value, &mut BTreeSet::new()),
+            _ => None,
         }
     }
 
@@ -8682,6 +8886,16 @@ impl<'a> Lowerer<'a> {
         }
         let _ = actual;
         let mut out = self.construct_variant(en, vn, payload, label, span);
+        if let Operand::Value(result) = out.op.clone() {
+            for (index, arg) in args.iter().enumerate() {
+                if let Some(lin) = lin_of(arg) {
+                    self.add_ghost_eq(
+                        LinExpr::var(variant_payload_ghost(result, index as u32)),
+                        lin,
+                    );
+                }
+            }
+        }
         if !info.generics.is_empty() {
             let args = info
                 .generics
