@@ -1,6 +1,7 @@
 //! `lat conformance --op-matrix all` (§11.4, §15.2): exit codes, the JSON
 //! shape, and the rule that an unchecked side never reads as green.
 
+use lattice_llvm::toolchain::Toolchain;
 use std::process::Command;
 
 fn lat(args: &[&str]) -> std::process::Output {
@@ -11,16 +12,18 @@ fn lat(args: &[&str]) -> std::process::Output {
 }
 
 #[test]
-fn matrix_passes_but_is_not_claimed_green_without_llvm() {
+fn strict_matrix_is_green_only_when_llvm_is_available() {
     let o = lat(&["conformance", "--op-matrix", "all"]);
     let out = String::from_utf8_lossy(&o.stdout);
-    assert!(
-        out.contains("0 failed"),
-        "VM disagrees with reference: {out}"
-    );
-    // No clang on this host: the gate is unchecked, exit 3, never 0.
-    assert_eq!(o.status.code(), Some(3), "{out}");
-    assert!(out.contains("status: unchecked"), "{out}");
+    assert!(out.contains("0 failed"), "VM/LLVM mismatch: {out}");
+    if Toolchain::detect().can_build_native() {
+        assert_eq!(o.status.code(), Some(0), "{out}");
+        assert!(out.contains("LLVM: 6480 native cases compared"), "{out}");
+        assert!(out.contains("status: green"), "{out}");
+    } else {
+        assert_eq!(o.status.code(), Some(3), "{out}");
+        assert!(out.contains("status: unchecked"), "{out}");
+    }
 }
 
 #[test]
@@ -31,11 +34,18 @@ fn json_has_the_contract_fields() {
         "\"command\":\"conformance\"",
         "\"op_matrix\":\"all\"",
         "\"fp_mode\":\"strict\"",
-        "\"status\":\"unchecked\"",
         "\"failed\":0",
         "\"failures\":[]",
     ] {
         assert!(out.contains(key), "missing {key} in {out}");
+    }
+    if Toolchain::detect().can_build_native() {
+        assert!(out.contains("\"status\":\"green\""), "{out}");
+        assert!(out.contains("\"native_checked\":6480"), "{out}");
+        assert!(out.contains("\"unchecked\":[]"), "{out}");
+    } else {
+        assert!(out.contains("\"status\":\"unchecked\""), "{out}");
+        assert!(out.contains("\"native_checked\":0"), "{out}");
     }
 }
 
@@ -46,6 +56,53 @@ fn fast_mode_is_never_green() {
     assert_eq!(o.status.code(), Some(3), "{out}");
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("γ-bound"), "{err}");
+    if Toolchain::detect().can_build_native() {
+        assert!(out.contains("LLVM: 6942 native cases compared"), "{out}");
+    }
+}
+
+#[test]
+fn missing_clang_is_unchecked_not_a_failure() {
+    let empty =
+        std::env::temp_dir().join(format!("lat-conformance-empty-path-{}", std::process::id()));
+    std::fs::create_dir_all(&empty).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_lat"))
+        .args(["conformance", "--op-matrix", "all", "--json"])
+        .env("PATH", &empty)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(3), "{out}");
+    assert!(out.contains("\"status\":\"unchecked\""), "{out}");
+    assert!(out.contains("\"failed\":0"), "{out}");
+    assert!(out.contains("\"native_checked\":0"), "{out}");
+    assert!(out.contains("no clang on PATH"), "{out}");
+    std::fs::remove_dir_all(empty).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_present_but_broken_clang_is_a_backend_failure() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "lat-conformance-broken-clang-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let clang = dir.join("clang");
+    std::fs::write(&clang, "#!/bin/sh\nif [ \"$1\" = \"-dumpmachine\" ]; then echo x86_64-unknown-linux-gnu; exit 0; fi\necho broken-clang >&2\nexit 1\n").unwrap();
+    std::fs::set_permissions(&clang, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let o = Command::new(env!("CARGO_BIN_EXE_lat"))
+        .args(["conformance", "--op-matrix", "all", "--json"])
+        .env("PATH", &dir)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert_eq!(o.status.code(), Some(1), "{out}");
+    assert!(out.contains("\"status\":\"red\""), "{out}");
+    assert!(out.contains("\"native_checked\":0"), "{out}");
+    assert!(out.contains("broken-clang"), "{out}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

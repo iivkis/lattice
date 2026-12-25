@@ -4,7 +4,7 @@
 for two documented normalisations. `corpus/min/` holds one minimal reproduction
 per *distinct cause*, so a row in the table below can be re-checked in isolation.
 
-**Status: the harness is ready; the corpus is not green — 3 of 10 pass `lat
+**Status: the harness is ready; the corpus is not green — 2 of 10 pass `lat
 check`, 0 of 10 build (see the two columns below).** The number that
 matters is not "how many of the ten pass" — it is **how many causes are still
 unexplained**, and those are listed by name at the end of this file. Every row is
@@ -34,26 +34,25 @@ Two independent measurements per program, because they fail at different layers:
 `lat check` (the checker) and `lat build --target llvm` (checker **and**
 backend, clang actually runs). "Class" is the defect family, not the symptom.
 
-**check-only: 3 of 10** (14.1, 14.4, 14.10). **build: 0 of 10** — the three that
-pass the checker fail in codegen: 14.1 emits a `br i1 %v0` whose condition is a
-pointer (D-28 was the index; the base pointer as index is fixed, and 14.1 now
-fails on D-29 — LIR calls pass an aggregate as `i64`), 14.4 and 14.10 emit
-`add ptr 0, 0` (a constant typed as a pointer — 14.4 has no Core for a `chor fn`,
-D-09; 14.10's is the same codegen family, not yet recorded separately). "3/10"
-without the word *check* would claim the backend half.
+**check-only: 2 of 10** (14.1, 14.10). **build: 0 of 10** — the two that
+pass the checker fail in codegen: 14.1 reaches D-29 (LIR calls pass an aggregate
+as `i64`), and 14.10 emits `add ptr 0, 0` (a constant typed as a pointer).
+14.4 now stops earlier on an undeclared helper; its historical `chor` backend
+failure (D-09) is not reached by the verbatim fixture anymore. "2/10" without
+the word *check* would claim the backend half.
 
 | § | `check` | `build` | First diagnostic | Class | Isolated by | Status |
 |---|---|---|---|---|---|---|
 | 14.1 | clean | **`E5005` clang** | — | D-28 fixed (the `Fin` params survive, the index is a parameter); what remains is D-29: `arr.set` reaches the backend as `call i64 @lat_Arr__set(i64 %v0, …)` with `%v0` a `ptr` | `corpus/suite1_4/swap.lat`, `corpus/d28/` | check closed; build open (D-29) |
 | 14.2 | `E2002` | (check) | loop invariant holds at entry | checker gap: `a.len()` has no axiom; `mid` has no bounds | `arr_len_axiom`, `mid_bounds` | open |
 | 14.3 | `E3001` | (check) | `mask` is used after it was consumed | compiler bug: an unknown (builtin) callee's result is typed by the callee's name — D-18 closed *declared* signatures, not builtins | `unknown_callee_type` | open (D-21) |
-| 14.4 | clean | **`E5005` clang** | — | D-22 fixed at source level; the `chor fn` still produces no Core projection, so the IR contains `add ptr 0, 0` — **D-09** | `effect_without_cap` | check closed; build open (D-09) |
-| 14.5 | `E3001` | (check) | `bearer` is used after it was consumed | checker gap: a `return` path consumes for the fall-through path too | `divergent_free` | open |
+| 14.4 | `E1004` | (check) | `try_debit` is undeclared | D-26 fixed: the helper exists only in a comment; D-22's EPP rule is fixed, but this fixture cannot reach the historical D-09 backend failure | `effect_without_cap` (D-22) | fixture gap; D-26 closed |
+| 14.5 | `E1004` | (check) | `http::parse_id_and_bearer` is undeclared | D-26 fixed: the external path has no import or declaration; D-20's divergent ownership is fixed separately | `divergent_free` (D-20) | fixture gap; D-26/D-20 closed |
 | 14.6 | `E2002` | (check) | slice bounds within the array | compiler bug: the goal names `#v<id>`, not the source `hi` | `slice_bounds_goal` | open |
 | 14.7 | `E3001` | (check) | `st` is used after it was consumed | same as 14.3: `mmio.read[u32]` has no declared signature to resolve | `unknown_callee_type` | open (D-21) |
-| 14.8 | `E3001` | (check) | `dto` is used after it was consumed | checker gap (same as 14.5) | `divergent_free` | open |
+| 14.8 | `E3005` | (check) | effect `sql` has no reachable `&Cap` | D-20 fixed; `register_user` declares `eff(sql)` without a reachable capability (§4.4) | `divergent_free` (D-20) | fixture gap; D-20 closed |
 | 14.9 | `E3005` | (check) | effect `net` has no reachable `&Cap` | **(a) implementation defect D-21b**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | (a) counter 1, (b) counter 2 |
-| 14.10 | clean | **`E5005` clang** | — | codegen: `add ptr 0, 0` (same family as 14.4's, tracked under D-28) | `copy_let_bound` | check closed; build open |
+| 14.10 | clean | **`E5005` clang** | — | codegen: `add ptr 0, 0` (same family as 14.4's historical failure, tracked under D-28) | `copy_let_bound` | check closed; build open |
 
 (`(check)` in the `build` column means the build stops at the same diagnostic as
 `check` — there is nothing to say about codegen for a program the checker
@@ -64,29 +63,29 @@ rejects.)
 | 14.1 | — (clean) | fixture defect: no root | `corpus/spec/14.1` | **closed** |
 | 14.2 | `E2002` loop invariant holds at entry | checker gap: `a.len()` has no axiom; `mid` has no bounds | `arr_len_axiom`, `mid_bounds` | open |
 | 14.3 | `E3001` `mask` is used after it was consumed | compiler bug: an unknown (builtin) callee's result is typed by the callee's name — D-18 closed *declared* signatures, not builtins | `unknown_callee_type` | open (D-21) |
-| 14.4 | — (clean) | D-22 **fixed at source level**: §9 discharges `eff(net)` on `chor fn` by EPP injection, and `lattice-expand` now injects `net` into the reachable set for a `chor` declaration only | `effect_without_cap` (the rule still fires without a `chor`) | **closed for `lat check`** (Core projection still D-09) |
-| 14.5 | `E3001` `bearer` is used after it was consumed | checker gap: a `return` path consumes for the fall-through path too | `divergent_free` | open |
+| 14.4 | `E1004` `try_debit` is undeclared | D-26 fixed; the helper is only in a comment. D-22's `chor`-only EPP injection remains fixed | `effect_without_cap` (D-22) | fixture gap (Core projection still D-09) |
+| 14.5 | `E1004` `http::parse_id_and_bearer` is undeclared | D-26 fixed; the external path has no import or declaration | `divergent_free` (D-20) | fixture gap; D-20 closed |
 | 14.6 | `E2002` slice bounds within the array | compiler bug: the goal names `#v<id>`, not the source `hi` | `slice_bounds_goal` | open |
 | 14.7 | `E3001` `st` is used after it was consumed | same as 14.3: `mmio.read[u32]` has no declared signature to resolve | `unknown_callee_type` | open (D-21) |
-| 14.8 | `E3001` `dto` is used after it was consumed | checker gap (same as 14.5) | `divergent_free` | open |
+| 14.8 | `E3005` effect `sql` has no reachable `&Cap` | D-20 fixed; `register_user` declares `eff(sql)` without a capability | `divergent_free` (D-20) | fixture gap; D-20 closed |
 | 14.9 | `E3005` effect `net` has no reachable `&Cap` | **(a) implementation defect D-21b**: a `&Cap` in `stream fn state(…)` is not counted, against §4.4 — confirmed by experiment; **(b) errata E-02**: the spec's example carries no capability at all | `cap_in_stream_state` (a) | **(a) counter 1, (b) counter 2** |
 | 14.10 | — (**check-pass on the fixture**) | compiler bug: call results typed by callee name (fixed) | `copy_let_bound`, `copy_tuple_bound` | **closed for `lat check`** |
 
-Three programs check cleanly (14.1, 14.4, 14.10) — **check-only**; the build
-column is 0 of 10. Seven do not. The seven are
-counted in **two separate counters**, because only one of them can be closed by
-writing code:
+Two programs check cleanly (14.1, 14.10) — **check-only**; the build column is
+0 of 10. Eight do not check: five have open implementation causes, and three
+(14.4/5/8) have missing fixture inputs or capabilities. The D-20 ownership gap
+is closed; its minimal reproduction now checks cleanly. D-26 is also closed:
+undeclared calls are now rejected instead of silently receiving a type.
 
-**Counter 1 — implementation defects: 6 causes, 7 rows.**
+**Counter 1 — implementation defects: 5 causes, 5 unique rows.**
 
 | # | Cause | Where | Rows |
 |---|---|---|---|
 | 1 | D-19a `a.len()` has no axiom tying it to `n` | ghost model | 14.2, 14.6 |
 | 2 | D-19b the slice goal names `#v<id>`, not the source `hi` | ghost model / goal naming | 14.6 |
 | 3 | D-19c `mid(lo,hi)` has no bounds lemma (§6.3 `mid_half`) | ghost model | 14.2 |
-| 4 | D-20 ownership is not divergence-sensitive | ownership | 14.5, 14.8 |
-| 5 | D-21a no signature table for builtin operations | front end | 14.3, 14.7 |
-| 6 | D-21b `&Cap` in `stream fn state(…)` is not a capability | effects (§4.4) | 14.9(a) |
+| 4 | D-21a no signature table for builtin operations | front end | 14.3, 14.7 |
+| 5 | D-21b `&Cap` in `stream fn state(…)` is not a capability | effects (§4.4) | 14.9(a) |
 
 **Counter 2 — pending spec decisions: 1 errata, 1 row.**
 
@@ -114,7 +113,7 @@ Each file states its expectation in its header comment.
 | `copy_let_bound.lat` | clean | `let x = g(); x + x` — a `Copy` scalar from a call |
 | `copy_tuple_bound.lat` | clean | a tuple of `Copy` elements from a call |
 | `copy_struct_bound.lat` | clean | a struct whose fields are all `Copy` is `Copy` (§4.1) |
-| `divergent_free.lat` | `E3001` (open) | `if c { v.free(); return 0 }` then `v.free()` — exclusive paths |
+| `divergent_free.lat` | clean (D-20 fixed) | `if c { v.free(); return 0 }` then `v.free()` — exclusive paths |
 | `arr_len_axiom.lat` | `E2002` (open) | `a.len()` must equal the array's `n` |
 | `slice_bounds_goal.lat` | `E2002` (open) | the goal must name `hi`, not `#v<id>` |
 | `mid_bounds.lat` | `E2002` (open) | `mid(lo,hi)` needs `lo <= mid < hi` (§6.3 `mid_half`) |

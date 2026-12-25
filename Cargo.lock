@@ -122,6 +122,7 @@ dependencies = [
  "lattice-core",
  "lattice-exec",
  "lattice-lir",
+ "lattice-llvm",
  "lattice-parser",
  "lattice-runtime",
 ]

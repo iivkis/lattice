@@ -6,11 +6,10 @@
 //! `Result` (§14.5), and the closure capture matrix (`Fn`/`FnMut`/`FnOnce`,
 //! move-vs-borrow, a forged `CaptureCert` rejected).
 //!
-//! The table below is that list. Two rows are honest negatives rather than
-//! passes: the leak of an unconsumed `own` binding is **not** diagnosed (D-27),
-//! and the emitted IR for an array index does not compile (D-28), so the
-//! bounds-check claim is pinned as "no guard is emitted, and the IR that would
-//! have carried the proof is invalid" — it becomes a claim the day D-28 closes.
+//! The table below is that list. Unconsumed `own` bindings are diagnosed
+//! (D-27). The emitted IR for the swap still does not compile because of D-29,
+//! so the bounds-check claim is pinned as "no guard is emitted" rather than
+//! claiming that the guarded program builds.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -56,11 +55,16 @@ fn the_suites_1_to_4_table_holds() {
             why: "§4.2: an assignment replaces a live own binding",
         },
         Row {
-            file: "borrow_escape.lat",
+            file: "leak_unused.lat",
             exit: 1,
-            want: "E3001/DOUBLE_CONSUME",
-            why: "a borrow used after its owner was consumed — reported as a \
-                  consume, not as E3002/borrow (recorded, see README)",
+            want: "E3003/LEAK",
+            why: "§4.2: an own parameter that is never consumed",
+        },
+        Row {
+            file: "borrow_escape.lat",
+            exit: 0,
+            want: "",
+            why: "borrowing and len() do not consume Str; this fixture is not an escape negative",
         },
         // Closure capture matrix (§4.5).
         Row {
@@ -115,20 +119,17 @@ fn the_suites_1_to_4_table_holds() {
     );
 }
 
-/// §16 suites 1–4 also ask for the leak negative (`E3003`). One leak is
-/// diagnosed (an assignment over a live binding); the other — an `own` binding
-/// that is simply never consumed — is not, and §4.2 forbids both alike. The row
-/// is pinned as today's behaviour so it flips the day the checker learns it.
+/// §16 suites 1–4: an unused `own` parameter and overwriting a live binding
+/// are both leaks (§4.2), rather than only the latter.
 #[test]
-fn an_unconsumed_own_binding_is_not_diagnosed_yet() {
+fn an_unconsumed_own_binding_is_diagnosed() {
     let p = corpus().join("suite1_4/leak_unused.lat");
     let o = lat(&["check", p.to_str().unwrap()]);
     let text = stdout(&o);
-    assert_eq!(
-        o.status.code(),
-        Some(0),
-        "D-27 is fixed: `leak_unused.lat` is now diagnosed. Move the row into \
-         the table above as `E3003/LEAK` and drop this test.\n{text}"
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("E3003/LEAK") && text.contains("`h`"),
+        "{text}"
     );
 }
 

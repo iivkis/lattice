@@ -2,9 +2,9 @@
 //!
 //! The language has no implicit conversions: a value of one scalar type does
 //! not initialise, pass, or return as another. The check applies where the
-//! type of the expression is certain: declared bindings, free functions with
-//! one signature, casts, comparisons and fields. An unannotated `let` is a
-//! guess (`let n = 5` is `u64` by default) and is never checked against.
+//! type of the expression is certain: bindings, calls and methods, casts,
+//! comparisons, fields, and compound expressions. An unannotated literal has
+//! its default type (`let n = 5` is `u64`) and cannot implicitly become `i64`.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -90,10 +90,11 @@ fn suffixed_literal_of_another_type_is_rejected() {
 }
 
 #[test]
-fn unannotated_let_is_not_checked_against_its_default_type() {
-    // `n` is a guess (u64 by default), not a declared type.
-    let src = "pub fn main() -> i64 {\n    let n = 5;\n    let y: i64 = n;\n    let mut m = 0;\n    m = -2;\n    y + m\n}\n";
-    assert_eq!(run("unannotated", src), "3");
+fn unannotated_let_keeps_its_default_type() {
+    let src = "pub fn main() -> i64 {\n    let n = 5;\n    let y: i64 = n;\n    y\n}\n";
+    rejected("unannotated", src, "TYPE_MISMATCH");
+    let src = "pub fn main() -> i64 {\n    let n = 5;\n    let y: i64 = n as i64;\n    let mut m: i64 = 0;\n    m = -2;\n    y + m\n}\n";
+    assert_eq!(run("unannotated_cast", src), "3");
 }
 
 #[test]

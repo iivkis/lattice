@@ -208,12 +208,15 @@ fn the_rows_outside_d28_are_still_red_and_named() {
         ),
         Err(d) => assert!(d.contains("E5005"), "unexpected diagnostic: {d}"),
     }
-    // `s.base` lowers to a call to a symbol nothing declares (D-32), and the
-    // `Slot` parameter is erased at the LIR layer before that.
+    // D-47 resolves struct fields by declaration. The former `Slot::base`
+    // symbol is gone; a `Fin` field still loads as `ptr` instead of `i64`, so
+    // native compilation remains open (D-31's field layout).
     match llvm_ir("fin_field.lat") {
         Ok(ir) => assert!(
-            ir.contains("call i64 @lat_Slot__base"),
-            "D-32 is expected here:\n{ir}"
+            ir.contains("getelementptr inbounds i8, ptr %v0, i64 0")
+                && ir.contains("getelementptr inbounds i8, ptr %v0, i64 8")
+                && !ir.contains("@lat_Slot__base"),
+            "D-47 field offsets should be emitted without an undeclared call:\n{ir}"
         ),
         Err(d) => assert!(d.contains("E5005"), "unexpected diagnostic: {d}"),
     }

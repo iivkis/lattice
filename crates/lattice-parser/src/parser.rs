@@ -756,6 +756,18 @@ impl Parser {
             }
             let inner = self.parse_type_atom();
             let span = start.join(inner.span);
+            let inner = match inner.kind {
+                TypeKind::Borrow {
+                    lifetime: Some(ref l),
+                    mutable: false,
+                    ref inner,
+                } if l == "static"
+                    && matches!(inner.kind, TypeKind::Path { ref path, .. } if path.text() == "str") =>
+                {
+                    *inner.clone()
+                }
+                _ => inner,
+            };
             return Type::new(
                 TypeKind::Borrow {
                     lifetime,
@@ -1783,7 +1795,17 @@ impl Parser {
                 };
                 let mut args = Vec::new();
                 if self.at(Punct::LBracket) {
-                    args = self.parse_type_args();
+                    let saved = self.pos;
+                    let diagnostics = self.diags.len();
+                    let candidate = self.parse_type_args();
+                    if self.at(Punct::LParen) {
+                        args = candidate;
+                    } else {
+                        // `s.base[s.at]` is field access followed by indexing;
+                        // method type arguments only precede a call's `(...)`.
+                        self.pos = saved;
+                        self.diags.truncate(diagnostics);
+                    }
                 }
                 let mut call_args = Vec::new();
                 // `x.f()` is a call even with no arguments; only `x.f` is a field.
@@ -2130,7 +2152,7 @@ impl Parser {
             let save = self.pos;
             let attempt = self.eval_silent(|p| {
                 let a = p.parse_type_args();
-                if p.at(Punct::LBrace) || p.at(Punct::ColonColon) {
+                if (!p.no_struct_lit && p.at(Punct::LBrace)) || p.at(Punct::ColonColon) {
                     Some(a)
                 } else {
                     None

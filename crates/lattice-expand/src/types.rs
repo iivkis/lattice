@@ -5,7 +5,8 @@
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    ImplItem, Item, ItemKind, ParamKind, RetTy, TraitItem, Type, TypeArg, TypeKind,
+    GenericParam, Generics, Ident, ImplItem, Item, ItemKind, Param, ParamKind, Path, RetTy,
+    TraitItem, Type, TypeArg, TypeKind, UseDecl,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::{BTreeMap, BTreeSet};
@@ -117,8 +118,64 @@ pub struct EnumInfo {
     pub generics: Vec<String>,
 }
 
+/// A resolved declaration, including the generic and receiver information
+/// that cannot be recovered from a bare return type (D-26/D-47).
+#[derive(Clone, Debug)]
+pub struct FnSignature {
+    pub generics: Vec<GenericParam>,
+    pub params: Vec<Param>,
+    pub ret: Type,
+    pub owner: Option<String>,
+    pub symbol: String,
+}
+
+impl FnSignature {
+    fn new(
+        generics: &Generics,
+        params: &[Param],
+        ret: &Option<RetTy>,
+        owner: Option<String>,
+        symbol: String,
+    ) -> Self {
+        Self {
+            generics: generics.params.clone(),
+            params: params.to_vec(),
+            ret: ret_type_of(ret),
+            owner,
+            symbol,
+        }
+    }
+
+    pub fn has_self(&self) -> bool {
+        self.params.first().is_some_and(|p| match &p.kind {
+            ParamKind::SelfValue | ParamKind::SelfRef { .. } => true,
+            ParamKind::Named { name, .. } => name.name == "self",
+            _ => false,
+        })
+    }
+
+    pub fn borrows_self(&self) -> bool {
+        self.params.first().is_some_and(|p| match &p.kind {
+            ParamKind::SelfRef { .. } => true,
+            ParamKind::Named { name, ty, .. } => {
+                name.name == "self" && matches!(ty.kind, TypeKind::Borrow { .. })
+            }
+            _ => false,
+        })
+    }
+
+    pub fn param(&self, slot: usize) -> Option<&Type> {
+        self.params.get(slot).and_then(Param::ty)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct TypeTable {
+    pub functions: BTreeMap<String, FnSignature>,
+    pub trait_methods: BTreeMap<String, BTreeMap<String, FnSignature>>,
+    pub uses: BTreeMap<Vec<String>, Vec<UseDecl>>,
+    pub constants: BTreeMap<String, Type>,
+    pub generics: BTreeSet<String>,
     /// Method names declared with `&self`/`&mut self` (a borrow of the
     /// receiver), and those declared with `self` (a move of it). A call of a
     /// name in `ref_methods` but not in `own_methods` does not consume its
@@ -132,6 +189,7 @@ pub struct TypeTable {
     pub foreign: BTreeMap<String, ForeignInfo>,
     /// `opaque type` with no foreign attribute
     pub opaque: BTreeMap<String, String>,
+    pub opaque_types: BTreeMap<String, Type>,
     /// Declared return types of functions and trait methods, by name (§3.1).
     /// A call's result is typed by its signature, never by the callee's name.
     pub sigs: BTreeMap<String, Type>,
@@ -160,11 +218,14 @@ pub struct ForeignInfo {
 /// (`c_int` is `i32` on the supported 64-bit targets, §7.2), or `None` for
 /// anything that is not a scalar primitive.
 pub fn scalar_primitive(ty: &Type) -> Option<String> {
+    if !matches!(ty.kind, TypeKind::Path { .. }) {
+        return None;
+    }
     let name = match head_name(ty).as_str() {
         "c_int" => "i32".to_string(),
         "c_uint" => "u32".to_string(),
-        "c_long" | "c_ssize_t" => "i64".to_string(),
-        "c_ulong" | "c_size_t" => "u64".to_string(),
+        "c_long" | "c_ssize_t" | "isize" => "i64".to_string(),
+        "c_ulong" | "c_size_t" | "usize" => "u64".to_string(),
         other => other.to_string(),
     };
     let scalar = is_integer_name(&name)
@@ -180,6 +241,8 @@ pub fn is_integer_name(name: &str) -> bool {
     matches!(
         name,
         "u8" | "u16"
+            | "usize"
+            | "isize"
             | "u32"
             | "u64"
             | "i8"
@@ -199,7 +262,7 @@ pub fn is_integer_name(name: &str) -> bool {
 pub fn unsigned_int_name(ty: &Type) -> bool {
     matches!(
         head_name(ty).as_str(),
-        "u8" | "u16" | "u32" | "u64" | "c_uint" | "c_size_t"
+        "u8" | "u16" | "u32" | "u64" | "usize" | "c_uint" | "c_size_t"
     )
 }
 
@@ -222,6 +285,7 @@ impl TypeTable {
     /// the first definition wins here and nothing is diagnosed a second time.
     pub fn build(items: &[Item]) -> TypeTable {
         let mut t = TypeTable::default();
+        t.collect_functions(items, &[]);
         for item in items {
             match &item.kind {
                 ItemKind::Struct(s) => {
@@ -282,6 +346,9 @@ impl TypeTable {
                         None => {
                             let repr = o.repr.as_ref().map(type_key).unwrap_or_default();
                             t.opaque.insert(o.name.name.clone(), repr);
+                            if let Some(repr) = &o.repr {
+                                t.opaque_types.insert(o.name.name.clone(), repr.clone());
+                            }
                         }
                     }
                 }
@@ -345,6 +412,9 @@ impl TypeTable {
                         for (k, v) in sub.opaque {
                             t.opaque.entry(k).or_insert(v);
                         }
+                        for (k, v) in sub.opaque_types {
+                            t.opaque_types.entry(k).or_insert(v);
+                        }
                         for (k, v) in sub.sigs {
                             t.sigs.entry(k).or_insert(v);
                         }
@@ -355,6 +425,8 @@ impl TypeTable {
         }
         // §3.3 / §12.1: `Option` and `Result` are in the prelude; a program
         // that declares its own of either name keeps it.
+        t.generics
+            .extend(["T", "E", "L", "R"].into_iter().map(String::from));
         for (name, generics, variants) in [
             (
                 "Option",
@@ -365,6 +437,16 @@ impl TypeTable {
                 "Result",
                 vec!["T", "E"],
                 vec![("Ok", vec!["T"]), ("Err", vec!["E"])],
+            ),
+            (
+                "Either",
+                vec!["L", "R"],
+                vec![("Left", vec!["L"]), ("Right", vec!["R"])],
+            ),
+            (
+                "Ordering",
+                vec![],
+                vec![("Less", vec![]), ("Equal", vec![]), ("Greater", vec![])],
             ),
         ] {
             if t.enums.contains_key(name) {
@@ -391,6 +473,553 @@ impl TypeTable {
         t
     }
 
+    fn collect_functions(&mut self, items: &[Item], module: &[String]) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Fn(f) => {
+                    self.generics
+                        .extend(f.generics.params.iter().map(|g| g.name()));
+                    let symbol = qualified(module, &f.name.name);
+                    self.functions.insert(
+                        symbol.clone(),
+                        FnSignature::new(&f.generics, &f.params, &f.ret, None, symbol),
+                    );
+                }
+                ItemKind::Extern(b) => {
+                    for f in &b.items {
+                        let symbol = qualified(module, &f.name.name);
+                        self.functions.insert(
+                            symbol.clone(),
+                            FnSignature::new(&f.generics, &f.params, &f.ret, None, symbol),
+                        );
+                    }
+                }
+                ItemKind::Trait(tr) => {
+                    self.generics
+                        .extend(tr.generics.params.iter().map(|g| g.name()));
+                    let name = tr.name.name.clone();
+                    for item in &tr.items {
+                        if let TraitItem::Fn(f) = item {
+                            let mut generics = tr.generics.clone();
+                            for g in &f.generics.params {
+                                if !generics.params.iter().any(|x| x.name() == g.name()) {
+                                    generics.params.push(g.clone());
+                                }
+                            }
+                            let symbol = qualified(module, &format!("{name}::{}", f.name.name));
+                            self.trait_methods.entry(name.clone()).or_default().insert(
+                                f.name.name.clone(),
+                                FnSignature::new(
+                                    &generics,
+                                    &f.params,
+                                    &f.ret,
+                                    Some(name.clone()),
+                                    symbol,
+                                ),
+                            );
+                        }
+                    }
+                }
+                ItemKind::Impl(imp) => {
+                    self.generics
+                        .extend(imp.generics.params.iter().map(|g| g.name()));
+                    let owner = head_name(&imp.self_ty);
+                    let arg = imp
+                        .trait_ref
+                        .as_ref()
+                        .and_then(|(_, args, _)| args.first())
+                        .and_then(|a| match a {
+                            TypeArg::Type(t) => Some(head_name(t)),
+                            _ => None,
+                        });
+                    for item in &imp.items {
+                        if let ImplItem::Fn(f) = item {
+                            let mut generics = imp.generics.clone();
+                            for g in &f.generics.params {
+                                if !generics.params.iter().any(|x| x.name() == g.name()) {
+                                    generics.params.push(g.clone());
+                                }
+                            }
+                            let name = match &arg {
+                                Some(a) => format!("{owner}::{}@{a}", f.name.name),
+                                None => format!("{owner}::{}", f.name.name),
+                            };
+                            let symbol = qualified(module, &name);
+                            self.functions.insert(
+                                symbol.clone(),
+                                FnSignature::new(
+                                    &generics,
+                                    &f.params,
+                                    &f.ret,
+                                    Some(owner.clone()),
+                                    symbol.clone(),
+                                ),
+                            );
+                            if arg.is_some() {
+                                // The unspecialised key is useful for receiver/type
+                                // resolution; runtime selection still uses the full key.
+                                let key = qualified(module, &format!("{owner}::{}", f.name.name));
+                                self.functions.entry(key).or_insert_with(|| {
+                                    FnSignature::new(
+                                        &generics,
+                                        &f.params,
+                                        &f.ret,
+                                        Some(owner.clone()),
+                                        symbol.clone(),
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                ItemKind::Use(u) => {
+                    self.uses
+                        .entry(module.to_vec())
+                        .or_default()
+                        .push(u.clone());
+                }
+                ItemKind::Struct(s) => {
+                    self.generics
+                        .extend(s.generics.params.iter().map(|g| g.name()));
+                }
+                ItemKind::Enum(e) => {
+                    self.generics
+                        .extend(e.generics.params.iter().map(|g| g.name()));
+                }
+                ItemKind::Const(c) => {
+                    self.constants
+                        .insert(qualified(module, &c.name.name), c.ty.clone());
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        let mut child = module.to_vec();
+                        child.push(m.name.name.clone());
+                        self.collect_functions(inner, &child);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Resolve a function in lexical module scope, including explicit imports.
+    /// `None` means there is no declaration; it is never a type named after
+    /// the call. An imported external module is represented separately.
+    pub fn function(&self, module: &[String], path: &Path) -> Option<&FnSignature> {
+        let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
+        if segs.is_empty() {
+            return None;
+        }
+        if segs.len() == 1 {
+            let name = &segs[0];
+            if let Some(f) = self.functions.get(&qualified(module, name)) {
+                return Some(f);
+            }
+            if let Some(f) = self.functions.get(name) {
+                return Some(f);
+            }
+            for u in self.uses.get(module).into_iter().flatten() {
+                if let Some(p) = &u.path {
+                    let last = p.segments.last().map(|i| i.name.as_str()).unwrap_or("");
+                    let alias = u.alias.as_ref().map(|i| i.name.as_str()).unwrap_or(last);
+                    if alias == name && u.hash.is_none() {
+                        let q = p.text();
+                        if let Some(f) = self.functions.get(&q) {
+                            return Some(f);
+                        }
+                    }
+                }
+                if u.group.iter().any(|i| &i.name == name) {
+                    if let Some(p) = &u.path {
+                        let q = format!("{}::{name}", p.text());
+                        if let Some(f) = self.functions.get(&q) {
+                            return Some(f);
+                        }
+                    }
+                }
+            }
+        } else {
+            let q = segs.join("::");
+            if let Some(f) = self.functions.get(&q) {
+                return Some(f);
+            }
+            let local = qualified(module, &q);
+            if let Some(f) = self.functions.get(&local) {
+                return Some(f);
+            }
+            if let Some(first) = segs.first() {
+                for u in self.uses.get(module).into_iter().flatten() {
+                    if let Some(p) = &u.path {
+                        let alias = u
+                            .alias
+                            .as_ref()
+                            .map(|i| &i.name)
+                            .or_else(|| p.segments.last().map(|i| &i.name));
+                        if alias == Some(first) && u.hash.is_none() {
+                            let mut parts = p
+                                .segments
+                                .iter()
+                                .map(|i| i.name.clone())
+                                .collect::<Vec<_>>();
+                            parts.extend(segs.iter().skip(1).cloned());
+                            if let Some(f) = self.functions.get(&parts.join("::")) {
+                                return Some(f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub fn external(&self, module: &[String], path: &Path) -> bool {
+        let segs: Vec<&str> = path.segments.iter().map(|i| i.name.as_str()).collect();
+        let Some(first) = segs.first() else {
+            return false;
+        };
+        for u in self
+            .uses
+            .get(module)
+            .into_iter()
+            .flatten()
+            .chain(self.uses.get(&Vec::new()).into_iter().flatten())
+        {
+            if let Some(alias) = &u.alias {
+                if alias.name == *first && (segs.len() > 1 || u.hash.is_some()) {
+                    return true;
+                }
+            }
+            if let Some(p) = &u.path {
+                let parts: Vec<&str> = p.segments.iter().map(|i| i.name.as_str()).collect();
+                if segs.len() > 1
+                    && parts.len() <= segs.len()
+                    && parts.iter().zip(&segs).all(|(a, b)| a == b)
+                {
+                    return true;
+                }
+                if segs.len() == 1
+                    && (u.group.iter().any(|i| i.name == *first) || parts.last() == Some(first))
+                {
+                    return true;
+                }
+                if segs.len() > 1
+                    && parts.len() + 1 == segs.len()
+                    && parts.iter().zip(&segs).all(|(a, b)| a == b)
+                    && u.group
+                        .iter()
+                        .any(|i| Some(i.name.as_str()) == segs.last().copied())
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn method(&self, module: &[String], recv: &Type, name: &str) -> Option<&FnSignature> {
+        let owner = head_name(recv);
+        let key = format!("{owner}::{name}");
+        self.functions
+            .get(&qualified(module, &key))
+            .or_else(|| self.functions.get(&key))
+    }
+
+    pub fn trait_method(&self, trait_name: &str, name: &str) -> Option<&FnSignature> {
+        self.trait_methods.get(trait_name).and_then(|m| m.get(name))
+    }
+
+    pub fn constant(&self, module: &[String], path: &Path) -> Option<&Type> {
+        self.constants
+            .get(&qualified(module, &path.text()))
+            .or_else(|| self.constants.get(&path.text()))
+    }
+
+    /// Resolve core/std signatures from the actual library files, rather than
+    /// guessing a callee's type or maintaining an exception list in lowering.
+    pub fn standard(&self, path: &Path) -> Option<&'static FnSignature> {
+        standard_signatures().get(&path.text())
+    }
+
+    pub fn standard_in(&self, module: &[String], path: &Path) -> Option<&'static FnSignature> {
+        if let Some(sig) = self.standard(path) {
+            return Some(sig);
+        }
+        let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
+        let first = segs.first()?;
+        for u in self
+            .uses
+            .get(module)
+            .into_iter()
+            .flatten()
+            .chain(self.uses.get(&Vec::new()).into_iter().flatten())
+        {
+            let Some(p) = &u.path else {
+                continue;
+            };
+            let last = p.segments.last().map(|i| i.name.as_str()).unwrap_or("");
+            let alias = u.alias.as_ref().map(|i| i.name.as_str()).unwrap_or(last);
+            if segs.len() == 1 && u.group.iter().any(|i| &i.name == first) {
+                if let Some(sig) = standard_signatures().get(&format!("{}::{first}", p.text())) {
+                    return Some(sig);
+                }
+            }
+            if alias == first && u.hash.is_none() {
+                let mut parts = p
+                    .segments
+                    .iter()
+                    .map(|i| i.name.clone())
+                    .collect::<Vec<_>>();
+                parts.extend(segs.iter().skip(1).cloned());
+                if let Some(sig) = standard_signatures().get(&parts.join("::")) {
+                    return Some(sig);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn standard_trait(&self, owner: &str, name: &str) -> Option<&'static FnSignature> {
+        standard_signatures().get(&format!("{owner}::{name}"))
+    }
+
+    /// Resolve a nominal type or alias for a constructor call.
+    pub fn constructor(&self, path: &Path) -> Option<Type> {
+        let name = path.segments.last()?.name.as_str();
+        if self.structs.contains_key(name)
+            || self.opaque.contains_key(name)
+            || self.foreign.contains_key(name)
+            || self.aliases.contains_key(name)
+        {
+            return Some(Type::path(path.clone()));
+        }
+        None
+    }
+
+    /// A known type can be linear without an explicit `own` (e.g. a struct
+    /// containing an owned field); unknown names are never ownership evidence.
+    pub fn owns(&self, ty: &Type) -> bool {
+        match &ty.kind {
+            TypeKind::Own(_) => true,
+            TypeKind::Borrow { .. } | TypeKind::Unit | TypeKind::Never => false,
+            TypeKind::Tuple(ts) => ts.iter().any(|t| self.owns(t)),
+            TypeKind::Path { path, args } => {
+                let head = head_name(ty);
+                if head == "?" {
+                    return false;
+                }
+                if matches!(
+                    head.as_str(),
+                    "Cap" | "LockLevel" | "Region" | "CellTicket" | "Escrow" | "Ptr" | "Mmio"
+                ) {
+                    return true;
+                }
+                if let Some(a) = self.aliases.get(&head) {
+                    return self.owns(a);
+                }
+                if let Some(s) = self.structs.get(&head) {
+                    return s.fields.iter().any(|(_, f)| self.owns(f));
+                }
+                if let Some(e) = self.enums.get(&head) {
+                    return e
+                        .variants
+                        .iter()
+                        .any(|(_, ps)| ps.iter().any(|f| self.owns(f)));
+                }
+                if self.opaque.contains_key(&head) || self.foreign.contains_key(&head) {
+                    return true;
+                }
+                if path.segments.len() > 1 && args.is_empty() {
+                    return false;
+                }
+                args.iter()
+                    .any(|a| matches!(a, TypeArg::Type(t) if self.owns(t)))
+            }
+            TypeKind::Slice(t) => self.owns(t),
+            _ => false,
+        }
+    }
+}
+
+fn qualified(module: &[String], name: &str) -> String {
+    if module.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}::{name}", module.join("::"))
+    }
+}
+
+fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
+    static STANDARD: std::sync::OnceLock<BTreeMap<String, FnSignature>> =
+        std::sync::OnceLock::new();
+    STANDARD.get_or_init(|| {
+        let mut out = BTreeMap::new();
+        for (module, src) in [
+            (
+                "core::numeric",
+                include_str!("../../../stdlib/core/numeric.lat"),
+            ),
+            (
+                "core::option",
+                include_str!("../../../stdlib/core/option.lat"),
+            ),
+            (
+                "core::traits",
+                include_str!("../../../stdlib/core/traits.lat"),
+            ),
+            (
+                "std::numeric",
+                include_str!("../../../stdlib/std/numeric.lat"),
+            ),
+            (
+                "std::search",
+                include_str!("../../../stdlib/std/search.lat"),
+            ),
+            ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
+        ] {
+            let parsed = lattice_parser::parse_program(0, src);
+            for item in parsed.program.items {
+                match item.kind {
+                    ItemKind::Fn(f) => {
+                        let name = f.name.name.clone();
+                        let symbol = format!("{module}::{name}");
+                        let sig =
+                            FnSignature::new(&f.generics, &f.params, &f.ret, None, symbol.clone());
+                        out.insert(symbol, sig.clone());
+                        if module.starts_with("core::") {
+                            out.entry(name).or_insert(sig);
+                        }
+                    }
+                    ItemKind::Trait(tr) => {
+                        let owner = tr.name.name.clone();
+                        for item in tr.items {
+                            if let TraitItem::Fn(f) = item {
+                                let name = f.name.name.clone();
+                                let symbol = format!("{module}::{owner}::{name}");
+                                let sig = FnSignature::new(
+                                    &f.generics,
+                                    &f.params,
+                                    &f.ret,
+                                    Some(owner.clone()),
+                                    symbol.clone(),
+                                );
+                                out.insert(symbol, sig.clone());
+                                out.entry(format!("{owner}::{name}")).or_insert(sig);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Substitute function or type parameters recursively; const parameters can
+/// appear in type positions in the surface parser, so they are handled too.
+pub fn substitute(ty: &Type, map: &BTreeMap<String, TypeArg>) -> Type {
+    match &ty.kind {
+        TypeKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+            match map.get(&path.segments[0].name) {
+                Some(TypeArg::Type(t)) => t.clone(),
+                _ => ty.clone(),
+            }
+        }
+        TypeKind::Path { path, args } => Type::new(
+            TypeKind::Path {
+                path: path.clone(),
+                args: args
+                    .iter()
+                    .map(|a| match a {
+                        TypeArg::Type(t) => {
+                            if let TypeKind::Path { path, args } = &t.kind {
+                                if args.is_empty() && path.segments.len() == 1 {
+                                    if let Some(a) = map.get(&path.segments[0].name) {
+                                        return a.clone();
+                                    }
+                                }
+                            }
+                            TypeArg::Type(substitute(t, map))
+                        }
+                        _ => a.clone(),
+                    })
+                    .collect(),
+            },
+            ty.span,
+        ),
+        TypeKind::Own(t) => Type::new(TypeKind::Own(Box::new(substitute(t, map))), ty.span),
+        TypeKind::Borrow {
+            lifetime,
+            mutable,
+            inner,
+        } => Type::new(
+            TypeKind::Borrow {
+                lifetime: lifetime.clone(),
+                mutable: *mutable,
+                inner: Box::new(substitute(inner, map)),
+            },
+            ty.span,
+        ),
+        TypeKind::Tuple(ts) => Type::new(
+            TypeKind::Tuple(ts.iter().map(|t| substitute(t, map)).collect()),
+            ty.span,
+        ),
+        TypeKind::Slice(t) => Type::new(TypeKind::Slice(Box::new(substitute(t, map))), ty.span),
+        _ => ty.clone(),
+    }
+}
+
+pub fn infer_types(
+    formal: &Type,
+    actual: &Type,
+    names: &[String],
+    out: &mut BTreeMap<String, TypeArg>,
+) {
+    if let TypeKind::Path { path, args } = &formal.kind {
+        if args.is_empty() && path.segments.len() == 1 && names.contains(&path.segments[0].name) {
+            if !matches!(actual.kind, TypeKind::Path { ref path, .. } if path.segments.len() == 1 && path.segments[0].name == "?")
+            {
+                out.entry(path.segments[0].name.clone())
+                    .or_insert_with(|| TypeArg::Type(actual.clone()));
+            }
+            return;
+        }
+    }
+    match (&formal.kind, &actual.kind) {
+        (TypeKind::Own(a), TypeKind::Own(b)) | (TypeKind::Slice(a), TypeKind::Slice(b)) => {
+            infer_types(a, b, names, out)
+        }
+        (TypeKind::Borrow { inner: a, .. }, TypeKind::Borrow { inner: b, .. }) => {
+            infer_types(a, b, names, out)
+        }
+        (TypeKind::Tuple(a), TypeKind::Tuple(b)) => {
+            for (x, y) in a.iter().zip(b) {
+                infer_types(x, y, names, out);
+            }
+        }
+        (TypeKind::Path { args: a, .. }, TypeKind::Path { args: b, .. }) => {
+            for (x, y) in a.iter().zip(b) {
+                if let (TypeArg::Type(x), TypeArg::Type(y)) = (x, y) {
+                    infer_types(x, y, names, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn named_type(name: &str, args: Vec<TypeArg>, span: lattice_ast::Span) -> Type {
+    Type::new(
+        TypeKind::Path {
+            path: Path::single(Ident::new(name, span)),
+            args,
+        },
+        span,
+    )
+}
+
+impl TypeTable {
     /// Environment consumed by the TCB's predicate derivation.
     pub fn def_env(&self) -> TypeDefEnv {
         let mut env = TypeDefEnv::default();

@@ -421,8 +421,11 @@ fn enum_body(trait_name: &str, type_name: &str, self_ty: &str, e: &EnumDecl) -> 
             for v in &e.variants {
                 let a = names("a", v.payload.len());
                 let b = names("b", v.payload.len());
-                let pairs: Vec<(String, String)> =
-                    a.iter().cloned().zip(b.iter().cloned()).collect();
+                let pairs: Vec<(String, String)> = a
+                    .iter()
+                    .cloned()
+                    .zip(b.iter().map(|n| format!("&{n}")))
+                    .collect();
                 let inner_true = chain_eq(&pairs);
                 let mut inner = vec![format!("{} => {inner_true},", variant_pat(&vpath(v), &b))];
                 if e.variants.len() > 1 {
@@ -447,8 +450,11 @@ fn enum_body(trait_name: &str, type_name: &str, self_ty: &str, e: &EnumDecl) -> 
                 for (j, w) in e.variants.iter().enumerate() {
                     let b_names = names("b", w.payload.len());
                     let rhs = if i == j {
-                        let pairs: Vec<(String, String)> =
-                            a.iter().cloned().zip(b_names.iter().cloned()).collect();
+                        let pairs: Vec<(String, String)> = a
+                            .iter()
+                            .cloned()
+                            .zip(b_names.iter().map(|n| format!("&{n}")))
+                            .collect();
                         chain_cmp(&pairs)
                     } else if j > i {
                         "Ordering::Less".into()

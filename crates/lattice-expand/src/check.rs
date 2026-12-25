@@ -211,7 +211,12 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     for (module, item) in &flat {
         match &item.kind {
             ItemKind::Fn(decl) => {
-                lower_one(decl, &decl.name.name, None, module, &types, &mut lowered);
+                let name = if module.is_empty() {
+                    decl.name.name.clone()
+                } else {
+                    format!("{}::{}", module.join("::"), decl.name.name)
+                };
+                lower_one(decl, &name, None, None, module, &types, &mut lowered);
             }
             ItemKind::Impl(imp) => {
                 // A method is called as `Type::name` (`lower_method`), so it is
@@ -233,10 +238,16 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
                             Some(a) => lower::method_symbol(&owner, &decl.name.name, Some(a)),
                             None => format!("{owner}::{}", decl.name.name),
                         };
+                        let qualified = if module.is_empty() {
+                            qualified
+                        } else {
+                            format!("{}::{qualified}", module.join("::"))
+                        };
                         lower_one(
                             decl,
                             &qualified,
                             Some(&imp.self_ty),
+                            Some(&imp.generics),
                             module,
                             &types,
                             &mut lowered,
@@ -327,6 +338,7 @@ fn lower_one(
     decl: &FnDecl,
     name: &str,
     self_ty: Option<&lattice_ast::surface::Type>,
+    impl_generics: Option<&lattice_ast::surface::Generics>,
     module: &[String],
     types: &TypeTable,
     out: &mut Lowered,
@@ -341,6 +353,9 @@ fn lower_one(
     let mut lowerer = lower::Lowerer::new(types, module.to_vec(), name.to_string());
     if let Some(t) = self_ty {
         lowerer.set_self_ty(t.clone());
+    }
+    if let Some(g) = impl_generics {
+        lowerer.set_impl_generics(g);
     }
     let f = lowerer.lower_fn(decl, kind);
     if let Some(f) = f {

@@ -197,7 +197,8 @@ pub fn scale(a: u32, b: f64) -> f64
 /// A float literal is not an integer context: `a < 2.5` with `a: u64` compares
 /// at `f64`. Adopting the operand's type there turned `2.5` into `2`, and the
 /// answer was silently wrong; `add double 1.5e0, 0` (a constant introduced with
-/// an integer instruction) is not IR either.
+/// an integer instruction) is not IR either. The literal is now a bitcast so
+/// signed zero and NaN bits survive.
 #[test]
 fn a_float_literal_widens_the_operation() {
     let src = r#"
@@ -225,13 +226,16 @@ pub fn twos(a: f64) -> f64
     assert_eq!(run("twos", src, "twos", &["1.5"]), "3");
     let ir = emits_ir("float_literal", src);
     assert!(
-        ir.contains("sitofp i64 "),
-        "the integer operand is converted:\n{ir}"
+        ir.contains("uitofp i64 "),
+        "the unsigned integer operand is converted:\n{ir}"
     );
     assert!(
-        // `fadd double` contains `add double`, so match the instruction form.
         !ir.contains("= add double "),
-        "a float constant is introduced with `fadd`:\n{ir}"
+        "a float constant is introduced without integer arithmetic:\n{ir}"
+    );
+    assert!(
+        ir.contains("bitcast i64 "),
+        "float literal bits are preserved:\n{ir}"
     );
     assert!(
         ir.contains("fcmp olt double "),

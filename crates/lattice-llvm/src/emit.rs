@@ -31,7 +31,7 @@ impl Default for EmitOptions {
 
 struct Emitter {
     out: String,
-    declared: Vec<String>,
+    declared: Vec<(String, String)>,
     /// Type of every LIR value emitted so far.
     ///
     /// LIR does not carry result types — an instruction's type is on the
@@ -49,12 +49,13 @@ impl Emitter {
 
 impl Emitter {
     fn declare(&mut self, name: &str, ret: &str, params: &[&str]) {
-        if self.declared.iter().any(|d| d == name) {
+        if self.declared.iter().any(|(n, _)| n == name) {
             return;
         }
-        self.declared.push(name.to_string());
-        let ps = params.join(", ");
-        let _ = writeln!(self.out, "declare {} @{}({})", ret, name, ps);
+        self.declared.push((
+            name.to_string(),
+            format!("declare {} @{}({})", ret, name, params.join(", ")),
+        ));
     }
     fn need_intrinsic(&mut self, name: &str, ret: &str, params: &[&str]) -> String {
         self.declare(name, ret, params);
@@ -79,6 +80,19 @@ fn ir_ty(t: &LirTy) -> String {
             "ptr".into()
         }
         LirTy::Erased => "i8".into(),
+    }
+}
+
+fn int_literal(i: i128, bits: u8) -> String {
+    if bits >= 128 {
+        return i.to_string();
+    }
+    let modulus = 1i128 << bits;
+    let low = i & (modulus - 1);
+    if low & (modulus >> 1) != 0 {
+        (low - modulus).to_string()
+    } else {
+        low.to_string()
     }
 }
 
@@ -114,6 +128,16 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> String {
         emit_fn(&mut e, f, opts);
         let _ = writeln!(e.out);
     }
+    // Declarations are module-level even when first encountered in a function.
+    for (_, declaration) in &e.declared {
+        let _ = writeln!(e.out, "{declaration}");
+    }
+    if !opts.strict_fp && !program.functions.is_empty() {
+        let _ = writeln!(
+            e.out,
+            "attributes #0 = {{ \"fp-contract\"=\"fast\" \"reassoc\"=\"nsz\" }}"
+        );
+    }
     if opts.emit_main {
         if let Some(shim) = main_shim(program, "main") {
             let _ = write!(e.out, "{shim}");
@@ -140,8 +164,7 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
     let _ = writeln!(e.out, "; {} (lir {})", f.name, f.hash.hex);
     let _ = writeln!(
         e.out,
-        "define {}{} @{}({}){} {{",
-        if opts.strict_fp { "" } else { "fast " },
+        "define {} @{}({}){} {{",
         ret,
         name,
         params.join(", "),
@@ -208,12 +231,6 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
         emit_term(e, &r.term, &f.rets);
     }
     let _ = writeln!(e.out, "}}");
-    if !opts.strict_fp {
-        let _ = writeln!(
-            e.out,
-            "attributes #0 = {{ \"fp-contract\"=\"fast\" \"reassoc\"=\"nsz\" }}"
-        );
-    }
 }
 
 fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
@@ -229,22 +246,41 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             let text = match (lit, ty) {
                 (lattice_ast::core::LitVal::Int(i), LirTy::Int { bits, .. }) => {
-                    format!(
-                        "{}",
-                        *i as i64 as i128 & ((1i128 << (*bits as i128).min(127)) - 1)
-                    )
+                    int_literal(*i, *bits)
                 }
                 (lattice_ast::core::LitVal::Bool(b), _) => format!("{}", *b as u8),
-                (lattice_ast::core::LitVal::Float(f), _) => format!("{f:e}"),
                 (lattice_ast::core::LitVal::Unit, _) => "0".to_string(),
                 _ => "0".to_string(),
             };
-            // `add` on a double is not an instruction: a float constant is
-            // introduced with `fadd … 0.0` (an integer one with `add … 0`).
-            let _ = match ty {
-                LirTy::Float { .. } => writeln!(e.out, "  {v} = fadd {} {}, 0.0", ir_ty(ty), text),
-                _ => writeln!(e.out, "  {v} = add {} {}, 0", ir_ty(ty), text),
-            };
+            // A bitcast preserves signed zero and NaN payloads; `fadd … 0.0`
+            // would turn -0 into +0 and could quiet a signalling NaN.
+            match (lit, ty) {
+                (lattice_ast::core::LitVal::Float(f), LirTy::Float { bits: 16 }) => {
+                    let _ = writeln!(
+                        e.out,
+                        "  {v}_wide = bitcast i64 {} to double",
+                        f.to_bits() as i64
+                    );
+                    let _ = writeln!(e.out, "  {v} = fptrunc double {v}_wide to half");
+                }
+                (lattice_ast::core::LitVal::Float(f), LirTy::Float { bits: 32 }) => {
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = bitcast i32 {} to float",
+                        (*f as f32).to_bits() as i32
+                    );
+                }
+                (lattice_ast::core::LitVal::Float(f), LirTy::Float { .. }) => {
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = bitcast i64 {} to double",
+                        f.to_bits() as i64
+                    );
+                }
+                _ => {
+                    let _ = writeln!(e.out, "  {v} = add {} {}, 0", ir_ty(ty), text);
+                }
+            }
         }
         LirInstr::Copy(v) => {
             if let Some(dst) = dst {
@@ -256,7 +292,12 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         LirInstr::Bin { op, lhs, rhs, ty } => {
             let v = d("bin");
             if let Some(dst) = dst {
-                e.types.insert(dst, ty.clone());
+                let result = if op.starts_with("cmp:") || op.starts_with("fcmp:") {
+                    LirTy::Bool
+                } else {
+                    ty.clone()
+                };
+                e.types.insert(dst, result);
             }
             // A comparison yields `bool`, so its operands' type is the operand's
             // own, not the result's.
@@ -356,9 +397,26 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             } else if op.starts_with("mul") {
                 "mul"
             } else if op == "div" {
-                "sdiv"
+                if matches!(ty, LirTy::Int { signed: false, .. }) {
+                    "udiv"
+                } else {
+                    "sdiv"
+                }
             } else if op == "mod" {
-                "srem"
+                if matches!(ty, LirTy::Int { signed: false, .. }) {
+                    "urem"
+                } else {
+                    // LLVM srem is poison for MIN % -1, but the VM defines the
+                    // remainder as zero. Use a safe denominator before srem so
+                    // even an unoptimised backend never executes the trap.
+                    let _ = writeln!(e.out, "  {v}_neg1 = icmp eq {it} %v{rhs}, -1");
+                    let _ = writeln!(
+                        e.out,
+                        "  {v}_den = select i1 {v}_neg1, {it} 1, {it} %v{rhs}"
+                    );
+                    let _ = writeln!(e.out, "  {v} = srem {it} %v{lhs}, {v}_den");
+                    return;
+                }
             } else if let Some(kind) = op.strip_prefix("bit:") {
                 match kind {
                     "And" => "and",
@@ -395,7 +453,12 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         }
         LirInstr::Un { op, operand, ty } => {
             if let Some(dst) = dst {
-                e.types.insert(dst, ty.clone());
+                let result = if matches!(op.as_str(), "isnan" | "isfinite") {
+                    LirTy::Bool
+                } else {
+                    ty.clone()
+                };
+                e.types.insert(dst, result);
             }
             let v = d("un");
             let it = ir_ty(ty);
@@ -489,18 +552,20 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         format!("bitcast {fi} %v{value} to {ti}")
                     }
                 }
-                (LirTy::Float { .. }, LirTy::Int { .. }) => {
+                (LirTy::Float { .. }, LirTy::Int { signed, .. }) => {
                     // Saturating, as §11.2 requires.
+                    let op = if *signed { "fptosi" } else { "fptoui" };
                     let f = e.need_intrinsic(
-                        &format!("llvm.fptosi.sat.{ti}.{}", suffix(from)),
+                        &format!("llvm.{op}.sat.{ti}.{}", suffix(from)),
                         &ti,
                         &[&fi],
                     );
                     let _ = writeln!(e.out, "  {v} = call {ti} @{f}({fi} %v{value})");
                     return;
                 }
-                (LirTy::Int { .. }, LirTy::Float { .. }) => {
-                    format!("sitofp {fi} %v{value} to {ti}")
+                (LirTy::Int { signed, .. }, LirTy::Float { .. }) => {
+                    let op = if *signed { "sitofp" } else { "uitofp" };
+                    format!("{op} {fi} %v{value} to {ti}")
                 }
                 (LirTy::Ptr { .. }, LirTy::Int { .. }) => {
                     format!("ptrtoint {fi} %v{value} to {ti}")
@@ -765,6 +830,7 @@ fn edges(term: &LirTerm) -> Vec<(u32, Vec<u32>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::verify_ir;
     use lattice_ast::Hash;
     use lattice_lir::lir::LirRegion;
 
@@ -876,6 +942,112 @@ mod tests {
     }
 
     #[test]
+    fn intrinsic_declarations_are_global_and_deduplicated() {
+        let ft = LirTy::Float { bits: 64 };
+        let mut p = program(
+            vec![LirInstr::Un {
+                op: "fsqrt".into(),
+                operand: 0,
+                ty: ft.clone(),
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        p.functions[0].params[0].1 = ft.clone();
+        p.functions[0].rets = vec![ft];
+        let mut second = p.functions[0].clone();
+        second.name = "other".into();
+        p.functions.push(second);
+        let ir = emit_module(&p, &EmitOptions::default());
+        assert_eq!(
+            ir.matches("declare double @llvm.sqrt.f64(double)").count(),
+            1
+        );
+        assert!(ir.rfind("declare ").unwrap() > ir.rfind('}').unwrap());
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
+    }
+
+    #[test]
+    fn unsigned_casts_and_division_use_unsigned_llvm_operations() {
+        let unsigned = LirTy::int(64, false);
+        let ft = LirTy::Float { bits: 64 };
+        let p = program(
+            vec![
+                LirInstr::Cast {
+                    from: unsigned.clone(),
+                    to: ft.clone(),
+                    value: 0,
+                },
+                LirInstr::Cast {
+                    from: ft,
+                    to: unsigned.clone(),
+                    value: 1,
+                },
+                LirInstr::Bin {
+                    op: "div".into(),
+                    lhs: 0,
+                    rhs: 0,
+                    ty: unsigned.clone(),
+                },
+                LirInstr::Bin {
+                    op: "mod".into(),
+                    lhs: 0,
+                    rhs: 0,
+                    ty: unsigned.clone(),
+                },
+            ],
+            vec![Some(1), Some(2), Some(3), Some(4)],
+            LirTerm::Ret(vec![4]),
+        );
+        let mut p = p;
+        p.functions[0].params[0].1 = unsigned.clone();
+        p.functions[0].rets = vec![unsigned];
+        let ir = emit_module(&p, &EmitOptions::default());
+        assert!(ir.contains("uitofp i64 %v0 to double"));
+        assert!(ir.contains("llvm.fptoui.sat.i64.f64"));
+        assert!(ir.contains("udiv i64 %v0, %v0"));
+        assert!(ir.contains("urem i64 %v0, %v0"));
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
+    }
+
+    #[test]
+    fn signed_remainder_is_defined_for_minus_one() {
+        let p = program(
+            vec![LirInstr::Bin {
+                op: "mod".into(),
+                lhs: 0,
+                rhs: 0,
+                ty: ty(),
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        let ir = emit_module(&p, &EmitOptions::default());
+        assert!(ir.contains("srem i64 %v0, %v1_den"));
+        assert!(ir.contains("select i1 %v1_neg1, i64 1, i64 %v0"));
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
+    }
+
+    #[test]
+    fn literal_bits_preserve_signed_zero_and_integer_width() {
+        let ft = LirTy::Float { bits: 64 };
+        let p = program(
+            vec![
+                LirInstr::Const(lattice_ast::core::LitVal::Float(-0.0), ft.clone()),
+                LirInstr::Const(lattice_ast::core::LitVal::Int(-1), LirTy::int(8, true)),
+            ],
+            vec![Some(1), Some(2)],
+            LirTerm::Ret(vec![1]),
+        );
+        let mut p = p;
+        p.functions[0].rets = vec![ft];
+        let ir = emit_module(&p, &EmitOptions::default());
+        assert!(ir.contains("bitcast i64 -9223372036854775808 to double"));
+        assert!(ir.contains("add i8 -1, 0"));
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
+    }
+
+    #[test]
     fn float_to_int_casts_saturate() {
         let p = program(
             vec![LirInstr::Cast {
@@ -911,7 +1083,8 @@ mod tests {
         );
         assert!(!strict.contains("attributes #0"));
         assert!(fast.contains("\"fp-contract\"=\"fast\""));
-        assert!(fast.contains("define fast i64 @lat_main"));
+        assert!(fast.contains("define i64 @lat_main(i64 %v0) #0"));
+        assert!(!fast.contains("define fast "));
     }
 
     #[test]

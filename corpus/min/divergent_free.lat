@@ -1,7 +1,7 @@
 // MIN §4.2 / 14.5, 14.8 — a `return` path may consume what the fall-through
-// path still holds. Open: E3001. The checker marks a binding moved without
-// asking whether the path continues, so `try … else { x.free(); return … }` and
-// the plain `if … { x.free(); return }` shape are both rejected.
+// path still holds. D-20 regression: the checker must not merge a divergent
+// path's move into the continuing path. Both `try … else { x.free(); return … }`
+// and the plain `if … { x.free(); return }` shape are accepted.
 pub fn take(v: own StringBuf[16], n: u64) -> u64
   eff() cost(time <= 8, work <= 8, mem = 0)
 {

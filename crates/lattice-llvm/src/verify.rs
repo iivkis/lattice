@@ -191,6 +191,10 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
         if line.is_empty() || line.starts_with(';') {
             continue;
         }
+        if line.starts_with("declare ") && in_function {
+            errors.push(IrError::new(i + 1, "declaration inside a function"));
+            continue;
+        }
         if line.starts_with("define ") {
             if in_function {
                 errors.push(IrError::new(i + 1, "nested function definition"));
@@ -368,6 +372,15 @@ R0:
 declare i64 @lat_rt_call(i64)
 ";
         assert_eq!(verify_ir(ir), Ok(()));
+    }
+
+    #[test]
+    fn a_declaration_inside_a_function_is_invalid() {
+        let ir = "define double @f(double %v0) {\nR0:\n  declare double @llvm.sqrt.f64(double)\n  ret double %v0\n}";
+        let errors = verify_ir(ir).expect_err("declarations must be global");
+        assert!(errors
+            .iter()
+            .any(|e| e.message.contains("declaration inside")));
     }
 
     #[test]
