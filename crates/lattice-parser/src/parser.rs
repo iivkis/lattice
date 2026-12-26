@@ -2575,7 +2575,13 @@ impl Parser {
         }
         let lo = self.parse_expr();
         self.expect(Punct::DotDot);
+        // The range end is a block-head position like `if`/`while`'s condition:
+        // the body's `{` starts the body, not a struct literal, so
+        // `for i in 0..n { … }` must parse as a `for` and not as `n { … }`.
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = true;
         let hi = self.parse_expr();
+        self.no_struct_lit = saved;
         let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
             self.bump();
             self.parse_state_inits()

@@ -459,3 +459,25 @@ pub fn load(ptr: own Ptr, i: u32) -> u32
 "#,
     );
 }
+
+/// §3.3 ForExpr: the range end is a block-head position, exactly like `if`'s
+/// and `while`'s condition. The body's `{` therefore starts the body, and
+/// `for i in 0..n { … }` is not read as the struct literal `n { … }` (which
+/// used to make the most ordinary counting loop a parse error).
+#[test]
+fn a_for_range_end_is_not_a_struct_literal() {
+    parse_ok(
+        "for_range_end",
+        r#"
+struct P { x: u64 }
+
+fn total(n: u64) -> u64 {
+  let mut t: u64 = 0;
+  for i in 0..n {
+    t = t + i;
+  }
+  t
+}
+"#,
+    );
+}
