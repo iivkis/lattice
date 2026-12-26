@@ -5,6 +5,7 @@
 //! `Σ λᵢ hᵢ - g` is a non-negative constant (implication), or `Σ λᵢ hᵢ` is a
 //! positive constant (the hypotheses are already contradictory).
 
+use crate::context::Reduction;
 use crate::simplex::{phase_one, Budget, Lp, Outcome};
 use lattice_core::{Constraint, Fraction, Goal, LinExpr, VarRange};
 use std::collections::{BTreeMap, BTreeSet};
@@ -354,15 +355,91 @@ fn small_farkas_weights(hyps: &[Constraint], conclusion: &LinExpr) -> Option<Vec
 }
 
 /// Direct Farkas weights proving `hypotheses ⊨ conclusion` (rationals).
+///
+/// The obligation is decided over its own neighbourhood: definitional
+/// equalities are substituted away and unrelated facts are pruned first
+/// (`context::Reduction`), so the cost follows the goal, not the prefix of the
+/// function. Whatever the reduced system proves is mapped back and re-checked by
+/// the TCB against the original context.
 pub fn farkas_weights(
     hyps: &[Constraint],
     conclusion: &LinExpr,
     budget: &mut Budget,
 ) -> Option<Vec<Fraction>> {
+    match farkas_weights_reduced(hyps, conclusion, budget) {
+        ReducedOutcome::Proved(weights) => return Some(weights),
+        // The reduced system is equivalent to the context, so `no weights` is a
+        // verdict, not a gap: searching the unreduced context cannot change it.
+        ReducedOutcome::Refuted => return None,
+        ReducedOutcome::NotApplicable => {}
+    }
     if let Some(weights) = small_farkas_weights(hyps, conclusion) {
         return Some(weights);
     }
+    // The complete search is bounded by the local context (D-72). A context this
+    // large is not searched exhaustively: the obligation is reported undecided,
+    // which an operational site turns into a checked trap and a contractual site
+    // into a rejection naming the site.
+    if hyps.len() > MAX_SEARCH_CONTEXT {
+        return None;
+    }
     farkas_weights_lp(hyps, conclusion, budget)
+}
+
+/// Largest context the exhaustive `Farkas` search is allowed to walk. Past this
+/// the obligation is reported undecided rather than answered by a search whose
+/// cost follows the program prefix (D-68, D-72).
+const MAX_SEARCH_CONTEXT: usize = 40;
+
+/// What the reduced attempt concluded.
+enum ReducedOutcome {
+    Proved(Vec<Fraction>),
+    /// The implication does not hold over the reduced (= equivalent) system.
+    Refuted,
+    /// The reduction did not apply or did not finish.
+    NotApplicable,
+}
+
+/// Prove the goal over the reduced context and map the certificate back.
+fn farkas_weights_reduced(
+    hyps: &[Constraint],
+    conclusion: &LinExpr,
+    budget: &mut Budget,
+) -> ReducedOutcome {
+    let Some(reduction) = Reduction::of(hyps, Some(conclusion)) else {
+        return ReducedOutcome::NotApplicable;
+    };
+    // Nothing was eliminated or pruned: the ordinary path has the same problem.
+    if reduction.constraints.len() >= hyps.len() {
+        return ReducedOutcome::NotApplicable;
+    }
+    let Some(reduced_conclusion) = reduction.conclusion.clone() else {
+        return ReducedOutcome::NotApplicable;
+    };
+    let weights = match small_farkas_weights(&reduction.constraints, &reduced_conclusion) {
+        Some(weights) => weights,
+        None => match farkas_weights_status(&reduction.constraints, &reduced_conclusion, budget) {
+            WeightsOutcome::Weights(weights) => weights,
+            // Only an explicit infeasibility is a verdict; an exhausted budget or
+            // an exact rational that left `i128` leaves the question open.
+            WeightsOutcome::Infeasible => return ReducedOutcome::Refuted,
+            WeightsOutcome::Unknown => return ReducedOutcome::NotApplicable,
+        },
+    };
+    match reduction.weights_from(&weights) {
+        Some(weights) => ReducedOutcome::Proved(weights),
+        None => ReducedOutcome::NotApplicable,
+    }
+}
+
+/// What the weight LP concluded. `Unknown` (an exhausted budget or an exact
+/// rational that left `i128`) is not a verdict: callers may only treat
+/// `Infeasible` as "the implication does not hold".
+#[derive(Clone, Debug)]
+pub enum WeightsOutcome {
+    Weights(Vec<Fraction>),
+    Infeasible,
+    Unknown,
 }
 
 fn farkas_weights_lp(
@@ -370,15 +447,30 @@ fn farkas_weights_lp(
     conclusion: &LinExpr,
     budget: &mut Budget,
 ) -> Option<Vec<Fraction>> {
+    match farkas_weights_status(hyps, conclusion, budget) {
+        WeightsOutcome::Weights(weights) => Some(weights),
+        WeightsOutcome::Infeasible | WeightsOutcome::Unknown => None,
+    }
+}
+
+fn farkas_weights_status(
+    hyps: &[Constraint],
+    conclusion: &LinExpr,
+    budget: &mut Budget,
+) -> WeightsOutcome {
     let relevant = relevant_hypothesis_indices(hyps, conclusion);
     if relevant.len() != hyps.len() {
         let subset: Vec<Constraint> = relevant.iter().map(|&index| hyps[index].clone()).collect();
-        let subset_weights = farkas_weights_lp(&subset, conclusion, budget)?;
-        let mut weights = vec![Fraction::zero(); hyps.len()];
-        for (&index, weight) in relevant.iter().zip(subset_weights) {
-            weights[index] = weight;
+        let outcome = farkas_weights_status(&subset, conclusion, budget);
+        let weights = match outcome {
+            WeightsOutcome::Weights(weights) => weights,
+            other => return other,
+        };
+        let mut weights_out = vec![Fraction::zero(); hyps.len()];
+        for (&index, weight) in relevant.iter().zip(weights) {
+            weights_out[index] = weight;
         }
-        return Some(weights);
+        return WeightsOutcome::Weights(weights_out);
     }
     // Avoid sending trivial, sometimes very large, implications through the
     // simplex tableau. A single hypothesis with a small integer weight is
@@ -395,21 +487,40 @@ fn farkas_weights_lp(
             if difference.coeffs.is_empty() && difference.constant >= 0 {
                 let mut weights = vec![Fraction::zero(); hyps.len()];
                 weights[index] = Fraction::from_int(weight);
-                return Some(weights);
+                return WeightsOutcome::Weights(weights);
             }
         }
     }
     let lp = weights_lp(hyps, conclusion);
-    let outcome = phase_one(&lp, budget);
-    match outcome {
-        Outcome::Feasible(x) => Some(x),
-        Outcome::Infeasible => None,
-        Outcome::BudgetExceeded => None,
+    match phase_one(&lp, budget) {
+        Outcome::Feasible(x) => WeightsOutcome::Weights(x),
+        Outcome::Infeasible => WeightsOutcome::Infeasible,
+        Outcome::BudgetExceeded => WeightsOutcome::Unknown,
     }
 }
 
 /// Farkas weights witnessing that the hypotheses themselves are contradictory.
 pub fn contradiction_weights(hyps: &[Constraint], budget: &mut Budget) -> Option<Vec<Fraction>> {
+    // A contradiction is a property of the context alone, so the reduction
+    // keeps every fact (no cone pruning) and only removes definitions and
+    // duplicates before the tableau is built.
+    if let Some(reduction) = Reduction::of(hyps, None) {
+        if reduction.constraints.len() < hyps.len() {
+            let lp = contradiction_lp(&reduction.constraints);
+            match phase_one(&lp, budget) {
+                Outcome::Feasible(x) => {
+                    if let Some(weights) = reduction.contradiction_from(&x) {
+                        return Some(weights);
+                    }
+                }
+                // The reduced system is equivalent, so "no contradiction" is a
+                // verdict: repeating the work on the unreduced context would
+                // rebuild a larger tableau for the same answer.
+                Outcome::Infeasible => return None,
+                Outcome::BudgetExceeded => {}
+            }
+        }
+    }
     let lp = contradiction_lp(hyps);
     match phase_one(&lp, budget) {
         Outcome::Feasible(x) => Some(x),
@@ -426,79 +537,137 @@ pub struct RationalModel {
 }
 
 /// Solve `hyps` (all `expr <= 0`) over the rationals, honouring declared ranges.
+///
+/// The system is reduced to the goal's neighbourhood first (definitions
+/// substituted away, duplicates dropped), so the tableau is sized by the local
+/// problem rather than by everything the function has asserted so far. The
+/// reduction is an equivalence, so feasibility answers are unchanged, and the
+/// model is completed back to the eliminated variables before it is returned.
 pub fn rational_model(
     hyps: &[Constraint],
     ranges: &BTreeMap<String, VarRange>,
     budget: &mut Budget,
 ) -> Result<Option<RationalModel>, crate::simplex::BudgetExceeded> {
-    let mut vars: Vec<String> = ranges.keys().cloned().collect();
-    for h in hyps {
-        for k in h.expr.coeffs.keys() {
-            if !vars.contains(k) {
-                vars.push(k.clone());
+    let mut all = hyps.to_vec();
+    for (name, r) in ranges {
+        if let Some(hi) = r.hi {
+            all.push(Constraint::le(
+                LinExpr::var(name.clone()).sub(&LinExpr::constant(hi)),
+                format!("range {name} <= {hi}"),
+            ));
+        }
+        if let Some(lo) = r.lo {
+            all.push(Constraint::le(
+                LinExpr::var(name.clone()).neg().add(&LinExpr::constant(lo)),
+                format!("range {name} >= {lo}"),
+            ));
+        }
+    }
+    let mut survivors: Vec<String> = ranges.keys().cloned().collect();
+    for constraint in &all {
+        for name in constraint.expr.coeffs.keys() {
+            if !survivors.contains(name) {
+                survivors.push(name.clone());
             }
         }
     }
-    vars.sort();
-    // column layout: x_v = pos_v - neg_v
-    let n = vars.len() * 2;
+    survivors.sort();
+    let n = survivors.len() * 2;
     let mut lp = Lp::new(n);
     let encode = |e: &LinExpr| -> Option<Vec<Fraction>> {
         let mut coeffs = vec![Fraction::zero(); n];
         for (v, c) in &e.coeffs {
-            if let Some(idx) = vars.iter().position(|x| x == v) {
+            if let Some(idx) = survivors.iter().position(|x| x == v) {
                 coeffs[idx] = Fraction::from_int(*c);
-                coeffs[idx + vars.len()] = Fraction::from_int(*c).checked_neg()?;
+                coeffs[idx + survivors.len()] = Fraction::from_int(*c).checked_neg()?;
             }
         }
         Some(coeffs)
     };
-    for h in hyps {
-        let Some(coeffs) = encode(&h.expr) else {
+    for constraint in &all {
+        let Some(coeffs) = encode(&constraint.expr) else {
             return Err(crate::simplex::BudgetExceeded);
         };
-        let Some(rhs) = Fraction::from_int(h.expr.constant).checked_neg() else {
+        let Some(rhs) = Fraction::from_int(constraint.expr.constant).checked_neg() else {
             return Err(crate::simplex::BudgetExceeded);
         };
         lp.leq(coeffs, rhs);
     }
-    for (name, r) in ranges {
-        if vars.iter().any(|x| x == name) {
-            let e = LinExpr::var(name.clone());
-            if let Some(hi) = r.hi {
-                let Some(c) = encode(&e) else {
-                    return Err(crate::simplex::BudgetExceeded);
-                };
-                lp.leq(c, Fraction::from_int(hi));
-            }
-            if let Some(lo) = r.lo {
-                let Some(negated) = e.checked_neg() else {
-                    return Err(crate::simplex::BudgetExceeded);
-                };
-                let Some(c) = encode(&negated) else {
-                    return Err(crate::simplex::BudgetExceeded);
-                };
-                let Some(rhs) = Fraction::from_int(lo).checked_neg() else {
-                    return Err(crate::simplex::BudgetExceeded);
-                };
-                lp.leq(c, rhs);
-            }
-        }
-    }
     match phase_one(&lp, budget) {
         Outcome::Feasible(x) => {
             let mut values = BTreeMap::new();
-            for (i, v) in vars.iter().enumerate() {
-                let Some(value) = x[i].checked_sub(x[i + vars.len()]) else {
+            for (i, v) in survivors.iter().enumerate() {
+                let Some(value) = x[i].checked_sub(x[i + survivors.len()]) else {
                     return Err(crate::simplex::BudgetExceeded);
                 };
                 values.insert(v.clone(), value);
             }
+            shrink_towards_zero(&mut values, &all);
             Ok(Some(RationalModel { values }))
         }
         Outcome::Infeasible => Ok(None),
         Outcome::BudgetExceeded => Err(crate::simplex::BudgetExceeded),
     }
+}
+
+/// Move a satisfying point towards the origin while it keeps satisfying every
+/// constraint. Certificates are unaffected — only the counterexample a reader
+/// sees — and `i = 0, n = 1` is a far better explanation than the arbitrary
+/// vertex the tableau happens to return.
+fn shrink_towards_zero(values: &mut BTreeMap<String, Fraction>, constraints: &[Constraint]) {
+    if !satisfies(constraints, values) {
+        return;
+    }
+    let names: Vec<String> = values.keys().cloned().collect();
+    for name in names {
+        let Some(start) = values.get(&name).copied() else {
+            continue;
+        };
+        if start.is_zero() {
+            continue;
+        }
+        let mut best = start;
+        let mut candidate = start;
+        for _ in 0..24 {
+            let Some(next) = candidate.checked_div(Fraction::from_int(2)) else {
+                break;
+            };
+            if next.is_zero() || next.is_negative() != start.is_negative() {
+                break;
+            }
+            values.insert(name.clone(), next);
+            if satisfies(constraints, values) {
+                best = next;
+                candidate = next;
+            } else {
+                break;
+            }
+        }
+        values.insert(name, best);
+    }
+}
+
+/// Does the point satisfy every constraint (`expr <= 0`)?
+fn satisfies(constraints: &[Constraint], values: &BTreeMap<String, Fraction>) -> bool {
+    for constraint in constraints {
+        let mut total = Fraction::from_int(constraint.expr.constant);
+        for (name, coefficient) in &constraint.expr.coeffs {
+            let Some(value) = values.get(name).copied() else {
+                return false;
+            };
+            match value
+                .checked_mul(Fraction::from_int(*coefficient))
+                .and_then(|term| total.checked_add(term))
+            {
+                Some(next) => total = next,
+                None => return false,
+            }
+        }
+        if total.num > 0 {
+            return false;
+        }
+    }
+    true
 }
 
 /// An integer assignment satisfying every hypothesis.

@@ -35,6 +35,35 @@ pub fn decide(goal: &Goal, budget: &mut Budget) -> LiaResult {
             "goal range hypothesis overflowed during solver setup",
         ));
     };
+    // The box fragment is decided exactly and in linear time; checked arithmetic
+    // over bounded types is almost always in it (D-68).
+    match crate::boxsolve::decide_box(&context, &goal.conclusion.expr) {
+        crate::boxsolve::BoxOutcome::Proved(weights) => {
+            let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(weights)));
+            match lattice_core::check_proof(goal, &cert, &lattice_core::LemmaTable::default()) {
+                Ok(()) => return LiaResult::Proved(cert),
+                Err(CertError { message, .. }) => {
+                    return LiaResult::Rejected(
+                        Reject::new(
+                            "E2002",
+                            "CERT_INTERNAL",
+                            format!("solver emitted an invalid certificate: {message}"),
+                        )
+                        .with_residual(goal.statement.clone()),
+                    )
+                }
+            }
+        }
+        crate::boxsolve::BoxOutcome::Refuted(values) => {
+            let assignments: BTreeMap<String, i128> = values;
+            let mut ce = Counterexample::new(assignments.clone(), format!("¬({})", goal.statement));
+            if !assignments.is_empty() {
+                ce.violated = goal.conclusion.describe();
+            }
+            return LiaResult::Counterexample(ce);
+        }
+        crate::boxsolve::BoxOutcome::Undecided => {}
+    }
     match search(goal, &context, 0, budget) {
         Ok(SearchResult::Proved(tree)) => {
             let cert = ProofCert::FarkasLia(tree);

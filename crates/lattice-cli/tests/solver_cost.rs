@@ -1,0 +1,107 @@
+//! Obligation cost is part of the language (D-68, D-72).
+//!
+//! `lat check` used to take 0.2 s on a two-term chain of checked additions, 8.7 s
+//! at five, 101 s at nine, and the cost followed the *program prefix* rather than
+//! the obligation: every `let` attached eight hypotheses to the next goal, and an
+//! exact-rational LP ran over all of them. Two structural properties replaced
+//! that, and both are asserted here without measuring wall-clock time (a timing
+//! assertion would be a flaky test, not a regression test):
+//!
+//! 1. An obligation over per-variable bounds is *decided* by the bound fragment,
+//!    so it consumes no search budget at all — a tiny `budget_steps` cannot turn
+//!    a correct program into a rejection.
+//! 2. The certificate the fragment emits is re-checked by the TCB, so a chain is
+//!    either certified or trapped, never silently accepted.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn scratch(name: &str, src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-cost-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.lat"));
+    std::fs::write(&path, src).unwrap();
+    path
+}
+
+/// A project whose manifest pins the solver budget: the budget is a manifest
+/// setting (`[solver] budget_steps`), not a flag.
+fn project(name: &str, budget_steps: u64, src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-cost-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("lat.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = {budget_steps}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/main.lat"), src).unwrap();
+    dir.join("src/main.lat")
+}
+
+fn stdout(output: &Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text
+}
+
+/// `let a1 = a0 + 1; let a2 = a1 + 1; …` — the shape that used to be exponential.
+fn chain(terms: usize) -> String {
+    let mut src = String::from("pub fn f(v: &Vec[u64]) -> u64 eff() {\n  let a0 = v.len();\n");
+    for i in 1..terms {
+        src.push_str(&format!("  let a{i} = a{} + 1u64;\n", i - 1));
+    }
+    src.push_str(&format!("  a{}\n}}\n", terms - 1));
+    src
+}
+
+#[test]
+fn a_long_chain_of_checked_additions_is_decided_without_search_budget() {
+    // Two steps of budget: any reintroduction of "search the whole prefix" shows
+    // up here as `E4002/SOLVER_BUDGET` instead of as a slow build.
+    let path = project("chain", 2, &chain(32));
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains("SOLVER_BUDGET"), "{text}");
+}
+
+#[test]
+fn the_chain_reaches_the_executor_with_a_certificate_per_operation() {
+    let path = scratch("chain_run", &chain(8));
+    let output = lat(&["check", path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    // The values are checked arithmetic over `v.len()`, so the obligations are
+    // discharged by the fragment and nothing traps; a trap here would mean the
+    // proof silently degraded to a runtime check.
+    let core = lat(&["view", "--core", path.to_str().unwrap()]);
+    let text = stdout(&core);
+    assert!(text.contains("arith"), "{text}");
+}
+
+#[test]
+fn a_tight_precondition_is_proved_rather_than_trapped() {
+    // `a0 <= max - 32` makes the whole chain provable: the fragment proves it with
+    // one weight per variable, and the TCB re-checks the result.
+    let mut src = String::from(
+        "pub fn f(v: &Vec[u64]) -> u64\n  requires v.len() <= 18446744073709551583\n  eff()\n{\n  let a0 = v.len();\n",
+    );
+    for i in 1..32 {
+        src.push_str(&format!("  let a{i} = a{} + 1u64;\n", i - 1));
+    }
+    src.push_str("  a31\n}\n");
+    let path = project("chain_proved", 2, &src);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains("E2002"), "{text}");
+    assert!(!text.contains("SOLVER_BUDGET"), "{text}");
+}

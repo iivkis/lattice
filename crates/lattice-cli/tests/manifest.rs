@@ -163,14 +163,34 @@ pub fn sum_to(n: u64) -> u64
 }
 "#;
 
+/// A goal that only a *search* can close: `b >= a` and `b < 10` bound `a` through
+/// a relation, which is outside the bound fragment (D-68), so the step budget is
+/// what decides it.
+const RELATIONAL: &str = r#"
+pub fn f(a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> u64
+  requires a1 <= a2
+  requires a2 <= a3
+  requires a3 <= a4
+  requires a4 <= a5
+  requires a5 <= a6
+  requires a6 < 10
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  a1 + 1
+}
+"#;
+
 /// `[solver] budget_steps` counts solver steps, so a budget of 1 turns a proof
 /// into `E4002/SOLVER_BUDGET` — and the same input gives the same verdict twice.
+/// The budget bounds the *search*: a goal the bound fragment decides (a per-value
+/// range) is answered without any budget at all, which is why this case is
+/// relational.
 #[test]
 fn budget_steps_is_a_deterministic_step_budget() {
     let tight = project(
         "budget-tight",
         Some("[package]\nname = \"tight\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = 1\n"),
-        FOLD,
+        RELATIONAL,
     );
     let o = check(&tight.join("src/main.lat"));
     let first = stdout(&o);

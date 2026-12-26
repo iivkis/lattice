@@ -27,8 +27,8 @@
 расхождения со спекой — в [`DEVIATIONS.md`](DEVIATIONS.md); **вектор развития и
 критерий приоритезации — в [`docs/DIRECTION.md`](docs/DIRECTION.md)**.
 
-Кратко: полный набор гейтов `scripts/gates.sh` — 11/11 за ~290 с; **917 тестов
-в 59 целях**; `lat test --suite all` — 33/33 (67 проверок по 38 уникальным
+Кратко: полный набор гейтов `scripts/gates.sh` — 11/11 за ~96 с; **931 тест
+в 60 целях**; `lat test --suite all` — 33/33 (67 проверок по 38 уникальным
 Cargo-target'ам, каждый исполняется один раз); conformance 13266 strict /
 13728 fast; `scripts/native-check.sh` сверяет VM и native, включая строки,
 строковые буферы и `Vec`. Функционально закрыты: `String` и `Vec[T]` для

@@ -712,9 +712,13 @@ mod tests {
             budget_steps: 0,
             ..Options::default()
         };
+        // A relational fact is outside the box fragment, so this goal really does
+        // need the search: exhausting the budget is then a diagnostic, never a
+        // silent trap. (`a + 1` alone is decided by the box fragment, which needs
+        // no budget at all — see the test below.)
         let analyzed = analyze(
             "t.lat",
-            "pub fn f(a: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            "pub fn f(a: u64, b: u64) -> u64\n  requires b >= a\n  requires b < 10\n  eff() cost(time <= 4, work <= 4, mem = 0) { a + 1 }",
             &opts,
         );
         assert!(analyzed.failed());
@@ -725,6 +729,30 @@ mod tests {
             "{:?}",
             messages(&analyzed)
         );
+    }
+
+    #[test]
+    fn a_box_goal_is_decided_without_a_search_budget() {
+        // The bound fragment is a decision procedure with a certificate, not a
+        // search: it must not be reported as a budget exhaustion, and it must not
+        // turn a provable operation into a trap.
+        let opts = Options {
+            budget_steps: 0,
+            ..Options::default()
+        };
+        let analyzed = analyze(
+            "t.lat",
+            "pub fn f(a: u64) -> u64 requires a < 10 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            &opts,
+        );
+        assert!(analyzed.diagnostics.is_empty(), "{:?}", messages(&analyzed));
+        let instruction = analyzed.core.functions[0].regions[0]
+            .instrs
+            .iter()
+            .find(|instruction| matches!(instruction.op, Op::Arith { .. }))
+            .expect("arithmetic instruction");
+        assert!(!instruction.trap);
+        assert!(instruction.cert.is_some());
     }
 
     #[test]
