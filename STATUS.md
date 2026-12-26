@@ -32,8 +32,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **870 passed, 0 failed, 55 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62/D-64 CLI + parser suites | **118 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 15, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **871 passed, 0 failed, 55 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62/D-64/D-66 CLI + parser suites | **119 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -93,7 +93,14 @@ D-64 — **исправлена здесь**. Присваивание лока�
 Вместе с D-64 закрыт парсерный дефект, найденный при написании его регрессий:
 `for i in 0..n { … }` читался как struct literal `n { … }` и был ошибкой разбора
 (D-66). Конец диапазона теперь разбирается как block-head позиция, как условие
-`if`/`while`; регрессия — `parse_examples::a_for_range_end_is_not_a_struct_literal`.
+`if`/`while`, а аудит остальных таких позиций (условие `if`/`else if`, scrutinee
+и guard `match`, условие `while`, конец диапазона `for`; начало диапазона,
+`with (…)`, `meas (…)`, `inv (…)`, тело замыкания и lane `par` защиты не требуют,
+потому что следующий токен там не `{`) записан в D-66 таблицей — класс дефекта
+закрыт, а не только его экземпляр. Регрессии:
+`parse_examples::a_for_range_end_is_not_a_struct_literal` (исходный случай) и
+`parse_examples::block_head_positions_end_at_the_body_brace` (`if`, `while`,
+`for` и `match` с путём в заголовке в одной программе).
 
 Вторая находка этого pass (тоже предсуществующая, `f8c486b`, и здесь **не**
 исправленная): native-бэкенд не

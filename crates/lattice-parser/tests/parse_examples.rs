@@ -481,3 +481,31 @@ fn total(n: u64) -> u64 {
 "#,
     );
 }
+
+/// One rule, every head: the `{` that follows a head ends the head, so a path
+/// there is a path and not the start of a struct literal (D-66). `if`, `while`
+/// and `match` already kept it; the range end of a `for` did not. Keeping the
+/// four in one program means the rule cannot drift away in a single position
+/// without this test noticing.
+#[test]
+fn block_head_positions_end_at_the_body_brace() {
+    parse_ok(
+        "block_heads",
+        r#"
+enum E { A, B }
+
+fn heads(c: bool, e: E, n: u64) -> u64 {
+  let mut t: u64 = 0;
+  if c { t = t + 1; }
+  while t < n {
+    t = t + 1;
+  }
+  for i in 0..n {
+    t = t + i;
+  }
+  match e { E::A => { t = t + 1; } E::B => { t = t + 2; } }
+  t
+}
+"#,
+    );
+}
