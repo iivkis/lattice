@@ -8513,6 +8513,23 @@ impl<'a> Lowerer<'a> {
             if owner == Some("Arr") && name == "from_static" {
                 return self.lower_arr_from_static(args, span);
             }
+            if owner == Some("Default") && name == "default" && args.is_empty() {
+                if let Some(expected) = self.expected.clone() {
+                    let literal = match scalar_primitive(expected.strip_mode()).as_deref() {
+                        Some("bool") => Some(LitVal::Bool(false)),
+                        Some("char") => Some(LitVal::Char('\0')),
+                        Some(_) if is_float(&expected) => Some(LitVal::Float(0.0)),
+                        Some(_) => Some(LitVal::Int(0)),
+                        None if matches!(expected.strip_mode().kind, TypeKind::Unit) => {
+                            Some(LitVal::Unit)
+                        }
+                        None => None,
+                    };
+                    if let Some(literal) = literal {
+                        return Ok(Typed::lit(literal, expected));
+                    }
+                }
+            }
             match name {
                 "par_map" if args.len() == 2 => {
                     return self.lower_fixed_par(&args[0], &args[1], None, false, span);
@@ -8531,7 +8548,7 @@ impl<'a> Lowerer<'a> {
                 _ => {}
             }
         }
-        let (name, target, sig, explicit, external, constructor) = match &callee.kind {
+        let (name, mut target, sig, explicit, external, constructor) = match &callee.kind {
             ExprKind::Path {
                 path,
                 args: explicit,
@@ -8659,6 +8676,46 @@ impl<'a> Lowerer<'a> {
                 )
             }
         };
+        // A trait associated function is a declaration, not a runtime symbol.
+        // Once the expected result type identifies the implementing type,
+        // dispatch to that type's ordinary impl method (for example
+        // `Default::default()` in a `P { x: ... }` field becomes `P::default`).
+        if let Some(signature) = &sig {
+            if let Some(owner) = &signature.owner {
+                let is_trait = self.table.trait_methods.contains_key(owner)
+                    || self
+                        .table
+                        .standard_trait(
+                            owner,
+                            signature.symbol.rsplit("::").next().unwrap_or_default(),
+                        )
+                        .is_some();
+                let returns_self = head_name(&signature.ret) == "Self";
+                if is_trait && returns_self && !signature.has_self() {
+                    if let Some(expected) = &self.expected {
+                        let head = head_name(expected.strip_mode());
+                        if head != "?" {
+                            if let ExprKind::Path { path, .. } = &callee.kind {
+                                if let Some(method) = path.segments.last() {
+                                    let impl_path = Path::new(
+                                        vec![
+                                            Ident::new(head, method.span),
+                                            Ident::new(method.name.clone(), method.span),
+                                        ],
+                                        method.span,
+                                    );
+                                    if let Some(impl_sig) =
+                                        self.table.function(&self.module, &impl_path)
+                                    {
+                                        target = impl_sig.symbol.clone();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut ops = Vec::new();
         let mut label = Label::Public;
         let mut actual = Vec::new();
@@ -9192,6 +9249,130 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Strip a borrow mode for a primitive trait operation. Borrow modes are
+    /// represented by the same SSA value in Core; they affect checking and the
+    /// LIR type, not the scalar payload being compared or cloned.
+    fn scalar_value(&self, value: &Typed) -> Typed {
+        let mut value = value.clone();
+        value.ty = value.ty.strip_mode().clone();
+        value
+    }
+
+    fn emit_scalar_comparison(
+        &mut self,
+        pred: lattice_ast::core::CmpPred,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: &Type,
+    ) -> ValueId {
+        if is_float(ty) {
+            self.emit(
+                Op::FCmp {
+                    pred,
+                    ty: float_of(ty),
+                },
+                vec![lhs, rhs],
+                vec![],
+            )
+        } else {
+            self.emit(Op::Cmp(pred), vec![lhs, rhs], vec![])
+        }
+    }
+
+    /// `Ord::cmp` is a three-way operation, unlike the Core boolean `Cmp`
+    /// opcode. Lower it to the same two comparisons and three `Ordering`
+    /// constructors that the surface operators express. This keeps primitive
+    /// derived `Ord` implementations executable without inventing a runtime
+    /// function named `i64::cmp`.
+    fn lower_scalar_cmp(
+        &mut self,
+        lhs: &Typed,
+        rhs: &Typed,
+        label: Label,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let lhs = self.scalar_value(lhs);
+        let rhs = self.scalar_value(rhs);
+        let (lhs, rhs, ty) = self.unify_operands(&lhs, &rhs, span);
+        let less = self.new_region("scalar_cmp.less");
+        let equality = self.new_region("scalar_cmp.equality");
+        let equal = self.new_region("scalar_cmp.equal");
+        let greater = self.new_region("scalar_cmp.greater");
+        let join = self.new_region("scalar_cmp.join");
+        let ordering = path_type("Ordering", span);
+
+        let lt = self.emit_scalar_comparison(lattice_ast::core::CmpPred::Lt, lhs, rhs, &ty);
+        let current = self.regions[self.cur].id;
+        self.set_term(
+            current,
+            Terminator::Br {
+                cond: lt,
+                then_args: vec![],
+                then_region: less,
+                else_args: vec![],
+                else_region: equality,
+            },
+        );
+
+        self.cur = self.index_of(less);
+        let less_value = self.construct_variant("Ordering", "Less", vec![], label, span);
+        let less_value = self.materialise(&less_value);
+        self.set_term(
+            less,
+            Terminator::Jmp {
+                target: join,
+                args: vec![less_value],
+            },
+        );
+
+        self.cur = self.index_of(equality);
+        let eq = self.emit_scalar_comparison(lattice_ast::core::CmpPred::Eq, lhs, rhs, &ty);
+        self.set_term(
+            equality,
+            Terminator::Br {
+                cond: eq,
+                then_args: vec![],
+                then_region: equal,
+                else_args: vec![],
+                else_region: greater,
+            },
+        );
+
+        self.cur = self.index_of(equal);
+        let equal_value = self.construct_variant("Ordering", "Equal", vec![], label, span);
+        let equal_value = self.materialise(&equal_value);
+        self.set_term(
+            equal,
+            Terminator::Jmp {
+                target: join,
+                args: vec![equal_value],
+            },
+        );
+
+        self.cur = self.index_of(greater);
+        let greater_value = self.construct_variant("Ordering", "Greater", vec![], label, span);
+        let greater_value = self.materialise(&greater_value);
+        self.set_term(
+            greater,
+            Terminator::Jmp {
+                target: join,
+                args: vec![greater_value],
+            },
+        );
+
+        let join_index = self.index_of(join);
+        self.cur = join_index;
+        let result = self.fresh_value();
+        self.regions[join_index]
+            .params
+            .push((result, ordering.clone()));
+        Ok(Typed {
+            op: Operand::Value(result),
+            ty: ordering,
+            label,
+        })
+    }
+
     fn lower_method(
         &mut self,
         recv: &Expr,
@@ -9229,6 +9410,21 @@ impl<'a> Lowerer<'a> {
         };
         let head = head_name(&r.ty);
         let sig = preliminary.or_else(|| self.method_signature(&r.ty, name));
+        let primitive_receiver = scalar_primitive(r.ty.strip_mode()).is_some();
+        let copy_receiver = self.table.holds(&r.ty, "Copy") && !self.table.is_linear(&r.ty);
+        let concrete_signature = sig.as_ref().is_some_and(|signature| {
+            let Some(owner) = &signature.owner else {
+                return true;
+            };
+            !self.table.trait_methods.contains_key(owner)
+                && self
+                    .table
+                    .standard_trait(
+                        owner,
+                        signature.symbol.rsplit("::").next().unwrap_or_default(),
+                    )
+                    .is_none()
+        });
         let known_intrinsic = matches!(
             name,
             "len"
@@ -9256,6 +9452,7 @@ impl<'a> Lowerer<'a> {
         );
         if sig.is_none()
             && !known_intrinsic
+            && !(name == "clone" && copy_receiver)
             && head != "?"
             && (self.table.structs.contains_key(&head)
                 || self.table.enums.contains_key(&head)
@@ -9275,6 +9472,7 @@ impl<'a> Lowerer<'a> {
         let mut ops = vec![base];
         let mut label = r.label;
         let mut actual = Vec::new();
+        let mut lowered_args = Vec::new();
         let offset = usize::from(sig.as_ref().is_some_and(|s| s.has_self()));
         for (i, a) in args.iter().enumerate() {
             let formal = sig.as_ref().and_then(|s| {
@@ -9301,6 +9499,7 @@ impl<'a> Lowerer<'a> {
             }
             actual.push(t.ty.clone());
             label = label.join(t.label);
+            lowered_args.push(t.clone());
             ops.push(self.materialise(&t));
         }
         if let Some(sig) = &sig {
@@ -9316,6 +9515,39 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("TYPE_MISMATCH"));
             }
+        }
+        // Primitive `Clone`/`Eq`/`Ord` are operations on the value, not calls
+        // to a nonexistent primitive runtime symbol. In particular, a derived
+        // struct implementation contains `self.field.clone()` and
+        // `self.field.eq(&other.field)`; those must lower to a copy and a
+        // comparison respectively. Copy aggregates use the same value without
+        // consuming their receiver.
+        if name == "clone"
+            && args.is_empty()
+            && (primitive_receiver || (copy_receiver && !concrete_signature))
+        {
+            let ret = sig
+                .as_ref()
+                .map(|s| self.instantiate(s, type_args, &actual, Some(&r.ty)).0)
+                .unwrap_or_else(|| r.ty.strip_mode().clone());
+            let mut cloned = r.clone();
+            cloned.ty = ret;
+            return Ok(cloned);
+        }
+        if primitive_receiver && matches!(name, "eq" | "cmp") && lowered_args.len() == 1 {
+            if name == "eq" {
+                let lhs = self.scalar_value(&r);
+                let rhs = self.scalar_value(&lowered_args[0]);
+                let (lhs, rhs, ty) = self.unify_operands(&lhs, &rhs, span);
+                let value =
+                    self.emit_scalar_comparison(lattice_ast::core::CmpPred::Eq, lhs, rhs, &ty);
+                return Ok(Typed {
+                    op: Operand::Value(value),
+                    ty: path_type("bool", span),
+                    label,
+                });
+            }
+            return self.lower_scalar_cmp(&r, &lowered_args[0], label, span);
         }
         if let Some(sig) = &sig {
             if !matches!(name, "free" | "close" | "drop") {

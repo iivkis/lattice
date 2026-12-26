@@ -2824,6 +2824,7 @@ impl Parser {
         let mut fields = Vec::new();
         while !self.at(Punct::RBrace) && !self.at_eof() {
             let fstart = self.cur().span;
+            let attrs = self.parse_attrs();
             let vis = self.parse_vis();
             let fname = match self.ident() {
                 Some(n) => n,
@@ -2832,6 +2833,7 @@ impl Parser {
             self.expect(Punct::Colon);
             let ty = self.parse_type();
             fields.push(FieldDecl {
+                attrs,
                 vis,
                 name: fname,
                 ty,
@@ -2857,11 +2859,14 @@ impl Parser {
         let mut variants = Vec::new();
         while !self.at(Punct::RBrace) && !self.at_eof() {
             let vstart = self.cur().span;
+            let attrs = self.parse_attrs();
             let vname = match self.ident() {
                 Some(n) => n,
                 None => break,
             };
             let mut payload = Vec::new();
+            let mut fields = Vec::new();
+            let mut named = false;
             if self.eat(Punct::LParen) {
                 while !self.at(Punct::RParen) && !self.at_eof() {
                     payload.push(self.parse_type());
@@ -2870,10 +2875,37 @@ impl Parser {
                     }
                 }
                 self.expect(Punct::RParen);
+            } else if self.eat(Punct::LBrace) {
+                named = true;
+                while !self.at(Punct::RBrace) && !self.at_eof() {
+                    let fstart = self.cur().span;
+                    let field_attrs = self.parse_attrs();
+                    let vis = self.parse_vis();
+                    let fname = match self.ident() {
+                        Some(n) => n,
+                        None => break,
+                    };
+                    self.expect(Punct::Colon);
+                    let ty = self.parse_type();
+                    fields.push(FieldDecl {
+                        attrs: field_attrs,
+                        vis,
+                        name: fname,
+                        ty,
+                        span: fstart.join(self.cur().span),
+                    });
+                    if !self.eat(Punct::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Punct::RBrace);
             }
             variants.push(VariantDecl {
+                attrs,
                 name: vname,
                 payload,
+                fields,
+                named,
                 span: vstart.join(self.cur().span),
             });
             if !self.eat(Punct::Comma) {
