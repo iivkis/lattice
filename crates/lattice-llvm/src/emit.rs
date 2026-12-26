@@ -825,6 +825,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 return;
             }
             if op.starts_with('f') && !op.starts_with("fcmp") {
+                // Unary rounding operations have their own `Un` representation;
+                // accepting them here would require a fictitious `rhs`.
                 let instr = match op.as_str() {
                     "fAdd" | "fadd" => "fadd",
                     "fSub" | "fsub" => "fsub",
@@ -856,21 +858,12 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         );
                         return;
                     }
-                    "ffloor" => "llvm.floor",
-                    "fceil" => "llvm.ceil",
-                    "ftrunc" => "llvm.trunc",
                     _ => {
                         e.fail(format!("unsupported float op `{op}`"));
                         return;
                     }
                 };
-                if instr.starts_with("llvm.") {
-                    let f =
-                        e.need_intrinsic(&format!("{instr}.{}", suffix(ty)), &it.clone(), &[&it]);
-                    let _ = writeln!(e.out, "  {v} = call {} @{f}({it} %v{lhs})", it);
-                } else {
-                    let _ = writeln!(e.out, "  {v} = {instr} {it} %v{lhs}, %v{rhs}");
-                }
+                let _ = writeln!(e.out, "  {v} = {instr} {it} %v{lhs}, %v{rhs}");
                 return;
             }
             // Integer arithmetic. Note the `checked` modes: they lower to the plain
@@ -2319,6 +2312,70 @@ mod tests {
         );
         assert!(ir.contains("declare double @llvm.minimum.f64(double, double)"));
         assert!(ir.contains("llvm.sqrt.f64"));
+    }
+
+    #[test]
+    fn fma_and_rounding_ops_preserve_their_operand_arity() {
+        let ft = LirTy::Float { bits: 64 };
+        let mut p = program(
+            vec![
+                LirInstr::Tern {
+                    op: "ffma".into(),
+                    lhs: 0,
+                    rhs: 1,
+                    addend: 2,
+                    ty: ft.clone(),
+                },
+                LirInstr::Un {
+                    op: "ffloor".into(),
+                    operand: 2,
+                    ty: ft.clone(),
+                },
+                LirInstr::Un {
+                    op: "fceil".into(),
+                    operand: 2,
+                    ty: ft.clone(),
+                },
+                LirInstr::Un {
+                    op: "ftrunc".into(),
+                    operand: 2,
+                    ty: ft.clone(),
+                },
+            ],
+            vec![Some(3), Some(4), Some(5), Some(6)],
+            LirTerm::Ret(vec![6]),
+        );
+        p.functions[0].params = vec![(0, ft.clone()), (1, ft.clone()), (2, ft.clone())];
+        p.functions[0].rets = vec![ft];
+        let ir = emit_for_test(&p, &EmitOptions::default());
+        assert!(
+            ir.contains("declare double @llvm.fma.f64(double, double, double)"),
+            "{ir}"
+        );
+        assert!(
+            ir.contains("@llvm.fma.f64(double %v0, double %v1, double %v2)"),
+            "{ir}"
+        );
+        for intrinsic in ["llvm.floor", "llvm.ceil", "llvm.trunc"] {
+            assert!(ir.contains(intrinsic), "missing {intrinsic}: {ir}");
+        }
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
+
+        let mut invalid = p;
+        invalid.functions[0].regions[0].instrs = vec![LirInstr::Bin {
+            op: "ffloor".into(),
+            lhs: 0,
+            rhs: 1,
+            ty: LirTy::Float { bits: 64 },
+        }];
+        invalid.functions[0].regions[0].results = vec![Some(3)];
+        invalid.functions[0].regions[0].term = LirTerm::Ret(vec![3]);
+        let error = emit_module(&invalid, &EmitOptions::default())
+            .expect_err("a unary rounding operation must not use Bin with a fictitious RHS");
+        assert!(
+            error.message.contains("unsupported float op `ffloor`"),
+            "{error}"
+        );
     }
 
     #[test]

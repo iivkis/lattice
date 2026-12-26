@@ -659,7 +659,7 @@ A **strand** is one logical execution sequence: the entry strand, an OS thread, 
 
 Channels (`std::sync::chan` / `std::task::chan`, one implementation, two endpoints):
 - `bounded[T: Send, const cap: Nat]() -> (Sender[T], Receiver[T])` (3.0.4: no capability; in-process channels perform no external effect, §12.3). `Receiver` is single-consumer; `Sender` is cloneable (`Clone`); a multi-consumer variant `mpmc` has cloneable receivers. FIFO per sender.
-- Async endpoint: `Sender::send(&self, v: own T) -> Future<…, Result[(), (own T, ChanErr)]>` (the value is returned on `Closed`); `Receiver::recv(&self) -> Future<…, Option[T]>` (`None` iff all senders dropped/closed). `try_send`/`try_recv` are synchronous and legal in threads too.
+- Async endpoint: `Sender::send(&self, v: own T) -> Future[Result[(), (own T, ChanErr)]]` (the value is returned on `Closed`); `Receiver::recv(&self) -> Future[Option[T]]` (`None` iff all senders dropped/closed). `try_send`/`try_recv` are synchronous and legal in threads too.
 - Blocking endpoint (`sync_chan`, for OS threads): same shapes with blocking `send`/`recv` (illegal in async segments, §4.6.3).
 - Closing either endpoint makes the peer's operations fail with the value recovered (linear error payload) / `None`. Channel communication graphs can deadlock cyclically; no theorem excludes it.
 
@@ -675,7 +675,7 @@ Core has one loop, `fold(state; meas μ, decay; inv I; init proof)` with `decay 
 
 **Streams** (`stream fn`): header declares `state` params (mutable locals), `inv`, `eff`, `cost` per step; each path ends in exactly one `yield out;` or `stop out;`; steps are total segments and may not recurse. Composition is via channels/tasks; an `AsyncStream[T]` (§12) is the async counterpart (`next().await -> Option[T]`), and `stream` steps may be adapted into tasks explicitly. State rebinding is assignment to state locals of *consumed-and-replaced* values (§4.2 assignment rule).
 
-**Primitives summary** (signatures in §12.3): `Arc[T]`, `SyncCell[T]` (`try_acquire(&cell) -> Option<(own T, ticket)>`, `release(&cell, ticket, own T)`), `Mutex[T, r]`, `RwLock[T, r]`, `CondVar` (wait releases `Mutex` and reacquires under the same rank rule; spurious wakeups are specified — always re-check the predicate), `Atomic[T]`/`AtomicU64`/`AtomicFlag` (seq-cst default operations are safe wrappers), `AsyncMutex[T, r]`, channels, `Once` (initialise-once, thread-safe), `Barrier` (rendezvous, deadlock = misuse, not excluded).
+**Primitives summary** (signatures in §12.3): `Arc[T]`, `SyncCell[T]` (`try_acquire(&cell) -> Option[(own T, ticket)]`, `release(&cell, ticket, own T)`), `Mutex[T, r]`, `RwLock[T, r]`, `CondVar` (wait releases `Mutex` and reacquires under the same rank rule; spurious wakeups are specified — always re-check the predicate), `Atomic[T]`/`AtomicU64`/`AtomicFlag` (seq-cst default operations are safe wrappers), `AsyncMutex[T, r]`, channels, `Once` (initialise-once, thread-safe), `Barrier` (rendezvous, deadlock = misuse, not excluded).
 
 #### 4.6.7 Datagram/batched I/O progress rules, timers, infinite servers
 

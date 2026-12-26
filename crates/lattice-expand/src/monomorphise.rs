@@ -52,6 +52,9 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
             continue;
         };
         let generics: Vec<String> = signature.generics.iter().map(|g| g.name()).collect();
+        if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+            eprintln!("mono candidate {} generics={generics:?} params={:?}", function.name, signature.params);
+        }
         if generics.is_empty() {
             continue;
         }
@@ -80,6 +83,7 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
     let mut mono = Monomorphiser {
         templates,
         generic_names,
+        derive_declarations: types.derive_declarations.clone(),
         instance_names: BTreeMap::new(),
         instance_functions: BTreeMap::new(),
         instance_order: Vec::new(),
@@ -92,6 +96,7 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         }
         let mut function = function.clone();
         mono.rewrite_calls(&mut function);
+        specialize_derived_schemas(&mut function, &types.derive_declarations);
         function.hash = lattice_ast::hash::canonical_fn(&function);
         out.push(function);
     }
@@ -270,6 +275,7 @@ fn identifier_in_text(text: &str, name: &str) -> bool {
 struct Monomorphiser {
     templates: BTreeMap<String, Template>,
     generic_names: BTreeSet<String>,
+    derive_declarations: Vec<lattice_ast::surface::Item>,
     instance_names: BTreeMap<String, String>,
     instance_functions: BTreeMap<String, CoreFn>,
     instance_order: Vec<String>,
@@ -297,8 +303,17 @@ impl Monomorphiser {
                     continue;
                 };
                 let mut args = signature.generic_args.clone();
+                if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                    eprintln!("rewrite {target} args={args:?} signature={signature:?}");
+                }
                 complete_args(&template, &signature, &mut args);
-                args.retain(|name, _| template.generics.contains(name));
+                args.retain(|name, _| {
+                    template.generics.contains(name)
+                        || name
+                            .split("::")
+                            .next()
+                            .is_some_and(|owner| template.generics.iter().any(|g| g == owner))
+                });
                 if !self.args_are_closed(&template, &args) {
                     continue;
                 }
@@ -348,6 +363,8 @@ impl Monomorphiser {
         function.name = instance_name.clone();
         substitute_function(&mut function, args);
         self.rewrite_calls(&mut function);
+        let declarations = self.derive_declarations.clone();
+        specialize_derived_schemas(&mut function, &declarations);
         function.hash = lattice_ast::hash::canonical_fn(&function);
         self.instance_functions
             .insert(instance_name.clone(), function);
@@ -516,6 +533,105 @@ fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
         | Op::Field { ty, .. } => *ty = substitute_key(ty, map),
         _ => {}
     }
+}
+
+/// Rebuild embedded §12.2 schemas for a closed function instance. The schema
+/// literal is call metadata, not a stringly type: its root is taken from the
+/// already substituted call signature and all generic arguments are resolved
+/// by `SchemaBuilder` while the declaration is walked again.
+fn specialize_derived_schemas(
+    function: &mut CoreFn,
+    declarations: &[lattice_ast::surface::Item],
+) {
+    for region in &mut function.regions {
+        for ins in &mut region.instrs {
+            let Some((operation, _old_hex)) = derived_target(ins) else {
+                continue;
+            };
+            let Some(actual) = derived_actual_type(ins, &operation) else {
+                continue;
+            };
+            let mut builder = crate::derive_schema::SchemaBuilder::new(declarations);
+            let Some(schema) = builder.for_type(&actual) else {
+                continue;
+            };
+            let replacement = format!(
+                "__lat_derive_{operation}:{}",
+                lattice_ast::derive::hex_encode(&schema.encode())
+            );
+            if let Op::Call {
+                target: CallTarget::Builtin(target),
+                ..
+            } = &mut ins.op
+            {
+                *target = replacement;
+            }
+        }
+    }
+}
+
+fn derived_target(ins: &lattice_ast::core::CoreInstr) -> Option<(String, String)> {
+    let Op::Call {
+        target: CallTarget::Builtin(target),
+        ..
+    } = &ins.op
+    else {
+        return None;
+    };
+    let rest = target.strip_prefix("__lat_derive_")?;
+    let (operation, hex) = rest.split_once(':')?;
+    if !matches!(
+        operation,
+        "debug"
+            | "hash"
+            | "serialize"
+            | "deserialize"
+            | "to-string"
+            | "to-json"
+            | "from-json"
+            | "to-bytes"
+            | "from-bytes"
+    ) {
+        return None;
+    }
+    Some((operation.to_string(), hex.to_string()))
+}
+
+fn derived_actual_type(
+    ins: &lattice_ast::core::CoreInstr,
+    operation: &str,
+) -> Option<lattice_ast::surface::Type> {
+    let signature = ins.signature.as_ref()?;
+    if matches!(operation, "deserialize" | "from-json" | "from-bytes") {
+        return signature
+            .rets
+            .first()
+            .or(ins.result_ty.as_ref())
+            .and_then(result_ok_type);
+    }
+    signature.params.first().map(strip_value_mode)
+}
+
+fn strip_value_mode(mut ty: &lattice_ast::surface::Type) -> lattice_ast::surface::Type {
+    loop {
+        match &ty.kind {
+            TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => ty = inner,
+            _ => return ty.clone(),
+        }
+    }
+}
+
+fn result_ok_type(ty: &lattice_ast::surface::Type) -> Option<lattice_ast::surface::Type> {
+    let TypeKind::Path { path, args } = &ty.kind else {
+        return None;
+    };
+    if path.segments.last()?.name != "Result" {
+        return None;
+    }
+    let Some(TypeArg::Type(ok)) = args.first() else {
+        return None;
+    };
+    Some(strip_value_mode(ok))
 }
 
 fn substitute_function(function: &mut CoreFn, map: &BTreeMap<String, TypeArg>) {

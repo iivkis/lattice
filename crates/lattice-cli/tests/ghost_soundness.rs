@@ -549,6 +549,27 @@ pub fn f(x: u64) -> ret: u64
 }
 
 #[test]
+fn unsupported_runtime_proof_expressions_fail_closed() {
+    for (name, condition) in [
+        ("runtime-forall", "forall(x: Nat) => x == x"),
+        ("runtime-implication", "(true -> false)"),
+    ] {
+        let source = format!(
+            r#"
+pub fn f() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{{
+  assert {condition};
+  0
+}}
+pub fn main() -> i64 {{ 0 }}
+"#
+        );
+        rejected(name, &source, "UNPROVABLE");
+    }
+}
+
+#[test]
 fn negated_contract_connectives_require_an_actual_proof() {
     let source = |ensures: &str| {
         format!(

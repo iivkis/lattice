@@ -5,8 +5,8 @@
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    Clauses, ExprKind, GenericParam, Generics, Ident, ImplItem, Item, ItemKind, Param, ParamKind,
-    Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UseDecl,
+    Attr, AttrArg, Clauses, ExprKind, GenericParam, Generics, Ident, ImplItem, Item, ItemKind,
+    Param, ParamKind, Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UseDecl,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::{BTreeMap, BTreeSet};
@@ -219,6 +219,25 @@ pub struct TypeTable {
     /// Declared return types of functions and trait methods, by name (§3.1).
     /// A call's result is typed by its signature, never by the callee's name.
     pub sigs: BTreeMap<String, Type>,
+    /// Validated traversal schemas for derived implementations. These are
+    /// metadata for typed runtime calls, not a reflection or unsafe TCB.
+    pub derive_schemas: BTreeMap<String, lattice_ast::derive::DeriveSchema>,
+    /// Source declarations used to specialize a schema for a closed generic
+    /// instantiation. Keeping the declarations here lets monomorphisation
+    /// rebuild the same bounded schema instead of guessing at runtime.
+    pub derive_declarations: Vec<Item>,
+    /// Associated type definitions, keyed by `Trait::Self::Name`.
+    /// Keeping these declarations is necessary for generic methods such as
+    /// `serialize[F: Serializer](...) -> Result[(), F::Error]`; a call cannot
+    /// be typed until the instantiated `F` supplies its associated error.
+    pub associated_types: BTreeMap<String, Type>,
+    /// Trait implementations by `(trait, implementing type)`.  Derived impls
+    /// enter this table as ordinary impl items, which lets the derive validator
+    /// check field bounds without maintaining a second generator-specific list.
+    pub trait_impls: std::collections::BTreeSet<(String, String)>,
+    /// Traits requested on source declarations, used to distinguish a derived
+    /// structural impl from a manual impl during instantiation checks.
+    pub derived_impls: BTreeSet<(String, String)>,
     /// `impl From[Src] for Dst` (§3.3): the pairs `(Dst, Src)` that `?` may
     /// convert through `From::from`.
     pub from_impls: std::collections::BTreeSet<(String, String)>,
@@ -318,6 +337,16 @@ impl TypeTable {
         t.collect_functions(items, &[]);
         t.collect_diff_laws(items, &[]);
         for item in items {
+            if matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_)) {
+                let name = match &item.kind {
+                    ItemKind::Struct(s) => s.name.name.clone(),
+                    ItemKind::Enum(e) => e.name.name.clone(),
+                    _ => unreachable!(),
+                };
+                for trait_name in crate::derive::derived_trait_names(item) {
+                    t.derived_impls.insert((trait_name, name.clone()));
+                }
+            }
             match &item.kind {
                 ItemKind::Struct(s) => {
                     if t.structs.contains_key(&s.name.name) {
@@ -516,7 +545,82 @@ impl TypeTable {
                 },
             );
         }
+        let mut schema_builder = crate::derive_schema::SchemaBuilder::new(items);
+        for item in items {
+            let requested = item.attrs.iter().any(|attr| {
+                let Attr::Plain { name, args, .. } = attr else {
+                    return false;
+                };
+                name.name == "derive"
+                    && args.iter().any(|arg| {
+                        matches!(arg, AttrArg::Flag(id) if matches!(id.name.as_str(), "Debug" | "Hash" | "Serialize" | "Deserialize"))
+                    })
+            });
+            if requested {
+                if let Some(schema) = schema_builder.for_item(item) {
+                    let name = match &item.kind {
+                        ItemKind::Struct(s) => s.name.name.clone(),
+                        ItemKind::Enum(e) => e.name.name.clone(),
+                        _ => continue,
+                    };
+                    t.derive_schemas.insert(name, schema);
+                }
+            }
+        }
+        t.derive_declarations = items.to_vec();
+        t.register_standard_types();
         t
+    }
+
+    /// Standard sink/error types participate in layout even when the user
+    /// program only mentions them through a standard function signature.
+    /// User declarations win: this is a fallback for names not already in the
+    /// current module, not a second definition of a user type.
+    fn register_standard_types(&mut self) {
+        for item in standard_type_items() {
+            match item.kind {
+                ItemKind::Enum(e) => {
+                    self.enums.entry(e.name.name.clone()).or_insert_with(|| EnumInfo {
+                        name: e.name.name.clone(),
+                        variants: e
+                            .variants
+                            .iter()
+                            .map(|v| (v.name.name.clone(), v.payload_types()))
+                            .collect(),
+                        repr_c: false,
+                        generics: e.generics.params.iter().map(|p| p.name()).collect(),
+                        variant_fields: e
+                            .variants
+                            .iter()
+                            .filter(|v| v.named)
+                            .map(|v| {
+                                (
+                                    v.name.name.clone(),
+                                    v.fields
+                                        .iter()
+                                        .map(|f| (f.name.name.clone(), f.ty.clone()))
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                    });
+                }
+                ItemKind::Struct(s) => {
+                    self.structs.entry(s.name.name.clone()).or_insert_with(|| StructInfo {
+                        name: s.name.name.clone(),
+                        fields: s
+                            .fields
+                            .iter()
+                            .map(|f| (f.name.name.clone(), f.ty.clone()))
+                            .collect(),
+                        repr_c: false,
+                        is_opaque: false,
+                        generic_arities: s.generics.params.iter().map(|p| p.name()).collect(),
+                    });
+                }
+                _ => {}
+            }
+        }
     }
 
     fn collect_diff_laws(&mut self, items: &[Item], module: &[String]) {
@@ -641,6 +745,23 @@ impl TypeTable {
                     self.generics
                         .extend(imp.generics.params.iter().map(|g| g.name()));
                     let owner = head_name(&imp.self_ty);
+                    if let Some((path, _, _)) = &imp.trait_ref {
+                        let trait_name = path
+                            .segments
+                            .last()
+                            .map(|id| id.name.as_str())
+                            .unwrap_or("");
+                        self.trait_impls
+                            .insert((trait_name.to_string(), owner.clone()));
+                        for item in &imp.items {
+                            if let ImplItem::AssocTypeDef { name, ty, .. } = item {
+                                self.associated_types.insert(
+                                    format!("{trait_name}::{owner}::{}", name.name),
+                                    ty.clone(),
+                                );
+                            }
+                        }
+                    }
                     let arg = imp
                         .trait_ref
                         .as_ref()
@@ -987,6 +1108,20 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
                 include_str!("../../../stdlib/core/traits.lat"),
             ),
             (
+                "core::fmt",
+                include_str!("../../../stdlib/core/fmt.lat"),
+            ),
+            (
+                "core::hash",
+                include_str!("../../../stdlib/core/hash.lat"),
+            ),
+            (
+                "core::ser",
+                include_str!("../../../stdlib/core/ser.lat"),
+            ),
+            ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
+            ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
+            (
                 "std::numeric",
                 include_str!("../../../stdlib/std/numeric.lat"),
             ),
@@ -997,49 +1132,96 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
             ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
         ] {
             let parsed = lattice_parser::parse_program(0, src);
-            for item in parsed.program.items {
-                match item.kind {
-                    ItemKind::Fn(f) => {
+            collect_standard_items(module, &parsed.program.items, &mut out);
+        }
+        out
+    })
+}
+
+/// Parse the standard declarations needed by layout and trait signatures.
+/// This is intentionally shared with the source-based signature index.
+fn standard_type_items() -> Vec<Item> {
+    let mut out = Vec::new();
+    for src in [
+        include_str!("../../../stdlib/core/fmt.lat"),
+        include_str!("../../../stdlib/core/hash.lat"),
+        include_str!("../../../stdlib/core/ser.lat"),
+        include_str!("../../../stdlib/std/fmt.lat"),
+        include_str!("../../../stdlib/std/ser.lat"),
+    ] {
+        let parsed = lattice_parser::parse_program(0, src);
+        collect_standard_type_items(&parsed.program.items, &mut out);
+    }
+    out
+}
+
+fn collect_standard_type_items(items: &[Item], out: &mut Vec<Item>) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Mod(m) => {
+                if let Some(inner) = &m.items {
+                    collect_standard_type_items(inner, out);
+                }
+            }
+            ItemKind::Struct(_) | ItemKind::Enum(_) => out.push(item.clone()),
+            _ => {}
+        }
+    }
+}
+
+/// Collect signatures from a standard module, including inline nested modules
+/// such as `std::ser::json`.  Signatures come from the actual source files;
+/// no second hand-maintained API list is introduced.
+fn collect_standard_items(
+    module: &str,
+    items: &[Item],
+    out: &mut BTreeMap<String, FnSignature>,
+) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Fn(f) => {
+                let name = f.name.name.clone();
+                let symbol = format!("{module}::{name}");
+                let sig = FnSignature::new_with_clauses(
+                    &f.generics,
+                    &f.params,
+                    &f.ret,
+                    &f.clauses,
+                    None,
+                    symbol.clone(),
+                );
+                out.insert(symbol, sig.clone());
+                if module.starts_with("core::") && module.matches("::").count() == 1 {
+                    out.entry(name).or_insert(sig);
+                }
+            }
+            ItemKind::Trait(tr) => {
+                let owner = tr.name.name.clone();
+                for item in &tr.items {
+                    if let TraitItem::Fn(f) = item {
                         let name = f.name.name.clone();
-                        let symbol = format!("{module}::{name}");
+                        let symbol = format!("{module}::{owner}::{name}");
                         let sig = FnSignature::new_with_clauses(
                             &f.generics,
                             &f.params,
                             &f.ret,
                             &f.clauses,
-                            None,
+                            Some(owner.clone()),
                             symbol.clone(),
                         );
                         out.insert(symbol, sig.clone());
-                        if module.starts_with("core::") {
-                            out.entry(name).or_insert(sig);
-                        }
+                        out.entry(format!("{owner}::{name}")).or_insert(sig);
                     }
-                    ItemKind::Trait(tr) => {
-                        let owner = tr.name.name.clone();
-                        for item in tr.items {
-                            if let TraitItem::Fn(f) = item {
-                                let name = f.name.name.clone();
-                                let symbol = format!("{module}::{owner}::{name}");
-                                let sig = FnSignature::new_with_clauses(
-                                    &f.generics,
-                                    &f.params,
-                                    &f.ret,
-                                    &f.clauses,
-                                    Some(owner.clone()),
-                                    symbol.clone(),
-                                );
-                                out.insert(symbol, sig.clone());
-                                out.entry(format!("{owner}::{name}")).or_insert(sig);
-                            }
-                        }
-                    }
-                    _ => {}
                 }
             }
+            ItemKind::Mod(m) => {
+                if let Some(inner) = &m.items {
+                    collect_standard_items(&format!("{module}::{}", m.name.name), inner, out);
+                }
+            }
+            _ => {}
         }
-        out
-    })
+    }
 }
 
 /// Rewrite the const-expression fragment used by type arguments. Unsupported
@@ -1095,6 +1277,17 @@ pub fn substitute_const_expr(
 /// Substitute function or type parameters recursively; const parameters can
 /// appear in type positions in the surface parser, so they are handled too.
 pub fn substitute(ty: &Type, map: &BTreeMap<String, TypeArg>) -> Type {
+    // Associated paths are kept as ordinary surface paths until their
+    // generic owner has been instantiated.  The map contains only explicit
+    // `Owner::Assoc` entries, so qualified module paths are never rewritten
+    // accidentally.
+    if let TypeKind::Path { path, args } = &ty.kind {
+        if args.is_empty() && path.segments.len() > 1 {
+            if let Some(TypeArg::Type(replacement)) = map.get(&path.text()) {
+                return replacement.clone();
+            }
+        }
+    }
     match &ty.kind {
         TypeKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
             match map.get(&path.segments[0].name) {

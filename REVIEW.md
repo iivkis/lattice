@@ -5,7 +5,7 @@
 > в [`STATUS.md`](STATUS.md); расхождения со спекой — в
 > [`DEVIATIONS.md`](DEVIATIONS.md). Предисправительные findings сохранены в
 > [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md). Текущая ветка —
-> `arena/5f420625-lattice`. Упоминания удалённого `corpus/spec/` и теста
+> `arena/2a3deaad-lattice`. Упоминания удалённого `corpus/spec/` и теста
 > `corpus14` ниже относятся только к историческим снимкам, а не к текущему
 > no-legacy корпусу. Старые зелёные таблицы этапов 22/23 — исторические снимки;
 > текущее поведение unresolved enum и актуальные measurements описаны в

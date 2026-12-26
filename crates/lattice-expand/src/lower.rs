@@ -25,8 +25,8 @@ use lattice_ast::core::{
 };
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    BinOp, Block, Expr, ExprKind, FieldInit, FnDecl, Ident, Lit, Mode, ParamKind, Path, Pattern,
-    Stmt, Type, TypeArg, TypeKind, UnOp,
+    BinOp, Block, Expr, ExprKind, FieldInit, FnDecl, GenericParam, Ident, Lit, Mode, ParamKind,
+    Path, Pattern, Stmt, Type, TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
 use lattice_core::cert_check::{AxiomApp, ProofCert};
@@ -9178,7 +9178,19 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
             ExprKind::Quantified { .. } | ExprKind::Implies { .. } => {
-                Ok(Typed::lit(LitVal::Bool(true), Type::unit(e.span)))
+                // Quantifiers and implications are proof expressions, not
+                // runtime boolean values.  In particular, do not turn an
+                // unsupported proof expression into `true`: that would turn a
+                // rejected obligation into a successful one (D-60).
+                Err(Diagnostic::new(
+                    ErrorCode::NotCopy,
+                    e.span,
+                    format!(
+                        "quantified/implication expression is outside the supported runtime fragment: {}",
+                        expr_text(e)
+                    ),
+                )
+                .with_subcode("UNPROVABLE"))
             }
         }
     }
@@ -10289,6 +10301,51 @@ fn is_plain_type_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':'))
 }
 
+/// Public standard-library entry points execute through the same typed
+/// traversal builtin as the generated impls.  The ordinary signature checks
+/// above still apply; only the callee symbol is replaced after instantiation.
+fn derived_operation_for_name(name: &str) -> Option<&'static str> {
+    match name {
+        "fmt_debug" => Some("debug"),
+        "hash" => Some("hash"),
+        "serialize" => Some("serialize"),
+        "deserialize" => Some("deserialize"),
+        _ => None,
+    }
+}
+
+fn standard_derived_operation(target: &str) -> Option<&'static str> {
+    match target {
+        "std::fmt::to_string" => Some("to-string"),
+        "std::ser::json::to_json" => Some("to-json"),
+        "std::ser::json::from_json" => Some("from-json"),
+        "std::ser::binary::to_bytes" => Some("to-bytes"),
+        "std::ser::binary::from_bytes" => Some("from-bytes"),
+        _ => None,
+    }
+}
+
+/// Extract the payload type from a `Result` used by a derived deserializer.
+/// Ownership and borrow modes do not change the payload schema.
+fn derived_result_ok_type(ty: &Type) -> Option<Type> {
+    let TypeKind::Path { path, args } = &ty.kind else {
+        return None;
+    };
+    if path.segments.last()?.name != "Result" {
+        return None;
+    }
+    let Some(TypeArg::Type(ok)) = args.first() else {
+        return None;
+    };
+    let mut ok = ok.clone();
+    loop {
+        match ok.kind {
+            TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => ok = *inner,
+            _ => return Some(ok),
+        }
+    }
+}
+
 /// A Core call has one SSA result even when its ABI has several return values.
 /// Keep the aggregate Core type, but store the individual ABI returns in the
 /// signature.
@@ -10779,12 +10836,166 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Lower the private calls emitted by §12.2 traversal derives. The call
+    /// keeps ordinary typed Core/LIR call metadata: only the schema literal is
+    /// compile-time metadata, and every runtime operand is lowered and typed
+    /// exactly like any other call operand.
+    fn lower_derived_call(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return Ok(None);
+        };
+        let Some(name) = path.segments.last().map(|id| id.name.as_str()) else {
+            return Ok(None);
+        };
+        let operation = match name {
+            "__lat_derive_debug" => "debug",
+            "__lat_derive_hash" => "hash",
+            "__lat_derive_serialize" => "serialize",
+            "__lat_derive_deserialize" => "deserialize",
+            "__lat_derive_to-string" | "__lat_derive_to_string" => "to-string",
+            "__lat_derive_to-json" | "__lat_derive_to_json" => "to-json",
+            "__lat_derive_from-json" | "__lat_derive_from_json" => "from-json",
+            "__lat_derive_to-bytes" | "__lat_derive_to_bytes" => "to-bytes",
+            "__lat_derive_from-bytes" | "__lat_derive_from_bytes" => "from-bytes",
+            "__lat_derive_hash-value" | "__lat_derive_hash_value" => "hash-value",
+            _ => return Ok(None),
+        };
+        if args.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Derive,
+                span,
+                "derived traversal call is missing its schema",
+            )
+            .with_subcode("DERIVE_UNKNOWN"));
+        }
+        let Some(ExprKind::Lit(Lit::Str(schema_hex))) = args.last().map(|arg| &arg.kind) else {
+            return Err(Diagnostic::new(
+                ErrorCode::Derive,
+                span,
+                "derived traversal call requires a schema literal",
+            )
+            .with_subcode("DERIVE_UNKNOWN"));
+        };
+        let mut schema_hex = schema_hex.clone();
+        let runtime_args = &args[..args.len() - 1];
+        let mut lowered = Vec::with_capacity(runtime_args.len());
+        let mut operands = Vec::with_capacity(runtime_args.len());
+        let mut label = Label::Public;
+        for (index, arg) in runtime_args.iter().enumerate() {
+            let expected = match &arg.kind {
+                ExprKind::Path { path, .. } if path.segments.len() == 1 => self
+                    .lookup(&path.segments[0].name)
+                    .map(|binding| binding.ty.clone()),
+                _ => None,
+            };
+            let value = if index == 0 && operation != "deserialize" {
+                self.lower_borrowed_receiver(arg)?
+            } else {
+                self.lower_call_argument(arg, expected.as_ref())?
+            };
+            label = label.join(value.label.clone());
+            operands.push(self.materialise(&value));
+            lowered.push(value.ty.clone());
+        }
+        let result_ty = if operation == "hash" {
+            Type::unit(span)
+        } else {
+            self.expected
+                .clone()
+                .or_else(|| self.fn_body_ret.clone())
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Derive,
+                        span,
+                        "derived traversal call has no declared result type",
+                    )
+                    .with_subcode("DERIVE_UNKNOWN")
+                })?
+        };
+        let instantiated_ty = if matches!(operation, "deserialize" | "from-json" | "from-bytes") {
+            derived_result_ok_type(&result_ty)
+        } else {
+            lowered.first().cloned()
+        };
+        if let Some(ty) = instantiated_ty {
+            if let Some(diagnostic) =
+                crate::derive::instantiated_diagnostic(&ty, &self.table, operation, span)
+            {
+                return Err(diagnostic);
+            }
+        }
+        if schema_hex.is_empty() {
+            // Standard library wrappers carry an empty schema placeholder.
+            // The input determines serialization, while deserialization gets
+            // its type from the instantiated `Result` return.  An unresolved
+            // generic remains in the template and is closed by the existing
+            // monomorphisation pass; it is never replaced by `?` here.
+            let schema_ty = if matches!(operation, "deserialize" | "from-json" | "from-bytes") {
+                derived_result_ok_type(&result_ty)
+            } else {
+                lowered.first().cloned()
+            }
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Derive,
+                    span,
+                    "derived traversal call has no type from which to build its schema",
+                )
+                .with_subcode("DERIVE_UNKNOWN")
+            })?;
+            let mut builder = crate::derive_schema::SchemaBuilder::new(
+                &self.table.derive_declarations,
+            );
+            let schema = builder.for_type(&schema_ty).ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Derive,
+                    span,
+                    "could not construct a typed traversal schema",
+                )
+                .with_subcode("DERIVE_UNKNOWN")
+            })?;
+            schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
+        }
+        if std::env::var_os("LAT_DUMP_DERIVE_SCHEMA").is_some() {
+            eprintln!("derive schema {operation}: {schema_hex}");
+        }
+        let schema_bytes = lattice_ast::derive::hex_decode(&schema_hex).map_err(|message| {
+            Diagnostic::new(ErrorCode::Derive, span, message).with_subcode("DERIVE_UNKNOWN")
+        })?;
+        lattice_ast::derive::DeriveSchema::decode(&schema_bytes).map_err(|message| {
+            Diagnostic::new(ErrorCode::Derive, span, message).with_subcode("DERIVE_UNKNOWN")
+        })?;
+        let target = format!("__lat_derive_{operation}:{schema_hex}");
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(target),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.annotate_call(value, lowered, vec![result_ty.clone()], BTreeMap::new());
+        Ok(Some(Typed {
+            op: Operand::Value(value),
+            ty: result_ty,
+            label,
+        }))
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        if let Some(derived) = self.lower_derived_call(callee, args, span)? {
+            return Ok(derived);
+        }
         if let Some(buffer) = self.lower_buffer_new(callee, args, span)? {
             return Ok(buffer);
         }
@@ -11150,19 +11361,10 @@ impl<'a> Lowerer<'a> {
         if sig.is_none() && name == "mid" {
             self.record_mid_call(args, span);
         }
-        let v = self.emit(
-            Op::Call {
-                target: CallTarget::Builtin(target),
-                nargs: args.len() as u32,
-            },
-            ops,
-            vec![],
-        );
         let call_generic_args = sig
             .as_ref()
             .map(|sig| self.generic_substitutions(sig, &explicit, &actual, None))
             .unwrap_or_default();
-        self.call_generic_args.insert(v, call_generic_args.clone());
         let ty = if let Some(sig) = sig {
             let (ret, _) = self.instantiate(&sig, &explicit, &actual, None);
             ret
@@ -11186,6 +11388,66 @@ impl<'a> Lowerer<'a> {
         } else {
             path_type("?", span)
         };
+        if let Some(operation) = derived_operation_for_name(
+            target.rsplit("::").next().unwrap_or(target.as_str()),
+        ) {
+            let schema_ty = if operation == "deserialize" {
+                derived_result_ok_type(&ty)
+            } else {
+                actual.first().cloned()
+            };
+            if let Some(schema_ty) = schema_ty {
+                if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                    &schema_ty,
+                    &self.table,
+                    operation,
+                    span,
+                ) {
+                    return Err(diagnostic);
+                }
+            }
+        }
+        if let Some(operation) = standard_derived_operation(&target) {
+            let schema_ty = if matches!(operation, "from-json" | "from-bytes") {
+                derived_result_ok_type(&ty)
+            } else {
+                actual.first().cloned()
+            }
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Derive,
+                    span,
+                    "standard derived format call has no type from which to build its schema",
+                )
+                .with_subcode("DERIVE_UNKNOWN")
+            })?;
+            if let Some(diagnostic) =
+                crate::derive::instantiated_diagnostic(&schema_ty, &self.table, operation, span)
+            {
+                return Err(diagnostic);
+            }
+            let mut builder =
+                crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
+            let schema = builder.for_type(&schema_ty).ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Derive,
+                    span,
+                    "could not construct a typed standard-format schema",
+                )
+                .with_subcode("DERIVE_UNKNOWN")
+            })?;
+            let schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
+            target = format!("__lat_derive_{operation}:{schema_hex}");
+        }
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(target),
+                nargs: args.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        self.call_generic_args.insert(v, call_generic_args.clone());
         self.annotate_call(v, call_params, vec![ty.clone()], call_generic_args);
         let typed = Typed {
             op: Operand::Value(v),
@@ -11277,6 +11539,37 @@ impl<'a> Lowerer<'a> {
             if let Some(formal) = p.ty() {
                 if let Some(a) = actual.get(i - offset) {
                     infer_types(formal, a, &names, &mut map);
+                }
+            }
+        }
+        // A result-only generic (notably `from_json<T>`) is inferred from the
+        // expected result type when the input cannot mention `T`.
+        if let Some(expected) = self.expected.as_ref() {
+            infer_types(&sig.ret, expected, &names, &mut map);
+        }
+        // Resolve associated paths only after ordinary generic inference.  In
+        // particular, `F::Error` is not a module path and must never be left
+        // as an opaque `Error` in the call's result type.
+        for param in &sig.generics {
+            let GenericParam::Type(id, bounds) = param else {
+                continue;
+            };
+            let Some(TypeArg::Type(actual_ty)) = map.get(&id.name).cloned() else {
+                continue;
+            };
+            let self_name = head_name(actual_ty.strip_mode());
+            for bound in bounds {
+                let Some(trait_name) = bound.path.segments.last().map(|id| id.name.as_str()) else {
+                    continue;
+                };
+                let prefix = format!("{trait_name}::{self_name}::");
+                for (key, ty) in &self.table.associated_types {
+                    if let Some(associated) = key.strip_prefix(&prefix) {
+                        map.insert(
+                            format!("{}::{associated}", id.name),
+                            TypeArg::Type(ty.clone()),
+                        );
+                    }
                 }
             }
         }
@@ -11611,7 +11904,15 @@ impl<'a> Lowerer<'a> {
                     inner: b,
                     ..
                 },
-            ) => x == y && self.types_match(a, b),
+            ) => {
+                if std::env::var_os("LAT_DUMP_DERIVE_TYPES").is_some() {
+                    eprintln!("borrow compare: {:?} {:?} mutable={x}/{y}", a, b);
+                }
+                x == y
+                    && (self.types_match(a, b)
+                        || self.vec_slice_borrow_matches(a, b)
+                        || self.vec_slice_borrow_matches(b, a))
+            }
             (TypeKind::Own(a), TypeKind::Own(b)) => self.types_match(a, b),
             (TypeKind::Own(a), _) => self.table.owns(a) && self.types_match(a, b),
             (_, TypeKind::Own(b)) => self.table.owns(b) && self.types_match(a, b),
@@ -11620,6 +11921,32 @@ impl<'a> Lowerer<'a> {
             }
             (TypeKind::Slice(a), TypeKind::Slice(b)) => self.types_match(a, b),
             (TypeKind::Unit, TypeKind::Unit) => true,
+            _ => false,
+        }
+    }
+
+    /// A borrowed growable byte/vector buffer has the same read-only view as
+    /// the corresponding slice.  This is a borrow coercion, not an owned type
+    /// conversion; the VM already represents both with their byte sequence.
+    fn vec_slice_borrow_matches(&self, from: &Type, to: &Type) -> bool {
+        let from = from.strip_mode();
+        let to = to.strip_mode();
+        let TypeKind::Path { path, args } = &from.kind else {
+            return false;
+        };
+        if path.segments.last().map(|id| id.name.as_str()) != Some("Vec")
+            || args.len() != 1
+        {
+            return false;
+        }
+        let Some(TypeArg::Type(element)) = args.first() else {
+            return false;
+        };
+        if std::env::var_os("LAT_DUMP_DERIVE_TYPES").is_some() {
+            eprintln!("vec slice coercion: from={:?} to={:?}", from, to);
+        }
+        match &to.kind {
+            TypeKind::Slice(slice) => self.types_match(element, slice),
             _ => false,
         }
     }
@@ -11976,6 +12303,16 @@ impl<'a> Lowerer<'a> {
             self.lower_expr(recv)?
         };
         let head = head_name(&r.ty);
+        if let Some(operation) = derived_operation_for_name(name) {
+            if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                &r.ty.strip_mode(),
+                &self.table,
+                operation,
+                span,
+            ) {
+                return Err(diagnostic);
+            }
+        }
         let sig = preliminary.or_else(|| self.method_signature(&r.ty, name));
         let primitive_receiver = scalar_primitive(r.ty.strip_mode()).is_some();
         let copy_receiver = self.table.holds(&r.ty, "Copy") && !self.table.is_linear(&r.ty);
@@ -12073,7 +12410,21 @@ impl<'a> Lowerer<'a> {
                 check_literal_against(t, a)?;
             }
             let t = self.lower_call_argument(a, formal.as_ref())?;
-            if let Some(tformal) = &formal {
+            // A method generic can occur in the first explicit argument (for
+            // example `serialize[F: Serializer](&mut F)`).  The first pass
+            // cannot know it yet, so instantiate again with this argument's
+            // actual type before checking it.  Checking only the stale `F`
+            // made every concrete serializer fail with TYPE_MISMATCH.
+            let inferred_formal = sig.as_ref().map_or(None, |signature| {
+                let mut with_current = actual.clone();
+                with_current.push(t.ty.clone());
+                self.instantiate(signature, type_args, &with_current, Some(&r.ty))
+                    .1
+                    .get(offset + i)
+                    .cloned()
+                    .flatten()
+            });
+            if let Some(tformal) = inferred_formal.as_ref().or(formal.as_ref()) {
                 if name == "cmp"
                     && scalar_primitive(&r.ty).is_some()
                     && matches!(tformal.kind, TypeKind::Borrow { .. })

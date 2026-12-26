@@ -11,6 +11,7 @@ pub mod capture;
 pub mod cfg;
 pub mod check;
 pub mod derive;
+pub mod derive_schema;
 pub mod effects;
 pub mod gates;
 pub mod lower;

@@ -19,8 +19,10 @@ LLVM/clang); помеченные **не сделано** — работа, ко
 не меняет семантику молча: если правило не проверяется, соответствующая
 диагностика отсутствует, а не подменяется успехом.
 
-Текущий проход (2026-12-25, ветка `arena/be64848f-lattice`, коммит `3438000`)
-обновляет D-39, D-48, D-49 и D-52/D-53, добавляет D-54…D-57 для source `par`,
+Текущий merged snapshot (2026-12-26, ветка `arena/2a3deaad-lattice`, коммит
+`ceba61ad36742b38ce4465ef274972a6ad044b74`, PR #29) включает предыдущий pass
+(2026-12-25, коммит `3438000`), который обновляет D-39, D-48, D-49 и D-52/D-53,
+добавляет D-54…D-57 для source `par`,
 multi-return ABI, mutable-borrow предикатов/reborrow и bounded numeric tables,
 а также D-58 для checked-arithmetic traps, D-59 для native entry result ABI,
 D-60 для quantified/implication contracts, D-61 для расхождения legacy
@@ -37,6 +39,12 @@ multi-value C ABI, caller-owned internal aggregate returns и native
 `main -> Result`; оба ABI choice подтверждены пользователем. Это не закрывает
 cross-target или full §16.
 Актуальные значения — в [`STATUS.md`](STATUS.md).
+
+Текущий uncommitted pass (2026-12-26) дополнительно закрывает fail-closed
+schema/placement gaps в D-34, malformed argument validation в D-35, runtime
+`Quantified`/`Implies` fallback в D-60 и нормализует current bracket forms в
+D-62. Полные derive/format generators и произвольные quantified contracts всё
+ещё не реализованы; это не blanket language conformance.
 
 ## D-01 — библиотека написана не полностью: `core` и чистые `std`-алгоритмы — **не сделано**
 
@@ -710,7 +718,7 @@ implementation conformance или clean historical fixtures. Правило ос
 Ревизия v3.0.6 (2032 строки) заменяет 3.0.5…2.3.7. Ниже — текущее состояние,
 не первоначальный снимок итерации. Проверяемые числа — в `STATUS.md`.
 
-**Сделано (текущий снимок на коммите `3438000`: 781 тест в 53 целях):**
+**Сделано (merged snapshot `ceba61a`: 833 теста в 55 целях):**
 - §15.1 таксономия: `ErrorCode` = 58 кодов (+`E1006 PACKAGE`, `E2008 DERIVE`,
   `E4008 COST_UNDERIVABLE`, `E7013 TRAP_SITE`, `E8004 LOCK`, `E8005 VENDOR`,
   `E8006 FETCH`); `pipeline::error_code` их отображает. `audit-repo` видит 47/58,
@@ -732,7 +740,7 @@ implementation conformance или clean historical fixtures. Правило ос
   (симлинк → `E1006/PACKAGE_SYMLINK`); `check_lock` даёт `E8004/LOCK_STALE`,
   `E8005/VENDOR_MISMATCH` (`vendor/modules.txt`).
 - §16: сьюты 15/31 обновлены под v3.0.6 (`cli_inventory.rs`, `suite31.rs`,
-  `manifest.rs`); сьюта 33 (`lat mod` offline) частично покрыта 22 тестами
+  `manifest.rs`); сьюта 33 (`lat mod` offline) частично покрыта 24 тестами
   `tests/mod_pkg.rs`, но не завершена (D-39).
 - Appendix I / §7.x: `docs/constants.md` и `domain-constants` в `audit-repo`
   сверяют 7 констант; всего аудит выполняет 10 проверок.
@@ -748,7 +756,7 @@ implementation conformance или clean historical fixtures. Правило ос
    `--entry` есть, запись трассы в CLI и остальные события VM нет (D-48).
    **`conformance`** — текущая matrix сравнивается с LLVM; `strict` и `fast`
    зелёные при наличии clang, fast включает 36 γ-bound reduction cases, но полная
-   suite 20 и source-level tensor lowering ещё не закрыты (D-49, D-51). **`lsp`** —
+   suite 20 и source-level tensor lowering ещё не закрыты (D-49). **`lsp`** —
    частичная JSON-RPC/diagnostics реализация, не полный LSP.
    `lat hash` реализован: `<file>` печатает `name #H` по функциям
    (`CoreFn.hash` = `canonical_fn`, §2.4), `--domain constants` печатает
@@ -806,8 +814,15 @@ implementation conformance или clean historical fixtures. Правило ос
   поля вариантов поддерживают конструкцию, pattern matching и производные
   обходы.
 - `E2008` с подкодами: `DERIVE_UNKNOWN`, `DERIVE_DUPLICATE`, `DERIVE_PLACEMENT`
-  (включая `ser`/`dbg`/`default` на типах), `DERIVE_FLOAT_FIELD` (для `Eq`/`Ord`/
-  `Hash`, структурное сканирование типов полей), `DEFAULT_VARIANT`.
+  (включая неправильные позиции `ser`/`dbg`/`default` и `derive` на полях,
+  вариантах, параметрах, extern-функциях и inline-модулях), `SER_OPTION_UNKNOWN`,
+  `TRANSPARENT_ARITY`, `DERIVE_FLOAT_FIELD` (для `Eq`/`Ord`/`Hash`, структурное
+  сканирование типов полей), `DEFAULT_VARIANT`. Пустой `#[derive()]`, повторный
+  `#[default]` и известные `ser`/`dbg` опции без соответствующего генератора
+  также отклоняются, а не остаются inert attributes. Direct атрибуты на
+  associated items trait/impl отклоняются parser-ом с `DERIVE_PLACEMENT` для
+  семейства derive; это не утверждение о выделенном diagnostic для каждой
+  возможной grammar position.
 - Границы generic-параметров: трейт добавляется только тем параметрам, что
   встречаются в полях.
 - Тип в возврате сгенерированных методов записан конкретно (`N` / `N[T]`), а не
@@ -821,21 +836,27 @@ implementation conformance или clean historical fixtures. Правило ос
 - `Debug`, `Hash`, `Serialize`, `Deserialize` — их трейтов ещё нет в `stdlib`
   (`core::fmt`, `core::hash`, `core::ser`) или генератор не написан.
 - `#[ser(...)]`/`#[dbg(...)]` на полях — опции `skip`/`rename`/`transparent`/
-  `redacted` не реализованы, хотя атрибуты сохраняются в AST.
-- Const-параметры в типах с `derive` — `DERIVE_NOT_IMPLEMENTED`: генератор
-  derived impl ещё не выполняет монomorphisation (специализацию) символьного
-  `N` перед LIR erasure (§11.1 L6). Это ограничение относится к `derive`, а не
-  к обычным конкретным инстанцированиям enum, которые поддерживаются D-63.
-- Общая монomorphisation generic-функций и методов по-прежнему не реализована.
-  Конкретные `E[T]`/`E[const n]` при construction и pattern matching
-  поддерживаются D-63; если неподставленный `T`/`n` всё же достигает LIR,
+  `redacted` не реализованы, хотя атрибуты сохраняются в AST. Unknown options
+  дают `SER_OPTION_UNKNOWN`; известные, но не реализованные опции без
+  соответствующего `Serialize`/`Deserialize`/`Debug` derive дают
+  `DERIVE_NOT_IMPLEMENTED`.
+- Const-параметры в типах с `derive`: отдельный closed instantiation `A[4]`
+  для `Clone` проверен и исполняется в VM
+  (`const_generic_derives_are_monomorphised_and_execute`). Это не blanket
+  support для символьного `N`, произвольных generic-методов или всех generic-
+  функций; unresolved layout по-прежнему заканчивается `E5006/LIR_INVALID`.
+- Полная монomorphisation generic-методов и всех generic-функций остаётся
+  неполной. Direct closed instantiations generic-функций, включая конкретные
+  `E[T]`/`E[const n]` при construction и pattern matching, поддерживаются
+  `monomorphise.rs` (D-63); если неподставленный `T`/`n` всё же достигает LIR,
   компилятор завершается `E5006/LIR_INVALID`, а не выдаёт фиктивную раскладку.
 
 **Предсуществующие ограничения, найденные при проверке:**
 - Для обычных конкретных структур и перечислений вызовы методов на
   заимствованном `self`, доступ к полям и UFCS-trait dispatch теперь исполняются
   в VM. Конкретные generic enum payload также исполняются в VM и native (D-63);
-  общая монomorphisation generic-функций/методов остаётся ограничением (выше).
+  полная монomorphisation generic-методов и остальных generic-функций остаётся
+  ограничением (выше).
 - Перечисление или структура без использования из `main` и без `pub` даёт
   `E7001/DEAD_DECL` (политика достижимости). Тесты используют `pub`.
 - `audit-repo`: код `E2008` снят с `NAMES_ONLY`, так как теперь выдаётся. Аудит
@@ -852,6 +873,11 @@ implementation conformance или clean historical fixtures. Правило ос
   `{`/`}` или незакрытая `{` — `E1002/FMT_SPEC`;
 - число плейсхолдеров должно равняться числу аргументов (разделители — верхнеуровневые
   запятые, завершающая запятая допустима) — `E1002/FMT_ARITY`;
+- если после литерала есть аргументы, обязательна запятая; отсутствующий
+  разделитель между аргументами, пустой аргумент между запятыми и верхнеуровневый
+  `;` дают `E1002/FMT_SPEC`, а не `BUILTIN_UNLOWERED`. Каждый argument
+  проверяется существующим expression parser-ом, поэтому valid forms вроде
+  `x as u64`, `try x` и `x in y` не путаются с отсутствующим разделителем;
 - пользовательские `macro`/`syntax` с такими именами — `E1004/SHADOW_BUILTIN`.
 
 **Не сделано:** раскрытие в `own String` через `push_str` и `arg.fmt_display`/
@@ -1238,16 +1264,17 @@ audit-repo и native-check). Текущий базовый коммит и со�
 - **Длина.** `LengthMismatch` больше не считается детерминированным успехом.
   Трасса с событиями, которых программа не произвела, отвергается кодом 1;
   для v2 сравнение записей и длины выполняется до предупреждения `E8003`.
-- **Производитель трассы.** §15.2 не даёт `lat run` флага записи, поэтому CLI
-  трассу не пишет; `.latr` создаёт хост через библиотеку. VM порождает `CapCheck`
-  и `Schedule` для valued `par`; для программ без таких событий трасса может
-  оставаться пустой.
+- **Производитель трассы.** §15.2 не резервирует флаг записи, но CLI содержит
+  implementation-local extension `run --trace <path>`: он создаёт `.latr` из
+  фактических VM-событий. VM порождает `CapCheck` и `Schedule` для valued `par`;
+  для программ без таких событий трасса может оставаться пустой. Это не закрывает
+  остальные события и semantic replay (D-54).
 - **Остальные события.** `Clock`, `Random`, `Lock`, `Channel`, `Timer`, `Bind`,
   `Resume`, `Alloc` VM не записывает: виртуальные часы и PRNG в VM не используются,
   `bind` не исполняется, а остальной планировщик — в `lattice-exec`, который `lat`
   не вызывает. `Schedule` для valued `par` записывается и покрыт D-54.
 
-Тесты: `tests/replay.rs` (10), `machine::tests::capability_checks_are_recorded_in_order`.
+Тесты: `tests/replay.rs` (11), `machine::tests::capability_checks_are_recorded_in_order`.
 Инвентарь: `replay` — «частично» (`tests/cli_inventory.rs`, `docs/cli-inventory.md`).
 
 ## D-49 — `lat conformance --op-matrix all [--fp-mode strict|fast] [--json]` (§11.4, §15.2) — **частично сделано**
@@ -1255,7 +1282,7 @@ audit-repo и native-check). Текущий базовый коммит и со�
 Реализовано:
 
 - `lattice-vm::conformance`: матрица семейств VM и LLVM (`fadd fsub fmul fdiv fmin fmax`,
-  `fneg fabs fsqrt ffloor fceil ftrunc`, `fcmp`, целочисленные `add/sub/mul/div/mod`
+  `fneg fabs fsqrt ffloor fceil ftrunc ffma`, `fcmp`, целочисленные `add/sub/mul/div/mod`
   и `*Wrap` для `i8/u8/i32/i64/u64`, касты `f32/f64 ↔ i8/i32/i64/u64`) ×
   граничные операнды §11.4 (`0, ±0, ±1, ±∞, MIN, MAX, qNaN, sNaN, subnormal`,
   отфильтрованные по применимости). После добавления ordered reduction текущая
@@ -1320,9 +1347,9 @@ audit-repo и native-check). Текущий базовый коммит и со�
   harness и structured numeric-Core path, не source-level tensor lowering.
   Source reduction functions ещё не несут моноидное side-condition
   `AxiomApp` certificate, required by §11.3.
-- **`ffma` (латентно).** LIR кодирует `FFma` как `Bin` с двумя операндами, аддендо
-  теряется, VM считает `x*y + 0.0`. Из исходников `fma` не достижима (нет в
-  stdlib и корпусе), поэтому не исправлено: нужен LIR-вариант с тремя операндами.
+- **`ffma` (D-51, закрыт для host Core/LIR).** `FFma` теперь преобразуется в
+  трёхоперандный `LirInstr::Tern`, а VM и LLVM сохраняют аддендо. Доступность
+  поверхностного `fma` в stdlib/корпусе — отдельная граница, не утверждается здесь.
 - **`floor/ceil/trunc` из исходников не доступны.** В stdlib нет поверхностной
   функции, `a.floor()` даёт `E5005/VM` с текстом «field of a non-aggregate», что
   вводит в заблуждение. Диагностика и поверхность — отдельная задача.
@@ -1334,10 +1361,9 @@ audit-repo и native-check). Текущий базовый коммит и со�
     отрицательного — 0).
   - int→f32 не округлялся до single precision: теперь `(i as f32) as f64`.
   Тесты: `float_to_int_saturates_at_the_target_width`, `int_to_f32_rounds_to_single_precision`.
-- **Операнд-заглушка (по чтению кода, не воспроизведено).** `erase.rs` для унарных `ffloor/fceil/ftrunc`
-  подставляет `rhs = a(ctx, 1).unwrap_or(0)`, то есть значение с id 0. Матрица
-  вызывает VM с двумя одинаковыми float-операндами, поэтому эта часть erase не
-  покрыта; пометка для отдельного исправления.
+- **Унарные rounding operations (D-51, закрыт).** `erase.rs` теперь создаёт
+  `LirInstr::Un` для `ffloor/fceil/ftrunc`; fictitious RHS больше не создаётся.
+  Матрица проверяет оба backend и все три операции на f32/f64.
 
 Инвентарь: `conformance` — «частично» (`tests/cli_inventory.rs`,
 `docs/cli-inventory.md`); флаги `--op-matrix`, `--fp-mode` — «есть».
@@ -1382,21 +1408,28 @@ audit-repo и native-check). Текущий базовый коммит и со�
 
 Инвентарь не меняется (это язык, не CLI).
 
-## D-51 — `ffma` теряет слагаемое; `ffloor/fceil/ftrunc` с фиктивным операндом — **не сделано** (открыто)
+## D-51 — `ffma` теряет слагаемое; `ffloor/fceil/ftrunc` с фиктивным операндом — **закрыто для host Core/LIR/VM/LLVM**
 
-- **`ffma`.** `erase.rs` кодирует `FFma` как `LirInstr::Bin` с двумя операндами; VM
-  считает `mul_add(y, 0.0)`, то есть `fma(x, y, z)` возвращает `x·y`. Исправление требует
-  трёхоперандной LIR-инструкции (новый вариант `Tern` или эквивалент) и правки всех мест,
-  где матчится `LirInstr` (erase, VM, LLVM-эмиттер, верификатор). Из исходников `fma`
-  недостижима (нет в stdlib и корпусе), поэтому дефект латентный, но молчаливый. Пока
-  недостижимо, рекомендуется сделать `erase` явной ошибкой вместо тихого результата.
-- **`ffloor/fceil/ftrunc`.** `erase.rs` подставляет `rhs = a(ctx, 1).unwrap_or(0)`: операнд,
-  который не относится к инструкции. VM и LLVM-эмиттер его игнорируют, результат верен,
-  но LIR содержит ссылку на чужое значение. Корректнее унарная форма (`Un`), что требует
-  правок в erase, VM `un` и LLVM `Un`.
-- **Сторона LLVM** матрицы теперь проверяет `ffloor/fceil/ftrunc` на ручном LIR
-  (D-49), но фиктивный RHS, который добавляет `erase.rs`, остаётся не покрыт;
-  `ffma` в матрицу не входит и по-прежнему теряет аддендо.
+- **`ffma`.** `erase.rs` сохраняет все три операнда в `LirInstr::Tern`
+  (`lhs`, `rhs`, `addend`). VM вызывает `mul_add` на ширине операции, а LLVM
+  эмитирует `llvm.fma` с теми же тремя значениями. Validation и stack-promotion
+  анализ также учитывают `addend`, поэтому он не теряется на этих путях.
+- **`ffloor/fceil/ftrunc`.** `erase.rs` создаёт `LirInstr::Un` с одним настоящим
+  операндом; fictitious RHS больше не создаётся. VM и LLVM используют унарные
+  `un`/`llvm.floor`/`llvm.ceil`/`llvm.trunc` соответственно. Старая binary-форма
+  с фиктивным `rhs` отклоняется LLVM-эмиттером, а не молчаливо принимает её.
+- **Регрессии.** `fma_keeps_its_addend_and_rounding_ops_stay_unary` проверяет
+  erase, валидность всех операндов и отклонение undefined addend;
+  `fma_uses_its_addend_and_unary_rounding_ops_are_unary` проверяет VM;
+  `fma_and_rounding_ops_preserve_their_operand_arity` проверяет LLVM IR. Матрица
+  conformance проверяет f32/f64 и сравнивает VM с native LLVM.
+- **Измерение host:** `lat conformance --op-matrix all --fp-mode strict --json`
+  — `green`, 13266/13266, `native_checked = 13266`; для `fast` — `green`,
+  13728/13728, `native_checked = 13728`.
+
+Это закрывает только латентный дефект Core/LIR арности и addend. Поверхностные
+`fma`/`floor`/`ceil`/`trunc` в stdlib и полная conformance §16, cross-target
+покрытие не заявляются.
 
 
 
@@ -1462,15 +1495,16 @@ byte-identical replay для suites 23–24 остаются отдельным 
   `valued_par_join_records_schedule_and_preserves_lane_order` проверяет и result,
   и exact record. Реальный one-record v3 trace проходит replay для `par:1` и
   `par:2`, изменённый payload отклоняется с `REPLAY`.
-- `tests/par.rs`: 13 регрессий; VM/LLVM/native значения проверяются, а не только
+- `tests/par.rs`: 20 регрессий; VM/LLVM/native значения проверяются, а не только
   коды выхода сборки. Отдельные случаи проверяют capability/unit components в
   разных позициях aggregate returns и struct projections, включая Core/LIR shape.
 
 Не сделано: surface/library `std::iter::par_map` и `par_reduce` (в normative text
 есть имена, но нет реализованных signatures/lowered source path), подключение
 source reduction functions к monoid `AxiomApp` side-condition certificate,
-TSan/ASan stress и byte-identical replay для semantic suites 23–24. CLI по-прежнему
-не имеет флага записи трассы; это остаётся D-48. Это не заявка на полную conformance
+TSan/ASan stress и byte-identical replay для semantic suites 23–24. CLI имеет
+implementation-local `run --trace <path>` для записи фактических VM-событий; покрытие
+остальных events и semantic replay остаётся D-48. Это не заявка на полную conformance
 §16.
 
 ## D-55 — multi-value tuple-return ABI — **исправлено для host scalar/C-struct/array result fields**
@@ -1495,7 +1529,7 @@ fields не имеют здесь portable C11 spelling и отклоняютс�
 
 Регрессии: `tests/par.rs` — 20 tests, включая scalar pair и C caller для
 `(P, u64)` со значениями `20 21 22`; shared-library array probe возвращает
-`abc 7`. `tests/variants.rs` — 13 tests, включая native aggregate return и
+`abc 7`. `tests/variants.rs` — 15 tests, включая native aggregate return и
 `Result` entry. Старый invalid `ret ptr %scalar` больше не эмитится. Arithmetic
 на `own u64` по-прежнему даёт отдельный `E2001/TYPE_MISMATCH`; он не используется
 как доказательство ABI или disjoint footprint conformance. Single-array export и
@@ -1542,13 +1576,13 @@ operational overflow вместо молчаливого отбрасывани�
   завершаются `llvm.trap`; expected native trap outcome — signal/exit 132, а не
   успешный result. Discharged checked operations lower to a plain operation.
 - Регрессии проверяют Core display/hash, pipeline classification, VM и LLVM
-  helpers, отрицательные controls и guarded proved cases. Текущий полный
-  workspace gate — **781 passed, 0 failed, 53 harness**; fmt, clippy и
-  `scripts/native-check.sh` также проходят.
+  helpers, отрицательные controls и guarded proved cases. Полный workspace gate
+  для исторического коммита `3438000` — **833 passed, 0 failed, 55 harness**;
+  fmt, clippy и `scripts/native-check.sh` также проходили в том снимке.
 
 Это не полная operational conformance: `DivZero`, `Shift`, `Cast`, `Index` и
-`Alloc` ещё не прошли отдельную audit coverage. D-51 также остаётся открытым
-для silent `ffma` addend loss и fictitious operands `ffloor`/`fceil`/`ftrunc`.
+`Alloc` ещё не прошли отдельную audit coverage. D-51 закрыт только для host
+Core/LIR/VM/LLVM; это не расширяет claim на общую conformance.
 
 ## D-59 — native entry result ABI — **Result support добавлено; full entry/corpus conformance открыто**
 
@@ -1581,6 +1615,10 @@ parenthesized implications, соединённые `&&`, внутри одног
 `requires`/`ensures`, loop invariant и `fold`-step lowering не заменяют контракты
 на `Bool(true)` и не удаляют obligations.
 
+Runtime `Quantified`/`Implies` больше не lowerятся в unit-typed `Bool(true)`:
+unsupported runtime proof expression теперь отклоняется как `E2002/UNPROVABLE` (регрессия
+`unsupported_runtime_proof_expressions_fail_closed`).
+
 Это не blanket support для произвольных quantified contract: finite instantiation,
 congruence между независимыми fresh index и unsupported existential/effectful
 формы остаются границами proof search. Historical note в `REVIEW-FINDINGS.md` о
@@ -1599,19 +1637,26 @@ D-19/D-21b проверки сохранены в `corpus/min/`. §14.10a ост
 регрессионные сьюты. Ранние измерения старого matrix выше и в `REVIEW.md` —
 исторические snapshots.
 
-## D-62 — residual angle-bracket forms in normative FFI examples — **открытый specification audit**
+## D-62 — residual angle-bracket forms in normative examples — **current examples normalized**
 
-Историческая corpus E-03 note о `Result<Option[...]>` в §14.8 не совпадает с
-текущим §14.8-блоком, который уже использует `Result[...]`. Однако текущие
-нормативные FFI-примеры всё ещё содержат angle-bracket формы вроде
-`Option<&CStr>`, `Option<SqliteDb>` и `Option<SqliteStmt>` в §7.2 и §14.10.
-Старый §14.10 fixture удалён вместе с corpus matrix (D-61).
+Точный audit текущего `docs/LATTICE_v3.0.6_SPEC.md` не подтвердил прежнее
+утверждение о `Option<&CStr>`/`Option<SqliteDb>`/`Option<SqliteStmt>` в §7.2 и
+§14.10: эти FFI-блоки уже используют square-bracket forms (`Option[...]`,
+`Result[...]`). Parser-регрессия `angle_bracket_generic_ffi_form_is_rejected`
+фиксирует, что старая angle-bracket FFI форма отклоняется, а существующий
+`sqlite_bind_14_10` продолжает проверять square-bracket пример.
 
-Appendix E's E-03/R-19 — отдельная erratum про CLI-inventory/`run --json`; её
-нельзя использовать как доказательство, что исторический bracket issue и все
-оставшиеся FFI spellings были аудированы. Этот pass фиксирует оставшиеся формы
-без изменения normative specification и без утверждений о том, принимает ли parser
-каждую из них. Целевой grammar/spec audit ещё требуется.
+В текущем тексте также были найдены три non-FFI формы в двух местах: две
+async channel signatures в §4.6.4 (`Future<…, ...>`) и
+`Option<(own T, ticket)>` в §4.6.6.
+Они нормализованы до `Future[Result[...]]`/`Future[Option[T]]` и
+`Option[(own T, ticket)]`, в согласии с declared `Future[Out]` arity (§4.6.3).
+Historical Appendix G G-34 сохранён как запись об erratum, а не как current
+syntax. Остальные uppercase `<...>` совпадения — lifetimes, CLI placeholders или
+этот historical table; это не residual generic type forms.
+
+Это specification/parser audit, а не assertion о полной поддержке generic
+instantiations или всех §14-программ.
 
 ## D-63 — generic enum payloads, §11.1 `VariantGet`, and native SSA regressions — **closed instances и fail-closed unresolved layouts сделаны**
 

@@ -182,6 +182,8 @@ pub enum LirInstr {
         addend: LirValue,
         ty: LirTy,
     },
+    /// A genuinely unary operation. In particular, `ffloor`/`fceil`/`ftrunc`
+    /// must not be represented as `Bin` with a fabricated `rhs`.
     Un {
         op: String,
         operand: LirValue,

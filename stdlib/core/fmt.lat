@@ -1,0 +1,19 @@
+//! `core::fmt` — formatting sinks and the derived Debug contract (§12.1).
+
+pub struct Formatter {
+    buffer: Ptr,
+    len: u64,
+    capacity: u64,
+}
+
+pub enum FmtErr { OutOfMemory, InvalidValue }
+
+pub trait Display {
+    fn fmt_display(&self, out: &mut Formatter) -> Result[(), FmtErr]
+        eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+pub trait Debug {
+    fn fmt_debug(&self, out: &mut Formatter) -> Result[(), FmtErr]
+        eff() cost(time <= 1, work <= 1, mem = 0);
+}

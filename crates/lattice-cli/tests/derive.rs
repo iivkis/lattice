@@ -122,16 +122,200 @@ fn float_field_rejects_eq_ord_and_hash_at_any_depth() {
 }
 
 #[test]
-fn closed_set_names_without_a_generator_are_not_silently_ignored() {
-    // `Debug` is in the closed set; its generator is not built yet, so it must
-    // be reported rather than dropped.
-    let (code, out) = check(
+fn closed_debug_generator_is_not_silently_ignored() {
+    // A derived impl is a real checked item, not a silently dropped name.  Use
+    // a concrete formatter so this also exercises the generated traversal.
+    assert_vm(
         "debug",
-        "#[derive(Debug)]\nstruct G {\n    x: i64,\n}\n\nfn main() -> i64 { 0 }\n",
+        "pub struct Formatter { text: &str }\n\
+         pub enum FmtErr { OutOfMemory, InvalidValue }\n\
+         #[derive(Debug)]\npub struct G { x: i64 }\n\n\
+         pub fn main() -> u64 {\n\
+           let g = G { x: 7 };\n\
+           let mut f = Formatter { text: \"\" };\n\
+           let r = g.fmt_debug(&mut f);\n\
+           match r { Ok(()) => f.text.len(), Err(_) => 0u64 }\n\
+         }\n",
+        "10",
     );
-    assert_ne!(code, 0);
-    assert!(out.contains("E2008/DERIVE_NOT_IMPLEMENTED"), "{out}");
-    assert!(!out.contains("E1002"), "{out}");
+}
+
+#[test]
+fn unknown_and_inert_field_options_are_rejected() {
+    for (name, attribute, expected) in [
+        ("unknown-ser-option", "#[ser(bogus)]", "SER_OPTION_UNKNOWN"),
+        ("unknown-dbg-option", "#[dbg(bogus)]", "SER_OPTION_UNKNOWN"),
+        ("inert-ser-option", "#[ser(skip)]", "DERIVE_NOT_IMPLEMENTED"),
+        (
+            "inert-dbg-option",
+            "#[dbg(redacted)]",
+            "DERIVE_NOT_IMPLEMENTED",
+        ),
+    ] {
+        let (code, out) = check(
+            name,
+            &format!(
+                "#[derive(Clone)]\npub struct S {{ {attribute} x: i64 }}\npub fn main() -> i64 {{ 0 }}\n"
+            ),
+        );
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains(expected), "{out}");
+        assert!(!out.contains("E1002"), "{out}");
+    }
+}
+
+#[test]
+fn transparent_arity_is_rejected_for_structs_and_variants() {
+    for (name, source) in [
+        (
+            "transparent-struct",
+            "#[derive(Serialize)]\npub struct S { #[ser(transparent)] x: i64, y: i64 }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "transparent-variant",
+            "#[derive(Serialize)]\npub enum E { #[ser(transparent)] A(i64, i64), B }\npub fn main() -> i64 { 0 }\n",
+        ),
+    ] {
+        let (code, out) = check(name, source);
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("TRANSPARENT_ARITY"), "{out}");
+        assert!(!out.contains("DERIVE_NOT_IMPLEMENTED"), "{out}");
+        assert!(!out.contains("E1002"), "{out}");
+    }
+
+    // A one-field transparent declaration is valid and must not be rejected
+    // merely because it is a struct (or a tuple variant).
+    for (name, source) in [
+        (
+            "transparent-valid-struct",
+            "#[derive(Serialize)]\npub struct S { #[ser(transparent)] x: i64 }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "transparent-valid-variant",
+            "#[derive(Serialize)]\npub enum E { #[ser(transparent)] A(i64), B }\npub fn main() -> i64 { 0 }\n",
+        ),
+    ] {
+        let (code, out) = check(name, source);
+        assert_eq!(code, 0, "{out}");
+        assert!(!out.contains("E2008"), "{out}");
+    }
+}
+
+#[test]
+fn misplaced_derive_and_inert_default_are_rejected() {
+    for (name, source, expected) in [
+        (
+            "field-derive",
+            "pub struct S { #[derive(Clone)] x: i64 }\npub fn main() -> i64 { 0 }\n",
+            "DERIVE_PLACEMENT",
+        ),
+        (
+            "variant-derive",
+            "pub enum E { #[derive(Clone)] A }\npub fn main() -> i64 { 0 }\n",
+            "DERIVE_PLACEMENT",
+        ),
+        (
+            "module-derive",
+            "#[derive(Clone)]\nmod inner { pub struct S { x: i64 } }\npub fn main() -> i64 { 0 }\n",
+            "DERIVE_PLACEMENT",
+        ),
+        (
+            "default-without-derive",
+            "pub enum E { #[default] A, B }\npub fn main() -> i64 { 0 }\n",
+            "DERIVE_PLACEMENT",
+        ),
+        (
+            "empty-derive",
+            "#[derive()]\npub struct S { x: i64 }\npub fn main() -> i64 { 0 }\n",
+            "DERIVE_UNKNOWN",
+        ),
+        (
+            "duplicate-default",
+            "#[derive(Default)]\npub enum E { #[default] #[default] A, B }\npub fn main() -> i64 { 0 }\n",
+            "DERIVE_DUPLICATE",
+        ),
+    ] {
+        let (code, out) = check(name, source);
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains(expected), "{out}");
+        assert!(!out.contains("E1002"), "{out}");
+    }
+}
+
+#[test]
+fn derive_family_attributes_on_parameters_and_extern_fns_are_rejected() {
+    for (name, source) in [
+        (
+            "parameter-ser",
+            "pub fn f(#[ser(skip)] x: i64) -> i64 { x }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "parameter-derive",
+            "pub fn f(#[derive(Clone)] x: i64) -> i64 { x }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "parameter-default",
+            "pub fn f(#[default] x: i64) -> i64 { x }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "trait-parameter-ser",
+            "pub trait T { fn f(#[ser(skip)] x: i64) -> i64; }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "extern-fn-derive",
+            "#[bind(lib = \"none\", header = \"none\", cap = \"sql\")]\nextern \"C\" { #[derive(Clone)] fn f(x: i64) -> i64; }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "trait-fn-derive",
+            "pub trait T { #[derive(Clone)] fn f() -> i64; }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "trait-type-ser",
+            "pub trait T { #[ser(skip)] type X; }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "impl-fn-derive",
+            "pub struct S { x: i64 }\nimpl S { #[derive(Clone)] fn f() -> i64 { 0 } }\npub fn main() -> i64 { 0 }\n",
+        ),
+        (
+            "impl-type-default",
+            "pub struct S { x: i64 }\nimpl S { #[default] type X = i64; }\npub fn main() -> i64 { 0 }\n",
+        ),
+    ] {
+        let (code, out) = check(name, source);
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("DERIVE_PLACEMENT"), "{out}");
+        assert!(!out.contains("E1002"), "{out}");
+    }
+}
+
+#[test]
+fn type_level_ser_options_have_their_own_schema_diagnostics() {
+    for (name, attribute, source, expected) in [
+        (
+            "rename-all",
+            "#[ser(rename_all = \"snake_case\")]",
+            "pub struct S { x: i64 }\npub fn main() -> i64 { 0 }\n",
+            "DERIVE_NOT_IMPLEMENTED",
+        ),
+        (
+            "rename-all-fields",
+            "#[ser(rename_all_fields = \"snake_case\")]",
+            "pub enum E { A { x: i64 } }\npub fn main() -> i64 { 0 }\n",
+            "DERIVE_NOT_IMPLEMENTED",
+        ),
+        (
+            "rename-all-invalid",
+            "#[ser(rename_all = \"bogus\")]",
+            "pub struct S { x: i64 }\npub fn main() -> i64 { 0 }\n",
+            "SER_OPTION_UNKNOWN",
+        ),
+    ] {
+        let (code, out) = check(name, &format!("{attribute}\n{source}"));
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains(expected), "{out}");
+        assert!(!out.contains("DERIVE_PLACEMENT"), "{out}");
+    }
 }
 
 #[test]

@@ -2,10 +2,12 @@
 
 ## Текущий incremental снимок — 2026-12-26 UTC
 
-Ветка: `arena/5f420625-lattice`; базовый коммит:
-`6e45f13919e459633527d9f04e1e41522f4c263e`. Измерения выполнены на рабочем
-дереве с generic enum payload, short-circuit fixes (D-63) и host ABI alignment
-(D-55/D-59). ABI design подтверждён пользователем: export multi-value uses
+Ветка: `arena/2a3deaad-lattice`; базовый коммит и текущий HEAD:
+`ceba61ad36742b38ce4465ef274972a6ad044b74` (merge PR #29). Текущий рабочий tree содержит
+незакоммиченный pass по D-34/D-35/D-60/D-62 и проверку D-51; свежие измерения ниже выполнены на
+этом tree, а не на merged CI. GitHub CI `fmt · test · audit` для PR #29 прошёл.
+ABI
+design подтверждён пользователем: export multi-value uses
 `void f(..., f_result *out)`; native `main -> Result` uses `Ok=0` и typed `Err`
 status conversion. No-legacy cleanup удалил старый `corpus/spec` matrix и его
 harness; текущие §14-блоки извлекаются из спецификации через
@@ -17,8 +19,9 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets --no-fail-fast` | **833 passed, 0 failed, 55 harness**; exit 0 |
-| `crates/lattice-cli/tests/variants.rs` | **15 passed** |
+| `cargo test --workspace --offline --all-targets` | **843 passed, 0 failed, 55 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **96 passed, 0 failed** |
+| `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
 | `lat test --suite all` | **33/33 dispatcher suites passed** |
@@ -28,6 +31,12 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `scripts/native-check.sh` | **ok**; `llvm-as` отсутствует (optional) |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
+
+Строки `normative_examples`, `par`, `lat test --suite all` и `cli-inventory`
+в таблице выше — наследованные результаты previous merged snapshot; в текущем
+pass они не перезапускались. Свежие текущие измерения — full workspace,
+targeted suites, fmt, Clippy, `audit-repo`, native-check и обе conformance
+матрицы (D-51).
 
 Generic VM/native probes: **16, 2, 3, 16**. Unresolved generic enum payload
 projections and constructors now return exit `1` for both `run` and LLVM-IR
@@ -151,10 +160,13 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
    неполными (D-39).
 4. `verify-bundle` проверяет доверие по ключу, но не выполняет полный шаг
    «caps ⊆ манифест» и TCB-verifier (D-38).
-5. `replay` не имеет CLI-флага записи трассы; не все VM-события покрыты (D-48).
+5. `replay` остаётся частичным: implementation-local `run --trace` пишет
+   фактические VM-события, но не все события покрыты, а byte-identical semantic
+   replay для suites 23–24 не завершён (D-48/D-54).
 6. `conformance` green на host не закрывает aarch64/bf16, source tensor
    lowering и моноидные `AxiomApp` certificate для source reduction functions
-   (D-49/D-51).
+   (D-49). D-51 закрыт для host Core/LIR/VM/LLVM, но не для cross-target или
+   полной §16 conformance.
 7. `lsp` частичен: framing, initialize, full-sync и diagnostics есть;
    hover/completion и остальные LSP-возможности не анонсируются.
 8. `build --target lbc` не эмитится; `run --fp-mode`,
@@ -163,9 +175,11 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
    workspace, но ещё не заявляет обязательный уровень conformance L1/L2/L3.
 9. Языковые разделы v3.0.6 не сверены полностью: bounded quantified/implication
    contract support (D-60; normative §14.2 имеет positive/negative regression),
-   residual angle-bracket FFI forms (D-62),
-   `scope`, `for-in`, §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются
-   открытыми. `TRAP_OP` реализован для undischarged checked
+   полные derive generators (D-34) и `format!`/`print!` lowering (D-35) остаются
+   ограничениями. D-62 current bracket audit закрыт для текущих examples;
+   parser rejects the old angle-bracket FFI form. `scope`, `for-in`,
+   §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются открытыми.
+   `TRAP_OP` реализован для undischarged checked
    `Add`/`Sub`/`Mul`/`Neg`; `DivZero`, `Shift`, `Cast`, `Index` и `Alloc`
    остаются вне операционной audit coverage (D-58).
 10. Native `main -> Result` и export multi-value C ABI реализованы для host

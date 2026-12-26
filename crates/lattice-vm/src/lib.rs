@@ -9,6 +9,7 @@
 
 pub mod conformance;
 pub mod container;
+pub mod derive;
 pub mod ed25519;
 pub mod machine;
 pub mod value;

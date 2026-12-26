@@ -362,7 +362,7 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 "i128" => LirTy::int(128, true),
                 "f32" => LirTy::Float { bits: 32 },
                 "f64" => LirTy::Float { bits: 64 },
-                "CStr" | "Str" | "Ptr" => LirTy::Ptr {
+                "CStr" | "Str" | "str" | "String" | "Vec" | "DynVec" | "Ptr" => LirTy::Ptr {
                     to: Box::new(LirTy::int(8, false)),
                     mutable: false,
                 },
@@ -2552,11 +2552,13 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                     | LirInstr::Zeroize(value) => {
                         check_lir_value(defined, &f.name, r.id, *value, &site)?;
                     }
-                    LirInstr::Bin { lhs, rhs, .. } | LirInstr::Tern { lhs, rhs, .. } => {
+                    LirInstr::Bin { lhs, rhs, .. } => {
                         check_lir_values(defined, &f.name, r.id, [*lhs, *rhs], &site)?;
-                        if let LirInstr::Tern { addend, .. } = ins {
-                            check_lir_value(defined, &f.name, r.id, *addend, &site)?;
-                        }
+                    }
+                    LirInstr::Tern {
+                        lhs, rhs, addend, ..
+                    } => {
+                        check_lir_values(defined, &f.name, r.id, [*lhs, *rhs, *addend], &site)?;
                     }
                     LirInstr::Un { operand, .. } | LirInstr::Cast { value: operand, .. } => {
                         check_lir_value(defined, &f.name, r.id, *operand, &site)?;
@@ -3045,8 +3047,10 @@ mod tests {
                 instrs: vec![
                     instr(Some(3), Op::FFma(FloatTy::F64), vec![0, 1, 2], vec![]),
                     instr(Some(4), Op::FFloor(FloatTy::F64), vec![3], vec![]),
+                    instr(Some(5), Op::FCeil(FloatTy::F64), vec![3], vec![]),
+                    instr(Some(6), Op::FTrunc(FloatTy::F64), vec![3], vec![]),
                 ],
-                term: Terminator::Ret(vec![4]),
+                term: Terminator::Ret(vec![6]),
             }],
             kind: FnKind::Sync,
             eff: vec![],
@@ -3060,10 +3064,38 @@ mod tests {
             } => assert_eq!((*lhs, *rhs, *addend), (0, 1, 2)),
             other => panic!("ffma lost an operand: {other:?}"),
         }
-        match &lir.regions[0].instrs[1] {
-            LirInstr::Un { operand, .. } => assert_eq!(*operand, 3),
-            other => panic!("ffloor must be unary: {other:?}"),
+        for (index, expected) in ["ffloor", "fceil", "ftrunc"].into_iter().enumerate() {
+            match &lir.regions[0].instrs[index + 1] {
+                LirInstr::Un { op, operand, .. } => {
+                    assert_eq!(op, expected);
+                    assert_eq!(*operand, 3);
+                }
+                other => panic!("{expected} must be unary: {other:?}"),
+            }
         }
+        validate_program(&LirProgram {
+            functions: vec![lir.clone()],
+            exports: Default::default(),
+        })
+        .expect("all fma and unary rounding operands are defined");
+
+        let mut invalid = lir;
+        invalid.regions[0].instrs[0] = LirInstr::Tern {
+            op: "ffma".into(),
+            lhs: 0,
+            rhs: 1,
+            addend: 999,
+            ty: LirTy::Float { bits: 64 },
+        };
+        let error = validate_program(&LirProgram {
+            functions: vec![invalid],
+            exports: Default::default(),
+        })
+        .expect_err("an undefined fma addend must be rejected");
+        assert!(
+            error.message.contains("undefined LIR value %999"),
+            "{error:?}"
+        );
     }
 
     #[test]

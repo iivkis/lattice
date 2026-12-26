@@ -39,6 +39,12 @@ pub enum Value {
     Ptr(u32),
     /// An aggregate.
     Agg(Vec<Value>),
+    /// An owned or borrowed UTF-8 string. Keeping the bytes in the value is
+    /// necessary for formatting and serialization; a length-only aggregate
+    /// cannot implement those operations without inventing contents.
+    Str(String),
+    /// An owned or borrowed byte sequence.
+    Bytes(Vec<u8>),
     /// A symbol (variant tag); compared by content.
     Sym(String),
     /// An uninitialised slot (only ever observed by a check, never executed past).

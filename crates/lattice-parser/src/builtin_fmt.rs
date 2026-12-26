@@ -15,7 +15,7 @@
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::span::Span;
 use lattice_ast::surface::TokenTree;
-use lattice_ast::tok::{Punct, TokenKind};
+use lattice_ast::tok::{Punct, Token, TokenKind};
 
 /// The five builtin invocation forms of §3.4.
 pub const BUILTIN_FORMS: &[&str] = &["format", "print", "println", "eprint", "eprintln"];
@@ -74,14 +74,34 @@ pub fn placeholder_count(fmt: &str) -> Result<usize, String> {
 /// allowed; an empty argument between commas is not.
 fn split_args(rest: &[TokenTree]) -> Result<Vec<Vec<TokenTree>>, Span> {
     let mut args: Vec<Vec<TokenTree>> = vec![Vec::new()];
-    for tt in rest {
+    for (index, tt) in rest.iter().enumerate() {
         let is_comma = matches!(
             tt,
             TokenTree::Leaf(t) if matches!(t.kind, TokenKind::P(Punct::Comma))
         );
         if is_comma {
+            let previous_was_comma = index > 0
+                && matches!(
+                    &rest[index - 1],
+                    TokenTree::Leaf(Token {
+                        kind: TokenKind::P(Punct::Comma),
+                        ..
+                    })
+                );
+            if index == 0 || previous_was_comma {
+                return Err(tt.span());
+            }
             args.push(Vec::new());
         } else {
+            if matches!(
+                tt,
+                TokenTree::Leaf(Token {
+                    kind: TokenKind::P(Punct::Semi),
+                    ..
+                })
+            ) {
+                return Err(tt.span());
+            }
             args.last_mut().unwrap().push(tt.clone());
         }
     }
@@ -99,6 +119,18 @@ fn split_args(rest: &[TokenTree]) -> Result<Vec<Vec<TokenTree>>, Span> {
 /// Validate one builtin call. `name` is the form, `tokens` its delimited
 /// contents, `span` the call site.
 pub fn check_call(name: &str, tokens: &[TokenTree], span: Span) -> Vec<Diagnostic> {
+    check_call_with_context(name, tokens, span, false, false)
+}
+
+/// Context-aware variant used by the parser. Format arguments are parsed with
+/// the same contract and struct-literal context as the surrounding expression.
+pub fn check_call_with_context(
+    name: &str,
+    tokens: &[TokenTree],
+    span: Span,
+    in_contract: bool,
+    no_struct_lit: bool,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let newline_form = matches!(name, "println" | "eprintln");
     if tokens.is_empty() {
@@ -184,10 +216,11 @@ pub fn check_call(name: &str, tokens: &[TokenTree], span: Span) -> Vec<Diagnosti
                 }
             }
             _ => {
+                let sp = rest.first().map_or(lit_span, |t| t.span());
                 out.push(
                     Diagnostic::new(
                         ErrorCode::Parse,
-                        lit_span,
+                        sp,
                         format!("expected `,` after the format string in `{name}!` (SPEC §3.4)"),
                     )
                     .with_subcode("FMT_SPEC"),
@@ -196,6 +229,22 @@ pub fn check_call(name: &str, tokens: &[TokenTree], span: Span) -> Vec<Diagnosti
             }
         }
     };
+    if let Some(sp) = args
+        .iter()
+        .find_map(|arg| crate::parser::validate_expr_tokens(arg, in_contract, no_struct_lit))
+    {
+        out.push(
+            Diagnostic::new(
+                ErrorCode::Parse,
+                sp,
+                format!(
+                    "invalid expression or missing `,` between arguments in `{name}!` (SPEC §3.4)"
+                ),
+            )
+            .with_subcode("FMT_SPEC"),
+        );
+        return out;
+    }
     if args.len() != placeholders {
         out.push(
             Diagnostic::new(

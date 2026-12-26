@@ -23,19 +23,22 @@
 
 ## Текущее состояние
 
-Актуальные числа и список оставшегося — в `STATUS.md` и в `DEVIATIONS.md`,
-D-33 и далее (снимок 2026-12-25 на коммите `3438000`). Кратко: CLI — 3 команды
-полностью, 13 частично, 0 отсутствуют; статический аудит видит 47 из 58 кодов
-и исключает `lattice-cli`; полный workspace-прогон — **781 тест в 53 целях**,
-а dispatcher `lat test --suite all` сообщает 33/33 semantic suites, но это не
-полное Required evidence §16. Checked arithmetic trap path для `Add`/`Sub`/`Mul`/
-`Neg` завершён (D-58), но остальные operational obligations ещё не аудированы.
-Следующие шаги по приоритету: оставшиеся подкоманды `lat mod` (§1.3), TCB для
-`verify-bundle`, запись и остальные события `replay`, quantified/implication
-contracts (D-60) и native entry result ABI (D-59), residual angle-bracket FFI
-forms (D-62), cross-target/source-level conformance, полноценный `lsp`, затем
-сверка языковых разделов §3–§14. Старые compatibility fixtures не восстанавливаются:
-правило no-legacy из `AGENTS.md` обязательно.
+Актуальные числа и список оставшегося — в `STATUS.md` и `DEVIATIONS.md`, D-33
+и далее. База merged snapshot — PR #29, коммит `ceba61a` (2026-12-26); текущий
+working tree содержит uncommitted pass по D-34/D-35/D-60/D-62 и проверку D-51. Кратко: CLI — 3
+команды полностью, 13 частично, 0 отсутствуют; статический audit видит 47 из 58
+кодов и исключает `lattice-cli`; свежий полный workspace-прогон — **843 теста в
+55 целях**, а dispatcher `lat test --suite all` сообщает 33/33 semantic suites
+(previous merged snapshot), но это не полное Required evidence §16. Checked arithmetic
+trap path для `Add`/`Sub`/`Mul`/`Neg` завершён (D-58), но остальные operational
+obligations ещё не аудированы. D-51 закрыт для host Core/LIR/VM/LLVM; следующие
+шаги по приоритету: полное Required evidence §16 (D-02), TCB/bundle и package
+semantics (D-38/D-39), replay/executor coverage (D-48/D-52/D-54), full
+conformance and ABI (D-49/D-58/D-59/D-13), затем language/spec and tooling
+gaps: полные derive generators (D-34), `format!`/`print!` lowering (D-35) и
+произвольные quantified/implication contracts (D-60). D-62 current bracket
+spec/parser audit закрыт; D-03/D-04/D-08/D-37 остаются. Старые compatibility
+fixtures не восстанавливаются: правило no-legacy из `AGENTS.md` обязательно.
 
 ## Принципы
 

@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod core;
+pub mod derive;
 pub mod diag;
 pub mod hash;
 pub mod manifest;

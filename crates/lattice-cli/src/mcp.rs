@@ -118,7 +118,11 @@ pub fn mask_json(source: &str) -> Result<Json, String> {
 /// `--stats <file>`: the program statistics object of §13.
 pub fn stats_json(path: &str) -> Result<Json, String> {
     let a = analyze(path)?;
-    Ok(Stats::of_program(&a.core).to_json())
+    let stats = match &a.expansion {
+        Some(expansion) => Stats::of_analysis(&a.core, expansion),
+        None => Stats::of_program(&a.core),
+    };
+    Ok(stats.to_json())
 }
 
 fn analyze(path: &str) -> Result<pipeline::Analyzed, String> {

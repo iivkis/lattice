@@ -251,6 +251,9 @@ impl RuntimeHook for RecordingRuntime {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunOutcome {
     pub rets: Vec<Value>,
+    /// Final values of mutable pointer parameters, indexed by parameter slot.
+    /// The caller uses these to thread `&mut` aggregates through a call.
+    pub updates: Vec<(usize, Value)>,
     pub steps: u64,
     pub zeroized: usize,
     /// True when the function suspended instead of returning (async `$poll`).
@@ -268,6 +271,37 @@ pub struct Machine<'p> {
     caps: Vec<String>,
     /// The trace sink (§12.6): capability checks are recorded when present.
     trace: Option<Arc<Recorder>>,
+}
+
+impl crate::derive::DerivedHost for Machine<'_> {
+    fn arena(&self) -> &Arena {
+        &self.arena
+    }
+
+    fn call_default(&mut self, type_name: &str) -> Result<Value, Trap> {
+        let program = self.program;
+        let short = format!("{type_name}::default");
+        let function = program
+            .by_name(&short)
+            .or_else(|| {
+                program.functions.iter().find(|function| {
+                    let base = function.name.split('@').next().unwrap_or(&function.name);
+                    base == short || base.ends_with(&format!("::{short}"))
+                })
+            })
+            .ok_or_else(|| Trap::NoSuchFunction(short.clone()))?;
+        let outcome = self.call(function, Vec::new())?;
+        if outcome.pending.is_some() {
+            return Err(Trap::Unsupported(format!(
+                "default for `{type_name}` suspended"
+            )));
+        }
+        Ok(match outcome.rets.len() {
+            0 => Value::Unit,
+            1 => outcome.rets.into_iter().next().unwrap_or(Value::Unit),
+            _ => Value::Agg(outcome.rets),
+        })
+    }
 }
 
 const MAX_DEPTH: usize = 256;
@@ -404,16 +438,26 @@ impl<'p> Machine<'p> {
                     for v in vs {
                         rets.push(self.value(&env, *v)?);
                     }
+                    let mut updates = Vec::new();
+                    for (index, (param, _)) in f.params.iter().enumerate() {
+                        updates.push((index, self.value(&env, *param)?));
+                    }
                     break Ok(RunOutcome {
                         rets,
+                        updates,
                         steps: self.steps,
                         zeroized,
                         pending: None,
                     });
                 }
                 LirTerm::PollPending(state) => {
+                    let mut updates = Vec::new();
+                    for (index, (param, _)) in f.params.iter().enumerate() {
+                        updates.push((index, self.value(&env, *param)?));
+                    }
                     break Ok(RunOutcome {
                         rets: Vec::new(),
+                        updates,
                         steps: self.steps,
                         zeroized,
                         pending: Some(*state),
@@ -458,6 +502,23 @@ impl<'p> Machine<'p> {
         };
         self.depth -= 1;
         outcome
+    }
+
+    /// Release a runtime value without confusing host-owned strings/bytes
+    /// with arena pointers.  Aggregates are cleaned recursively so derived
+    /// decode error paths can release every occupied linear field exactly once.
+    fn free_value(&mut self, value: Value) -> Result<(), Trap> {
+        match value {
+            Value::Ptr(pointer) => self.arena.free(pointer),
+            Value::Str(_) | Value::Bytes(_) => Ok(()),
+            Value::Agg(values) => {
+                for value in values {
+                    self.free_value(value)?;
+                }
+                Ok(())
+            }
+            _ => Err(Trap::Unsupported("free of a non-pointer".into())),
+        }
     }
 
     fn value(&self, env: &BTreeMap<LirValue, Value>, v: LirValue) -> Result<Value, Trap> {
@@ -509,23 +570,41 @@ impl<'p> Machine<'p> {
                 Some(Value::Ptr(self.arena.alloc(size.saturating_mul(n).max(1))?))
             }
             LirInstr::Free(v) => {
-                let p = self.value(env, *v)?;
-                match p {
-                    Value::Ptr(p) => self.arena.free(p)?,
-                    _ => return Err(Trap::Unsupported("free of a non-pointer".into())),
-                }
+                let value = self.value(env, *v)?;
+                self.free_value(value)?;
                 None
             }
             LirInstr::Load { ptr, index, ty } => {
                 let p = self.value(env, *ptr)?;
                 let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
-                let Value::Ptr(p) = p else {
-                    return Err(Trap::Unsupported("load through a non-pointer".into()));
-                };
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
-                let bytes = self.arena.read(p, off, size)?;
-                Some(read_scalar(bytes, ty)?)
+                match p {
+                    Value::Ptr(p) => {
+                        let bytes = self.arena.read(p, off, size)?;
+                        Some(read_scalar(bytes, ty)?)
+                    }
+                    Value::Bytes(bytes) => {
+                        let end = off.checked_add(size).ok_or(Trap::OutOfBounds {
+                            offset: off,
+                            len: bytes.len(),
+                        })?;
+                        let bytes = bytes.get(off..end).ok_or(Trap::OutOfBounds {
+                            offset: off,
+                            len: bytes.len(),
+                        })?;
+                        Some(read_scalar(bytes, ty)?)
+                    }
+                    Value::Agg(values) => values
+                        .get(i)
+                        .cloned()
+                        .map(Some)
+                        .ok_or(Trap::OutOfBounds {
+                            offset: i,
+                            len: values.len(),
+                        })?,
+                    _ => return Err(Trap::Unsupported("load through a non-pointer".into())),
+                }
             }
             LirInstr::Store {
                 ptr,
@@ -549,6 +628,9 @@ impl<'p> Machine<'p> {
                 let p = self.value(env, *v)?;
                 match p {
                     Value::Ptr(p) => Some(Value::Int(self.arena.len_at(p)? as i128)),
+                    Value::Str(s) => Some(Value::Int(s.len() as i128)),
+                    Value::Bytes(b) => Some(Value::Int(b.len() as i128)),
+                    Value::Agg(values) => Some(Value::Int(values.len() as i128)),
                     _ => Some(Value::Int(0)),
                 }
             }
@@ -605,6 +687,22 @@ impl<'p> Machine<'p> {
                         *slot = v;
                         Some(Value::Agg(values))
                     }
+                    Value::Bytes(mut bytes) => {
+                        let size = ty.size().unwrap_or(1) as usize;
+                        let offset = i.saturating_mul(size);
+                        let encoded = write_scalar(&v, ty, size)?;
+                        let end = offset.checked_add(size).ok_or(Trap::OutOfBounds {
+                            offset,
+                            len: bytes.len(),
+                        })?;
+                        let len = bytes.len();
+                        let slot = bytes.get_mut(offset..end).ok_or(Trap::OutOfBounds {
+                            offset,
+                            len,
+                        })?;
+                        slot.copy_from_slice(&encoded);
+                        Some(Value::Bytes(bytes))
+                    }
                     _ => return Err(Trap::Unsupported("update of a non-aggregate".into())),
                 }
             }
@@ -635,12 +733,36 @@ impl<'p> Machine<'p> {
                 for (a, _) in args {
                     vals.push(self.value(env, *a)?);
                 }
+                if target.starts_with("__lat_derive_") {
+                    let derived = crate::derive::execute(target, &vals, self)?;
+                    if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                        eprintln!("derived {target} returned {value:?}", value = derived.value);
+                    }
+                    for (index, value) in derived.updates {
+                        let Some((operand, _)) = args.get(index) else {
+                            return Err(Trap::Runtime("derived update operand is out of range".into()));
+                        };
+                        env.insert(*operand, value);
+                    }
+                    return Ok(Some(derived.value));
+                }
                 let program = self.program;
                 let Some(callee) = program.by_name(target) else {
                     return Err(Trap::NoSuchFunction(target.clone()));
                 };
                 let out = self.call(callee, vals)?;
+                for (index, value) in &out.updates {
+                    let Some((operand, ty)) = args.get(*index) else {
+                        continue;
+                    };
+                    if matches!(ty, LirTy::Ptr { mutable: true, .. }) {
+                        env.insert(*operand, value.clone());
+                    }
+                }
                 let return_count = out.rets.len();
+                if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                    eprintln!("call {target} returned {:?}", out.rets);
+                }
                 let value = match return_count {
                     0 => Value::Unit,
                     1 => out.rets.first().cloned().unwrap_or(Value::Unit),
@@ -748,8 +870,8 @@ fn lit_value(lit: &LitVal) -> Value {
         LitVal::Float(f) => Value::float(*f),
         LitVal::Bool(b) => Value::Bool(*b),
         LitVal::Sym(s) => Value::Sym(s.clone()),
-        LitVal::Str(s) | LitVal::Hash(s) => Value::Agg(vec![Value::Int(s.len() as i128)]),
-        LitVal::Bytes(b) => Value::Agg(vec![Value::Int(b.len() as i128)]),
+        LitVal::Str(s) | LitVal::Hash(s) => Value::Str(s.clone()),
+        LitVal::Bytes(b) => Value::Bytes(b.clone()),
         LitVal::Char(c) => Value::Int(*c as i128),
         LitVal::Unit => Value::Unit,
     }

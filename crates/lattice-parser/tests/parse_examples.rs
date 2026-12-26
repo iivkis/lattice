@@ -248,6 +248,29 @@ mod sql {
 }
 
 #[test]
+fn angle_bracket_generic_ffi_form_is_rejected() {
+    // D-62: the normative FFI spelling is `Option[...]`; the old angle
+    // form must not remain a second accepted syntax.
+    let out = parse_program(
+        0,
+        r#"
+#[bind(lib = "sqlite3", header = "none", cap = "sql")]
+extern "C" {
+  fn open(filename: &CStr, vfs: Option<&CStr>) -> c_int;
+}
+fn main() -> i64 { 0 }
+"#,
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.message.contains("found `<`")),
+        "angle-bracket generic was not rejected at `<`: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
 fn trait_service_14_8() {
     parse_ok(
         "users",

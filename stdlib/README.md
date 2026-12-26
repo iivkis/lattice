@@ -3,7 +3,7 @@
 The spec defines three layers with a strict dependency rule
 `core ← std ← stdx`.
 
-Current snapshot (2026-12-25, commit `3438000`): all seven existing `.lat`
+Current merged snapshot (2026-12-26, commit `ceba61a`, PR #29): all seven existing `.lat`
 files in `core/` and `std/` pass `lat check`; the `stdlib` integration tests and
 the full workspace run pass. The 20 `pow10` and 13 `factorial` valid table entries
 are runtime-checked. This is not a claim of complete §12.4/§16 conformance.
