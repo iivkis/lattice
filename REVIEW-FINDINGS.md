@@ -2,27 +2,32 @@
 
 Historical read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. Probe artifacts were under `/tmp`. This report is retained as pre-fix evidence, not as the current status. The current branch is `arena/be64848f-lattice`; see `STATUS.md` for freshly measured results. These were targeted negative findings, not a full-suite result.
 
-## Resolution pass (current branch, 2026-12-25 UTC)
+## Resolution pass (historical snapshot, 2026-12-25 UTC)
 
 The findings below are the original read-only evidence, retained for audit. The
-current implementation addresses all seven highest-priority items:
+resolution pass addresses all seven highest-priority items in that snapshot; it
+is not a substitute for the current measurements in [`STATUS.md`](STATUS.md):
 
-| Finding | Current resolution and regression coverage |
+| Finding | Resolution in that snapshot and regression coverage |
 |---|---|
 | Replay v2 structure and comparison | Both v2 and v3 use the same framing, declared-count and dense-sequence checks. Records and lengths are compared before the old-version `E8003` verdict; length mismatches are not deterministic successes. Covered by runtime and CLI replay tests, including the original v2 gap. |
-| Native entry ABI | `main(argc, argv)` converts and validates actual process arguments, calls the entry with them, and returns a defined integer/bool/unit result (bad arguments return 2). Unsupported signatures are diagnostics. `scripts/native-check.sh` executes `add(3,4) -> 7` and `20+22 -> 42`, and checks a missing argument returns 2. |
+| Native entry ABI | For supported signatures, `main(argc, argv)` converts and validates actual process arguments, calls the entry with them, and returns a defined integer/bool/unit result (bad arguments return 2). Unsupported signatures are diagnostics; native result support remains limited to void/bool/integer (D-59). `scripts/native-check.sh` executes `add(3,4) -> 7` and `20+22 -> 42`, and checks a missing argument returns 2. |
 | `c-lib` | `StaticLib` compiles an object and invokes `ar rcs`; `c-shared` remains a shared library. The native script checks `ar t` and links the archive from C. |
 | CLI arity | `run` and the VM require exactly the declared number of entry arguments; missing and extra arguments are usage errors. |
 | Numeric widths | CLI conversion checks signedness, width and range before conversion; f32 input is rounded to f32. Invalid values exit 2 rather than saturating or being truncated. |
 | Suite selection | `--suite` accepts only `all` or an integer in `1..=33`; invalid values exit 2 before tests run. Source mode selects `#[test(suite = N)]`; the source-less dispatcher runs the repository's 33 groups, but this is not a claim of complete semantic §16 evidence. |
 | f32 memory and LLVM fallbacks | f32 stores use four-byte f32 representations and the original memory probe returns `0x3f800000`. Unsupported LLVM operations/casts return `E5006/UNSUPPORTED_OP` instead of substituting equality, comments, or `bitcast`. |
 
-Current validation after the cleanup: `cargo test --workspace --offline --all-targets --no-fail-fast`
-exits 0 with **731 passed / 0 failed / 52 harness**; `cargo clippy --workspace
---all-targets --offline -- -D warnings`, `cargo fmt --all -- --check` and
-`git diff --check` exit 0; and `LAT=target/debug/lat scripts/native-check.sh`
-exits 0 with the native ABI and archive checks above. These are targeted
-validation results, not a full specification or acceptance-suite proof.
+Historical validation after that cleanup (not the current snapshot):
+`cargo test --workspace --offline --all-targets --no-fail-fast` exited 0 with
+**731 passed / 0 failed / 52 harness**;
+`cargo clippy --workspace --all-targets --offline -- -D warnings`,
+`cargo fmt --all -- --check` and `git diff --check`
+exited 0; and `LAT=target/debug/lat scripts/native-check.sh` exited 0 with the
+native ABI and archive checks above. These were targeted validation results, not
+a full specification or acceptance-suite proof. For the current `3438000`
+snapshot, the full workspace run is **781 passed / 0 failed / 53 harness**; see
+[`STATUS.md`](STATUS.md) for the current measurements and later trap work.
 
 ## Original highest-priority findings (pre-fix evidence)
 
@@ -41,7 +46,13 @@ validation results, not a full specification or acceptance-suite proof.
 - The original `lat view scripts/smoke.lat --core` probe printed human signatures instead of Core. This is fixed: current `--core` prints the lowered Core view, and `--skel`/`--lir` remain distinct. The original finding is retained only as evidence of the pre-fix behaviour.
 - Empty zero-argument replay probes validate only the event stream. Current `replay` also supports typed `--arg` values shared with `run`; parameterized entries are not silently filled with unit values.
 - `lat mod replace|dropreplace|release-check` remain unavailable (exit 3). Local path requirements and root `[replace]` are now partially implemented; the original blanket rejection is historical. See `docs/cli-inventory.md` and `DEVIATIONS.md` D-39.
-- Quantified/implication lowering reaches `Bool(true)`; `format!`/`print!` validation exists but expansion is not implemented; derives are limited. See `DEVIATIONS.md` D-34/D-35 and `crates/lattice-expand/src/{lower.rs,derive.rs}`; derive generators explicitly reject unimplemented names at `crates/lattice-expand/src/derive.rs:9-13,184-195`.
+- Historical pre-fix note: quantified/implication lowering reached `Bool(true)`.
+  The current legacy 14.2 fixture instead rejects its quantified contracts with
+  `E2002/UNPROVABLE` (D-60); the old `Bool(true)` observation is not the current
+  verdict. `format!`/`print!` validation exists but expansion is not implemented;
+  derives are limited. See `DEVIATIONS.md` D-34/D-35/D-60 and
+  `crates/lattice-expand/src/{lower.rs,derive.rs}`; derive generators explicitly
+  reject unimplemented names at `crates/lattice-expand/src/derive.rs:9-13,184-195`.
 - Erasure validation still skips poll functions (`crates/lattice-lir/src/erase.rs:1656-1660`) and does not check every operand. The previously reported LLVM unsupported-operation substitutions and deterministic `LengthMismatch` classification are fixed; other erasure boundaries remain outside this pass.
 - `f16`/`bf16` source probes are rejected during type checking (`E2001/TYPE_MISMATCH`) and did not exercise LIR or either runtime backend.
 - Executor probe `/tmp/lattice-exec-review`: `spawns=1 jobs_run=1 steps=0 child_result=None`, exit 0, confirming closure jobs lose `Cx`. A bounded probe with an always-`Pending` job timed out with exit 124; it was not rerun. Do not treat either as successful async validation.

@@ -1,7 +1,12 @@
 # `stdlib/` — the LATTICE library layers (SPEC §12)
 
 The spec defines three layers with a strict dependency rule
-`core ← std ← stdx`:
+`core ← std ← stdx`.
+
+Current snapshot (2026-12-25, commit `3438000`): all seven existing `.lat`
+files in `core/` and `std/` pass `lat check`; the `stdlib` integration tests and
+the full workspace run pass. The 20 `pow10` and 13 `factorial` valid table entries
+are runtime-checked. This is not a claim of complete §12.4/§16 conformance.
 
 | Layer | Path | State in this repository |
 |---|---|---|
@@ -30,11 +35,12 @@ that stops checking cannot be merged.
 | `std/sort.lat` | `swap_at`, `argmin`, `selection_sort` — two nested counting `fold`s, the inner one carrying the `m < n` fact that keeps `a[k]` in bounds |
 | `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table) |
 
-Every loop in this layer is verified: the invariant is proved at entry and
-proved inductive at each `next`, and the measure is proved non-negative at entry
-and proved decreasing (strictly for `LINEAR`, by half for `HALF`). A loop whose
-measure cannot be shown to decrease is rejected (`E4002`), so none of these
-files can be "fixed" by relaxing the obligation.
+Every loop that remains in this layer is verified: the invariant is proved at
+entry and proved inductive at each `next`, and the measure is proved non-negative
+at entry and proved decreasing (strictly for `LINEAR`, by half for `HALF`). A loop
+whose measure cannot be shown to decrease is rejected (`E4002`), so none of these
+files can be "fixed" by relaxing the obligation. The bounded tables below are
+match implementations, not loops.
 
 ### Bounded numeric tables
 

@@ -69,7 +69,8 @@ is a claim that every §14 fixture builds.
   call that consumes the closure twice is caught by ownership, not by a kind
   mismatch.
 - Recovery-on-error `Result` is covered by `tests/ownership_types.rs` with a
-  declared helper. The verbatim §14.5 fixture now stops earlier on D-26's
-  undeclared `http::parse_id_and_bearer`, not on D-20 ownership.
+  declared helper. The legacy §14.5 fixture (not a verbatim copy of the current
+  spec; D-61) now stops earlier on D-26's undeclared
+  `http::parse_id_and_bearer`, not on D-20 ownership.
 - The `build` half of row 1 is now checked by a native shared-library build of
   `swap.lat`; other §14 fixtures keep their own, separately measured status.

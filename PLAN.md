@@ -24,13 +24,17 @@
 ## Текущее состояние
 
 Актуальные числа и список оставшегося — в `STATUS.md` и в `DEVIATIONS.md`,
-D-33 и далее. Кратко: CLI — 3 команды полностью, 13 частично, 0 отсутствуют;
-статический аудит видит 46 из 58 кодов и исключает `lattice-cli`; полный
-workspace-прогон — 731 тест, а dispatcher `lat test --suite all` сообщает 33/33,
-но это не полное Required evidence §16. Следующие шаги по приоритету: оставшиеся
-подкоманды `lat mod` (§1.3), TCB для `verify-bundle`, запись и остальные события
-`replay`, cross-target/source-level conformance, полноценный `lsp`, затем сверка
-языковых разделов §3–§14.
+D-33 и далее (снимок 2026-12-25 на коммите `3438000`). Кратко: CLI — 3 команды
+полностью, 13 частично, 0 отсутствуют; статический аудит видит 47 из 58 кодов
+и исключает `lattice-cli`; полный workspace-прогон — **781 тест в 53 целях**,
+а dispatcher `lat test --suite all` сообщает 33/33 semantic suites, но это не
+полное Required evidence §16. Checked arithmetic trap path для `Add`/`Sub`/`Mul`/
+`Neg` завершён (D-58), но остальные operational obligations ещё не аудированы.
+Следующие шаги по приоритету: оставшиеся подкоманды `lat mod` (§1.3), TCB для
+`verify-bundle`, запись и остальные события `replay`, quantified/implication
+contracts (D-60) и native entry result ABI (D-59), явная сверка legacy corpus
+fixtures с текущим normative §14 (D-61/D-62), cross-target/source-level
+conformance, полноценный `lsp`, затем сверка языковых разделов §3–§14.
 
 ## Принципы
 
