@@ -71,6 +71,10 @@ const HOSTED_RUNTIME_C: &str = r#"#include <stdint.h>
 #define LAT_ALIGN 64u
 #define LAT_HEADER_BYTES 64u
 #define LAT_MAGIC UINT64_C(0x4c415454)
+/* A string/bytes literal gets the same header in read-only storage; the magic
+   says the object is not owned, so `lat_alloc_len` reads it and `lat_free`
+   refuses to hand it to the allocator. */
+#define LAT_MAGIC_STATIC UINT64_C(0x4c415453)
 
 typedef struct {
   uint64_t len;
@@ -97,6 +101,11 @@ void *lat_alloc(uint64_t n) {
 void lat_free(void *p) {
   if (p == NULL) return;
   LatHeader *h = (LatHeader *)((char *)p - LAT_HEADER_BYTES);
+  /* A literal lives in read-only storage for the whole run, and it is shared by
+     every use of the same payload, so freeing an `own` value initialized from
+     one has nothing to release: the VM's copy-valued strings make it a no-op
+     too. The object is never handed to the allocator. */
+  if (h->magic == LAT_MAGIC_STATIC) return;
   if (h->magic != LAT_MAGIC) abort();
   h->magic = 0;
   free(h);
@@ -105,7 +114,8 @@ void lat_free(void *p) {
 uint64_t lat_alloc_len(const void *p) {
   if (p == NULL) abort();
   const LatHeader *h = (const LatHeader *)((const char *)p - LAT_HEADER_BYTES);
-  if (h->magic != LAT_MAGIC) abort();
+  /* Both an allocation and a literal carry a length, so `len` is one read. */
+  if (h->magic != LAT_MAGIC && h->magic != LAT_MAGIC_STATIC) abort();
   return h->len;
 }
 "#;

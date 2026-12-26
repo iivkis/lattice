@@ -1,0 +1,21 @@
+// String literals are real objects in both backends (DEVIATIONS D-65): each
+// literal is a module-level constant with the same 64-byte header `lat_alloc`
+// writes, so `len` reads the same byte count everywhere. `scripts/native-check.sh`
+// runs this in the VM and as a native executable and compares the answers.
+fn slen(s: &str) -> u64 {
+    s.len()
+}
+
+pub fn main() -> i64 {
+    let a = slen("hello");
+    let b = slen("");
+    let c = slen("a\"b\n");
+    let d = slen(r#"xy"z"#);
+    let e = "héllo".len();
+    // An `own` binding initialized from a literal: `free` has nothing to release
+    // (the object is static), and the VM treats it the same way.
+    let owned: own str = "abc";
+    let h = owned.len();
+    owned.free();
+    (a + b + c + d + e + h) as i64
+}

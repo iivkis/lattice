@@ -196,6 +196,29 @@ else
     fi
 fi
 
+# 4d. String literals (D-65): a literal is a module-level object with the
+#     allocation header `len` reads, so byte lengths must agree across backends.
+#     Before this the emitter wrote `add ptr 0, 0` and clang refused the module.
+string_vm=$("$LAT" run "$root/scripts/strings.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (string)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/strings.lat" --target llvm -o "$tmp/strings" >"$tmp/strings.log" 2>&1; then
+    say "vm == llvm (string)" "FAILED — see $tmp/strings.log"
+    fail=1
+else
+    "$tmp/strings" >/dev/null 2>&1
+    string_native=$?
+    if [ -z "$string_vm" ]; then
+        say "vm == llvm (string)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$string_native" -eq "$string_vm" ]; then
+        say "vm == llvm (string)" "ok ($string_vm from both)"
+    else
+        say "vm == llvm (string)" "MISMATCH — vm=$string_vm native=$string_native"
+        fail=1
+    fi
+fi
+
 # 5. The VM is the executor that works: prove it once per run.
 if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
     say "vm run pow10(3)" "ok (1000)"

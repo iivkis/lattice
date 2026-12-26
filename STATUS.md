@@ -32,8 +32,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **871 passed, 0 failed, 55 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62/D-64/D-66 CLI + parser suites | **119 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **876 passed, 0 failed, 56 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **124 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -41,7 +41,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, native_checked=13266 |
 | `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
 | `lat audit-repo` | **passed=true, 10/10 checks** |
-| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat` и `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`; `llvm-as` отсутствует (optional) |
+| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat` и `vm == llvm (string)` — 22 на `scripts/strings.lat`; `llvm-as` отсутствует (optional) |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
 
@@ -102,26 +102,26 @@ D-64 — **исправлена здесь**. Присваивание лока�
 `parse_examples::block_head_positions_end_at_the_body_brace` (`if`, `while`,
 `for` и `match` с путём в заголовке в одной программе).
 
-Вторая находка этого pass (тоже предсуществующая, `f8c486b`, и здесь **не**
-исправленная): native-бэкенд не
-кодогенерирует строковый литерал (`let text = "abc";` → `%v0 = add ptr 0, 0`,
-clang отвергает IR), и у компиляторного builtin'а производного обхода нет
-native runtime (вызов неопределённого `@lat___lat_derive_…`). Поэтому
-`Debug`/`Hash`/`Serialize`/`Deserialize` исполняются только в VM, а сборка
-native для них падает fail-stop'ом `E5005/CLANG`. Это D-65 в
-[`DEVIATIONS.md`](DEVIATIONS.md); `Clone`/`Eq`/`Ord`/`Free`/`Default` пишутся
-полями и по-прежнему проверяются обоими бэкендами (`vm == llvm (derive)`).
-
-Generic VM/native probes: **16, 2, 3, 16**. Unresolved generic enum payload
-projections and constructors now return exit `1` for both `run` and LLVM-IR
-build with `E5006/LIR_INVALID` and `no closed erased layout`; invalid IR is not
-emitted. `check` remains `0` because it stops before LIR erasure. Execution
-monomorphisation keeps concrete instances only: unresolved enum templates are
-checked in a separate validation-only core, while an uninstantiated
-const-generic template retains its established omission behavior. A closed
-generic enum instance still runs in VM and native. `named_scalars` native IR
-compiles and returns 1 in both executors. Это focused evidence, не полное §16
-Required evidence или общая generic monomorphisation; границы — D-63.
+Вторая находка этого pass (тоже предсуществующая, `f8c486b`) — D-65 — закрыта
+наполовину. **(1) Строковый литерал теперь кодогенерируется:** литерал — это
+модульный объект `@lat_str_N` с тем же 64-байтовым заголовком, что пишет
+`lat_alloc` (`len`, magic `LATS`, padding), указатель программы — payload со
+смещением 64; `lat_alloc_len` читает заголовок одинаково для аллокации и
+литерала, а `lat_free` на `LATS` делает fail-stop. Литералы интернируются по
+содержимому, экранируются побайтово (UTF-8, raw-строки, `0`-терминатор), выровнены
+на 64. `let text = "abc"; text.len()` теперь даёт `3` в VM и в native;
+`scripts/native-check.sh` сверяет `scripts/strings.lat` (`vm == llvm (string)` —
+22 из обоих бэкендов, включая `own`-биндинг с `free`), регрессии — `crates/lattice-cli/tests/d65_backend.rs`.
+**(2) Native runtime производного обхода не появился:** `__lat_derive_*`
+реализован только в VM (2704 строки схемного обхода, JSON/бинарный формат,
+`Default`-резолв через LIR). Вместо утечки `use of undefined value
+'@lat___lat_derive_…'` от clang бэкенд теперь сам отказывает
+`E5005/DERIVE_RUNTIME` для всех native-целей, называя операцию (`Debug::fmt_debug`),
+цель и альтернативу (`lat run`, или полевые `Clone`/`Eq`/`Ord`/`Free`/`Default`).
+То есть `#[derive(Debug)]`/`Hash`/`Serialize`/`Deserialize` по-прежнему
+исполняются только в VM, но это честный, тестируемый fail-closed с диагностикой
+компилятора, а не вердикт C-компилятора о мангл-имени; план настоящего закрытия —
+в D-65.
 
 Host ABI probes: exported `(P, u64)` result copied into C caller storage gives
 `20 21 22`; shared-library `(Arr[u8,3], u64)` probe gives `abc 7`. Native
