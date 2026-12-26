@@ -11,19 +11,35 @@
 #   scripts/gates.sh --quick    the cheap subset (~30 s): build, fmt, clippy,
 #                               VM unit tests, audit-repo, native-check
 #
-# The profile of the full run on this machine, so the cost is not a surprise:
+# The profile of the full run on this machine (2 cores), so the cost is not a
+# surprise. After the suite runner was deduplicated and parallelised:
 #
-#   workspace tests   165 s   every CLI test spawns a `lat` process
-#   semantic suites   201 s   33 acceptance suites, some compile to native
-#   native-check       14 s
-#   vm unit tests       7 s
-#   cli-inventory       5 s
+#   workspace tests   ~165 s   every CLI test spawns a `lat` process; the test
+#                              binaries already run two at a time (`cargo test`
+#                              defaults to one thread per core, which measures at
+#                              the floor here: `--test-threads=1/2/4/8` on
+#                              `--test derive` is 20.0/9.7/10.9/10.4 s)
+#   semantic suites    ~103 s  was ~190 s: the 33 suites name 67 checks over 38
+#                              distinct targets, so each target now runs once
+#                              and the checks run on a pool of `LAT_SUITE_JOBS`
+#                              workers (default: one per core, `1` = serial)
+#   native-check         ~14 s
+#   vm unit tests         ~5 s
+#   cli-inventory         ~5 s
 #   build/fmt/clippy/audit/conformance   < 3 s each
+#
+# What is *not* free: the two heavy steps run the same targets twice by design
+# (`cargo test --workspace` for every target, then the §16 suites for their own
+# evidence), and both saturate two cores, so overlapping them buys nothing. The
+# remaining lever is building the tool at `opt-level = 1`, which makes each `lat`
+# invocation ~3x faster (40 ms -> 14 ms on `scripts/vecbuf.lat`) but needs a
+# separate profile and target directory, so it is not on by default.
 #
 # Targeted alternatives while iterating (what to reach for instead):
 #   cargo test --offline -p lattice-vm --lib strbuf       # one module, < 1 s
 #   cargo test --offline -p lattice-cli --test strings    # one test file
 #   lat test --suite 16                                   # one acceptance suite
+#   LAT_SUITE_JOBS=1 lat test --suite all                  # suites strictly in order
 #   lat run /tmp/x.lat ; lat build /tmp/x.lat --target llvm -o /tmp/x.bin
 #
 # Exit status is 0 only if every step passed. The table is printed even when a

@@ -32,12 +32,12 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **913 passed, 0 failed, 59 harness**; exit 0 |
+| `cargo test --workspace --offline --all-targets` | **915 passed, 0 failed, 59 harness**; exit 0 |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **143 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 12, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
-| `lat test --suite all` | **33/33 dispatcher suites passed** |
+| `lat test --suite all` | **33/33 dispatcher suites passed** — 67 проверок по 38 уникальным target'ам, каждый target запускается один раз (было 67 запусков) |
 | `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, native_checked=13266 |
 | `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
 | `lat audit-repo` | **passed=true, 10/10 checks** |
@@ -163,6 +163,22 @@ Box, буферы, итераторы, OS-сервисы, stdx, `#[example]`, `c
 `eq`/`ne` не тронуты, неизвестный тип остаётся знаковым. Тесты:
 `tests/comparisons.rs` (4: беззнаковый порядок на `u8/u16/u32/u64` до `u64::MAX`,
 знаковый на `i8…i64`, страж `get` выше `i64::MAX`, и сами предикаты в IR).
+
+Полный набор гейтов стал короче: **11/11 за 288 с** вместо 369–390 с. Дороже
+всего были семантические suites — 33 suite задавали 67 проверок по 38 уникальным
+Cargo-target'ам, и каждый target перезапускался столько раз, в скольких наборах
+он назван (`numeric` — в 5, 6 и 17, `corpus_min` — в четырёх). Теперь `lat test
+--suite all` планирует уникальные target'ы, крутит их на пуле воркеров
+(`LAT_SUITE_JOBS`, по умолчанию — по числу ядер, `1` возвращает строгий порядок)
+и раздаёт одно и то же свидетельство каждому набору, который его назвал; вердикт
+и вывод набора не изменились. Замер: 201 с → 95 с. Второй тяжёлый шаг,
+`cargo test --workspace`, уже упирается в машину: `--test derive` на
+`--test-threads=1/2/4/8` даёт 20.0/9.7/10.9/10.4 с, то есть два потока на два
+ядра — потолок, и наложение двух тяжёлых шагов друг на друга ничего не даёт.
+Остающийся рычаг — сборка инструмента с `opt-level = 1`: одно `lat`-обращение
+ускоряется втрое (40 мс → 14 мс на `scripts/vecbuf.lat`), но это отдельный
+профиль и отдельный target-каталог, поэтому по умолчанию не включено.
+Планировщик закреплён двумя модульными тестами в `acceptance.rs`. 
 
 Вторая находка этого pass (тоже предсуществующая, `f8c486b`) — D-65 — закрыта
 наполовину. **(1) Строковый литерал теперь кодогенерируется:** литерал — это
