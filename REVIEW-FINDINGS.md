@@ -1,6 +1,6 @@
 # Lattice: confirmed defects and validation boundaries (2026-12-25 UTC)
 
-Historical read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. Probe artifacts were under `/tmp`. This report is retained as pre-fix evidence, not as the current status. The current branch is `arena/2a3deaad-lattice`; see `STATUS.md` for freshly measured results. These were targeted negative findings, not a full-suite result. References to the removed `corpus/spec/` fixtures are historical; the current no-legacy regression corpus is `corpus/min/`, with current §14 blocks extracted from the specification (including the policy-root convention) by `normative_examples.rs`.
+Historical read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. Probe artifacts were under `/tmp`. This report is retained as pre-fix evidence, not as the current status. The branch this was measured on is not fixed here; see `STATUS.md` for the current branch and freshly measured results. These were targeted negative findings, not a full-suite result. References to the removed `corpus/spec/` fixtures are historical; the current no-legacy regression corpus is `corpus/min/`, with current §14 blocks extracted from the specification (including the policy-root convention) by `normative_examples.rs`.
 
 ## Resolution pass (historical snapshot, 2026-12-25 UTC)
 
