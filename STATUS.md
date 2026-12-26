@@ -27,8 +27,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **861 passed, 0 failed, 55 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **109 passed, 0 failed** (`--test derive` 39, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **862 passed, 0 failed, 55 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **110 passed, 0 failed** (`--test derive` 40, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -64,8 +64,8 @@ Derived options and Debug/Hash: `#[ser(skip)]` не выводит поле и �
 (`Outer { i: Inner { a: 1 }, b: true }`, `A(3)`, `B`, `C { x: 4 }`), а
 `#[derive(Hash)]` — через пользовательский `Hasher`: обход идёт по полям в
 порядке объявления, у перечисления первым индекс варианта, и равные значения
-дают равный хеш. Десять новых тестов в `crates/lattice-cli/tests/derive.rs`
-(`--test derive` 32 → 39).
+дают равный хеш. Восемь новых тестов в `crates/lattice-cli/tests/derive.rs`
+(`--test derive` 32 → 40).
 
 Открытая находка этого pass (не связана с `#[derive]`, воспроизводится на
 `f8c486b`): присваивание локальной переменной внутри `if`/`while` не доходит до

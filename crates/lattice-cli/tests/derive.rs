@@ -1118,3 +1118,47 @@ fn derived_hash_executes_over_fields_and_variant_indices() {
         "111",
     );
 }
+
+/// `#[ser(skip)]` and `#[ser(default)]` are the two ways a `Deserialize` fills a
+/// field the input does not carry, so both need `Default` on the field's type:
+/// a type without it is `E2008/DERIVE_SKIP_NO_DEFAULT` (SPEC §12.2) at `lat
+/// check`, not a `MissingField` surprise at run time. Writing such a field needs
+/// no `Default` at all, so `#[derive(Serialize)]` alone stays legal.
+#[test]
+fn a_skipped_field_without_default_is_rejected() {
+    // A skipped field is never read or written, so it needs no data-model trait —
+    // only `Default` to stand in for the value the form does not carry.
+    let (code, out) = check(
+        "skip-no-default",
+        "pub struct N { v: i64 }\n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub struct S { a: i64, #[ser(skip)] n: N }\n\
+         pub fn main() -> i64 { 0 }\n",
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("E2008/DERIVE_SKIP_NO_DEFAULT"), "{out}");
+    assert!(!out.contains("DERIVE_NO_DESERIALIZE"), "{out}");
+    assert!(!out.contains("DERIVE_NO_SERIALIZE"), "{out}");
+
+    // A defaulted field is still read when the input carries it, so `Default` is
+    // an addition to the ordinary field obligations, never a replacement.
+    let (code, out) = check(
+        "default-no-default",
+        "pub struct N { v: i64 }\n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub struct S { a: i64, #[ser(default)] n: N }\n\
+         pub fn main() -> i64 { 0 }\n",
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("E2008/DERIVE_SKIP_NO_DEFAULT"), "{out}");
+    assert!(out.contains("E2008/DERIVE_NO_DESERIALIZE"), "{out}");
+
+    let (code, out) = check(
+        "skip-write-only",
+        "pub struct N { v: i64 }\n\
+         #[derive(Serialize)]\n\
+         pub struct S { a: i64, #[ser(skip)] n: N }\n\
+         pub fn main() -> i64 { 0 }\n",
+    );
+    assert_eq!(code, 0, "{out}");
+}
