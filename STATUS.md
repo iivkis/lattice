@@ -12,7 +12,12 @@ pass делает исполнимыми опции второго закрыт�
 (`#[ser(skip|rename|rename_all|rename_all_fields|transparent|default)]`,
 `#[dbg(skip|redacted)]`) и производные `Debug` (через `std::fmt::to_string`) и
 `Hash`, а опции, которым нечего делать (полевые на варианте), отвергает
-`E2008/DERIVE_PLACEMENT` вместо хранения без действия.
+`E2008/DERIVE_PLACEMENT` вместо хранения без действия. Этот же pass исправляет
+предсуществующий дефект SSA-построения D-64 (присваивание локальной внутри ветви
+или тела цикла): `if`/`if`-`else` сливают оба операнда настоящим φ, а внешние
+локальные, которым тело `while`/`for` делает простое присваивание, становятся
+параметрами головы и выхода цикла. Попутно закрыт парсерный дефект D-66
+(`for i in 0..n { … }` читался как struct literal).
 Свежие измерения выполнены на рабочем дереве этой ветки.
 ABI
 design подтверждён пользователем: export multi-value uses
@@ -27,8 +32,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **862 passed, 0 failed, 55 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **110 passed, 0 failed** (`--test derive` 40, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **870 passed, 0 failed, 55 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62/D-64 CLI + parser suites | **118 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 15, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -36,7 +41,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, native_checked=13266 |
 | `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
 | `lat audit-repo` | **passed=true, 10/10 checks** |
-| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`; `llvm-as` отсутствует (optional) |
+| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat` и `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`; `llvm-as` отсутствует (optional) |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
 
@@ -67,14 +72,31 @@ Derived options and Debug/Hash: `#[ser(skip)]` не выводит поле и �
 дают равный хеш. Восемь новых тестов в `crates/lattice-cli/tests/derive.rs`
 (`--test derive` 32 → 40).
 
-Открытая находка этого pass (не связана с `#[derive]`, воспроизводится на
-`f8c486b`): присваивание локальной переменной внутри `if`/`while` не доходит до
-точки слияния, поэтому `let mut n = 0; if 1 < 2 { n = n + 1; } n` даёт `0` и в
-VM, и в native. `lat check` такую программу принимает. Это D-64 в
-[`DEVIATIONS.md`](DEVIATIONS.md); исправление требует переработки SSA-построения
-для локальных переменных и здесь не делалось.
+Находка этого pass (не связана с `#[derive]`, воспроизводилась на `f8c486b`) —
+D-64 — **исправлена здесь**. Присваивание локальной внутри `if`/`if`-`else` не
+доходило до точки слияния, а присваивание внутри тела `while`/`for` не
+становилось параметром головы, поэтому
+`let mut n = 0; if 1 < 2 { n = n + 1; } n` давал `0` и в VM, и в native, а
+`while n < 3 { n = n + 1; }` выглядел как исчерпанный шаг-бюджет. Теперь ветви
+материализуют оба операнда в своих региональных областях (настоящий φ), а
+внешние локальные, которым тело цикла делает простое присваивание, становятся
+дополнительными параметрами головы/выхода и переустанавливают внешнюю привязку в
+той области, где имя жило до цикла. Те же программы дают `1`, `3` (while),
+`3` (for), `63` (слот и внешняя локальная вместе), `6` (вложенные циклы), `36`
+(struct через голову); `scripts/native-check.sh` сверяет VM и native на
+`scripts/loop_state.lat` (`vm == llvm (loop state)` — 16). Регрессии:
+`crates/lattice-cli/tests/loops.rs` 13 → 20. `break`/`continue` в теле
+`while`/`for` по-прежнему не поддержаны и отклоняются (`E1004/TERMINATOR_CONTEXT`),
+так что цикл с ними не понижается неверно; это записано в D-64 как граница
+фрагмента.
 
-Вторая находка этого pass (тоже предсуществующая, `f8c486b`): native-бэкенд не
+Вместе с D-64 закрыт парсерный дефект, найденный при написании его регрессий:
+`for i in 0..n { … }` читался как struct literal `n { … }` и был ошибкой разбора
+(D-66). Конец диапазона теперь разбирается как block-head позиция, как условие
+`if`/`while`; регрессия — `parse_examples::a_for_range_end_is_not_a_struct_literal`.
+
+Вторая находка этого pass (тоже предсуществующая, `f8c486b`, и здесь **не**
+исправленная): native-бэкенд не
 кодогенерирует строковый литерал (`let text = "abc";` → `%v0 = add ptr 0, 0`,
 clang отвергает IR), и у компиляторного builtin'а производного обхода нет
 native runtime (вызов неопределённого `@lat___lat_derive_…`). Поэтому

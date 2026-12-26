@@ -172,6 +172,30 @@ else
     fi
 fi
 
+# 4c. Loop and branch state (D-64): an `if` that assigns a local, a `while`
+#     accumulator and a `for` accumulator over both. Both backends must agree,
+#     because a carried value that never reaches the join or the back edge shows
+#     up as a stale accumulator *and* as a different exit status.
+loop_vm=$("$LAT" run "$root/scripts/loop_state.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (loop state)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/loop_state.lat" --target llvm -o "$tmp/loop_state" >"$tmp/loop_state.log" 2>&1; then
+    say "vm == llvm (loop state)" "FAILED — see $tmp/loop_state.log"
+    fail=1
+else
+    "$tmp/loop_state" >/dev/null 2>&1
+    loop_native=$?
+    if [ -z "$loop_vm" ]; then
+        say "vm == llvm (loop state)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$loop_native" -eq "$loop_vm" ]; then
+        say "vm == llvm (loop state)" "ok ($loop_vm from both)"
+    else
+        say "vm == llvm (loop state)" "MISMATCH — vm=$loop_vm native=$loop_native"
+        fail=1
+    fi
+fi
+
 # 5. The VM is the executor that works: prove it once per run.
 if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
     say "vm run pow10(3)" "ok (1000)"

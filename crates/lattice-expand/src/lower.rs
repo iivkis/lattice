@@ -2811,6 +2811,154 @@ fn block_text(block: &Block) -> String {
     parts.join("; ")
 }
 
+fn assigned_names(block: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Assign { name, value, .. } => {
+                out.insert(name.name.clone());
+                assigned_names_in_expr(value, out);
+            }
+            Stmt::Let { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Value(value)
+            | Stmt::Done { value, .. }
+            | Stmt::Yield { value, .. }
+            | Stmt::Stop { value, .. }
+            | Stmt::Assert { cond: value, .. } => assigned_names_in_expr(value, out),
+            Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
+                for value in values {
+                    assigned_names_in_expr(value, out);
+                }
+            }
+            Stmt::Next { assigns, .. } => {
+                for assign in assigns {
+                    assigned_names_in_expr(&assign.value, out);
+                }
+            }
+            Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        assigned_names_in_expr(tail, out);
+    }
+}
+
+fn assigned_names_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => assigned_names(block, out),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            assigned_names_in_expr(cond, out);
+            assigned_names(then_block, out);
+            if let Some(other) = else_block {
+                assigned_names_in_expr(other, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            assigned_names_in_expr(scrutinee, out);
+            for arm in arms {
+                assigned_names(&arm.body, out);
+            }
+        }
+        ExprKind::For { body, .. } | ExprKind::While { body, .. } | ExprKind::Fold { body, .. } => {
+            assigned_names(body, out)
+        }
+        ExprKind::Tuple(items) => {
+            for item in items {
+                assigned_names_in_expr(item, out);
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Propagate(expr)
+        | ExprKind::Await(expr) => assigned_names_in_expr(expr, out),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Implies { lhs, rhs, .. } => {
+            assigned_names_in_expr(lhs, out);
+            assigned_names_in_expr(rhs, out);
+        }
+        ExprKind::Call { callee, args } => {
+            assigned_names_in_expr(callee, out);
+            for arg in args {
+                assigned_names_in_expr(arg, out);
+            }
+        }
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => {
+            assigned_names_in_expr(recv, out);
+            for arg in call_args {
+                assigned_names_in_expr(arg, out);
+            }
+        }
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            assigned_names_in_expr(recv, out)
+        }
+        ExprKind::Index {
+            recv,
+            index,
+            range_end,
+            ..
+        } => {
+            assigned_names_in_expr(recv, out);
+            assigned_names_in_expr(index, out);
+            if let Some(Some(end)) = range_end {
+                assigned_names_in_expr(end, out);
+            }
+        }
+        ExprKind::StructLit { fields, base, .. } => {
+            for field in fields {
+                assigned_names_in_expr(&field.value, out);
+            }
+            if let Some(base) = base {
+                assigned_names_in_expr(base, out);
+            }
+        }
+        ExprKind::TryElse { expr, handler, .. } => {
+            assigned_names_in_expr(expr, out);
+            assigned_names(handler, out);
+        }
+        // A closure body, a quantifier body and a `par` lane have their own
+        // binders and their own scope: they are not this loop's state.
+        ExprKind::Closure { .. }
+        | ExprKind::Quantified { .. }
+        | ExprKind::Par { .. }
+        | ExprKind::MacroCall { .. }
+        | ExprKind::Builtin(_)
+        | ExprKind::Lit(_)
+        | ExprKind::Path { .. } => {}
+    }
+}
+
+/// Collect the names a block introduces with `let` at its own level, plus the
+/// ones inside nested plain blocks (which extend the same scope).
+///
+/// The scan is deliberately shallow where a nested construct opens its own
+/// scope. A `let` that only shadows inside a branch or an inner loop does not
+/// redeclare the name for this body, and under-reporting a declaration can only
+/// add a carried parameter — over-reporting would drop one and silently lose
+/// the outer assignment, which is the defect this machinery exists to fix.
+fn declared_names(block: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { pattern, .. } => pattern_binding_names(pattern, out),
+            Stmt::Expr(e) => declared_names_in_expr(e, out),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        declared_names_in_expr(tail, out);
+    }
+}
+
+fn declared_names_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
+    if let ExprKind::Block(block) | ExprKind::UnsafeBlock(block) = &e.kind {
+        declared_names(block, out);
+    }
+}
+
 /// Merge the binding state of two arms of a branch.
 ///
 /// Only paths that reach the join contribute ownership state. A moved value
@@ -7176,6 +7324,24 @@ impl<'a> Lowerer<'a> {
             .iter()
             .flat_map(|region| region.instrs.iter())
             .any(|ins| ins.result == Some(value) && matches!(ins.op, Op::Project { .. }))
+    }
+
+    /// Materialise an operand in a named region instead of the current one.
+    ///
+    /// A join parameter needs a value on *every* incoming edge, so the arm that
+    /// only bound a constant — the arm that did not assign the variable — has to
+    /// carry that constant into the join.  Emitting the `Ghost` that holds it in
+    /// the other region is what gives the phi a real second argument.
+    fn materialise_in(&mut self, region: RegionId, op: &Operand, ty: &Type) -> ValueId {
+        let saved = self.cur;
+        self.cur = self.index_of(region);
+        let value = self.materialise(&Typed {
+            op: op.clone(),
+            ty: ty.clone(),
+            label: Label::Public,
+        });
+        self.cur = saved;
+        value
     }
 
     fn materialise(&mut self, v: &Typed) -> ValueId {
@@ -13266,38 +13432,39 @@ impl<'a> Lowerer<'a> {
         // if i % 2 == 0 { acc = acc + i; } }` re-entered the loop head with the
         // pre-branch `acc` and returned 0 for any input. The join parameter is a
         // phi: each arm passes the value it bound.
-        let mut merged_bindings: Vec<(String, Type, ValueId, ValueId)> = Vec::new();
+        // A literal is a value too.  `let mut n = 0; if c { n = n + 1; }` leaves
+        // one arm at the constant `0` and the other at an arithmetic value, so
+        // the join still has to choose between them: comparing only SSA values
+        // skipped the literal arm, the merged environment kept the pre-branch
+        // binding, and the read after the `if` returned the stale constant under
+        // a fresh ghost id (D-64).  Each arm now materialises its own operand in
+        // its own region, so both edges pass a value to the parameter.
+        let mut merged_bindings: Vec<(String, Type, Bind, Bind)> = Vec::new();
         for (i, scope) in saved_env.iter().enumerate() {
             for (name, bind) in scope {
                 let arm = |env: &Vec<BTreeMap<String, Bind>>| {
-                    env.get(i)
-                        .and_then(|s| s.get(name))
-                        .and_then(|b| match b.op {
-                            Operand::Value(v) => Some(v),
-                            Operand::Lit(_) => None,
-                        })
+                    env.get(i).and_then(|s| s.get(name)).cloned()
                 };
-                let before = match bind.op {
-                    Operand::Value(v) => Some(v),
-                    Operand::Lit(_) => None,
+                let (Some(then_bind), Some(else_bind)) = (arm(&then_env), arm(&else_env)) else {
+                    continue;
                 };
-                if let (Some(x), Some(y)) = (arm(&then_env), arm(&else_env)) {
-                    if then_open && else_open && x != y && (Some(x) != before || Some(y) != before)
-                    {
-                        merged_bindings.push((name.clone(), bind.ty.clone(), x, y));
-                    }
+                if then_open && else_open && then_bind.op != else_bind.op {
+                    merged_bindings.push((name.clone(), bind.ty.clone(), then_bind, else_bind));
                 }
             }
         }
         merged_bindings.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, bty, x, y) in &merged_bindings {
+        for (name, bty, then_bind, else_bind) in &merged_bindings {
+            let x = self.materialise_in(then_end, &then_bind.op, &then_bind.ty);
+            let y = self.materialise_in(else_end, &else_bind.op, &else_bind.ty);
             let pv = self.fresh_value();
             params.push((pv, bty.clone()));
-            then_args.push(*x);
-            else_args.push(*y);
+            then_args.push(x);
+            else_args.push(y);
             for scope in self.env.iter_mut() {
                 if let Some(b) = scope.get_mut(name) {
                     b.op = Operand::Value(pv);
+                    b.ty = bty.clone();
                 }
             }
         }
@@ -13911,8 +14078,22 @@ impl<'a> Lowerer<'a> {
             vec![hi_v],
             vec![LitVal::Int(0)],
         );
+        // An outer binding the body assigns is loop state too (D-64): the head
+        // carries it so the next iteration and the code after the loop read what
+        // the body assigned, exactly as for `while`.  The induction variable and
+        // the declared state slots are not carried twice.
+        let mut carried = self.loop_carried_locals(body);
+        carried.retain(|(name, _)| name != &var.name && !slot_names.iter().any(|(n, _)| n == name));
+        // Where each name lives now, i.e. before the head declares its own
+        // parameters: that is the binding the code after the loop must read.
+        let carried_home: Vec<Option<usize>> = carried
+            .iter()
+            .map(|(name, _)| self.binding_scope(name))
+            .collect();
+        let carried_init = self.snapshot_state(&carried);
         let mut args = vec![lo_v];
         args.extend(slot_vals.iter().copied());
+        args.extend(carried_init);
         let pre_region = self.regions[self.cur].id;
         self.set_term(
             pre_region,
@@ -13933,6 +14114,12 @@ impl<'a> Lowerer<'a> {
             self.regions[self.cur].params.push((pv, ty.clone()));
             state_params.push(pv);
         }
+        let mut carried_params = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_params.push(pv);
+        }
         // guard: `i < hi`
         let guard = self.emit_to(
             head,
@@ -13943,13 +14130,15 @@ impl<'a> Lowerer<'a> {
         // The exit receives the state at the moment the guard failed, so the
         // branch has to pass it — an exit region with parameters and a branch
         // that passes none silently binds them to `()`.
+        let mut exit_args = state_params.clone();
+        exit_args.extend(carried_params.iter().copied());
         self.set_term(
             head,
             Terminator::Br {
                 cond: guard,
                 then_args: vec![],
                 then_region: body_r,
-                else_args: state_params.clone(),
+                else_args: exit_args,
                 else_region: exit,
             },
         );
@@ -13990,6 +14179,10 @@ impl<'a> Lowerer<'a> {
             );
             self.push_binding_facts(name, ty);
         }
+        for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            self.push_binding_facts(name, ty);
+        }
         // The induction hypotheses must include the actual types of the loop
         // parameters.  In particular, an unsigned accumulator cannot take a
         // negative value in a checked-arithmetic counterexample.
@@ -14007,6 +14200,7 @@ impl<'a> Lowerer<'a> {
         // afterwards produced a back edge with missing arguments — `LIR value …
         // is undefined` at run time.
         let state_after = self.snapshot_state(&slot_names);
+        let carried_after = self.snapshot_state(&carried);
         self.fixed.pop();
         self.pop_scope();
         let _ = body_result?;
@@ -14044,6 +14238,7 @@ impl<'a> Lowerer<'a> {
         );
         let mut next_args = vec![one];
         next_args.extend(state_after.iter().copied());
+        next_args.extend(carried_after);
         let recorded: BTreeMap<String, Expr> = self
             .fold_specs
             .last()
@@ -14123,6 +14318,13 @@ impl<'a> Lowerer<'a> {
             self.regions[self.cur].params.push((pv, ty.clone()));
             st_vals.push(pv);
         }
+        let mut carried_exit = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_exit.push(pv);
+        }
+        self.rebind_carried(&carried_home, &carried, &carried_exit);
         let result = match st_vals.len() {
             0 => Typed::unit(span),
             1 => Typed {
@@ -14141,6 +14343,66 @@ impl<'a> Lowerer<'a> {
             }
         };
         Ok(result)
+    }
+
+    /// Names a loop body assigns through a plain `name = value;` statement,
+    /// collected through nested blocks, branches and inner loops.
+    ///
+    /// A `while`/`for` head carries its state slots (`with (…)`) as region
+    /// parameters. An assignment to an *outer* binding is state too — the next
+    /// iteration and the code after the loop must see it — so the body's
+    /// assignments are scanned before the head is built. A name the body
+    /// re-declares with `let` is not this loop's state: the shadow is
+    /// iteration-local.
+    fn loop_carried_locals(&self, body: &Block) -> Vec<(String, Type)> {
+        let mut assigned = BTreeSet::new();
+        assigned_names(body, &mut assigned);
+        let mut declared = BTreeSet::new();
+        declared_names(body, &mut declared);
+        assigned
+            .into_iter()
+            .filter(|name| !declared.contains(name))
+            .filter_map(|name| {
+                let bind = self.lookup(&name)?;
+                Some((name, bind.ty.clone()))
+            })
+            .collect()
+    }
+
+    /// Index of the innermost scope that binds `name`.
+    ///
+    /// A loop's own head parameters are declared into whatever scope happens to
+    /// be current, and a nested loop sits inside scopes that disappear when its
+    /// statement finishes. Rebinding the enclosing name to the loop's exit
+    /// parameter must therefore remember *where* the name lived before the loop
+    /// declared anything, or the write lands in a scope that is about to be
+    /// popped and the code after the loop keeps the stale pre-loop value (D-64).
+    fn binding_scope(&self, name: &str) -> Option<usize> {
+        self.env.iter().rposition(|scope| scope.contains_key(name))
+    }
+
+    /// Rebind the enclosing binding of a loop's carried local to the value the
+    /// exit parameter holds, in the scope recorded by `binding_scope` before
+    /// the loop declared its parameters.
+    fn rebind_carried(
+        &mut self,
+        home: &[Option<usize>],
+        carried: &[(String, Type)],
+        exit: &[ValueId],
+    ) {
+        for (i, ((name, ty), pv)) in carried.iter().zip(exit).enumerate() {
+            let Some(Some(home)) = home.get(i) else {
+                continue;
+            };
+            if let Some(binding) = self
+                .env
+                .get_mut(*home)
+                .and_then(|scope| scope.get_mut(name))
+            {
+                binding.op = Operand::Value(*pv);
+                binding.ty = ty.clone();
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
@@ -14214,6 +14476,20 @@ impl<'a> Lowerer<'a> {
             span,
             "while",
         );
+        // §4.2 mutation reaches an outer binding from inside the body, so the
+        // head has to carry that binding: the next iteration's condition and the
+        // code after the loop must both read what the body assigned.  These are
+        // not the loop's declared state slots (`with (…)` is the contract-visible
+        // form) — they are threaded without joining the proof obligations — but
+        // they are parameters, not a stale pre-loop binding.  Without this the
+        // value read after the loop came from inside the body region and the
+        // entry edge of the head passed it in a circle (D-64).
+        let carried = self.loop_carried_locals(body);
+        let carried_home: Vec<Option<usize>> = carried
+            .iter()
+            .map(|(name, _)| self.binding_scope(name))
+            .collect();
+        let carried_init = self.snapshot_state(&carried);
         self.emit_void(
             Op::FoldBegin {
                 decay,
@@ -14223,11 +14499,13 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         let pre = self.regions[self.cur].id;
+        let mut init_args = slot_vals.clone();
+        init_args.extend(carried_init);
         self.set_term(
             pre,
             Terminator::Jmp {
                 target: head,
-                args: slot_vals.clone(),
+                args: init_args,
             },
         );
         self.cur = self.index_of(head);
@@ -14236,6 +14514,12 @@ impl<'a> Lowerer<'a> {
             let pv = self.fresh_value();
             self.regions[self.cur].params.push((pv, ty.clone()));
             params.push(pv);
+        }
+        let mut carried_params = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_params.push(pv);
         }
         // condition is evaluated in the head every iteration
         for (name, ty) in &slot_names {
@@ -14249,16 +14533,22 @@ impl<'a> Lowerer<'a> {
                 );
             }
         }
+        for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            self.push_binding_facts(name, ty);
+        }
         let c = self.lower_expr(cond)?;
         self.check_typed(&path_type("bool", span), &c, cond)?;
         let cval = self.materialise(&c);
+        let mut exit_args = params.clone();
+        exit_args.extend(carried_params.iter().copied());
         self.set_term(
             head,
             Terminator::Br {
                 cond: cval,
                 then_args: vec![],
                 then_region: body_r,
-                else_args: params.clone(),
+                else_args: exit_args,
                 else_region: exit,
             },
         );
@@ -14290,6 +14580,10 @@ impl<'a> Lowerer<'a> {
             // body; otherwise an unsigned slot can take a negative counterexample.
             self.push_binding_facts(name, ty);
         }
+        for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            self.push_binding_facts(name, ty);
+        }
         // Capture the incoming state after adding the slot ranges.  The step
         // obligations are proved over this context, not over facts produced by
         // assignments later in the body.
@@ -14304,6 +14598,10 @@ impl<'a> Lowerer<'a> {
             .map(|s| s.step.clone())
             .unwrap_or_default();
         let state_after = self.snapshot_state(&slot_names);
+        // The carried locals' values after one iteration, read while the body's
+        // bindings still exist: they are the back edge's copy of what the body
+        // assigned.
+        let carried_after = self.snapshot_state(&carried);
         self.pop_scope();
         let _ = body_res?;
         let step: BTreeMap<String, Expr> = slot_names
@@ -14340,7 +14638,8 @@ impl<'a> Lowerer<'a> {
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
         ) {
-            let next = state_after.clone();
+            let mut next = state_after.clone();
+            next.extend(carried_after);
             let cur = self.regions[self.cur].id;
             self.set_term(
                 cur,
@@ -14353,6 +14652,20 @@ impl<'a> Lowerer<'a> {
         self.fold_specs.pop();
         self.hyps = saved;
         self.cur = self.index_of(exit);
+        // The exit receives the state the guard rejected, so it declares the same
+        // parameters the head passes; a carried local's parameter is what the
+        // code after the loop reads.
+        for (_, ty) in &slot_names {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+        }
+        let mut carried_exit = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_exit.push(pv);
+        }
+        self.rebind_carried(&carried_home, &carried, &carried_exit);
         // else block runs when the condition became false
         let mut result = Typed::unit(span);
         if let Some(eb) = else_block {
