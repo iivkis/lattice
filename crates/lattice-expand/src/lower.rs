@@ -2373,6 +2373,9 @@ pub struct Lowerer<'a> {
     policy_notes: Vec<(String, String)>,
     par_discards: Vec<(Span, String)>,
     reqs: Vec<ObligationRequest>,
+    /// Operational instructions whose proof was not representable by the
+    /// linear solver. They are emitted with an explicit runtime trap.
+    traps: BTreeSet<(RegionId, usize)>,
     diags: Vec<Diagnostic>,
     captures: Vec<(String, CaptureCert)>,
     contract_skips: Vec<(String, String)>,
@@ -2459,6 +2462,7 @@ impl<'a> Lowerer<'a> {
             policy_notes: Vec::new(),
             par_discards: Vec::new(),
             reqs: Vec::new(),
+            traps: BTreeSet::new(),
             diags: Vec::new(),
             captures: Vec::new(),
             contract_skips: Vec::new(),
@@ -2548,6 +2552,7 @@ impl<'a> Lowerer<'a> {
             operands,
             lits,
             cert: None,
+            trap: self.traps.contains(&(region, idx)),
             result_ty: None,
             signature: None,
         });
@@ -2568,6 +2573,7 @@ impl<'a> Lowerer<'a> {
             operands,
             lits,
             cert: None,
+            trap: self.traps.contains(&(cur, idx)),
             result_ty: None,
             signature: None,
         });
@@ -7474,14 +7480,11 @@ impl<'a> Lowerer<'a> {
             },
         };
         let Some(value) = value else {
-            self.diags.push(
-                Diagnostic::new(
-                    ErrorCode::NotCopy,
-                    span,
-                    format!("checked {kind:?} is outside the supported linear fragment"),
-                )
-                .with_subcode("NONLINEAR"),
-            );
+            // Multiplication of two non-constant operands is outside the
+            // linear fragment. This is an operational check, not a contractual
+            // rejection: retain the checked operation and make its fallback an
+            // explicit trap (§3.3/H-1).
+            self.traps.insert((site.region, site.instr));
             return;
         };
         let Some(upper) = value.clone().checked_sub(&LinExpr::constant(maximum)) else {

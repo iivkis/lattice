@@ -493,14 +493,20 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
                 encode_lit(&mut e, l);
             }
             // The certificate *identity* is part of the hash; a forged cert body
-            // is caught by cert_check, not by content addressing.
-            match &ins.cert {
-                Some(c) => {
-                    e.bool(true);
-                    e.str(&c.kind);
-                    e.str(&c.hash);
-                }
-                None => e.bool(false),
+            // is caught by cert_check, not by content addressing. The tag also
+            // carries the operational trap bit without changing the encoding of
+            // ordinary (non-trapped) Core: 0 = no cert/no trap, 1 = cert/no
+            // trap, 2 = no cert/trap, 3 = cert/trap.
+            let tag = match (&ins.cert, ins.trap) {
+                (None, false) => 0,
+                (Some(_), false) => 1,
+                (None, true) => 2,
+                (Some(_), true) => 3,
+            };
+            e.u8(tag);
+            if let Some(c) = &ins.cert {
+                e.str(&c.kind);
+                e.str(&c.hash);
             }
         }
         let idx = |id: u32| order.iter().position(|x| x.id == id).unwrap_or(0) as u32;
@@ -577,6 +583,9 @@ pub fn skeleton_hash(instrs: &[CoreInstr]) -> Hash {
     e.tag(0x41);
     for i in instrs {
         e.str(i.op.family());
+        // Trap and non-trap instructions have different runtime semantics;
+        // do not collapse them in the skeleton used by policy checks.
+        e.bool(i.trap);
         e.u32(i.operands.len() as u32);
         e.u32(i.lits.len() as u32);
     }
@@ -615,5 +624,52 @@ mod tests {
         let a = domain_hash(DOMAIN_CANON, b"x");
         let b = domain_hash(DOMAIN_WIRE, b"x");
         assert_ne!(a, b);
+    }
+
+    fn trap_instruction(trap: bool) -> CoreInstr {
+        CoreInstr {
+            result: Some(0),
+            op: Op::Neg {
+                ty: crate::core::PrimTy::I64,
+            },
+            operands: Vec::new(),
+            lits: Vec::new(),
+            cert: None,
+            trap,
+            result_ty: None,
+            signature: None,
+        }
+    }
+
+    fn trap_function(trap: bool) -> CoreFn {
+        CoreFn {
+            hash: Hash::zero(),
+            name: "f".into(),
+            params: Vec::new(),
+            rets: Vec::new(),
+            entry: 0,
+            regions: vec![CoreRegion {
+                id: 0,
+                label: "entry".into(),
+                params: Vec::new(),
+                instrs: vec![trap_instruction(trap)],
+                term: Terminator::Ret(vec![0]),
+            }],
+            kind: FnKind::Sync,
+            eff: Vec::new(),
+            cost: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn trap_markers_change_canonical_and_skeleton_hashes() {
+        assert_ne!(
+            canonical_fn(&trap_function(false)),
+            canonical_fn(&trap_function(true))
+        );
+        assert_ne!(
+            skeleton_hash(&[trap_instruction(false)]),
+            skeleton_hash(&[trap_instruction(true)])
+        );
     }
 }

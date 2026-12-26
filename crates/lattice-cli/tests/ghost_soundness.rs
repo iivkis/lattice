@@ -35,13 +35,39 @@ fn rejected(name: &str, src: &str, diagnostic: &str) {
     assert!(out.contains(diagnostic), "{out}");
 }
 
-fn run_main(name: &str, src: &str) -> (i32, String) {
+fn run_entry(name: &str, src: &str, entry: &str, args: &[&str]) -> (i32, String) {
     let dir = std::env::temp_dir().join(format!("lat-ghost-soundness-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).unwrap();
-    let out = lat(&["run", "--entry", "main", path.to_str().unwrap()]);
-    (out.status.code().unwrap_or(-1), stdout(&out))
+    let mut command = Command::new(BIN);
+    command
+        .arg("run")
+        .arg("--entry")
+        .arg(entry)
+        .arg(path.to_str().unwrap());
+    for arg in args {
+        command.arg(format!("--arg={arg}"));
+    }
+    let out = command.output().expect("run lat");
+    (
+        out.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+fn run_main(name: &str, src: &str) -> (i32, String) {
+    run_entry(name, src, "main", &[])
+}
+
+fn assert_runtime_trap(name: &str, src: &str, entry: &str, args: &[&str]) {
+    let (code, out) = run_entry(name, src, entry, args);
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("checked arithmetic"), "{out}");
 }
 
 #[test]
@@ -428,7 +454,13 @@ pub fn f(a: u64) -> u64
   a + 1
 }
 "#;
-    rejected("checked-false-add", false_add, "checked Add upper bound");
+    clean("checked-false-add", false_add);
+    assert_runtime_trap(
+        "checked-false-add-trap",
+        false_add,
+        "f",
+        &["18446744073709551615"],
+    );
 
     let guarded_add = false_add.replace(
         "pub fn f(a: u64) -> u64\n",
@@ -443,7 +475,13 @@ pub fn f(a: u64, b: u64) -> u64
   a * b
 }
 "#;
-    rejected("checked-false-multiply", false_multiply, "NONLINEAR");
+    clean("checked-false-multiply", false_multiply);
+    assert_runtime_trap(
+        "checked-false-multiply-trap",
+        false_multiply,
+        "f",
+        &["18446744073709551615", "2"],
+    );
 
     let guarded_multiply = r#"
 pub fn f(a: u64) -> u64
@@ -462,10 +500,12 @@ pub fn f(a: i64) -> i64
   a - 1
 }
 "#;
-    rejected(
-        "checked-signed-underflow",
+    clean("checked-signed-underflow", signed_underflow);
+    assert_runtime_trap(
+        "checked-signed-underflow-trap",
         signed_underflow,
-        "checked Sub lower bound",
+        "f",
+        &["-9223372036854775808"],
     );
 
     let negation = r#"
@@ -475,7 +515,13 @@ pub fn f(a: i64) -> i64
   -a
 }
 "#;
-    rejected("checked-negation-min", negation, "checked Sub upper bound");
+    clean("checked-negation-min", negation);
+    assert_runtime_trap(
+        "checked-negation-min-trap",
+        negation,
+        "f",
+        &["-9223372036854775808"],
+    );
     let guarded_negation = negation.replace(
         "pub fn f(a: i64) -> i64\n",
         "pub fn f(a: i64) -> i64\n  requires a > -9223372036854775808\n",
@@ -718,11 +764,8 @@ pub fn f() -> u64
   x + x
 }
 "#;
-    rejected(
-        "direct-call-overflow-bad",
-        overflow,
-        "checked Add upper bound",
-    );
+    clean("direct-call-overflow-bad", overflow);
+    assert_runtime_trap("direct-call-overflow-trap", overflow, "f", &[]);
 }
 
 #[test]
@@ -745,10 +788,13 @@ pub fn f() -> u64
         &source.replace("id(7)", "id(8)"),
         "requires of id",
     );
-    rejected(
-        "direct-call-immediate-overflow-bad",
-        &source.replace("+ 28", "+ 18446744073709551615"),
-        "checked Add upper bound",
+    let immediate_overflow = source.replace("+ 28", "+ 18446744073709551615");
+    clean("direct-call-immediate-overflow-bad", &immediate_overflow);
+    assert_runtime_trap(
+        "direct-call-immediate-overflow-trap",
+        &immediate_overflow,
+        "f",
+        &[],
     );
 }
 

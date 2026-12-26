@@ -161,12 +161,16 @@ pub fn main() -> u64
         "explicit-contract-par-overflow",
         &source.replace("  a + b\n}", "  a + b + 18446744073709551615\n}"),
     );
-    let rejected = check(&overflow);
-    assert_eq!(rejected.status.code(), Some(1), "{}", both(&rejected));
+    // Operational overflow is a checked trap, not a contractual rejection
+    // (§3.3/H-1). The facts must not turn it into a wrapped result.
+    let accepted = check(&overflow);
+    assert_eq!(accepted.status.code(), Some(0), "{}", both(&accepted));
+    let trapped = run(&overflow);
+    assert_ne!(trapped.status.code(), Some(0), "{}", both(&trapped));
     assert!(
-        both(&rejected).contains("checked Add upper bound"),
+        both(&trapped).contains("checked arithmetic"),
         "{}",
-        both(&rejected)
+        both(&trapped)
     );
 }
 

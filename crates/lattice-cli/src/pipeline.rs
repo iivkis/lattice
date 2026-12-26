@@ -4,8 +4,7 @@
 //! Every command goes through the *same* function, so `lat stats` can never
 //! report on a program `lat check` would reject: there is one program.
 
-use lattice_ast::core::CertRef;
-use lattice_ast::core::CoreProgram;
+use lattice_ast::core::{ArithMode, CertRef, CoreProgram, Op};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_core::cert_check::{check_proof, LemmaFact, LemmaTable};
@@ -258,6 +257,7 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
         });
     }
     let mut proved = Vec::new();
+    let mut traps = Vec::new();
     for req in &ex.lowered.reqs {
         if let Some(proof) = &req.proof {
             match check_proof(&req.goal, proof, &lemmas) {
@@ -283,9 +283,22 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
         let mut ob = Obligation::new(req.goal.clone(), tactic);
         ob.budget_steps = opts.budget_steps;
         ob.lemmas = lemmas.clone();
-        let outcome = solve(&ob);
-        if let SolveOutcome::Rejected(r) = outcome {
-            diagnostics.push(reject_diagnostic(req, r));
+        match solve(&ob) {
+            SolveOutcome::Proved(proof) => proved.push((req.clone(), proof)),
+            SolveOutcome::Rejected(r) => {
+                // Integer overflow is an operational check (§3.3/H-1): an
+                // undischarged obligation becomes a checked trap, not a rejection.
+                // Keep solver-budget failures as diagnostics: exhausting the
+                // compiler's budget is not evidence that a trap is safe or that
+                // the program is correct. Contractual obligations always reject.
+                if req.kind == ObligationKind::Overflow && r.sub != "SOLVER_BUDGET" {
+                    if let Some(site) = req.site {
+                        traps.push((req.function.clone(), site));
+                        continue;
+                    }
+                }
+                diagnostics.push(reject_diagnostic(req, r));
+            }
         }
     }
     for (req, proof) in proved {
@@ -308,6 +321,48 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
                 }
             }
         }
+    }
+    for (function_name, site) in traps {
+        if let Some(function) = ex
+            .lowered
+            .funcs
+            .iter_mut()
+            .find(|function| function.name == function_name)
+        {
+            if let Some(region) = function.regions.iter_mut().find(|r| r.id == site.region) {
+                if let Some(instruction) = region.instrs.get_mut(site.instr) {
+                    instruction.trap = true;
+                    instruction.cert = None;
+                }
+            }
+        }
+    }
+    // Fail closed at the IR boundary as well: a checked source operation must
+    // have either a certificate or an explicit trap. This covers operations
+    // whose obligation could not be represented by lowering, and prevents a
+    // missing certificate from becoming an unchecked native operation.
+    for function in &mut ex.lowered.funcs {
+        for region in &mut function.regions {
+            for instruction in &mut region.instrs {
+                let unchecked = match &instruction.op {
+                    Op::Arith {
+                        mode: ArithMode::Checked,
+                        ..
+                    }
+                    | Op::Neg { .. } => instruction.cert.is_none(),
+                    _ => false,
+                };
+                if unchecked {
+                    instruction.trap = true;
+                }
+            }
+        }
+    }
+    // Lowering computes hashes before obligations are solved. Recompute after
+    // attaching certificates and trap markers so the public content address
+    // describes the Core that the backends actually receive.
+    for function in &mut ex.lowered.funcs {
+        function.hash = lattice_ast::hash::canonical_fn(function);
     }
     let core = CoreProgram {
         functions: ex.lowered.funcs.clone(),
@@ -573,6 +628,62 @@ mod tests {
         let a = analyze("t.lat", OK, &Options::default());
         assert!(a.diagnostics.is_empty(), "{:?}", messages(&a));
         assert_eq!(a.function_names(), vec!["add"]);
+    }
+
+    #[test]
+    fn overflow_is_certified_or_marked_as_a_trap() {
+        let unproved = analyze(
+            "t.lat",
+            "pub fn f(a: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            &Options::default(),
+        );
+        assert!(unproved.diagnostics.is_empty(), "{:?}", messages(&unproved));
+        let instruction = unproved.core.functions[0].regions[0]
+            .instrs
+            .iter()
+            .find(|instruction| matches!(instruction.op, Op::Arith { .. }))
+            .expect("arithmetic instruction");
+        assert!(instruction.trap);
+        assert!(instruction.cert.is_none());
+        assert_eq!(
+            unproved.core.functions[0].hash,
+            lattice_ast::hash::canonical_fn(&unproved.core.functions[0])
+        );
+
+        let proved = analyze(
+            "t.lat",
+            "pub fn f(a: u64) -> u64 requires a < 10 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            &Options::default(),
+        );
+        assert!(proved.diagnostics.is_empty(), "{:?}", messages(&proved));
+        let instruction = proved.core.functions[0].regions[0]
+            .instrs
+            .iter()
+            .find(|instruction| matches!(instruction.op, Op::Arith { .. }))
+            .expect("arithmetic instruction");
+        assert!(!instruction.trap);
+        assert!(instruction.cert.is_some());
+    }
+
+    #[test]
+    fn overflow_budget_exhaustion_still_rejects() {
+        let opts = Options {
+            budget_steps: 0,
+            ..Options::default()
+        };
+        let analyzed = analyze(
+            "t.lat",
+            "pub fn f(a: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            &opts,
+        );
+        assert!(analyzed.failed());
+        assert!(
+            analyzed.diagnostics.iter().any(|diagnostic| {
+                diagnostic.code.code() == "E4002" && diagnostic.subcode == Some("SOLVER_BUDGET")
+            }),
+            "{:?}",
+            messages(&analyzed)
+        );
     }
 
     #[test]
