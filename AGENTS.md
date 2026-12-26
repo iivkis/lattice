@@ -64,12 +64,24 @@ export PATH="$prefix/bin:$PATH"
 
 ## clang
 
-В текущем snapshot (2026-12-25) `lat` находит clang-совместимый driver `clang`
-на `PATH`; измеренная версия — **clang 18.1.6** (Zig bootstrap,
-`98bc6bf4fc4009888d33941daf6b600d20a42a56`). Отдельная команда `zig` в этом
-snapshot отсутствует. Не следует предполагать, что драйвер предоставляет
-Zig 0.13.0: предыдущая установка `ziglang==0.13.0` — историческая настройка, а
-не текущее измерение. При подготовке окружения фиксируй фактический
+Измерение на 2026-12-26: системного `clang` в snapshot'е **нет** (`which clang`
+пуст, `sudo` недоступен), поэтому драйвер ставится из PyPI и подкладывается в
+`PATH`:
+
+```sh
+python3 -m pip install --user --break-system-packages ziglang   # 0.17.1
+printf '#!/bin/sh\nexec "$HOME/.local/bin/python-zig" cc "$@"\n' > "$HOME/.local/bin/clang"
+chmod +x "$HOME/.local/bin/clang"
+export PATH="$HOME/.local/bin:$PATH"        # clang --version -> clang 22.1.8
+```
+
+`scripts/native-check.sh` принимает именно такой драйвер (`clang` или `zig cc`),
+и `vm == llvm` на нём проходит. `llvm-as` в snapshot'е отсутствует — это
+допустимо (optional: text IR проверяется in-process). Более раннее измерение
+ниже относится к другому snapshot'у. Отдельной команды `zig` нет: пакет
+`ziglang` ставит entry point `python-zig`. Не следует предполагать, что драйвер
+предоставляет Zig 0.13.0: предыдущая установка `ziglang==0.13.0` — историческая
+настройка, а не текущее измерение. При подготовке окружения фиксируй фактический
 `clang --version` и доступность `llvm-as`; нативные проверки выполняются через
 `scripts/native-check.sh`.
 
