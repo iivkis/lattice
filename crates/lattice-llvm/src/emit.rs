@@ -1232,14 +1232,27 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 return;
             }
             if let Some(pred) = op.strip_prefix("cmp:") {
-                let p = match pred {
-                    "Eq" => "eq",
-                    "Ne" => "ne",
-                    "Lt" => "slt",
-                    "Le" => "sle",
-                    "Gt" => "sgt",
-                    "Ge" => "sge",
-                    other => {
+                // An ordering on an unsigned integer is unsigned. `slt` reads a
+                // `u64` above `2^63` (or a `u8` above `127`) as negative, which
+                // reverses the whole ordering and, worse, silently passes a
+                // bounds guard: `Vec::get` with `2^63` took the `Some` edge and
+                // read an element. Equality is sign-agnostic, and a value whose
+                // type the emitter does not know keeps the signed predicate it
+                // had before (`ty_of` answers `i64`), so nothing that used to be
+                // emitted changes by accident. Same rule as `min`/`max` below.
+                let unsigned = matches!(e.ty_of(lhs), LirTy::Int { signed: false, .. });
+                let p = match (pred, unsigned) {
+                    ("Eq", _) => "eq",
+                    ("Ne", _) => "ne",
+                    ("Lt", false) => "slt",
+                    ("Le", false) => "sle",
+                    ("Gt", false) => "sgt",
+                    ("Ge", false) => "sge",
+                    ("Lt", true) => "ult",
+                    ("Le", true) => "ule",
+                    ("Gt", true) => "ugt",
+                    ("Ge", true) => "uge",
+                    (other, _) => {
                         e.fail(format!("unsupported comparison `{other}`"));
                         return;
                     }

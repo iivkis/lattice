@@ -32,7 +32,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **909 passed, 0 failed, 58 harness**; exit 0 |
+| `cargo test --workspace --offline --all-targets` | **913 passed, 0 failed, 59 harness**; exit 0 |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **143 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 12, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
@@ -147,6 +147,22 @@ Box, буферы, итераторы, OS-сервисы, stdx, `#[example]`, `c
 константу 26, укладывающуюся в байт exit-статуса, — это и строже (проверяется
 каждое значение, а не сумма), и 0.03 с вместо минут. Сам дефект решателя открыт
 и записан ниже как D-68.
+
+Четвёртая находка — дыра в границе безопасности, найденная при разборе вопроса
+«нужен ли `unsafe`, чтобы пользоваться `Vec`», и закрытая в этом же pass (D-69).
+Эмиттер LLVM выдавал для любой инструкции `cmp:` знаковые предикаты
+(`slt`/`sle`/`sgt`/`sge`) независимо от знаковости `LirTy::Int`, поэтому
+беззнаковый операнд выше своей знаковой середины читался как отрицательный:
+`255u8 > 1u8` было ложным в native и истинным в VM. Опасная половина — страж:
+`Vec::get` опускается в `i < len` перед загрузкой элемента, и индекс `2^63`
+проходил в ветку `Some`, после чего `mul i64` переполнялось по модулю `2^64` и
+читался элемент 0 (с соседним индексом — за блоком). Безопасная программа, ни
+одного `unsafe`, тихое чтение вне вектора; в VM то же место держит
+`Trap::OutOfBounds`. Теперь предикат выбирается по типу операнда
+(`ult/ule/ugt/uge` для беззнакового, как уже делали `min`/`max` и `mid`),
+`eq`/`ne` не тронуты, неизвестный тип остаётся знаковым. Тесты:
+`tests/comparisons.rs` (4: беззнаковый порядок на `u8/u16/u32/u64` до `u64::MAX`,
+знаковый на `i8…i64`, страж `get` выше `i64::MAX`, и сами предикаты в IR).
 
 Вторая находка этого pass (тоже предсуществующая, `f8c486b`) — D-65 — закрыта
 наполовину. **(1) Строковый литерал теперь кодогенерируется:** литерал — это

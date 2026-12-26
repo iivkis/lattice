@@ -157,9 +157,10 @@ pub fn pick(x: u64) -> u64
         "a phi must not name itself as its predecessor:\n{ir}"
     );
     // The comparison has to be typed by its operands: `icmp sgt i1 %v0, %v1`
-    // was emitted for `x > 3` because a comparison's *result* is a bool.
+    // was emitted for `x > 3` because a comparison's *result* is a bool. The
+    // operand is `u64`, so the ordering predicate itself is unsigned (D-69).
     assert!(
-        ir.contains("icmp sgt i64 "),
+        ir.contains("icmp ugt i64 "),
         "comparison operands keep their own type:\n{ir}"
     );
 }

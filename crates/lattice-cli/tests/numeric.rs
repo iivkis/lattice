@@ -113,8 +113,11 @@ fn mixed_widths_emit_well_typed_ir() {
     );
     // Every comparison names the type of its operands; mixing widths would show
     // up as a `icmp` whose operand was defined at another width, which the
-    // backend cannot emit — the build succeeding is the real check here.
-    assert!(ir.contains("icmp slt i64 "), "comparison is typed:\n{ir}");
+    // backend cannot emit — the build succeeding is the real check here. Both
+    // operands of `below` are `u64` after the `zext`, so the ordering predicate
+    // is unsigned (D-69; it used to be `slt`, which mis-ordered values above
+    // `2^63`).
+    assert!(ir.contains("icmp ult i64 "), "comparison is typed:\n{ir}");
 }
 
 /// An unsuffixed literal takes the type of its context (§2) instead of the
