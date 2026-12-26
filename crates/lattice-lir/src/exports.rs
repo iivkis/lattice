@@ -6,7 +6,7 @@
 
 use crate::erase::{definitely_erased_type, stored_lir_ty, EraseOptions};
 use crate::layout::{Layout, LayoutEnv, Repr};
-use crate::lir::{LirFn, LirTy};
+use crate::lir::{multi_return_layout, LirFn, LirTy};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A field in the C representation of an exported aggregate.
@@ -19,6 +19,18 @@ pub struct CField {
     pub name: String,
     pub offset: u32,
     pub ty: LirTy,
+}
+
+impl CField {
+    fn c_declaration(&self) -> String {
+        fn declarator(ty: &LirTy, name: &str) -> String {
+            if let LirTy::Arr { elem, len } = ty {
+                return declarator(elem, &format!("{name}[{len}]"));
+            }
+            format!("{} {};", ty.c_name(), name)
+        }
+        format!("  {}\n", declarator(&self.ty, &self.name))
+    }
 }
 
 /// A C11 struct layout needed by an export signature.
@@ -34,7 +46,7 @@ impl CStruct {
     pub fn c_declaration(&self) -> String {
         let mut out = format!("typedef struct {} {{\n", self.name);
         for field in &self.fields {
-            out.push_str(&format!("  {} {};\n", field.ty.c_name(), field.name));
+            out.push_str(&field.c_declaration());
         }
         out.push_str(&format!("}} {};\n", self.name));
         out
@@ -113,28 +125,84 @@ pub struct ExportEntry {
     pub hash: String,
 }
 
+/// Name of the caller-owned result structure for a multi-value export.
+pub fn result_struct_name(symbol: &str) -> String {
+    format!("{}_result", symbol)
+}
+
+/// C layout of the result structure used by a multi-value export.  The
+/// structure is deliberately derived from the same erased types as the LIR
+/// function, rather than from a source-level tuple spelling.
+pub fn result_struct(symbol: &str, rets: &[LirTy]) -> Option<CStruct> {
+    // Erased fields and 16-bit floats have no portable C11 result-field
+    // spelling in this ABI.  Arrays, on the other hand, have an explicit C
+    // array declarator and use the same byte layout as `llvm_c_ty`.
+    fn unsupported_field(ty: &LirTy) -> bool {
+        match ty {
+            LirTy::Unit | LirTy::Erased | LirTy::Float { bits: 16 } => true,
+            LirTy::Arr { elem, .. } | LirTy::Ptr { to: elem, .. } => unsupported_field(elem),
+            _ => false,
+        }
+    }
+    if rets.iter().any(unsupported_field) {
+        return None;
+    }
+    let (size, slots) = multi_return_layout(rets)?;
+    let align = rets
+        .iter()
+        .map(|ty| ty.align())
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
+        .unwrap_or(1);
+    Some(CStruct {
+        name: result_struct_name(symbol),
+        size,
+        align,
+        fields: slots
+            .into_iter()
+            .enumerate()
+            .map(|(index, (offset, ty))| CField {
+                name: format!("ret{index}"),
+                offset,
+                ty,
+            })
+            .collect(),
+    })
+}
+
 impl ExportEntry {
     /// The C prototype, e.g. `uint32_t lat_uart_tx_byte(uint8_t tx)`.
     ///
-    /// §7.1 has no multi-value C return ABI. Return `None` for that invalid
-    /// shape instead of inventing a `lat_status` declaration or dropping all
-    /// but the first result. Callers must validate the export table before
-    /// emitting a header.
+    /// A multi-value export returns `void` and takes a trailing pointer to the
+    /// generated `*_result` structure.  The caller owns that storage; the
+    /// callee writes every return field before returning.  This is the C ABI
+    /// counterpart of the internal caller-owned multi-return convention.
     pub fn prototype(&self) -> Option<String> {
-        let ret = match self.rets.as_slice() {
-            [] => "void".to_string(),
-            [ret] => ret.c_name(),
-            _ => return None,
+        let (ret, result_param) = match self.rets.as_slice() {
+            [] => ("void".to_string(), None),
+            [ret] => (ret.c_name(), None),
+            _ => {
+                result_struct(&self.symbol, &self.rets)?;
+                (
+                    "void".to_string(),
+                    Some(format!("{} *out", result_struct_name(&self.symbol))),
+                )
+            }
         };
-        let params = if self.params.is_empty() {
+        let mut params: Vec<String> = self
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("{} a{i}", t.c_name()))
+            .collect();
+        if let Some(param) = result_param {
+            params.push(param);
+        }
+        let params = if params.is_empty() {
             "void".to_string()
         } else {
-            self.params
-                .iter()
-                .enumerate()
-                .map(|(i, t)| format!("{} a{i}", t.c_name()))
-                .collect::<Vec<_>>()
-                .join(", ")
+            params.join(", ")
         };
         Some(format!("{ret} {}({params})", self.symbol))
     }
@@ -233,7 +301,16 @@ impl ExportTable {
             s.push_str(&c.c_declaration());
             s.push('\n');
         }
+        let mut result_structs = BTreeSet::new();
         for e in &self.entries {
+            if e.rets.len() > 1 {
+                if let Some(result) = result_struct(&e.symbol, &e.rets) {
+                    if result_structs.insert(result.name.clone()) {
+                        s.push_str(&result.c_declaration());
+                        s.push('\n');
+                    }
+                }
+            }
             if let Some(prototype) = e.prototype() {
                 s.push_str(&format!("{prototype};\n"));
             } else {
@@ -241,7 +318,7 @@ impl ExportTable {
                 // `validate_program` rejects the program before this header is
                 // used by the normal build pipeline.
                 s.push_str(&format!(
-                    "/* rejected multi-value export {}; see E5001 */\n",
+                    "/* rejected export {} with an unsupported result layout */\n",
                     e.symbol
                 ));
             }
@@ -325,20 +402,52 @@ mod tests {
     }
 
     #[test]
-    fn multi_value_exports_have_no_fabricated_c_prototype() {
+    fn multi_value_exports_use_caller_owned_result_storage() {
         let e = ExportEntry {
             name: "pair".into(),
             symbol: "lat_pair".into(),
-            params: vec![],
-            rets: vec![LirTy::int(64, false), LirTy::int(64, false)],
+            params: vec![LirTy::int(8, false)],
+            rets: vec![LirTy::int(64, false), LirTy::int(32, true)],
             hash: "00".into(),
         };
-        assert_eq!(e.prototype(), None);
+        assert_eq!(
+            e.prototype().as_deref(),
+            Some("void lat_pair(uint8_t a0, lat_pair_result *out)")
+        );
         let mut table = ExportTable::default();
         table.entries.push(e);
         let header = table.header();
-        assert!(!header.contains("lat_status"));
-        assert!(header.contains("rejected multi-value export"));
+        assert!(header.contains("typedef struct lat_pair_result"));
+        assert!(header.contains("uint64_t ret0;"));
+        assert!(header.contains("int32_t ret1;"));
+        assert!(header.contains("void lat_pair(uint8_t a0, lat_pair_result *out);"));
+        assert!(!header.contains("rejected export"));
+    }
+
+    #[test]
+    fn array_result_fields_use_c_array_declarators() {
+        let e = ExportEntry {
+            name: "array_pair".into(),
+            symbol: "array_pair".into(),
+            params: vec![LirTy::int(8, false)],
+            rets: vec![
+                LirTy::Arr {
+                    elem: Box::new(LirTy::int(8, false)),
+                    len: 3,
+                },
+                LirTy::int(64, false),
+            ],
+            hash: "00".into(),
+        };
+        let mut table = ExportTable::default();
+        table.entries.push(e);
+        let header = table.header();
+        assert!(header.contains("uint8_t ret0[3];"), "{header}");
+        assert!(header.contains("uint64_t ret1;"), "{header}");
+        assert!(
+            header.contains("void array_pair(uint8_t a0, array_pair_result *out);"),
+            "{header}"
+        );
     }
 
     #[test]

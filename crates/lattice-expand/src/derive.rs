@@ -6,11 +6,11 @@
 //! (trait resolution, linearity, effects, costs). This module only validates
 //! the closed derive family (`E2008`) and produces the bodies.
 //!
-//! Implemented in this build: `Clone`, `Eq`, `Ord` (structs and enums) and
-//! `Default` (structs). `Debug`, `Hash`, `Free`, `Serialize`, `Deserialize`
-//! and enum `Default` are named by the closed set but their generators are
-//! not implemented yet; they are rejected with `E2008/DERIVE_NOT_IMPLEMENTED`
-//! rather than silently ignored (see DEVIATIONS D-34).
+//! Implemented in this build: `Clone`, `Eq`, `Ord`, `Free` (structs and
+//! enums), and `Default` (structs and enums with one `#[default]` unit
+//! variant). `Debug`, `Hash`, `Serialize`, and `Deserialize` are named by the
+//! closed set but their generators are not implemented yet; they are rejected
+//! with `E2008/DERIVE_NOT_IMPLEMENTED` rather than silently ignored.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::*;
@@ -30,7 +30,7 @@ pub const DERIVE_NAMES: &[&str] = &[
 ];
 
 /// Derives whose generator exists in this build.
-const IMPLEMENTED: &[&str] = &["Clone", "Eq", "Ord", "Default"];
+const IMPLEMENTED: &[&str] = &["Clone", "Eq", "Ord", "Free", "Default"];
 
 /// Expand every `#[derive]` in `items` (recursing into inline modules),
 /// appending the generated impls directly after their type definition.
@@ -139,10 +139,10 @@ fn derive_names(item: &Item, diags: &mut Vec<Diagnostic>) -> Vec<String> {
 }
 
 /// Field types of a type definition, in declaration order.
-fn field_types(item: &Item) -> Vec<&Type> {
+fn field_types(item: &Item) -> Vec<Type> {
     match &item.kind {
-        ItemKind::Struct(s) => s.fields.iter().map(|f| &f.ty).collect(),
-        ItemKind::Enum(e) => e.variants.iter().flat_map(|v| v.payload.iter()).collect(),
+        ItemKind::Struct(s) => s.fields.iter().map(|f| f.ty.clone()).collect(),
+        ItemKind::Enum(e) => e.variants.iter().flat_map(|v| v.payload_types()).collect(),
         _ => Vec::new(),
     }
 }
@@ -188,16 +188,10 @@ fn derive_one(item: &Item, name: &str, diags: &mut Vec<Diagnostic>) -> Option<It
             format!("`#[derive({name})]` {what} is not implemented in this build (SPEC §12.2)"),
         )
     };
-    if !IMPLEMENTED.contains(&name) || (name == "Default" && is_enum) {
-        let what = if is_enum && name == "Default" {
-            "on an enum (needs `#[default]` variant attributes)"
-        } else {
-            "for this type shape"
-        };
-        diags.push(not_impl(what));
-        return None;
-    }
-    if matches!(name, "Eq" | "Ord") {
+    // Validate the float exclusion before reporting that a generator is absent:
+    // `Hash` has the same axiomatic exclusion even though its traversal is not
+    // implemented in this build.
+    if matches!(name, "Eq" | "Ord" | "Hash") {
         let float = |n: &str| n == "f32" || n == "f64";
         if field_types(item).iter().any(|t| any_path(t, &float)) {
             diags.push(e2008(
@@ -208,15 +202,33 @@ fn derive_one(item: &Item, name: &str, diags: &mut Vec<Diagnostic>) -> Option<It
             return None;
         }
     }
-    if generics
-        .params
-        .iter()
-        .any(|p| matches!(p, GenericParam::Const(..)))
-    {
-        diags.push(not_impl("for types with const generic parameters"));
+    if !IMPLEMENTED.contains(&name) {
+        diags.push(not_impl("for this type shape"));
         return None;
     }
-
+    if name == "Default" && is_enum {
+        let ItemKind::Enum(e) = &item.kind else {
+            unreachable!()
+        };
+        let defaults: Vec<&VariantDecl> = e
+            .variants
+            .iter()
+            .filter(|v| {
+                v.attrs
+                    .iter()
+                    .any(|a| matches!(a, Attr::Plain { name, .. } if name.name == "default"))
+            })
+            .collect();
+        if defaults.len() != 1 || !defaults[0].payload.is_empty() || !defaults[0].fields.is_empty()
+        {
+            diags.push(e2008(
+                item.span,
+                "DEFAULT_VARIANT",
+                "enum Default requires exactly one #[default] unit variant (SPEC §12.2)".into(),
+            ));
+            return None;
+        }
+    }
     let self_ty = self_text(&type_name, generics);
     let body = match &item.kind {
         ItemKind::Struct(s) => struct_body(name, &type_name, &self_ty, s),
@@ -268,7 +280,10 @@ fn derive_one(item: &Item, name: &str, diags: &mut Vec<Diagnostic>) -> Option<It
                 args.push(TypeArg::Type(Type::path(Path::new(vec![id.clone()], span))));
                 params.push(GenericParam::Type(id.clone(), bounds));
             }
-            GenericParam::Const(..) => return None,
+            GenericParam::Const(id, ty) => {
+                args.push(TypeArg::Type(Type::path(Path::new(vec![id.clone()], span))));
+                params.push(GenericParam::Const(id.clone(), ty.clone()));
+            }
         }
     }
     imp.generics = Generics {
@@ -364,6 +379,23 @@ fn struct_body(trait_name: &str, type_name: &str, self_ty: &str, s: &StructDecl)
                 inits.join(", ")
             )
         }
+        "Free" => {
+            let bindings = fields
+                .iter()
+                .map(|f| format!("{f},"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let frees = s
+                .fields
+                .iter()
+                .rev()
+                .map(|f| format!("{}.free();", f.name.name))
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "fn free(self: own Self) -> () {{ let {type_name} {{ {bindings} }} = self; {frees} }}"
+            )
+        }
         "Eq" => {
             let pairs: Vec<(String, String)> = fields
                 .iter()
@@ -396,12 +428,45 @@ fn enum_body(trait_name: &str, type_name: &str, self_ty: &str, e: &EnumDecl) -> 
     let wild = |n: usize| -> Vec<String> { vec!["_".to_string(); n] };
     let vpath = |v: &VariantDecl| format!("{type_name}::{}", v.name.name);
     match trait_name {
+        "Default" => {
+            let variant = e
+                .variants
+                .iter()
+                .find(|v| {
+                    v.attrs
+                        .iter()
+                        .any(|a| matches!(a, Attr::Plain { name, .. } if name.name == "default"))
+                })
+                .expect("validated default variant");
+            format!("fn default() -> {self_ty} {{ {} }}", vpath(variant))
+        }
+        "Free" => {
+            let arms: Vec<String> = e
+                .variants
+                .iter()
+                .map(|v| {
+                    let count = v.payload_types().len();
+                    let names = names("a", count);
+                    let frees = names
+                        .iter()
+                        .rev()
+                        .map(|name| format!("{name}.free();"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    format!("{} => {{ {frees} }},", variant_pat(&vpath(v), &names))
+                })
+                .collect();
+            format!(
+                "fn free(self: own Self) -> () {{ match self {{ {} }} }}",
+                arms.join(" ")
+            )
+        }
         "Clone" => {
             let arms: Vec<String> = e
                 .variants
                 .iter()
                 .map(|v| {
-                    let a = names("a", v.payload.len());
+                    let a = names("a", v.payload_types().len());
                     let built: Vec<String> = a.iter().map(|x| format!("{x}.clone()")).collect();
                     let rhs = if a.is_empty() {
                         vpath(v)
@@ -419,8 +484,8 @@ fn enum_body(trait_name: &str, type_name: &str, self_ty: &str, e: &EnumDecl) -> 
         "Eq" => {
             let mut arms = Vec::new();
             for v in &e.variants {
-                let a = names("a", v.payload.len());
-                let b = names("b", v.payload.len());
+                let a = names("a", v.payload_types().len());
+                let b = names("b", v.payload_types().len());
                 let pairs: Vec<(String, String)> = a
                     .iter()
                     .cloned()
@@ -445,10 +510,10 @@ fn enum_body(trait_name: &str, type_name: &str, self_ty: &str, e: &EnumDecl) -> 
         "Ord" => {
             let mut arms = Vec::new();
             for (i, v) in e.variants.iter().enumerate() {
-                let a = names("a", v.payload.len());
+                let a = names("a", v.payload_types().len());
                 let mut inner = Vec::new();
                 for (j, w) in e.variants.iter().enumerate() {
-                    let b_names = names("b", w.payload.len());
+                    let b_names = names("b", w.payload_types().len());
                     let rhs = if i == j {
                         let pairs: Vec<(String, String)> = a
                             .iter()
@@ -464,7 +529,7 @@ fn enum_body(trait_name: &str, type_name: &str, self_ty: &str, e: &EnumDecl) -> 
                     let pat = if i == j {
                         variant_pat(&vpath(w), &b_names)
                     } else {
-                        variant_pat(&vpath(w), &wild(w.payload.len()))
+                        variant_pat(&vpath(w), &wild(w.payload_types().len()))
                     };
                     inner.push(format!("{pat} => {rhs},"));
                 }

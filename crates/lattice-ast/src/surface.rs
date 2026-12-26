@@ -832,6 +832,7 @@ pub struct UseDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldDecl {
+    pub attrs: Vec<Attr>,
     pub vis: Vis,
     pub name: Ident,
     pub ty: Type,
@@ -847,9 +848,29 @@ pub struct StructDecl {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct VariantDecl {
+    pub attrs: Vec<Attr>,
     pub name: Ident,
+    /// Tuple payload types. Named-variant fields are retained separately in
+    /// `fields`; `payload_types` provides the flattened declaration order for
+    /// type/ownership analysis.
     pub payload: Vec<Type>,
+    pub fields: Vec<FieldDecl>,
+    pub named: bool,
     pub span: Span,
+}
+
+impl VariantDecl {
+    pub fn payload_types(&self) -> Vec<Type> {
+        if self.named {
+            self.fields.iter().map(|field| field.ty.clone()).collect()
+        } else {
+            self.payload.clone()
+        }
+    }
+
+    pub fn is_named(&self) -> bool {
+        self.named
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -18,10 +18,12 @@ mod settings;
 use args::{usage_error, Args};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_expand::gates::CrateShape;
-use lattice_lir::erase::{erase_program, validate_program, EraseOptions, EraseReport};
+use lattice_lir::erase::{
+    erase_program, result_layout, validate_program, EraseOptions, EraseReport,
+};
 use lattice_lir::lir::{LirFn, LirProgram, LirTy};
 use lattice_llvm::driver::{build, Artifacts, BuildTarget};
-use lattice_llvm::emit::EmitOptions;
+use lattice_llvm::emit::{EmitOptions, NativeResult};
 use lattice_llvm::toolchain::Toolchain;
 use lattice_runtime::replay::Replay;
 use lattice_runtime::verify::{check_replay, ReplayVerdict};
@@ -29,6 +31,7 @@ use lattice_runtime::LATR_VERSION;
 use lattice_tool::json::{cegss, json_array, json_diagnostic, json_object, Json};
 use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
 use pipeline::{analyze_file, tool_diagnostic, Options};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 /// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
@@ -396,13 +399,42 @@ fn cmd_build(args: &Args) -> Result<i32, String> {
     build_with(&a, target, &out, args)
 }
 
+/// Preserve source-level `Result` layout information for the native `main`
+/// shim.  LIR alone contains only an opaque aggregate pointer, so deriving an
+/// error payload from that pointer would be ambiguous after erasure.
+fn native_result_metadata(a: &pipeline::Analyzed) -> BTreeMap<String, NativeResult> {
+    let Some(expansion) = a.expansion.as_ref() else {
+        return BTreeMap::new();
+    };
+    let layout = pipeline::layout_env(expansion);
+    a.core
+        .functions
+        .iter()
+        .filter_map(|function| {
+            let [return_ty] = function.rets.as_slice() else {
+                return None;
+            };
+            let result = result_layout(return_ty, &layout)?;
+            Some((
+                function.name.clone(),
+                NativeResult {
+                    size: result.size,
+                    align: result.align,
+                    error_offset: result.error_offset,
+                    error_ty: result.error_ty,
+                },
+            ))
+        })
+        .collect()
+}
+
 fn build_with(
     a: &pipeline::Analyzed,
     target: BuildTarget,
     out: &str,
     args: &Args,
 ) -> Result<i32, String> {
-    let (lir, _erase) = match erase_checked(a) {
+    let (lir, _erase) = match erase_checked_for_execution(a) {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
     };
@@ -410,6 +442,7 @@ fn build_with(
         triple: args.value("triple").map(|t| t.to_string()),
         strict_fp: args.value("fp-mode") != Some("fast"),
         emit_main: target == BuildTarget::Exe,
+        native_results: native_result_metadata(a),
     };
     let toolchain = Toolchain::detect();
     match build(&lir, &emit, target, &toolchain, out) {
@@ -626,7 +659,7 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Some(e) => e.to_string(),
         None => default_entry(&a)?,
     };
-    let (lir, _erase) = match erase_checked(&a) {
+    let (lir, _erase) = match erase_checked_for_execution(&a) {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
@@ -643,8 +676,32 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
         Ok(rs) => rs,
         Err(d) => return Ok(report_diagnostic(&d, false)),
     };
+    // `--trace` is an implementation-local producer for the `.latr` format:
+    // §15.2 specifies replay, but does not reserve a run flag for writing one.
+    // The VM currently emits capability checks and deterministic `par` schedule
+    // events; a program with no such events deliberately produces an empty v3
+    // trace rather than invented events.
+    let trace_path = args.value("trace");
+    let trace =
+        trace_path.map(|_| std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(0)));
     let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
-    match machine.run(&entry, vals) {
+    if let Some(recorder) = &trace {
+        machine = machine.with_trace(recorder.clone());
+    }
+    let outcome = machine.run(&entry, vals);
+    if let (Some(path), Some(recorder)) = (trace_path, &trace) {
+        recorder.close();
+        if let Err(error) = std::fs::write(path, recorder.encode()) {
+            let d = Diagnostic::new(
+                ErrorCode::Bundle,
+                lattice_ast::Span::dummy(),
+                format!("cannot write trace `{path}`: {error}"),
+            )
+            .with_subcode("TRACE_IO");
+            return Ok(report_one(&a.path, &a.src, &d, args.flag("json")));
+        }
+    }
+    match outcome {
         Ok(outcome) => {
             let text = outcome
                 .rets
@@ -681,7 +738,10 @@ fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
 
 /// Erasure options for an analysed program: the enum names of its type table,
 /// so enum values keep a layout when they cross a region boundary (§11.1).
-fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
+fn erase_options_for_core(
+    a: &pipeline::Analyzed,
+    core: &lattice_ast::core::CoreProgram,
+) -> EraseOptions {
     let layout = a
         .expansion
         .as_ref()
@@ -689,7 +749,7 @@ fn erase_options(a: &pipeline::Analyzed) -> EraseOptions {
         .unwrap_or_default();
     let mut opts = EraseOptions::new(layout);
     if let Some(x) = &a.expansion {
-        collect_exports(&x.items, &mut Vec::new(), &a.core, &mut opts);
+        collect_exports(&x.items, &mut Vec::new(), core, &mut opts);
     }
     opts
 }
@@ -746,11 +806,50 @@ fn collect_exports(
     }
 }
 
+fn erasure_layout_error(message: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Erasure,
+        lattice_ast::Span::dummy(),
+        message.to_string(),
+    )
+    .with_subcode("LIR_INVALID")
+}
+
 /// Erase and reject an inconsistent LIR before it reaches an executor/backend.
-fn erase_checked(a: &pipeline::Analyzed) -> Result<(LirProgram, EraseReport), Diagnostic> {
-    let (lir, report) = erase_program(&a.core, &erase_options(a));
+fn erase_checked_with_core(
+    a: &pipeline::Analyzed,
+    core: &lattice_ast::core::CoreProgram,
+) -> Result<(LirProgram, EraseReport), Diagnostic> {
+    let (lir, report) = erase_program(core, &erase_options_for_core(a, core));
+    if let Some(error) = report.layout_errors.first() {
+        return Err(erasure_layout_error(error));
+    }
     validate_program(&lir)?;
     Ok((lir, report))
+}
+
+/// Inspection layers use the original lowered Core.  In particular, an
+/// uninstantiated const-generic template is not silently converted into an
+/// empty LIR program just because a viewer asked for `--lir`.
+fn erase_checked(a: &pipeline::Analyzed) -> Result<(LirProgram, EraseReport), Diagnostic> {
+    erase_checked_with_core(a, &a.core)
+}
+
+/// Build/run/test/replay execute concrete instances only. Unresolved generic
+/// enum payload layouts are erased in a separate validation core first, so an
+/// invalid template cannot disappear merely because it was not instantiated.
+fn erase_checked_for_execution(
+    a: &pipeline::Analyzed,
+) -> Result<(LirProgram, EraseReport), Diagnostic> {
+    let (core, enum_layout_validation) = a.execution_cores();
+    let (_, report) = erase_program(
+        &enum_layout_validation,
+        &erase_options_for_core(a, &enum_layout_validation),
+    );
+    if let Some(error) = report.layout_errors.first() {
+        return Err(erasure_layout_error(error));
+    }
+    erase_checked_with_core(a, &core)
 }
 
 fn value_text(v: &lattice_vm::value::Value) -> String {
@@ -913,7 +1012,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         })
         .map(|(i, case)| (i, case.name.clone()))
         .collect();
-    let (lir, _erase) = match erase_checked(&a) {
+    let (lir, _erase) = match erase_checked_for_execution(&a) {
         Ok(value) => value,
         Err(d) => {
             if json {
@@ -1424,7 +1523,7 @@ fn cmd_replay(args: &Args) -> Result<i32, String> {
         Ok(rs) => rs,
         Err(d) => return Ok(report_diagnostic(&d, false)),
     };
-    let (lir, _erase) = match erase_checked(&a) {
+    let (lir, _erase) = match erase_checked_for_execution(&a) {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
     };
@@ -1595,8 +1694,8 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_mod_subcommands_exit_three() {
-        assert_eq!(run(&argv("mod replace")), UNAVAILABLE);
+    fn an_unknown_mod_subcommand_is_a_usage_error() {
+        assert_eq!(run(&argv("mod frobnicate")), USAGE);
     }
 
     fn argv(s: &str) -> Vec<String> {
@@ -1604,7 +1703,7 @@ mod tests {
     }
 
     #[test]
-    fn version_is_a_meta_flag_not_a_legacy_command() {
+    fn version_is_a_meta_flag_not_a_command() {
         assert_eq!(run(&argv("--version")), OK);
         assert_eq!(run(&argv("--version=3.0.6")), USAGE);
         assert_eq!(run(&argv("version")), USAGE);

@@ -6,8 +6,9 @@
 //! them (`CertRef`), or nothing when the obligation is checked structurally.
 
 use crate::hash::Hash;
-use crate::surface::{Mode, Type};
+use crate::surface::{Mode, Type, TypeArg};
 use crate::tok::Punct;
+use std::collections::BTreeMap;
 use std::fmt;
 
 pub type ValueId = u32;
@@ -646,6 +647,10 @@ pub struct CoreParam {
 pub struct CoreSignature {
     pub params: Vec<Type>,
     pub rets: Vec<Type>,
+    /// The instantiation environment of a generic callee.  This is metadata for
+    /// monomorphisation, not a runtime operand: const arguments remain closed
+    /// surface expressions until the expansion pass evaluates them.
+    pub generic_args: BTreeMap<String, TypeArg>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

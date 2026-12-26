@@ -25,8 +25,8 @@ use lattice_ast::core::{
 };
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    BinOp, Block, Expr, ExprKind, FnDecl, Ident, Lit, Mode, ParamKind, Path, Pattern, Stmt, Type,
-    TypeArg, TypeKind, UnOp,
+    BinOp, Block, Expr, ExprKind, FieldInit, FnDecl, Ident, Lit, Mode, ParamKind, Path, Pattern,
+    Stmt, Type, TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
 use lattice_core::cert_check::{AxiomApp, ProofCert};
@@ -164,6 +164,10 @@ struct Bind {
     live: bool,
     owns: bool,
     span: Span,
+    /// Incremented for every declaration or assignment, including same-value
+    /// assignments.  Scope exit uses this to invalidate facts even when the
+    /// operand itself did not change.
+    generation: u64,
     is_state: bool,
 }
 
@@ -181,8 +185,56 @@ enum Ctx {
 /// Whether a binding can be safely unfolded in a pure contract expression.
 /// This is deliberately narrow: arbitrary calls, mutable state, and effectful
 /// expressions never become ghost definitions.
+fn contract_borrow_alias(e: &Expr) -> Option<Expr> {
+    let ExprKind::Unary {
+        op: UnOp::Deref,
+        expr,
+    } = &e.kind
+    else {
+        return None;
+    };
+    if contract_path_name(expr).is_some() {
+        Some((**expr).clone())
+    } else {
+        None
+    }
+}
+
+/// Return the bytes of a literal `Arr::from_static` constructor.  This is
+/// deliberately structural: a source name or a diagnostic rendering is not
+/// enough to identify an array, and a shadowed binding must not inherit an
+/// older literal's contents.
+fn static_array_bytes(e: &Expr) -> Option<Vec<u8>> {
+    let call = match &e.kind {
+        ExprKind::Call { .. } => e,
+        ExprKind::Unary {
+            op: UnOp::Deref,
+            expr,
+        } => expr.as_ref(),
+        _ => return None,
+    };
+    let ExprKind::Call { callee, args } = &call.kind else {
+        return None;
+    };
+    let ExprKind::Path { path, .. } = &callee.kind else {
+        return None;
+    };
+    if path.segments.len() < 2
+        || path.segments[path.segments.len() - 2].name != "Arr"
+        || path.segments.last()?.name != "from_static"
+        || args.len() != 1
+    {
+        return None;
+    }
+    match &args[0].kind {
+        ExprKind::Lit(Lit::Str(text)) => Some(text.as_bytes().to_vec()),
+        ExprKind::Lit(Lit::ByteStr(bytes)) => Some(bytes.clone()),
+        _ => None,
+    }
+}
+
 fn contract_def_expr(e: &Expr) -> bool {
-    if lin_of(e).is_some() {
+    if lin_of(e).is_some() || static_array_bytes(e).is_some() {
         return true;
     }
     // A truncating division is a pure source definition too.  Keep the
@@ -952,6 +1004,7 @@ fn subst(e: &Expr, map: &BTreeMap<String, Expr>) -> Expr {
                 **e = subst(e, map);
             }
         }
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => subst_block(block, map),
         ExprKind::If {
             cond,
             then_block,
@@ -1325,15 +1378,27 @@ fn normalize_contract_expr(
             **expr = normalize_contract_expr(expr, defs, bound, fuel - 1, inline)?;
         }
         ExprKind::Call { callee, args } => {
-            **callee = normalize_contract_expr(callee, defs, bound, fuel - 1, inline)?;
+            // A callee is a function name, not a value binding.  In
+            // particular, `let mid = mid(lo, hi)` must not expand the callee
+            // `mid` through the definition of the local `mid` and recurse
+            // until the normalization fuel is exhausted.
+            let _ = callee;
             for arg in args {
                 *arg = normalize_contract_expr(arg, defs, bound, fuel - 1, inline)?;
             }
         }
         ExprKind::MethodCall {
-            recv, call_args, ..
+            recv,
+            name,
+            call_args,
+            ..
         } => {
-            **recv = normalize_contract_expr(recv, defs, bound, fuel - 1, inline)?;
+            // A bound array already carries the length facts for its source
+            // identity.  Expanding that identity to a literal or alias here
+            // would manufacture a fresh `#len(expression)` atom instead.
+            if !(name.name == "len" && call_args.is_empty() && contract_path_name(recv).is_some()) {
+                **recv = normalize_contract_expr(recv, defs, bound, fuel - 1, inline)?;
+            }
             for arg in call_args {
                 *arg = normalize_contract_expr(arg, defs, bound, fuel - 1, inline)?;
             }
@@ -1353,6 +1418,23 @@ fn normalize_contract_expr(
                 **end = normalize_contract_expr(end, defs, bound, fuel - 1, inline)?;
             }
             if range_end.is_none() {
+                // A literal static array has a finite, known contents.  Fold
+                // only an in-range literal index; an arbitrary or out-of-range
+                // index remains a read atom and must be proved by a case split
+                // or rejected, never assigned a fabricated byte.
+                if let (Some(bytes), Some(index)) = (static_array_bytes(recv), const_int(index)) {
+                    if let Ok(index) = usize::try_from(index) {
+                        if let Some(byte) = bytes.get(index) {
+                            return Some(Expr::new(
+                                ExprKind::Lit(Lit::Int {
+                                    value: *byte as i128,
+                                    suffix: None,
+                                }),
+                                e.span,
+                            ));
+                        }
+                    }
+                }
                 // A read of a value-form `if` or block is not a linear ghost
                 // atom.  Push the read into each branch before proving it.
                 match &recv.kind {
@@ -1506,6 +1588,45 @@ fn normalize_contract_expr(
     Some(out)
 }
 
+fn collect_contract_linear_replacements(e: &Expr, out: &mut BTreeMap<String, Expr>) {
+    match &e.kind {
+        ExprKind::Binary {
+            op: BinOp::Eq,
+            lhs,
+            rhs,
+        } => {
+            // A path can be replaced by a distinct linear expression under
+            // this equality.  Reject circular rules such as `x == x + 1`;
+            // they are not a definition of `x` and must not drive congruence.
+            if let Some(name) = contract_path_name(rhs) {
+                if contract_path_name(lhs).is_none()
+                    && lin_of(lhs).is_some()
+                    && !expr_mentions_any(lhs, &BTreeSet::from([name.clone()]))
+                {
+                    out.insert(name, (**lhs).clone());
+                }
+            }
+            if let Some(name) = contract_path_name(lhs) {
+                if contract_path_name(rhs).is_none()
+                    && lin_of(rhs).is_some()
+                    && !expr_mentions_any(rhs, &BTreeSet::from([name.clone()]))
+                {
+                    out.insert(name, (**rhs).clone());
+                }
+            }
+        }
+        ExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            collect_contract_linear_replacements(lhs, out);
+            collect_contract_linear_replacements(rhs, out);
+        }
+        _ => {}
+    }
+}
+
 fn collect_contract_index_equalities(e: &Expr, out: &mut Vec<(String, String)>) {
     match &e.kind {
         ExprKind::Binary {
@@ -1538,12 +1659,17 @@ fn collect_contract_index_equalities(e: &Expr, out: &mut Vec<(String, String)>) 
 /// an arbitrary one-direction map would lose equalities such as `i == j` and
 /// `j == k`.
 fn rewrite_contract_equalities(e: &Expr, conditions: &[Expr]) -> Expr {
+    let mut linear_replacements = BTreeMap::new();
+    for condition in conditions {
+        collect_contract_linear_replacements(condition, &mut linear_replacements);
+    }
+    let e = subst(e, &linear_replacements);
     let mut edges = Vec::new();
     for condition in conditions {
         collect_contract_index_equalities(condition, &mut edges);
     }
     if edges.is_empty() {
-        return e.clone();
+        return e;
     }
     let mut adjacency: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (a, b) in edges {
@@ -1574,7 +1700,7 @@ fn rewrite_contract_equalities(e: &Expr, conditions: &[Expr]) -> Expr {
             }
         }
     }
-    subst(e, &replacements)
+    subst(&e, &replacements)
 }
 
 fn contract_path(name: String, span: Span) -> Expr {
@@ -1585,6 +1711,491 @@ fn contract_path(name: String, span: Span) -> Expr {
         },
         span,
     )
+}
+
+/// Compare contract expressions modulo source spans.  Expressions from
+/// separate arms have different spans even when they denote the same value.
+/// The rendered expression is checked as well, so lossy diagnostic rendering
+/// cannot make two different forms equal.
+fn same_contract_expr(a: &Expr, b: &Expr) -> bool {
+    fn key(e: &Expr) -> String {
+        let debug = format!("{e:?}");
+        let mut out = String::with_capacity(debug.len());
+        let mut rest = debug.as_str();
+        while let Some(pos) = rest.find("span: ") {
+            out.push_str(&rest[..pos]);
+            out.push_str("span: ?");
+            rest = &rest[pos + "span: ".len()..];
+            let end = rest.find([',', '}', ')']).unwrap_or(rest.len());
+            rest = &rest[end..];
+        }
+        out.push_str(rest);
+        out
+    }
+    expr_text(a) == expr_text(b) && key(a) == key(b)
+}
+
+/// Keep only contract definitions that have the same source value on every
+/// continuing control-flow path.  A definition from one arm is not a fact at
+/// the join, even when the corresponding runtime binding is merged there.
+fn intersect_contract_defs(contexts: &[BTreeMap<String, Expr>]) -> BTreeMap<String, Expr> {
+    let Some((first, rest)) = contexts.split_first() else {
+        return BTreeMap::new();
+    };
+    first
+        .iter()
+        .filter(|(name, value)| {
+            rest.iter().all(|context| {
+                context
+                    .get(*name)
+                    .is_some_and(|other| same_contract_expr(value, other))
+            })
+        })
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+fn intersect_exprs(contexts: &[Vec<Expr>]) -> Vec<Expr> {
+    let Some((first, rest)) = contexts.split_first() else {
+        return Vec::new();
+    };
+    first
+        .iter()
+        .filter(|expr| {
+            rest.iter()
+                .all(|context| context.iter().any(|other| same_contract_expr(expr, other)))
+        })
+        .cloned()
+        .collect()
+}
+
+/// Return the receiver and fresh index of a linear array read.  Keeping the
+/// source expression (rather than parsing its ghost name) lets the congruence
+/// rule construct exactly the same read atom on both sides.
+fn fresh_index_read(e: &Expr) -> Option<(Expr, String)> {
+    let ExprKind::Index {
+        recv,
+        index,
+        range_end: None,
+        ty_arg: None,
+        ..
+    } = &e.kind
+    else {
+        return None;
+    };
+    let name = contract_path_name(index)?;
+    if !name.starts_with("#qc") {
+        return None;
+    }
+    Some(((**recv).clone(), name))
+}
+
+fn collect_fresh_index_reads(e: &Expr, out: &mut Vec<Expr>) {
+    let mut candidates = Vec::new();
+    collect_quantifier_candidates(e, &mut candidates);
+    out.extend(
+        candidates
+            .into_iter()
+            .filter(|candidate| fresh_index_read(candidate).is_some()),
+    );
+}
+
+fn contains_index_expr(e: &Expr) -> bool {
+    let mut candidates = Vec::new();
+    collect_quantifier_candidates(e, &mut candidates);
+    candidates
+        .iter()
+        .any(|candidate| matches!(&candidate.kind, ExprKind::Index { .. }))
+}
+
+fn contains_static_array_read(e: &Expr) -> bool {
+    let mut candidates = Vec::new();
+    collect_quantifier_candidates(e, &mut candidates);
+    candidates.iter().any(|candidate| {
+        matches!(&candidate.kind, ExprKind::Index { recv, range_end: None, .. }
+            if static_array_bytes(recv).is_some())
+    })
+}
+
+fn has_index_bound_guard(e: &Expr, name: &str, op: BinOp, bound: i128) -> bool {
+    match &e.kind {
+        ExprKind::Binary {
+            op: actual,
+            lhs,
+            rhs,
+            ..
+        } if actual == &op => {
+            let left =
+                contract_path_name(lhs) == Some(name.to_string()) && const_int(rhs) == Some(bound);
+            let right =
+                contract_path_name(rhs) == Some(name.to_string()) && const_int(lhs) == Some(bound);
+            left || right
+                || has_index_bound_guard(lhs, name, op.clone(), bound)
+                || has_index_bound_guard(rhs, name, op.clone(), bound)
+        }
+        ExprKind::Binary { lhs, rhs, .. } => {
+            has_index_bound_guard(lhs, name, op.clone(), bound)
+                || has_index_bound_guard(rhs, name, op.clone(), bound)
+        }
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => block
+            .tail
+            .as_deref()
+            .is_some_and(|tail| has_index_bound_guard(tail, name, op, bound)),
+        ExprKind::Unary { expr, .. } => has_index_bound_guard(expr, name, op, bound),
+        _ => false,
+    }
+}
+
+/// Recognize the equality guard installed by the congruence split.  Empty
+/// blocks are transparent to the linear guard parser but deliberately opaque
+/// to `rewrite_contract_equalities`, so the guard survives until emission.
+fn has_path_equality_guard(e: &Expr, a: &str, b: &str) -> bool {
+    match &e.kind {
+        ExprKind::Block(block) if block.stmts.is_empty() => block
+            .tail
+            .as_deref()
+            .is_some_and(|tail| has_path_equality_guard(tail, a, b)),
+        ExprKind::Unary {
+            op: UnOp::Not,
+            expr,
+        } => has_path_equality_guard(expr, a, b),
+        ExprKind::Binary {
+            op: BinOp::Eq | BinOp::Ne,
+            lhs,
+            rhs,
+            ..
+        } => {
+            let (Some(left), Some(right)) = (contract_path_name(lhs), contract_path_name(rhs))
+            else {
+                return false;
+            };
+            (left == a && right == b) || (left == b && right == a)
+        }
+        _ => false,
+    }
+}
+
+fn contract_guard_block(e: Expr) -> Expr {
+    let span = e.span;
+    Expr::new(
+        ExprKind::Block(Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(e)),
+            span,
+        }),
+        span,
+    )
+}
+
+fn quantified_parts(e: &Expr) -> Option<(&[lattice_ast::surface::Param], &Expr)> {
+    let ExprKind::Quantified {
+        forall: true,
+        params,
+        body,
+    } = &e.kind
+    else {
+        return None;
+    };
+    Some((params, body))
+}
+
+fn quantified_int(value: i128, span: Span) -> Expr {
+    Expr::new(
+        ExprKind::Lit(Lit::Int {
+            value,
+            suffix: None,
+        }),
+        span,
+    )
+}
+
+/// The exact integer domain of a quantified parameter.  This is used in both
+/// directions: a universal goal gets an arbitrary member of the domain, while
+/// a universal assumption may only be instantiated with a member of it.
+/// `Nat[lo..hi]` is a closed interval; `Fin[n]` is `0 <= k < n`.
+fn quantified_param_range_conditions(
+    param: &lattice_ast::surface::Param,
+    value: &Expr,
+    map: &BTreeMap<String, Expr>,
+    span: Span,
+) -> Option<Vec<Expr>> {
+    let ParamKind::Named { ty, .. } = &param.kind else {
+        return None;
+    };
+    let head = head_name(ty);
+    let args = type_args(ty);
+    let mut conditions = Vec::new();
+    match head.as_str() {
+        "Int" => {}
+        "Nat" => {
+            if args.is_empty() {
+                conditions.push(contract_cmp(
+                    BinOp::Le,
+                    &quantified_int(0, span),
+                    value,
+                    span,
+                ));
+            } else if args.len() == 1 {
+                let TypeArg::Range(lo, hi) = &args[0] else {
+                    return None;
+                };
+                conditions.push(contract_cmp(BinOp::Le, &subst(lo, map), value, span));
+                if let Some(hi) = hi {
+                    conditions.push(contract_cmp(BinOp::Le, value, &subst(hi, map), span));
+                }
+            } else {
+                return None;
+            }
+        }
+        "Fin" => {
+            if args.len() != 1 {
+                return None;
+            }
+            let n = type_arg_expr(&args[0])?;
+            conditions.push(contract_cmp(
+                BinOp::Le,
+                &quantified_int(0, span),
+                value,
+                span,
+            ));
+            conditions.push(contract_cmp(BinOp::Lt, value, &subst(&n, map), span));
+        }
+        _ => {
+            let (lo, hi) = fixed_integer_bounds(ty)?;
+            conditions.push(contract_cmp(
+                BinOp::Le,
+                &quantified_int(lo, span),
+                value,
+                span,
+            ));
+            conditions.push(contract_cmp(
+                BinOp::Le,
+                value,
+                &quantified_int(hi, span),
+                span,
+            ));
+        }
+    }
+    Some(conditions)
+}
+
+/// Check the linear shape once with dummy witnesses.  Actual instantiation is
+/// still required at each obligation; this check only rejects unsupported
+/// contract syntax early instead of failing again for every obligation.
+fn quantified_clause_supported(e: &Expr) -> bool {
+    let Some((params, body)) = quantified_parts(e) else {
+        return false;
+    };
+    let mut map = BTreeMap::new();
+    for param in params {
+        let ParamKind::Named { name, .. } = &param.kind else {
+            return false;
+        };
+        let value = quantified_int(0, e.span);
+        let Some(ranges) = quantified_param_range_conditions(param, &value, &map, e.span) else {
+            return false;
+        };
+        for condition in ranges {
+            if linear_condition_cases(&condition, true).is_none() {
+                return false;
+            }
+        }
+        map.insert(name.name.clone(), value);
+    }
+    linear_condition_cases(&subst(body, &map), true).is_some()
+}
+
+/// Split only the top-level conjunction of a loop invariant.  Quantified
+/// components are handled as universally quantified assumptions; arithmetic
+/// components can be added directly as linear hypotheses.
+fn loop_invariant_components(e: &Expr) -> Vec<Expr> {
+    if let ExprKind::Binary {
+        op: BinOp::And,
+        lhs,
+        rhs,
+    } = &e.kind
+    {
+        let mut out = loop_invariant_components(lhs);
+        out.extend(loop_invariant_components(rhs));
+        out
+    } else {
+        vec![e.clone()]
+    }
+}
+
+/// Whether every component of a loop invariant has a proof/assumption
+/// representation in the existing linear contract machinery.  This is a
+/// fail-closed shape check; actual proof obligations are still emitted.
+fn loop_invariant_supported(e: &Expr) -> bool {
+    loop_invariant_components(e).iter().all(|component| {
+        if matches!(component.kind, ExprKind::Quantified { .. }) {
+            quantified_clause_supported(component)
+        } else {
+            linear_condition_cases(component, true).is_some()
+        }
+    })
+}
+
+fn instantiate_quantified_with_values(e: &Expr, values: &[Expr]) -> Option<Expr> {
+    let (params, body) = quantified_parts(e)?;
+    if params.len() != values.len() {
+        return None;
+    }
+    let mut map = BTreeMap::new();
+    for (param, value) in params.iter().zip(values) {
+        let ParamKind::Named { name, .. } = &param.kind else {
+            return None;
+        };
+        map.insert(name.name.clone(), value.clone());
+    }
+    Some(subst(body, &map))
+}
+
+fn quantified_range_conditions(e: &Expr, values: &[Expr]) -> Option<Vec<Expr>> {
+    let (params, _) = quantified_parts(e)?;
+    if params.len() != values.len() {
+        return None;
+    }
+    // Bounds may mention earlier binders, so install each value only after
+    // constructing that parameter's range.  This also avoids capturing a
+    // candidate that happens to use a later binder's source name.
+    let mut map = BTreeMap::new();
+    let mut conditions = Vec::new();
+    for (param, value) in params.iter().zip(values) {
+        let ParamKind::Named { name, .. } = &param.kind else {
+            return None;
+        };
+        conditions.extend(quantified_param_range_conditions(
+            param, value, &map, e.span,
+        )?);
+        map.insert(name.name.clone(), value.clone());
+    }
+    Some(conditions)
+}
+
+/// Collect the linear expressions and index operands from a pure value.  This
+/// is used only as a finite set of *instantiation candidates* for universal
+/// assumptions; it never turns an expression into an assumed fact by itself.
+fn collect_quantifier_candidates(e: &Expr, out: &mut Vec<Expr>) {
+    if lin_of(e).is_some() {
+        out.push(e.clone());
+    }
+    match &e.kind {
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
+            collect_quantifier_candidates_in_block(block, out);
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            collect_quantifier_candidates(cond, out);
+            collect_quantifier_candidates_in_block(then_block, out);
+            if let Some(other) = else_block {
+                collect_quantifier_candidates(other, out);
+            }
+        }
+        ExprKind::Tuple(items) => {
+            for item in items {
+                collect_quantifier_candidates(item, out);
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Propagate(expr)
+        | ExprKind::Await(expr) => collect_quantifier_candidates(expr, out),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            collect_quantifier_candidates(lhs, out);
+            collect_quantifier_candidates(rhs, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_quantifier_candidates(callee, out);
+            for arg in args {
+                collect_quantifier_candidates(arg, out);
+            }
+        }
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => {
+            collect_quantifier_candidates(recv, out);
+            for arg in call_args {
+                collect_quantifier_candidates(arg, out);
+            }
+        }
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            collect_quantifier_candidates(recv, out);
+        }
+        ExprKind::Index {
+            recv,
+            index,
+            range_end,
+            ..
+        } => {
+            collect_quantifier_candidates(recv, out);
+            collect_quantifier_candidates(index, out);
+            if let Some(Some(end)) = range_end {
+                collect_quantifier_candidates(end, out);
+            }
+        }
+        ExprKind::StructLit { fields, base, .. } => {
+            for field in fields {
+                collect_quantifier_candidates(&field.value, out);
+            }
+            if let Some(base) = base {
+                collect_quantifier_candidates(base, out);
+            }
+        }
+        ExprKind::TryElse { expr, handler, .. } => {
+            collect_quantifier_candidates(expr, out);
+            collect_quantifier_candidates_in_block(handler, out);
+        }
+        ExprKind::Implies { lhs, rhs, .. } => {
+            collect_quantifier_candidates(lhs, out);
+            collect_quantifier_candidates(rhs, out);
+        }
+        // A quantified body has its own binders.  Do not leak those names into
+        // the enclosing function's candidate environment.
+        ExprKind::Quantified { .. } => {}
+        ExprKind::Match { .. }
+        | ExprKind::For { .. }
+        | ExprKind::While { .. }
+        | ExprKind::Fold { .. }
+        | ExprKind::Par { .. }
+        | ExprKind::Closure { .. }
+        | ExprKind::MacroCall { .. }
+        | ExprKind::Builtin(_)
+        | ExprKind::Lit(_)
+        | ExprKind::Path { .. } => {}
+    }
+}
+
+fn collect_quantifier_candidates_in_block(block: &Block, out: &mut Vec<Expr>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Assert { cond: value, .. }
+            | Stmt::Done { value, .. }
+            | Stmt::Yield { value, .. }
+            | Stmt::Stop { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Value(value) => collect_quantifier_candidates(value, out),
+            Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
+                for value in values {
+                    collect_quantifier_candidates(value, out);
+                }
+            }
+            Stmt::Next { assigns, .. } => {
+                for assign in assigns {
+                    collect_quantifier_candidates(&assign.value, out);
+                }
+            }
+            Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        collect_quantifier_candidates(tail, out);
+    }
 }
 
 fn contract_not(e: &Expr) -> Expr {
@@ -1627,6 +2238,14 @@ fn proof_tactic(p: Option<&lattice_ast::surface::Proof>) -> String {
 }
 
 pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
+    if let ExprKind::Block(block) = &e.kind {
+        if block.stmts.is_empty() {
+            if let Some(tail) = block.tail.as_deref() {
+                return constraints_of(tail, positive);
+            }
+        }
+        return None;
+    }
     if let ExprKind::Lit(Lit::Bool(value)) = &e.kind {
         // A true literal contributes no constraint; a false literal is the
         // unsatisfiable goal `1 <= 0`.  This also makes `true && P` and
@@ -1685,6 +2304,14 @@ pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
 /// hypotheses; keeping that distinction is essential for sound branch
 /// refinement.
 fn linear_condition_cases(e: &Expr, positive: bool) -> Option<Vec<Vec<LinExpr>>> {
+    if let ExprKind::Block(block) = &e.kind {
+        if block.stmts.is_empty() {
+            if let Some(tail) = block.tail.as_deref() {
+                return linear_condition_cases(tail, positive);
+            }
+        }
+        return None;
+    }
     if let ExprKind::Lit(Lit::Bool(value)) = &e.kind {
         return Some(if *value == positive {
             vec![Vec::new()]
@@ -1973,7 +2600,25 @@ fn expr_mentions_any(e: &Expr, names: &BTreeSet<String>) -> bool {
                 || matches!(range_end, Some(Some(end)) if expr_mentions_any(end, names))
         }
         ExprKind::Tuple(exprs) => exprs.iter().any(|e| expr_mentions_any(e, names)),
-        _ => false,
+        ExprKind::Quantified { params, body, .. } => {
+            let mut free = names.clone();
+            for param in params {
+                if let ParamKind::Named { name, .. } = &param.kind {
+                    free.remove(&name.name);
+                }
+            }
+            expr_mentions_any(body, &free)
+        }
+        ExprKind::Implies { lhs, rhs, .. } => {
+            expr_mentions_any(lhs, names) || expr_mentions_any(rhs, names)
+        }
+        _ => {
+            // Unsupported expression forms must not hide a free occurrence
+            // from invalidation.  Debug rendering covers the complete syntax
+            // tree; a false positive only drops a fact or skips an equality.
+            let text = format!("{e:?}");
+            names.iter().any(|name| ghost_mentions(&text, name))
+        }
     }
 }
 
@@ -2163,6 +2808,11 @@ fn merge_branch_envs(
             if live_paths.is_empty() {
                 continue;
             }
+            bind.generation = live_paths
+                .iter()
+                .filter_map(|b| b.map(|b| b.generation))
+                .max()
+                .unwrap_or(bind.generation);
             bind.moved = live_paths.iter().any(|b| b.is_none_or(|b| b.moved));
             bind.live = live_paths.iter().any(|b| b.is_some_and(|b| b.live));
             if live_paths.len() == 1 {
@@ -2287,12 +2937,45 @@ impl FoldSpec {
     }
 }
 
+type ContractJoinContext = (
+    Vec<LinExpr>,
+    BTreeMap<String, VarRange>,
+    BTreeMap<String, Expr>,
+    Vec<Expr>,
+);
+
 #[derive(Clone)]
 struct ScopeSnapshot {
     hyps: Vec<LinExpr>,
     ranges: BTreeMap<String, VarRange>,
     env: Vec<BTreeMap<String, Bind>>,
     preserve_hyps: bool,
+    quantified_requires: Vec<Expr>,
+    loop_invariants: Vec<Expr>,
+    quantifier_candidates: Vec<Expr>,
+    comparison_sources: BTreeMap<ValueId, (Expr, Expr)>,
+    shadow_names: BTreeMap<(String, u32), String>,
+    shadow_contract_defs: BTreeMap<(String, u32), BTreeMap<String, Expr>>,
+    contract_defs: BTreeMap<String, Expr>,
+}
+
+#[derive(Clone)]
+struct StateUpdate {
+    name: String,
+    value: Expr,
+    region: RegionId,
+}
+
+/// A `done` path of a fold.  The path's facts cannot be left in the general
+/// hypothesis stack when the body scope closes, but they are valid at the
+/// fold exit and can be transferred to the bindings of its result.
+#[derive(Clone)]
+struct FoldDone {
+    value: Expr,
+    hyps: Vec<LinExpr>,
+    ranges: BTreeMap<String, VarRange>,
+    loop_invariants: Vec<Expr>,
+    local_names: BTreeSet<String>,
 }
 
 struct FoldSpec {
@@ -2312,6 +2995,10 @@ struct FoldSpec {
     /// body block has to survive the block's scope closing, which is where the
     /// back edge reads it.
     step: BTreeMap<String, Expr>,
+    /// Source-ordered state assignments in an explicit `fold`.  Unlike
+    /// `step`, these records retain their CFG region: a `next` in one arm must
+    /// not inherit an assignment from a sibling arm.
+    updates: Vec<StateUpdate>,
     /// Scope depth of the loop body, so an assignment inside a nested scope can
     /// be recognised as conditional.
     body_depth: usize,
@@ -2326,6 +3013,9 @@ struct FoldSpec {
     /// `u64`, and typing the exit as `()` made the exit parameter disagree with
     /// the value passed into it.
     done_ty: Option<Type>,
+    /// This fold is the function's result-producing tail.  Its `done` paths
+    /// are therefore function exits, not merely loop exits.
+    function_result: bool,
 }
 
 // `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
@@ -2342,6 +3032,11 @@ pub struct Lowerer<'a> {
     /// Declared result of the function whose body block is about to be lowered;
     /// taken by that block so nested blocks do not see it (D-47).
     fn_body_ret: Option<Type>,
+    /// The function body's tail is a fold/for/while whose `done` values are
+    /// function results.  Those exits must be checked individually; the fold
+    /// expression itself is not a linear contract expression.
+    function_tail_fold: bool,
+    fn_ensures_checked_at_fold_exit: bool,
     expected: Option<Type>,
     /// The pattern of the `let` whose value is being lowered. A `par` uses this
     /// only to avoid declaring the same lane name twice when the surrounding
@@ -2351,6 +3046,13 @@ pub struct Lowerer<'a> {
     generic_bounds: BTreeMap<String, Vec<String>>,
     leaked: BTreeSet<(String, u32, u32)>,
     regions: Vec<CoreRegion>,
+    /// Structured parent region for each CFG region.  This is lowering
+    /// metadata, not an additional runtime edge; it lets fold proof updates
+    /// distinguish a dominating assignment from a sibling-branch assignment.
+    region_parents: BTreeMap<RegionId, RegionId>,
+    /// Incoming hypotheses/ranges at region entry.  These are deliberately
+    /// separate from `hyps`, which assignments invalidate on the current path.
+    region_contexts: BTreeMap<RegionId, (Vec<LinExpr>, BTreeMap<String, VarRange>)>,
     cur: usize,
     next_region: u32,
     next_value: u32,
@@ -2389,6 +3091,10 @@ pub struct Lowerer<'a> {
     state_slots: u32,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
+    /// Done paths collected while lowering a fold body, keyed by its exit.
+    fold_done_paths: BTreeMap<RegionId, Vec<FoldDone>>,
+    /// Done-path records attached to the SSA value of a completed fold.
+    fold_results: BTreeMap<ValueId, Vec<FoldDone>>,
     /// Types of the values the lowering created, keyed by value id. The SSA
     /// threading pass needs them to type the parameters it captures: a captured
     /// value typed `()` is a ghost and is erased, which would silently drop the
@@ -2397,6 +3103,10 @@ pub struct Lowerer<'a> {
     /// Generic arguments inferred for each direct call.  Contract clauses use
     /// these substitutions as well as the ordinary parameter/result mapping.
     call_generic_args: BTreeMap<ValueId, BTreeMap<String, TypeArg>>,
+    /// Source operands of primitive three-way comparisons, keyed by the SSA
+    /// value of their `Ordering` result.  The facts are installed only in the
+    /// corresponding match arm.
+    comparison_sources: BTreeMap<ValueId, (Expr, Expr)>,
     /// Names that may not be assigned: a `for` loop's index (§3.3).
     fixed: Vec<String>,
     /// Old ghost names retired by the current pattern-binding operation.  A
@@ -2405,17 +3115,35 @@ pub struct Lowerer<'a> {
     /// facts such as `let x = x + 1`.
     rebound_ghost: BTreeMap<String, String>,
     next_shadow: u32,
+    next_binding_generation: u64,
     /// Parameter names in `requires`/`ensures` always denote entry values,
     /// even when a body binding shadows them.
     entry_names: BTreeSet<String>,
     entry_ghost: BTreeMap<String, String>,
     /// Pure source-level definitions used only while translating contracts.
-    /// They are invalidated on assignment and versioned on shadowing; they are
-    /// never assumptions about an arbitrary call result.
+    /// They are invalidated on assignment, versioned on shadowing, and
+    /// intersected at control-flow joins; they are never assumptions about an
+    /// arbitrary call result.
     contract_defs: BTreeMap<String, Expr>,
     /// Alternative linear hypothesis sets for `requires` clauses.  A
     /// disequality is a disjunction, so one inequality cannot represent it.
     require_cases: Vec<Vec<LinExpr>>,
+    /// Universal `requires` clauses are retained as assumptions, rather than
+    /// being mistaken for a single arbitrary linear hypothesis.  They are
+    /// instantiated only at expressions relevant to an individual obligation;
+    /// every instantiation is a consequence of the original universal claim.
+    quantified_requires: Vec<Expr>,
+    /// Invariants of enclosing loops whose entry and preservation obligations
+    /// have been lowered.  They are kept separate from entry requirements so
+    /// shadowing can continue to version the latter without losing the loop's
+    /// induction context.
+    loop_invariants: Vec<Expr>,
+    /// Source expressions available for those instantiations.  Keeping the
+    /// expressions (rather than only their printed names) is important for
+    /// indices such as `mid + 1`, whose ghost read symbol is not itself a
+    /// linear expression.
+    quantifier_candidates: Vec<Expr>,
+    quantified_error_reported: bool,
     next_quantifier: u32,
     /// Memoize proof states within one return-path instantiation.  `None`
     /// marks an active state, so a malformed normalization cycle fails closed
@@ -2428,6 +3156,8 @@ pub struct Lowerer<'a> {
     proof_context: u64,
     /// The retired ghost name associated with each shadowing binding site.
     shadow_names: BTreeMap<(String, u32), String>,
+    /// Contract definitions immediately before each lexical shadowing site.
+    shadow_contract_defs: BTreeMap<(String, u32), BTreeMap<String, Expr>>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -2438,12 +3168,16 @@ impl<'a> Lowerer<'a> {
             fn_name,
             self_ty: None,
             fn_body_ret: None,
+            function_tail_fold: false,
+            fn_ensures_checked_at_fold_exit: false,
             expected: None,
             destination_pattern: None,
             generic_names: BTreeSet::new(),
             generic_bounds: BTreeMap::new(),
             leaked: BTreeSet::new(),
             regions: Vec::new(),
+            region_parents: BTreeMap::new(),
+            region_contexts: BTreeMap::new(),
             cur: 0,
             next_region: 1,
             next_value: 0,
@@ -2472,20 +3206,29 @@ impl<'a> Lowerer<'a> {
             fn_return_names: Vec::new(),
             state_slots: 0,
             fold_specs: Vec::new(),
+            fold_done_paths: BTreeMap::new(),
+            fold_results: BTreeMap::new(),
             value_ty: BTreeMap::new(),
             call_generic_args: BTreeMap::new(),
+            comparison_sources: BTreeMap::new(),
             fixed: Vec::new(),
             rebound_ghost: BTreeMap::new(),
             next_shadow: 0,
+            next_binding_generation: 0,
             entry_names: BTreeSet::new(),
             entry_ghost: BTreeMap::new(),
             contract_defs: BTreeMap::new(),
             require_cases: vec![Vec::new()],
+            quantified_requires: Vec::new(),
+            loop_invariants: Vec::new(),
+            quantifier_candidates: Vec::new(),
+            quantified_error_reported: false,
             next_quantifier: 0,
             proof_memo: BTreeMap::new(),
             proof_depth: 0,
             proof_context: 0,
             shadow_names: BTreeMap::new(),
+            shadow_contract_defs: BTreeMap::new(),
         }
     }
 
@@ -2523,6 +3266,11 @@ impl<'a> Lowerer<'a> {
     fn new_region(&mut self, label: &str) -> RegionId {
         let id = self.next_region;
         self.next_region += 1;
+        if let Some(parent) = self.regions.get(self.cur).map(|region| region.id) {
+            self.region_parents.insert(id, parent);
+        }
+        self.region_contexts
+            .insert(id, (self.hyps.clone(), self.ranges.clone()));
         self.regions.push(CoreRegion {
             id,
             label: label.to_string(),
@@ -2535,6 +3283,94 @@ impl<'a> Lowerer<'a> {
 
     fn index_of(&self, id: RegionId) -> usize {
         self.regions.iter().position(|r| r.id == id).unwrap_or(0)
+    }
+
+    fn capture_region_context(&mut self, region: RegionId) {
+        self.region_contexts
+            .insert(region, (self.hyps.clone(), self.ranges.clone()));
+    }
+
+    fn incoming_region_context(
+        &self,
+        region: RegionId,
+    ) -> Option<(Vec<LinExpr>, BTreeMap<String, VarRange>)> {
+        let mut current = Some(region);
+        let mut seen = BTreeSet::new();
+        while let Some(id) = current {
+            if !seen.insert(id) {
+                return None;
+            }
+            if let Some(context) = self.region_contexts.get(&id) {
+                return Some(context.clone());
+            }
+            current = self.region_parents.get(&id).copied();
+        }
+        None
+    }
+
+    /// Whether the already lowered CFG has a path from `start` to `target`.
+    /// Loop head and exit are barriers: an edge from one iteration must not
+    /// make an assignment in a sibling arm appear to dominate another one.
+    fn region_reaches(&self, start: RegionId, target: RegionId, barriers: &[RegionId]) -> bool {
+        if start == target {
+            return true;
+        }
+        let mut pending = vec![start];
+        let mut seen = BTreeSet::new();
+        while let Some(region) = pending.pop() {
+            if region == target {
+                return true;
+            }
+            if barriers.contains(&region) || !seen.insert(region) {
+                continue;
+            }
+            if let Some(core) = self.regions.iter().find(|candidate| candidate.id == region) {
+                pending.extend(core.term.successors());
+            }
+        }
+        false
+    }
+
+    /// Enumerate simple CFG paths to a fold back-edge.  The bound is a
+    /// fail-closed proof-search limit, not a licence to drop an unanalysed path.
+    fn collect_cfg_paths(
+        &self,
+        current: RegionId,
+        target: RegionId,
+        barriers: &[RegionId],
+        path: &mut Vec<RegionId>,
+        seen: &mut BTreeSet<RegionId>,
+        out: &mut Vec<Vec<RegionId>>,
+    ) -> bool {
+        if out.len() >= 64 || path.len() > 128 {
+            return false;
+        }
+        if current == target {
+            out.push(path.clone());
+            return true;
+        }
+        if barriers.contains(&current) || !seen.insert(current) {
+            return true;
+        }
+        let successors = self
+            .regions
+            .iter()
+            .find(|region| region.id == current)
+            .map(|region| region.term.successors())
+            .unwrap_or_default();
+        for next in successors {
+            if barriers.contains(&next) && next != target {
+                continue;
+            }
+            path.push(next);
+            let ok = self.collect_cfg_paths(next, target, barriers, path, seen, out);
+            path.pop();
+            if !ok {
+                return false;
+            }
+        }
+        seen.remove(&current);
+        true
     }
 
     fn emit_to(
@@ -2617,11 +3453,18 @@ impl<'a> Lowerer<'a> {
     /// Attach the resolved call signature to an already emitted call. The call
     /// sites already have the instantiated formal types; this avoids reconstructing
     /// them from a symbol name in `lattice-lir`.
-    fn annotate_call(&mut self, value: ValueId, params: Vec<Type>, rets: Vec<Type>) {
+    fn annotate_call(
+        &mut self,
+        value: ValueId,
+        params: Vec<Type>,
+        rets: Vec<Type>,
+        generic_args: BTreeMap<String, TypeArg>,
+    ) {
         let rets = normalize_return_types(rets);
         let result_ty = signature_result_type(&CoreSignature {
             params: params.clone(),
             rets: rets.clone(),
+            generic_args: generic_args.clone(),
         })
         .unwrap_or_else(|| Type::unit(Span::dummy()));
         self.value_ty.insert(value, result_ty.clone());
@@ -2629,7 +3472,11 @@ impl<'a> Lowerer<'a> {
             for ins in &mut region.instrs {
                 if ins.result == Some(value) {
                     ins.result_ty = Some(result_ty);
-                    ins.signature = Some(CoreSignature { params, rets });
+                    ins.signature = Some(CoreSignature {
+                        params,
+                        rets,
+                        generic_args,
+                    });
                     return;
                 }
             }
@@ -2640,7 +3487,7 @@ impl<'a> Lowerer<'a> {
         let mut params = Vec::with_capacity(args.len() + 1);
         params.push(receiver.clone());
         params.extend(args.iter().cloned());
-        self.annotate_call(value, params, vec![ret]);
+        self.annotate_call(value, params, vec![ret], BTreeMap::new());
     }
 
     fn set_result_ty(&mut self, value: ValueId, ty: Type) {
@@ -2781,29 +3628,13 @@ impl<'a> Lowerer<'a> {
                     None
                 }?;
                 let declared = fields.get(*index as usize)?;
-                let args: Vec<Type> = match &base.kind {
-                    TypeKind::Path { args, .. } => args
-                        .iter()
-                        .filter_map(|a| match a {
-                            TypeArg::Type(t) => Some(t.clone()),
-                            _ => None,
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let generics = &info.generics;
-                if let TypeKind::Path {
-                    path,
-                    args: decl_args,
-                } = &declared.kind
-                {
-                    if decl_args.is_empty() && path.segments.len() == 1 {
-                        if let Some(k) = generics.iter().position(|g| g == &path.segments[0].name) {
-                            return args.get(k).cloned();
-                        }
-                    }
-                }
-                Some(declared.clone())
+                let substitutions: BTreeMap<String, TypeArg> = info
+                    .generics
+                    .iter()
+                    .zip(type_args(&base))
+                    .map(|(name, arg)| (name.clone(), arg.clone()))
+                    .collect();
+                Some(substitute(declared, &substitutions))
             }
             Op::Tuple(_) => {
                 let fields = ins
@@ -2887,6 +3718,7 @@ impl<'a> Lowerer<'a> {
         Some(CoreSignature {
             params,
             rets: signature_return_types(&ret),
+            generic_args: self.generic_substitutions(&signature, &[], &actual, recv),
         })
     }
 
@@ -2896,6 +3728,8 @@ impl<'a> Lowerer<'a> {
     }
 
     fn declare(&mut self, name: &str, ty: Type, op: Operand, label: Label, is_state: bool) {
+        self.next_binding_generation += 1;
+        let generation = self.next_binding_generation;
         if let Operand::Value(v) = &op {
             self.value_ty.entry(*v).or_insert_with(|| ty.clone());
         }
@@ -2935,6 +3769,7 @@ impl<'a> Lowerer<'a> {
                     live: linear,
                     owns,
                     span,
+                    generation,
                     is_state,
                 },
             );
@@ -3208,6 +4043,371 @@ impl<'a> Lowerer<'a> {
         );
     }
 
+    fn report_quantified_require_error(&mut self, req: &Expr) {
+        if self.quantified_error_reported {
+            return;
+        }
+        self.quantified_error_reported = true;
+        self.reject_unsupported_contract(req.span, format!("requires: {}", expr_text(req)));
+    }
+
+    fn report_quantified_loop_error(&mut self, inv: &Expr) {
+        if self.quantified_error_reported {
+            return;
+        }
+        self.quantified_error_reported = true;
+        self.reject_unsupported_contract(inv.span, format!("loop invariant: {}", expr_text(inv)));
+    }
+
+    /// Run a closure with one loop invariant in the assumption context.  The
+    /// saved vector is restored even when lowering returns an error, and a
+    /// nested loop therefore retains its outer induction context.
+    fn with_loop_invariant<T>(&mut self, inv: Option<&Expr>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = self.loop_invariants.clone();
+        if let Some(inv) = inv.filter(|inv| loop_invariant_supported(inv)) {
+            self.loop_invariants.push(inv.clone());
+        }
+        let result = f(self);
+        self.loop_invariants = saved;
+        result
+    }
+
+    /// Extract only conjunctive linear facts from an invariant.  Disjunctive
+    /// and quantified components remain in `loop_invariants` and are handled
+    /// by `require_cases_for_goal`; dropping an unsupported component here is
+    /// conservative, not an assumption.
+    fn loop_linear_hyps(&self, inv: &Expr) -> Vec<LinExpr> {
+        let mut out = Vec::new();
+        for component in loop_invariant_components(inv) {
+            if matches!(component.kind, ExprKind::Quantified { .. }) {
+                continue;
+            }
+            if let Some(cs) = constraints_of(&component, true) {
+                out.extend(cs);
+            }
+        }
+        out
+    }
+
+    /// Names occurring in the current linear context.  They provide both
+    /// relevance filtering and a fallback for compiler-generated ghost
+    /// variables, which have no corresponding source `let` expression.
+    fn quantifier_context_names(&self, goal: &Goal) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let mut add = |expr: &LinExpr| {
+            names.extend(expr.coeffs.keys().cloned());
+        };
+        for constraint in goal.context_constraints() {
+            add(&constraint.expr);
+        }
+        for hyp in &self.hyps {
+            add(hyp);
+        }
+        for case in &self.require_cases {
+            for hyp in case {
+                add(hyp);
+            }
+        }
+        names.extend(self.ranges.keys().cloned());
+        names
+    }
+
+    fn quantifier_candidate_relevant(candidate: &Expr, names: &BTreeSet<String>) -> bool {
+        let text = expr_text(candidate);
+        if text.is_empty() {
+            return false;
+        }
+        names
+            .iter()
+            .any(|name| name == &text || ghost_mentions(name, &text))
+    }
+
+    fn quantifier_candidates_for_goal(&self, goal: &Goal) -> Vec<Expr> {
+        let names = self.quantifier_context_names(goal);
+        let mut candidates = self.quantifier_candidates.clone();
+        // A fresh quantifier variable or a ghost expression can occur in a
+        // goal without having been recorded by `record_value_facts`.
+        for name in &names {
+            let simple = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
+                || name.starts_with("#qc");
+            if simple || name.parse::<i128>().is_ok() {
+                candidates.push(contract_path(name.clone(), Span::dummy()));
+            }
+        }
+        for literal in [0, 1] {
+            candidates.push(Expr::new(
+                ExprKind::Lit(Lit::Int {
+                    value: literal,
+                    suffix: None,
+                }),
+                Span::dummy(),
+            ));
+        }
+        let mut seen = BTreeSet::new();
+        candidates.retain(|candidate| {
+            let text = expr_text(candidate);
+            Self::quantifier_candidate_relevant(candidate, &names) && seen.insert(text)
+        });
+        candidates.sort_by_key(expr_text);
+        candidates
+    }
+
+    /// Whether a candidate occurs in the actual linear goal context.  This is
+    /// deliberately narrower than the function-wide candidate relevance used
+    /// for the fallback: an unrelated comparison must not acquire new proof
+    /// cases merely because it occurs elsewhere in the function.
+    fn quantifier_candidate_in_goal(&self, goal: &Goal, candidate: &Expr) -> bool {
+        let mut names = BTreeSet::new();
+        for constraint in goal.context_constraints() {
+            names.extend(constraint.expr.coeffs.keys().cloned());
+        }
+        names.extend(goal.conclusion.expr.coeffs.keys().cloned());
+        let text = expr_text(candidate);
+        if names
+            .iter()
+            .any(|name| name == &text || ghost_mentions(name, &text))
+        {
+            return true;
+        }
+        lin_of(candidate)
+            .is_some_and(|linear| linear.coeffs.keys().any(|name| names.contains(name)))
+    }
+
+    /// Check for a hypothesis of the form `left <= right` (or the integer
+    /// strict form `left < right`).  Contract guards use these canonical
+    /// linear forms, so this selects an instantiation without asking the
+    /// solver to guess which orientation is useful.
+    fn goal_has_ordered_pair(goal: &Goal, left: &LinExpr, right: &LinExpr) -> bool {
+        let Some(diff) = left.clone().checked_sub(right) else {
+            return false;
+        };
+        [-1, 0, 1].into_iter().any(|constant| {
+            diff.clone()
+                .checked_add(&LinExpr::constant(constant))
+                .is_some_and(|expected| goal.hypotheses.iter().any(|hyp| hyp.expr == expected))
+        })
+    }
+
+    /// Choose a finite set of values for a universal requirement.  Most
+    /// goals retain the historical diagonal instance.  For a two-binder
+    /// index ordering requirement, a fresh index and a comparison index with
+    /// an explicit order in this goal need the corresponding off-diagonal
+    /// instance (for example `sorted[k] <= sorted[mid]`).  Only that one
+    /// instance is added; adding arbitrary pairs would create unhelpful
+    /// vacuous solver cases and would make proof search needlessly explosive.
+    fn quantified_instantiation_tuples(
+        &self,
+        params: &[lattice_ast::surface::Param],
+        goal: &Goal,
+        candidates: &[Expr],
+    ) -> Vec<Vec<Expr>> {
+        let fallback = || vec![vec![candidates[0].clone(); params.len()]];
+        if params.len() != 2 || candidates.is_empty() {
+            return fallback();
+        }
+        let Some(fresh) = candidates.iter().find(|candidate| {
+            contract_path_name(candidate).is_some_and(|name| name.starts_with("#qc"))
+        }) else {
+            return fallback();
+        };
+        // If the goal itself contains two fresh indices and an ordering
+        // between them, instantiate a universal two-binder assumption with
+        // that same ordered pair.  The diagonal fallback would only prove
+        // `P(i, i)` and could not use the assumption to prove `P(i, j)`.
+        let fresh_indices: Vec<Expr> = candidates
+            .iter()
+            .filter(|candidate| {
+                contract_path_name(candidate).is_some_and(|name| name.starts_with("#qc"))
+            })
+            .cloned()
+            .collect();
+        for (index, left) in fresh_indices.iter().enumerate() {
+            for right in fresh_indices.iter().skip(index + 1) {
+                let (Some(left_lin), Some(right_lin)) = (lin_of(left), lin_of(right)) else {
+                    continue;
+                };
+                if Self::goal_has_ordered_pair(goal, &left_lin, &right_lin) {
+                    return vec![vec![left.clone(), right.clone()]];
+                }
+                if Self::goal_has_ordered_pair(goal, &right_lin, &left_lin) {
+                    return vec![vec![right.clone(), left.clone()]];
+                }
+            }
+        }
+        let lets = self.expanded_lets();
+        let mut indices = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (recv, _) in self.comparison_sources.values() {
+            let ExprKind::Index {
+                index,
+                range_end: None,
+                ..
+            } = &recv.kind
+            else {
+                continue;
+            };
+            for selection in [(**index).clone(), subst(index, &lets)] {
+                let Some(value) = self.normalize_contract_expr_versioned(&selection) else {
+                    continue;
+                };
+                if lin_of(&selection).is_none()
+                    || lin_of(&value).is_none()
+                    || !self.quantifier_candidate_in_goal(goal, &selection)
+                    || !self.quantifier_candidate_in_goal(goal, &value)
+                    || !seen.insert(format!("{}|{}", expr_text(&selection), expr_text(&value)))
+                {
+                    continue;
+                }
+                indices.push((selection, value));
+            }
+        }
+        for (selection, value) in indices {
+            let (Some(a), Some(b)) = (lin_of(fresh), lin_of(&selection)) else {
+                continue;
+            };
+            if Self::goal_has_ordered_pair(goal, &a, &b) {
+                return vec![vec![fresh.clone(), value]];
+            }
+            if Self::goal_has_ordered_pair(goal, &b, &a) {
+                return vec![vec![value, fresh.clone()]];
+            }
+        }
+        fallback()
+    }
+
+    /// Expand universal requirements only at source expressions relevant to
+    /// this goal.  Instantiations are combined conjunctively: choosing one
+    /// alternative per instantiation is sound, whereas taking a disjunction
+    /// of different instantiations would not be.
+    fn require_cases_for_goal(&mut self, goal: &Goal) -> Vec<Vec<LinExpr>> {
+        let mut cases = self.require_cases.clone();
+
+        // Plain conjuncts of an active loop invariant are ordinary hypotheses.
+        // Quantified components are instantiated below; in particular, do not
+        // flatten a disequality into both of its alternatives.
+        for inv in self.loop_invariants.clone() {
+            for component in loop_invariant_components(&inv) {
+                if matches!(component.kind, ExprKind::Quantified { .. }) {
+                    continue;
+                }
+                let Some(next) = linear_condition_cases(&component, true) else {
+                    self.report_quantified_loop_error(&inv);
+                    return cases;
+                };
+                cases = cartesian_cases(&cases, &next);
+                cases.retain(|case| !linear_case_contradictory(case));
+            }
+        }
+
+        let mut quantified: Vec<(Expr, bool)> = self
+            .quantified_requires
+            .iter()
+            .cloned()
+            .map(|req| (req, false))
+            .collect();
+        quantified.extend(
+            self.loop_invariants
+                .iter()
+                .flat_map(loop_invariant_components)
+                .filter(|component| matches!(component.kind, ExprKind::Quantified { .. }))
+                .map(|req| (req, true)),
+        );
+        if quantified.is_empty() {
+            return cases;
+        }
+        let candidates = self.quantifier_candidates_for_goal(goal);
+        for (req, is_loop_invariant) in quantified {
+            let Some((params, _)) = quantified_parts(&req) else {
+                if is_loop_invariant {
+                    self.report_quantified_loop_error(&req);
+                } else {
+                    self.report_quantified_require_error(&req);
+                }
+                return cases;
+            };
+            let tuples = if params.is_empty() {
+                // `forall() => P` is just `P`; it must not disappear merely
+                // because there are no witnesses to choose.
+                vec![Vec::<Expr>::new()]
+            } else {
+                if candidates.is_empty() {
+                    continue;
+                }
+                self.quantified_instantiation_tuples(params, goal, &candidates)
+            };
+            let mut instantiated_cases = vec![Vec::new()];
+            for values in tuples {
+                let Some(body) = instantiate_quantified_with_values(&req, &values) else {
+                    if is_loop_invariant {
+                        self.report_quantified_loop_error(&req);
+                    } else {
+                        self.report_quantified_require_error(&req);
+                    }
+                    return cases;
+                };
+                let Some(bounds) = quantified_range_conditions(&req, &values) else {
+                    if is_loop_invariant {
+                        self.report_quantified_loop_error(&req);
+                    } else {
+                        self.report_quantified_require_error(&req);
+                    }
+                    return cases;
+                };
+                // A typed binder restricts the domain; it does not license
+                // assuming that an arbitrary candidate is in that domain.
+                // Instantiate the claim as `bounds -> body`, so an out-of-range
+                // candidate takes the vacuous branch instead of acquiring a
+                // fabricated range fact.
+                let condition = if bounds.is_empty() {
+                    body
+                } else {
+                    let mut lhs = bounds[0].clone();
+                    for bound in bounds.iter().skip(1) {
+                        lhs = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::And,
+                                lhs: Box::new(lhs),
+                                rhs: Box::new(bound.clone()),
+                            },
+                            req.span,
+                        );
+                    }
+                    Expr::new(
+                        ExprKind::Implies {
+                            lhs: Box::new(lhs),
+                            rhs: Box::new(body),
+                            iff: false,
+                        },
+                        req.span,
+                    )
+                };
+                let simplified = self.simplify_contract_constructors(&condition);
+                let Some(mut one) = linear_condition_cases(&simplified, true) else {
+                    if is_loop_invariant {
+                        self.report_quantified_loop_error(&req);
+                    } else {
+                        self.report_quantified_require_error(&req);
+                    }
+                    return cases;
+                };
+                one.retain(|case| !linear_case_contradictory(case));
+                if one.is_empty() {
+                    // This witness is outside the binder's range or
+                    // contradictory with the current context.  It contributes
+                    // no usable fact; other witnesses are still considered.
+                    continue;
+                }
+                instantiated_cases = cartesian_cases(&instantiated_cases, &one);
+            }
+            if instantiated_cases.is_empty() {
+                continue;
+            }
+            cases = cartesian_cases(&cases, &instantiated_cases);
+            cases.retain(|case| !linear_case_contradictory(case));
+        }
+        cases
+    }
+
     fn obligation(
         &mut self,
         kind: ObligationKind,
@@ -3216,7 +4416,7 @@ impl<'a> Lowerer<'a> {
         tactic: &str,
         site: Option<CertSite>,
     ) -> String {
-        let cases = self.require_cases.clone();
+        let cases = self.require_cases_for_goal(&goal);
         let mut last = String::new();
         for case in cases {
             self.obligations += 1;
@@ -3260,6 +4460,65 @@ impl<'a> Lowerer<'a> {
         let defs = self.contract_defs.clone();
         let mut inline = |block: &Block| self.inline_contract_block_versioned(block);
         normalize_contract_expr(e, &defs, &mut BTreeSet::new(), 64, &mut inline)
+    }
+
+    /// Keep entry-value facts available when a branch introduces the first
+    /// fresh identity for an entry parameter.  The other arm may still use
+    /// the source name for its current value, so add renamed copies rather
+    /// than replacing the arm's current facts.  Current-value definitions
+    /// are deliberately not included: they are intersected separately.
+    fn preserve_entry_facts_for_join(
+        &self,
+        saved_hyps: &[LinExpr],
+        saved_ranges: &BTreeMap<String, VarRange>,
+        saved_quantified_requires: &[Expr],
+        saved_entry_ghost: &BTreeMap<String, String>,
+        contexts: &mut [ContractJoinContext],
+    ) {
+        let replacements: BTreeMap<String, String> = self
+            .entry_ghost
+            .iter()
+            .filter(|(name, old)| saved_entry_ghost.get(*name) != Some(*old))
+            .map(|(name, old)| (name.clone(), old.clone()))
+            .collect();
+        if replacements.is_empty() {
+            return;
+        }
+        let expr_replacements: BTreeMap<String, Expr> = replacements
+            .iter()
+            .map(|(name, old)| (name.clone(), contract_path(old.clone(), Span::dummy())))
+            .collect();
+        for context in contexts {
+            let mut entry_hyps = saved_hyps.to_vec();
+            let mut entry_ranges = saved_ranges.clone();
+            for (name, old) in &replacements {
+                entry_hyps = entry_hyps
+                    .iter()
+                    .map(|hyp| rename_ghost_expr(hyp, name, old))
+                    .collect();
+                entry_ranges = entry_ranges
+                    .into_iter()
+                    .map(|(key, range)| (rename_ghost_symbol(&key, name, old), range))
+                    .collect();
+            }
+            for hyp in entry_hyps {
+                if !context.0.contains(&hyp) {
+                    context.0.push(hyp);
+                }
+            }
+            for (key, range) in entry_ranges {
+                context.1.entry(key).or_insert(range);
+            }
+            let entry_quantified: Vec<Expr> = saved_quantified_requires
+                .iter()
+                .map(|expr| subst(expr, &expr_replacements))
+                .collect();
+            for expr in entry_quantified {
+                if !context.3.iter().any(|old| same_contract_expr(old, &expr)) {
+                    context.3.push(expr);
+                }
+            }
+        }
     }
 
     /// Inline a pure contract branch without capturing an older binding when
@@ -3327,7 +4586,7 @@ impl<'a> Lowerer<'a> {
         statement: &str,
         tactic: &str,
     ) -> bool {
-        let Some(guards) = linear_guard_cases(conditions) else {
+        let Some(guards) = self.contract_guard_cases(conditions) else {
             return false;
         };
         for guard in guards {
@@ -3348,7 +4607,7 @@ impl<'a> Lowerer<'a> {
         statement: &str,
         _tactic: &str,
     ) -> bool {
-        let Some(guards) = linear_guard_cases(conditions) else {
+        let Some(guards) = self.contract_guard_cases(conditions) else {
             return false;
         };
         for guard in guards {
@@ -3393,50 +4652,149 @@ impl<'a> Lowerer<'a> {
         let mut map = BTreeMap::new();
         let mut conditions = Vec::new();
         for param in params {
-            let ParamKind::Named { name, ty, .. } = &param.kind else {
+            let ParamKind::Named { name, .. } = &param.kind else {
                 return None;
             };
             let fresh = format!("#qc{}", self.next_quantifier);
             self.next_quantifier += 1;
             let fresh_expr = contract_path(fresh.clone(), body.span);
-            if let Some(bounds) = index_bound(ty) {
-                let zero = Expr::new(
-                    ExprKind::Lit(Lit::Int {
-                        value: 0,
-                        suffix: None,
-                    }),
-                    body.span,
-                );
-                if bounds.lo.is_some() || matches!(head_name(ty).as_str(), "Fin" | "Nat") {
-                    conditions.push(contract_cmp(BinOp::Le, &zero, &fresh_expr, body.span));
-                }
-                if let Some(hi) = bounds.hi_exclusive {
-                    let hi = subst(&hi, &map);
-                    conditions.push(contract_cmp(BinOp::Lt, &fresh_expr, &hi, body.span));
-                }
-            } else if matches!(
-                head_name(ty).as_str(),
-                "u8" | "u16" | "u32" | "u64" | "usize" | "c_size_t" | "c_uint" | "c_ulong"
-            ) {
-                let zero = Expr::new(
-                    ExprKind::Lit(Lit::Int {
-                        value: 0,
-                        suffix: None,
-                    }),
-                    body.span,
-                );
-                conditions.push(contract_cmp(BinOp::Le, &zero, &fresh_expr, body.span));
-            }
+            conditions.extend(quantified_param_range_conditions(
+                param,
+                &fresh_expr,
+                &map,
+                body.span,
+            )?);
             map.insert(name.name.clone(), fresh_expr);
         }
         Some((subst(body, &map), conditions))
+    }
+
+    /// Recognize a source-level enum constructor in a contract.  Keeping this
+    /// syntactic (rather than guessing from a printed `#expr`) lets equality of
+    /// two constructors reduce to their tags and payloads without inventing a
+    /// numeric representation for an enum.
+    fn contract_variant_parts(&self, e: &Expr) -> Option<(String, String, Vec<Expr>)> {
+        let (path, args) = match &e.kind {
+            ExprKind::Path { path, args } if args.is_empty() => (path, Vec::new()),
+            ExprKind::Call { callee, args } => {
+                let ExprKind::Path {
+                    path,
+                    args: type_args,
+                } = &callee.kind
+                else {
+                    return None;
+                };
+                if !type_args.is_empty() {
+                    return None;
+                }
+                (path, args.clone())
+            }
+            _ => return None,
+        };
+        if path.segments.len() == 1 && self.lookup(&path.segments[0].name).is_some() {
+            return None;
+        }
+        let (en, vn) = self.variant_of(path)?;
+        Some((en, vn, args))
+    }
+
+    /// Rewrite constructor equalities in a contract condition without giving
+    /// enums a fictitious integer representation.  Non-constructor atoms are
+    /// retained so the ordinary linear-fragment check can reject them.
+    fn simplify_contract_constructors(&self, e: &Expr) -> Expr {
+        match &e.kind {
+            ExprKind::Binary {
+                op: op @ (BinOp::Eq | BinOp::Ne),
+                lhs,
+                rhs,
+            } => {
+                if let (Some(left), Some(right)) = (
+                    self.contract_variant_parts(lhs),
+                    self.contract_variant_parts(rhs),
+                ) {
+                    if left.0 == right.0 {
+                        if left.1 != right.1 {
+                            return Expr::new(ExprKind::Lit(Lit::Bool(*op == BinOp::Ne)), e.span);
+                        }
+                        if left.2.len() != right.2.len() {
+                            return e.clone();
+                        }
+                        let mut equality = if left.2.is_empty() {
+                            Expr::new(ExprKind::Lit(Lit::Bool(true)), e.span)
+                        } else {
+                            let mut parts = left.2.iter().zip(right.2.iter()).map(|(a, b)| {
+                                let a = self.simplify_contract_constructors(a);
+                                let b = self.simplify_contract_constructors(b);
+                                contract_cmp(BinOp::Eq, &a, &b, e.span)
+                            });
+                            let Some(mut equality) = parts.next() else {
+                                return e.clone();
+                            };
+                            for part in parts {
+                                equality = Expr::new(
+                                    ExprKind::Binary {
+                                        op: BinOp::And,
+                                        lhs: Box::new(equality),
+                                        rhs: Box::new(part),
+                                    },
+                                    e.span,
+                                );
+                            }
+                            equality
+                        };
+                        if *op == BinOp::Ne {
+                            equality = contract_not(&equality);
+                        }
+                        return equality;
+                    }
+                }
+                let mut out = e.clone();
+                if let ExprKind::Binary { lhs, rhs, .. } = &mut out.kind {
+                    **lhs = self.simplify_contract_constructors(lhs);
+                    **rhs = self.simplify_contract_constructors(rhs);
+                }
+                out
+            }
+            ExprKind::Binary { .. } => {
+                let mut out = e.clone();
+                if let ExprKind::Binary { lhs, rhs, .. } = &mut out.kind {
+                    **lhs = self.simplify_contract_constructors(lhs);
+                    **rhs = self.simplify_contract_constructors(rhs);
+                }
+                out
+            }
+            ExprKind::Unary { .. } => {
+                let mut out = e.clone();
+                if let ExprKind::Unary { expr, .. } = &mut out.kind {
+                    **expr = self.simplify_contract_constructors(expr);
+                }
+                out
+            }
+            ExprKind::Implies { .. } => {
+                let mut out = e.clone();
+                if let ExprKind::Implies { lhs, rhs, .. } = &mut out.kind {
+                    **lhs = self.simplify_contract_constructors(lhs);
+                    **rhs = self.simplify_contract_constructors(rhs);
+                }
+                out
+            }
+            _ => e.clone(),
+        }
+    }
+
+    fn contract_guard_cases(&self, conditions: &[Expr]) -> Option<Vec<Vec<LinExpr>>> {
+        let simplified: Vec<Expr> = conditions
+            .iter()
+            .map(|condition| self.simplify_contract_constructors(condition))
+            .collect();
+        linear_guard_cases(&simplified)
     }
 
     /// Complete hypothesis sets for a contract leaf.  Entry `requires` and
     /// local branch guards are alternative cases, so keep their cartesian
     /// product rather than combining incompatible alternatives.
     fn contract_division_contexts(&self, conditions: &[Expr]) -> Option<Vec<Vec<LinExpr>>> {
-        let guards = linear_guard_cases(conditions)?;
+        let guards = self.contract_guard_cases(conditions)?;
         let mut contexts = Vec::new();
         for required in &self.require_cases {
             for guard in &guards {
@@ -3503,6 +4861,90 @@ impl<'a> Lowerer<'a> {
         result
     }
 
+    /// Prove a bounded universal index case split for literal static arrays.
+    /// The negative and out-of-range branches retain their guards; valid
+    /// positions are substituted and normalized to their actual bytes.  The
+    /// bound is deliberately small: an unbounded or large array remains
+    /// outside this proof fragment instead of causing unbounded expansion.
+    fn prove_static_index_cases(
+        &mut self,
+        e: &Expr,
+        positive: bool,
+        conditions: &[Expr],
+        span: Span,
+        statement: &str,
+        tactic: &str,
+    ) -> Option<bool> {
+        let mut reads = Vec::new();
+        collect_fresh_index_reads(e, &mut reads);
+        for read in reads {
+            let Some((recv, name)) = fresh_index_read(&read) else {
+                continue;
+            };
+            let Some(bytes) = static_array_bytes(&recv) else {
+                continue;
+            };
+            if bytes.len() > 8
+                || conditions.iter().any(|condition| {
+                    has_index_bound_guard(condition, &name, BinOp::Lt, 0)
+                        || has_index_bound_guard(condition, &name, BinOp::Ge, bytes.len() as i128)
+                })
+            {
+                continue;
+            }
+            let index = contract_path(name.clone(), span);
+            let len = bytes.len() as i128;
+
+            // An integer index is negative, one of the valid positions, or
+            // at least the array length.  Nat's non-negativity guard makes
+            // the first branch vacuous, but retaining it also makes the split
+            // valid for a signed index and fail closed if it is not vacuous.
+            let negative = contract_cmp(BinOp::Lt, &index, &quantified_int(0, span), span);
+            let mut negative_conditions = conditions.to_vec();
+            negative_conditions.push(negative);
+            if !self.prove_contract_expr(e, positive, &negative_conditions, span, statement, tactic)
+            {
+                return Some(false);
+            }
+
+            for value in 0..bytes.len() {
+                let value = quantified_int(value as i128, span);
+                let replacement = BTreeMap::from([(name.clone(), value.clone())]);
+                let next = subst(e, &replacement);
+                let next_conditions: Vec<Expr> = conditions
+                    .iter()
+                    .map(|condition| subst(condition, &replacement))
+                    .collect();
+                let Some(next) = self.normalize_contract_expr_versioned(&next) else {
+                    return Some(false);
+                };
+                if !self.prove_contract_expr(
+                    &next,
+                    positive,
+                    &next_conditions,
+                    span,
+                    statement,
+                    tactic,
+                ) {
+                    return Some(false);
+                }
+            }
+
+            let outside = contract_cmp(BinOp::Ge, &index, &quantified_int(len, span), span);
+            let mut outside_conditions = conditions.to_vec();
+            outside_conditions.push(outside);
+            return Some(self.prove_contract_expr(
+                e,
+                positive,
+                &outside_conditions,
+                span,
+                statement,
+                tactic,
+            ));
+        }
+        None
+    }
+
     fn prove_contract_expr_uncached(
         &mut self,
         e: &Expr,
@@ -3512,6 +4954,14 @@ impl<'a> Lowerer<'a> {
         statement: &str,
         tactic: &str,
     ) -> bool {
+        // Keep constructor equalities in path guards in the same structural
+        // form as the goal.  Besides making the guards solvable, this lets
+        // `rewrite_contract_equalities` use `mid == k` for congruence.
+        let simplified_conditions: Vec<Expr> = conditions
+            .iter()
+            .map(|condition| self.simplify_contract_constructors(condition))
+            .collect();
+        let conditions = simplified_conditions.as_slice();
         if conditions_contradictory(conditions) {
             return true;
         }
@@ -3533,6 +4983,83 @@ impl<'a> Lowerer<'a> {
             };
             next.extend_from_slice(conditions);
             return self.prove_contract_expr(&body, positive, &next, span, statement, tactic);
+        }
+        // A local static-array binding is a pure definition even though it is
+        // not a linear scalar.  Normalize it before looking for reads, but
+        // only recurse when this actually exposes a static-array read; ordinary
+        // indexed contracts retain their existing proof path.
+        if contains_index_expr(e) {
+            if let Some(normalized) = self.normalize_contract_expr_versioned(e) {
+                if normalized != *e
+                    && (contains_static_array_read(e) || contains_static_array_read(&normalized))
+                {
+                    return self.prove_contract_expr(
+                        &normalized,
+                        positive,
+                        conditions,
+                        span,
+                        statement,
+                        tactic,
+                    );
+                }
+            }
+        }
+        // Constructor equality is structural.  In particular, after a fold
+        // `done Some(mid)` is substituted into `ans == Some(k)`, this becomes
+        // `mid == k`; treating the constructor as an uninterpreted atom would
+        // make the otherwise valid postcondition unprovable.
+        if let ExprKind::Binary {
+            op: op @ (BinOp::Eq | BinOp::Ne),
+            lhs,
+            rhs,
+        } = &e.kind
+        {
+            if let (Some(left), Some(right)) = (
+                self.contract_variant_parts(lhs),
+                self.contract_variant_parts(rhs),
+            ) {
+                if left.0 != right.0 {
+                    return false;
+                }
+                if left.1 != right.1 {
+                    let value = *op == BinOp::Ne;
+                    let literal = Expr::new(ExprKind::Lit(Lit::Bool(value)), e.span);
+                    return self.prove_contract_expr(
+                        &literal, positive, conditions, span, statement, tactic,
+                    );
+                }
+                if left.2.len() != right.2.len() {
+                    return false;
+                }
+                let mut equality = if left.2.is_empty() {
+                    Expr::new(ExprKind::Lit(Lit::Bool(true)), e.span)
+                } else {
+                    let mut parts = left
+                        .2
+                        .iter()
+                        .zip(right.2.iter())
+                        .map(|(a, b)| contract_cmp(BinOp::Eq, a, b, e.span));
+                    let Some(mut equality) = parts.next() else {
+                        return false;
+                    };
+                    for part in parts {
+                        equality = Expr::new(
+                            ExprKind::Binary {
+                                op: BinOp::And,
+                                lhs: Box::new(equality),
+                                rhs: Box::new(part),
+                            },
+                            e.span,
+                        );
+                    }
+                    equality
+                };
+                if *op == BinOp::Ne {
+                    equality = contract_not(&equality);
+                }
+                return self
+                    .prove_contract_expr(&equality, positive, conditions, span, statement, tactic);
+            }
         }
         // A literal outer branch needs no case split at all.  Besides being
         // cheaper, this avoids manufacturing an impossible guard and asking
@@ -3819,7 +5346,95 @@ impl<'a> Lowerer<'a> {
             }
             _ => {}
         }
+        if let Some(result) =
+            self.prove_static_index_cases(e, positive, conditions, span, statement, tactic)
+        {
+            return result;
+        }
+        // Two independent fresh indices may be equal in a solver
+        // counterexample.  Without congruence, reads at those indices are
+        // unrelated atoms and can produce a spurious counterexample (or hide a
+        // real one).  Split only the bounded, same-array/two-fresh-index case;
+        // the equal branch carries both the index and read equalities, while
+        // the unequal branch carries just the index disequality.  The empty
+        // block guards keep these facts intact through equality rewriting.
+        let mut reads = Vec::new();
+        collect_fresh_index_reads(e, &mut reads);
+        let fresh: BTreeSet<String> = reads
+            .iter()
+            .filter_map(|read| fresh_index_read(read).map(|(_, name)| name))
+            .collect();
+        if fresh.len() == 2 {
+            let (a, b) = {
+                let mut names = fresh.into_iter();
+                (names.next().unwrap(), names.next().unwrap())
+            };
+            if !conditions
+                .iter()
+                .any(|condition| has_path_equality_guard(condition, &a, &b))
+            {
+                let index_equality = contract_cmp(
+                    BinOp::Eq,
+                    &contract_path(a.clone(), span),
+                    &contract_path(b.clone(), span),
+                    span,
+                );
+                let mut equal_conditions = conditions.to_vec();
+                equal_conditions.push(contract_guard_block(index_equality.clone()));
+                let mut read_equalities = 0;
+                for left in &reads {
+                    let Some((left_recv, left_index)) = fresh_index_read(left) else {
+                        continue;
+                    };
+                    if left_index != a {
+                        continue;
+                    }
+                    for right in &reads {
+                        let Some((right_recv, right_index)) = fresh_index_read(right) else {
+                            continue;
+                        };
+                        if right_index != b || left_recv != right_recv {
+                            continue;
+                        }
+                        let read_equality = contract_cmp(BinOp::Eq, left, right, span);
+                        if !equal_conditions
+                            .iter()
+                            .any(|condition| expr_text(condition) == expr_text(&read_equality))
+                        {
+                            equal_conditions.push(read_equality);
+                            read_equalities += 1;
+                        }
+                    }
+                }
+                if read_equalities > 0 {
+                    let equal = self.prove_contract_expr(
+                        e,
+                        positive,
+                        &equal_conditions,
+                        span,
+                        statement,
+                        tactic,
+                    );
+                    let mut different_conditions = conditions.to_vec();
+                    different_conditions.push(contract_guard_block(contract_not(&index_equality)));
+                    let different = self.prove_contract_expr(
+                        e,
+                        positive,
+                        &different_conditions,
+                        span,
+                        statement,
+                        tactic,
+                    );
+                    return equal && different;
+                }
+            }
+        }
         let rewritten = rewrite_contract_equalities(e, conditions);
+        let rewritten_conditions: Vec<Expr> = conditions
+            .iter()
+            .map(|condition| rewrite_contract_equalities(condition, conditions))
+            .collect();
+        let conditions = rewritten_conditions.as_slice();
         let Some(contexts) = self.contract_division_contexts(conditions) else {
             return false;
         };
@@ -3900,10 +5515,22 @@ impl<'a> Lowerer<'a> {
     /// The old facts remain available to the initializer under a fresh name,
     /// but can no longer be confused with facts about the new binding.
     fn retire_value_facts(&mut self, name: &str, span: Span) -> String {
+        self.retire_value_facts_inner(name, span, true, true)
+    }
+
+    fn retire_value_facts_inner(
+        &mut self,
+        name: &str,
+        span: Span,
+        version_fold_specs: bool,
+        record_shadow: bool,
+    ) -> String {
         let old = format!("#shadow{}", self.next_shadow);
         self.next_shadow += 1;
-        self.shadow_names
-            .insert((name.to_string(), span.start), old.clone());
+        if record_shadow {
+            self.shadow_names
+                .insert((name.to_string(), span.start), old.clone());
+        }
         let replacement = BTreeMap::from([(
             name.to_string(),
             Expr::new(
@@ -3914,6 +5541,10 @@ impl<'a> Lowerer<'a> {
                 span,
             ),
         )]);
+        if record_shadow {
+            self.shadow_contract_defs
+                .insert((name.to_string(), span.start), self.contract_defs.clone());
+        }
         self.contract_defs = std::mem::take(&mut self.contract_defs)
             .into_iter()
             .map(|(key, value)| {
@@ -3921,6 +5552,53 @@ impl<'a> Lowerer<'a> {
                 (key, subst(&value, &replacement))
             })
             .collect();
+        // Fold clauses are declared outside the body's local scope.  Keep
+        // their source expressions attached to the binding they denoted when
+        // a body `let` shadows that name.  Slot and let *keys* stay source
+        // names: a later definition must replace the current let, while the
+        // old ghost identity remains available in the clause itself.
+        if version_fold_specs {
+            for spec in &mut self.fold_specs {
+                if let Some(inv) = &mut spec.inv {
+                    *inv = subst(inv, &replacement);
+                }
+                if let Some((measure, _)) = &mut spec.meas {
+                    *measure = subst(measure, &replacement);
+                }
+                for (_, value, _) in &mut spec.lets {
+                    *value = subst(value, &replacement);
+                }
+                for value in spec.step.values_mut() {
+                    *value = subst(value, &replacement);
+                }
+                for update in &mut spec.updates {
+                    update.value = subst(&update.value, &replacement);
+                }
+            }
+        }
+        // Clauses and candidates are source expressions, not linear
+        // hypotheses.  They must be versioned too: otherwise a quantified
+        // `requires ... a[i] ...` silently starts denoting the new binding
+        // after `let a = ...`.  `subst` respects quantifier binders.
+        self.quantified_requires = std::mem::take(&mut self.quantified_requires)
+            .into_iter()
+            .map(|expr| subst(&expr, &replacement))
+            .collect();
+        self.loop_invariants = std::mem::take(&mut self.loop_invariants)
+            .into_iter()
+            .map(|expr| subst(&expr, &replacement))
+            .collect();
+        self.quantifier_candidates = std::mem::take(&mut self.quantifier_candidates)
+            .into_iter()
+            .map(|expr| subst(&expr, &replacement))
+            .collect();
+        for (left, right) in self.comparison_sources.values_mut() {
+            *left = subst(left, &replacement);
+            *right = subst(right, &replacement);
+        }
+        for ensures in &mut self.fn_ensures {
+            *ensures = subst(ensures, &replacement);
+        }
         self.hyps = std::mem::take(&mut self.hyps)
             .into_iter()
             .map(|h| rename_ghost_expr(&h, name, &old))
@@ -3937,7 +5615,9 @@ impl<'a> Lowerer<'a> {
             .into_iter()
             .map(|(key, range)| (rename_ghost_symbol(&key, name, &old), range))
             .collect();
-        self.rebound_ghost.insert(name.to_string(), old.clone());
+        if record_shadow {
+            self.rebound_ghost.insert(name.to_string(), old.clone());
+        }
         if self.entry_names.contains(name) {
             let contract_name = self
                 .entry_ghost
@@ -3952,11 +5632,94 @@ impl<'a> Lowerer<'a> {
         old
     }
 
+    fn function_contract_mentions(&self, name: &str) -> bool {
+        let names = BTreeSet::from([name.to_string()]);
+        self.quantified_requires
+            .iter()
+            .any(|expr| expr_mentions_any(expr, &names))
+            || self
+                .require_cases
+                .iter()
+                .flatten()
+                .any(|hyp| hyp.coeffs.keys().any(|key| ghost_mentions(key, name)))
+            || (self.entry_names.contains(name)
+                && self
+                    .fn_ensures
+                    .iter()
+                    .any(|expr| expr_mentions_any(expr, &names)))
+    }
+
+    fn loop_contract_mentions(&self, name: &str) -> bool {
+        if self.fold_specs.is_empty() && self.loop_invariants.is_empty() {
+            return false;
+        }
+        let names = BTreeSet::from([name.to_string()]);
+        if self
+            .loop_invariants
+            .iter()
+            .any(|expr| expr_mentions_any(expr, &names))
+        {
+            return true;
+        }
+        if self.fold_specs.iter().any(|spec| {
+            spec.inv
+                .as_ref()
+                .is_some_and(|expr| expr_mentions_any(expr, &names))
+                || spec
+                    .meas
+                    .as_ref()
+                    .is_some_and(|(expr, _)| expr_mentions_any(expr, &names))
+                || spec
+                    .lets
+                    .iter()
+                    .any(|(_, expr, _)| expr_mentions_any(expr, &names))
+                || spec
+                    .step
+                    .values()
+                    .any(|expr| expr_mentions_any(expr, &names))
+                || spec
+                    .updates
+                    .iter()
+                    .any(|update| expr_mentions_any(&update.value, &names))
+        }) {
+            return true;
+        }
+        if !self.quantified_requires.is_empty() || !self.loop_invariants.is_empty() {
+            if self
+                .quantifier_candidates
+                .iter()
+                .any(|expr| expr_mentions_any(expr, &names))
+            {
+                return true;
+            }
+            if self.comparison_sources.values().any(|(left, right)| {
+                expr_mentions_any(left, &names) || expr_mentions_any(right, &names)
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Drop facts about the old value of a binding before an assignment.  A
     /// hypothesis can mention a binding through a ghost expression (`#len`,
     /// `#field`, or `#mid`), so match names on token boundaries rather than
     /// relying only on the plain source name.
     fn invalidate_value_facts(&mut self, name: &str) {
+        // Assignment invalidates the induction hypothesis on the current path
+        // as well as the ordinary value facts.  `FoldSpec.inv` retains the
+        // declared invariant for the later back-edge proof; it must not be
+        // assumed again by `require_cases_for_goal` after the state changed.
+        let fold_state = self.lookup(name).is_some_and(|binding| binding.is_state)
+            && self
+                .fold_specs
+                .iter()
+                .any(|spec| spec.kind == "fold" && spec.slots.iter().any(|slot| slot == name));
+        if fold_state {
+            let names = BTreeSet::from([name.to_string()]);
+            self.loop_invariants
+                .retain(|inv| !expr_mentions_any(inv, &names));
+        }
         self.hyps.retain(|h| {
             !h.coeffs
                 .keys()
@@ -3987,9 +5750,12 @@ impl<'a> Lowerer<'a> {
     /// Record an assignment only when its value does not refer to the old
     /// binding.  For `x = x + 1`, using the same ghost name on both sides would
     /// assume `x = x + 1`; leaving the value unconstrained is sound, whereas
-    /// that equality is not.  Derived facts for calls and slices are kept on
-    /// `let` bindings, where the new name is distinct from its initializer.
-    /// Struct literals are also recorded field by field after invalidation.
+    /// that equality is not.  Pure source definitions are retained as well so
+    /// aggregate reads can use the assigned value; ordinary invalidation and
+    /// control-flow joins remove them when the value is not known on every
+    /// path.  Derived facts for calls and slices are kept on `let` bindings,
+    /// where the new name is distinct from its initializer.  Struct literals
+    /// are also recorded field by field after invalidation.
     fn record_assignment_value_facts(&mut self, name: &str, value: &Expr) {
         if expr_mentions_any(value, &BTreeSet::from([name.to_string()])) {
             return;
@@ -3997,6 +5763,13 @@ impl<'a> Lowerer<'a> {
         if matches!(value.kind, ExprKind::StructLit { .. }) {
             self.record_struct_literal_facts(name, value);
             return;
+        }
+        // A loop body's definitions belong to its explicit step obligations;
+        // installing one here could make it visible after a possibly empty
+        // loop.  Keep those cases fail-closed instead of exporting the alias.
+        if self.fold_specs.is_empty() && self.loop_invariants.is_empty() && contract_def_expr(value)
+        {
+            self.contract_defs.insert(name.to_string(), value.clone());
         }
         let Some(lin) = lin_of(value) else {
             return;
@@ -4096,6 +5869,27 @@ impl<'a> Lowerer<'a> {
             }
             _ => {}
         }
+    }
+
+    /// Link a source pattern to the SSA result of a direct call.  Contract
+    /// proofs are recorded at call lowering; this separate step runs after
+    /// binding so it cannot accidentally prove them in the new scope.
+    fn link_call_result_for_value(&mut self, pattern: &Pattern, value: &Expr, typed: &Typed) {
+        let ExprKind::Call { callee, .. } = &value.kind else {
+            return;
+        };
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return;
+        };
+        if self.table.function(&self.module, path).is_none()
+            && self.table.standard_in(&self.module, path).is_none()
+        {
+            return;
+        }
+        let Operand::Value(result) = typed.op.clone() else {
+            return;
+        };
+        self.link_call_result_pattern(pattern, &typed.ty, format!("#v{result}"));
     }
 
     /// Instantiate the resolved contract of a direct call.  Preconditions are
@@ -4284,13 +6078,35 @@ impl<'a> Lowerer<'a> {
                 ty: component_ty,
                 label: typed.label,
             };
-            self.record_call_contract_facts(
-                destination_component,
-                &lane.value,
-                &lane_typed,
-                rebound,
-            );
+            self.link_call_result_for_value(destination_component, &lane.value, &lane_typed);
         }
+    }
+
+    fn remember_quantifier_candidates(&mut self, value: &Expr) {
+        let mut found = Vec::new();
+        collect_quantifier_candidates(value, &mut found);
+        for candidate in found {
+            let text = expr_text(&candidate);
+            if !self
+                .quantifier_candidates
+                .iter()
+                .any(|old| expr_text(old) == text)
+            {
+                self.quantifier_candidates.push(candidate);
+            }
+        }
+    }
+
+    /// Record a shared-borrow alias as a source-level contract definition.
+    /// Unlike a numeric equality, this says that reads through the alias and
+    /// reads through its referent have the same meaning.  Ordinary assignment
+    /// invalidation removes the definition when either side is invalidated.
+    fn record_contract_alias(&mut self, name: &str, value: &Expr) -> bool {
+        let Some(alias) = contract_borrow_alias(value) else {
+            return false;
+        };
+        self.contract_defs.insert(name.to_string(), alias);
+        true
     }
 
     /// Facts for a simple source-level binding.  In particular, `.len()` is
@@ -4305,13 +6121,16 @@ impl<'a> Lowerer<'a> {
     ) {
         let value = retired_value_expr(value, rebound);
         let value = &value;
+        self.remember_quantifier_candidates(value);
         let Some(name) = (match pattern {
             Pattern::Bind(id) | Pattern::Own(id) | Pattern::Ref(id) => Some(id.name.clone()),
             _ => None,
         }) else {
             return;
         };
-        if contract_def_expr(value) {
+        if self.record_contract_alias(&name, value) {
+            // A shared borrow is an alias for reads, not an integer value.
+        } else if contract_def_expr(value) {
             self.contract_defs.insert(name.clone(), value.clone());
         } else {
             self.contract_defs.remove(&name);
@@ -4441,6 +6260,13 @@ impl<'a> Lowerer<'a> {
             ranges: self.ranges.clone(),
             env: self.env.clone(),
             preserve_hyps,
+            quantified_requires: self.quantified_requires.clone(),
+            loop_invariants: self.loop_invariants.clone(),
+            quantifier_candidates: self.quantifier_candidates.clone(),
+            comparison_sources: self.comparison_sources.clone(),
+            shadow_names: self.shadow_names.clone(),
+            shadow_contract_defs: self.shadow_contract_defs.clone(),
+            contract_defs: self.contract_defs.clone(),
         });
         self.env.push(BTreeMap::new());
     }
@@ -4455,16 +6281,88 @@ impl<'a> Lowerer<'a> {
             self.env.pop();
             let depth = self.env.len();
             if let Some(snapshot) = self.scope_snapshots.pop() {
+                let mut changed = BTreeSet::new();
+                for (i, scope) in snapshot.env.iter().enumerate() {
+                    for (name, before) in scope {
+                        let after = self.env.get(i).and_then(|s| s.get(name));
+                        if after.is_some_and(|after| {
+                            after.op != before.op || after.generation != before.generation
+                        }) {
+                            changed.insert(name.clone());
+                        }
+                    }
+                }
                 if !snapshot.preserve_hyps {
-                    let mut changed = BTreeSet::new();
-                    for (i, scope) in snapshot.env.iter().enumerate() {
-                        for (name, before) in scope {
-                            let after = self.env.get(i).and_then(|s| s.get(name));
-                            if after.is_some_and(|after| after.op != before.op) {
-                                changed.insert(name.clone());
+                    // A shadow introduced in a nested lexical scope must not
+                    // permanently rename the parent's contract clauses.  The
+                    // function body is the exception: its entry-value renaming
+                    // is needed by the postcondition after this scope closes.
+                    // An assignment to an outer binding is different: its
+                    // versioned requirements must survive this scope exit.
+                    if changed.is_empty() {
+                        self.quantified_requires = snapshot.quantified_requires.clone();
+                    }
+                    self.loop_invariants = snapshot.loop_invariants.clone();
+                    self.quantifier_candidates = snapshot.quantifier_candidates.clone();
+                    self.comparison_sources = snapshot.comparison_sources.clone();
+                    let mut retired: Vec<(String, u32, String)> = self
+                        .shadow_names
+                        .iter()
+                        .filter(|(key, _)| !snapshot.shadow_names.contains_key(*key))
+                        .map(|((name, site), old)| (name.clone(), *site, old.clone()))
+                        .collect();
+                    retired.sort_by_key(|a| std::cmp::Reverse(a.1));
+                    for (name, site, old) in &retired {
+                        let names = BTreeSet::from([name.clone(), old.clone()]);
+                        self.contract_defs.retain(|key, value| {
+                            key != name && key != old && !expr_mentions_any(value, &names)
+                        });
+                        let before = self
+                            .shadow_contract_defs
+                            .get(&(name.clone(), *site))
+                            .cloned()
+                            .unwrap_or_else(|| snapshot.contract_defs.clone());
+                        for (key, value) in &before {
+                            if key == name || key == old || expr_mentions_any(value, &names) {
+                                self.contract_defs.insert(key.clone(), value.clone());
                             }
                         }
                     }
+                    // Fold clauses are lexical too, unlike the function's
+                    // entry postcondition.  Undo only their source-expression
+                    // versioning for shadows introduced in this scope.  Keep
+                    // state-update records themselves: assignments in a
+                    // straight-line nested block still belong to the back edge.
+                    let fold_replacement: BTreeMap<String, Expr> = retired
+                        .iter()
+                        .map(|(name, _, old)| {
+                            (old.clone(), contract_path(name.clone(), Span::dummy()))
+                        })
+                        .collect();
+                    if !fold_replacement.is_empty() {
+                        for spec in &mut self.fold_specs {
+                            if let Some(inv) = &mut spec.inv {
+                                *inv = subst(inv, &fold_replacement);
+                            }
+                            if let Some((measure, _)) = &mut spec.meas {
+                                *measure = subst(measure, &fold_replacement);
+                            }
+                            for (_, value, _) in &mut spec.lets {
+                                *value = subst(value, &fold_replacement);
+                            }
+                            for value in spec.step.values_mut() {
+                                *value = subst(value, &fold_replacement);
+                            }
+                            for update in &mut spec.updates {
+                                update.value = subst(&update.value, &fold_replacement);
+                            }
+                        }
+                    }
+                    // Entry identities belong to the function contract, not
+                    // to the nested lexical scope.  Keep mappings introduced
+                    // here so an ensures clause can still name the entry value.
+                    self.shadow_names = snapshot.shadow_names.clone();
+                    self.shadow_contract_defs = snapshot.shadow_contract_defs.clone();
                     let mentions_changed = |h: &LinExpr| {
                         h.coeffs.keys().any(|key| {
                             changed
@@ -4610,12 +6508,22 @@ impl<'a> Lowerer<'a> {
             _ => Ctx::Fn,
         }];
         self.fn_ensures = decl.clauses.ensures.clone();
+        self.fn_ensures_checked_at_fold_exit = false;
+        self.function_tail_fold = false;
         self.entry_names.clear();
         self.entry_ghost.clear();
         self.contract_defs.clear();
+        self.comparison_sources.clear();
+        self.fold_done_paths.clear();
+        self.fold_results.clear();
         self.require_cases = vec![Vec::new()];
+        self.quantified_requires.clear();
+        self.loop_invariants.clear();
+        self.quantifier_candidates.clear();
+        self.quantified_error_reported = false;
         self.next_quantifier = 0;
         self.shadow_names.clear();
+        self.shadow_contract_defs.clear();
         for p in &decl.params {
             if let Some(name) = p.named() {
                 self.entry_names.insert(name.name.clone());
@@ -4758,11 +6666,34 @@ impl<'a> Lowerer<'a> {
                 self.push_binding_facts(&name.name, &ty);
             }
         }
+        for param in &decl.params {
+            if let Some(name) = param.named() {
+                self.quantifier_candidates
+                    .push(contract_path(name.name.clone(), param.span));
+            }
+        }
+        for state in &decl.state {
+            if let Some(name) = state.named() {
+                self.quantifier_candidates
+                    .push(contract_path(name.name.clone(), state.span));
+            }
+        }
         // Keep every alternative hypothesis set for a `requires` clause.  In
         // particular, `i != j` means `i < j || j < i`; assuming both would be
         // unsound.  Each emitted obligation is proved once per alternative.
         let mut require_cases = vec![Vec::new()];
         for req in &decl.clauses.requires {
+            if let ExprKind::Quantified { forall, .. } = &req.kind {
+                if !forall || !quantified_clause_supported(req) {
+                    self.reject_unsupported_contract(
+                        req.span,
+                        format!("requires: {}", expr_text(req)),
+                    );
+                    continue;
+                }
+                self.quantified_requires.push(req.clone());
+                continue;
+            }
             let Some(next) = linear_condition_cases(req, true) else {
                 self.reject_unsupported_contract(req.span, format!("requires: {}", expr_text(req)));
                 continue;
@@ -4792,11 +6723,25 @@ impl<'a> Lowerer<'a> {
             Ok(v) => {
                 if !matches!(v.ty.kind, TypeKind::Never) {
                     if let Some(tail) = decl.body.tail.as_deref() {
-                        let values = return_value_exprs(
-                            std::slice::from_ref(tail),
-                            self.fn_return_names.len(),
-                        );
-                        self.check_return_ensures(&values, tail.span);
+                        // A direct result-producing fold checks its `done`
+                        // values at the actual exits.  Explicit `return`
+                        // statements have already been checked as well; do
+                        // not substitute the opaque fold expression a second
+                        // time and manufacture an unrelated `#expr` goal.
+                        let checked_at_fold_exit = self.fn_ensures_checked_at_fold_exit
+                            && matches!(
+                                &tail.kind,
+                                ExprKind::Fold { .. }
+                                    | ExprKind::For { .. }
+                                    | ExprKind::While { .. }
+                            );
+                        if !checked_at_fold_exit {
+                            let values = return_value_exprs(
+                                std::slice::from_ref(tail),
+                                self.fn_return_names.len(),
+                            );
+                            self.check_return_ensures(&values, tail.span);
+                        }
                     }
                     self.check_exit_leaks();
                 }
@@ -4954,6 +6899,30 @@ impl<'a> Lowerer<'a> {
         self.materialise(&t)
     }
 
+    /// Canonical runtime variant name.  The historical §14.2 spelling uses
+    /// `Lt`/`Eq`/`Gt`, while the core `Ordering` declaration uses
+    /// `Less`/`Equal`/`Greater`; these are source aliases, not extra tags.
+    fn canonical_variant_name(&self, enum_name: &str, variant: &str) -> Option<String> {
+        let info = self.table.enums.get(enum_name)?;
+        let core_ordering = enum_name == "Ordering"
+            && info.variants.len() == 3
+            && ["Less", "Equal", "Greater"]
+                .iter()
+                .all(|name| info.variants.iter().any(|(actual, _)| actual == name));
+        if core_ordering {
+            return match variant {
+                "Lt" | "Less" => Some("Less".to_string()),
+                "Eq" | "Equal" => Some("Equal".to_string()),
+                "Gt" | "Greater" => Some("Greater".to_string()),
+                _ => None,
+            };
+        }
+        info.variants
+            .iter()
+            .any(|(name, _)| name == variant)
+            .then(|| variant.to_string())
+    }
+
     /// Resolve `E::V` (or a prelude `Some`/`None`/`Ok`/`Err`) to its enum and variant.
     fn variant_of(&self, path: &Path) -> Option<(String, String)> {
         let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
@@ -4968,24 +6937,23 @@ impl<'a> Lowerer<'a> {
                 "Ordering".to_string(),
             ]
         };
-        if let Some(en) = candidates.iter().find(|en| {
-            self.table
-                .enums
-                .get(*en)
-                .is_some_and(|e| e.variants.iter().any(|(n, _)| n == &v))
-        }) {
-            return Some((en.clone(), v));
+        if let Some(en) = candidates
+            .iter()
+            .find(|en| self.canonical_variant_name(en, &v).is_some())
+        {
+            let variant = self.canonical_variant_name(en, &v)?;
+            return Some((en.clone(), variant));
         }
         if segs.len() == 1 {
             let mut found = self
                 .table
                 .enums
-                .iter()
-                .filter(|(_, e)| e.variants.iter().any(|(n, _)| n == &v))
-                .map(|(n, _)| n.clone());
+                .keys()
+                .filter(|en| self.canonical_variant_name(en, &v).is_some());
             if let Some(en) = found.next() {
                 if found.next().is_none() {
-                    return Some((en, v));
+                    let variant = self.canonical_variant_name(en, &v)?;
+                    return Some((en.clone(), variant));
                 }
             }
         }
@@ -5001,13 +6969,27 @@ impl<'a> Lowerer<'a> {
         label: Label,
         span: Span,
     ) -> Typed {
+        self.construct_variant_typed(en, vn, path_type(en, span), payload, label, span)
+    }
+
+    /// Build a variant whose complete type is already known. In particular,
+    /// `?` must retain `Result[T, E]`'s arguments: dropping them makes the
+    /// error payload impossible to lay out during erasure.
+    fn construct_variant_typed(
+        &mut self,
+        en: &str,
+        vn: &str,
+        result_ty: Type,
+        payload: Vec<ValueId>,
+        label: Label,
+        span: Span,
+    ) -> Typed {
         let mut ops = vec![self.sym_operand(vn, span)];
         ops.extend(payload);
-        let result_ty = path_type(en, span);
         let v = self.emit_typed(
             Op::Construct {
                 ty: en.to_string(),
-                variant: None,
+                variant: Some(vn.to_string()),
                 arity: ops.len() as u32,
             },
             ops,
@@ -5030,6 +7012,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         pat: &Pattern,
         val: ValueId,
+        enum_name: &str,
         span: Span,
         yes: RegionId,
         no: RegionId,
@@ -5041,6 +7024,7 @@ impl<'a> Lowerer<'a> {
                     .last()
                     .map(|i| i.name.clone())
                     .unwrap_or_default();
+                let tag = self.canonical_variant_name(enum_name, &tag).unwrap_or(tag);
                 let subs: Vec<(usize, &Pattern)> = args
                     .iter()
                     .flatten()
@@ -5062,14 +7046,14 @@ impl<'a> Lowerer<'a> {
                             variants: 2,
                         },
                         vec![val],
-                        vec![],
+                        vec![LitVal::Sym(tag.clone())],
                     );
                     let next = if k + 1 == n {
                         yes
                     } else {
                         self.new_region("pat.payload")
                     };
-                    self.test_pattern(sub, projected, span, next, no);
+                    self.test_pattern(sub, projected, enum_name, span, next, no);
                     if k + 1 < n {
                         self.cur = self.index_of(next);
                     }
@@ -5223,7 +7207,19 @@ impl<'a> Lowerer<'a> {
         let result = match &block.tail {
             Some(t) => {
                 let r = match fn_ret.as_ref() {
-                    Some(ret) => self.lower_expr_expected(t, Some(ret))?,
+                    Some(ret) => {
+                        let old_function_tail = self.function_tail_fold;
+                        self.function_tail_fold = preserve_hyps
+                            && matches!(
+                                t.kind,
+                                ExprKind::Fold { .. }
+                                    | ExprKind::For { .. }
+                                    | ExprKind::While { .. }
+                            );
+                        let result = self.lower_expr_expected(t, Some(ret));
+                        self.function_tail_fold = old_function_tail;
+                        result?
+                    }
                     None => self.lower_expr(t)?,
                 };
                 if let Some(ret) = &fn_ret {
@@ -5277,12 +7273,13 @@ impl<'a> Lowerer<'a> {
                 self.bind_pattern(pattern, ty.clone(), v.op.clone(), v.label)?;
                 let rebound = self.rebound_ghost.clone();
                 self.record_value_facts(pattern, value, &ty, &rebound);
-                self.record_call_contract_facts(pattern, value, &v, &rebound);
+                self.link_call_result_for_value(pattern, value, &v);
                 self.record_par_binding_facts(pattern, value, &v, &rebound);
                 if let (true, Pattern::Bind(name)) = (annotated, pattern) {
                     self.mark_declared(&name.name);
                 }
                 self.record_fold_let(pattern, value, &ty, &rebound);
+                self.record_fold_result_facts(pattern, &v);
                 if let Some(proof) = by {
                     self.record_proof(proof);
                 }
@@ -5319,9 +7316,44 @@ impl<'a> Lowerer<'a> {
                             )
                             .with_subcode("LEAK"));
                         }
+                        let state_update = self
+                            .lookup(&name.name)
+                            .is_some_and(|binding| binding.is_state)
+                            && self.fold_specs.last().is_some_and(|spec| {
+                                spec.slots.iter().any(|slot| slot == &name.name)
+                            });
+                        let function_contract = self.function_contract_mentions(&name.name);
+                        let loop_contract = self.loop_contract_mentions(&name.name);
+                        let in_loop =
+                            !self.fold_specs.is_empty() || !self.loop_invariants.is_empty();
+                        if (function_contract && in_loop)
+                            || (loop_contract && !state_update && !function_contract)
+                        {
+                            self.reject_unsupported_contract(
+                                *span,
+                                format!(
+                                    "assignment to a binding used by a contract is outside the supported proof fragment: {}",
+                                    name.name
+                                ),
+                            );
+                            return Ok(Typed::unit(*span));
+                        }
+                        if function_contract || self.entry_names.contains(&name.name) {
+                            // Preserve the entry/old value before invalidating
+                            // the assigned name.  Entry parameters need this
+                            // even when no current clause mentions them: a
+                            // later branch or shadow may introduce the ghost
+                            // identity used by a join.  This is not a lexical
+                            // shadow and must not add a scope snapshot or a
+                            // fold update record.
+                            self.retire_value_facts_inner(&name.name, *span, false, false);
+                        }
                         self.invalidate_value_facts(&name.name);
+                        self.next_binding_generation += 1;
+                        let generation = self.next_binding_generation;
                         for scope in self.env.iter_mut().rev() {
                             if let Some(entry) = scope.get_mut(&name.name) {
+                                entry.generation = generation;
                                 entry.op = v.op;
                                 entry.ty = if entry.declared {
                                     entry.ty.clone()
@@ -5342,7 +7374,7 @@ impl<'a> Lowerer<'a> {
                             self.record_assignment_value_facts(&name.name, value);
                             self.push_binding_facts(&name.name, &ty);
                         }
-                        self.record_state_assign(&name.name, value);
+                        self.record_state_assign(&name.name, value, *span);
                         self.preserve_inv_at_assign(&name.name, value, *span);
                     }
                     None => {
@@ -5519,10 +7551,39 @@ impl<'a> Lowerer<'a> {
                     Diagnostic::new(ErrorCode::Name, *span, "`next` has no fold head")
                         .with_subcode("TERMINATOR_CONTEXT")
                 })?;
-                let mut args = Vec::new();
+                let slots = self
+                    .fold_specs
+                    .last()
+                    .map(|spec| spec.slots.clone())
+                    .unwrap_or_default();
+                // Lower every right-hand side before selecting any state slot.
+                // The environment still contains the pre-`next` values, so
+                // `next x = y, y = x` is a swap even when the names are
+                // reordered relative to the fold's declared state.
+                let mut explicit = BTreeMap::new();
                 for a in assigns {
                     let t = self.lower_expr(&a.value)?;
-                    args.push(self.materialise(&t));
+                    let value = self.materialise(&t);
+                    explicit.insert(a.name.name.clone(), value);
+                }
+                let mut args = Vec::new();
+                for name in &slots {
+                    if let Some(value) = explicit.get(name) {
+                        args.push(*value);
+                        continue;
+                    }
+                    let Some(binding) = self.lookup(name).cloned() else {
+                        continue;
+                    };
+                    let value = match binding.op.clone() {
+                        Operand::Value(value) => value,
+                        Operand::Lit(_) => self.materialise(&Typed {
+                            op: binding.op,
+                            ty: binding.ty,
+                            label: binding.label,
+                        }),
+                    };
+                    args.push(value);
                 }
                 self.fold_step(assigns, *span);
                 let cur = self.regions[self.cur].id;
@@ -5548,8 +7609,40 @@ impl<'a> Lowerer<'a> {
                     self.check_typed(&want, &v, value)?;
                 }
                 let arg = self.materialise(&v);
+                let body_depth = self
+                    .fold_specs
+                    .last()
+                    .map(|spec| spec.body_depth)
+                    .unwrap_or(self.env.len());
+                let local_names = self
+                    .env
+                    .iter()
+                    .skip(body_depth.saturating_sub(1))
+                    .flat_map(|scope| scope.keys().cloned())
+                    .collect();
+                self.fold_done_paths
+                    .entry(exit)
+                    .or_default()
+                    .push(FoldDone {
+                        value: value.clone(),
+                        hyps: self.hyps.clone(),
+                        ranges: self.ranges.clone(),
+                        loop_invariants: self.loop_invariants.clone(),
+                        local_names,
+                    });
+                let function_result = self
+                    .fold_specs
+                    .last()
+                    .is_some_and(|spec| spec.function_result);
                 if let Some(spec) = self.fold_specs.last_mut() {
                     spec.done_ty = Some(v.ty.clone());
+                }
+                if function_result {
+                    // `done` is the actual function result on this path.  Check
+                    // the postcondition before leaving the path's hypotheses
+                    // (loop invariant and branch guards) behind.
+                    self.fn_ensures_checked_at_fold_exit = true;
+                    self.check_return_ensures(std::slice::from_ref(value), *span);
                 }
                 let cur = self.regions[self.cur].id;
                 self.set_term(
@@ -5846,33 +7939,17 @@ impl<'a> Lowerer<'a> {
                         })
                         .unwrap_or_default();
                     // `Some(x)` on an `Option[i64]`: the payload's type is the
-                    // argument, not the declared `T` (§4.1).
-                    let args: Vec<Type> = match &ty.kind {
-                        TypeKind::Path { args, .. } => args
-                            .iter()
-                            .filter_map(|a| match a {
-                                TypeArg::Type(t) => Some(t.clone()),
-                                _ => None,
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    };
+                    // argument, not the declared `T` (§4.1). Use the same
+                    // recursive substitution as Core inference so nested array
+                    // and const-generic payloads agree with LIR erasure.
+                    let substitutions: BTreeMap<String, TypeArg> = generics
+                        .iter()
+                        .zip(type_args(&ty))
+                        .map(|(name, arg)| (name.clone(), arg.clone()))
+                        .collect();
                     let fields: Vec<Type> = fields
                         .into_iter()
-                        .map(|f| {
-                            let generic = match &f.kind {
-                                TypeKind::Path { path, args }
-                                    if args.is_empty() && path.segments.len() == 1 =>
-                                {
-                                    generics.iter().position(|g| g == &path.segments[0].name)
-                                }
-                                _ => None,
-                            };
-                            match generic.and_then(|k| args.get(k)) {
-                                Some(a) => a.clone(),
-                                None => f,
-                            }
-                        })
+                        .map(|field| substitute(&field, &substitutions))
                         .collect();
 
                     for (i, p) in ps.iter().enumerate() {
@@ -5883,7 +7960,7 @@ impl<'a> Lowerer<'a> {
                                 variants: 2,
                             },
                             vec![base],
-                            vec![],
+                            vec![LitVal::Sym(variant.clone())],
                         );
                         self.set_result_ty(projected, elem_ty.clone());
                         self.add_ghost_eq(
@@ -5894,12 +7971,56 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
-            Pattern::Struct { fields, .. } => {
+            Pattern::Struct { path, fields, .. } => {
                 let base = self.materialise(&Typed {
                     op,
                     ty: ty.clone(),
                     label,
                 });
+                let variant = path.segments.last().map(|id| id.name.clone());
+                let named_payload = variant.clone().and_then(|variant| {
+                    self.table.enums.get(&head_name(&ty)).and_then(|info| {
+                        info.variant_fields
+                            .get(&variant)
+                            .map(|fields| (fields.clone(), info.generics.clone()))
+                    })
+                });
+                if let Some((payload_fields, generics)) = named_payload {
+                    let subs: BTreeMap<String, TypeArg> = generics
+                        .iter()
+                        .zip(type_args(&ty))
+                        .map(|(name, arg)| (name.clone(), arg.clone()))
+                        .collect();
+                    for (name, pattern) in fields {
+                        let index = payload_fields
+                            .iter()
+                            .position(|(field, _)| field == &name.name)
+                            .unwrap_or(0);
+                        let field_ty = payload_fields
+                            .get(index)
+                            .map(|(_, ty)| substitute(ty, &subs))
+                            .unwrap_or_else(|| ty.clone());
+                        let projected = self.emit_typed(
+                            Op::Project {
+                                index: index as u32,
+                                variants: 2,
+                            },
+                            vec![base],
+                            variant.clone().into_iter().map(LitVal::Sym).collect(),
+                            field_ty.clone(),
+                        );
+                        let pattern = pattern
+                            .clone()
+                            .unwrap_or_else(|| Pattern::Bind(name.clone()));
+                        self.bind_pattern_inner(
+                            &pattern,
+                            field_ty,
+                            Operand::Value(projected),
+                            label,
+                        )?;
+                    }
+                    return Ok(());
+                }
                 let struct_fields = self
                     .table
                     .structs
@@ -6393,8 +8514,28 @@ impl<'a> Lowerer<'a> {
                     .map(|i| i.name.clone())
                     .unwrap_or_default();
                 let info = self.table.structs.get(&head).cloned();
-                if info.is_none() && self.table.constructor(path).is_none() {
-                    return Err(self.unknown_name(&path.text(), e.span));
+                if info.is_none() {
+                    if let Some((en, vn)) = self.variant_of(path) {
+                        let named = self
+                            .table
+                            .enums
+                            .get(&en)
+                            .and_then(|info| info.variant_fields.get(&vn))
+                            .is_some();
+                        if named {
+                            return self.lower_named_variant(
+                                &en,
+                                &vn,
+                                &args,
+                                fields,
+                                base.as_deref(),
+                                e.span,
+                            );
+                        }
+                    }
+                    if self.table.constructor(path).is_none() {
+                        return Err(self.unknown_name(&path.text(), e.span));
+                    }
                 }
                 if args.is_empty() {
                     if let Some(want) = &self.expected {
@@ -6587,7 +8728,14 @@ impl<'a> Lowerer<'a> {
                         variants: 2,
                     },
                     vec![base],
-                    vec![LitVal::Sym("Ok".into())],
+                    vec![LitVal::Sym(
+                        if head_name(&t.ty) == "Option" {
+                            "Some"
+                        } else {
+                            "Ok"
+                        }
+                        .into(),
+                    )],
                 );
                 let errv = self.emit(
                     Op::Project {
@@ -6640,9 +8788,14 @@ impl<'a> Lowerer<'a> {
                 let saved = self.env.clone();
                 let saved_hyps = self.hyps.clone();
                 let saved_ranges = self.ranges.clone();
+                let saved_contract_defs = self.contract_defs.clone();
+                let saved_quantified_requires = self.quantified_requires.clone();
+                let saved_entry_ghost = self.entry_ghost.clone();
                 self.cur = self.index_of(err_reg);
                 self.hyps = saved_hyps.clone();
                 self.ranges = saved_ranges.clone();
+                self.contract_defs = saved_contract_defs.clone();
+                self.quantified_requires = saved_quantified_requires.clone();
                 self.push_scope();
                 if let Some(p) = pattern {
                     self.bind_pattern(p, err_ty, Operand::Value(errv), t.label)?;
@@ -6654,7 +8807,12 @@ impl<'a> Lowerer<'a> {
                 let handler_open = matches!(self.current_term(), Terminator::Unreachable)
                     && !matches!(hv.ty.kind, TypeKind::Never);
                 let handler_env = self.env.clone();
-                let handler_context = (self.hyps.clone(), self.ranges.clone());
+                let handler_context = (
+                    self.hyps.clone(),
+                    self.ranges.clone(),
+                    self.contract_defs.clone(),
+                    self.quantified_requires.clone(),
+                );
                 let harg = if handler_open {
                     Some(self.materialise(&hv))
                 } else {
@@ -6678,19 +8836,45 @@ impl<'a> Lowerer<'a> {
                 // the handler edge may have refined or changed it.  Only facts
                 // present in both continuing contexts are valid at the join.
                 if handler_open {
-                    self.hyps = saved_hyps
+                    let mut contexts = vec![
+                        (
+                            saved_hyps.clone(),
+                            saved_ranges.clone(),
+                            saved_contract_defs.clone(),
+                            saved_quantified_requires.clone(),
+                        ),
+                        handler_context,
+                    ];
+                    self.preserve_entry_facts_for_join(
+                        &saved_hyps,
+                        &saved_ranges,
+                        &saved_quantified_requires,
+                        &saved_entry_ghost,
+                        &mut contexts,
+                    );
+                    let success = &contexts[0];
+                    let handler = &contexts[1];
+                    self.hyps = success
+                        .0
                         .iter()
-                        .filter(|h| handler_context.0.contains(h))
+                        .filter(|h| handler.0.contains(h))
                         .cloned()
                         .collect();
-                    self.ranges = saved_ranges
+                    self.ranges = success
+                        .1
                         .iter()
-                        .filter(|(key, range)| handler_context.1.get(*key) == Some(*range))
+                        .filter(|(key, range)| handler.1.get(*key) == Some(*range))
                         .map(|(key, range)| (key.clone(), range.clone()))
                         .collect();
+                    self.contract_defs =
+                        intersect_contract_defs(&[success.2.clone(), handler.2.clone()]);
+                    self.quantified_requires =
+                        intersect_exprs(&[success.3.clone(), handler.3.clone()]);
                 } else {
                     self.hyps = saved_hyps;
                     self.ranges = saved_ranges;
+                    self.contract_defs = saved_contract_defs;
+                    self.quantified_requires = saved_quantified_requires;
                 }
                 self.cur = self.index_of(ok_reg);
                 self.set_term(
@@ -6833,6 +9017,11 @@ impl<'a> Lowerer<'a> {
                     }
                 }
                 let ret_enum = self.ret_ty.first().map(head_name).unwrap_or_default();
+                let ret_ty = self
+                    .ret_ty
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| Type::unit(e.span));
                 let base = self.materialise(&t);
                 let ok_tag = if head_name(&t.ty) == "Option" {
                     "Some"
@@ -6891,7 +9080,7 @@ impl<'a> Lowerer<'a> {
                                 variants: 2,
                             },
                             vec![base],
-                            vec![],
+                            vec![LitVal::Sym("Err".into())],
                         );
                         let source_error_ty = match &t.ty.kind {
                             TypeKind::Path { args, .. } => args.get(1).and_then(|a| match a {
@@ -6914,9 +9103,10 @@ impl<'a> Lowerer<'a> {
                             vec![payload],
                             vec![],
                         );
-                        let err = self.construct_variant(
+                        let err = self.construct_variant_typed(
                             &ret_enum,
                             "Err",
+                            ret_ty,
                             vec![converted],
                             Label::Public,
                             e.span,
@@ -6933,7 +9123,14 @@ impl<'a> Lowerer<'a> {
                         variants: 2,
                     },
                     vec![base],
-                    vec![],
+                    vec![LitVal::Sym(
+                        if head_name(&t.ty) == "Option" {
+                            "Some"
+                        } else {
+                            "Ok"
+                        }
+                        .into(),
+                    )],
                 );
                 self.set_result_ty(okv, inner_ty.clone());
                 Ok(Typed {
@@ -7515,57 +9712,63 @@ impl<'a> Lowerer<'a> {
         match op {
             BinOp::And | BinOp::Or => {
                 let short = *op == BinOp::And;
+                let bool_ty = path_type("bool", span);
                 let l = self.lower_expr(lhs)?;
-                self.check_typed(&path_type("bool", span), &l, lhs)?;
+                self.check_typed(&bool_ty, &l, lhs)?;
                 let lval = self.materialise(&l);
                 let join = self.new_region("bool.join");
                 let eval_reg = self.new_region("bool.eval");
                 let cur = self.regions[self.cur].id;
-                let (then_r, else_r) = if short {
-                    (eval_reg, join)
+
+                // The short-circuit arm must pass its constant to the join.
+                // Previously the join had a bool parameter but the incoming
+                // edge had no argument, so LLVM emitted a phi with a missing
+                // predecessor (and nested conditions could bind the wrong
+                // scalar to that parameter).
+                let short_val = self.materialise(&Typed {
+                    op: Operand::Lit(LitVal::Bool(!short)),
+                    ty: bool_ty.clone(),
+                    label: Label::Public,
+                });
+                let (then_r, else_r, then_args, else_args) = if short {
+                    (eval_reg, join, vec![], vec![short_val])
                 } else {
-                    (join, eval_reg)
+                    (join, eval_reg, vec![short_val], vec![])
                 };
                 self.set_term(
                     cur,
                     Terminator::Br {
                         cond: lval,
-                        then_args: vec![],
+                        then_args,
                         then_region: then_r,
-                        else_args: vec![],
+                        else_args,
                         else_region: else_r,
                     },
                 );
+
                 self.cur = self.index_of(eval_reg);
                 let r = self.lower_expr(rhs)?;
-                self.check_typed(&path_type("bool", span), &r, rhs)?;
-                let rval = self.materialise(&r);
-                self.set_term(
-                    eval_reg,
-                    Terminator::Jmp {
-                        target: join,
-                        args: vec![rval],
-                    },
-                );
-                let cur = self.regions[self.cur].id;
-                let _ = cur;
+                self.check_typed(&bool_ty, &r, rhs)?;
+                let rhs_end = self.regions[self.cur].id;
+                let rhs_open = matches!(self.regions[self.cur].term, Terminator::Unreachable)
+                    && !matches!(r.ty.kind, TypeKind::Never);
+                if rhs_open {
+                    let rval = self.materialise(&r);
+                    self.set_term(
+                        rhs_end,
+                        Terminator::Jmp {
+                            target: join,
+                            args: vec![rval],
+                        },
+                    );
+                }
+
                 self.cur = self.index_of(join);
-                let short_val = self.emit(
-                    Op::Ghost {
-                        note: format!("short-circuit {short}"),
-                    },
-                    vec![],
-                    vec![LitVal::Bool(!short)],
-                );
                 let pv = self.fresh_value();
-                self.regions[self.cur]
-                    .params
-                    .push((pv, path_type("bool", span)));
-                self.set_term(join, Terminator::Unreachable);
-                let _ = short_val;
+                self.regions[self.cur].params.push((pv, bool_ty.clone()));
                 Ok(Typed {
                     op: Operand::Value(pv),
-                    ty: path_type("bool", span),
+                    ty: bool_ty,
                     label: l.label.join(r.label),
                 })
             }
@@ -7777,12 +9980,10 @@ impl<'a> Lowerer<'a> {
             }
             _ => {
                 let a = self.lower_expr(lhs)?;
-                // Record a direct call as soon as its operand is lowered, not
-                // after the right operand: right-hand-side ghost facts must
-                // not become assumptions in the left call's `requires` proof.
-                self.record_call_contract_facts(&Pattern::Wild(span), lhs, &a, &BTreeMap::new());
+                // Direct calls record their own contracts while their operands
+                // are lowered.  In particular, the left call is checked before
+                // the right operand contributes any ghost facts.
                 let b = self.lower_expr(rhs)?;
-                self.record_call_contract_facts(&Pattern::Wild(span), rhs, &b, &BTreeMap::new());
                 self.check_binary(op, &a, &b, span)?;
                 // Arithmetic runs at one width (§4): `b + a` with `b: u64`,
                 // `a: u32` widens `a` here instead of reaching the backend as a
@@ -8032,7 +10233,7 @@ fn associated_constructor(
         .as_str();
     let name = path.segments.last()?.name.as_str();
     match (owner, name) {
-        ("StringBuf", "new") => {
+        ("StringBuf" | "ByteBuf", "new") => {
             let inner = expected
                 .as_ref()
                 .map(|t| t.strip_mode())
@@ -8213,7 +10414,8 @@ impl<'a> Lowerer<'a> {
             args,
             Vec::new(),
         );
-        self.annotate_call(value, params, vec![ret.clone()]);
+        let generic_args = self.generic_substitutions(sig, &[], &actual, None);
+        self.annotate_call(value, params, vec![ret.clone()], generic_args);
         self.set_result_ty(value, ret.clone());
         (value, ret)
     }
@@ -8231,6 +10433,91 @@ impl<'a> Lowerer<'a> {
             }
         }
         None
+    }
+
+    /// Lower a fixed-capacity buffer constructor to its actual storage. The
+    /// first eight bytes hold the dynamic `u64` length; the remaining bytes are
+    /// the declared capacity. Keeping this in ordinary `Alloc`/`Read`/`Write`
+    /// instructions gives the VM and LLVM exactly the same layout and avoids a
+    /// call to a nonexistent `StringBuf::new`/`ByteBuf::new` symbol.
+    fn lower_buffer_new(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        else {
+            return Ok(None);
+        };
+        let owner = if path.segments.len() >= 2 {
+            path.segments[path.segments.len() - 2].name.as_str()
+        } else {
+            return Ok(None);
+        };
+        if !matches!(owner, "StringBuf" | "ByteBuf")
+            || path.segments.last().map(|id| id.name.as_str()) != Some("new")
+        {
+            return Ok(None);
+        }
+        if !args.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{owner}::new` expects no arguments"),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let ty = associated_constructor(path, explicit, &self.expected, span).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Erasure,
+                span,
+                format!("cannot determine the capacity of `{owner}::new`"),
+            )
+            .with_subcode("BUFFER_CAPACITY")
+        })?;
+        let capacity = buffer_capacity(&ty)
+            .and_then(|expr| lin_of(&expr))
+            .and_then(|expr| expr.as_constant())
+            .and_then(|capacity| u32::try_from(capacity).ok())
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    format!(
+                        "`{owner}::new` requires a concrete non-negative capacity before LIR erasure"
+                    ),
+                )
+                .with_subcode("BUFFER_CAPACITY")
+            })?;
+        let count = capacity.checked_add(8).ok_or_else(|| {
+            Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
+                .with_subcode("BUFFER_CAPACITY")
+        })?;
+        let output = self.emit_typed(
+            Op::Alloc {
+                ty: "u8".into(),
+                count,
+            },
+            Vec::new(),
+            Vec::new(),
+            ty.clone(),
+        );
+        let index = self.const_operand(0, path_type("u64", span));
+        let length = self.const_operand(0, path_type("u64", span));
+        self.emit_void(
+            Op::Write { ty: "u64".into() },
+            vec![output, index, length],
+            Vec::new(),
+        );
+        Ok(Some(Typed {
+            op: Operand::Value(output),
+            ty,
+            label: Label::Public,
+        }))
     }
 
     /// Lower `Arr::from_static("…")` to an owned fixed array. The constructor
@@ -8498,7 +10785,14 @@ impl<'a> Lowerer<'a> {
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        if let ExprKind::Path { path, .. } = &callee.kind {
+        if let Some(buffer) = self.lower_buffer_new(callee, args, span)? {
+            return Ok(buffer);
+        }
+        if let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        {
             let owner = path
                 .segments
                 .len()
@@ -8510,8 +10804,83 @@ impl<'a> Lowerer<'a> {
                 .last()
                 .map(|id| id.name.as_str())
                 .unwrap_or("");
+            if let (Some(owner), false) = (owner, args.is_empty()) {
+                if let Some(trait_sig) = self
+                    .table
+                    .trait_method(owner, name)
+                    .or_else(|| self.table.standard_trait(owner, name))
+                {
+                    if trait_sig.has_self() {
+                        // UFCS supplies the receiver as the first ordinary
+                        // argument. Lower it once, resolve the impl from its
+                        // concrete type, and then reuse method lowering with
+                        // that receiver and the remaining arguments.
+                        let receiver = self.lower_call_argument(&args[0], None)?;
+                        let receiver_ty = receiver.ty.strip_mode().clone();
+                        let method_path = Path::new(
+                            vec![
+                                Ident::new(head_name(&receiver_ty), span),
+                                Ident::new(name.to_string(), span),
+                            ],
+                            span,
+                        );
+                        let resolved = self
+                            .table
+                            .function(&self.module, &method_path)
+                            .cloned()
+                            .or_else(|| self.method_signature(&receiver_ty, name))
+                            .unwrap_or_else(|| trait_sig.clone());
+                        let (_, formal) =
+                            self.instantiate(&resolved, explicit, &[], Some(&receiver.ty));
+                        // `&self` and by-value `self` have no explicit type in
+                        // the surface AST; their type is the impl receiver,
+                        // not the unresolved trait `Self` path.
+                        let receiver_formal = match resolved.params.first().map(|p| &p.kind) {
+                            Some(ParamKind::SelfRef { mutable }) => Some(Type::new(
+                                TypeKind::Borrow {
+                                    lifetime: None,
+                                    mutable: *mutable,
+                                    inner: Box::new(receiver.ty.strip_mode().clone()),
+                                },
+                                span,
+                            )),
+                            Some(ParamKind::SelfValue) => Some(receiver.ty.strip_mode().clone()),
+                            _ => formal.first().and_then(Option::as_ref).cloned(),
+                        };
+                        if let Some(formal) = receiver_formal {
+                            self.check_typed(&formal, &receiver, &args[0])?;
+                        }
+                        return self.lower_method_inner(
+                            &args[0],
+                            name,
+                            explicit,
+                            &args[1..],
+                            span,
+                            Some(receiver),
+                            Some(resolved),
+                        );
+                    }
+                }
+            }
             if owner == Some("Arr") && name == "from_static" {
                 return self.lower_arr_from_static(args, span);
+            }
+            if owner == Some("Default") && name == "default" && args.is_empty() {
+                if let Some(expected) = self.expected.clone() {
+                    let literal = match scalar_primitive(expected.strip_mode()).as_deref() {
+                        Some("bool") => Some(LitVal::Bool(false)),
+                        Some("char") => Some(LitVal::Char('\0')),
+                        Some(_) if is_float(&expected) => Some(LitVal::Float(0.0)),
+                        Some(_) => Some(LitVal::Int(0)),
+                        None if matches!(expected.strip_mode().kind, TypeKind::Unit) => {
+                            Some(LitVal::Unit)
+                        }
+                        None => None,
+                    };
+                    if let Some(literal) = literal {
+                        return Ok(Typed::lit(literal, expected));
+                    }
+                }
             }
             match name {
                 "par_map" if args.len() == 2 => {
@@ -8531,7 +10900,7 @@ impl<'a> Lowerer<'a> {
                 _ => {}
             }
         }
-        let (name, target, sig, explicit, external, constructor) = match &callee.kind {
+        let (name, mut target, mut sig, explicit, external, constructor) = match &callee.kind {
             ExprKind::Path {
                 path,
                 args: explicit,
@@ -8659,6 +11028,53 @@ impl<'a> Lowerer<'a> {
                 )
             }
         };
+        // A trait associated function is a declaration, not a runtime symbol.
+        // Once the expected result type identifies the implementing type,
+        // dispatch to that type's ordinary impl method (for example
+        // `Default::default()` in a `P { x: ... }` field becomes `P::default`).
+        // Keep the concrete signature as well as the symbol: its `Self`
+        // return/parameter types must be instantiated with the expected type.
+        if let Some(signature) = sig.clone() {
+            if let Some(owner) = &signature.owner {
+                let method = signature
+                    .symbol
+                    .rsplit("::")
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let is_trait = self.table.trait_methods.contains_key(owner)
+                    || self
+                        .table
+                        .standard_trait(
+                            owner,
+                            signature.symbol.rsplit("::").next().unwrap_or_default(),
+                        )
+                        .is_some();
+                if is_trait && head_name(&signature.ret) == "Self" && !signature.has_self() {
+                    if let Some(expected) = self.expected.clone() {
+                        let head = head_name(expected.strip_mode());
+                        if head != "?" {
+                            let impl_path = Path::new(
+                                vec![
+                                    Ident::new(head.clone(), span),
+                                    Ident::new(method.clone(), span),
+                                ],
+                                span,
+                            );
+                            if let Some(impl_sig) = self.table.function(&self.module, &impl_path) {
+                                target = impl_sig.symbol.clone();
+                                sig = Some(impl_sig.clone());
+                            } else if self.generic_bounds.contains_key(&head) {
+                                // A generic field with a `Default` bound still
+                                // has a statically known dispatch target,
+                                // namely the type parameter's impl.
+                                target = format!("{head}::{method}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut ops = Vec::new();
         let mut label = Label::Public;
         let mut actual = Vec::new();
@@ -8746,7 +11162,7 @@ impl<'a> Lowerer<'a> {
             .as_ref()
             .map(|sig| self.generic_substitutions(sig, &explicit, &actual, None))
             .unwrap_or_default();
-        self.call_generic_args.insert(v, call_generic_args);
+        self.call_generic_args.insert(v, call_generic_args.clone());
         let ty = if let Some(sig) = sig {
             let (ret, _) = self.instantiate(&sig, &explicit, &actual, None);
             ret
@@ -8770,12 +11186,30 @@ impl<'a> Lowerer<'a> {
         } else {
             path_type("?", span)
         };
-        self.annotate_call(v, call_params, vec![ty.clone()]);
-        Ok(Typed {
+        self.annotate_call(v, call_params, vec![ty.clone()], call_generic_args);
+        let typed = Typed {
             op: Operand::Value(v),
             ty,
             label,
-        })
+        };
+        // Record at the call itself, before a surrounding `let` retires or
+        // shadows any argument binding.  This covers tail calls, call
+        // arguments, conditions, and other positions where there is no later
+        // binding hook at which a contract could otherwise be checked.
+        let call_value = Expr::new(
+            ExprKind::Call {
+                callee: Box::new(callee.clone()),
+                args: args.to_vec(),
+            },
+            span,
+        );
+        self.record_call_contract_facts(
+            &Pattern::Wild(span),
+            &call_value,
+            &typed,
+            &BTreeMap::new(),
+        );
+        Ok(typed)
     }
 
     fn generic_substitutions(
@@ -8790,6 +11224,7 @@ impl<'a> Lowerer<'a> {
         for (n, a) in names.iter().zip(explicit) {
             map.insert(n.clone(), a.clone());
         }
+        let expected_self = self.expected.as_ref().map(|ty| ty.strip_mode().clone());
         if let Some(recv) = recv {
             map.insert("Self".into(), TypeArg::Type(recv.strip_mode().clone()));
         } else if let Some(owner) = &sig.owner {
@@ -8799,13 +11234,28 @@ impl<'a> Lowerer<'a> {
                     .standard_trait(owner, sig.symbol.rsplit("::").next().unwrap_or_default())
                     .is_some()
             {
-                if let Some(expected) = &self.expected {
-                    if head_name(expected) != "?" {
-                        map.insert("Self".into(), TypeArg::Type(expected.strip_mode().clone()));
-                    }
+                if let Some(expected) = expected_self.filter(|ty| head_name(ty) != "?") {
+                    map.insert("Self".into(), TypeArg::Type(expected));
                 }
             } else {
-                map.insert("Self".into(), TypeArg::Type(path_type(owner, sig.ret.span)));
+                // Associated functions have no receiver value from which to
+                // infer their impl generics. The expected result type is the
+                // available instantiation environment (`P::default()` in a
+                // `P[i64]` field, for example).
+                let self_ty = expected_self
+                    .filter(|ty| head_name(ty) == owner.as_str())
+                    .unwrap_or_else(|| path_type(owner, sig.ret.span));
+                map.insert("Self".into(), TypeArg::Type(self_ty.clone()));
+                let names = self
+                    .table
+                    .structs
+                    .get(owner)
+                    .map(|s| s.generic_arities.clone())
+                    .or_else(|| self.table.enums.get(owner).map(|e| e.generics.clone()))
+                    .unwrap_or_default();
+                for (n, a) in names.iter().zip(type_args(&self_ty)) {
+                    map.entry(n.clone()).or_insert(a.clone());
+                }
             }
         }
         if let Some(recv) = recv {
@@ -8815,6 +11265,7 @@ impl<'a> Lowerer<'a> {
                     .structs
                     .get(owner)
                     .map(|s| s.generic_arities.clone())
+                    .or_else(|| self.table.enums.get(owner).map(|e| e.generics.clone()))
                     .unwrap_or_default();
                 for (n, a) in names.iter().zip(type_args(recv)) {
                     map.entry(n.clone()).or_insert(a.clone());
@@ -8847,6 +11298,106 @@ impl<'a> Lowerer<'a> {
             .map(|p| p.ty().map(|t| substitute(t, &map)))
             .collect();
         (ret, params)
+    }
+
+    /// Lower `E::Variant { field: value, ... }`. Named payloads have a
+    /// declaration-order positional runtime representation, just like tuple
+    /// payloads; the source names only determine how values are supplied.
+    fn lower_named_variant(
+        &mut self,
+        en: &str,
+        vn: &str,
+        explicit: &[TypeArg],
+        fields: &[FieldInit],
+        base: Option<&Expr>,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        if base.is_some() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "struct update syntax is not supported for enum variants",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let info = self.table.enums.get(en).cloned().unwrap_or_default();
+        let declared = info.variant_fields.get(vn).cloned().unwrap_or_default();
+        let mut seen = BTreeSet::new();
+        for field in fields {
+            if !declared.iter().any(|(name, _)| name == &field.name.name)
+                || !seen.insert(field.name.name.clone())
+            {
+                return Err(Diagnostic::new(
+                    ErrorCode::Name,
+                    field.name.span,
+                    format!(
+                        "unknown or duplicate field `{}` on `{en}::{vn}`",
+                        field.name.name
+                    ),
+                )
+                .with_subcode("UNKNOWN_NAME"));
+            }
+        }
+        let mut subs: BTreeMap<String, TypeArg> = info
+            .generics
+            .iter()
+            .zip(explicit)
+            .map(|(name, arg)| (name.clone(), arg.clone()))
+            .collect();
+        if let Some(expected) = &self.expected {
+            if head_name(expected) == en {
+                for (name, arg) in info.generics.iter().zip(type_args(expected)) {
+                    subs.entry(name.clone()).or_insert_with(|| arg.clone());
+                }
+            }
+        }
+        let mut payload = Vec::new();
+        let mut label = Label::Public;
+        let mut initializers = Vec::new();
+        for (name, field_ty) in &declared {
+            let Some(initializer) = fields.iter().find(|field| field.name.name == *name) else {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("missing field `{name}` on `{en}::{vn}`"),
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            };
+            let formal = substitute(field_ty, &subs);
+            let value = self.lower_expr_expected(&initializer.value, Some(&formal))?;
+            self.check_typed(&formal, &value, &initializer.value)?;
+            infer_types(field_ty, &value.ty, &info.generics, &mut subs);
+            label = label.join(value.label);
+            payload.push(self.materialise(&value));
+            initializers.push(initializer.value.clone());
+        }
+        let mut out = self.construct_variant(en, vn, payload, label, span);
+        if let Operand::Value(result) = out.op.clone() {
+            for (index, value) in initializers.iter().enumerate() {
+                if let Some(lin) = lin_of(value) {
+                    self.add_ghost_eq(
+                        LinExpr::var(variant_payload_ghost(result, index as u32)),
+                        lin,
+                    );
+                }
+            }
+        }
+        if !info.generics.is_empty() {
+            let args = info
+                .generics
+                .iter()
+                .map(|name| {
+                    subs.get(name)
+                        .cloned()
+                        .unwrap_or_else(|| TypeArg::Type(path_type("?", span)))
+                })
+                .collect();
+            out.ty = named_type(en, args, span);
+            if let Operand::Value(result) = out.op.clone() {
+                self.set_result_ty(result, out.ty.clone());
+            }
+        }
+        Ok(out)
     }
 
     fn lower_variant_call(
@@ -8928,6 +11479,9 @@ impl<'a> Lowerer<'a> {
                 })
                 .collect();
             out.ty = named_type(en, args, span);
+            if let Operand::Value(result) = out.op.clone() {
+                self.set_result_ty(result, out.ty.clone());
+            }
         }
         Ok(out)
     }
@@ -8970,9 +11524,6 @@ impl<'a> Lowerer<'a> {
                     || self.generic_names.contains(n)
                     || (self.table.generics.contains(n) && !declared)
                     || provisional;
-            }
-            if path.segments.first().is_some_and(|i| i.name == "Self") {
-                return true;
             }
         }
         false
@@ -9140,6 +11691,36 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Resolve a field name on a named enum payload. The runtime value is an
+    /// enum aggregate, so payload `i` is projected with `Op::Project` (the
+    /// tag occupies slot zero). A name shared by several variants is not
+    /// guessed: the source must first discriminate the variant.
+    fn named_enum_field(&self, ty: &Type, name: &str) -> Option<(String, usize, Type)> {
+        let info = self.table.enums.get(&head_name(ty))?;
+        let mut matches = info.variant_fields.iter().filter_map(|(variant, fields)| {
+            fields
+                .iter()
+                .position(|(field, _)| field == name)
+                .map(|index| (variant, index))
+        });
+        let (variant, index) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        let fields = info
+            .variant_fields
+            .values()
+            .find(|fields| fields.iter().any(|(field, _)| field == name))?;
+        let field_ty = &fields.iter().find(|(field, _)| field == name)?.1;
+        let subs: BTreeMap<String, TypeArg> = info
+            .generics
+            .iter()
+            .zip(type_args(ty))
+            .map(|(name, arg)| (name.clone(), arg.clone()))
+            .collect();
+        Some((variant.to_string(), index, substitute(field_ty, &subs)))
+    }
+
     fn lower_field(
         &mut self,
         recv: &Expr,
@@ -9159,6 +11740,28 @@ impl<'a> Lowerer<'a> {
         let base = self.materialise(&t);
         let head = head_name(&t.ty);
         let info = self.table.structs.get(&head);
+        if info.is_none() {
+            if let Some((variant, index, field_ty)) = self.named_enum_field(&t.ty, name) {
+                let v = self.emit_typed(
+                    Op::Project {
+                        index: index as u32,
+                        variants: 2,
+                    },
+                    vec![base],
+                    vec![LitVal::Sym(variant)],
+                    field_ty.clone(),
+                );
+                self.push_value_range_facts(
+                    format!("#field({}, {})", expr_text(recv), name),
+                    &field_ty,
+                );
+                return Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: field_ty,
+                    label: t.label,
+                });
+            }
+        }
         let index = info.and_then(|s| s.fields.iter().position(|(n, _)| n == name));
         if (info.is_some() && index.is_none())
             || (scalar_primitive(&t.ty).is_some() && !self.unknown_type(&t.ty))
@@ -9192,6 +11795,130 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Strip a borrow mode for a primitive trait operation. Borrow modes are
+    /// represented by the same SSA value in Core; they affect checking and the
+    /// LIR type, not the scalar payload being compared or cloned.
+    fn scalar_value(&self, value: &Typed) -> Typed {
+        let mut value = value.clone();
+        value.ty = value.ty.strip_mode().clone();
+        value
+    }
+
+    fn emit_scalar_comparison(
+        &mut self,
+        pred: lattice_ast::core::CmpPred,
+        lhs: ValueId,
+        rhs: ValueId,
+        ty: &Type,
+    ) -> ValueId {
+        if is_float(ty) {
+            self.emit(
+                Op::FCmp {
+                    pred,
+                    ty: float_of(ty),
+                },
+                vec![lhs, rhs],
+                vec![],
+            )
+        } else {
+            self.emit(Op::Cmp(pred), vec![lhs, rhs], vec![])
+        }
+    }
+
+    /// `Ord::cmp` is a three-way operation, unlike the Core boolean `Cmp`
+    /// opcode. Lower it to the same two comparisons and three `Ordering`
+    /// constructors that the surface operators express. This keeps primitive
+    /// derived `Ord` implementations executable without inventing a runtime
+    /// function named `i64::cmp`.
+    fn lower_scalar_cmp(
+        &mut self,
+        lhs: &Typed,
+        rhs: &Typed,
+        label: Label,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let lhs = self.scalar_value(lhs);
+        let rhs = self.scalar_value(rhs);
+        let (lhs, rhs, ty) = self.unify_operands(&lhs, &rhs, span);
+        let less = self.new_region("scalar_cmp.less");
+        let equality = self.new_region("scalar_cmp.equality");
+        let equal = self.new_region("scalar_cmp.equal");
+        let greater = self.new_region("scalar_cmp.greater");
+        let join = self.new_region("scalar_cmp.join");
+        let ordering = path_type("Ordering", span);
+
+        let lt = self.emit_scalar_comparison(lattice_ast::core::CmpPred::Lt, lhs, rhs, &ty);
+        let current = self.regions[self.cur].id;
+        self.set_term(
+            current,
+            Terminator::Br {
+                cond: lt,
+                then_args: vec![],
+                then_region: less,
+                else_args: vec![],
+                else_region: equality,
+            },
+        );
+
+        self.cur = self.index_of(less);
+        let less_value = self.construct_variant("Ordering", "Less", vec![], label, span);
+        let less_value = self.materialise(&less_value);
+        self.set_term(
+            less,
+            Terminator::Jmp {
+                target: join,
+                args: vec![less_value],
+            },
+        );
+
+        self.cur = self.index_of(equality);
+        let eq = self.emit_scalar_comparison(lattice_ast::core::CmpPred::Eq, lhs, rhs, &ty);
+        self.set_term(
+            equality,
+            Terminator::Br {
+                cond: eq,
+                then_args: vec![],
+                then_region: equal,
+                else_args: vec![],
+                else_region: greater,
+            },
+        );
+
+        self.cur = self.index_of(equal);
+        let equal_value = self.construct_variant("Ordering", "Equal", vec![], label, span);
+        let equal_value = self.materialise(&equal_value);
+        self.set_term(
+            equal,
+            Terminator::Jmp {
+                target: join,
+                args: vec![equal_value],
+            },
+        );
+
+        self.cur = self.index_of(greater);
+        let greater_value = self.construct_variant("Ordering", "Greater", vec![], label, span);
+        let greater_value = self.materialise(&greater_value);
+        self.set_term(
+            greater,
+            Terminator::Jmp {
+                target: join,
+                args: vec![greater_value],
+            },
+        );
+
+        let join_index = self.index_of(join);
+        self.cur = join_index;
+        let result = self.fresh_value();
+        self.regions[join_index]
+            .params
+            .push((result, ordering.clone()));
+        Ok(Typed {
+            op: Operand::Value(result),
+            ty: ordering,
+            label,
+        })
+    }
+
     fn lower_method(
         &mut self,
         recv: &Expr,
@@ -9199,6 +11926,24 @@ impl<'a> Lowerer<'a> {
         type_args: &[TypeArg],
         args: &[Expr],
         span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        self.lower_method_inner(recv, name, type_args, args, span, None, None)
+    }
+
+    /// Lower a method call, optionally with an already lowered receiver and
+    /// an already resolved signature. UFCS uses this entry point so the
+    /// receiver expression is evaluated exactly once and is checked against
+    /// the concrete impl's `self` parameter rather than against `Self`.
+    #[allow(clippy::too_many_arguments)] // UFCS passes both receiver and resolved signature explicitly
+    fn lower_method_inner(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        type_args: &[TypeArg],
+        args: &[Expr],
+        span: Span,
+        prelowered: Option<Typed>,
+        resolved: Option<FnSignature>,
     ) -> Result<Typed, Diagnostic> {
         match name {
             "par_map" if args.len() == 1 => {
@@ -9217,45 +11962,84 @@ impl<'a> Lowerer<'a> {
             }
             _ => {}
         }
-        let preliminary = self
-            .receiver_type(recv)
-            .and_then(|t| self.method_signature(&t, name));
+        let preliminary = resolved.or_else(|| {
+            self.receiver_type(recv)
+                .and_then(|t| self.method_signature(&t, name))
+        });
         let intrinsic_borrow = matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp");
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
-        let r = if borrows {
+        let r = if let Some(r) = prelowered {
+            r
+        } else if borrows {
             self.lower_borrowed_receiver(recv)?
         } else {
             self.lower_expr(recv)?
         };
         let head = head_name(&r.ty);
         let sig = preliminary.or_else(|| self.method_signature(&r.ty, name));
-        let known_intrinsic = matches!(
-            name,
-            "len"
-                | "with"
-                | "sqrt"
-                | "abs"
-                | "free"
-                | "close"
-                | "drop"
-                | "expose_raw"
-                | "split"
-                | "merge"
-                | "rebuild"
-                | "vec_load"
-                | "vec_store"
-                | "read"
-                | "write"
-                | "add"
-                | "set"
-                | "get"
-                | "is_some"
-                | "is_none"
-                | "as_str"
-                | "cmp"
-        );
+        let primitive_receiver = scalar_primitive(r.ty.strip_mode()).is_some();
+        let copy_receiver = self.table.holds(&r.ty, "Copy") && !self.table.is_linear(&r.ty);
+        let concrete_signature = sig.as_ref().is_some_and(|signature| {
+            let Some(owner) = &signature.owner else {
+                return true;
+            };
+            !self.table.trait_methods.contains_key(owner)
+                && self
+                    .table
+                    .standard_trait(
+                        owner,
+                        signature.symbol.rsplit("::").next().unwrap_or_default(),
+                    )
+                    .is_none()
+        });
+        // `free` is an intrinsic for Copy values and for the pointer/container
+        // representations that own a runtime allocation. A nominal struct or
+        // enum without a resolved `Free` impl is not such a value: silently
+        // treating it as a pointer would pass checking and trap only in the VM.
+        let free_intrinsic = name == "free"
+            && (copy_receiver
+                || matches!(
+                    head.as_str(),
+                    "String"
+                        | "StringBuf"
+                        | "ByteBuf"
+                        | "Vec"
+                        | "DynVec"
+                        | "Ptr"
+                        | "Mmio"
+                        | "CStr"
+                        | "Str"
+                )
+                || self.table.foreign.contains_key(&head)
+                || self.table.opaque.contains_key(&head));
+        let known_intrinsic = free_intrinsic
+            || matches!(
+                name,
+                "len"
+                    | "with"
+                    | "sqrt"
+                    | "abs"
+                    | "close"
+                    | "drop"
+                    | "expose_raw"
+                    | "split"
+                    | "merge"
+                    | "rebuild"
+                    | "vec_load"
+                    | "vec_store"
+                    | "read"
+                    | "write"
+                    | "add"
+                    | "set"
+                    | "get"
+                    | "is_some"
+                    | "is_none"
+                    | "as_str"
+                    | "cmp"
+            );
         if sig.is_none()
             && !known_intrinsic
+            && !(name == "clone" && copy_receiver)
             && head != "?"
             && (self.table.structs.contains_key(&head)
                 || self.table.enums.contains_key(&head)
@@ -9275,6 +12059,7 @@ impl<'a> Lowerer<'a> {
         let mut ops = vec![base];
         let mut label = r.label;
         let mut actual = Vec::new();
+        let mut lowered_args = Vec::new();
         let offset = usize::from(sig.as_ref().is_some_and(|s| s.has_self()));
         for (i, a) in args.iter().enumerate() {
             let formal = sig.as_ref().and_then(|s| {
@@ -9301,6 +12086,7 @@ impl<'a> Lowerer<'a> {
             }
             actual.push(t.ty.clone());
             label = label.join(t.label);
+            lowered_args.push(t.clone());
             ops.push(self.materialise(&t));
         }
         if let Some(sig) = &sig {
@@ -9317,8 +12103,51 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("TYPE_MISMATCH"));
             }
         }
+        // Primitive `Clone`/`Eq`/`Ord` are operations on the value, not calls
+        // to a nonexistent primitive runtime symbol. In particular, a derived
+        // struct implementation contains `self.field.clone()` and
+        // `self.field.eq(&other.field)`; those must lower to a copy and a
+        // comparison respectively. Copy aggregates use the same value without
+        // consuming their receiver.
+        if name == "clone"
+            && args.is_empty()
+            && (primitive_receiver || (copy_receiver && !concrete_signature))
+        {
+            let ret = sig
+                .as_ref()
+                .map(|s| self.instantiate(s, type_args, &actual, Some(&r.ty)).0)
+                .unwrap_or_else(|| r.ty.strip_mode().clone());
+            let mut cloned = r.clone();
+            cloned.ty = ret;
+            return Ok(cloned);
+        }
+        if primitive_receiver && matches!(name, "eq" | "cmp") && lowered_args.len() == 1 {
+            if name == "eq" {
+                let lhs = self.scalar_value(&r);
+                let rhs = self.scalar_value(&lowered_args[0]);
+                let (lhs, rhs, ty) = self.unify_operands(&lhs, &rhs, span);
+                let value =
+                    self.emit_scalar_comparison(lattice_ast::core::CmpPred::Eq, lhs, rhs, &ty);
+                return Ok(Typed {
+                    op: Operand::Value(value),
+                    ty: path_type("bool", span),
+                    label,
+                });
+            }
+            let result = self.lower_scalar_cmp(&r, &lowered_args[0], label, span)?;
+            if let Operand::Value(value) = result.op.clone() {
+                self.comparison_sources
+                    .insert(value, (recv.clone(), args[0].clone()));
+            }
+            return Ok(result);
+        }
         if let Some(sig) = &sig {
-            if !matches!(name, "free" | "close" | "drop") {
+            // `free` is an intrinsic for pointers/containers, but a user or
+            // derived `Free` impl is an ordinary statically dispatched method.
+            // Keeping the intrinsic unconditional here made `h.free()` try to
+            // free the aggregate itself instead of running `H::free`.
+            let custom_free = name == "free" && !free_intrinsic;
+            if !matches!(name, "free" | "close" | "drop") || custom_free {
                 let (ret, instantiated) = self.instantiate(sig, type_args, &actual, Some(&r.ty));
                 let target = if sig.symbol.starts_with("core::") {
                     format!("{head}::{name}")
@@ -9332,6 +12161,7 @@ impl<'a> Lowerer<'a> {
                     .filter(|(p, _)| !matches!(p.kind, ParamKind::AttrOnly(_)))
                     .map(|(_, ty)| ty.unwrap_or_else(|| path_type("?", span)))
                     .collect();
+                let generic_args = self.generic_substitutions(sig, type_args, &actual, Some(&r.ty));
                 let v = self.emit(
                     Op::Call {
                         target: CallTarget::Builtin(target),
@@ -9340,7 +12170,7 @@ impl<'a> Lowerer<'a> {
                     ops,
                     vec![],
                 );
-                self.annotate_call(v, call_params, vec![ret.clone()]);
+                self.annotate_call(v, call_params, vec![ret.clone()], generic_args);
                 return Ok(Typed {
                     op: Operand::Value(v),
                     ty: ret,
@@ -9352,15 +12182,32 @@ impl<'a> Lowerer<'a> {
             "len" => {
                 // §11.1 L5: `len(x)` where `x : &Arr[T, const n]` folds to the
                 // constant `n : u64` at lowering — no field read, no parameter.
-                // A slice/`Vec`/`StringBuf` length is a stored runtime `u64`
-                // (`Op::Len`), which is the other half of L5.
-                let folded = match head_name(&r.ty).as_str() {
+                // A slice/`Vec` length uses `Op::Len`; a fixed buffer length
+                // is the runtime `u64` header described above, the other half
+                // of L5.
+                let head = head_name(&r.ty);
+                let folded = match head.as_str() {
                     "Arr" | "Bytes" => bound_of(&r.ty).and_then(|e| e.as_constant()),
                     _ => None,
                 };
                 if let Some(n) = folded {
                     Ok(Typed {
                         op: Operand::Lit(LitVal::Int(n)),
+                        ty: path_type("u64", span),
+                        label,
+                    })
+                } else if matches!(head.as_str(), "StringBuf" | "ByteBuf") {
+                    // L5: a dynamic buffer length is the stored `u64` header,
+                    // not the allocator's capacity (or its allocation length).
+                    let index = self.const_operand(0, path_type("u64", span));
+                    let v = self.emit_typed(
+                        Op::Read { ty: "u64".into() },
+                        vec![base, index],
+                        Vec::new(),
+                        path_type("u64", span),
+                    );
+                    Ok(Typed {
+                        op: Operand::Value(v),
                         ty: path_type("u64", span),
                         label,
                     })
@@ -9484,6 +12331,13 @@ impl<'a> Lowerer<'a> {
                 })
             }
             "free" | "close" | "drop" => {
+                // Copy fields have no resource to release. This also lets the
+                // generated fieldwise `Free` impl call `free()` uniformly on
+                // every field without manufacturing a pointer free for a
+                // scalar or Copy aggregate.
+                if copy_receiver {
+                    return Ok(Typed::unit(span));
+                }
                 self.emit_void(Op::Free, vec![base], vec![]);
                 Ok(Typed::unit(span))
             }
@@ -9710,16 +12564,22 @@ impl<'a> Lowerer<'a> {
         );
         let saved_hyps = self.hyps.clone();
         let saved_ranges = self.ranges.clone();
+        let saved_contract_defs = self.contract_defs.clone();
+        let saved_quantified_requires = self.quantified_requires.clone();
+        let saved_entry_ghost = self.entry_ghost.clone();
         // Branch-local binding state: a consume inside one arm must not leak
         // into its sibling (`if i == j { arr } else { … arr … }` used to report
         // `arr` as already consumed in the else arm).
         let saved_env = self.env.clone();
         // then-branch
         self.hyps = saved_hyps.clone();
+        self.contract_defs = saved_contract_defs.clone();
+        self.quantified_requires = saved_quantified_requires.clone();
         if let Some(cs) = constraints_of(cond, true) {
             self.hyps.extend(cs);
         }
         self.cur = self.index_of(then_r);
+        self.capture_region_context(then_r);
         let mut t = self.lower_block(then_block)?;
         self.materialise_arm_literals(&saved_env);
         // The nested block can move control to its own join. The outer edge
@@ -9733,14 +12593,22 @@ impl<'a> Lowerer<'a> {
             && !matches!(t.ty.kind, TypeKind::Never)
             && literal_cond != Some(false);
         let then_env = self.env.clone();
-        let then_ctx = Some((self.hyps.clone(), self.ranges.clone()));
+        let then_ctx = Some((
+            self.hyps.clone(),
+            self.ranges.clone(),
+            self.contract_defs.clone(),
+            self.quantified_requires.clone(),
+        ));
         // else-branch
         self.env = saved_env.clone();
         self.hyps = saved_hyps.clone();
+        self.contract_defs = saved_contract_defs.clone();
+        self.quantified_requires = saved_quantified_requires.clone();
         if let Some(cs) = constraints_of(cond, false) {
             self.hyps.extend(cs);
         }
         self.cur = self.index_of(else_r);
+        self.capture_region_context(else_r);
         let inferred = if self.expected.as_ref().is_none_or(|t| head_name(t) == "?")
             && (is_unsuffixed_literal(&then_block.tail) || matches!(t.ty.kind, TypeKind::Never))
         {
@@ -9815,7 +12683,12 @@ impl<'a> Lowerer<'a> {
         let then_val = Some(t);
         let else_val = Some(e);
         let else_env = self.env.clone();
-        let else_ctx = Some((self.hyps.clone(), self.ranges.clone()));
+        let else_ctx = Some((
+            self.hyps.clone(),
+            self.ranges.clone(),
+            self.contract_defs.clone(),
+            self.quantified_requires.clone(),
+        ));
         self.env = merge_branch_envs(
             &saved_env,
             &[(then_open, then_env.clone()), (else_open, else_env.clone())],
@@ -9836,14 +12709,25 @@ impl<'a> Lowerer<'a> {
                 contexts.push(ctx);
             }
         }
+        self.preserve_entry_facts_for_join(
+            &saved_hyps,
+            &saved_ranges,
+            &saved_quantified_requires,
+            &saved_entry_ghost,
+            &mut contexts,
+        );
         match contexts.len() {
             0 => {
                 self.hyps = saved_hyps;
                 self.ranges = saved_ranges;
+                self.contract_defs = saved_contract_defs;
+                self.quantified_requires = saved_quantified_requires;
             }
             1 => {
                 self.hyps = contexts[0].0.clone();
                 self.ranges = contexts[0].1.clone();
+                self.contract_defs = contexts[0].2.clone();
+                self.quantified_requires = contexts[0].3.clone();
                 if then_open != else_open {
                     if let Some(cs) = constraints_of(cond, then_open) {
                         self.hyps.extend(cs);
@@ -9868,6 +12752,10 @@ impl<'a> Lowerer<'a> {
                     })
                     .map(|(key, range)| (key.clone(), range.clone()))
                     .collect();
+                let defs: Vec<_> = contexts.iter().map(|ctx| ctx.2.clone()).collect();
+                self.contract_defs = intersect_contract_defs(&defs);
+                let quantified: Vec<_> = contexts.iter().map(|ctx| ctx.3.clone()).collect();
+                self.quantified_requires = intersect_exprs(&quantified);
             }
         }
         self.cur = self.index_of(join);
@@ -9988,7 +12876,37 @@ impl<'a> Lowerer<'a> {
                 },
             );
         }
+        self.capture_region_context(join);
         Ok(Typed { op, ty, label })
+    }
+
+    /// Install the arithmetic fact justified by one `Ordering` arm.  The
+    /// source expressions are normalized through the same contract definitions
+    /// as the postcondition, so aliases and pure index expressions agree.
+    fn record_comparison_arm_facts(&mut self, sources: &(Expr, Expr), tag: &str) {
+        let op = match tag {
+            "Lt" | "Less" => BinOp::Lt,
+            "Eq" | "Equal" => BinOp::Eq,
+            "Gt" | "Greater" => BinOp::Gt,
+            _ => return,
+        };
+        // `cmp(&key)` compares the borrowed scalar's value.  A reborrow is
+        // not an additional ghost variable; strip only that narrow wrapper
+        // before using the ordinary contract normalization.
+        let lhs_source = contract_borrow_alias(&sources.0).unwrap_or_else(|| sources.0.clone());
+        let rhs_source = contract_borrow_alias(&sources.1).unwrap_or_else(|| sources.1.clone());
+        let (Some(lhs), Some(rhs)) = (
+            self.normalize_contract_expr_versioned(&lhs_source),
+            self.normalize_contract_expr_versioned(&rhs_source),
+        ) else {
+            return;
+        };
+        let (Some(a), Some(b)) = (lin_of(&lhs), lin_of(&rhs)) else {
+            return;
+        };
+        if let Some(facts) = constraints_from_cmp(&op, &a, &b, true) {
+            self.hyps.extend(facts);
+        }
     }
 
     fn lower_match(
@@ -9999,10 +12917,15 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Typed, Diagnostic> {
         let s = self.lower_expr(scrutinee)?;
         let sval = self.materialise(&s);
+        let scrutinee_enum = head_name(&s.ty);
+        let comparison = self.comparison_sources.get(&sval).cloned();
         let join = self.new_region("match.join");
         let saved_hyps = self.hyps.clone();
         let saved_ranges = self.ranges.clone();
-        let mut arm_contexts: Vec<(Vec<LinExpr>, BTreeMap<String, VarRange>)> = Vec::new();
+        let saved_contract_defs = self.contract_defs.clone();
+        let saved_quantified_requires = self.quantified_requires.clone();
+        let saved_entry_ghost = self.entry_ghost.clone();
+        let mut arm_contexts: Vec<ContractJoinContext> = Vec::new();
         // Branch-local binding state, as in `lower_if`: a consume in one arm
         // must not leak into a sibling arm. The arms' moves are merged after.
         let saved_env = self.env.clone();
@@ -10029,6 +12952,8 @@ impl<'a> Lowerer<'a> {
             // test condition
             self.hyps = saved_hyps.clone();
             self.ranges = saved_ranges.clone();
+            self.contract_defs = saved_contract_defs.clone();
+            self.quantified_requires = saved_quantified_requires.clone();
             match &arm.pattern {
                 Pattern::Lit(lit, _) => {
                     let lv = self.lower_lit(lit, span);
@@ -10093,15 +13018,17 @@ impl<'a> Lowerer<'a> {
                             seen_variants.insert(v);
                         }
                     }
-                    self.test_pattern(&arm.pattern, sval, span, arm_reg, next_reg);
+                    self.test_pattern(&arm.pattern, sval, &scrutinee_enum, span, arm_reg, next_reg);
                 }
                 Pattern::Bind(id) if self.variant_of(&Path::single(id.clone())).is_some() => {
-                    if let Some((_, v)) = self.variant_of(&Path::single(id.clone())) {
-                        if arm.guard.is_none() {
-                            seen_variants.insert(v);
-                        }
+                    let tag = self
+                        .variant_of(&Path::single(id.clone()))
+                        .map(|(_, variant)| variant)
+                        .unwrap_or_else(|| id.name.clone());
+                    if arm.guard.is_none() {
+                        seen_variants.insert(tag.clone());
                     }
-                    self.tag_branch(sval, &id.name, span, arm_reg, next_reg);
+                    self.tag_branch(sval, &tag, span, arm_reg, next_reg);
                 }
                 _ => {
                     any_unconditional = arm.guard.is_none();
@@ -10120,6 +13047,15 @@ impl<'a> Lowerer<'a> {
             self.cur = self.index_of(arm_reg);
             self.push_scope();
             self.bind_pattern(&arm.pattern, s.ty.clone(), Operand::Value(sval), s.label)?;
+            if head_name(&s.ty) == "Ordering" {
+                if let (Some(sources), Pattern::Path { path, .. }) =
+                    (comparison.as_ref(), &arm.pattern)
+                {
+                    if let Some(tag) = path.segments.last() {
+                        self.record_comparison_arm_facts(sources, &tag.name);
+                    }
+                }
+            }
             if let Some(g) = &arm.guard {
                 let gv = self.lower_expr(g)?;
                 self.check_typed(&path_type("bool", g.span), &gv, g)?;
@@ -10145,6 +13081,8 @@ impl<'a> Lowerer<'a> {
             {
                 self.expected = result_ty.clone();
             }
+            let arm_context_region = self.regions[self.cur].id;
+            self.capture_region_context(arm_context_region);
             let body = self.lower_block(&arm.body);
             self.expected = old;
             let body = body?;
@@ -10212,7 +13150,12 @@ impl<'a> Lowerer<'a> {
                 if let Some((end, _)) = arm_edges.last() {
                     arm_paths.push((*end, self.env.clone()));
                 }
-                arm_contexts.push((self.hyps.clone(), self.ranges.clone()));
+                arm_contexts.push((
+                    self.hyps.clone(),
+                    self.ranges.clone(),
+                    self.contract_defs.clone(),
+                    self.quantified_requires.clone(),
+                ));
             }
             arm_envs.push((open, self.env.clone()));
             self.cur = self.index_of(next_reg);
@@ -10230,8 +13173,20 @@ impl<'a> Lowerer<'a> {
         }
         if !exhaustive {
             arm_envs.push((true, saved_env.clone()));
-            arm_contexts.push((saved_hyps.clone(), saved_ranges.clone()));
+            arm_contexts.push((
+                saved_hyps.clone(),
+                saved_ranges.clone(),
+                saved_contract_defs.clone(),
+                saved_quantified_requires.clone(),
+            ));
         }
+        self.preserve_entry_facts_for_join(
+            &saved_hyps,
+            &saved_ranges,
+            &saved_quantified_requires,
+            &saved_entry_ghost,
+            &mut arm_contexts,
+        );
         // Each arm context includes its own assignments and scope exit.  The
         // intersection keeps only facts justified on every continuing path;
         // in particular, a common `x = 1` assignment is retained, while the
@@ -10253,9 +13208,15 @@ impl<'a> Lowerer<'a> {
                 })
                 .map(|(key, range)| (key.clone(), range.clone()))
                 .collect();
+            let defs: Vec<_> = arm_contexts.iter().map(|ctx| ctx.2.clone()).collect();
+            self.contract_defs = intersect_contract_defs(&defs);
+            let quantified: Vec<_> = arm_contexts.iter().map(|ctx| ctx.3.clone()).collect();
+            self.quantified_requires = intersect_exprs(&quantified);
         } else {
             self.hyps = saved_hyps;
             self.ranges = saved_ranges;
+            self.contract_defs = saved_contract_defs;
+            self.quantified_requires = saved_quantified_requires;
         }
         self.env = merge_branch_envs(&saved_env, &arm_envs);
         self.cur = self.index_of(join);
@@ -10371,6 +13332,7 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        self.capture_region_context(join);
         if let Some(pv) = result_pv {
             Ok(Typed {
                 op: Operand::Value(pv),
@@ -10416,6 +13378,7 @@ impl<'a> Lowerer<'a> {
             if let Some(ty) = &st.ty {
                 self.check_typed(ty, &t, &st.value)?;
             }
+            self.record_contract_alias(&st.name.name, &st.value);
             slot_vals.push(self.materialise(&t));
             slot_names.push((
                 st.name.name.clone(),
@@ -10471,11 +13434,15 @@ impl<'a> Lowerer<'a> {
             meas: Some(meas.clone()),
             lets: Vec::new(),
             step: BTreeMap::new(),
+            updates: Vec::new(),
             // Filled in once the body scope is open.
             body_depth: 0,
             body_region: 0,
             ambiguous: BTreeSet::new(),
             done_ty: None,
+            function_result: self.function_tail_fold
+                && self.fold_specs.is_empty()
+                && matches!(self.ctx.last(), Some(Ctx::Fn)),
         });
         let entry_hyps = vec![lo_lin.clone().sub(&hi_lin)];
         self.loop_entry_obligations(
@@ -10581,6 +13548,7 @@ impl<'a> Lowerer<'a> {
         // parameters.  In particular, an unsigned accumulator cannot take a
         // negative value in a checked-arithmetic counterexample.
         let step_context = (self.hyps.clone(), self.ranges.clone());
+        self.capture_region_context(body_r);
         self.fixed.push(var.name.clone());
         self.loop_state_args = {
             let mut v = vec![iv];
@@ -10749,6 +13717,7 @@ impl<'a> Lowerer<'a> {
             if let Some(ty) = &st.ty {
                 self.check_typed(ty, &t, &st.value)?;
             }
+            self.record_contract_alias(&st.name.name, &st.value);
             slot_vals.push(self.materialise(&t));
             slot_names.push((
                 st.name.name.clone(),
@@ -10780,10 +13749,14 @@ impl<'a> Lowerer<'a> {
             meas: meas_spec.clone(),
             lets: Vec::new(),
             step: BTreeMap::new(),
+            updates: Vec::new(),
             body_depth: 0,
             body_region: 0,
             ambiguous: BTreeSet::new(),
             done_ty: None,
+            function_result: self.function_tail_fold
+                && self.fold_specs.is_empty()
+                && matches!(self.ctx.last(), Some(Ctx::Fn)),
         });
         let entry_hyps = constraints_of(cond, true).unwrap_or_default();
         self.loop_entry_obligations(
@@ -10875,6 +13848,7 @@ impl<'a> Lowerer<'a> {
         // obligations are proved over this context, not over facts produced by
         // assignments later in the body.
         let step_context = (self.hyps.clone(), self.ranges.clone());
+        self.capture_region_context(body_r);
         let body_res = self.lower_block(body);
         // See `lower_for`: the assignments and the slot values live at the body's
         // scope depth, so both are captured before the scope goes away.
@@ -10975,6 +13949,7 @@ impl<'a> Lowerer<'a> {
             if let Some(ty) = &st.ty {
                 self.check_typed(ty, &t, &st.value)?;
             }
+            self.record_contract_alias(&st.name.name, &st.value);
             slot_vals.push(self.materialise(&t));
             slot_tys.push((
                 st.name.name.clone(),
@@ -10991,53 +13966,49 @@ impl<'a> Lowerer<'a> {
         // entry, so the rule is the usual induction, not a wish.
         let slot_names: Vec<String> = state.iter().map(|st| st.name.name.clone()).collect();
         if let Some(inv_expr) = inv {
-            // Check the clause before substituting initial values.  Otherwise
-            // `i * i` can become a constant at entry and hide the unsupported
-            // nonlinear invariant from the verifier.
-            if constraint_goals_of_div(inv_expr, true).is_none() {
+            if !loop_invariant_supported(inv_expr) {
                 self.reject_unsupported_contract(
                     span,
                     "fold invariant is not in the linear fragment".into(),
                 );
             } else {
+                // Prove the actual contract expression, including quantified
+                // and implication components.  Unsupported syntax was rejected
+                // above rather than being hidden by a constant-folded entry case.
                 let mut map = BTreeMap::new();
                 for st in state {
                     map.insert(st.name.name.clone(), st.value.clone());
                 }
                 let at_entry = subst(inv_expr, &map);
-                match constraint_goals_of_div(&at_entry, true) {
-                    Some((cs, axioms)) => {
-                        let tactic = proof_tactic(init_by);
-                        self.emit_constraint_goals(
-                            cs,
-                            &axioms,
-                            span,
-                            "loop invariant holds at entry",
-                            &tactic,
-                        );
-                    }
-                    None => self.reject_unsupported_contract(
+                let tactic = proof_tactic(init_by);
+                if !self.prove_contract_expr(
+                    &at_entry,
+                    true,
+                    &[],
+                    span,
+                    "loop invariant holds at entry",
+                    &tactic,
+                ) {
+                    self.reject_unsupported_contract(
                         span,
                         "fold invariant is not in the linear fragment".into(),
-                    ),
+                    );
                 }
             }
         }
         if let Some((m, _)) = meas {
-            let inv_hyps = inv
-                .and_then(|e| constraints_of(e, true))
-                .unwrap_or_default();
-            match lin_div_in_context(m, &inv_hyps) {
+            let inv_hyps = inv.map(|e| self.loop_linear_hyps(e)).unwrap_or_default();
+            self.with_loop_invariant(inv, |this| match lin_div_in_context(m, &inv_hyps) {
                 Some((lin, ax)) => {
-                    let g = self.make_goal(
+                    let g = this.make_goal(
                         lin.neg(),
                         &inv_hyps.iter().cloned().chain(ax).collect::<Vec<_>>(),
                         "fold measure non-negative under the invariant".to_string(),
                     );
-                    self.obligation(ObligationKind::Progress, g, span, "lia", None);
+                    this.obligation(ObligationKind::Progress, g, span, "lia", None);
                 }
-                None => self.reject_unsupported_contract(span, "fold measure is not linear".into()),
-            }
+                None => this.reject_unsupported_contract(span, "fold measure is not linear".into()),
+            });
         }
         self.fold_specs.push(FoldSpec {
             kind: "fold",
@@ -11046,10 +14017,14 @@ impl<'a> Lowerer<'a> {
             meas: meas.map(|(m, _)| ((**m).clone(), decay)),
             lets: Vec::new(),
             step: BTreeMap::new(),
+            updates: Vec::new(),
             body_depth: 0,
             body_region: 0,
             ambiguous: BTreeSet::new(),
             done_ty: None,
+            function_result: self.function_tail_fold
+                && self.fold_specs.is_empty()
+                && matches!(self.ctx.last(), Some(Ctx::Fn)),
         });
         let head = self.new_region("fold.head");
         let body_r = self.new_region("fold.body");
@@ -11086,6 +14061,10 @@ impl<'a> Lowerer<'a> {
         );
         self.cur = self.index_of(body_r);
         self.push_scope();
+        if let Some(spec) = self.fold_specs.last_mut() {
+            spec.body_depth = self.env.len();
+            spec.body_region = self.regions[self.cur].id;
+        }
         for (i, (name, ty)) in slot_tys.iter().enumerate() {
             self.declare(
                 name,
@@ -11103,17 +14082,34 @@ impl<'a> Lowerer<'a> {
             self.push_binding_facts(name, ty);
         }
         if let Some(inv) = inv {
-            if let Some(cs) = constraints_of(inv, true) {
-                self.hyps.extend(cs);
-            }
+            self.hyps.extend(self.loop_linear_hyps(inv));
         }
+        self.capture_region_context(body_r);
         let saved_ctx = self.ctx.clone();
         self.ctx.push(Ctx::Fold);
         let prev_head = self.loop_head;
         let prev_exit = self.loop_exit;
         self.loop_head = Some(head);
         self.loop_exit = Some(exit);
-        let body_res = self.lower_block(body);
+        let body_res = self.with_loop_invariant(inv, |this| this.lower_block(body));
+        let state_after = self.snapshot_state(&slot_tys);
+        let current = self.regions[self.cur].id;
+        let barriers: Vec<RegionId> = [self.loop_head, self.loop_exit]
+            .into_iter()
+            .flatten()
+            .collect();
+        let reachable = self.region_reaches(body_r, current, &barriers);
+        let implicit_back_edge = reachable
+            && !matches!(
+                self.current_term(),
+                Terminator::Ret(_)
+                    | Terminator::Jmp { .. }
+                    | Terminator::Stop(_)
+                    | Terminator::Yield(_)
+            );
+        if implicit_back_edge {
+            self.fold_fallthrough_step(span);
+        }
         let done_ty = self.fold_specs.last().and_then(|s| s.done_ty.clone());
         self.ctx = saved_ctx;
         self.loop_head = prev_head;
@@ -11122,33 +14118,170 @@ impl<'a> Lowerer<'a> {
         self.hyps.truncate(saved_hyps);
         let _ = body_res?;
         let done_ty = done_ty.or_else(|| self.fold_specs.last().and_then(|s| s.done_ty.clone()));
+        let done_paths = self.fold_done_paths.remove(&exit).unwrap_or_default();
         self.fold_specs.pop();
-        if !matches!(
-            self.current_term(),
-            Terminator::Ret(_)
-                | Terminator::Jmp { .. }
-                | Terminator::Stop(_)
-                | Terminator::Yield(_)
-        ) {
-            // falling off the body end repeats with the current state
+        if implicit_back_edge {
+            // Falling off the body end repeats with the current state, not
+            // with the old head parameters.  Ordinary assignments therefore
+            // have both a runtime effect and a checked proof obligation.
             let cur = self.regions[self.cur].id;
             self.set_term(
                 cur,
                 Terminator::Jmp {
                     target: head,
-                    args: params.clone(),
+                    args: state_after,
                 },
             );
         }
         self.cur = self.index_of(exit);
         let result_ty = done_ty.unwrap_or_else(|| Type::unit(span));
         let pv = self.fresh_value();
+        if !done_paths.is_empty() {
+            self.fold_results.insert(pv, done_paths);
+        }
         self.regions[self.cur].params.push((pv, result_ty.clone()));
         Ok(Typed {
             op: Operand::Value(pv),
             ty: result_ty,
             label: Label::Public,
         })
+    }
+
+    /// Match a result pattern to the expression produced by a `done` path.
+    /// Only path components can be renamed soundly: an arbitrary expression
+    /// does not provide a name for substituting through the path's hypotheses.
+    fn fold_result_bindings(
+        pattern: &Pattern,
+        value: &Expr,
+        map: &mut BTreeMap<String, String>,
+    ) -> bool {
+        match pattern {
+            Pattern::Bind(id) | Pattern::Own(id) | Pattern::Ref(id) => {
+                if let Some(old) = contract_path_name(value) {
+                    if map.get(&old).is_some_and(|new| new != &id.name) {
+                        return false;
+                    }
+                    map.insert(old, id.name.clone());
+                }
+                true
+            }
+            Pattern::Wild(_) => true,
+            Pattern::Tuple(patterns, _) => {
+                let ExprKind::Tuple(values) = &value.kind else {
+                    return false;
+                };
+                if patterns.len() != values.len() {
+                    return false;
+                }
+                for (pattern, value) in patterns.iter().zip(values) {
+                    if !Self::fold_result_bindings(pattern, value, map) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Transfer facts from a fold's `done` paths to the bindings of its
+    /// result.  A fact mentioning a local that is not represented by the
+    /// result is dropped.  With multiple exits, only identical transferred
+    /// facts are retained, so no path-specific guard or update is assumed at
+    /// the join.  This is deliberately weaker than inventing a postcondition
+    /// for an arbitrary fold expression.
+    fn record_fold_result_facts(&mut self, pattern: &Pattern, typed: &Typed) {
+        let Operand::Value(result) = typed.op.clone() else {
+            return;
+        };
+        let Some(done_paths) = self.fold_results.get(&result).cloned() else {
+            return;
+        };
+        if done_paths.is_empty() {
+            return;
+        }
+        let mut contexts = Vec::new();
+        for done in done_paths {
+            let mut map = BTreeMap::new();
+            if !Self::fold_result_bindings(pattern, &done.value, &mut map) {
+                return;
+            }
+            // Sequential ghost renaming is safe only when no replacement is
+            // itself a source name that a later rename could capture.
+            if map.keys().any(|old| map.values().any(|new| new == old)) {
+                return;
+            }
+            let replacement: BTreeMap<String, Expr> = map
+                .iter()
+                .map(|(old, new)| (old.clone(), contract_path(new.clone(), done.value.span)))
+                .collect();
+            let mapped: BTreeSet<String> = map.keys().cloned().collect();
+            let unmapped: BTreeSet<String> =
+                done.local_names.difference(&mapped).cloned().collect();
+            let mut hyps = Vec::new();
+            for hyp in done.hyps {
+                let mut hyp = hyp;
+                for (old, new) in &map {
+                    hyp = rename_ghost_expr(&hyp, old, new);
+                }
+                if hyp
+                    .coeffs
+                    .keys()
+                    .any(|key| unmapped.iter().any(|name| ghost_mentions(key, name)))
+                {
+                    continue;
+                }
+                hyps.push(hyp);
+            }
+            let mut ranges = BTreeMap::new();
+            for (key, range) in done.ranges {
+                let mut key = key;
+                for (old, new) in &map {
+                    key = rename_ghost_symbol(&key, old, new);
+                }
+                if unmapped.iter().any(|name| ghost_mentions(&key, name)) {
+                    continue;
+                }
+                ranges.insert(key, range);
+            }
+            let mut invariants = Vec::new();
+            for invariant in done.loop_invariants {
+                let invariant = subst(&invariant, &replacement);
+                if expr_mentions_any(&invariant, &unmapped) {
+                    continue;
+                }
+                invariants.push(invariant);
+            }
+            contexts.push((hyps, ranges, invariants));
+        }
+        if contexts.is_empty() {
+            return;
+        }
+        let mut common_hyps = contexts[0].0.clone();
+        let mut common_ranges = contexts[0].1.clone();
+        let mut common_invariants = contexts[0].2.clone();
+        for (_, ranges, _) in &contexts[1..] {
+            common_ranges.retain(|key, range| ranges.get(key) == Some(range));
+        }
+        for (hyps, _, _) in &contexts[1..] {
+            common_hyps.retain(|hyp| hyps.contains(hyp));
+        }
+        for (_, _, invariants) in &contexts[1..] {
+            common_invariants.retain(|inv| invariants.contains(inv));
+        }
+        for hyp in common_hyps {
+            if !self.hyps.contains(&hyp) {
+                self.hyps.push(hyp);
+            }
+        }
+        for (key, range) in common_ranges {
+            self.ranges.entry(key).or_insert(range);
+        }
+        for invariant in common_invariants {
+            if !self.loop_invariants.contains(&invariant) {
+                self.loop_invariants.push(invariant);
+            }
+        }
     }
 
     /// Remember a `let` inside a `fold` body as a definition, and assume it.
@@ -11199,23 +14332,50 @@ impl<'a> Lowerer<'a> {
 
     /// Remember `s = e` for the enclosing loop, so its step obligation can be
     /// stated over the same variables as its invariant.
-    fn record_state_assign(&mut self, name: &str, value: &Expr) {
+    fn record_state_assign(&mut self, name: &str, value: &Expr, span: Span) {
         // A local `let` may shadow a state slot.  Assignments to that local
         // are not updates of the loop's back-edge state.
         if !self.lookup(name).is_some_and(|binding| binding.is_state) {
             return;
         }
+        // An inner loop cannot silently update an outer loop's state: the
+        // outer induction hypothesis and back-edge update map would otherwise
+        // describe different values.  Reject this unsupported nested mutation
+        // instead of dropping the outer preservation obligation.
+        if self.fold_specs.len() > 1
+            && self.fold_specs[..self.fold_specs.len() - 1]
+                .iter()
+                .any(|spec| spec.slots.iter().any(|slot| slot == name))
+        {
+            self.reject_unsupported_contract(
+                span,
+                "assignment to an outer loop state slot inside a nested loop".into(),
+            );
+            return;
+        }
+        self.remember_quantifier_candidates(value);
         let _depth = self.env.len();
         let region = self.regions[self.cur].id;
         let expanded = self.expanded_lets();
         if let Some(spec) = self.fold_specs.last_mut() {
             if spec.slots.iter().any(|s| s == name) {
                 if region != spec.body_region {
-                    // Assigned under an `if`/`match`/nested block: the value at
-                    // the back edge is a join, and this map cannot express it.
+                    // Keep the old conservative marker for for/while.  An
+                    // explicit fold resolves these records per CFG path below.
                     spec.ambiguous.insert(name.to_string());
                 }
-                spec.step.insert(name.to_string(), subst(value, &expanded));
+                let next = subst(value, &expanded);
+                if spec.kind == "fold" {
+                    // Do not compose through the global `step` map here: it
+                    // contains assignments from sibling arms.  The source-
+                    // ordered records are composed only after path selection.
+                    spec.updates.push(StateUpdate {
+                        name: name.to_string(),
+                        value: next.clone(),
+                        region,
+                    });
+                }
+                spec.step.insert(name.to_string(), next);
             }
         }
     }
@@ -11390,15 +14550,53 @@ impl<'a> Lowerer<'a> {
     /// only point where the path hypotheses are in force: the `next` sits inside
     /// `if i < n`, so `i < n` is a legitimate hypothesis for `i + 1 <= n`.
     fn fold_step(&mut self, assigns: &[lattice_ast::surface::NamedAssign], span: Span) {
+        self.fold_step_inner(assigns, span, false);
+    }
+
+    /// A body that falls through also takes the back edge.  Check that edge
+    /// with an empty explicit update; in particular, an unchanged positive
+    /// measure must not be accepted merely because there was no `next` statement.
+    fn fold_fallthrough_step(&mut self, span: Span) {
+        self.fold_step_inner(&[], span, true);
+    }
+
+    fn fold_step_inner(
+        &mut self,
+        assigns: &[lattice_ast::surface::NamedAssign],
+        span: Span,
+        implicit_back_edge: bool,
+    ) {
         let Some(spec) = self.fold_specs.last() else {
             return;
         };
-        // Local `let`s first (oldest first, so a later definition may use an
-        // earlier one), then the slot substitution: the post-state predicate has
-        // to be stated over the *same* variables as the pre-state one.
-        let lets = self.expanded_lets();
         let slots = spec.slots.clone();
-        let mut map = BTreeMap::new();
+        let updates = spec.updates.clone();
+        let body = spec.body_region;
+        let current = self.regions[self.cur].id;
+        let barriers: Vec<RegionId> = [self.loop_head, self.loop_exit]
+            .into_iter()
+            .flatten()
+            .collect();
+
+        // Local `let`s first (oldest first, so a later definition may use an
+        // earlier one).  Validate targets once; each CFG path below gets its
+        // own simultaneous substitution of these right-hand sides.
+        // Fold clauses are declared outside the body's local scope.  Without
+        // a capture-avoiding rewrite, a body local that shadows an outer
+        // parameter cannot be substituted soundly; reject rather than proving
+        // the clause against the wrong binding.
+        if spec
+            .lets
+            .iter()
+            .any(|(name, _, _)| self.entry_names.contains(name))
+        {
+            self.reject_unsupported_contract(span, "fold local shadows an outer parameter".into());
+            return;
+        }
+        let lets = self.expanded_lets();
+        let mut next_values = Vec::new();
+        let mut seen_targets = BTreeSet::new();
+        let mut valid_targets = true;
         for a in assigns {
             // `next` explicitly targets state slots.  A same-named local
             // shadow must not silently redirect it or make an invalid update
@@ -11407,23 +14605,92 @@ impl<'a> Lowerer<'a> {
                 || !self
                     .lookup(&a.name.name)
                     .is_some_and(|binding| binding.is_state)
+                || !seen_targets.insert(a.name.name.clone())
             {
                 self.diags.push(
                     Diagnostic::new(
                         ErrorCode::Name,
                         a.name.span,
-                        format!("`next` target `{}` is not a fold state slot", a.name.name),
+                        format!(
+                            "`next` target `{}` is not a unique fold state slot",
+                            a.name.name
+                        ),
                     )
                     .with_subcode("NOT_STATE"),
                 );
+                valid_targets = false;
                 continue;
             }
-            map.insert(a.name.name.clone(), subst(&a.value, &lets));
+            let value = subst(&a.value, &lets);
+            next_values.push((a.name.name.clone(), value));
         }
-        if map.is_empty() {
+        if !valid_targets {
             return;
         }
-        self.step_obligations(map, span);
+
+        let mut paths = Vec::new();
+        let mut path = vec![body];
+        let mut seen = BTreeSet::new();
+        if !self.collect_cfg_paths(body, current, &barriers, &mut path, &mut seen, &mut paths)
+            || paths.is_empty()
+        {
+            self.reject_unsupported_contract(
+                span,
+                "fold state update requires a bounded CFG path".into(),
+            );
+            return;
+        }
+
+        for path in paths {
+            // Compose only assignments on this path, in execution order.  A
+            // sibling arm's record is not allowed to become an assumption.
+            let mut positioned = Vec::new();
+            for (index, update) in updates.iter().enumerate() {
+                if let Some(position) = path.iter().position(|region| *region == update.region) {
+                    positioned.push((position, index, update.clone()));
+                }
+            }
+            positioned.sort_by_key(|(position, index, _)| (*position, *index));
+            let mut map = BTreeMap::new();
+            for (_, _, update) in positioned {
+                let value = subst(&update.value, &map);
+                map.insert(update.name, value);
+            }
+
+            // Every right-hand side in `next` uses the same pre-`next` state,
+            // not another assignment in the same tuple.
+            let mut path_next_values = Vec::new();
+            for (name, value) in &next_values {
+                path_next_values.push((name.clone(), subst(value, &map)));
+            }
+            for (name, value) in path_next_values {
+                map.insert(name, value);
+            }
+            if map.is_empty() && !implicit_back_edge {
+                continue;
+            }
+
+            // A join's merged context is intentionally too weak for a
+            // path-specific induction proof.  Use the last non-join region on
+            // this path, whose snapshot contains that arm's incoming guard.
+            let context_region = path
+                .iter()
+                .rev()
+                .find(|region| {
+                    self.regions
+                        .iter()
+                        .find(|core| core.id == **region)
+                        .is_some_and(|core| !core.label.ends_with(".join"))
+                })
+                .copied()
+                .unwrap_or(current);
+            let context = self
+                .incoming_region_context(context_region)
+                .unwrap_or_else(|| (self.hyps.clone(), self.ranges.clone()));
+            self.with_hypothesis_context(&context, |this| {
+                this.step_obligations(map.clone(), span);
+            });
+        }
     }
 
     /// The obligations a loop owes *before* its first iteration: the invariant
@@ -11515,26 +14782,44 @@ impl<'a> Lowerer<'a> {
         let meas = spec.meas.clone();
         let inv_hyps = inv
             .as_ref()
-            .and_then(|e| constraints_of(e, true))
+            .map(|e| self.loop_linear_hyps(e))
             .unwrap_or_default();
         if let Some(inv_expr) = &inv {
             let after = subst(inv_expr, &map);
-            match constraint_goals_of_div(&after, true) {
-                Some((cs, axioms)) => {
-                    let mut hyps = inv_hyps.clone();
-                    hyps.extend(axioms);
-                    self.emit_constraint_goals(
-                        cs,
-                        &hyps,
-                        span,
-                        &format!("{kind} invariant is preserved"),
-                        "lia",
-                    );
-                }
-                None => self.reject_unsupported_contract(
+            let Some(after) = self.normalize_contract_expr_versioned(&after) else {
+                self.reject_unsupported_contract(
                     span,
-                    format!("{kind} invariant is not in the linear fragment"),
-                ),
+                    format!("{kind} invariant is not in the supported contract fragment"),
+                );
+                return;
+            };
+            let mut step_hyps = self.hyps.clone();
+            step_hyps.extend(inv_hyps.clone());
+            let context = (step_hyps, self.ranges.clone());
+            // The current path may have invalidated the invariant after an
+            // ordinary assignment.  The induction step still starts at the
+            // loop head, so temporarily restore exactly this declared invariant
+            // for the incoming-state proof, then restore the path context.
+            let saved_loop_invariants = self.loop_invariants.clone();
+            if !self.loop_invariants.iter().any(|old| old == inv_expr) {
+                self.loop_invariants.push(inv_expr.clone());
+            }
+            let proved = self.with_hypothesis_context(&context, |this| {
+                this.prove_contract_expr(
+                    &after,
+                    true,
+                    &[],
+                    span,
+                    &format!("{kind} invariant is preserved"),
+                    "lia",
+                )
+            });
+            self.loop_invariants = saved_loop_invariants;
+            if !proved {
+                self.reject_unsupported_contract(
+                    span,
+                    format!("{kind} invariant is not in the supported contract fragment"),
+                );
             }
         }
         if let Some((m, decay)) = meas {
@@ -11553,10 +14838,15 @@ impl<'a> Lowerer<'a> {
                 Decay::Half => after_lin.scale(2).sub(&before_lin),
                 Decay::Linear => after_lin.sub(&before_lin).add(&LinExpr::constant(1)),
             };
-            let mut hyps = inv_hyps.clone();
-            hyps.extend(ax0);
-            hyps.extend(ax1);
-            let g = self.make_goal(concl, &hyps, format!("{kind} measure decreases"));
+            // `make_goal` already includes the incoming path hypotheses
+            // installed by `with_hypothesis_context`; add only the invariant
+            // and division axioms here.  Omitting the path guard would make a
+            // conditional fold update unprovable (or prove it from a false
+            // post-state assumption).
+            let mut extra = inv_hyps.clone();
+            extra.extend(ax0);
+            extra.extend(ax1);
+            let g = self.make_goal(concl, &extra, format!("{kind} measure decreases"));
             self.obligation(ObligationKind::Progress, g, span, "lia", None);
         }
     }
@@ -11911,6 +15201,16 @@ impl<'a> Lowerer<'a> {
             }
         }
     }
+}
+
+/// Capacity expression of `StringBuf[cap]` or `ByteBuf[cap]`, including their
+/// `own` and borrowed forms. Unlike an array's element/capacity pair, a buffer
+/// has only the capacity type argument.
+fn buffer_capacity(ty: &Type) -> Option<lattice_ast::surface::Expr> {
+    if !matches!(head_name(ty).as_str(), "StringBuf" | "ByteBuf") {
+        return None;
+    }
+    type_args(ty).first().and_then(type_arg_expr)
 }
 
 /// `n` from `Arr[T, n]`, `&Arr[T, n]`, `Vec[T, n]` — a linear form.

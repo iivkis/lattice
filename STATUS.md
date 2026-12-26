@@ -1,6 +1,52 @@
 # Состояние реализации LATTICE (спека v3.0.6)
 
-## Текущий снимок — 2026-12-25 UTC
+## Текущий incremental снимок — 2026-12-26 UTC
+
+Ветка: `arena/5f420625-lattice`; базовый коммит:
+`6e45f13919e459633527d9f04e1e41522f4c263e`. Измерения выполнены на рабочем
+дереве с generic enum payload, short-circuit fixes (D-63) и host ABI alignment
+(D-55/D-59). ABI design подтверждён пользователем: export multi-value uses
+`void f(..., f_result *out)`; native `main -> Result` uses `Ok=0` и typed `Err`
+status conversion. No-legacy cleanup удалил старый `corpus/spec` matrix и его
+harness; текущие §14-блоки извлекаются из спецификации через
+`normative_examples.rs` (с policy-root `pub` в памяти), а `corpus/min` остаётся
+isolated regression corpus. Нормативный §15.2 и parser inventory синхронизированы:
+три inert флага больше не перечисляются как supported surface.
+
+| Проверка | Результат |
+|---|---|
+| `cargo fmt --all -- --check` | чисто |
+| `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
+| `cargo test --workspace --offline --all-targets --no-fail-fast` | **833 passed, 0 failed, 55 harness**; exit 0 |
+| `crates/lattice-cli/tests/variants.rs` | **15 passed** |
+| `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
+| `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
+| `lat test --suite all` | **33/33 dispatcher suites passed** |
+| `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, native_checked=13266 |
+| `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
+| `lat audit-repo` | **passed=true, 10/10 checks** |
+| `scripts/native-check.sh` | **ok**; `llvm-as` отсутствует (optional) |
+| `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
+| targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
+
+Generic VM/native probes: **16, 2, 3, 16**. Unresolved generic enum payload
+projections and constructors now return exit `1` for both `run` and LLVM-IR
+build with `E5006/LIR_INVALID` and `no closed erased layout`; invalid IR is not
+emitted. `check` remains `0` because it stops before LIR erasure. Execution
+monomorphisation keeps concrete instances only: unresolved enum templates are
+checked in a separate validation-only core, while an uninstantiated
+const-generic template retains its established omission behavior. A closed
+generic enum instance still runs in VM and native. `named_scalars` native IR
+compiles and returns 1 in both executors. Это focused evidence, не полное §16
+Required evidence или общая generic monomorphisation; границы — D-63.
+
+Host ABI probes: exported `(P, u64)` result copied into C caller storage gives
+`20 21 22`; shared-library `(Arr[u8,3], u64)` probe gives `abc 7`. Native
+`main -> Result[f64,u32]`: `Ok` → `0`, `Err(7)` → `7`; boolean and non-integer
+errors use the documented fallback/conversion rules. These are host measurements,
+not cross-target or full §16 evidence (D-55/D-59).
+
+## Предыдущий снимок — 2026-12-25 UTC
 
 Ветка: `arena/be64848f-lattice`; измерения выполнены на коммите
 `3438000b28ff861a6185d4042659eacc44ddea5b`
@@ -10,7 +56,7 @@
 `7f2f845694a711931169abdf6e58b682bb4653c848fdad78e05ef3fdeea0e9ee`
 (2032 строки).
 
-Это текущий статус, а не архивный журнал. Исторические этапы и предисправительные
+Это предыдущий статус, сохранённый как исторический снимок. Исторические этапы и предисправительные
 доказательства сохранены в [`REVIEW.md`](REVIEW.md), [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md)
 и ранних записях [`DEVIATIONS.md`](DEVIATIONS.md); здесь они не дублируются как
 актуальные утверждения.
@@ -36,12 +82,11 @@ optional-проверка, текстовый IR проверяется in-proce
 §11.4/§16 не заявляется: проверен host target, а не cross-target/bf16,
 TSan/ASan stress и весь обязательный корпус §16.
 
-Отдельно измерена legacy matrix в [`corpus/CASES.md`](corpus/CASES.md):
-**3/10 check-clean и 1/10 build-clean** для файлов `corpus/spec/`. Эти файлы
-не являются дословными копиями текущих normative §14-блоков (D-61), а §14.11/
-§14.12 не имеют файлов в этой matrix. Эти счётчики не являются conformance claim
-ни для текущего spec, ни для §16; residual FFI bracket forms учтены отдельно в
-D-62.
+Старый `corpus/spec/` fixture matrix удалён в рамках no-legacy. Текущий
+[`corpus/CASES.md`](corpus/CASES.md) описывает только `corpus/min/` и другие
+регрессионные сьюты. Нормативные §14-программы остаются в спецификации и
+проверяются dedicated-тестами там, где реализована поддержка; residual FFI
+bracket forms учтены отдельно в D-62.
 
 Для закоммиченного implementation HEAD `3438000` GitHub CI также зелёный:
 push run `51868269312` и pull_request run `51868273960`. Эти runs не включают
@@ -52,7 +97,7 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
 | Что | Текущее состояние | Где проверяется |
 |---|---|---|
 | Команды | **3 полностью** (`check`, `view`, `hash`), **13 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/cli-inventory.md`](docs/cli-inventory.md) |
-| Измеренные пары команда+флаг | **31 present / 0 stub / 3 absent** из 34 | тот же тест; три absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` (принимаются без эффекта) |
+| Измеренные пары команда+флаг | **31 present / 0 stub / 3 absent** из 34 | тот же тест; три absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` (usage error, exit 2) |
 | Мета-флаги | `--help [--json]` и `--version`; это не команды §15.2 | unit-тесты CLI |
 | Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/cli-inventory.md`](docs/cli-inventory.md) |
 
@@ -70,7 +115,7 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
 диагностик во всём репозитории.
 
 Аудит также проверяет LoC-бюджеты, запрет `unsafe`, отсутствие внешних
-зависимостей и relaxation-флагов, константы формата и наличие corpus §14.
+зависимостей и relaxation-флагов, константы формата и наличие `corpus/min`.
 
 ### Что реализовано
 
@@ -113,23 +158,21 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
 7. `lsp` частичен: framing, initialize, full-sync и diagnostics есть;
    hover/completion и остальные LSP-возможности не анонсируются.
 8. `build --target lbc` не эмитится; `run --fp-mode`,
-   `run --trusted-pubkey` и `build --sign-key` принимаются без эффекта.
-   `lat --version` печатает версию workspace, но ещё не заявляет обязательный
-   уровень conformance L1/L2/L3.
-9. Языковые разделы v3.0.6 не сверены полностью: quantified/implication
-   contracts в legacy fixture §14.2 (D-60), расхождение legacy corpus fixtures
-   с текущим normative §14 (D-61), residual angle-bracket FFI forms (D-62),
+   `run --trusted-pubkey` и `build --sign-key` отвергаются с usage error
+   (exit 2), а не принимаются без эффекта. `lat --version` печатает версию
+   workspace, но ещё не заявляет обязательный уровень conformance L1/L2/L3.
+9. Языковые разделы v3.0.6 не сверены полностью: bounded quantified/implication
+   contract support (D-60; normative §14.2 имеет positive/negative regression),
+   residual angle-bracket FFI forms (D-62),
    `scope`, `for-in`, §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются
    открытыми. `TRAP_OP` реализован для undischarged checked
    `Add`/`Sub`/`Mul`/`Neg`; `DivZero`, `Shift`, `Cast`, `Index` и `Alloc`
    остаются вне операционной audit coverage (D-58).
-10. Native `main` result ABI по-прежнему принимает только void, bool и integer
-    results. Поэтому legacy fixture §14.6 с `Result[f64, u32]` проходит `check`,
-    но отклоняется native build с `E5005/ENTRY_ABI` (D-59); export multi-value
-    C ABI также остаётся неполным (D-55).
-11. CLI не запускает FFI header preflight: fresh probe с несуществующим header
-    для legacy §14.10 всё ещё даёт `lat check --json` `[]` (D-08). Реальная
-    header валидация и `E5003/HEADER_MISMATCH` не заявляются для этого path.
+10. Native `main -> Result` и export multi-value C ABI реализованы для host
+    scalar/C-struct/array result fields (D-55/D-59). Single-array export,
+    16-bit float C ABI и cross-target layouts не закрыты.
+11. CLI не запускает FFI header preflight (D-08). Реальная header валидация и
+    `E5003/HEADER_MISMATCH` не заявляются для этого path.
 
 Оценка поверхности — примерно **35–50%**, но точный процент по языку §3–§14
 не посчитан. Числа выше являются снимком команды проверки, а не инвариантом

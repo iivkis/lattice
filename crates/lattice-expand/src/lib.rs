@@ -15,6 +15,7 @@ pub mod effects;
 pub mod gates;
 pub mod lower;
 pub mod macros;
+pub mod monomorphise;
 pub mod name;
 pub mod sew;
 pub mod types;

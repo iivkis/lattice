@@ -204,6 +204,192 @@ pub fn f(x: u64) -> ret: u64
 }
 
 #[test]
+fn entry_ensures_array_lengths_survive_assignment_joins() {
+    let straight = r#"
+pub fn f(a: &Arr[u8, 2]) -> ret: u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < 2 -> a[i] <= a[j]
+  ensures ret == a.len()
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  a = &Arr::from_static("ba");
+  a.len()
+}
+"#;
+    clean("entry-ensures-array-straight-good", straight);
+    rejected(
+        "entry-ensures-array-straight-bad",
+        &straight.replace("  a.len()\n}", "  0\n}"),
+        "E2002",
+    );
+
+    let branch = straight
+        .replace(
+            "pub fn f(a: &Arr[u8, 2])",
+            "pub fn f(a: &Arr[u8, 2], flag: bool)",
+        )
+        .replace(
+            "  a = &Arr::from_static(\"ba\");",
+            "  if flag { a = &Arr::from_static(\"ba\"); } else { };",
+        );
+    clean("entry-ensures-array-branch-good", &branch);
+    rejected(
+        "entry-ensures-array-branch-bad",
+        &branch.replace("  a.len()\n}", "  0\n}"),
+        "E2002",
+    );
+
+    let matched = branch.replace(
+        "  if flag { a = &Arr::from_static(\"ba\"); } else { };",
+        "  match flag {\n    true => { a = &Arr::from_static(\"ba\"); },\n    false => {},\n  }",
+    );
+    clean("entry-ensures-array-match-good", &matched);
+    rejected(
+        "entry-ensures-array-match-bad",
+        &matched.replace("  a.len()\n}", "  0\n}"),
+        "E2002",
+    );
+}
+
+#[test]
+fn entry_ensures_survives_handler_assignment_join() {
+    let source = r#"
+pub fn choice(c: bool) -> Result[u64, u64]
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  if c { Ok(1) } else { Err(0) }
+}
+pub fn f(x: u64, c: bool) -> ret: u64
+  requires x == 1
+  ensures ret == x
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let y = try choice(c) else |e| { x = 2; 1 };
+  1
+}
+"#;
+    clean("entry-ensures-try-good", source);
+    rejected(
+        "entry-ensures-try-bad",
+        &source.replace("  requires x == 1\n", ""),
+        "E2002",
+    );
+    rejected(
+        "entry-ensures-try-false-bad",
+        &source.replace("ensures ret == x", "ensures ret == 2"),
+        "E2002",
+    );
+}
+
+#[test]
+fn assignments_do_not_reuse_entry_contract_identities() {
+    let good = r#"
+pub fn f(x: u64) -> ret: u64
+  requires x == 1
+  ensures ret == x
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  x = 1;
+  1
+}
+"#;
+    clean("assign-entry-contract-good", good);
+    rejected(
+        "assign-entry-contract-bad",
+        &good.replace("  requires x == 1\n", ""),
+        "E2002",
+    );
+
+    let quantified = r#"
+pub fn ordered[const n: Nat](a: &Arr[u8, n]) -> ret: u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < n -> a[i] <= a[j]
+  ensures ret == a.len()
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  a.len()
+}
+pub fn g(a: &Arr[u8, 2], b: &Arr[u8, 2]) -> u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < 2 -> a[i] <= a[j]
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  a = b;
+  ordered(a)
+}
+"#;
+    rejected("assign-quantified-contract-bad", quantified, "E2002");
+    let quantified_good = quantified.replace(
+        "  requires forall(i: Nat, j: Nat) => i <= j && j < 2 -> a[i] <= a[j]\n",
+        "  requires forall(i: Nat, j: Nat) => i <= j && j < 2 -> a[i] <= a[j]\n  requires forall(i: Nat, j: Nat) => i <= j && j < 2 -> b[i] <= b[j]\n",
+    );
+    clean("assign-quantified-contract-good", &quantified_good);
+    rejected(
+        "assign-quantified-after-shadow-bad",
+        &quantified.replace(
+            "  a = b;\n",
+            "  { let a = &Arr::from_static(\"ab\"); }\n  a = b;\n",
+        ),
+        "E2002",
+    );
+
+    let branch = |src: &str| {
+        src.replace(
+            "pub fn g(a: &Arr[u8, 2], b: &Arr[u8, 2])",
+            "pub fn g(a: &Arr[u8, 2], b: &Arr[u8, 2], flag: bool)",
+        )
+        .replace("  a = b;\n", "  if flag { a = b; } else { };\n")
+    };
+    rejected("assign-quantified-branch-bad", &branch(quantified), "E2002");
+    let common = quantified_good
+        .replace(
+            "pub fn g(a: &Arr[u8, 2], b: &Arr[u8, 2])",
+            "pub fn g(a: &Arr[u8, 2], b: &Arr[u8, 2], flag: bool)",
+        )
+        .replace("  a = b;\n", "  if flag { a = b; } else { a = b; };\n");
+    clean("assign-quantified-branch-good", &common);
+
+    let mixed = quantified_good
+        .replace("b: &Arr[u8, 2])", "b: &Arr[u8, 2], c: &Arr[u8, 2])")
+        .replace("b[i] <= b[j]", "c[i] <= c[j]")
+        .replace(
+            "  a = b;\n",
+            "  a = c;\n  {\n    a = b;\n    let a = &Arr::from_static(\"ba\");\n  }\n",
+        );
+    rejected("assign-quantified-mixed-scope-bad", &mixed, "E2002");
+    clean(
+        "assign-quantified-mixed-scope-good",
+        &mixed.replace("c[i] <= c[j]", "b[i] <= b[j]"),
+    );
+}
+
+#[test]
+fn assignment_definitions_do_not_escape_loop_bodies() {
+    let bad = r#"
+pub fn ordered[const n: Nat](a: &Arr[u8, n]) -> ret: u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < n -> a[i] <= a[j]
+  ensures ret == a.len()
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  a.len()
+}
+pub fn g() -> u64
+  eff() cost(time <= 100, work <= 100, mem = 0)
+{
+  let a = &Arr::from_static("ba");
+  let b = &Arr::from_static("ab");
+  let r = for i in 0..0 with (acc = 0) {
+    a = b;
+    acc = acc + 1;
+  };
+  ordered(a)
+}
+"#;
+    rejected("assign-loop-static-alias-bad", bad, "E2002");
+    let good = bad
+        .replace("  let r = for", "  a = b;\n  let r = for")
+        .replace("    a = b;\n", "");
+    clean("assign-loop-static-alias-good", &good);
+}
+
+#[test]
 fn loop_state_updates_do_not_use_shadowed_local_names() {
     let src = r#"
 pub fn spin(n: u64) -> u64
@@ -820,6 +1006,205 @@ pub fn f() -> u64
         "direct-call-const-generic-bad",
         &source.replace("\"abcd\"", "\"\""),
         "requires of len_is_n",
+    );
+}
+
+#[test]
+fn direct_call_static_array_requirements_use_actual_contents() {
+    let direct = r#"
+pub fn ordered[const n: Nat](a: &Arr[u8, n]) -> ret: u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < n -> a[i] <= a[j]
+  ensures ret == a.len()
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  a.len()
+}
+pub fn g() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  ordered(&Arr::from_static(@)) + 1
+}
+"#
+    .replace("@", "\"ab\"");
+    clean("direct-call-static-array-good", &direct);
+    rejected(
+        "direct-call-static-array-bad",
+        &direct.replace("\"ab\"", "\"ba\""),
+        "E2002",
+    );
+
+    let local = r#"
+pub fn ordered[const n: Nat](a: &Arr[u8, n]) -> ret: u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < n -> a[i] <= a[j]
+  ensures ret == a.len()
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  a.len()
+}
+pub fn g() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let a = &Arr::from_static("ab");
+  ordered(a) + 1
+}
+"#;
+    clean("direct-call-static-array-local-good", local);
+
+    let shadowed = r#"
+pub fn ordered[const n: Nat](a: &Arr[u8, n]) -> ret: u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < n -> a[i] <= a[j]
+  ensures ret == a.len()
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  a.len()
+}
+pub fn g() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let a = &Arr::from_static("ab");
+  let a = &Arr::from_static(@);
+  ordered(a) + 1
+}
+"#;
+    clean(
+        "direct-call-static-array-shadow-good",
+        &shadowed.replace("@", "\"ab\""),
+    );
+    rejected(
+        "direct-call-static-array-shadow-bad",
+        &shadowed.replace("@", "\"ba\""),
+        "E2002",
+    );
+}
+
+#[test]
+fn direct_call_tail_checks_requires_and_versions_quantified_assumptions() {
+    let good = r#"
+pub fn ordered[const n: Nat](a: &Arr[u8, n]) -> ret: u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < n -> a[i] <= a[j]
+  ensures ret == a.len()
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{
+  a.len()
+}
+pub fn g(a: &Arr[u8, 2], b: &Arr[u8, 2]) -> u64
+  requires forall(i: Nat, j: Nat) => i <= j && j < 2 -> a[i] <= a[j]
+  requires forall(i: Nat, j: Nat) => i <= j && j < 2 -> b[i] <= b[j]
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let a = b;
+  ordered(a)
+}
+"#;
+    clean("direct-call-tail-shadow-good", good);
+    let bad = good.replace(
+        "  requires forall(i: Nat, j: Nat) => i <= j && j < 2 -> b[i] <= b[j]\n",
+        "",
+    );
+    rejected("direct-call-tail-shadow-bad", &bad, "E2002");
+}
+
+fn normative_bin_search_source() -> &'static str {
+    r#"
+pub fn bin_search[const n: Nat](sorted: &Arr[u64, n], key: u64)
+    -> ans: Option[Fin[n]]
+  requires forall(a: Nat, b: Nat) => a <= b && b < n -> sorted[a] <= sorted[b]
+  ensures forall(k: Fin[n]) => (ans == Some(k) -> sorted[k] == key)
+       && (ans == None -> sorted[k] != key)
+  eff() cost(time <= 8 * (bitlen(n) + 1) + 4, work <= 8 * (bitlen(n) + 1) + 4, mem = 0)
+{
+  let len = sorted.len();
+  fold (lo = 0, hi = len)
+    meas(hi - lo, HALF)
+    inv(lo <= hi && hi <= n && forall(k: Nat) => (k < n && (k < lo || hi <= k)) -> sorted[k] != key)
+    init by lia; cong
+  {
+    if lo < hi {
+      let m = mid(lo, hi);
+      match sorted[m].cmp(&key) {
+        Ordering::Less => { next lo = m + 1, hi = hi; }
+        Ordering::Equal => { done Some(m); }
+        Ordering::Greater => { next lo = lo, hi = m; }
+      }
+    } else { done None; }
+  }
+}
+"#
+}
+
+#[test]
+fn normative_bin_search_two_sided_contract_is_proved_and_checked() {
+    let source = normative_bin_search_source();
+    clean("normative-bin-search", source);
+    rejected(
+        "normative-bin-search-false-ensures",
+        &source.replace(
+            "(ans == Some(k) -> sorted[k] == key)",
+            "(ans == Some(k) -> sorted[k] != key)",
+        ),
+        "E2002",
+    );
+}
+
+#[test]
+fn normative_bin_search_requested_spellings_are_proved() {
+    let base = normative_bin_search_source();
+    let exact = base
+        .replace("sorted[m].cmp(&key)", "sorted[m].cmp(key)")
+        .replace("Ordering::Less", "Ordering::Lt")
+        .replace("Ordering::Equal", "Ordering::Eq")
+        .replace("Ordering::Greater", "Ordering::Gt");
+    clean("normative-bin-search-lt-cmp-value", &exact);
+
+    let exact_borrowed = base
+        .replace("Ordering::Less", "Ordering::Lt")
+        .replace("Ordering::Equal", "Ordering::Eq")
+        .replace("Ordering::Greater", "Ordering::Gt");
+    clean("normative-bin-search-lt-cmp-borrowed", &exact_borrowed);
+
+    let canonical_value = base.replace("sorted[m].cmp(&key)", "sorted[m].cmp(key)");
+    clean("normative-bin-search-less-cmp-value", &canonical_value);
+}
+
+#[test]
+fn normative_bin_search_false_and_missing_invariants_fail_closed() {
+    let base = normative_bin_search_source();
+    let exact = base
+        .replace("sorted[m].cmp(&key)", "sorted[m].cmp(key)")
+        .replace("Ordering::Less", "Ordering::Lt")
+        .replace("Ordering::Equal", "Ordering::Eq")
+        .replace("Ordering::Greater", "Ordering::Gt");
+    rejected(
+        "normative-bin-search-lt-false-ensures",
+        &exact.replace(
+            "(ans == Some(k) -> sorted[k] == key)",
+            "(ans == Some(k) -> sorted[k] != key)",
+        ),
+        "E2002",
+    );
+
+    let no_invariant = exact
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("inv("))
+        .collect::<Vec<_>>()
+        .join("\n");
+    rejected("normative-bin-search-no-invariant", &no_invariant, "E2002");
+
+    let true_invariant = exact
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("inv(") {
+                "    inv(true)"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    rejected(
+        "normative-bin-search-true-invariant",
+        &true_invariant,
+        "E2002",
     );
 }
 

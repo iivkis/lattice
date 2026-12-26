@@ -116,6 +116,9 @@ pub struct EnumInfo {
     pub repr_c: bool,
     /// Generic parameter names, in declaration order (`Result[T, E]` → `T`, `E`).
     pub generics: Vec<String>,
+    /// Named struct payloads, keyed by variant name. Tuple and unit variants
+    /// have no entry; their flattened positional types remain in `variants`.
+    pub variant_fields: BTreeMap<String, Vec<(String, Type)>>,
 }
 
 /// A resolved declaration, including the generic and receiver information
@@ -346,10 +349,24 @@ impl TypeTable {
                             variants: e
                                 .variants
                                 .iter()
-                                .map(|v| (v.name.name.clone(), v.payload.to_vec()))
+                                .map(|v| (v.name.name.clone(), v.payload_types()))
                                 .collect(),
                             repr_c: has_repr_c(&item.attrs),
                             generics: e.generics.params.iter().map(|p| p.name()).collect(),
+                            variant_fields: e
+                                .variants
+                                .iter()
+                                .filter(|v| v.named)
+                                .map(|v| {
+                                    (
+                                        v.name.name.clone(),
+                                        v.fields
+                                            .iter()
+                                            .map(|f| (f.name.name.clone(), f.ty.clone()))
+                                            .collect(),
+                                    )
+                                })
+                                .collect(),
                         },
                     );
                 }
@@ -495,6 +512,7 @@ impl TypeTable {
                         .collect(),
                     repr_c: false,
                     generics: generics.into_iter().map(String::from).collect(),
+                    variant_fields: BTreeMap::new(),
                 },
             );
         }
@@ -1024,6 +1042,56 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
     })
 }
 
+/// Rewrite the const-expression fragment used by type arguments. Unsupported
+/// expression forms are retained verbatim; a later closed-layout check must
+/// reject them rather than guessing a value.
+pub fn substitute_const_expr(
+    expr: &lattice_ast::surface::Expr,
+    map: &BTreeMap<String, TypeArg>,
+) -> lattice_ast::surface::Expr {
+    match &expr.kind {
+        ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+            if let Some(TypeArg::Const(replacement)) = map.get(&path.segments[0].name) {
+                replacement.clone()
+            } else {
+                expr.clone()
+            }
+        }
+        ExprKind::Unary { op, expr: inner } => lattice_ast::surface::Expr::new(
+            ExprKind::Unary {
+                op: op.clone(),
+                expr: Box::new(substitute_const_expr(inner, map)),
+            },
+            expr.span,
+        ),
+        ExprKind::Binary { op, lhs, rhs } => lattice_ast::surface::Expr::new(
+            ExprKind::Binary {
+                op: op.clone(),
+                lhs: Box::new(substitute_const_expr(lhs, map)),
+                rhs: Box::new(substitute_const_expr(rhs, map)),
+            },
+            expr.span,
+        ),
+        ExprKind::Cast { expr: inner, ty } => lattice_ast::surface::Expr::new(
+            ExprKind::Cast {
+                expr: Box::new(substitute_const_expr(inner, map)),
+                ty: substitute(ty, map),
+            },
+            expr.span,
+        ),
+        ExprKind::Tuple(items) => lattice_ast::surface::Expr::new(
+            ExprKind::Tuple(
+                items
+                    .iter()
+                    .map(|item| substitute_const_expr(item, map))
+                    .collect(),
+            ),
+            expr.span,
+        ),
+        _ => expr.clone(),
+    }
+}
+
 /// Substitute function or type parameters recursively; const parameters can
 /// appear in type positions in the surface parser, so they are handled too.
 pub fn substitute(ty: &Type, map: &BTreeMap<String, TypeArg>) -> Type {
@@ -1050,6 +1118,11 @@ pub fn substitute(ty: &Type, map: &BTreeMap<String, TypeArg>) -> Type {
                             }
                             TypeArg::Type(substitute(t, map))
                         }
+                        TypeArg::Const(expr) => TypeArg::Const(substitute_const_expr(expr, map)),
+                        TypeArg::Range(lo, hi) => TypeArg::Range(
+                            substitute_const_expr(lo, map),
+                            hi.as_ref().map(|expr| substitute_const_expr(expr, map)),
+                        ),
                         _ => a.clone(),
                     })
                     .collect(),
@@ -1475,7 +1548,7 @@ pub fn type_key(ty: &Type) -> String {
                         TypeArg::Type(t) => type_key(t),
                         TypeArg::Const(e) => const_int(e)
                             .map(|v| v.to_string())
-                            .unwrap_or_else(|| "?".into()),
+                            .unwrap_or_else(|| crate::lower::expr_text(e)),
                         TypeArg::Lifetime(l) => format!("'{l}"),
                         TypeArg::Range(a, b) => format!(
                             "{}..{}",

@@ -1455,7 +1455,16 @@ impl Parser {
                 start.join(self.cur().span),
             );
         }
-        let lhs = self.parse_contract_operand();
+        self.parse_impl_contract()
+    }
+
+    /// Contract implication is below the ordinary boolean connectives.  The
+    /// operand parser delegates unparenthesised expressions to `parse_expr`;
+    /// these layers are needed when a parenthesised `ContractExpr` is followed
+    /// by `&&` or `||`, as in the two-sided §14.2 postcondition.
+    fn parse_impl_contract(&mut self) -> Expr {
+        let start = self.cur().span;
+        let lhs = self.parse_contract_or();
         if self.at(Punct::Arrow) || self.at(Punct::LArrow) {
             self.bump();
             let iff = matches!(self.toks[self.pos - 1].kind, TokenKind::P(Punct::LArrow));
@@ -1465,6 +1474,42 @@ impl Parser {
                     lhs: Box::new(lhs),
                     rhs: Box::new(rhs),
                     iff,
+                },
+                start.join(self.cur().span),
+            );
+        }
+        lhs
+    }
+
+    fn parse_contract_or(&mut self) -> Expr {
+        let mut lhs = self.parse_contract_and();
+        while self.at(Punct::OrOr) || self.at_soft("or") {
+            let start = lhs.span;
+            self.bump();
+            let rhs = self.parse_contract_and();
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::Or,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                start.join(self.cur().span),
+            );
+        }
+        lhs
+    }
+
+    fn parse_contract_and(&mut self) -> Expr {
+        let mut lhs = self.parse_contract_operand();
+        while self.at(Punct::AndAnd) || self.at_soft("and") {
+            let start = lhs.span;
+            self.bump();
+            let rhs = self.parse_contract_operand();
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::And,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
                 },
                 start.join(self.cur().span),
             );
@@ -2824,6 +2869,7 @@ impl Parser {
         let mut fields = Vec::new();
         while !self.at(Punct::RBrace) && !self.at_eof() {
             let fstart = self.cur().span;
+            let attrs = self.parse_attrs();
             let vis = self.parse_vis();
             let fname = match self.ident() {
                 Some(n) => n,
@@ -2832,6 +2878,7 @@ impl Parser {
             self.expect(Punct::Colon);
             let ty = self.parse_type();
             fields.push(FieldDecl {
+                attrs,
                 vis,
                 name: fname,
                 ty,
@@ -2857,11 +2904,14 @@ impl Parser {
         let mut variants = Vec::new();
         while !self.at(Punct::RBrace) && !self.at_eof() {
             let vstart = self.cur().span;
+            let attrs = self.parse_attrs();
             let vname = match self.ident() {
                 Some(n) => n,
                 None => break,
             };
             let mut payload = Vec::new();
+            let mut fields = Vec::new();
+            let mut named = false;
             if self.eat(Punct::LParen) {
                 while !self.at(Punct::RParen) && !self.at_eof() {
                     payload.push(self.parse_type());
@@ -2870,10 +2920,37 @@ impl Parser {
                     }
                 }
                 self.expect(Punct::RParen);
+            } else if self.eat(Punct::LBrace) {
+                named = true;
+                while !self.at(Punct::RBrace) && !self.at_eof() {
+                    let fstart = self.cur().span;
+                    let field_attrs = self.parse_attrs();
+                    let vis = self.parse_vis();
+                    let fname = match self.ident() {
+                        Some(n) => n,
+                        None => break,
+                    };
+                    self.expect(Punct::Colon);
+                    let ty = self.parse_type();
+                    fields.push(FieldDecl {
+                        attrs: field_attrs,
+                        vis,
+                        name: fname,
+                        ty,
+                        span: fstart.join(self.cur().span),
+                    });
+                    if !self.eat(Punct::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Punct::RBrace);
             }
             variants.push(VariantDecl {
+                attrs,
                 name: vname,
                 payload,
+                fields,
+                named,
                 span: vstart.join(self.cur().span),
             });
             if !self.eat(Punct::Comma) {

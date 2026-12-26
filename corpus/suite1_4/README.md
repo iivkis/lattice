@@ -58,9 +58,9 @@ The former D-29 call-ABI failure is also covered here: `arr.set(i, v)` now
 lowers to typed consuming writes and direct stores, and
 `lat build --target c-shared -o …` succeeds for this fixture. A direct
 `--target llvm` build of this non-generic `safe_swap` entry is separately
-rejected as `E5005/ENTRY_ABI`; the executable build snapshot in `corpus/CASES.md`
-applies to the different `corpus/spec/14.1_safe_swap.lat` fixture. Neither result
-is a claim that every §14 fixture builds.
+rejected as `E5005/ENTRY_ABI`. The native shared-library build and the LLVM
+executable build are distinct checks; neither result claims that every normative
+§14 program builds.
 
 ## Still open after this suite
 
@@ -69,8 +69,8 @@ is a claim that every §14 fixture builds.
   call that consumes the closure twice is caught by ownership, not by a kind
   mismatch.
 - Recovery-on-error `Result` is covered by `tests/ownership_types.rs` with a
-  declared helper. The legacy §14.5 fixture (not a verbatim copy of the current
-  spec; D-61) now stops earlier on D-26's undeclared
-  `http::parse_id_and_bearer`, not on D-20 ownership.
+  declared helper. The normative §14.5 program also depends on stdx helpers
+  that are not implemented yet, so it is not a clean checker fixture.
 - The `build` half of row 1 is now checked by a native shared-library build of
-  `swap.lat`; other §14 fixtures keep their own, separately measured status.
+  `swap.lat`; other normative §14 programs are tracked separately in
+  `STATUS.md` and `DEVIATIONS.md`, without a duplicate fixture matrix.

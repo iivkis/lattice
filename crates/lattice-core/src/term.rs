@@ -315,19 +315,8 @@ impl LinExpr {
         format!("{} <= 0", self)
     }
 
-    pub fn substitute(&self, var: &str, with: &LinExpr) -> LinExpr {
-        let coeff = self.coeffs.get(var).copied().unwrap_or(0);
-        let mut base = self.clone();
-        base.coeffs.remove(var);
-        if coeff == 0 {
-            return base;
-        }
-        base.add(&with.clone().scale(coeff))
-    }
-
-    /// Checked substitution for proof certificates.  Unlike the legacy
-    /// convenience method above, overflow is reported instead of wrapping a
-    /// coefficient into a different arithmetic fact.
+    /// Checked substitution for proof certificates. Overflow is reported
+    /// instead of wrapping a coefficient into a different arithmetic fact.
     pub fn checked_substitute(&self, var: &str, with: &LinExpr) -> Option<LinExpr> {
         let coeff = self.coeffs.get(var).copied().unwrap_or(0);
         let mut base = self.clone();
@@ -734,6 +723,10 @@ mod tests {
         assert!(LinExpr::var("x")
             .checked_scale(i128::MAX)
             .and_then(|e| e.checked_add(&LinExpr::var("x")))
+            .is_none());
+        assert!(LinExpr::var("x")
+            .add(&LinExpr::var("x"))
+            .checked_substitute("x", &LinExpr::constant(i128::MAX))
             .is_none());
 
         let goal = Goal::new("extreme range").with_range(

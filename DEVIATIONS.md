@@ -5,6 +5,13 @@ D-01…D-32 — исторический журнал v3.0.1; некоторые
 написания, а не к текущему коду. D-33 и далее описывают v3.0.6. Текущий снимок
 и команды проверки — в [`STATUS.md`](STATUS.md).
 
+> **no-legacy cleanup (2026-12-26):** старый `corpus/spec/` и его harness
+> удалены. Все дальнейшие упоминания этих fixtures ниже описывают исторические
+> измерения, а не текущий корпус. Текущий регрессионный корпус — `corpus/min/`;
+> D-61 закрыт удалением старого matrix, а не сохранением compatibility. В
+> нормативном §15.2 также удалены три inert флага: `run --fp-mode`,
+> `run --trusted-pubkey` и `build --sign-key`; они возвращают usage error.
+
 Список ведётся по правилу «одно расхождение — одна запись», с указанием
 раздела спеки, фактического поведения и последствий. Записи, помеченные
 **осознанно**, — это решения (в ранних записях — в том числе из-за среды без
@@ -25,7 +32,11 @@ corpus-fixtures с текущим §14 и D-62 для оставшихся angle
 реализации с регрессиями, а не заявка на полную conformance §11.3/§16 или
 33/33 suites. Записи D-01…D-32 сохраняют исторические снимки; явно помеченные
 текущие status notes (например D-08, D-19, D-21, D-28) имеют приоритет над
-старым текстом. Актуальные значения — в [`STATUS.md`](STATUS.md).
+старым текстом. Текущий pass также обновляет D-55 и D-59 для host export
+multi-value C ABI, caller-owned internal aggregate returns и native
+`main -> Result`; оба ABI choice подтверждены пользователем. Это не закрывает
+cross-target или full §16.
+Актуальные значения — в [`STATUS.md`](STATUS.md).
 
 ## D-01 — библиотека написана не полностью: `core` и чистые `std`-алгоритмы — **не сделано**
 
@@ -55,8 +66,9 @@ corpus-fixtures с текущим §14 и D-62 для оставшихся angle
 отгружать непроверенный код в проверенной библиотеке; `#[example]`-программы и
 валидация `cost`/`eff` из §12.4 не реализованы.
 
-Следствия: программы из `corpus/spec` (10 фигур §14) по-прежнему ссылаются на
-хелперы (`Arr::with`, `bitlen`) как на предполагаемые. MCP-запросы `LIST_STDLIB`/
+Следствия: текущие normative §14-программы по-прежнему могут ссылаться на
+хелперы (`Arr::with`, `bitlen`) как на предполагаемые; старый `corpus/spec`
+matrix удалён и не используется как источник verdict. MCP-запросы `LIST_STDLIB`/
 `GET_SIGNATURE` реализованы для написанного stdlib (D-37); полного stdlib нет,
 а `lat doc` документирует только то, что есть.
 
@@ -94,8 +106,9 @@ abortable-фьючи), проверка ещё не написана. Аудит
 `stats` и `mask` — инструментальные команды §13 вне этих 16.
 
 `verify-bundle`, `replay`, `conformance` и MCP имеют CLI-обвязки, но остаются
-частичными (D-38, D-48, D-49, D-37). Полный инвентарь и флаги, принимаемые без
-эффекта, — в `docs/cli-inventory.md`; актуальный снимок — в `STATUS.md`.
+частичными (D-38, D-48, D-49, D-37). Полный инвентарь и флаги — в
+`docs/cli-inventory.md`; неподдерживаемые флаги возвращают usage error, а не
+принимаются без эффекта. Актуальный снимок — в `STATUS.md`.
 
 ## D-05 — нативные цели: тулчейн есть только там, где его поставили — **сузилось**
 
@@ -157,11 +170,12 @@ VM-fallback). Тулчейн теперь *воспроизводим*: `Contain
 не переопределяет. Поэтому `lat check`/`lat build` не запускают
 `clang -fsyntax-only` для bind block. Библиотечный `lattice-expand` helper
 существует, но его результат не подключён к CLI diagnostic path; `dlopen`-обвязки
-тоже нет. Fresh probe: копия legacy §14.10 с несуществующим
-`header = "definitely_missing_lattice_header.h"` всё ещё даёт `lat check --json`
+тоже нет. Исторический fresh probe: копия old §14.10 с несуществующим
+`header = "definitely_missing_lattice_header.h"` давала `lat check --json`
 `[]` и exit 0. Это не conformance pass: реальная header валидация и
-`E5003/HEADER_MISMATCH` не evidence этого CLI path. Отдельный current build
-§14.10 останавливается ранее на `E5006/LIR_INVALID`.
+`E5003/HEADER_MISMATCH` не evidence этого CLI path. Current normative §14.10
+check clean, но его LLVM-IR build останавливается на `E5006/LIR_INVALID`; эти
+разные границы не смешиваются.
 
 ## D-09 — хореография не генерирует Core — **не сделано**
 
@@ -344,13 +358,13 @@ VM. Формально это не D-15: параметры прошиты, ра
   тогда, когда `Copy` все payload'ы (`derive_predicate` в `lattice-core`).
   Вывод сертифицируется, а не предполагается.
 
-Следствие для legacy fixtures §14: `14.1` и `14.10` проходят `lat check`
-целиком (второй — со всеми шестью биндами, `opaque type`, проекцией `Tx` и
-`try`-восстановлением).
+Историческое следствие для старого matrix: `14.1` и `14.10` проходили `lat check`
+целиком. Сейчас те же текущие normative блоки извлекаются из спецификации и
+проверяются `normative_examples.rs`; старый fixture не восстановлен.
 Регрессии: `crates/lattice-cli/tests/linearity.rs` (9 тестов, включая негативы
 `E3001` и `E3003`).
 
-## D-19 — модель длины массива, среза и `mid` — **три исходных дефекта исправлены; остаток legacy fixture §14.2 см. D-60**
+## D-19 — модель длины массива, среза и `mid` — **три исходных дефекта исправлены; current §14.2 см. D-60**
 
 Исторические пробелы призрачной модели и их минимальные воспроизведения
 (`corpus/min/`, таблица — `corpus/CASES.md`):
@@ -368,16 +382,14 @@ VM. Формально это не D-15: параметры прошиты, ра
    `lo < hi`); ни того, ни другого не порождалось, поэтому `a[mid]` в §14.2
    был недоказуем (`corpus/min/mid_bounds.lat`).
 
-**Текущий снимок (2026-12-25, коммит `3438000`):** все три минимальных
-воспроизведения теперь clean: `arr_len_axiom.lat`, `slice_bounds_goal.lat` и
-`mid_bounds.lat`; legacy fixture §14.6 также проходит `lat check`. Это закрывает
-три исходных причины D-19, но не делает legacy fixture §14.2 clean: его две
-текущие диагностики —
-`E2002/UNPROVABLE` для неподдерживаемых quantified/implication `forall`
-`requires` и `ensures`. Это отдельная граница lowering (D-60), а не доказательство
-того, что три закрытых дефекта остались. Полное Required evidence для suites
-8–10 по §16 из dispatcher 33/33 не следует. Негативные controls также проверены:
-false `ensures`, удалённая верхняя граница среза и `a[hi]` дают `E2002`.
+**Текущий снимок (2026-12-26):** все три минимальных воспроизведения clean:
+`arr_len_axiom.lat`, `slice_bounds_goal.lat` и `mid_bounds.lat`. Current
+normative §14.2 block также проходит `lat check` через `normative_examples.rs`;
+это не доказывает full lowering/proof conformance для всех quantified форм (D-60).
+Старые измерения для удалённого fixture §14.2/§14.6 выше — исторические.
+Полное Required evidence для suites 8–10 по §16 не следует из dispatcher.
+Негативные controls также проверены: false `ensures`, удалённая верхняя граница
+среза и `a[hi]` дают `E2002`.
 
 ## D-20 — владение не учитывает дивергентные ветви — **исправлено**
 
@@ -397,9 +409,9 @@ false `ensures`, удалённая верхняя граница среза и 
 - **Builtin-операции без таблицы сигнатур.** `mmio.read[u32](…)`,
   `vec_splat(…)`, `ptr.vec_load[64](…)`, `region.split(…)` и прочие операции
   §7.1/§4.6 типизируются именем операции, а не результатом
-  (`corpus/min/unknown_callee_type.lat`). Отсюда `E3001` в legacy fixtures
-  §14.3 и §14.7. Нужна таблица сигнатур (включая типовой аргумент `read[T] -> T`), а не
-  эвристика по имени. **Эта часть остаётся открытой:** текущий
+  (`corpus/min/unknown_callee_type.lat`). Отсюда `E3001` в исторических fixtures
+  §14.3 и §14.7. Нужна таблица сигнатур (включая типовой аргумент `read[T] -> T`),
+  а не эвристика по имени. **Эта часть остаётся открытой:** текущий
   `unknown_callee_type.lat` по-прежнему даёт `E3001/DOUBLE_CONSUME`.
 - **`&Cap` в `stream fn state(…)` не считался способностью.** §4.4 прямо
   перечисляет «async/stream state» среди мест, откуда `&Cap` может быть
@@ -409,9 +421,9 @@ false `ensures`, удалённая верхняя граница среза и 
   параметры `state(…)` не учитывались. **Эта часть исправлена:** текущий
   `corpus/min/cap_in_stream_state.lat` с `net_cap: &Cap[net]` проходит clean,
   а `effect_without_cap.lat` сохраняет `E3005/CAP_MISSING` как negative control.
-  Текущий normative §14.9 уже содержит `net: &Cap[net]` и закрывает E-02 в
-  тексте спеки; старый fixture §14.9 по-прежнему содержит Secret/token shape и
-  отдельно учтён в D-61.
+  Текущий normative §14.9 содержит `net: &Cap[net]` и закрыт тестом
+  `normative_examples.rs`; старый fixture §14.9 в историческом снимке содержал
+  Secret/token shape и удалён вместе с matrix (D-61).
 
 ## D-22 — EPP-инъекция `net` не реализована — **исправлено на уровне источника (этап 17)**
 
@@ -463,11 +475,11 @@ false `ensures`, удалённая верхняя граница среза и 
 [`docs/cli-inventory.md`](docs/cli-inventory.md) — 16 команд и 34 исходные пары
 «команда + флаг». Коротко: 3 команды полностью (`check`, `view`, `hash`),
 13 частично, 0 отсутствуют. В измеряемой таблице 31 флаг реализован,
-0 заглушек, 3 принимаются без эффекта. Это не полный текущий
+0 заглушек, 3 отсутствуют и возвращают usage error. Это не полный текущий
 whitelist: дополнительные флаги перечислены в документе и `lat --help --json`.
 
-Неизвестный флаг отвергается (например, `run --json` удалён), но три
-перечисленных в инвентаре флагов принимаются и не читаются. `format --surface`
+Неизвестный флаг и три незарегистрированные для команды normative флага
+отвергаются (например, `run --json` и `run --fp-mode`). `format --surface`
 эквивалентен режиму по умолчанию, `format --ssmf` и `replay --entry` работают.
 `check --triple` разбирает четыре нормативных факта (§3.2), так что cross-target
 `#[cfg]` измеряется — см. сьюту 31. Ограничения `verify-bundle`, `replay` и
@@ -567,21 +579,21 @@ error: '%v0' defined with type 'ptr' but expected 'i64'
   `%v1`/`%v2`, шаг 8. В момент записи модуль ещё был невалиден из-за D-29;
   текущий typed `Update` закрывает этот конкретный симптом (см. следующую запись).
 
-**Текущий статус (2026-12-25):** старые формулировки «0 из 10» и «модуль всё ещё
-невалиден» — исторические, а не текущий снимок. Для legacy `corpus/spec/*.lat`
-сейчас **3 из 10** проходят `lat check` (14.1, 14.6 и 14.10), а **1 из 10**
-собирается `--target llvm` с явным `-o` (`14.1_safe_swap`). Эти файлы не являются
-дословными копиями текущего normative §14 (D-61). «0 runtime bounds checks» для
-§14.1 измерено по IR (ни `icmp`, ни `br`, ни ловушки), а не как доказательство
-полной native conformance.
+**Текущий статус (2026-12-26):** старые формулировки «0 из 10», «3 из 10» и
+«1 из 10» относятся к удалённому `corpus/spec` matrix и являются историческими.
+Текущие normative §14-блоки извлекаются из спецификации тестом
+`normative_examples.rs`; их verdictы перечислены в `corpus/CASES.md`. «0 runtime
+bounds checks» для §14.1 измерено по IR (ни `icmp`, ни `br`, ни ловушки), а не
+как доказательство полной native conformance.
 
 ## D-29 — вызовы в LIR не типизированы: агрегат уезжает в `i64` — **исторический симптом; `arr.set` закрыт**
 
 > **Текущий статус:** для `arr.set`/`arr.with` используется типизированная
 > consuming `LirInstr::Update`, а не undeclared `i64`-call; direct stores и
-> native shared-library regression проверены. `corpus/spec/14.1_safe_swap.lat`
-> также собирается в executable с `--target llvm -o …`. Это не заявление о
-> полной типизации всех `LirInstr::Call` или conformance каждого §14 fixture §11.
+> native shared-library regression проверены на `corpus/suite1_4/swap.lat`.
+> Старый `corpus/spec/14.1_safe_swap.lat` fixture удалён; текущий normative
+> §14.1 block проверяется `normative_examples.rs`. Это не заявление о полной
+> типизации всех `LirInstr::Call` или conformance каждого §14 example.
 >
 > Ниже сохранено исходное описание дефекта, чтобы не потерять reproduction:
 
@@ -603,18 +615,18 @@ clang отвергает модуль (`'%v0' defined with type 'ptr' but expect
 отдельная запись, а не довесок к D-28. Тест на симптом —
 `tests/suite1_4.rs::the_swap_emits_no_bounds_guard_and_its_indices_are_parameters`.
 
-## D-30 — константный generic не подставляется в `Arr[T, n]` — **не сделано**
+## D-30 — константный generic не подставляется в `Arr[T, n]` — **executable boundary закрыта omission; general instantiation не закрыта**
 
-> **Текущий статус (2026-12-25):** `lat check corpus/d28/const_len.lat` чист,
-> но `lat build --target llvm-ir` отклоняется `E5006/LIR_INVALID` (region
-> returns 0 values where the LIR signature requires 1). Фраза «даже собирается»
-> ниже относится к прежнему снимку, а не к текущему backend verdict.
+> **Текущий статус (2026-12-26):** `lat check corpus/d28/const_len.lat` чист, а
+> `lat build --target llvm-ir` succeeds. Неиспользуемый generic template
+> omits из executable Core перед erasure, поэтому незакрытый `n` не формирует
+> LIR type. Это проверяет `monomorphise.rs::an_uninstantiated_template_is_not_emitted_as_invalid_lir`.
+> Это не означает, что general generic instantiation реализована: вызов с
+> неподставленными аргументами всё ещё не получает fabricated layout.
 
-`pub fn first[const n: u64](a: &Arr[u64, n]) -> u64 { a[0] }` даёт LIR
-`fn first(%0: &[u64; 0])`: `n` не подставлен, длина массива — 0. Программа
-проверяется (`lat check` чисто) и даже собирается, но тип в IR не тот, что в
-исходнике, и границы `a[0]` доказываются относительно 0. Воспроизведение:
-`corpus/d28/const_len.lat`.
+Исторический симптом был `fn first(%0: &[u64; 0])`: `n` не подставлен, длина
+массива — 0. Current pipeline не отправляет этот template в LIR; исходный lowered
+Core остаётся доступен для inspection. Воспроизведение: `corpus/d28/const_len.lat`.
 
 ## D-31 — обращение к полю структуры — вызов необъявленного символа — **частично исправлено; native entry/layout остаётся**
 
@@ -647,21 +659,21 @@ IR содержит `add i64 4, 0` вместо загрузки runtime length 
 
 В Appendix E текущего `docs/LATTICE_v3.0.6_SPEC.md` записи E-02/E-03/E-04
 помечены как закрытые. Это статус **текста спецификации**, а не доказательство
-implementation conformance или clean legacy fixtures. Правило остаётся:
+implementation conformance или clean historical fixtures. Правило остаётся:
 несоответствие реализации — D-запись, а не молчаливое ослабление checker.
 
 - **E-01 (§14.4) — снята как исторический отчёт.** Запись была сделана по
   одному §4.4 и не подтвердилась: §9 прямо снимает `eff(net)` на уровне
   `chor fn` через EPP-инъекцию. Старый `E3005` в fixture сохранён только как
-  предисправительное наблюдение; текущий legacy fixture останавливается раньше
-  на `E1004/UNKNOWN_NAME` для `try_debit`. Это не закрывает D-22 и не делает
-  fixture clean.
+  предисправительное наблюдение; в историческом снимке fixture останавливался
+  раньше на `E1004/UNKNOWN_NAME` для `try_debit`. Сам fixture удалён, а это не
+  закрывает D-22 и не делает normative example clean.
 - **E-02 (§14.9 capability) — закрыта в текущем тексте спецификации.** §4.4
   прямо называет `&Cap` в stream/async state закрытием E-02, текущий §14.9
   содержит `net: &Cap[net]`, а Appendix E R-21 фиксирует исправление.
   Реализационная половина — D-21b: `corpus/min/cap_in_stream_state.lat` clean.
-  Legacy `corpus/spec/14.9_telegram_bot_step.lat` сохраняет старую
-  Secret/token-схему и поэтому учтена отдельно в D-61, а не как открытая
+  Исторический `corpus/spec/14.9_telegram_bot_step.lat` содержал старую
+  Secret/token-схему и был удалён вместе с matrix (D-61), а не учтён как открытая
   erratum спецификации.
 - **Historical corpus E-03 (`Result` brackets) — закрыта в тексте §14.8.**
   Текущий §14.8 использует `Result[Option[Self::Id], u32]`, а не angle form из
@@ -754,14 +766,15 @@ implementation conformance или clean legacy fixtures. Правило оста
    принимается (exit 2).
 5. **Реализационные флаги сверх §15.2** (`run --arg`, `build --quiet`,
    `format --check/--write`, `audit-repo --root`, `doc --json`, `format --json`)
-   принимаются `validate()` через `EXTRA_FLAGS`. Нормативные флаги без эффекта
-   перечислены в `docs/cli-inventory.md`; они не отвергаются парсером. Успешный
-   вывод `doc`/`format` остаётся text/Markdown, а их `--json` влияет только на
-   диагностики.
+   принимаются `validate()` через `EXTRA_FLAGS`. Не реализованные normative
+   флаги без эффекта перечислены в `docs/cli-inventory.md` и отвергаются с
+   usage error, а не игнорируются. Успешный вывод `doc`/`format` остаётся
+   text/Markdown, а их `--json` влияет только на диагностики.
 6. **Остальные разделы v3.0.6** (quantified/implication contracts (D-60),
-   legacy fixture/spec drift (D-61), residual FFI bracket forms (D-62),
+   residual FFI bracket forms (D-62),
    `format!` раскрытие, `scope`, `for-in`, §14.10a/§14.11/§14.12, Appendix I-1…I-3,
-   §11.1 L1–L6) — не сверены полностью. `TRAP_OP` реализован для undischarged
+   оставшиеся части §11.1) — не сверены полностью. Целевая проверка enum
+   `VariantGet` и closed const-generics выполнена в D-63. `TRAP_OP` реализован для undischarged
    checked `Add`/`Sub`/`Mul`/`Neg`, но `DivZero`, `Shift`, `Cast`, `Index` и
    `Alloc` ещё не прошли операционную audit coverage (D-58). `while` и сырые
    строки реализованы; `#[derive]` частично (D-34); `?` через `From` реализован
@@ -781,41 +794,48 @@ implementation conformance или clean legacy fixtures. Правило оста
 (`derive`, `ser`, `dbg`, `default`); валидацию делает `lattice-expand`
 (`crates/lattice-expand/src/derive.rs`), шаг 1b конвейера, сразу после `#[cfg]`.
 
-**Сделано (зелёно: `crates/lattice-cli/tests/derive.rs`, 8 тестов):**
+**Сделано (зелёно: `crates/lattice-cli/tests/derive.rs` и
+`crates/lattice-cli/tests/call_binding.rs`):**
 - Генерация impl как обычных элементов: тело пишется текстом, парсится
   `lattice_parser::parser::parse_program_at` (все span'ы схлопываются в span
   атрибута, иначе диагностики указывали бы в чужие смещения) и проходит полный
   конвейер (разрешение трейтов, линейность, эффекты, стоимость).
-- `Clone`, `Eq`, `Ord` — структуры и перечисления; `Default` — структуры.
+- `Clone`, `Eq`, `Ord`, `Free` — структуры и перечисления; `Default` — структуры
+  и перечисления с ровно одним `#[default]` unit-вариантом. `Free` обходит поля
+  в обратном порядке и не вызывает освобождение для `Copy`-полей; именованные
+  поля вариантов поддерживают конструкцию, pattern matching и производные
+  обходы.
 - `E2008` с подкодами: `DERIVE_UNKNOWN`, `DERIVE_DUPLICATE`, `DERIVE_PLACEMENT`
-  (включая `ser`/`dbg`/`default` на типах), `DERIVE_FLOAT_FIELD` (для `Eq`/`Ord`,
-  структурное сканирование типов полей).
+  (включая `ser`/`dbg`/`default` на типах), `DERIVE_FLOAT_FIELD` (для `Eq`/`Ord`/
+  `Hash`, структурное сканирование типов полей), `DEFAULT_VARIANT`.
 - Границы generic-параметров: трейт добавляется только тем параметрам, что
   встречаются в полях.
 - Тип в возврате сгенерированных методов записан конкретно (`N` / `N[T]`), а не
   `Self`: `TypeTable` индексирует сигнатуры impl-методов по голому имени, и
   `Self` не резолвился в определяющий тип (давало ложный `DOUBLE_CONSUME`).
+- UFCS-вызовы `Clone::clone`, `Eq::eq`, `Ord::cmp` разрешаются по сигнатуре
+  конкретного impl; ресивер, переданный по значению тогда, когда метод принимает
+  `&self`, отвергается уже на `lat check` с `E2001/TYPE_MISMATCH`.
 
 **Не сделано — отвергается, а не молча пропускается (`E2008/DERIVE_NOT_IMPLEMENTED`):**
-- `Debug`, `Hash`, `Free`, `Serialize`, `Deserialize` — их трейтов ещё нет в
-  `stdlib` (`core::fmt`, `core::hash`, `core::ser`) или генератор не написан
-  (`Free` требует знания Copy-полей; `DERIVE_NO_FREE`, `DERIVE_BORROWED_FIELD`).
-- `Default` на перечислениях — нужны атрибуты вариантов (`#[default]`), парсер
-  вариантам атрибуты не сохраняет.
-- `#[ser(...)]`/`#[dbg(...)]` на полях — у `FieldDecl` нет поля `attrs`, парсер
-  их не принимает; опции `skip`/`rename`/`transparent`/`redacted` не реализованы.
-- Const-параметры в типах с `derive` — `DERIVE_NOT_IMPLEMENTED`.
+- `Debug`, `Hash`, `Serialize`, `Deserialize` — их трейтов ещё нет в `stdlib`
+  (`core::fmt`, `core::hash`, `core::ser`) или генератор не написан.
+- `#[ser(...)]`/`#[dbg(...)]` на полях — опции `skip`/`rename`/`transparent`/
+  `redacted` не реализованы, хотя атрибуты сохраняются в AST.
+- Const-параметры в типах с `derive` — `DERIVE_NOT_IMPLEMENTED`: генератор
+  derived impl ещё не выполняет монomorphisation (специализацию) символьного
+  `N` перед LIR erasure (§11.1 L6). Это ограничение относится к `derive`, а не
+  к обычным конкретным инстанцированиям enum, которые поддерживаются D-63.
+- Общая монomorphisation generic-функций и методов по-прежнему не реализована.
+  Конкретные `E[T]`/`E[const n]` при construction и pattern matching
+  поддерживаются D-63; если неподставленный `T`/`n` всё же достигает LIR,
+  компилятор завершается `E5006/LIR_INVALID`, а не выдаёт фиктивную раскладку.
 
-**Предсуществующие ограничения, найденные при проверке (не связаны с derive, не
-исправлены в этой итерации):**
-- VM не лоуэрит вызовы методов на заимствованном `self` и доступ к полям через
-  ссылку: `self.x.clone()` → `E5005 unsupported LIR op field of a non-aggregate`;
-  свободная функция с `&P` → `E5005 LIR value %0 is undefined`; `q.eq(&p)` →
-  `E5005 no such function P::eq`. Поэтому сгенерированные impl проверяются
-  (`lat check`), но их результаты в `lat run` пока не проверяются.
-- Чекер считает вызов `x.clone()` (`&self`) на не-Copy значении потреблением:
-  второй вызов даёт `E3001/DOUBLE_CONSUME`. Воспроизводится и на ручном impl,
-  поэтому это дефект правила заимствования ресивера, а не derive.
+**Предсуществующие ограничения, найденные при проверке:**
+- Для обычных конкретных структур и перечислений вызовы методов на
+  заимствованном `self`, доступ к полям и UFCS-trait dispatch теперь исполняются
+  в VM. Конкретные generic enum payload также исполняются в VM и native (D-63);
+  общая монomorphisation generic-функций/методов остаётся ограничением (выше).
 - Перечисление или структура без использования из `main` и без `pub` даёт
   `E7001/DEAD_DECL` (политика достижимости). Тесты используют `pub`.
 - `audit-repo`: код `E2008` снят с `NAMES_ONLY`, так как теперь выдаётся. Аудит
@@ -836,8 +856,7 @@ implementation conformance или clean legacy fixtures. Правило оста
 
 **Не сделано:** раскрытие в `own String` через `push_str` и `arg.fmt_display`/
 `fmt_debug` (§3.4, §12.2). Для этого нужны `String`, `core::fmt::Formatter`
-и трейты `Display`/`Debug` в `stdlib` (сейчас их нет) и вызовы методов на
-заимствованном `self`, которые VM не лоуэрит (D-34). Поэтому корректный вызов
+и трейты `Display`/`Debug` в `stdlib` (сейчас их нет). Поэтому корректный вызов
 сообщается как `E1003/BUILTIN_UNLOWERED`, а не как неизвестный макрос, и
 программа не запускается. Эффектная часть (`eff(stdio)`, `&Cap[stdio]`, `E3005`) и
 стоимость не проверяются, так как раскрытия ещё нет.
@@ -865,8 +884,11 @@ Path "for" Type)` (§3.1, строка 366) не описывал аргумен
 `Agg([tag, payload...])`, где `tag` — символ (`Value::Sym`). Конструкция
 (`E::B(7)`, `E::A`, prelude `Some`/`None`/`Ok`/`Err`) лоуэрится в `Construct`
 с символом первым операндом; `match` читает тег через `Field 0` и сравнивает
-структурно; payload `i` читается через `Project{i}` (эрейз: `Field i+1`); `?`
-читает тег и при успехе payload, при ошибке возвращает то же значение варианта.
+структурно; payload `i` читается через Core `Project{i}` с символом выбранного
+variant. После erasure это является §11.1 `VariantGet`: LIR `Field` несёт
+declared erased type, byte offset и retained aggregate index, а не вызов и не
+фиксированный `i+1` slot. `?` читает тег и при успехе payload; при ошибке через
+`From` сохраняет полный тип `Result[T, E]` у constructor `Err` (D-63).
 `Option` и `Result` попадают в таблицу типов как prelude (`TypeTable::build`),
 если программа не объявляет одноимённые типы; обобщённые параметры payload
 подставляются из аргументов типа (`EnumInfo::generics`).
@@ -875,17 +897,21 @@ Path "for" Type)` (§3.1, строка 366) не описывал аргумен
 - VM: `LitVal::Sym` больше не превращается в `Agg([длина])` (все символы одной
   длины были равны), а сравнение `Eq`/`Ne` для нецелых значений структурное
   (раньше `as_int().unwrap_or(0)` делал любые два агрегата равными).
-- Эрейз: enum получает непрозрачную раскладку (`LayoutEnv::enums`, 8 байт);
-  раньше значение enum, захваченное регионом (`match`, `if`), отбрасывалось
-  (`lir_ty` = None), и тело арма возвращало `()`. Имена enum передаются из
-  `Expansion::types` (`erase_options` в CLI).
+- Эрейз: `LayoutEnv` регистрирует variants и generic-параметры enum
+  (`enum_variants`/`enum_generics`). Известный enum получает layout по всем
+  вариантам; payload имеет tag slot 0 и aligned поля, а неподставленный known
+  enum больше не заменяется непрозрачным word (D-63). Раньше значение enum,
+  захваченное регионом (`match`, `if`), отбрасывалось (`lir_ty` = None), и тело
+  арма возвращало `()`; имена enum передаются из `Expansion::types`
+  (`erase_options` в CLI).
 - `match`: арм с payload-паттерном больше не считается безусловным; каждый арм
   лоуэрится, линейное состояние изолируется по армам и объединяется после
   `match` (как в `if`); `Jmp` выходит из текущего региона (вложенный `if`).
 - `E7004 VACUOUS_WRAPPER`: вызов конструктора (`Ok(x)`) не считается обёрткой.
 
-Тесты: `crates/lattice-cli/tests/variants.rs` (4) — значения, `match`, `?` на
-`Result` и `Option`. Текущий снимок корпуса отдельный: 14.4 останавливается на
+Тесты: `crates/lattice-cli/tests/variants.rs` (12) — значения, `match`, `?` на
+`Result` и `Option`, mixed-width/erased payload, generic instantiation и native
+short-circuit regressions. Текущий снимок корпуса отдельный: 14.4 останавливается на
 `E1004/UNKNOWN_NAME` для `try_debit`; 14.10 проходит `lat check`, но его build
 завершается `E5006/LIR_INVALID`. Ни 14.4, ни 14.10 не заявлены как clean
 end-to-end run.
@@ -977,7 +1003,10 @@ vendor; вложенные локальные пути разрешаются о
 замена на тот же удалённый модуль выбирает указанную версию; `upgrade` не
 затрагивает path-требования и не превращает их в remote-зависимости. Root
 `[replace]` также может заменить path-требование, объявленное Git-модулем.
-Переход Git ↔ path при том же version не считается переносом тега; перенос
+В no-legacy cleanup принята только нормативная inline-table форма
+`{ path = … }` / `{ module = …, version = … }`; string spelling отклоняется,
+а `set_replace` всегда записывает inline tables. Переход Git ↔ path при том же
+version не считается переносом тега; перенос
 тега проверяется только при сохранении Git-источника. Отсутствующий
 локальный источник даёт `SOURCE_MISSING`, а не тихо пропускается.
 
@@ -1444,25 +1473,34 @@ TSan/ASan stress и byte-identical replay для semantic suites 23–24. CLI п
 не имеет флага записи трассы; это остаётся D-48. Это не заявка на полную conformance
 §16.
 
-## D-55 — multi-value tuple-return ABI — **частично исправлено**
+## D-55 — multi-value tuple-return ABI — **исправлено для host scalar/C-struct/array result fields**
 
 Сопоставление tuple returns с несколькими LIR returns ранее приводило к
 `ret ptr %vN`, где `%vN` был скаляром, а VM call сохранял только первый return.
-Теперь internal multi-return ABI использует caller-owned result storage: callee получает
-скрытый `ptr %lat.ret`, записывает aligned fields и возвращает `void`; вызывающая
-сторона аллоцирует result storage и передаёт тот же pointer. VM пакует все returns
+Internal aggregate и multi-return ABI теперь используют caller-owned result
+storage: callee получает скрытый `ptr %lat.ret`, записывает aligned fields и
+возвращает `void`; вызывающая сторона аллоцирует result storage и передаёт тот же
+pointer. Memory-backed aggregate fields копируются через `llvm.memcpy`, поэтому
+нельзя вернуть dangling pointer на callee-local `alloca`. VM пакует все returns
 в `Value::Agg`.
 
-Регрессии: ordinary `(u64,u64)` pair через valued `par` даёт `42` в VM и native;
-owned-scalar `f(own u64, own u64) -> (own u64, own u64)` при прямом entry печатает
-`20, 22`, а native build проходит. Старый invalid `ret ptr %scalar` больше не
-эмитится.
+Export multi-value C ABI согласован с §7.1: header определяет
+`typedef struct <symbol>_result { ... } <symbol>_result;` с полями `ret0`, `ret1`,
+…, а прототип возвращает `void` и добавляет trailing `<symbol>_result *out` после
+объявленных параметров. Общий `multi_return_layout` используется header, LIR и
+LLVM. C-struct поля копируются по значению; array поля имеют явный C array
+declarator (например, `uint8_t ret0[3]`). Erased fields и 16-bit float result
+fields не имеют здесь portable C11 spelling и отклоняются fail-closed вместо
+невалидного header/IR.
 
-Export multi-value C ABI ещё **не сделано**: header/table не определяют layout
-result storage, поэтому такая функция отклоняется `E5001/RAW_ESCAPE` вместо
-невалидного IR. Arithmetic на `own u64` по-прежнему даёт отдельный
-`E2001/TYPE_MISMATCH`; она не используется как доказательство ABI или disjoint
-footprint conformance.
+Регрессии: `tests/par.rs` — 20 tests, включая scalar pair и C caller для
+`(P, u64)` со значениями `20 21 22`; shared-library array probe возвращает
+`abc 7`. `tests/variants.rs` — 13 tests, включая native aggregate return и
+`Result` entry. Старый invalid `ret ptr %scalar` больше не эмитится. Arithmetic
+на `own u64` по-прежнему даёт отдельный `E2001/TYPE_MISMATCH`; он не используется
+как доказательство ABI или disjoint footprint conformance. Single-array export и
+16-bit float C ABI остаются отдельной boundary: нужен explicit trampoline or
+target-specific ABI design. Cross-target layout conformance не измерена.
 
 ## D-56 — `&mut T` is not `Copy`; call arguments implicitly reborrow — **сделано**
 
@@ -1512,44 +1550,54 @@ operational overflow вместо молчаливого отбрасывани�
 `Alloc` ещё не прошли отдельную audit coverage. D-51 также остаётся открытым
 для silent `ffma` addend loss и fictitious operands `ffloor`/`fceil`/`ftrunc`.
 
-## D-59 — native entry result ABI is limited — **открыто**
+## D-59 — native entry result ABI — **Result support добавлено; full entry/corpus conformance открыто**
 
-Native `main` поддерживает только void, bool и integer results. Legacy
-`corpus/spec/14.6_window_energy.lat` проходит `lat check`, но его
-`lat build --target llvm` отклоняется `E5005/ENTRY_ABI`, потому что entry
-возвращает `Result[f64, u32]`. Это отдельная граница native entry result ABI,
-а не internal multi-return ABI (D-55) и не export multi-value C ABI (D-55).
-Native entry с поддерживаемым result и фактическими process arguments
-проверяется `scripts/native-check.sh`; полная result-ABI conformance не заявляется.
+Native `main` поддерживает void, bool, integer и один `Result[T, E]` result.
+Native shim использует caller-owned storage (D-55), возвращает `0` для `Ok`.
+Для `Err` boolean/integer payload конвертируется в C `i32` status теми же
+extension/truncation rules, что и integer `main` result; другой error payload
+даёт fallback status `1`. Неправильное число process arguments даёт `2`.
+Success payload не печатается и не кодируется в process status; `lat run` сохраняет
+обычный display value.
 
-## D-60 — quantified/implication contracts are outside the supported linear fragment — **открыто**
+Регрессии в `tests/variants.rs`: `Ok(1.5)` → `0`, `Err(7)` → `7`,
+`Err(true)` → `1`, `Err(2.5)` для `f64` error → `1`; helper, возвращающий
+`Result`, также проверен в обоих направлениях (`0` и `7`). Native entry с
+поддерживаемым result и фактическими process arguments проверяется
+`scripts/native-check.sh`.
 
-Legacy `corpus/spec/14.2_bin_search.lat` даёт два `E2002/UNPROVABLE`:
-`forall`-контракты в `requires` и `ensures` находятся вне поддерживаемого linear
-fragment. Текущий normative §14.2 также использует quantified/implication
-forms, но этот legacy-файл не является его дословной копией (D-61). Три исходных минимальных дефекта D-19 закрыты, поэтому этот диагностик
-не следует относить к ним. Нужно корректное lowering/linear-fragment support для
-quantified/implication contracts; нельзя заменять его `Bool(true)` или ослаблять
-обязательства. Historical note в `REVIEW-FINDINGS.md` о прежнем `Bool(true)` —
-предисправительное доказательство, а не текущий verdict.
+Cross-target entry ABI и все остальные entry signatures остаются открытыми.
+Прежний §14.6 fixture удалён вместе со старым corpus matrix; minimal native
+`main -> Result` probes above — отдельное измерение, не full result-ABI
+conformance.
 
-## D-61 — legacy `corpus/spec` fixtures diverge from current §14 — **открытая сверка documentation/fixture**
+## D-60 — quantified/implication contracts: bounded support — **частично закрыто**
 
-Десять файлов в `corpus/spec/` — regression fixtures, а не дословные копии
-текущих normative §14-блоков. Сравнение текста кода (без комментариев и root
-`pub`) нашло существенные различия в §14.2–§14.10: старая
-Secret/capability-схема в §14.9, ручные `Free` impl в §14.8, `for` вместо
-текущего `fold` в §14.6, другие raw-pointer/choreography формы в §14.3/§14.4 и
-изменения сигнатур/pattern. В текущей спецификации также есть §14.11 и §14.12,
-которых нет в этой десятифайловой matrix.
+Точную двухстороннюю форму normative §14.2 из
+`docs/LATTICE_v3.0.6_SPEC.md` проверяет регрессионный тест
+`normative_bin_search_two_sided_contract_is_proved_and_checked`; её false
+`ensures`-вариант отклоняется с `E2002/UNPROVABLE`. Parser-тест фиксирует
+parenthesized implications, соединённые `&&`, внутри одного `forall`. Quantified
+`requires`/`ensures`, loop invariant и `fold`-step lowering не заменяют контракты
+на `Bool(true)` и не удаляют obligations.
 
-Поэтому измерения **3/10 check-clean и 1/10 build-clean** в
-`corpus/CASES.md` относятся только к legacy файлам. Их нельзя представлять как
-verdict для текущих нормативных примеров или как §16 evidence. Отдельные
-D-19/D-21b minimal reproductions остаются валидными изоляционными регрессиями;
-их закрытие не делает legacy fixtures или текущие spec программы clean. В этом
-documentation pass ни один `.lat` fixture не изменён. Сверка fixtures с
-нормативными блоками требует отдельного явного corpus-решения и новых измерений.
+Это не blanket support для произвольных quantified contract: finite instantiation,
+congruence между независимыми fresh index и unsupported existential/effectful
+формы остаются границами proof search. Historical note в `REVIEW-FINDINGS.md` о
+прежнем `Bool(true)` — предисправительное доказательство, а не текущий verdict.
+
+## D-61 — obsolete §14 fixture matrix removed — **closed by no-legacy cleanup**
+
+Десять старых `corpus/spec/` fixtures и их harness удалены 2026-12-26. Они не
+сохраняются как compatibility corpus и не используются для verdict текущих
+нормативных примеров. Нормативные программы остаются в
+`docs/LATTICE_v3.0.6_SPEC.md`; поддерживаемые standalone-примеры имеют dedicated
+регрессии `normative_examples.rs` (с policy-root `pub` в памяти), а изолированные
+D-19/D-21b проверки сохранены в `corpus/min/`. §14.10a остаётся fragment внутри
+`mod sql`, а не отдельным fixture. Текущий `corpus/CASES.md` описывает только
+этот минимальный корпус, текущие verdictы normative examples и другие
+регрессионные сьюты. Ранние измерения старого matrix выше и в `REVIEW.md` —
+исторические snapshots.
 
 ## D-62 — residual angle-bracket forms in normative FFI examples — **открытый specification audit**
 
@@ -1557,11 +1605,90 @@ documentation pass ни один `.lat` fixture не изменён. Сверк�
 текущим §14.8-блоком, который уже использует `Result[...]`. Однако текущие
 нормативные FFI-примеры всё ещё содержат angle-bracket формы вроде
 `Option<&CStr>`, `Option<SqliteDb>` и `Option<SqliteStmt>` в §7.2 и §14.10.
-Legacy §14.10 fixture вместо этого использует square `Option[...]`, поэтому он
-тоже не является дословной копией (D-61).
+Старый §14.10 fixture удалён вместе с corpus matrix (D-61).
 
 Appendix E's E-03/R-19 — отдельная erratum про CLI-inventory/`run --json`; её
 нельзя использовать как доказательство, что исторический bracket issue и все
 оставшиеся FFI spellings были аудированы. Этот pass фиксирует оставшиеся формы
 без изменения normative specification и без утверждений о том, принимает ли parser
 каждую из них. Целевой grammar/spec audit ещё требуется.
+
+## D-63 — generic enum payloads, §11.1 `VariantGet`, and native SSA regressions — **closed instances и fail-closed unresolved layouts сделаны**
+
+### Typing and erasure
+
+- `TypeTable`/`LayoutEnv` теперь сохраняют не только имена enum, но и declared
+  variant payloads и порядок generic-параметров. Construction, positional and
+  named patterns, field projection и `?` используют одну рекурсивную
+  substitution: вложенные `TypeArg::Type`, const expressions и ranges не
+  теряются. `?` через `From` сохраняет полный `Result[T, E]` у `Err`, а не
+  голое имя `Result`.
+- LIR layout для known enum вычисляется из substituted payload types. На
+  supported 64-bit targets tag occupies the first eight-byte slot; payload
+  fields start at byte 8 with natural alignment and padding. Erased unit/token
+  fields consume neither storage nor an aggregate slot. Aggregate size and
+  alignment are the maximum over the declared variants. Например, mixed
+  `u8`/`char`/`u16` payload имеет offsets 8/12/16; после erasure unit payload
+  `u8`/`u16` поля остаются на offsets 8 и 10.
+- Core `Project` с `LitVal::Sym(variant)` — это реализация §11.1 `VariantGet`.
+  В LIR он становится typed `Field` с declared erased type, byte offset и
+  retained index; новый Core opcode не вводился. Для known enum отсутствует
+  fallback к непрозрачному word: unresolved layout — это ошибка, а не разрешение
+  частичного кода.
+- Closed integer const evaluator поддерживает literals, unary negation,
+  `+ - * / %`, bitwise operations и shifts с checked arithmetic и ограниченной
+  глубиной рекурсии. Unsupported or still-symbolic expressions remain
+  unresolved; if such a type reaches erasure they produce `E5006`, never a
+  guessed length.
+
+### Erasure boundary and current diagnostics
+
+§11.1 L3/L6 requires monomorphisation/substitution before LIR and rejects an
+unclosed const-generic at LIR. The intended fail-closed diagnostic for a
+projection that reaches erasure is:
+
+```text
+function `f` region R3: enum payload projection #4 has no closed erased layout
+```
+
+Execution monomorphisation now keeps concrete instances in the executable core
+and returns unresolved generic enum constructor/projection templates in a
+separate validation-only core. The CLI erases that side core only to collect
+layout errors, then rejects with `E5006/LIR_INVALID` and `no closed erased
+layout`; the side core is never emitted to VM or LLVM. Thus both `lat run` and
+`build --target llvm-ir` fail closed for an unresolved payload, while `check`
+remains a surface-only success. The separate
+`monomorphise.rs::an_uninstantiated_template_is_not_emitted_as_invalid_lir`
+test still pins omission for an unused const-generic template: no opaque
+fallback or blanket retention of generic templates was introduced. Closed enum
+instantiations remain executable in VM and native.
+
+### Regression evidence
+
+- `crates/lattice-cli/tests/variants.rs`: **15 passed**, including independent
+  `Option[u8]`/`Option[u16]` instantiations, nested type/const substitution,
+  mixed-width and erased payload layouts, unresolved projection and constructor
+  layouts, a closed generic enum function, and native short-circuit phi edges.
+  The mixed-width and erased-payload tests also run the native artifact (81 and
+  24 respectively).
+- Ручные probes для generic payload, const-only, const-expression и nested
+  enum дали VM results 16, 2, 3, 16; native exit statuses совпали. Их постоянные
+  регрессии находятся в `variants.rs`, а не зависят от временных `/tmp` файлов.
+- Unresolved-generic sources from the projection and constructor regressions:
+  `check` = 0; `run` and LLVM-IR build return 1 with `E5006/LIR_INVALID` and
+  `no closed erased layout`. Neither command emits an invalid IR artifact. The
+  closed generic enum regression returns 1 in VM and native and emits only the
+  concrete instance in LLVM IR.
+- The previously invalid `named_scalars` native IR exposed a separate `&&`/`||`
+  bug: the join parameter lacked the short-circuit incoming edge. Both arms now
+  pass typed values to the join, including nested conditions. The probe compiles
+  with clang and returns 1 in VM and native; `bool_logic` returns 5 in both.
+- Fixed-buffer probes `stringbuf_len` и `buffers_new_len` return 0 в VM и
+  native; постоянный тест `fixed_buffers_initialize_and_read_their_runtime_length_header`
+  проверяет allocation/length header, а `buffer_construction_rejects_an_unresolved_capacity`
+  сохраняет `E5006/BUFFER_CAPACITY`.
+
+These are focused §11.1 checks for closed instantiations and fail-closed
+unresolved enum erasure, not a claim of complete §16 Required evidence or full
+generic-language conformance. Other generic functions and methods retain the
+separate limitations recorded above.

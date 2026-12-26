@@ -583,8 +583,9 @@ pub fn audit_repo(root: &Path) -> AuditReport {
         ),
     });
 
-    // 7. The §14 corpus is present, which is what the acceptance suites run on.
-    let corpus = root.join("corpus").join("spec");
+    // 7. The minimal regression corpus is present, which is what the
+    // acceptance suites run on.
+    let corpus = root.join("corpus").join("min");
     let fixtures = std::fs::read_dir(&corpus)
         .map(|entries| {
             entries
@@ -617,9 +618,9 @@ pub fn audit_repo(root: &Path) -> AuditReport {
 
     report.checks.push(Check {
         id: "corpus",
-        claim: "the §14 reference corpus is present".into(),
+        claim: "the minimal regression corpus is present".into(),
         ok: fixtures >= 10,
-        detail: format!("{fixtures} fixtures in corpus/spec"),
+        detail: format!("{fixtures} fixtures in corpus/min"),
     });
 
     report
@@ -640,7 +641,7 @@ mod tests {
                 std::env::temp_dir().join(format!("lat-audit-{}-{name}", std::process::id()));
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(root.join("crates")).unwrap();
-            fs::create_dir_all(root.join("corpus/spec")).unwrap();
+            fs::create_dir_all(root.join("corpus/min")).unwrap();
             Tree { root }
         }
 
@@ -697,7 +698,7 @@ mod tests {
         );
         t.write("docs/constants.md", &constants_doc());
         for i in 0..10 {
-            t.write(&format!("corpus/spec/{i:02}.lat"), "fn f() {}\n");
+            t.write(&format!("corpus/min/{i:02}.lat"), "fn f() {}\n");
         }
         t
     }

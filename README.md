@@ -128,6 +128,6 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   defects found and fixed by review.
 - [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md) — retained pre-fix review evidence;
   use [`STATUS.md`](STATUS.md) for the current state.
-- [`corpus/CASES.md`](corpus/CASES.md) — legacy fixture measurements, kept
-  separate from the current normative §14 programs (D-61/D-62).
+- [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
+  other regression suites; normative §14 programs remain in the specification.
 - [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.

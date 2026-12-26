@@ -34,7 +34,7 @@ probe() {
   [ -n "$out" ] && printf '             %s\n' "$(printf '%s' "$out" | head -1 | cut -c1-96)"
   return 0
 }
-f=corpus/spec/14.1_safe_swap.lat
+f=corpus/min/arr_len_axiom.lat
 probe "$lat" init /tmp/lat-inventory-init
 probe "$lat" verify-bundle /tmp/x.latb
 probe "$lat" mcp

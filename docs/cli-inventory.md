@@ -14,9 +14,8 @@
 
 Обозначения: **есть** — реализовано; **частично** — реализовано подмножество,
 остальное перечислено; **заглушка** — флаг принимается, но семантика §15.2
-не реализована; **нет** — отсутствует реализация. Для трёх флагов ниже
-парсер принимает имя, но команда его не применяет; это отдельно отмечено как
-accepted-without-effect, а не как реализованный флаг.
+не реализована; **нет** — отсутствует реализация и флаг возвращает usage error.
+Не реализованные normative флаги не сохраняются как accepted-without-effect.
 Неподдерживаемые подкоманды `mod` возвращают 3, а неизвестные команды/флаги — 2.
 
 ## Команды
@@ -25,10 +24,10 @@ accepted-without-effect, а не как реализованный флаг.
 |---|---|---|---|
 | `init <dir> [--lib\|--bin]` | **частично** | скелет пакета: `lat.toml` и `src/main.lat`, `--lib`/`--bin`; `--module` есть только у `lat mod init` | `init /tmp/x --bin` → 0; повторно → 1 `E1006/MODULE_EXISTS` |
 | `mod <подкоманда>` (13 подкоманд, §1.3.10) | **частично** | 10 подкоманд реализованы: `init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`, `why`, `vendor`, `clean`; MVS, `lat.lock`, git-выборка, кэш, vendor и строгий `modules.txt`. Частично работают path-требования и root `[replace]` (локальные пакеты, вложенные пути, замена на тот же удалённый модуль, сохранение path при upgrade); команды `replace`, `dropreplace`, `release-check` возвращают 3. Path-требования внутри Git-модулей без root replacement и загрузка внешних исходников компилятором остаются открытыми; сьюта 33 частично (`tests/mod_pkg.rs`, 22 теста, D-39) | `mod add github.com/acme/httpie` → 0 при доступном зеркале; `mod replace …` → 3 |
-| `check <file\|lat.toml> [--triple] [--json] [--first] [--mod]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьюту 31) | `check corpus/spec/14.1_safe_swap.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
-| `run <file\|.latb> [--entry] [--caps] [--fp-mode] [--trusted-pubkey] [--deterministic] [--mod]` | **частично** | `.latb` как вход не поддержан; `--fp-mode` и `--trusted-pubkey` принимаются, но не применяются | `run f.lat --entry main --caps stdio` → 0; `run f.lat --fp-mode strict` → 0 (без эффекта) |
+| `check <file\|lat.toml> [--triple] [--json] [--first] [--mod]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьюту 31) | `check corpus/min/arr_len_axiom.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
+| `run <file\|.latb> [--entry] [--caps] [--deterministic] [--mod]` | **частично** | `.latb` как вход не поддержан; `--fp-mode` и `--trusted-pubkey` для `run` отвергаются как usage error | `run f.lat --entry main --caps stdio` → 0; `run f.lat --fp-mode strict` → 2 |
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | проверка подписи по ключу реализована; нет шага «caps ⊆ манифест» (команда не принимает манифест, D-38) и TCB-верификатора: без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
-| `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--sign-key] [--mod] -o` | **частично** | `--target lbc` и `--sign-key` не реализованы; внутренние multi-return вызовы используют caller-owned result storage, export multi-value C ABI отклоняется `E5001/RAW_ESCAPE`; `--emit-header` записывает C11-заголовок export table; `c-lib` собирается через `clang` + `ar` как статическая библиотека | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--emit-header h.h` → 0 и создаёт `h.h` |
+| `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--mod] -o` | **частично** | `--target lbc` не реализовано, а `--sign-key` отвергается как usage error; внутренние multi-return вызовы используют caller-owned result storage, export multi-value C ABI отклоняется `E5001/RAW_ESCAPE`; `--emit-header` записывает C11-заголовок export table; `c-lib` собирается через `clang` + `ar` как статическая библиотека | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--sign-key abc` → 2; `--emit-header h.h` → 0 и создаёт `h.h` |
 | `test [<file\|lat.toml>] [--suite <1..33\|all>] [--caps] [--json] [--mod]` | **частично** | С исходным файлом `#[test(suite = N)]` назначает тест семантической сьюте §16, обычный `#[test]` остаётся в `all`; без файла `--suite all` последовательно запускает 33 semantic acceptance groups через их Cargo targets. `--caps` ограничивает grant через манифест для source mode; `--json` emits one suite object with `suite`, `passed`, `failed` and `failures[{code,span,message}]` | `test f.lat --suite 3` → 0; `test --suite all` → `33/33 semantic suites passed` в этом workspace; `--json` → one JSON object |
 | `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | Текущая matrix: 13266 случаев в `strict`, 13728 в `fast`, 0 расхождений на host; оба режима `green` с clang, без clang → `unchecked`. Fast выполняет 36 ordered scalar reduction γ-сэмплов с exact rational reference; four-input samples различают `seq`/`tree`, а VM и LLVM используют общий `reduction_plan` для structured scalar `Reduce`. 0 — полный проверенный прогон, 3 — непроверенная обязательная сторона, 1 — расхождение/ошибка clang. Полная suite 20 не закрыта: нет aarch64/bf16, source-level tensor lowering и моноидных `AxiomApp` certificate для source reduction functions | `conformance --op-matrix all` → 0 с clang, 3 без него; `--fp-mode fast` → 0 с clang, 3 без него; `--op-matrix some` → 2 |
 | `audit-repo [--std-dir] [--runtime-dir] [--json]` | **частично** | `--std-dir` и `--runtime-dir` добавляют проверки существования и читаемости указанных каталогов; корень — cwd, `--root` — расширение | `audit-repo` → 0; `--std-dir stdlib --runtime-dir crates/lattice-runtime` → 0 с дополнительными checks |
@@ -67,20 +66,19 @@ accepted-without-effect, а не как реализованный флаг.
 сумма 34. Это не полный whitelist текущего CLI: дополнительные и отдельно
 учитываемые флаги перечислены ниже; полный список — `lat --help --json`.
 
-Три флага в столбце «Нет» принимаются `validate()`, но команда их не читает:
-`run --fp-mode/--trusted-pubkey` и `build --sign-key`. Их нельзя считать
-отвергнутыми: в отличие от неизвестных флагов, они могут возвращать 0 без
-эффекта. Это явное legacy-исключение из общей формулировки help «а flag a
-command does not read is a usage error»: `validate()` принимает эти три имени,
-а команды их игнорируют. `build --emit-header`, `test --caps` и оба `--…-dir`
-флагов audit имеют проверяемые эффекты. `format --surface` эквивалентен режиму
-по умолчанию; `format --ssmf` и `replay --entry` реализованы.
+Три флага в столбце «Нет» больше не принимаются как inert compatibility:
+`run --fp-mode/--trusted-pubkey` и `build --sign-key` возвращают usage error
+(exit 2), а не возврат 0 без эффекта. Это соответствует общей формулировке help
+«а flag a command does not read is a usage error». `build --emit-header`,
+`test --caps` и оба `--…-dir` флагов audit имеют проверяемые эффекты.
+`format --surface` эквивалентен режиму по умолчанию; `format --ssmf` и
+`replay --entry` реализованы.
 
 Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`,
 которого нет (флаг есть, значение — нет, exit 2); `doc -o` существует, но
 необязателен. Ни то, ни другое не считается отдельным флагом.
 
-| Команда | Есть | Заглушка | Нет (принимается без эффекта) |
+| Команда | Есть | Заглушка | Нет (usage error) |
 |---|---|---|---|
 | `init` | `--lib`, `--bin` | — | — |
 | `check` | `--json`, `--first`, `--triple` | — | — |
@@ -118,6 +116,7 @@ command does not read is a usage error»: `validate()` принимает эти
 | `--mod cache\|vendor` у `check`, `build`, `run`, `test`; `mod --offline` | принимаются текущим CLI; `--mod` проверяет lock/источники, `--offline` управляет пакетным fetch |
 | `format --check`, `--write` | расширения; проверка/запись surface-формата |
 | `run --arg`, `replay --arg`, `build --quiet` | расширения для типизированных entry-аргументов и тихой сборки |
+| `run --trace <path>` | implementation-local producer для `.latr`; записывает события выполненного run |
 | `help`, `version` | старые команды не поддерживаются; используйте мета-флаги `--help` и `--version` |
 | `view --core`, `--lir` | `--core` печатает lowered Core с регионами и операциями; `--lir` печатает сигнатуры LIR-функций |
 | `run --json` | был, не читался; удалён в #16 |

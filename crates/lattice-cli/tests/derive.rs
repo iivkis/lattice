@@ -7,8 +7,8 @@
 //!
 //! Scope of this file: the generators that exist in this build (`Clone`,
 //! `Eq`, `Ord`, `Default`) and the rejections that keep the others honest.
-//! Runtime results of borrowed-receiver methods are not asserted here: the
-//! VM does not yet lower them (see DEVIATIONS D-34).
+//! The derived and scalar trait operations are also executed through the VM,
+//! so a successful check cannot hide a missing primitive runtime symbol.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -34,6 +34,22 @@ fn check(name: &str, src: &str) -> (i32, String) {
         o.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&o.stdout).to_string(),
     )
+}
+
+fn run_vm(name: &str, src: &str) -> (i32, String) {
+    let p = scratch(name, src);
+    let o = lat(&["run", p.to_str().unwrap(), "--entry", "main"]);
+    let mut output = String::from_utf8_lossy(&o.stdout).to_string();
+    output.push_str(&String::from_utf8_lossy(&o.stderr));
+    (o.status.code().unwrap_or(-1), output)
+}
+
+fn assert_vm(name: &str, src: &str, expected: &str) {
+    let (code, out) = check(name, src);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = run_vm(name, src);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(out.trim(), expected, "{out}");
 }
 
 #[test]
@@ -92,13 +108,17 @@ fn derive_on_a_function_is_a_placement_error() {
 }
 
 #[test]
-fn float_field_rejects_eq_and_ord() {
-    let (code, out) = check(
-        "float",
-        "#[derive(Eq)]\nstruct F {\n    x: f64,\n}\n\nfn main() -> i64 { 0 }\n",
-    );
-    assert_ne!(code, 0);
-    assert!(out.contains("E2008/DERIVE_FLOAT_FIELD"), "{out}");
+fn float_field_rejects_eq_ord_and_hash_at_any_depth() {
+    for trait_name in ["Eq", "Ord", "Hash"] {
+        let (code, out) = check(
+            &format!("float_{trait_name}"),
+            &format!(
+                "#[derive({trait_name})]\nstruct F {{\n    x: Option[f64],\n}}\n\nfn main() -> i64 {{ 0 }}\n"
+            ),
+        );
+        assert_ne!(code, 0);
+        assert!(out.contains("E2008/DERIVE_FLOAT_FIELD"), "{out}");
+    }
 }
 
 #[test]
@@ -122,4 +142,212 @@ fn ser_on_a_type_is_a_placement_error() {
     );
     assert_ne!(code, 0);
     assert!(out.contains("E2008/DERIVE_PLACEMENT"), "{out}");
+}
+
+#[test]
+fn derived_struct_trait_operations_execute_in_the_vm() {
+    assert_vm(
+        "struct_vm",
+        "#[derive(Clone, Eq, Ord, Default)]\n\
+         pub struct P { x: i64, y: i64 }\n\n\
+         pub fn main() -> i64 {\n\
+           let p = P { x: 4, y: 7 };\n\
+           let q = p.clone();\n\
+           let d = P::default();\n\
+           let e = q.eq(&p);\n\
+           let o = q.cmp(&p);\n\
+           let same = match o { Ordering::Equal => true, _ => false };\n\
+           d.x + d.y + if e && same { q.x + q.y } else { 0 }\n\
+         }\n",
+        "11",
+    );
+}
+
+#[test]
+fn derived_enum_trait_operations_execute_in_the_vm() {
+    assert_vm(
+        "enum_vm",
+        "#[derive(Clone, Eq, Ord)]\n\
+         pub enum Shape { Dot, Pair(i64, i64) }\n\n\
+         pub fn main() -> i64 {\n\
+           let s = Shape::Pair(3, 4);\n\
+           let t = s.clone();\n\
+           let e = t.eq(&s);\n\
+           let o = t.cmp(&s);\n\
+           let same = match o { Ordering::Equal => true, _ => false };\n\
+           let dot = Shape::Dot.eq(&Shape::Dot);\n\
+           if e && same && dot { 5 } else { 0 }\n\
+         }\n",
+        "5",
+    );
+}
+
+#[test]
+fn scalar_trait_operations_and_default_execute_in_the_vm() {
+    assert_vm(
+        "scalar_vm",
+        "pub fn main() -> i64 {\n\
+           let x = 8i64;\n\
+           let y = x.clone();\n\
+           let e = x.eq(&y);\n\
+           let o = x.cmp(&y);\n\
+           let same = match o { Ordering::Equal => true, _ => false };\n\
+           let d: i64 = Default::default();\n\
+           y + d + if e && same { 1i64 } else { 0i64 }\n\
+         }\n",
+        "9",
+    );
+}
+
+#[test]
+fn char_default_uses_the_four_byte_scalar_representation() {
+    assert_vm(
+        "char_default_vm",
+        "#[derive(Default)]\n\
+         pub struct C { c: char }\n\n\
+         pub fn main() -> i64 {\n\
+           let c = C::default();\n\
+           if c.c == '\\0' { 1 } else { 0 }\n\
+         }\n",
+        "1",
+    );
+}
+
+#[test]
+fn trait_default_dispatches_to_the_expected_impl() {
+    assert_vm(
+        "default_dispatch_vm",
+        "pub struct Inner { x: i64 }\n\
+         impl Default for Inner {\n\
+           fn default() -> Inner { Inner { x: 7 } }\n\
+         }\n\
+         #[derive(Default)]\n\
+         pub struct Outer { inner: Inner, y: i64 }\n\n\
+         pub fn main() -> i64 {\n\
+           let o = Outer::default();\n\
+           let i: Inner = Default::default();\n\
+           o.inner.x + i.x + o.y\n\
+         }\n",
+        "14",
+    );
+}
+
+#[test]
+fn derived_clone_uses_copy_for_a_plain_copy_field() {
+    assert_vm(
+        "copy_field_clone_vm",
+        "pub struct Inner { x: i64 }\n\
+         #[derive(Clone)]\n\
+         pub struct Outer { inner: Inner, y: i64 }\n\n\
+         pub fn main() -> i64 {\n\
+           let a = Outer { inner: Inner { x: 2 }, y: 3 };\n\
+           let b = a.clone();\n\
+           b.inner.x + b.y\n\
+         }\n",
+        "5",
+    );
+}
+
+#[test]
+fn derived_free_handles_copy_fields_and_named_enum_payloads() {
+    assert_vm(
+        "free_struct_vm",
+        "#[derive(Free)]\n\
+         pub struct H { x: i64, c: char }\n\n\
+         pub fn main() -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {\n\
+           let h = H { x: 2, c: 'A' };\n\
+           h.free();\n\
+           0\n\
+         }\n",
+        "0",
+    );
+    assert_vm(
+        "free_named_enum_vm",
+        "#[derive(Free)]\n\
+         pub enum E { Empty, Pair { x: i64, c: char } }\n\n\
+         pub fn main() -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {\n\
+           let e = E::Pair { x: 2, c: 'A' };\n\
+           e.free();\n\
+           0\n\
+         }\n",
+        "0",
+    );
+}
+
+#[test]
+fn derived_free_rejects_a_non_copy_field_without_free() {
+    let (code, out) = check(
+        "free_missing_field_impl",
+        "pub struct Inner { x: own StringBuf[16] }\n\
+         #[derive(Free)]\n\
+         pub struct Outer { inner: Inner }\n\n\
+         pub fn main() -> u64 { 0 }\n",
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("unknown method `Inner::free`"), "{out}");
+}
+
+#[test]
+fn enum_default_uses_the_single_default_unit_variant() {
+    assert_vm(
+        "enum_default_vm",
+        "#[derive(Default)]\n\
+         pub enum E { #[default] Empty, Pair(i64) }\n\n\
+         pub fn main() -> i64 {\n\
+           let e: E = Default::default();\n\
+           match e { E::Empty => 1, E::Pair(_) => 0 }\n\
+         }\n",
+        "1",
+    );
+}
+
+#[test]
+fn enum_default_rejects_missing_multiple_or_payload_defaults() {
+    for (name, declaration) in [
+        ("default_missing", "Empty, Pair(i64)"),
+        ("default_multiple", "#[default] Empty, #[default] Other"),
+        ("default_payload", "#[default] Pair(i64)"),
+    ] {
+        let (code, out) = check(
+            name,
+            &format!(
+                "#[derive(Default)]\npub enum E {{ {declaration} }}\npub fn main() -> i64 {{ 0 }}\n"
+            ),
+        );
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("E2008/DEFAULT_VARIANT"), "{out}");
+    }
+}
+
+#[test]
+fn named_variant_payloads_construct_match_and_derive() {
+    assert_vm(
+        "named_variant_vm",
+        "#[derive(Clone, Eq, Ord)]\n\
+         pub enum E { Empty, Pair { left: i64, right: i64 } }\n\n\
+         pub fn main() -> i64 {\n\
+           let e = E::Pair { left: 3, right: 4 };\n\
+           let f = e.clone();\n\
+           let same = f.eq(&e);\n\
+           if same {\n\
+             match f { E::Pair { left, right } => left + right, E::Empty => 0 }\n\
+           } else { 0 }\n\
+         }\n",
+        "7",
+    );
+}
+
+#[test]
+fn const_generic_derives_are_monomorphised_and_execute() {
+    assert_vm(
+        "const_generic_derive",
+        "#[derive(Clone)]\n\
+         pub struct A[const N: u64] { a: Arr[u8, N] }\n\n\
+         pub fn main() -> i64 {\n\
+           let x: A[4] = A { a: Arr::from_static(\"abcd\") };\n\
+           let y = x.clone();\n\
+           y.a[0] as i64\n\
+         }\n",
+        "97",
+    );
 }

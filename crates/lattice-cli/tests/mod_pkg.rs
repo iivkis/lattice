@@ -673,7 +673,7 @@ fn root_replace_selects_the_replacement_version() {
     let a = app(&sb, "app", &["github.com/acme/httpie"]);
     std::fs::write(
         a.join("lat.toml"),
-        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.3.0\"\n\n[replace]\n\"github.com/acme/httpie\" = \"github.com/acme/httpie@v1.4.2\"\n",
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.3.0\"\n\n[replace]\n\"github.com/acme/httpie\" = { module = \"github.com/acme/httpie\", version = \"v1.4.2\" }\n",
     )
     .unwrap();
     let o = lat(&sb, &a, &["mod", "tidy"]);
@@ -734,7 +734,7 @@ fn a_local_replace_does_not_fetch_the_replaced_remote_module() {
     std::fs::write(local.join("lib.lat"), "pub fn get() -> i64 {\n    7\n}\n").unwrap();
     std::fs::write(
         a.join("lat.toml"),
-        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.3.0\"\n\n[replace]\n\"github.com/acme/httpie\" = \"./local-httpie\"\n",
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.3.0\"\n\n[replace]\n\"github.com/acme/httpie\" = { path = \"./local-httpie\" }\n",
     )
     .unwrap();
     let o = lat(&sb, &a, &["mod", "tidy"]);
@@ -762,7 +762,7 @@ fn changing_git_source_to_a_local_replacement_is_not_a_moved_tag() {
     std::fs::write(local.join("lib.lat"), "pub fn get() -> i64 {\n    7\n}\n").unwrap();
     std::fs::write(
         a.join("lat.toml"),
-        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.4.2\"\n\n[replace]\n\"github.com/acme/httpie\" = \"./local-httpie\"\n",
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/httpie\" = \"v1.4.2\"\n\n[replace]\n\"github.com/acme/httpie\" = { path = \"./local-httpie\" }\n",
     )
     .unwrap();
     let o = lat(&sb, &a, &["mod", "tidy"]);
@@ -770,6 +770,62 @@ fn changing_git_source_to_a_local_replacement_is_not_a_moved_tag() {
     let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
     assert_eq!(lock.modules[0].origin, "path");
     assert_eq!(lock.modules[0].version, "v1.4.2");
+}
+
+#[test]
+fn replace_and_dropreplace_update_manifest_and_lock() {
+    let sb = sandbox("replace-command");
+    httpie(&sb);
+    let a = app(&sb, "app", &["github.com/acme/httpie"]);
+    let added = lat(&sb, &a, &["mod", "add", "github.com/acme/httpie@v1.3.0"]);
+    assert_eq!(code(&added), 0, "{}", text(&added));
+    let local = a.join("local-httpie");
+    std::fs::create_dir_all(&local).unwrap();
+    std::fs::write(
+        local.join("lat.toml"),
+        "[package]\nmodule = \"github.com/acme/httpie\"\nname = \"httpie\"\nversion = \"1.4.2\"\nedition = \"3.0.6\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    let replaced = lat(
+        &sb,
+        &a,
+        &[
+            "mod",
+            "replace",
+            "github.com/acme/httpie",
+            "=",
+            "./local-httpie",
+        ],
+    );
+    assert_eq!(code(&replaced), 0, "{}", text(&replaced));
+    assert!(std::fs::read_to_string(a.join("lat.toml"))
+        .unwrap()
+        .contains("[replace]"));
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules[0].origin, "path");
+
+    let dropped = lat(&sb, &a, &["mod", "dropreplace", "github.com/acme/httpie"]);
+    assert_eq!(code(&dropped), 0, "{}", text(&dropped));
+    let manifest = lattice_ast::manifest::Manifest::parse(
+        &std::fs::read_to_string(a.join("lat.toml")).unwrap(),
+    )
+    .unwrap();
+    assert!(manifest.replace.is_empty());
+    let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
+    assert_eq!(lock.modules[0].origin, "git");
+}
+
+#[test]
+fn release_check_validates_version_and_prints_tag_commands() {
+    let sb = sandbox("release-check");
+    let a = app(&sb, "app", &[]);
+    let ok = lat(&sb, &a, &["mod", "release-check", "--version", "0.1.0"]);
+    assert_eq!(code(&ok), 0, "{}", text(&ok));
+    assert!(text(&ok).contains("git tag v0.1.0"));
+    assert!(text(&ok).contains("git push origin v0.1.0"));
+    let wrong = lat(&sb, &a, &["mod", "release-check", "--version", "9.9.9"]);
+    assert_eq!(code(&wrong), 1, "{}", text(&wrong));
+    assert!(text(&wrong).contains("VERSION_MISMATCH"));
 }
 
 #[test]
@@ -799,7 +855,7 @@ fn root_replace_can_cover_a_path_requirement_from_a_git_module() {
     .unwrap();
     std::fs::write(
         a.join("lat.toml"),
-        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/remote\" = \"v1.0.0\"\n\n[replace]\n\"local/helper\" = \"./helper\"\n",
+        "[package]\nmodule = \"github.com/me/app\"\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n\n[dependencies]\n\"github.com/acme/remote\" = \"v1.0.0\"\n\n[replace]\n\"local/helper\" = { path = \"./helper\" }\n",
     )
     .unwrap();
     let o = lat(&sb, &a, &["mod", "tidy"]);

@@ -34,6 +34,33 @@ impl Analyzed {
     pub fn function_names(&self) -> Vec<String> {
         self.core.functions.iter().map(|f| f.name.clone()).collect()
     }
+    /// The executable Core after closing generic templates, plus a separate
+    /// validation-only core for unresolved enum payload layouts. The public
+    /// `core` field deliberately remains the lowered source program so
+    /// `view --human`, `view --core` and source diagnostics can still show an
+    /// uninstantiated generic declaration.
+    pub fn execution_cores(&self) -> (CoreProgram, CoreProgram) {
+        let Some(expansion) = &self.expansion else {
+            return (
+                self.core.clone(),
+                CoreProgram {
+                    functions: Vec::new(),
+                },
+            );
+        };
+        let monomorphised = lattice_expand::monomorphise::monomorphise_for_execution(
+            &expansion.lowered.funcs,
+            &expansion.types,
+        );
+        (
+            CoreProgram {
+                functions: monomorphised.functions,
+            },
+            CoreProgram {
+                functions: monomorphised.enum_layout_validation,
+            },
+        )
+    }
 }
 
 /// Build the type layout used by both export validation and erasure. Keeping
@@ -41,8 +68,9 @@ impl Analyzed {
 /// `Fin` return differently from the LIR backend.
 pub fn layout_env(expansion: &Expansion) -> LayoutEnv {
     let mut layout = LayoutEnv::default();
-    for name in expansion.types.enums.keys() {
-        layout.add_aggregate(name.clone());
+    for (name, info) in &expansion.types.enums {
+        layout.add_enum(name.clone(), info.variants.clone());
+        layout.add_enum_generics(name.clone(), info.generics.clone());
     }
     for (name, s) in &expansion.types.structs {
         layout.add_named_struct(
@@ -50,14 +78,18 @@ pub fn layout_env(expansion: &Expansion) -> LayoutEnv {
             if s.repr_c { Repr::C } else { Repr::None },
             s.fields.clone(),
         );
+        layout
+            .struct_generics
+            .insert(name.clone(), s.generic_arities.clone());
     }
     layout
 }
 
-/// §7.1 permits at most one non-erased result at a C export boundary. Check
-/// the lowered Core signature, rather than just the source tuple spelling, so
-/// erased/proof-only components do not cause a false rejection. Module items
-/// are visited recursively because export symbols are qualified after lowering.
+/// Check aggregate return types at a C export boundary. Multi-value returns
+/// are checked again after erasure, when their caller-owned result layout is
+/// known; erased/proof-only components must not cause a false rejection.
+/// Module items are visited recursively because export symbols are qualified
+/// after lowering.
 fn validate_export_returns(core: &CoreProgram, expansion: &Expansion) -> Vec<Diagnostic> {
     let layout = layout_env(expansion);
     fn visit(
@@ -144,19 +176,9 @@ fn validate_export_returns(core: &CoreProgram, expansion: &Expansion) -> Vec<Dia
                             }
                         }
                     }
-                    if non_erased <= 1 {
-                        continue;
-                    }
-                    out.push(
-                        Diagnostic::new(
-                            ErrorCode::RawEscape,
-                            span,
-                            format!(
-                                "MULTI_VALUE_EXPORT: multi-value export `{qualified}` has {non_erased} non-erased return values; §7.1 permits at most one. Wrap the results in a `#[repr(\"C\")]` struct"
-                            ),
-                        )
-                        .with_subcode("RAW_ESCAPE"),
-                    );
+                    // Multiple non-erased returns are represented by the
+                    // generated caller-owned result structure after erasure.
+                    // Do not reject them at the surface layer.
                 }
                 _ => {}
             }
@@ -364,6 +386,9 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
     for function in &mut ex.lowered.funcs {
         function.hash = lattice_ast::hash::canonical_fn(function);
     }
+    // Keep the lowered source program here.  `Analyzed::execution_core`
+    // monomorphises only at the executable boundary, after certificates and
+    // traps have been attached; inspection layers must not lose templates.
     let core = CoreProgram {
         functions: ex.lowered.funcs.clone(),
     };
