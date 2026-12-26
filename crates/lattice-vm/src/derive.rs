@@ -16,13 +16,13 @@ pub struct DerivedResult {
 }
 
 impl DerivedResult {
-    fn plain(value: Value) -> Self {
+    pub fn plain(value: Value) -> Self {
         Self {
             value,
             updates: Vec::new(),
         }
     }
-    fn updated(index: usize, value: Value, result: Value) -> Self {
+    pub fn updated(index: usize, value: Value, result: Value) -> Self {
         Self {
             value: result,
             updates: vec![(index, value)],
@@ -35,6 +35,9 @@ impl DerivedResult {
 /// a user type merely because its schema has fields.
 pub trait DerivedHost {
     fn arena(&self) -> &Arena;
+    /// The arena is writable because the owned-string runtime allocates and
+    /// frees its byte blocks while a program appends (§12.2 `String`).
+    fn arena_mut(&mut self) -> &mut Arena;
     fn call_default(&mut self, type_name: &str) -> Result<Value, Trap>;
 }
 

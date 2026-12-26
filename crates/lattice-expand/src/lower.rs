@@ -10806,6 +10806,165 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// The `String` methods of §12.2, executed by the owned-string runtime.
+    ///
+    /// The object is at a stable address, so `push_str(&mut self, …)`,
+    /// `clear(&mut self)` and `free` mutate (or release) the receiver in place:
+    /// the caller's binding keeps referring to the same string and there is no
+    /// rebinding, no `own`-leak, and no difference between a local and a
+    /// `&mut String` parameter.
+    fn lower_string_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        if head_name(receiver) != "String" {
+            return Ok(None);
+        }
+        let str_ref = || borrowed_type(path_type("str", span), span);
+        #[allow(unused_mut)]
+        let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
+            let value = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin(target.to_string()),
+                    nargs: operands.len() as u32,
+                },
+                operands,
+                vec![],
+            );
+            self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+            Typed {
+                op: Operand::Value(value),
+                ty,
+                label: Label::Public,
+            }
+        };
+        let typed = match name {
+            "len" | "is_empty" => {
+                let length = {
+                    let value = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_str_len".to_string()),
+                            nargs: 1,
+                        },
+                        vec![ops[0]],
+                        vec![],
+                    );
+                    self.annotate_call(
+                        value,
+                        vec![],
+                        vec![path_type("u64", span)],
+                        BTreeMap::new(),
+                    );
+                    value
+                };
+                if name == "len" {
+                    Typed {
+                        op: Operand::Value(length),
+                        ty: path_type("u64", span),
+                        label: Label::Public,
+                    }
+                } else {
+                    let zero = self.const_operand(0, path_type("u64", span));
+                    let v = self.emit(
+                        Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                        vec![length, zero],
+                        vec![],
+                    );
+                    Typed {
+                        op: Operand::Value(v),
+                        ty: path_type("bool", span),
+                        label: Label::Public,
+                    }
+                }
+            }
+            "as_str" => builtin("__lat_str_as_str", vec![ops[0]], str_ref()),
+            "push_str" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`String::push_str` expects one `&str` argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                builtin("__lat_str_push", vec![ops[0], ops[1]], Type::unit(span))
+            }
+            "clear" => builtin("__lat_str_clear", vec![ops[0]], Type::unit(span)),
+            "free" | "close" | "drop" => builtin("__lat_str_free", vec![ops[0]], Type::unit(span)),
+            _ => return Ok(None),
+        };
+        Ok(Some(typed))
+    }
+
+    /// Lower `String::new()` and `String::from_str(&str)` to the owned-string
+    /// runtime (§12.2).
+    ///
+    /// `String` is a growable heap object, not a fixed-capacity buffer: there is
+    /// no build-time layout to synthesize, and giving it a `StringBuf`-style
+    /// `Alloc` would make every append a reallocation of a fixed block. The
+    /// object lives at a stable address ({ len, cap, data }), so `push_str`
+    /// mutates it without rebinding the owner.
+    fn lower_string_ctor(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return Ok(None);
+        };
+        if path.segments.len() != 2 || path.segments[0].name != "String" {
+            return Ok(None);
+        }
+        let (target, arity) = match path.segments[1].name.as_str() {
+            "new" => ("__lat_str_new", 0usize),
+            "from_str" => ("__lat_str_from_str", 1usize),
+            _ => return Ok(None),
+        };
+        if args.len() != arity {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`String::{}` expects {arity} argument(s), got {}",
+                    path.segments[1].name,
+                    args.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let mut operands = Vec::new();
+        let mut label = Label::Public;
+        for argument in args {
+            let formal = borrowed_type(path_type("str", span), span);
+            let lowered = self.lower_expr_expected(argument, Some(&formal))?;
+            self.check_typed(&formal, &lowered, argument)?;
+            label = label.join(lowered.label);
+            operands.push(self.materialise(&lowered));
+        }
+        // §12.2: `String::new() -> own Self` and `String::from_str(&str) -> own
+        // Self`. The result is linear, so a dropped string is a leak rather than
+        // an unobserved allocation.
+        let ty = Type::new(TypeKind::Own(Box::new(path_type("String", span))), span);
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(target.to_string()),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+        Ok(Some(Typed {
+            op: Operand::Value(value),
+            ty,
+            label,
+        }))
+    }
+
     /// Lower `Arr::from_static("…")` to an owned fixed array. The constructor
     /// was previously recognized only for its result type, leaving a call to a
     /// nonexistent `Arr::from_static` symbol in Core. Byte stores give both
@@ -11231,6 +11390,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(buffer) = self.lower_buffer_new(callee, args, span)? {
             return Ok(buffer);
+        }
+        if let Some(string) = self.lower_string_ctor(callee, args, span)? {
+            return Ok(string);
         }
         if let ExprKind::Path {
             path,
@@ -12553,7 +12715,16 @@ impl<'a> Lowerer<'a> {
             self.receiver_type(recv)
                 .and_then(|t| self.method_signature(&t, name))
         });
-        let intrinsic_borrow = matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp");
+        // §12.2 `String`: `push_str`/`clear` take `&mut self` and `is_empty`
+        // takes `&self`. They are runtime calls on the same object, so the
+        // receiver is borrowed, never consumed: mutating a string must not
+        // consume the `own` binding that holds it.
+        let string_borrow = matches!(name, "push_str" | "clear" | "is_empty")
+            && self
+                .receiver_type(recv)
+                .is_some_and(|ty| head_name(&ty) == "String");
+        let intrinsic_borrow =
+            matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
         let r = if let Some(r) = prelowered {
             r
@@ -12789,6 +12960,9 @@ impl<'a> Lowerer<'a> {
                     label,
                 });
             }
+        }
+        if let Some(string) = self.lower_string_method(name, &r.ty, &ops, span)? {
+            return Ok(string);
         }
         match name {
             "len" => {

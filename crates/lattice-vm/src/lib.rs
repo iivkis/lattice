@@ -12,6 +12,7 @@ pub mod container;
 pub mod derive;
 pub mod ed25519;
 pub mod machine;
+pub mod strbuf;
 pub mod value;
 
 pub use container::{Container, Trust, Verified, FORMAT_VERSION, MAGIC};

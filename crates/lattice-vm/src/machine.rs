@@ -278,6 +278,10 @@ impl crate::derive::DerivedHost for Machine<'_> {
         &self.arena
     }
 
+    fn arena_mut(&mut self) -> &mut Arena {
+        &mut self.arena
+    }
+
     fn call_default(&mut self, type_name: &str) -> Result<Value, Trap> {
         let program = self.program;
         let short = format!("{type_name}::default");
@@ -729,6 +733,18 @@ impl<'p> Machine<'p> {
                 let mut vals = Vec::with_capacity(args.len());
                 for (a, _) in args {
                     vals.push(self.value(env, *a)?);
+                }
+                if crate::strbuf::is_builtin(target) {
+                    let executed = crate::strbuf::execute(target, &vals, self)?;
+                    for (index, replacement) in executed.updates {
+                        let Some((operand, _)) = args.get(index) else {
+                            return Err(Trap::Runtime(
+                                "string runtime update operand is out of range".into(),
+                            ));
+                        };
+                        env.insert(*operand, replacement);
+                    }
+                    return Ok(Some(executed.value));
                 }
                 if target.starts_with("__lat_derive_") {
                     let derived = crate::derive::execute(target, &vals, self)?;

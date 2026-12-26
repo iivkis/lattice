@@ -219,6 +219,30 @@ else
     fi
 fi
 
+# 4e. Owned `String` (§12.2): the object has a stable address, the bytes are a
+#     separate allocation that growth replaces. Appending in a loop, copying
+#     through `as_str`, `&mut String` parameters, `clear`, `is_empty` and `free`
+#     must agree across the two executors.
+strbuf_vm=$("$LAT" run "$root/scripts/strbuf.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (string buffer)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/strbuf.lat" --target llvm -o "$tmp/strbuf" >"$tmp/strbuf.log" 2>&1; then
+    say "vm == llvm (string buffer)" "FAILED — see $tmp/strbuf.log"
+    fail=1
+else
+    "$tmp/strbuf" >/dev/null 2>&1
+    strbuf_native=$?
+    if [ -z "$strbuf_vm" ]; then
+        say "vm == llvm (string buffer)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$strbuf_native" -eq "$strbuf_vm" ]; then
+        say "vm == llvm (string buffer)" "ok ($strbuf_vm from both)"
+    else
+        say "vm == llvm (string buffer)" "MISMATCH — vm=$strbuf_vm native=$strbuf_native"
+        fail=1
+    fi
+fi
+
 # 5. The VM is the executor that works: prove it once per run.
 if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
     say "vm run pow10(3)" "ok (1000)"

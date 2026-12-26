@@ -111,6 +111,103 @@ void lat_free(void *p) {
   free(h);
 }
 
+/* --- owned strings (§12.2 `String`) ------------------------------------
+   A `String` is a 64-byte object at a stable address, so `push_str(&mut self)`
+   never has to rebind its owner:
+
+     offset 0 : u64 len      the current byte length
+     offset 8 : u64 cap      the capacity of the byte block
+     offset 16: u64 data     an ordinary allocation holding the bytes
+
+   Growth reallocates the bytes and leaves the object where it is. The byte
+   block's header length is kept equal to `len`, so `as_str` hands out a `&str`
+   that `lat_alloc_len` reads exactly like a literal's. */
+/* `lat_str_from_str`/`lat_str_push` measure their `&str` argument with the
+   allocator's own length reader, which is defined further down. */
+uint64_t lat_alloc_len(const void *p);
+
+#define LAT_STRING_OBJECT 64u
+#define LAT_STRING_MIN_CAPACITY 8u
+
+static uint64_t *lat_str_fields(void *s) { return (uint64_t *)s; }
+static void *lat_str_data(void *s) { return (void *)(uintptr_t)lat_str_fields(s)[2]; }
+
+static void lat_str_len_set(void *data, uint64_t len) {
+  if (data == NULL) return;
+  LatHeader *h = (LatHeader *)((char *)data - LAT_HEADER_BYTES);
+  if (h->magic != LAT_MAGIC) abort();
+  h->len = len;
+}
+
+static void *lat_str_bytes(uint64_t capacity) {
+  void *data = lat_alloc(capacity);
+  lat_str_len_set(data, 0);
+  return data;
+}
+
+void *lat_str_new(void) {
+  void *s = lat_alloc(LAT_STRING_OBJECT);
+  uint64_t *f = lat_str_fields(s);
+  f[0] = 0;
+  f[1] = LAT_STRING_MIN_CAPACITY;
+  f[2] = (uint64_t)(uintptr_t)lat_str_bytes(LAT_STRING_MIN_CAPACITY);
+  return s;
+}
+
+void *lat_str_from_str(void *src) {
+  uint64_t len = lat_alloc_len(src);
+  void *s = lat_alloc(LAT_STRING_OBJECT);
+  uint64_t *f = lat_str_fields(s);
+  uint64_t capacity = len < LAT_STRING_MIN_CAPACITY ? LAT_STRING_MIN_CAPACITY : len;
+  void *data = lat_str_bytes(capacity);
+  if (len != 0) memcpy(data, src, (size_t)len);
+  lat_str_len_set(data, len);
+  f[0] = len;
+  f[1] = capacity;
+  f[2] = (uint64_t)(uintptr_t)data;
+  return s;
+}
+
+uint64_t lat_str_len(void *s) { return lat_str_fields(s)[0]; }
+
+void *lat_str_as_str(void *s) { return lat_str_data(s); }
+
+void *lat_str_push(void *s, void *add) {
+  uint64_t extra = lat_alloc_len(add);
+  uint64_t *f = lat_str_fields(s);
+  uint64_t len = f[0];
+  uint64_t capacity = f[1];
+  void *data = lat_str_data(s);
+  if (len + extra > capacity) {
+    uint64_t needed = len + extra;
+    uint64_t grown = capacity * 2 > needed ? capacity * 2 : needed;
+    if (grown < LAT_STRING_MIN_CAPACITY) grown = LAT_STRING_MIN_CAPACITY;
+    void *next = lat_str_bytes(grown);
+    if (len != 0) memcpy(next, data, (size_t)len);
+    lat_free(data);
+    data = next;
+    f[1] = grown;
+    f[2] = (uint64_t)(uintptr_t)data;
+  }
+  if (extra != 0) memcpy((char *)data + len, add, (size_t)extra);
+  len += extra;
+  f[0] = len;
+  lat_str_len_set(data, len);
+  return s;
+}
+
+void lat_str_clear(void *s) {
+  lat_str_fields(s)[0] = 0;
+  lat_str_len_set(lat_str_data(s), 0);
+}
+
+void lat_str_free(void *s) {
+  if (s == NULL) return;
+  void *data = lat_str_data(s);
+  if (data != NULL) lat_free(data);
+  lat_free(s);
+}
+
 uint64_t lat_alloc_len(const void *p) {
   if (p == NULL) abort();
   const LatHeader *h = (const LatHeader *)((const char *)p - LAT_HEADER_BYTES);
@@ -132,13 +229,21 @@ impl Drop for RuntimeSource {
     }
 }
 
+/// Whether the module calls into the hosted runtime.
+///
+/// The allocator declarations were the only ones that mattered while `String`
+/// was a borrowed view; the owned-string runtime (§12.2) allocates and frees
+/// byte blocks of its own, so a module that only appends (and never asks for a
+/// `&str` length) still needs the same translation unit linked in.
 fn needs_hosted_runtime(ir: &str) -> bool {
     const DECLARATIONS: [&str; 3] = [
         "declare ptr @lat_alloc(i64)",
         "declare void @lat_free(ptr)",
         "declare i64 @lat_alloc_len(ptr)",
     ];
-    ir.lines().any(|line| DECLARATIONS.contains(&line))
+    ir.lines().any(|line| {
+        DECLARATIONS.contains(&line) || line.starts_with("declare ") && line.contains("@lat_str_")
+    })
 }
 
 fn write_hosted_runtime() -> Result<RuntimeSource, Diagnostic> {

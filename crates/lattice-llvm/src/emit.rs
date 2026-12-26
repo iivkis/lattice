@@ -766,6 +766,120 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
     let _ = writeln!(e.out, "}}");
 }
 
+/// Emit a call into the hosted owned-string runtime (§12.2 `String`).
+///
+/// The layout is the C runtime's: a 64-byte object holding `{len, cap, data}`
+/// with the bytes in a separate allocation. `lat_str_push` mutates that object
+/// in place, so the operand the caller holds keeps pointing at the same string.
+fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], dst: Option<u32>) {
+    let arg = |index: usize| -> Option<String> {
+        args.get(index).map(|(value, _)| format!("ptr %v{value}"))
+    };
+    let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
+        "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
+        "from_str" => match arg(0) {
+            Some(a) => (
+                e.need_intrinsic("lat_str_from_str", "ptr", &["ptr"]),
+                "ptr",
+                vec![a],
+            ),
+            None => {
+                e.fail("`String::from_str` needs a `&str` operand");
+                return;
+            }
+        },
+        "len" => match arg(0) {
+            Some(a) => (
+                e.need_intrinsic("lat_str_len", "i64", &["ptr"]),
+                "i64",
+                vec![a],
+            ),
+            None => {
+                e.fail("`String::len` needs a receiver");
+                return;
+            }
+        },
+        "as_str" => match arg(0) {
+            Some(a) => (
+                e.need_intrinsic("lat_str_as_str", "ptr", &["ptr"]),
+                "ptr",
+                vec![a],
+            ),
+            None => {
+                e.fail("`String::as_str` needs a receiver");
+                return;
+            }
+        },
+        "push" => match (arg(0), arg(1)) {
+            (Some(a), Some(b)) => (
+                e.need_intrinsic("lat_str_push", "void", &["ptr", "ptr"]),
+                "void",
+                vec![a, b],
+            ),
+            _ => {
+                e.fail("`String::push_str` needs the string and a `&str`");
+                return;
+            }
+        },
+        "clear" => match arg(0) {
+            Some(a) => (
+                e.need_intrinsic("lat_str_clear", "void", &["ptr"]),
+                "void",
+                vec![a],
+            ),
+            None => {
+                e.fail("`String::clear` needs a receiver");
+                return;
+            }
+        },
+        "free" => match arg(0) {
+            Some(a) => (
+                e.need_intrinsic("lat_str_free", "void", &["ptr"]),
+                "void",
+                vec![a],
+            ),
+            None => {
+                e.fail("`String::free` needs a receiver");
+                return;
+            }
+        },
+        other => {
+            e.fail(format!("unknown string runtime operation `{other}`"));
+            return;
+        }
+    };
+    let call = format!("@{symbol}({})", arguments.join(", "));
+    match (dst, ret) {
+        (Some(dst), "void") => {
+            let _ = writeln!(e.out, "  call void {call}");
+            // A unit value has no IR representation of its own; give the SSA
+            // name a defined one so a later use cannot read garbage.
+            let _ = writeln!(e.out, "  %v{dst} = add i64 0, 0 ; unit");
+            e.types.insert(dst, LirTy::u64());
+        }
+        (Some(dst), "i64") => {
+            let _ = writeln!(e.out, "  %v{dst} = call i64 {call}");
+            e.types.insert(dst, LirTy::u64());
+        }
+        (Some(dst), _) => {
+            let _ = writeln!(e.out, "  %v{dst} = call ptr {call}");
+            e.types.insert(
+                dst,
+                LirTy::Ptr {
+                    to: Box::new(LirTy::u64()),
+                    mutable: true,
+                },
+            );
+        }
+        (None, "void") => {
+            let _ = writeln!(e.out, "  call void {call}");
+        }
+        (None, _) => {
+            let _ = writeln!(e.out, "  %lat_str.tmp = call {ret} {call}");
+        }
+    }
+}
+
 fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
     // A void instruction still needs distinct temporary names. In particular,
     // `par_map` emits one store per element and all of those stores have no LIR
@@ -1402,6 +1516,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             rets,
             aggregate,
         } => {
+            if let Some(operation) = target.strip_prefix("__lat_str_") {
+                emit_string_runtime(e, operation, args, dst);
+                return;
+            }
             if let Some(operation) = target.strip_prefix("__lat_derive_") {
                 let operation = operation
                     .split_once(':')
