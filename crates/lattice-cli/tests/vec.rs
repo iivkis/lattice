@@ -364,3 +364,55 @@ pub fn main() -> i64 {
     assert_eq!(vm, 2 * 100 + 3 * 10 - 1);
     assert_eq!(native("borrowed", src), vm % 256);
 }
+
+/// `remove(&mut self, i) -> Option[T]` takes the element at an index and closes
+/// the gap: the survivors keep their order, in the VM and in the block natively.
+#[test]
+fn remove_closes_the_gap() {
+    let src = r#"
+pub struct Pair { a: u64, b: u64 }
+
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(1u64);
+  v.push(4u64);
+  v.push(7u64);
+  v.push(10u64);
+  let first = v.remove(0);
+  let middle = v.remove(1);
+  let past = v.remove(9);
+  let n = v.len();
+  let head = v.get(0);
+  let tail = v.get(1);
+  v.free();
+  let mut ok = match first { Some(x) => x == 1u64, None => false };
+  ok = ok && match middle { Some(x) => x == 7u64, None => false };
+  ok = ok && match past { Some(x) => x == 0u64, None => true };
+  ok = ok && match head { Some(x) => x == 4u64, None => false };
+  ok = ok && match tail { Some(x) => x == 10u64, None => false };
+  ok = ok && n == 2u64;
+
+  let mut pairs: own Vec[Pair] = Vec::new();
+  pairs.push(Pair { a: 1, b: 1 });
+  pairs.push(Pair { a: 2, b: 2 });
+  pairs.push(Pair { a: 3, b: 3 });
+  let gone = pairs.remove(0);
+  let shifted = pairs.get(0);
+  let left = pairs.len();
+  pairs.free();
+  ok = ok && match gone { Some(p) => p.a == 1u64 && p.b == 1u64, None => false };
+  ok = ok && match shifted { Some(p) => p.a == 2u64 && p.b == 2u64, None => false };
+  ok = ok && left == 2u64;
+  if ok { 42 } else { 99 }
+}
+"#;
+    let text = ir("remove", src);
+    assert!(text.contains("call void @lat_vec_remove"), "{text}");
+    assert!(
+        !text.contains("memmove"),
+        "the shift is in the runtime:\n{text}"
+    );
+    let vm: i64 = run("remove", src).parse().unwrap();
+    assert_eq!(vm, 42);
+    assert_eq!(native("remove", src), vm, "the two executors agree");
+}

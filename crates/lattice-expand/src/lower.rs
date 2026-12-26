@@ -11125,6 +11125,59 @@ impl<'a> Lowerer<'a> {
                     .lower_option_branch(in_range, &element, span, &mut read)
                     .map(Some);
             }
+            // §12.2 `remove(&mut self, i) -> Option[T]`: the value form, so it
+            // needs no view either. The element is read before the tail moves,
+            // which is what `__lat_vec_remove` guarantees on both sides.
+            "remove" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::remove` expects an index",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `Vec::remove`",
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                };
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let length_value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            "`Vec::remove` produced a literal length",
+                        )
+                        .with_subcode("VEC_ELEMENT"))
+                    }
+                };
+                let in_range = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![ops[1], length_value],
+                    vec![],
+                );
+                let mut take = |this: &mut Self| {
+                    let value = this.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_remove".to_string()),
+                            nargs: 2,
+                        },
+                        vec![ops[0], ops[1]],
+                        vec![],
+                    );
+                    this.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                    Ok(value)
+                };
+                return self
+                    .lower_option_branch(in_range, &element, span, &mut take)
+                    .map(Some);
+            }
             "pop" => {
                 if !ops.is_empty() && ops.len() != 1 {
                     return Err(Diagnostic::new(
@@ -13128,10 +13181,12 @@ impl<'a> Lowerer<'a> {
         // the same reason: appending to an `own Vec` must not consume it.
         // `get` takes `&self`, `pop`/`push`/`clear` take `&mut self`: none of
         // them consumes the `own Vec` binding, which is still freed once.
-        let vector_borrow = matches!(name, "push" | "clear" | "is_empty" | "get" | "pop")
-            && self
-                .receiver_type(recv)
-                .is_some_and(|ty| head_name(&ty) == "Vec");
+        let vector_borrow = matches!(
+            name,
+            "push" | "clear" | "is_empty" | "get" | "pop" | "remove"
+        ) && self
+            .receiver_type(recv)
+            .is_some_and(|ty| head_name(&ty) == "Vec");
         let string_borrow = string_borrow || vector_borrow;
         let intrinsic_borrow =
             matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;

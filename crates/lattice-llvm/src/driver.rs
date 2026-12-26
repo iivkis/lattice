@@ -261,6 +261,21 @@ void lat_vec_push(void *v, const void *element, uint64_t elem_size) {
 
 uint64_t lat_vec_len(void *v) { return lat_vec_fields(v)[0]; }
 
+/* Order-preserving removal: the element is copied out before the tail moves, so
+   the caller's `out` slot never aliases the block it is about to overwrite. The
+   front end only reaches here with `index < len`; the check is the fail-stop for
+   a hand-written LIR, the same way `lat_vec_shrink` refuses to go below zero. */
+void lat_vec_remove(void *v, uint64_t index, void *out) {
+  uint64_t *f = lat_vec_fields(v);
+  uint64_t size = f[3];
+  if (size == 0 || index >= f[0]) abort();
+  char *data = (char *)(uintptr_t)f[2];
+  memcpy(out, data + (size_t)(index * size), (size_t)size);
+  memmove(data + (size_t)(index * size), data + (size_t)((index + 1) * size),
+          (size_t)((f[0] - index - 1) * size));
+  f[0] -= 1;
+}
+
 /* `pop` reads the last element through `lat_vec_at` and then drops it: a `Copy`
    element is already spent once it is in the length-independent copy, so the
    block keeps the bytes and only the length moves. */

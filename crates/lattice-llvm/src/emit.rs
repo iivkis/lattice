@@ -905,6 +905,52 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        // `remove(i)` copies the element into a stack slot and then shifts the
+        // tail down, so the value cannot alias the bytes being moved. The slot is
+        // the result for an aggregate (an aggregate LIR value *is* its address)
+        // and is loaded at its own width for a scalar, like `push` does in the
+        // other direction.
+        "remove" => match (arg(0), arg(1)) {
+            (Some((vector, _)), Some((index, _))) => {
+                let element = rets.first().cloned().unwrap_or_else(LirTy::u64);
+                let size = element.size().unwrap_or(8).max(1);
+                let Some(out) = dst.or_else(|| e.fresh_value()) else {
+                    e.fail("no fresh SSA id for a removed vector element");
+                    return;
+                };
+                let Some(slot) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the removed element slot");
+                    return;
+                };
+                let _ = writeln!(e.out, "  %v{slot} = alloca i8, i64 {size}, align 8");
+                let symbol = e.need_intrinsic("lat_vec_remove", "void", &["ptr", "i64", "ptr"]);
+                let _ = writeln!(
+                    e.out,
+                    "  call void @{symbol}(ptr %v{vector}, i64 %v{index}, ptr %v{slot})"
+                );
+                match &element {
+                    LirTy::Struct { .. } | LirTy::Ptr { .. } => {
+                        let _ = writeln!(
+                            e.out,
+                            "  %v{out} = getelementptr inbounds i8, ptr %v{slot}, i64 0"
+                        );
+                    }
+                    scalar => {
+                        let _ = writeln!(
+                            e.out,
+                            "  %v{out} = load {}, ptr %v{slot}, align {size}",
+                            ir_ty(scalar)
+                        );
+                    }
+                }
+                e.types.insert(out, element);
+                return;
+            }
+            _ => {
+                e.fail("`Vec::remove` needs the vector and an index");
+                return;
+            }
+        },
         "len" => match arg(0) {
             Some((vector, _)) => (
                 e.need_intrinsic("lat_vec_len", "i64", &["ptr"]),

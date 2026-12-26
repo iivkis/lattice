@@ -180,6 +180,60 @@ pub fn execute(
                 ))),
             }
         }
+        // Order-preserving removal: the value leaves the table and the tail keeps
+        // its order, which is what the native `memmove` does byte for byte.
+        "remove" => {
+            require(args, 2, operation)?;
+            let index = args[1]
+                .as_int()
+                .ok_or_else(|| Trap::Runtime("`remove` needs an integer index".into()))?;
+            match &args[0] {
+                Value::Ptr(object) => {
+                    let object = *object;
+                    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+                    if index < 0 || index >= len {
+                        return Err(Trap::OutOfBounds {
+                            offset: index as usize,
+                            len: len as usize,
+                        });
+                    }
+                    let removed = {
+                        let elements = host.vector_elements(object);
+                        let removed =
+                            elements
+                                .get(index as usize)
+                                .cloned()
+                                .ok_or(Trap::OutOfBounds {
+                                    offset: index as usize,
+                                    len: elements.len(),
+                                })?;
+                        elements.remove(index as usize);
+                        removed
+                    };
+                    write_u64(host, object, LEN_OFFSET, (len - 1) as u64)?;
+                    Ok(DerivedResult::plain(removed))
+                }
+                Value::Bytes(bytes) => {
+                    let offset = index.max(0) as usize;
+                    if offset >= bytes.len() {
+                        return Err(Trap::OutOfBounds {
+                            offset,
+                            len: bytes.len(),
+                        });
+                    }
+                    let mut shrunk = bytes.clone();
+                    let removed = shrunk.remove(offset);
+                    Ok(DerivedResult::updated(
+                        0,
+                        Value::Bytes(shrunk),
+                        Value::Int(i128::from(removed)),
+                    ))
+                }
+                other => Err(Trap::Unsupported(format!(
+                    "`{other:?}` is not a vector value"
+                ))),
+            }
+        }
         "at_last" => {
             require(args, 1, operation)?;
             match &args[0] {
@@ -480,6 +534,54 @@ mod tests {
         // The block survives a full drain, so a refill reuses it.
         push(&mut h, object, 9);
         assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(9));
+    }
+
+    /// `remove` takes the element at an index and closes the gap, so the order of
+    /// the survivors is the order they were pushed in.
+    #[test]
+    fn remove_preserves_the_order_of_the_survivors() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        for value in 1..=5 {
+            push(&mut h, object, value);
+        }
+        let removed = execute(
+            "__lat_vec_remove",
+            &[Value::Ptr(object), Value::Int(1)],
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(removed.value, Value::Int(2));
+        assert_eq!(len(&mut h, object), 4);
+        assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(1));
+        assert_eq!(at(&mut h, object, 1).unwrap(), Value::Int(3));
+        assert_eq!(at(&mut h, object, 3).unwrap(), Value::Int(5));
+        // The first and the last index are legal; one past the end is not, and a
+        // failed removal must leave the length alone.
+        let first = execute(
+            "__lat_vec_remove",
+            &[Value::Ptr(object), Value::Int(0)],
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(first.value, Value::Int(1));
+        let last = execute(
+            "__lat_vec_remove",
+            &[Value::Ptr(object), Value::Int(2)],
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(last.value, Value::Int(5));
+        assert_eq!(len(&mut h, object), 2);
+        assert!(matches!(
+            execute(
+                "__lat_vec_remove",
+                &[Value::Ptr(object), Value::Int(2)],
+                &mut h
+            ),
+            Err(Trap::OutOfBounds { .. })
+        ));
+        assert_eq!(len(&mut h, object), 2);
     }
 
     /// A copy-valued byte vector answers element reads without an object.

@@ -32,8 +32,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **915 passed, 0 failed, 59 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **143 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 12, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **917 passed, 0 failed, 59 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **144 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -123,13 +123,17 @@ elem_size}`, `Vec::new`, `push(&mut self, v: own T)`, `len`, `is_empty`, `clear`
 `__lat_vec_at` (загрузка с проверкой границы), `__lat_vec_at_last` (последний
 живой элемент) и `__lat_vec_shrink` (укорачивание длины); native считает адрес
 элемента inline (`gep`/`load`), VM берёт значение из `Machine::vectors`. Чтение стоит внутри региона `Some`, поэтому индекс за
-границей не читает блок вовсе. Проверено 25 и 37 добавлений через несколько
-реаллокаций, агрегатные элементы, `clear`+refill, `get` в границах и за
-границей (`None`), `pop` до пустого (`None`, не trap) и `len` после него,
-агрегатный элемент через `get`, `&Vec`/`&mut Vec`-получатель без расхода
-владения (`tests/vec.rs` 12, 9 модульных в `lattice-vm/src/vecbuf.rs`,
+границей не читает блок вовсе. Дальше — `remove(&mut self, i)`, тоже в форме значения: элемент копируется в слот
+вызывающего до сдвига (иначе для агрегата указатель стал бы указывать на
+следующий элемент), затем `memmove` хвоста и `len - 1`; VM снимает значение из
+`Machine::vectors` с тем же порядком. Проверено 25 и 37 добавлений через
+несколько реаллокаций, агрегатные элементы, `clear`+refill, `get` в границах и
+за границей (`None`), `pop` до пустого (`None`, не trap) и `len` после него,
+`remove` первого/среднего/последнего индекса и за границей, агрегатный элемент
+через `get`/`remove`, `&Vec`/`&mut Vec`-получатель без расхода владения
+(`tests/vec.rs` 13, 10 модульных в `lattice-vm/src/vecbuf.rs`,
 `scripts/vecbuf.lat`, строка `vm == llvm (vector)` — 26 из обоих). Осталось:
-`get`/`pop` отдают копию, а не `Option[&T]`/вью, `get_mut`, `remove`, `iter`,
+`get`/`pop`/`remove` отдают копию, а не `Option[&T]`/вью, `get_mut`, `iter`,
 `try_push`, drop glue; затем пункты D-01.3–D-01.7 (HashMap/BTreeMap/sets/VecDeque/
 Box, буферы, итераторы, OS-сервисы, stdx, `#[example]`, `cost`/`eff`).
 
