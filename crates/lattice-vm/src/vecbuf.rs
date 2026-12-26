@@ -91,6 +91,23 @@ pub fn execute(
         }
         "push" => {
             require(args, 2, operation)?;
+            // A `Vec[u8]` produced by a compiler-generated traversal is the
+            // copy-valued `Value::Bytes` (the walker carries bytes in the
+            // value); appending to it stays copy-valued and is reported the
+            // same way an arena vector reports its own update.
+            if let Value::Bytes(bytes) = &args[0] {
+                let mut grown = bytes.clone();
+                match &args[1] {
+                    Value::Int(i) => grown.push((*i & 0xff) as u8),
+                    Value::Bool(b) => grown.push(u8::from(*b)),
+                    other => {
+                        return Err(Trap::Unsupported(format!(
+                            "cannot append `{other:?}` to a byte vector"
+                        )))
+                    }
+                }
+                return Ok(DerivedResult::updated(0, Value::Bytes(grown), Value::Unit));
+            }
             let object = object_of(&args[0], operation)?;
             // The element size is a property of the static type, so the native
             // runtime takes it from the emitter and this one does not need it:
@@ -124,12 +141,26 @@ pub fn execute(
         }
         "len" => {
             require(args, 1, operation)?;
-            let object = object_of(&args[0], operation)?;
-            let len = read_u64(host, object, LEN_OFFSET)?;
+            let len = match &args[0] {
+                Value::Ptr(object) => read_u64(host, *object, LEN_OFFSET)?,
+                Value::Bytes(bytes) => bytes.len() as u64,
+                other => {
+                    return Err(Trap::Unsupported(format!(
+                        "`{other:?}` is not a vector value"
+                    )))
+                }
+            };
             Ok(DerivedResult::plain(Value::Int(i128::from(len))))
         }
         "clear" => {
             require(args, 1, operation)?;
+            if matches!(&args[0], Value::Bytes(_)) {
+                return Ok(DerivedResult::updated(
+                    0,
+                    Value::Bytes(Vec::new()),
+                    Value::Unit,
+                ));
+            }
             let object = object_of(&args[0], operation)?;
             write_u64(host, object, LEN_OFFSET, 0)?;
             host.vector_elements(object).clear();
@@ -137,6 +168,10 @@ pub fn execute(
         }
         "free" => {
             require(args, 1, operation)?;
+            // A copy-valued vector owns nothing: the value is the storage.
+            if matches!(&args[0], Value::Bytes(_)) {
+                return Ok(DerivedResult::plain(Value::Unit));
+            }
             let object = object_of(&args[0], operation)?;
             let data = read_u64(host, object, DATA_OFFSET)? as u32;
             if data != 0 {
@@ -276,6 +311,32 @@ mod tests {
         assert_eq!(len(&mut h, object), 0);
         assert_eq!(read_u64(&h, object, DATA_OFFSET).unwrap(), data);
         assert!(h.vector_elements(object).is_empty());
+    }
+
+    /// A copy-valued byte vector (the shape a compiler-generated traversal
+    /// returns for `own Vec[u8]`) is accepted by every operation: `free` owns
+    /// nothing, `len` counts bytes, and a push stays copy-valued.
+    #[test]
+    fn copy_valued_vectors_agree() {
+        let mut h = host();
+        let len = execute("__lat_vec_len", &[Value::Bytes(vec![1, 10, 20])], &mut h).unwrap();
+        assert_eq!(len.value, Value::Int(3));
+        let pushed = execute(
+            "__lat_vec_push",
+            &[Value::Bytes(vec![1]), Value::Int(258)],
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(
+            pushed.updates,
+            vec![(0, Value::Bytes(vec![1, 2]))],
+            "a byte element keeps its low eight bits"
+        );
+        let cleared = execute("__lat_vec_clear", &[Value::Bytes(vec![1, 2])], &mut h).unwrap();
+        assert_eq!(cleared.updates, vec![(0, Value::Bytes(Vec::new()))]);
+        // A copy-valued vector holds no allocation, so freeing it releases
+        // nothing and must not trap.
+        execute("__lat_vec_free", &[Value::Bytes(vec![1, 2])], &mut h).unwrap();
     }
 
     /// `free` releases the element block and the object; a second free traps.
