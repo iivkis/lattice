@@ -5,8 +5,10 @@
 use lattice_tool::json::Json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
+static SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
 
 const OK: &str = "\
 pub fn add(a: u64, b: u64) -> u64
@@ -26,7 +28,10 @@ pub fn t_add() -> bool
 ";
 
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-cli-{}-{name}", std::process::id()));
+    // Tests run in parallel; each invocation needs an independent source and
+    // output path rather than sharing one file through truncation and rewrite.
+    let id = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("lat-cli-{}-{name}-{id}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).expect("write source");
