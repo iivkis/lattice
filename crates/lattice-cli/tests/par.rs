@@ -409,7 +409,7 @@ pub fn main() -> u64 {
 }
 
 #[test]
-fn exported_multi_value_returns_are_rejected_instead_of_emitting_bad_abi() {
+fn exported_multi_value_returns_use_caller_owned_c_storage() {
     let path = scratch(
         "export-multi-return",
         r#"
@@ -421,31 +421,34 @@ pub fn main() -> u64 { 42 }
 "#,
     );
     let checked = check(&path);
-    assert_eq!(checked.status.code(), Some(1), "{}", both(&checked));
-    assert!(
-        both(&checked).contains("E5001/RAW_ESCAPE")
-            && both(&checked).contains("MULTI_VALUE_EXPORT")
-            && both(&checked).contains("multi-value export"),
-        "{}",
-        both(&checked)
-    );
+    assert_eq!(checked.status.code(), Some(0), "{}", both(&checked));
 
-    // Checking and building share the pipeline: a backend must never be asked
-    // to invent a multi-value C ABI after the source boundary has been rejected.
+    let header = path.with_extension("h");
     let output = lat(&[
         "build",
         path.to_str().unwrap(),
         "--target",
         "llvm-ir",
+        "--emit-header",
+        header.to_str().unwrap(),
         "-o",
         path.with_extension("ll").to_str().unwrap(),
     ]);
-    assert_eq!(output.status.code(), Some(1), "{}", both(&output));
+    assert_eq!(output.status.code(), Some(0), "{}", both(&output));
+    let ir = std::fs::read_to_string(path.with_extension("ll")).unwrap();
     assert!(
-        both(&output).contains("E5001/RAW_ESCAPE") && both(&output).contains("MULTI_VALUE_EXPORT"),
-        "{}",
-        both(&output)
+        ir.contains("define void @pair(i64 %v0, i64 %v1, ptr %lat.ret)"),
+        "{ir}"
     );
+    assert!(ir.contains("store i64 %v3, ptr %lat.ret.slot1_0"), "{ir}");
+    assert!(ir.contains("store i64 %v4, ptr %lat.ret.slot1_1"), "{ir}");
+    let header = std::fs::read_to_string(header).unwrap();
+    assert!(header.contains("typedef struct pair_result"), "{header}");
+    assert!(
+        header.contains("void pair(uint64_t a0, uint64_t a1, pair_result *out);"),
+        "{header}"
+    );
+    assert!(!header.contains("rejected export"), "{header}");
 }
 
 #[test]
@@ -858,4 +861,61 @@ fn main() -> u8 {
     assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "202");
     let native = native(&path);
     assert_eq!(native.status.code(), Some(202), "{}", both(&native));
+}
+
+#[test]
+fn exported_c_struct_result_is_copied_by_value() {
+    let path = scratch(
+        "export-mixed-result",
+        r#"
+#[repr("C")]
+pub struct P { x: u64, y: u64 }
+#[export("mixed")]
+fn mixed(x: u64) -> (P, u64) {
+  (P { x: x, y: x + 1 }, x + 2)
+}
+pub fn main() -> u64 { 42 }
+"#,
+    );
+    let header = path.with_extension("h");
+    let archive = path.with_extension("a");
+    let built = lat(&[
+        "build",
+        path.to_str().unwrap(),
+        "--target",
+        "c-lib",
+        "--emit-header",
+        header.to_str().unwrap(),
+        "-o",
+        archive.to_str().unwrap(),
+    ]);
+    assert_eq!(built.status.code(), Some(0), "{}", both(&built));
+    let header_text = std::fs::read_to_string(&header).unwrap();
+    assert!(header_text.contains("P ret0;"), "{header_text}");
+    assert!(
+        header_text.contains("void mixed(uint64_t a0, mixed_result *out);"),
+        "{header_text}"
+    );
+
+    let caller = path.with_extension("c");
+    let binary = path.with_extension("caller");
+    std::fs::write(
+        &caller,
+        format!(
+            "#include \"{}\"\n#include <stdio.h>\nint main(void) {{ mixed_result r = {{0}}; mixed(20, &r); printf(\"%llu %llu %llu\\n\", (unsigned long long)r.ret0.x, (unsigned long long)r.ret0.y, (unsigned long long)r.ret1); return r.ret0.x == 20 && r.ret0.y == 21 && r.ret1 == 22 ? 0 : 1; }}\n",
+            header.display()
+        ),
+    )
+    .unwrap();
+    let compiled = Command::new("clang")
+        .arg(&caller)
+        .arg(&archive)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .expect("compile C export caller");
+    assert_eq!(compiled.status.code(), Some(0), "{compiled:?}");
+    let executed = Command::new(&binary).output().expect("run C export caller");
+    assert_eq!(executed.status.code(), Some(0), "{executed:?}");
+    assert_eq!(String::from_utf8_lossy(&executed.stdout).trim(), "20 21 22");
 }

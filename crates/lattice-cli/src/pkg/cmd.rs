@@ -182,6 +182,57 @@ pub fn set_dependencies(text: &str, deps: &[(String, String, Option<String>)]) -
     out
 }
 
+/// Replace the `[replace]` section with `entries`, keeping unrelated text and
+/// comments. Only the normative inline-table spelling is written, so the
+/// manifest deterministically round-trips through `Manifest::parse`.
+pub fn set_replace(text: &str, entries: &[(String, String)]) -> String {
+    let mut lines = Vec::new();
+    let mut in_replace = false;
+    let mut seen = false;
+    let rendered: Vec<String> = entries
+        .iter()
+        .map(|(module, target)| {
+            let value = if target.starts_with('.') || target.starts_with('/') {
+                format!("{{ path = \"{target}\" }}")
+            } else if let Some((replacement, version)) = target.split_once('@') {
+                format!("{{ module = \"{replacement}\", version = \"{version}\" }}")
+            } else {
+                format!("{{ path = \"{target}\" }}")
+            };
+            format!("\"{module}\" = {value}")
+        })
+        .collect();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_replace = trimmed == "[replace]";
+            lines.push(line.to_string());
+            if in_replace {
+                seen = true;
+                lines.extend(rendered.iter().cloned());
+            }
+            continue;
+        }
+        if in_replace {
+            if trimmed.starts_with('#') {
+                lines.push(line.to_string());
+            }
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    if !seen {
+        if !lines.last().map(|l| l.trim().is_empty()).unwrap_or(true) {
+            lines.push(String::new());
+        }
+        lines.push("[replace]".to_string());
+        lines.extend(rendered);
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 /// `path` is covered by requirement `req` (`req` or `req/...`).
 fn covers(req: &str, path: &str) -> bool {
     path == req || path.starts_with(&format!("{req}/"))
@@ -489,11 +540,9 @@ pub fn run_mod(args: &Args) -> Result<i32, String> {
         "why" => why(args, &rest),
         "vendor" => vendor(args, &ctx),
         "clean" => clean(args),
-        "replace" | "dropreplace" | "release-check" => {
-            return Err(format!(
-                "lat mod {sub}: not implemented in this build (SPEC v3.0.6 §1.3.10 pending); exit 3"
-            ))
-        }
+        "replace" => replace(args, &ctx, &rest),
+        "dropreplace" => dropreplace(args, &ctx, &rest),
+        "release-check" => release_check(args, &rest),
         other => {
             return Err(usage_error(&format!(
                 "unknown `lat mod` subcommand `{other}`"
@@ -504,6 +553,210 @@ pub fn run_mod(args: &Args) -> Result<i32, String> {
         Ok(code) => Ok(code),
         Err(e) => Ok(report(args, &sub, &e)),
     }
+}
+
+fn replacement_operand(rest: &[String]) -> PkgResult<(String, String)> {
+    let expression = rest.join(" ");
+    let Some((module, target)) = expression.split_once('=') else {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "USAGE",
+            "`lat mod replace` needs `<module> = <path|module@version>`",
+        ));
+    };
+    let module = module.trim();
+    let target = target.trim();
+    if module.is_empty() || target.is_empty() || target.contains('=') {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "USAGE",
+            "`lat mod replace` needs exactly one module and one replacement target",
+        ));
+    }
+    if matches!(module, "core" | "std" | "stdx") {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "REPLACE_SYSLIB",
+            format!("replacing bundled module `{module}` is forbidden"),
+        ));
+    }
+    resolve::validate_replacement(module, target)?;
+    Ok((module.to_string(), target.to_string()))
+}
+
+fn replace(args: &Args, ctx: &Ctx, rest: &[String]) -> PkgResult<i32> {
+    let (module, target) = replacement_operand(rest)?;
+    let mut p = locate()?;
+    let _lock = ProjectLock::take(&p.dir)?;
+    let mut replacements = p.manifest.replace.clone();
+    if let Some((_, old)) = replacements
+        .iter_mut()
+        .find(|(name, _)| name == &module)
+    {
+        *old = target.clone();
+    } else {
+        replacements.push((module.clone(), target.clone()));
+    }
+    replacements.sort_by(|a, b| a.0.cmp(&b.0));
+    p.manifest.replace = replacements.clone();
+    p.text = set_replace(&p.text, &replacements);
+    let deps = deps_map(&p.manifest);
+    let (_graph, lock) = commit_selection(ctx, &p, &deps)?;
+    let rows = module_rows(&lock, None);
+    emit(
+        args,
+        "replace",
+        &[format!("replaced {module} = {target}")],
+        vec![("modules", modules_json(&rows))],
+    );
+    Ok(OK)
+}
+
+fn dropreplace(args: &Args, ctx: &Ctx, rest: &[String]) -> PkgResult<i32> {
+    if rest.len() != 1 {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "USAGE",
+            "`lat mod dropreplace` needs exactly one module",
+        ));
+    }
+    let module = rest[0].clone();
+    if matches!(module.as_str(), "core" | "std" | "stdx") {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "REPLACE_SYSLIB",
+            format!("replacing bundled module `{module}` is forbidden"),
+        ));
+    }
+    if !valid_module_path(&module) {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "MODULE_NOT_FOUND",
+            format!("`{module}` is not a valid module path"),
+        ));
+    }
+    let mut p = locate()?;
+    let _lock = ProjectLock::take(&p.dir)?;
+    let mut replacements = p.manifest.replace.clone();
+    let before = replacements.len();
+    replacements.retain(|(name, _)| name != &module);
+    if replacements.len() == before {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "REPLACE_NOT_FOUND",
+            format!("`{module}` has no root replacement"),
+        ));
+    }
+    p.manifest.replace = replacements.clone();
+    p.text = set_replace(&p.text, &replacements);
+    let deps = deps_map(&p.manifest);
+    let (_graph, lock) = commit_selection(ctx, &p, &deps)?;
+    let rows = module_rows(&lock, None);
+    emit(
+        args,
+        "dropreplace",
+        &[format!("dropped replacement for {module}")],
+        vec![("modules", modules_json(&rows))],
+    );
+    Ok(OK)
+}
+
+fn release_check(args: &Args, _rest: &[String]) -> PkgResult<i32> {
+    let p = locate()?;
+    let manifest = &p.manifest;
+    if !valid_module_path(&manifest.module) {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "MODULE_NOT_FOUND",
+            format!("`{}` is not a valid module path", manifest.module),
+        ));
+    }
+    if manifest.edition != "3.0.6" {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "EDITION",
+            format!("edition `{}` is not supported for release", manifest.edition),
+        ));
+    }
+    if let Some((module, _, _)) = manifest
+        .dependencies
+        .iter()
+        .find(|(_, _, local)| local.is_some())
+    {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "PATH_DEPENDENCY",
+            format!("path dependency `{module}` must be replaced by a published requirement"),
+        ));
+    }
+    if let Some((module, target)) = manifest
+        .replace
+        .iter()
+        .find(|(_, target)| target.starts_with('.') || target.starts_with('/'))
+    {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "PATH_REPLACE",
+            format!("path replacement for `{module}` ({target}) must be removed before release"),
+        ));
+    }
+    if manifest.kind == lattice_ast::manifest::PackageKind::Lib && !manifest.replace.is_empty() {
+        return Err(PkgError::new(
+            ErrorCode::Package,
+            "LIB_REPLACE",
+            "a library containing [replace] is not publishable",
+        ));
+    }
+    if manifest.kind == lattice_ast::manifest::PackageKind::Bin {
+        let entry = p.dir.join(&manifest.entry);
+        if !entry.is_file() {
+            return Err(PkgError::new(
+                ErrorCode::Package,
+                "ENTRY_MISSING",
+                format!("binary entry `{}` does not exist", entry.display()),
+            ));
+        }
+    }
+    if let Some(version) = args.value("version") {
+        if version != manifest.version {
+            return Err(PkgError::new(
+                ErrorCode::Package,
+                "VERSION_MISMATCH",
+                format!(
+                    "--version {version} does not equal [package].version {}",
+                    manifest.version
+                ),
+            ));
+        }
+    }
+    // A git worktree must be clean, but release-check also works in a plain
+    // directory (where there is no tag/push operation to perform yet).
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&p.dir)
+        .args(["status", "--porcelain"])
+        .output();
+    if let Ok(status) = status {
+        if status.status.success() && !status.stdout.is_empty() {
+            return Err(PkgError::new(
+                ErrorCode::Package,
+                "WORKTREE_DIRTY",
+                "the module tree has uncommitted changes; commit them before release-check",
+            ));
+        }
+    }
+    let tag = if manifest.version.starts_with('v') {
+        manifest.version.clone()
+    } else {
+        format!("v{}", manifest.version)
+    };
+    let lines = vec![
+        format!("release-check passed for {} {}", manifest.module, manifest.version),
+        format!("git tag {tag}"),
+        format!("git push origin {tag}"),
+    ];
+    emit(args, "release-check", &lines, vec![]);
+    Ok(OK)
 }
 
 /// `lat init` reached through `lat mod init`: same arguments, same flags.

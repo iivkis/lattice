@@ -4,7 +4,112 @@
 > журнал, а не текущий статус реализации. Актуальные числа и открытые границы —
 > в [`STATUS.md`](STATUS.md); расхождения со спекой — в
 > [`DEVIATIONS.md`](DEVIATIONS.md). Предисправительные findings сохранены в
-> [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md).
+> [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md). Текущая ветка —
+> `arena/5f420625-lattice`. Упоминания удалённого `corpus/spec/` и теста
+> `corpus14` ниже относятся только к историческим снимкам, а не к текущему
+> no-legacy корпусу. Старые зелёные таблицы этапов 22/23 — исторические снимки;
+> текущее поведение unresolved enum и актуальные measurements описаны в
+> [`STATUS.md`](STATUS.md) и D-63.
+
+## Этап 23 — host export/native result ABI (2026-12-26)
+
+**Scope:** §7.1 multi-value C exports and native `main -> Result`, with the
+caller-owned aggregate representation shared by LIR and LLVM. The specification
+now names the generated `<symbol>_result` C layout and trailing result pointer;
+the user confirmed `void f(..., f_result *out)` and the typed native `Result`
+status mapping. This does not claim cross-target conformance or close the
+historical §14 corpus.
+
+Найдено и исправлено:
+
+1. Internal single-aggregate returns no longer return a pointer to a
+   callee-local `alloca`; callers own storage and memory-backed fields are
+   copied. Multi-value exports use `void <symbol>(..., <symbol>_result *out)`
+   with `retN` fields in return order. C structs are copied by value and array
+   fields use C array declarators; unsupported erased/16-bit-float result fields
+   fail closed.
+2. Native `main` accepts one `Result[T,E]`. `Ok` returns status `0`; integer and
+   boolean `Err` payloads use the documented C `i32` conversion, and other error
+   payloads use status `1`. The shim reads caller-owned result storage.
+3. Regression coverage: `par.rs` 20 tests (including a real C caller), variants
+   13 tests (including native `Result` and aggregate returns), and an LIR array
+   header test. Manual shared-library array probe returned `abc 7`.
+
+Исторические измерения на рабочем дереве `arena/5f420625-lattice` (не текущий
+снимок; актуальные результаты — в `STATUS.md`):
+
+| Проверка | Исторический результат |
+|---|---|
+| `cargo fmt --all -- --check` | чисто в том снимке |
+| `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок в том снимке |
+| `cargo test --workspace --offline --all-targets --no-fail-fast` | **808 passed, 0 failed, 54 harness** |
+| `lat audit-repo` | **10 checks, 0 failed** |
+| `lat test --suite all` | **33/33 dispatcher suites passed** |
+| `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, host LLVM compared |
+| `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, host LLVM compared |
+| `scripts/native-check.sh` | **ok**; `llvm-as` absent (optional) |
+| `git diff --check` | чисто |
+
+В историческом снимке `corpus/spec/14.6_window_energy.lat` имел `check = 0`,
+но native build был красным из-за generic/slice lowering и invalid phi IR. Сам
+fixture и его матрица удалены по no-legacy; текущие нормативные примеры извлекаются
+из спецификации тестом `normative_examples`. Этот pass фиксирует host ABI evidence
+только, не full §16 Required evidence, cross-target/bf16 conformance или закрытие
+D-62 и остальных open items.
+
+---
+
+## Этап 22 — generic enum payload и §11.1 erasure (2026-12-26)
+
+**Scope:** nested type arguments, const-generic expressions, known-enum erasure
+and the native behavior of enum payload patterns. Нормативный текст спецификации
+не менялся; `VariantGet` в §11.1 L4 сопоставлен с существующим Core `Project` +
+`LitVal::Sym` и typed LIR `Field`, а не с новым параллельным opcode.
+
+Найдено и исправлено:
+
+1. Payload projection раньше терял variant и generic arguments, а erasure
+   могла подставлять opaque fallback layout. Теперь `LayoutEnv` содержит
+   variants/generics, substitution рекурсивна для type/const arguments, а known
+   enum с unresolved layout отклоняется `E5006/LIR_INVALID`, если projection
+   достигает erasure, вместо частичного кода. `lat check` остаётся surface-only;
+   `run` и LLVM-IR build проверяют LIR инвариант для исполняемых instances.
+2. `?` через `From` терял аргументы `Result[T, E]` у `Err`; теперь полный тип
+   сохраняется, и `from_try` снова проходит.
+3. Native probe `named_scalars` выявил отдельный дефект short-circuit `&&`/`||`:
+   join parameter не получал incoming value с short-circuit edge. Обе ветви
+   передают typed bool в join; invalid phi больше не генерируется. VM и native
+   дают 1 для `named_scalars` и 5 для truth-table probe.
+4. Fixed-buffer construction/length regression сохранена: allocation capacity
+   и runtime `u64` length header agree в VM/LLVM; unresolved capacity по-прежнему
+   отклоняется `E5006/BUFFER_CAPACITY`.
+
+Исторические измерения на рабочем дереве `arena/5f420625-lattice` (не текущий
+снимок; актуальные результаты — в `STATUS.md`):
+
+| Проверка | Исторический результат |
+|---|---|
+| `cargo fmt --all -- --check` | чисто в том снимке |
+| `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок в том снимке |
+| `cargo test --workspace --offline --all-targets --no-fail-fast` | **805 passed, 0 failed, 54 harness** |
+| `crates/lattice-cli/tests/variants.rs` | **12 passed** |
+| `lat test --suite all --json` | **33/33 dispatcher suites passed** |
+| `lat conformance --op-matrix all --fp-mode strict --json` | **13266/13266**, native_checked=13266 |
+| `lat conformance --op-matrix all --fp-mode fast --json` | **13728/13728**, native_checked=13728 |
+| `lat audit-repo --root . --json` | **passed=true, 10/10 checks** |
+| `scripts/native-check.sh` | IR, clang, native executable, entry ABI, archive и VM==LLVM: **ok** |
+
+Generic probes дают VM/native `16`, `2`, `3`, `16` для payload, const-only,
+const-expression и nested случаев. В историческом снимке unresolved probe
+возвращал 0, потому что executable monomorphisation omits uninstantiated
+template. Последующее исправление добавляет validation-only core для unresolved
+enum constructor/projection: текущие `run` и LLVM-IR build возвращают 1 с
+`E5006/LIR_INVALID`, а closed instances продолжают работать. Это focused
+evidence для closed instantiations и fail-closed enum erasure, а не заявка на
+полное §16 Required evidence, общую monomorphisation или cross-target
+conformance; границы записаны в `DEVIATIONS.md` D-63.
+
+---
 
 ## Этап 1 — фундамент (`lattice-ast`, `lattice-parser`)
 
@@ -1176,8 +1281,8 @@ lat build <все перечисленные> --target llvm             # clang 
   `copy_struct_bound`, `divergent_free`, `arr_len_axiom`, `slice_bounds_goal`,
   `mid_bounds`, `unknown_callee_type`, `cap_in_stream_state`,
   `effect_without_cap`.
-- **Таблица причин** (`corpus/CASES.md`) и тест `corpus14`, который её
-  фиксирует: вердикт по каждой программе и каждому воспроизведению сравнивается
+- **Таблица причин** (`corpus/CASES.md`) и исторический тест `corpus14`, который её
+  фиксировал в том снимке: вердикт по каждой программе и каждому воспроизведению сравнивался
   с таблицей, а нечитаемая причина (воспроизведение вне таблицы) — падение.
 - **Эрраты** с предложенной правкой спеки. Гипотеза «в §14.9 нет `&Cap`»
   подтверждена: добавление способности в параметры снимает `E3005`, а в
@@ -1301,11 +1406,12 @@ payload `Option` и `Either`, перезапись `Copy`-биндинга; не
 `ret i64` в IR. Это тот случай, когда «программа отработала без ошибок» было
 ложью, которую поймал тест на отказ.
 
-### Измерения этапа
+### Исторические измерения этапа
 
 - 478 тестов, 0 падений (`cargo test --workspace`);
 - `lat audit-repo --root .` — 9 проверок, 0 падений;
-- `lat check corpus/spec/14.4_atomic_transfer.lat` — чисто; корпус 3/10 по `check` (build — 0/10, см. этап 21);
+- в том снимке `lat check corpus/spec/14.4_atomic_transfer.lat` был чист; корпус
+  3/10 по `check` (build — 0/10, см. этап 21). Fixture удалён по no-legacy;
 - `scripts/native-check.sh` — зелёный (IR, clang, VM ≡ LLVM на срезе).
 
 ## Этап 18 — инвентарь §15.2: контракт построчно, а не «команда есть»

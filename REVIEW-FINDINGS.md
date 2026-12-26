@@ -1,6 +1,6 @@
 # Lattice: confirmed defects and validation boundaries (2026-12-25 UTC)
 
-Historical read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. Probe artifacts were under `/tmp`. This report is retained as pre-fix evidence, not as the current status. The current branch is `arena/be64848f-lattice`; see `STATUS.md` for freshly measured results. These were targeted negative findings, not a full-suite result.
+Historical read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. Probe artifacts were under `/tmp`. This report is retained as pre-fix evidence, not as the current status. The current branch is `arena/5f420625-lattice`; see `STATUS.md` for freshly measured results. These were targeted negative findings, not a full-suite result. References to the removed `corpus/spec/` fixtures are historical; the current no-legacy regression corpus is `corpus/min/`, with current §14 blocks extracted from the specification (including the policy-root convention) by `normative_examples.rs`.
 
 ## Resolution pass (historical snapshot, 2026-12-25 UTC)
 
@@ -45,11 +45,15 @@ snapshot, the full workspace run is **781 passed / 0 failed / 53 harness**; see
 
 - The original `lat view scripts/smoke.lat --core` probe printed human signatures instead of Core. This is fixed: current `--core` prints the lowered Core view, and `--skel`/`--lir` remain distinct. The original finding is retained only as evidence of the pre-fix behaviour.
 - Empty zero-argument replay probes validate only the event stream. Current `replay` also supports typed `--arg` values shared with `run`; parameterized entries are not silently filled with unit values.
-- `lat mod replace|dropreplace|release-check` remain unavailable (exit 3). Local path requirements and root `[replace]` are now partially implemented; the original blanket rejection is historical. See `docs/cli-inventory.md` and `DEVIATIONS.md` D-39.
+- In the historical snapshot, `lat mod replace|dropreplace|release-check` were
+  unavailable (exit 3). The current implementation has dedicated command tests;
+  local path requirements and root `[replace]` remain partial. See
+  `docs/cli-inventory.md` and `DEVIATIONS.md` D-39.
 - Historical pre-fix note: quantified/implication lowering reached `Bool(true)`.
-  The current legacy 14.2 fixture instead rejects its quantified contracts with
-  `E2002/UNPROVABLE` (D-60); the old `Bool(true)` observation is not the current
-  verdict. `format!`/`print!` validation exists but expansion is not implemented;
+  The historical 14.2 fixture instead rejected its quantified contracts with
+  `E2002/UNPROVABLE` (D-60); that observation is not the current verdict. The
+  current normative §14.2 block is checked directly by `normative_examples.rs`.
+  `format!`/`print!` validation exists but expansion is not implemented;
   derives are limited. See `DEVIATIONS.md` D-34/D-35/D-60 and
   `crates/lattice-expand/src/{lower.rs,derive.rs}`; derive generators explicitly
   reject unimplemented names at `crates/lattice-expand/src/derive.rs:9-13,184-195`.
@@ -69,7 +73,9 @@ snapshot, the full workspace run is **781 passed / 0 failed / 53 harness**; see
   unchecked, exit 3 (`/tmp/lat-fast-restored.json`). Neither is current
   fast-mode validation.
 - The pre-fix CLI inventory was **3 present / 13 partial / 0 absent** commands and
-  **30 implemented / 1 stub / 3 inert flags** among 34 pairs. The current measured
-  partition is **31 present / 0 stub / 3 inert** among the same 34 pairs; source
+  **30 implemented / 1 stub / 3 inert flags** among 34 pairs. The snapshot
+  partition was **31 present / 0 stub / 3 inert** among the same 34 pairs; source
   mode selects semantic test assignments and the source-less dispatcher exists.
-  See `STATUS.md` for the current LSP and other command status.
+  Under the current no-legacy policy those three unimplemented flags are usage
+  errors, not inert acceptance. See `STATUS.md` for the current LSP and other
+  command status.

@@ -163,6 +163,42 @@ fn an_old_trace_is_compared_instead_of_returning_early() {
 }
 
 #[test]
+fn run_trace_records_a_schedule_and_replays_byte_for_byte() {
+    let lat = write(
+        &dir("record-schedule"),
+        "p.lat",
+        "pub fn main() -> u64 {\n  let (a, b) = par { let a = 20; || let b = 22; };\n  a + b\n}\n",
+    );
+    let trace = dir("record-schedule").join("program.latr");
+    let recorded = Command::new(BIN)
+        .arg("run")
+        .arg(&lat)
+        .arg("--trace")
+        .arg(&trace)
+        .output()
+        .unwrap();
+    assert_eq!(recorded.status.code(), Some(0), "{}", both(&recorded));
+    assert_eq!(String::from_utf8_lossy(&recorded.stdout).trim(), "42");
+    let bytes = std::fs::read(&trace).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.starts_with("LATR\t3\t0\t1\n"), "{text}");
+    assert!(text.contains("\tschedule\t"), "{text}");
+
+    let replayed = replay(&lat, Some(&trace));
+    assert_eq!(replayed.status.code(), Some(0), "{}", both(&replayed));
+    assert!(String::from_utf8_lossy(&replayed.stdout).contains("replay identical over 1 records"));
+
+    let changed = write(
+        &dir("record-schedule"),
+        "changed.latr",
+        &text.replacen("\tschedule\t", "\tschedule\t00", 1),
+    );
+    let diverged = replay(&lat, Some(&changed));
+    assert_eq!(diverged.status.code(), Some(1), "{}", both(&diverged));
+    assert!(both(&diverged).contains("REPLAY"), "{}", both(&diverged));
+}
+
+#[test]
 fn a_missing_trace_is_a_usage_error() {
     let o = replay(&program("usage"), None);
     assert_eq!(o.status.code(), Some(2));

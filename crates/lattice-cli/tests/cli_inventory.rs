@@ -82,8 +82,8 @@ const COMMANDS: &[(&str, Cmd)] = &[
 
 /// The 34 measured command+flag pairs (not the full current CLI whitelist).
 /// `--target lbc` is a missing *value* of a present flag, not a 35th flag;
-/// `doc -o` is present but optional. The three `Absent` entries are accepted
-/// by the parser but have no implementation; `--surface` is the default mode.
+/// `doc -o` is present but optional. The three `Absent` entries are rejected as
+/// usage errors rather than retained as inert options; `--surface` is the default mode.
 const FLAGS: &[(&str, &str, Flag)] = &[
     ("init", "--lib", Flag::Present),
     ("init", "--bin", Flag::Present),
@@ -182,8 +182,7 @@ fn lsp_is_available() {
 }
 
 /// Flags outside the command whitelist are rejected with exit 2 even when the
-/// command exists. The three listed but unimplemented flags are a separate
-/// category: the parser accepts them, but the command does not read them.
+/// command exists.
 #[test]
 fn flags_outside_the_command_whitelist_are_usage_errors() {
     let p = file("flags.lat", PROGRAM);
@@ -202,12 +201,11 @@ fn flags_outside_the_command_whitelist_are_usage_errors() {
     }
 }
 
-/// Three flags still have no normative implementation. Keep their historical
-/// accepted-but-inert behavior pinned rather than silently calling them done;
-/// the other flags are tested by their observable effects below.
+/// Unimplemented flags are usage errors, not inert options. The other flags are
+/// tested by their observable effects below.
 #[test]
-fn unimplemented_flags_are_accepted_without_effect() {
-    let p = file("accepted-flags.lat", PROGRAM);
+fn unimplemented_flags_are_usage_errors() {
+    let p = file("rejected-flags.lat", PROGRAM);
     let p = p.to_str().unwrap();
     let dir = std::env::temp_dir().join(format!("lat-inventory-flags-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -249,7 +247,7 @@ fn unimplemented_flags_are_accepted_without_effect() {
         ],
     ] {
         let o = lat(&args);
-        assert_eq!(o.status.code(), Some(0), "{args:?}: {o:?}");
+        assert_eq!(o.status.code(), Some(2), "{args:?}: {o:?}");
     }
 }
 

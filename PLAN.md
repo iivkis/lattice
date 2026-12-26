@@ -32,9 +32,10 @@ D-33 и далее (снимок 2026-12-25 на коммите `3438000`). Кр
 `Neg` завершён (D-58), но остальные operational obligations ещё не аудированы.
 Следующие шаги по приоритету: оставшиеся подкоманды `lat mod` (§1.3), TCB для
 `verify-bundle`, запись и остальные события `replay`, quantified/implication
-contracts (D-60) и native entry result ABI (D-59), явная сверка legacy corpus
-fixtures с текущим normative §14 (D-61/D-62), cross-target/source-level
-conformance, полноценный `lsp`, затем сверка языковых разделов §3–§14.
+contracts (D-60) и native entry result ABI (D-59), residual angle-bracket FFI
+forms (D-62), cross-target/source-level conformance, полноценный `lsp`, затем
+сверка языковых разделов §3–§14. Старые compatibility fixtures не восстанавливаются:
+правило no-legacy из `AGENTS.md` обязательно.
 
 ## Принципы
 

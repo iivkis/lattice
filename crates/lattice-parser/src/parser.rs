@@ -1455,7 +1455,16 @@ impl Parser {
                 start.join(self.cur().span),
             );
         }
-        let lhs = self.parse_contract_operand();
+        self.parse_impl_contract()
+    }
+
+    /// Contract implication is below the ordinary boolean connectives.  The
+    /// operand parser delegates unparenthesised expressions to `parse_expr`;
+    /// these layers are needed when a parenthesised `ContractExpr` is followed
+    /// by `&&` or `||`, as in the two-sided §14.2 postcondition.
+    fn parse_impl_contract(&mut self) -> Expr {
+        let start = self.cur().span;
+        let lhs = self.parse_contract_or();
         if self.at(Punct::Arrow) || self.at(Punct::LArrow) {
             self.bump();
             let iff = matches!(self.toks[self.pos - 1].kind, TokenKind::P(Punct::LArrow));
@@ -1465,6 +1474,42 @@ impl Parser {
                     lhs: Box::new(lhs),
                     rhs: Box::new(rhs),
                     iff,
+                },
+                start.join(self.cur().span),
+            );
+        }
+        lhs
+    }
+
+    fn parse_contract_or(&mut self) -> Expr {
+        let mut lhs = self.parse_contract_and();
+        while self.at(Punct::OrOr) || self.at_soft("or") {
+            let start = lhs.span;
+            self.bump();
+            let rhs = self.parse_contract_and();
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::Or,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
+                },
+                start.join(self.cur().span),
+            );
+        }
+        lhs
+    }
+
+    fn parse_contract_and(&mut self) -> Expr {
+        let mut lhs = self.parse_contract_operand();
+        while self.at(Punct::AndAnd) || self.at_soft("and") {
+            let start = lhs.span;
+            self.bump();
+            let rhs = self.parse_contract_operand();
+            lhs = Expr::new(
+                ExprKind::Binary {
+                    op: BinOp::And,
+                    lhs: Box::new(lhs),
+                    rhs: Box::new(rhs),
                 },
                 start.join(self.cur().span),
             );

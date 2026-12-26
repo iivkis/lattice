@@ -168,6 +168,71 @@ fn the_library_has_no_warnings_from_the_verifier() {
 }
 
 #[test]
+fn fixed_buffers_initialize_and_read_their_runtime_length_header() {
+    let dir = std::env::temp_dir().join(format!("lat-buffers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("new_len.lat");
+    let ir = dir.join("new_len.ll");
+    std::fs::write(
+        &source,
+        r#"pub fn main() -> u64 {
+  let s: own StringBuf[16] = StringBuf::new();
+  let b: own ByteBuf[4] = ByteBuf::new();
+  let n = s.len() + b.len();
+  s.free();
+  b.free();
+  n
+}
+"#,
+    )
+    .unwrap();
+    let run = lat(&["run", "--entry", "main", source.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", stdout(&run));
+    assert_eq!(stdout(&run).trim(), "0");
+
+    let build = lat(&[
+        "build",
+        source.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        ir.to_str().unwrap(),
+    ]);
+    assert_eq!(build.status.code(), Some(0), "{}", stdout(&build));
+    let ir = std::fs::read_to_string(ir).unwrap();
+    assert!(ir.contains("call ptr @lat_alloc(i64 24)"), "{ir}");
+    assert!(ir.contains("call ptr @lat_alloc(i64 12)"), "{ir}");
+    assert!(ir.contains("store i64"), "{ir}");
+    assert!(ir.contains("load i64"), "{ir}");
+    assert!(!ir.contains("lat_StringBuf__new"), "{ir}");
+    assert!(!ir.contains("lat_ByteBuf__new"), "{ir}");
+}
+
+#[test]
+fn buffer_construction_rejects_an_unresolved_capacity() {
+    let dir = std::env::temp_dir().join(format!("lat-buffers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("symbolic_capacity.lat");
+    std::fs::write(
+        &source,
+        r#"pub fn make[const cap: Nat]() -> own StringBuf[cap] {
+  StringBuf::new()
+}
+pub fn main() -> u64 { 0 }
+"#,
+    )
+    .unwrap();
+    let check = lat(&["check", source.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(1));
+    let diagnostic = format!(
+        "{}{}",
+        stdout(&check),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    assert!(diagnostic.contains("E5006/BUFFER_CAPACITY"), "{diagnostic}");
+}
+
+#[test]
 fn a_zero_divisor_is_rejected_and_a_literal_one_is_free() {
     let dir = std::env::temp_dir().join(format!("lat-stdlib-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

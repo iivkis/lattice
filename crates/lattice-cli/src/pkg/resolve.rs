@@ -46,7 +46,7 @@ fn package_error(message: impl Into<String>) -> PkgError {
     PkgError::new(ErrorCode::Package, "PACKAGE", message)
 }
 
-fn validate_replacement(path: &str, target: &str) -> PkgResult<()> {
+pub fn validate_replacement(path: &str, target: &str) -> PkgResult<()> {
     if !lattice_ast::manifest::valid_module_path(path) {
         return Err(package_error(format!(
             "invalid replacement module path `{path}`"

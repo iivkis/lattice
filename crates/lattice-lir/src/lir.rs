@@ -126,6 +126,33 @@ impl LirTy {
     }
 }
 
+/// Layout of caller-owned storage for a multi-value result.
+///
+/// The fields are laid out in return order using their erased C layouts.  The
+/// same helper is used by the internal call ABI, exported C prototypes and the
+/// LLVM emitter so all three agree on offsets and padding.
+pub fn multi_return_layout(rets: &[LirTy]) -> Option<(u32, Vec<(u32, LirTy)>)> {
+    let mut offset = 0u32;
+    let mut max_align = 1u32;
+    let mut slots = Vec::with_capacity(rets.len());
+    for ty in rets {
+        let align = ty.align()?;
+        let size = ty.size()?;
+        offset = offset
+            .checked_add(align - 1)?
+            .checked_div(align)?
+            .checked_mul(align)?;
+        slots.push((offset, ty.clone()));
+        offset = offset.checked_add(size)?;
+        max_align = max_align.max(align);
+    }
+    let size = offset
+        .checked_add(max_align - 1)?
+        .checked_div(max_align)?
+        .checked_mul(max_align)?;
+    Some((size.max(1), slots))
+}
+
 /// One initialized field of an aggregate constructor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LirField {

@@ -68,6 +68,9 @@ pub struct EraseReport {
     pub promoted_arrays: usize,
     pub poll_functions: usize,
     pub runtime_primitives: usize,
+    /// Known enum layouts that could not be resolved. These are errors, not
+    /// permission to emit a partial function or an opaque fallback layout.
+    pub layout_errors: Vec<String>,
 }
 
 /// Is this type gone after erasure? (§11.1)
@@ -185,6 +188,7 @@ fn ty_name(name: &str) -> LirTy {
         "f32" => LirTy::Float { bits: 32 },
         "f64" => LirTy::Float { bits: 64 },
         "bool" => LirTy::Bool,
+        "char" => LirTy::int(32, false),
         _ => LirTy::u64(),
     }
 }
@@ -208,7 +212,7 @@ fn float_ty(f: FloatTy) -> LirTy {
 fn elem_lir_ty(key: &str) -> LirTy {
     const PRIMS: &[&str] = &[
         "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "bf16",
-        "f32", "f64", "bool",
+        "f32", "f64", "bool", "char",
     ];
     if PRIMS.contains(&key) {
         ty_name(key)
@@ -283,7 +287,7 @@ fn array_lir_ty(args: &[lattice_ast::surface::TypeArg], env: &LayoutEnv) -> Opti
 }
 
 fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
-    if let Some((_, fields)) = env.structs.get(name) {
+    if let Some(fields) = struct_fields(ty, env) {
         let mut layouts = Vec::new();
         for (i, field) in fields.iter().enumerate() {
             // Zero-sized tokens do not occupy a field in the erased aggregate.
@@ -308,9 +312,22 @@ fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
             align: layout.align,
         });
     }
-    // Enums and other explicitly opaque aggregates retain their historical
-    // one-word representation. User structs with declarations never take this
-    // fallback: their fieldwise type is required by L2/L4.
+    // Source enums carry a tag and the active variant's payload. Use the
+    // largest variant layout for the opaque region slot; `Project` below uses
+    // the active variant's exact field offsets. Programmatically constructed
+    // aggregates without variant metadata retain the historical one-word
+    // fallback.
+    if env.enum_variants.contains_key(name) {
+        // A known enum must have a computable variant layout. Falling back to
+        // an opaque word here would hide an unclosed type/const argument and
+        // make later projections look valid when they are not.
+        let layout = enum_layout(ty, env)?;
+        return Some(LirTy::Struct {
+            name: name.to_string(),
+            size: layout.size,
+            align: layout.align,
+        });
+    }
     if env.aggregates.contains(name) {
         let layout = env.layout(ty).unwrap_or(Layout::new(8, 8));
         return Some(LirTy::Struct {
@@ -332,6 +349,7 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
             let name = path.segments.last()?.name.clone();
             Some(match name.as_str() {
                 "bool" => LirTy::Bool,
+                "char" => LirTy::int(32, false),
                 "u8" => LirTy::int(8, false),
                 "i8" => LirTy::int(8, true),
                 "u16" => LirTy::int(16, false),
@@ -347,6 +365,10 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 "CStr" | "Str" | "Ptr" => LirTy::Ptr {
                     to: Box::new(LirTy::int(8, false)),
                     mutable: false,
+                },
+                "StringBuf" | "ByteBuf" => LirTy::Ptr {
+                    to: Box::new(LirTy::int(8, false)),
+                    mutable: true,
                 },
                 "Arr" => return array_lir_ty(args, env),
                 "Secret" => match args.first() {
@@ -553,15 +575,360 @@ fn reduction_ty(
     }
 }
 
+fn struct_fields(ty: &Type, env: &LayoutEnv) -> Option<Vec<Type>> {
+    let stripped = strip_value_mode(ty);
+    let TypeKind::Path { path, args } = &stripped.kind else {
+        return None;
+    };
+    let name = path.segments.last()?.name.as_str();
+    let (_, fields) = env.structs.get(name)?;
+    let substitutions: BTreeMap<String, lattice_ast::surface::TypeArg> = env
+        .struct_generics
+        .get(name)
+        .into_iter()
+        .flatten()
+        .zip(args)
+        .map(|(name, arg)| (name.clone(), arg.clone()))
+        .collect();
+    Some(
+        fields
+            .iter()
+            .map(|field| substitute_enum_type(field, &substitutions))
+            .collect(),
+    )
+}
+
 fn aggregate_fields<'a>(ty: &'a Type, env: &'a LayoutEnv) -> Option<Vec<Type>> {
     match &strip_value_mode(ty).kind {
         TypeKind::Tuple(fields) => Some(fields.clone()),
-        TypeKind::Path { path, .. } => {
-            let name = path.segments.last()?.name.as_str();
-            env.structs.get(name).map(|(_, fields)| fields.clone())
+        TypeKind::Path { .. } => struct_fields(ty, env),
+        _ => None,
+    }
+}
+
+fn enum_type_name(ty: &Type) -> Option<&str> {
+    match &strip_value_mode(ty).kind {
+        TypeKind::Path { path, .. } => path.segments.last().map(|id| id.name.as_str()),
+        _ => None,
+    }
+}
+
+/// Evaluate the closed integer fragment used by const-generic array lengths.
+/// Keeping this small and total is intentional: an unsupported expression stays
+/// unresolved and therefore cannot acquire a fabricated LIR layout.
+fn eval_enum_const(
+    expr: &lattice_ast::surface::Expr,
+    substitutions: &BTreeMap<String, lattice_ast::surface::TypeArg>,
+) -> Option<i128> {
+    eval_enum_const_inner(expr, substitutions, 0)
+}
+
+fn eval_enum_const_inner(
+    expr: &lattice_ast::surface::Expr,
+    substitutions: &BTreeMap<String, lattice_ast::surface::TypeArg>,
+    depth: usize,
+) -> Option<i128> {
+    // A symbolic instantiation such as `E[n]` can map a name to itself. Bound
+    // recursion so that case is rejected as unresolved, never overflows the
+    // compiler stack or becomes a numeric guess.
+    if depth > 32 {
+        return None;
+    }
+    use lattice_ast::surface::{BinOp, ExprKind, Lit, UnOp};
+    match &expr.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+        ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+            match substitutions.get(&path.segments[0].name)? {
+                lattice_ast::surface::TypeArg::Const(expr) => {
+                    eval_enum_const_inner(expr, substitutions, depth + 1)
+                }
+                lattice_ast::surface::TypeArg::Type(ty) => match &ty.kind {
+                    TypeKind::Path { path, args }
+                        if args.is_empty() && path.segments.len() == 1 =>
+                    {
+                        path.segments[0].name.parse::<i128>().ok()
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => eval_enum_const_inner(expr, substitutions, depth + 1)?.checked_neg(),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let lhs = eval_enum_const_inner(lhs, substitutions, depth + 1)?;
+            let rhs = eval_enum_const_inner(rhs, substitutions, depth + 1)?;
+            match op {
+                BinOp::Add => lhs.checked_add(rhs),
+                BinOp::Sub => lhs.checked_sub(rhs),
+                BinOp::Mul => lhs.checked_mul(rhs),
+                BinOp::Div => lhs.checked_div(rhs),
+                BinOp::Rem => lhs.checked_rem(rhs),
+                BinOp::BitAnd => Some(lhs & rhs),
+                BinOp::BitOr => Some(lhs | rhs),
+                BinOp::BitXor => Some(lhs ^ rhs),
+                BinOp::Shl => lhs.checked_shl(u32::try_from(rhs).ok()?),
+                BinOp::Shr => lhs.checked_shr(u32::try_from(rhs).ok()?),
+                _ => None,
+            }
         }
         _ => None,
     }
+}
+
+fn enum_const_literal(
+    expr: &lattice_ast::surface::Expr,
+    value: i128,
+) -> lattice_ast::surface::Expr {
+    lattice_ast::surface::Expr::new(
+        lattice_ast::surface::ExprKind::Lit(lattice_ast::surface::Lit::Int {
+            value,
+            suffix: None,
+        }),
+        expr.span,
+    )
+}
+
+/// Substitute both type and const arguments of a concrete enum into its
+/// declared payload types. This is deliberately local to LIR: `lattice-lir`
+/// must not depend on the surface expander. In particular, `Arr[u8, n]` must
+/// become `Arr[u8, 2]` for `E[2]`; leaving `n` in place would make the layout
+/// unknowable rather than license an opaque fallback.
+fn substitute_enum_type(
+    ty: &Type,
+    substitutions: &BTreeMap<String, lattice_ast::surface::TypeArg>,
+) -> Type {
+    use lattice_ast::surface::TypeArg;
+    fn argument(arg: &TypeArg, substitutions: &BTreeMap<String, TypeArg>) -> TypeArg {
+        match arg {
+            TypeArg::Type(inner) => {
+                if let TypeKind::Path { path, args } = &inner.kind {
+                    if args.is_empty() && path.segments.len() == 1 {
+                        if let Some(replacement) = substitutions.get(&path.segments[0].name) {
+                            return replacement.clone();
+                        }
+                    }
+                }
+                TypeArg::Type(substitute_enum_type(inner, substitutions))
+            }
+            TypeArg::Const(expr) => {
+                if let Some(value) = eval_enum_const(expr, substitutions) {
+                    TypeArg::Const(enum_const_literal(expr, value))
+                } else {
+                    arg.clone()
+                }
+            }
+            TypeArg::Range(lo, hi) => {
+                let lo = eval_enum_const(lo, substitutions)
+                    .map(|value| enum_const_literal(lo, value))
+                    .unwrap_or_else(|| lo.clone());
+                let hi = hi.as_ref().map(|expr| {
+                    eval_enum_const(expr, substitutions)
+                        .map(|value| enum_const_literal(expr, value))
+                        .unwrap_or_else(|| expr.clone())
+                });
+                TypeArg::Range(lo, hi)
+            }
+            other => other.clone(),
+        }
+    }
+
+    match &ty.kind {
+        TypeKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+            match substitutions.get(&path.segments[0].name) {
+                Some(TypeArg::Type(replacement)) => replacement.clone(),
+                _ => ty.clone(),
+            }
+        }
+        TypeKind::Path { path, args } => Type::new(
+            TypeKind::Path {
+                path: path.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| argument(arg, substitutions))
+                    .collect(),
+            },
+            ty.span,
+        ),
+        TypeKind::Own(inner) => Type::new(
+            TypeKind::Own(Box::new(substitute_enum_type(inner, substitutions))),
+            ty.span,
+        ),
+        TypeKind::Borrow {
+            lifetime,
+            mutable,
+            inner,
+        } => Type::new(
+            TypeKind::Borrow {
+                lifetime: lifetime.clone(),
+                mutable: *mutable,
+                inner: Box::new(substitute_enum_type(inner, substitutions)),
+            },
+            ty.span,
+        ),
+        TypeKind::Tuple(fields) => Type::new(
+            TypeKind::Tuple(
+                fields
+                    .iter()
+                    .map(|field| substitute_enum_type(field, substitutions))
+                    .collect(),
+            ),
+            ty.span,
+        ),
+        TypeKind::Slice(inner) => Type::new(
+            TypeKind::Slice(Box::new(substitute_enum_type(inner, substitutions))),
+            ty.span,
+        ),
+        _ => ty.clone(),
+    }
+}
+
+/// Return the selected variant's payload types after substituting concrete
+/// enum arguments. `None` means that the variant is ambiguous or unknown; it
+/// is not permission to use another variant's layout.
+fn enum_variant_fields(ty: &Type, variant: Option<&str>, env: &LayoutEnv) -> Option<Vec<Type>> {
+    let stripped = strip_value_mode(ty);
+    let name = enum_type_name(stripped)?;
+    let variants = env.enum_variants.get(name)?;
+    let fields = match variant {
+        Some(variant) => variants
+            .iter()
+            .find(|(name, _)| name == variant)
+            .map(|(_, fields)| fields)?,
+        None if variants.len() == 1 => &variants[0].1,
+        None => return None,
+    };
+    let args = match &stripped.kind {
+        TypeKind::Path { args, .. } => args.as_slice(),
+        _ => &[],
+    };
+    let substitutions: BTreeMap<String, lattice_ast::surface::TypeArg> = env
+        .enum_generics
+        .get(name)
+        .into_iter()
+        .flatten()
+        .zip(args)
+        .map(|(name, arg)| (name.clone(), arg.clone()))
+        .collect();
+    Some(
+        fields
+            .iter()
+            .map(|field| substitute_enum_type(field, &substitutions))
+            .collect(),
+    )
+}
+
+/// Layout of the payload portion of one variant. The tag occupies the first
+/// eight-byte machine slot. Each returned entry is `(source payload index,
+/// byte offset, erased type)`; erased fields consume neither an offset nor a
+/// VM aggregate slot.
+type EnumPayloadLayout = (Vec<(u32, u32, LirTy)>, Layout);
+
+fn enum_payload_layout(fields: &[Type], env: &LayoutEnv) -> Option<EnumPayloadLayout> {
+    let mut offset = 8u32;
+    let mut align = 8u32;
+    let mut retained = Vec::new();
+    for (index, field) in fields.iter().enumerate() {
+        if definitely_erased_type(field) {
+            continue;
+        }
+        let field_lir = stored_lir_ty(field, env)?;
+        let layout = Layout::new(field_lir.size()?, field_lir.align()?);
+        align = align.max(layout.align);
+        offset = Layout::round_up(offset, layout.align);
+        retained.push((index as u32, offset, field_lir));
+        offset = offset.checked_add(layout.size)?;
+    }
+    Some((
+        retained,
+        Layout::new(Layout::round_up(offset, align), align),
+    ))
+}
+
+fn enum_projection(
+    ty: &Type,
+    variant: Option<&str>,
+    index: u32,
+    result_ty: Option<&Type>,
+    env: &LayoutEnv,
+) -> Option<(LirTy, u32, u32)> {
+    let fields = enum_variant_fields(ty, variant, env)?;
+    let (payload, _) = enum_payload_layout(&fields, env)?;
+    let (retained_index, (_, offset, field_lir)) = payload
+        .iter()
+        .enumerate()
+        .find(|(_, (source, _, _))| *source == index)?;
+    if let Some(declared) = result_ty.and_then(|ty| stored_lir_ty(ty, env)) {
+        if declared != *field_lir {
+            return None;
+        }
+    }
+    // The tag is VM aggregate slot zero; payload slots follow it after
+    // erasure of any zero-sized fields.
+    Some((field_lir.clone(), *offset, retained_index as u32 + 1))
+}
+
+fn enum_layout(ty: &Type, env: &LayoutEnv) -> Option<Layout> {
+    let name = enum_type_name(ty)?;
+    let variants = env.enum_variants.get(name)?;
+    let mut result = Layout::new(8, 8);
+    for (variant, _) in variants {
+        let fields = enum_variant_fields(ty, Some(variant), env)?;
+        let (_, layout) = enum_payload_layout(&fields, env)?;
+        result.size = result.size.max(layout.size);
+        result.align = result.align.max(layout.align);
+    }
+    result.size = Layout::round_up(result.size, result.align);
+    Some(result)
+}
+
+/// Layout needed by the native process-entry `Result` shim.  The tag is the
+/// first pointer-sized field; `error_offset`/`error_ty` describe the `Err`
+/// payload when it has an integer or boolean representation.  Other payloads
+/// deliberately have no exit-status conversion and use the fallback status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultLayout {
+    pub size: u32,
+    pub align: u32,
+    pub error_offset: u32,
+    pub error_ty: Option<LirTy>,
+}
+
+/// Resolve the standard `Result[T, E]` representation without guessing at an
+/// erased or unresolved enum layout.  `None` means that this is not a known,
+/// two-variant, one-payload `Result` type.
+pub fn result_layout(ty: &Type, env: &LayoutEnv) -> Option<ResultLayout> {
+    if enum_type_name(ty)? != "Result" {
+        return None;
+    }
+    let variants = env.enum_variants.get("Result")?;
+    if variants.len() != 2
+        || !variants.iter().any(|(name, _)| name == "Ok")
+        || !variants.iter().any(|(name, _)| name == "Err")
+    {
+        return None;
+    }
+    let layout = enum_layout(ty, env)?;
+    let fields = enum_variant_fields(ty, Some("Err"), env)?;
+    if fields.len() != 1 {
+        return None;
+    }
+    let error = &fields[0];
+    let (error_offset, error_ty) = if definitely_erased_type(error) {
+        (8, None)
+    } else {
+        let (ty, offset, _) = enum_projection(ty, Some("Err"), 0, Some(error), env)?;
+        let scalar = matches!(ty, LirTy::Bool | LirTy::Int { .. });
+        (offset, scalar.then_some(ty))
+    };
+    Some(ResultLayout {
+        size: layout.size,
+        align: layout.align,
+        error_offset,
+        error_ty,
+    })
 }
 
 /// Resolve a field projection against the declared aggregate, including its
@@ -605,12 +972,51 @@ fn constructor_parts(
     result_ty: Option<&Type>,
     ctx: &Ctx,
     env: &LayoutEnv,
-) -> (Vec<u32>, Vec<LirField>) {
+) -> Option<(Vec<u32>, Vec<LirField>)> {
     let Some(result_ty) = result_ty else {
-        return (ctx.values(&ins.operands), Vec::new());
+        return Some((ctx.values(&ins.operands), Vec::new()));
     };
+
+    // A source enum constructor has a tag operand followed by its declared
+    // payload. Keep the tag and the retained payload in lockstep with the
+    // field metadata consumed by both the VM and LLVM backends.
+    if let Some(name) = enum_type_name(result_ty) {
+        if env.enum_variants.contains_key(name) {
+            let variant = match &ins.op {
+                Op::Construct { variant, .. } => variant.as_deref(),
+                _ => None,
+            };
+            let fields = enum_variant_fields(result_ty, variant, env)?;
+            let tag = ins.operands.first().and_then(|v| ctx.value(*v))?;
+            let tag_ty = LirTy::Ptr {
+                to: Box::new(LirTy::int(8, false)),
+                mutable: false,
+            };
+            let mut args = vec![tag];
+            let mut initialized = vec![LirField {
+                offset: 0,
+                ty: tag_ty,
+            }];
+            for (i, operand) in ins.operands.iter().skip(1).enumerate() {
+                let field_ty = fields.get(i)?;
+                if definitely_erased_type(field_ty) {
+                    continue;
+                }
+                let value = ctx.value(*operand)?;
+                let (field_lir, offset, _) =
+                    enum_projection(result_ty, variant, i as u32, Some(field_ty), env)?;
+                args.push(value);
+                initialized.push(LirField {
+                    offset,
+                    ty: field_lir,
+                });
+            }
+            return Some((args, initialized));
+        }
+    }
+
     let Some(fields) = aggregate_fields(result_ty, env) else {
-        return (ctx.values(&ins.operands), Vec::new());
+        return Some((ctx.values(&ins.operands), Vec::new()));
     };
     let mut args = Vec::new();
     let mut initialized = Vec::new();
@@ -632,7 +1038,7 @@ fn constructor_parts(
             ty: field_lir,
         });
     }
-    (args, initialized)
+    Some((args, initialized))
 }
 
 struct Ctx {
@@ -645,6 +1051,7 @@ struct Ctx {
     runtime: usize,
     promoted: usize,
     zeroized: usize,
+    layout_errors: Vec<String>,
 }
 
 impl Ctx {
@@ -673,6 +1080,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         runtime: 0,
         promoted: 0,
         zeroized: 0,
+        layout_errors: Vec::new(),
     };
     // Parameters: erased ones keep a tombstone so uses of them are dropped too.
     // Their Core value ids are recovered from the graph (see `remap_params`),
@@ -720,8 +1128,15 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         let mut instrs = Vec::new();
         let mut results = Vec::new();
         for ins in &r.instrs {
-            if let Some((l, res)) = translate(ins, &mut ctx, opts, &mut secrets, core, &value_types)
-            {
+            let error_start = ctx.layout_errors.len();
+            let translated = translate(ins, &mut ctx, opts, &mut secrets, core, &value_types);
+            for error in ctx.layout_errors.drain(error_start..) {
+                report.layout_errors.push(format!(
+                    "function `{}` region R{}: {error}",
+                    core.name, r.id
+                ));
+            }
+            if let Some((l, res)) = translated {
                 instrs.push(l);
                 results.push(res);
             }
@@ -1354,14 +1769,37 @@ fn translate(
                 .result_ty
                 .as_ref()
                 .or_else(|| ins.result.and_then(|v| value_types.get(&v)));
-            let result_ty = declared
-                .and_then(|t| stored_lir_ty(t, &opts.layout))
-                .unwrap_or_else(|| LirTy::Struct {
+            let known_enum = declared
+                .and_then(enum_type_name)
+                .is_some_and(|name| opts.layout.enum_variants.contains_key(name));
+            let result_ty = match declared.and_then(|t| stored_lir_ty(t, &opts.layout)) {
+                Some(result_ty) => result_ty,
+                None if known_enum => {
+                    drop_value(ctx, ins);
+                    ctx.layout_errors.push(format!(
+                        "enum constructor {} has no closed erased layout",
+                        ins.result.unwrap_or(0)
+                    ));
+                    return None;
+                }
+                None => LirTy::Struct {
                     name: ty.clone(),
                     size: 8,
                     align: 8,
-                });
-            let (args, fields) = constructor_parts(ins, declared, ctx, &opts.layout);
+                },
+            };
+            let (args, fields) = match constructor_parts(ins, declared, ctx, &opts.layout) {
+                Some(parts) => parts,
+                None if known_enum => {
+                    drop_value(ctx, ins);
+                    ctx.layout_errors.push(format!(
+                        "enum constructor {} has no closed erased layout",
+                        ins.result.unwrap_or(0)
+                    ));
+                    return None;
+                }
+                None => return None,
+            };
             (
                 LirInstr::Construct {
                     ty: result_ty,
@@ -1412,16 +1850,53 @@ fn translate(
                 true,
             )
         }
-        // Enum values are `Agg([tag, payload...])`: payload `i` is at `i + 1`.
-        Project { index, .. } => (
-            LirInstr::Field {
-                base: a(ctx, 0)?,
-                index: *index + 1,
-                ty: LirTy::u64(),
-                offset: (*index + 1) * 8,
-            },
-            true,
-        ),
+        Project { index, .. } => {
+            let base_ty = ins.operands.first().and_then(|v| value_types.get(v));
+            let declared = ins
+                .result_ty
+                .as_ref()
+                .or_else(|| ins.result.and_then(|v| value_types.get(&v)));
+            // `Project` carries the selected variant as a symbol literal. The
+            // literal is metadata, not a runtime operand.
+            let variant = ins.lits.iter().find_map(|lit| match lit {
+                LitVal::Sym(name) => Some(name.as_str()),
+                _ => None,
+            });
+            let source_field_ty = base_ty.and_then(|base| {
+                enum_variant_fields(base, variant, &opts.layout)
+                    .and_then(|fields| fields.get(*index as usize).cloned())
+            });
+            let effective_declared = declared.or(source_field_ty.as_ref());
+            if effective_declared.is_some_and(definitely_erased_type)
+                || source_field_ty.as_ref().is_some_and(definitely_erased_type)
+            {
+                drop_value(ctx, ins);
+                return None;
+            }
+            let projected = base_ty.and_then(|base| {
+                enum_projection(base, variant, *index, effective_declared, &opts.layout)
+            });
+            let (result_ty, offset, retained_index) = match projected {
+                Some(projected) => projected,
+                None => {
+                    drop_value(ctx, ins);
+                    ctx.layout_errors.push(format!(
+                        "enum payload projection #{} has no closed erased layout",
+                        ins.result.unwrap_or(0)
+                    ));
+                    return None;
+                }
+            };
+            (
+                LirInstr::Field {
+                    base: a(ctx, 0)?,
+                    index: retained_index,
+                    ty: result_ty,
+                    offset,
+                },
+                true,
+            )
+        }
         Tuple(_) => {
             let tuple_ty =
                 ins.result_ty
@@ -1447,7 +1922,7 @@ fn translate(
                 size: 8,
                 align: 8,
             });
-            let (args, fields) = constructor_parts(ins, Some(&tuple_ty), ctx, &opts.layout);
+            let (args, fields) = constructor_parts(ins, Some(&tuple_ty), ctx, &opts.layout)?;
             (
                 LirInstr::Construct {
                     ty: result_ty,
@@ -1680,7 +2155,7 @@ fn translate(
                     size: 8,
                     align: 8,
                 });
-                let (args, fields) = constructor_parts(ins, Some(&tuple_ty), ctx, &opts.layout);
+                let (args, fields) = constructor_parts(ins, Some(&tuple_ty), ctx, &opts.layout)?;
                 (
                     LirInstr::ValuedParJoin {
                         lanes: *lanes,
@@ -1944,23 +2419,23 @@ fn check_lir_values(
 /// targets are checked as well: a missing SSA definition is an erasure error,
 /// not an invitation for the VM or LLVM backend to substitute zero.
 pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
-    // §7.1: never let an invalid export reach a C header or backend as a
-    // multi-value ABI. This is also a defense for library clients that call
-    // `erase_program` directly instead of the CLI pipeline.
+    // Validate export signatures before they reach a C header or backend.
+    // Multi-value exports use the caller-owned result structure defined by
+    // `exports::result_struct`; scalar and single-aggregate exports retain
+    // their original ABI.
     for export in &program.exports.entries {
-        if export.rets.len() > 1 {
-            return Err(
-                Diagnostic::new(
-                    ErrorCode::RawEscape,
-                    Span::dummy(),
-                    format!(
-                        "multi-value export `{}` has {} returns; §7.1 permits at most one. Wrap the results in a `#[repr(\"C\")]` struct",
-                        export.name,
-                        export.rets.len()
-                    ),
-                )
-                .with_subcode("RAW_ESCAPE"),
-            );
+        if export.rets.len() > 1
+            && crate::exports::result_struct(&export.symbol, &export.rets).is_none()
+        {
+            return Err(Diagnostic::new(
+                ErrorCode::RawEscape,
+                Span::dummy(),
+                format!(
+                    "multi-value export `{}` has no computable C result layout",
+                    export.name
+                ),
+            )
+            .with_subcode("RAW_ESCAPE"));
         }
         for ty in export.params.iter().chain(export.rets.iter()) {
             if let LirTy::Struct { name, size, align } = ty {

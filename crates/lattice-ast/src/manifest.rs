@@ -743,13 +743,26 @@ impl Manifest {
         if let Some(rep) = toml.section("replace") {
             for (k, v) in rep {
                 let target = match v {
-                    TomlValue::Str(s) => s.clone(),
-                    TomlValue::Table(t) => t
-                        .get("path")
-                        .and_then(|x| x.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    _ => return Err(err(0, format!("invalid replace `{k}` (MANIFEST_FIELD)"))),
+                    TomlValue::Table(t) => {
+                        if let Some(path) = t.get("path").and_then(|x| x.as_str()) {
+                            path.to_string()
+                        } else if let (Some(module), Some(version)) = (
+                            t.get("module").and_then(|x| x.as_str()),
+                            t.get("version").and_then(|x| x.as_str()),
+                        ) {
+                            format!("{module}@{version}")
+                        } else {
+                            String::new()
+                        }
+                    }
+                    _ => {
+                        return Err(err(
+                            0,
+                            format!(
+                                "invalid replace `{k}`: expected an inline table (MANIFEST_FIELD)"
+                            ),
+                        ))
+                    }
                 };
                 if target.is_empty()
                     || (!target.starts_with('/')
@@ -1149,7 +1162,7 @@ mod = "cache"
 "local/helper" = { path = "../helper" }
 
 [replace]
-"github.com/acme/httpie" = "../httpie-local"
+"github.com/acme/httpie" = { path = "../httpie-local" }
 
 [retract]
 "v1.4.1" = "broken header"
@@ -1168,6 +1181,16 @@ mod = "cache"
         assert_eq!(m.retract.len(), 1);
         assert_eq!(m.requirements_fingerprint().hex.len(), 64);
         assert!(!m.canonical_hash().hex.is_empty());
+    }
+
+    #[test]
+    fn replace_rejects_the_string_spelling() {
+        let src = "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[replace]\n\"github.com/acme/httpie\" = \"./httpie\"\n";
+        let err = Manifest::parse(src).unwrap_err();
+        assert!(
+            err.message.contains("expected an inline table"),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]

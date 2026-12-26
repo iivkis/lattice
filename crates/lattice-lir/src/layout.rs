@@ -79,6 +79,15 @@ pub struct LayoutEnv {
     /// when they cross a region (§4.1). `layout()` still reports them as
     /// having no layout.
     pub aggregates: BTreeSet<String>,
+    /// Enum variant payloads in declaration order. This is separate from
+    /// `aggregates`: the opaque region slot does not describe the payload
+    /// layout needed by `VariantGet` (§11.1 L4).
+    pub enum_variants: BTreeMap<String, Vec<(String, Vec<Type>)>>,
+    /// Generic parameter names corresponding to each enum's type arguments.
+    pub enum_generics: BTreeMap<String, Vec<String>>,
+    /// Generic parameter names corresponding to each struct's type arguments.
+    /// Struct layouts use the same closed-instantiation substitution as enums.
+    pub struct_generics: BTreeMap<String, Vec<String>>,
 }
 
 impl LayoutEnv {
@@ -111,6 +120,21 @@ impl LayoutEnv {
         self.aggregates.insert(name.into());
     }
 
+    /// Record the source-level payload of every variant of an enum. The
+    /// flattened types include named struct payloads, so `Project` can use the
+    /// same declaration order as construction and pattern matching.
+    pub fn add_enum(&mut self, name: impl Into<String>, variants: Vec<(String, Vec<Type>)>) {
+        let name = name.into();
+        self.aggregates.insert(name.clone());
+        self.enum_variants.insert(name.clone(), variants);
+        self.enum_generics.entry(name).or_default();
+    }
+
+    /// Record generic parameter names for concrete enum payload substitution.
+    pub fn add_enum_generics(&mut self, name: impl Into<String>, generics: Vec<String>) {
+        self.enum_generics.insert(name.into(), generics);
+    }
+
     /// The layout of `ty`, or `None` when it has no machine representation.
     pub fn layout(&self, ty: &Type) -> Option<Layout> {
         match &ty.kind {
@@ -122,11 +146,11 @@ impl LayoutEnv {
                     "bool" => Some(Layout::new(1, 1)),
                     "u8" | "i8" => Some(Layout::new(1, 1)),
                     "u16" | "i16" => Some(Layout::new(2, 2)),
-                    "u32" | "i32" | "f32" | "c_int" | "c_uint" => Some(Layout::new(4, 4)),
+                    "u32" | "i32" | "f32" | "char" | "c_int" | "c_uint" => Some(Layout::new(4, 4)),
                     "u64" | "i64" | "f64" | "c_long" | "c_ulong" | "c_size_t" | "c_ssize_t"
                     | "usize" | "isize" => Some(Layout::new(8, 8)),
                     "u128" | "i128" => Some(Layout::new(16, 16)),
-                    "CStr" | "Ptr" | "Str" => Some(Layout::new(8, 8)),
+                    "CStr" | "Ptr" | "Str" | "StringBuf" | "ByteBuf" => Some(Layout::new(8, 8)),
                     "Arr" => None,
                     "Nat" | "Fin" => None,
                     "Cap" | "LockLevel" | "Region" | "CellTicket" | "Escrow" | "Mmio" => None,

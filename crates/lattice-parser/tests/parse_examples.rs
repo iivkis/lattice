@@ -66,6 +66,38 @@ fn bin_search[const n: Nat](sorted: &Arr[u64, n], key: u64)
 }
 
 #[test]
+fn bin_search_two_sided_14_2() {
+    parse_ok(
+        "bin_search_two_sided",
+        r#"
+fn bin_search[const n: Nat](sorted: &Arr[u64, n], key: u64)
+    -> ans: Option[Fin[n]]
+  requires forall(a: Nat, b: Nat) => a <= b && b < n -> sorted[a] <= sorted[b]
+  ensures forall(k: Fin[n]) => (ans == Some(k) -> sorted[k] == key)
+       && (ans == None -> sorted[k] != key)
+  eff() cost(time <= 8 * (bitlen(n) + 1) + 4, work <= 8 * (bitlen(n) + 1) + 4, mem = 0)
+{
+  let len = sorted.len();
+  fold (lo = 0, hi = len)
+    meas(hi - lo, HALF)
+    inv(lo <= hi && hi <= n && forall(k: Nat) => (k < n && (k < lo || hi <= k)) -> sorted[k] != key)
+    init by lia; cong
+  {
+    if lo < hi {
+      let m = mid(lo, hi);
+      match sorted[m].cmp(&key) {
+        Ordering::Less => { next lo = m + 1, hi = hi; }
+        Ordering::Equal => { done Some(m); }
+        Ordering::Greater => { next lo = lo, hi = m; }
+      }
+    } else { done None; }
+  }
+}
+"#,
+    );
+}
+
+#[test]
 fn window_energy_14_6() {
     parse_ok(
         "window_energy",

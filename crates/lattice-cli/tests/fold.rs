@@ -34,6 +34,11 @@ fn check(name: &str, src: &str) -> Output {
     lat(&["check", p.to_str().unwrap()])
 }
 
+fn run(name: &str, src: &str) -> Output {
+    let p = scratch(name, src);
+    lat(&["run", p.to_str().unwrap(), "--entry", "f"])
+}
+
 /// A counting loop with the invariant and measure that make it provable.
 const COUNTING: &str = r#"
 pub fn count(n: u32) -> u32
@@ -145,4 +150,162 @@ pub fn count(n: u32) -> u32
     let json = stdout(&o);
     assert!(json.contains("fold invariant is preserved"), "{json}");
     assert!(json.contains("E2002"), "{json}");
+}
+
+#[test]
+fn conditional_fold_updates_are_proved_on_their_own_path() {
+    let good = r#"
+pub fn f() -> ret: u64
+  ensures ret == 1
+  eff() cost(time <= 20, work <= 20, mem = 0)
+{
+  fold (i = 0) meas(1 - i, LINEAR) inv(i <= 1) init by lia {
+    if i < 1 {
+      i = 1;
+      next i = i;
+    } else { done i; }
+  }
+}
+"#;
+    let o = check("conditional-fold-good", good);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+
+    let bad = good.replace("i = 1;", "i = 2;");
+    let o = check("conditional-fold-bad", &bad);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("fold invariant is preserved"), "{}", stdout(&o));
+}
+
+#[test]
+fn implicit_fold_back_edges_carry_state_and_check_the_measure() {
+    let good = r#"
+pub fn f() -> u64
+  eff() cost(time <= 20, work <= 20, mem = 0)
+{
+  fold (i = 0) meas(1 - i, LINEAR) inv(i <= 1) init by lia {
+    if i < 1 { i = i + 1; } else { done i; }
+  }
+}
+"#;
+    let o = check("implicit-fold-good", good);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let o = run("implicit-fold-good-run", good);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "1");
+
+    let bad = r#"
+pub fn f() -> u64
+  eff() cost(time <= 20, work <= 20, mem = 0)
+{
+  fold (i = 0) meas(1 - i, LINEAR) inv(i <= 1) init by lia {
+    i = i;
+  };
+  0
+}
+"#;
+    let o = check("implicit-fold-bad", bad);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("fold measure decreases"), "{}", stdout(&o));
+}
+
+#[test]
+fn fold_local_shadowing_an_outer_parameter_fails_closed() {
+    let src = r#"
+pub fn f(key: u64) -> u64
+  requires key == 5
+  ensures true
+  eff() cost(time <= 20, work <= 20, mem = 0)
+{
+  fold (i: u64 = 0) meas(1 - i, LINEAR) inv(i <= 1 && key == 5) init by lia {
+    if i < 1 {
+      let key = 0;
+      next i = i + 1;
+    } else { done i; }
+  }
+}
+"#;
+    let o = check("fold-outer-parameter-shadow", src);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("fold local shadows an outer parameter"),
+        "{}",
+        stdout(&o)
+    );
+}
+
+#[test]
+fn fold_clauses_keep_the_outer_binding_when_a_local_is_shadowed() {
+    let good = r#"
+pub fn f() -> u64
+  eff() cost(time <= 20, work <= 20, mem = 0)
+{
+  let n = 1;
+  fold (i = 0) meas(1 - i, LINEAR) inv(i <= n) init by lia {
+    let n = 0;
+    if i < 1 { next i = i + 1; } else { done i; }
+  }
+}
+"#;
+    let o = check("fold-outer-local-shadow-good", good);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+
+    // The declared invariant still means the outer `n = 0`.  Using the
+    // body's `n = 1` would incorrectly accept this non-inductive loop.
+    let bad = good
+        .replace("let n = 1;", "let n = 0;")
+        .replace("let n = 0;\n    if", "let n = 1;\n    if");
+    let o = check("fold-outer-local-shadow-bad", &bad);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("fold invariant is preserved"), "{}", stdout(&o));
+
+    let nested = good.replace("    let n = 0;", "    { let n = 0; }");
+    let o = check("fold-nested-outer-local-shadow-good", &nested);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let nested_bad = nested
+        .replace("let n = 1;", "let n = 0;")
+        .replace("{ let n = 0; }", "{ let n = 1; }");
+    let o = check("fold-nested-outer-local-shadow-bad", &nested_bad);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("fold invariant is preserved"), "{}", stdout(&o));
+}
+
+#[test]
+fn next_is_simultaneous_and_uses_declared_state_order() {
+    let src = r#"
+pub fn f() -> u64
+  eff() cost(time <= 20, work <= 20, mem = 0)
+{
+  fold (x = 1, y = 2, i = 0) meas(1 - i, LINEAR) inv(i <= 1 && x + y == 3) init by lia {
+    if i < 1 {
+      next i = i + 1, x = y, y = x;
+    } else { done x; }
+  }
+}
+"#;
+    let o = run("next-swap", src);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "2", "{}", stdout(&o));
+}
+
+#[test]
+fn fold_join_updates_do_not_leak_between_arms() {
+    let good = r#"
+pub fn f(c: bool) -> i64
+  eff() cost(time <= 20, work <= 20, mem = 0)
+{
+  fold (i: i64 = 0, x: i64 = 0) meas(1 - i, LINEAR) inv(i <= 1 && x >= 0) init by lia {
+    if i < 1 {
+      if c { x = 1; } else { x = 2; }
+      next i = i + 1, x = x;
+    } else { done x; }
+  }
+}
+"#;
+    let o = check("fold-join-good", good);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+
+    let bad = good.replace("x = 2;", "x = -1;");
+    let o = check("fold-join-bad", &bad);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("fold invariant is preserved"), "{}", stdout(&o));
 }
