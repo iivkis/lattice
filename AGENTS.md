@@ -94,6 +94,27 @@ export PATH="$HOME/.local/bin:$PATH"        # clang --version -> clang 22.1.8
 `cargo run -p lattice-cli --offline --bin lat -- audit-repo --root .`,
 `cargo build -p lattice-cli --offline && scripts/native-check.sh`.
 
+Полный набор гейтов — один запуск: `scripts/gates.sh` (печатает профиль по
+шагам и падает, если упал любой). Он стоит ~6–7 минут, и 366 из них — это
+`cargo test --workspace` (165 с, каждый CLI-тест запускает процесс `lat`) и
+`lat test --suite all` (201 с, 33 приёмочных сьюта, часть собирается в native).
+Не запускай его после каждой правки: итерируй точечно, а полный прогон делай
+один раз перед коммитом.
+
+Точечные проверки (секунды), вместо полного прогона:
+
+- `cargo test --offline -p <crate> --lib <фильтр>` — один модуль (например
+  `-p lattice-vm --lib strbuf`);
+- `cargo test --offline -p lattice-cli --test <файл>` — один файл тестов;
+- `lat test --suite <1..33>` — один приёмочный сьют;
+- `lat run prog.lat` и `lat build prog.lat --target llvm -o prog.bin` — одна
+  программа в двух исполнителях;
+- `bash scripts/gates.sh --quick` — дешёвое подмножество (~20 с): build, fmt,
+  clippy, unit-тесты VM, `audit-repo`, `native-check.sh`.
+
+Быстрое, что не входит в `--quick`: `lat conformance` (0.3 с на матрицу — его
+можно гонять когда угодно), `cli-inventory` (5 с).
+
 Работай в текущей ветке; в `main` не пушь напрямую. Отправь ветку и, если PR
 ещё нет, открой его: `git push -u origin "$(git branch --show-current)"` и
 `gh pr create --base main --head "$(git branch --show-current)" --fill`.
