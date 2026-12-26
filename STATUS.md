@@ -15,7 +15,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | не чисто: остаются pre-existing rustfmt hunks |
+| `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
 | `cargo test --workspace --offline --all-targets --no-fail-fast` | **833 passed, 0 failed, 55 harness**; exit 0 |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** |
@@ -27,7 +27,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat audit-repo` | **passed=true, 10/10 checks** |
 | `scripts/native-check.sh` | **ok**; `llvm-as` отсутствует (optional) |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
-| targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full fmt remains red on pre-existing files |
+| targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
 
 Generic VM/native probes: **16, 2, 3, 16**. Unresolved generic enum payload
 projections and constructors now return exit `1` for both `run` and LLVM-IR

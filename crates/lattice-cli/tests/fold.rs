@@ -173,7 +173,11 @@ pub fn f() -> ret: u64
     let bad = good.replace("i = 1;", "i = 2;");
     let o = check("conditional-fold-bad", &bad);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
-    assert!(stdout(&o).contains("fold invariant is preserved"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("fold invariant is preserved"),
+        "{}",
+        stdout(&o)
+    );
 }
 
 #[test]
@@ -205,7 +209,11 @@ pub fn f() -> u64
 "#;
     let o = check("implicit-fold-bad", bad);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
-    assert!(stdout(&o).contains("fold measure decreases"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("fold measure decreases"),
+        "{}",
+        stdout(&o)
+    );
 }
 
 #[test]
@@ -256,7 +264,11 @@ pub fn f() -> u64
         .replace("let n = 0;\n    if", "let n = 1;\n    if");
     let o = check("fold-outer-local-shadow-bad", &bad);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
-    assert!(stdout(&o).contains("fold invariant is preserved"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("fold invariant is preserved"),
+        "{}",
+        stdout(&o)
+    );
 
     let nested = good.replace("    let n = 0;", "    { let n = 0; }");
     let o = check("fold-nested-outer-local-shadow-good", &nested);
@@ -266,7 +278,11 @@ pub fn f() -> u64
         .replace("{ let n = 0; }", "{ let n = 1; }");
     let o = check("fold-nested-outer-local-shadow-bad", &nested_bad);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
-    assert!(stdout(&o).contains("fold invariant is preserved"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("fold invariant is preserved"),
+        "{}",
+        stdout(&o)
+    );
 }
 
 #[test]
@@ -307,5 +323,9 @@ pub fn f(c: bool) -> i64
     let bad = good.replace("x = 2;", "x = -1;");
     let o = check("fold-join-bad", &bad);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
-    assert!(stdout(&o).contains("fold invariant is preserved"), "{}", stdout(&o));
+    assert!(
+        stdout(&o).contains("fold invariant is preserved"),
+        "{}",
+        stdout(&o)
+    );
 }

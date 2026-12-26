@@ -281,10 +281,7 @@ fn derive_one(item: &Item, name: &str, diags: &mut Vec<Diagnostic>) -> Option<It
                 params.push(GenericParam::Type(id.clone(), bounds));
             }
             GenericParam::Const(id, ty) => {
-                args.push(TypeArg::Type(Type::path(Path::new(
-                    vec![id.clone()],
-                    span,
-                ))));
+                args.push(TypeArg::Type(Type::path(Path::new(vec![id.clone()], span))));
                 params.push(GenericParam::Const(id.clone(), ty.clone()));
             }
         }

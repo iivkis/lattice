@@ -777,11 +777,7 @@ fn replace_and_dropreplace_update_manifest_and_lock() {
     let sb = sandbox("replace-command");
     httpie(&sb);
     let a = app(&sb, "app", &["github.com/acme/httpie"]);
-    let added = lat(
-        &sb,
-        &a,
-        &["mod", "add", "github.com/acme/httpie@v1.3.0"],
-    );
+    let added = lat(&sb, &a, &["mod", "add", "github.com/acme/httpie@v1.3.0"]);
     assert_eq!(code(&added), 0, "{}", text(&added));
     let local = a.join("local-httpie");
     std::fs::create_dir_all(&local).unwrap();
@@ -808,11 +804,7 @@ fn replace_and_dropreplace_update_manifest_and_lock() {
     let lock = lattice_ast::manifest::Lock::parse(&lock_text(&a)).unwrap();
     assert_eq!(lock.modules[0].origin, "path");
 
-    let dropped = lat(
-        &sb,
-        &a,
-        &["mod", "dropreplace", "github.com/acme/httpie"],
-    );
+    let dropped = lat(&sb, &a, &["mod", "dropreplace", "github.com/acme/httpie"]);
     assert_eq!(code(&dropped), 0, "{}", text(&dropped));
     let manifest = lattice_ast::manifest::Manifest::parse(
         &std::fs::read_to_string(a.join("lat.toml")).unwrap(),
@@ -827,19 +819,11 @@ fn replace_and_dropreplace_update_manifest_and_lock() {
 fn release_check_validates_version_and_prints_tag_commands() {
     let sb = sandbox("release-check");
     let a = app(&sb, "app", &[]);
-    let ok = lat(
-        &sb,
-        &a,
-        &["mod", "release-check", "--version", "0.1.0"],
-    );
+    let ok = lat(&sb, &a, &["mod", "release-check", "--version", "0.1.0"]);
     assert_eq!(code(&ok), 0, "{}", text(&ok));
     assert!(text(&ok).contains("git tag v0.1.0"));
     assert!(text(&ok).contains("git push origin v0.1.0"));
-    let wrong = lat(
-        &sb,
-        &a,
-        &["mod", "release-check", "--version", "9.9.9"],
-    );
+    let wrong = lat(&sb, &a, &["mod", "release-check", "--version", "9.9.9"]);
     assert_eq!(code(&wrong), 1, "{}", text(&wrong));
     assert!(text(&wrong).contains("VERSION_MISMATCH"));
 }

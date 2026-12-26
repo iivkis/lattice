@@ -1201,7 +1201,11 @@ fn normative_bin_search_false_and_missing_invariants_fail_closed() {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    rejected("normative-bin-search-true-invariant", &true_invariant, "E2002");
+    rejected(
+        "normative-bin-search-true-invariant",
+        &true_invariant,
+        "E2002",
+    );
 }
 
 #[test]

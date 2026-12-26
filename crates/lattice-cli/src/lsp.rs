@@ -50,7 +50,11 @@ fn param_text(param: &lattice_ast::surface::Param) -> String {
         ParamKind::Named { name, ty, .. } => format!("{}: {}", name.name, ty.describe()),
         ParamKind::SelfValue => "self".to_string(),
         ParamKind::SelfRef { mutable } => {
-            if *mutable { "&mut self".to_string() } else { "&self".to_string() }
+            if *mutable {
+                "&mut self".to_string()
+            } else {
+                "&self".to_string()
+            }
         }
         ParamKind::AttrOnly(_) => String::new(),
     }
@@ -97,11 +101,7 @@ fn index_items(
                 module,
                 &function.name.name,
                 "function",
-                function_detail(
-                    &function.name.name,
-                    &function.params,
-                    function.ret.as_ref(),
-                ),
+                function_detail(&function.name.name, &function.params, function.ret.as_ref()),
             ),
             ItemKind::Struct(structure) => {
                 let fields = structure
@@ -152,11 +152,7 @@ fn index_items(
                 module,
                 &constant.name.name,
                 "constant",
-                format!(
-                    "const {}: {}",
-                    constant.name.name,
-                    constant.ty.describe()
-                ),
+                format!("const {}: {}", constant.name.name, constant.ty.describe()),
             ),
             ItemKind::Trait(trait_decl) => insert_symbol(
                 symbols,
@@ -202,11 +198,7 @@ fn index_items(
                             module,
                             &format!("{self_name}::{}", constant.name.name),
                             "constant",
-                            format!(
-                                "const {}: {}",
-                                constant.name.name,
-                                constant.ty.describe()
-                            ),
+                            format!("const {}: {}", constant.name.name, constant.ty.describe()),
                         ),
                         lattice_ast::surface::ImplItem::AssocTypeDef { name, ty, .. } => {
                             insert_symbol(
@@ -568,9 +560,7 @@ fn handle(request: &Json, documents: &mut Documents) -> (Vec<String>, bool) {
                         candidates = symbols
                             .values()
                             .flatten()
-                            .filter(|symbol| {
-                                symbol.name.rsplit("::").next() == Some(word.as_str())
-                            })
+                            .filter(|symbol| symbol.name.rsplit("::").next() == Some(word.as_str()))
                             .cloned()
                             .collect();
                     }
@@ -590,7 +580,10 @@ fn handle(request: &Json, documents: &mut Documents) -> (Vec<String>, bool) {
                                             ("kind", Json::Str("markdown".into())),
                                             (
                                                 "value",
-                                                Json::Str(format!("```lat\n{}\n```", symbol.detail)),
+                                                Json::Str(format!(
+                                                    "```lat\n{}\n```",
+                                                    symbol.detail
+                                                )),
                                             ),
                                         ]),
                                     ),
@@ -816,7 +809,8 @@ mod tests {
 
     #[test]
     fn hover_and_completion_use_the_open_document() {
-        let source = "pub fn add(a: u64, b: u64) -> u64 { a + b }\npub fn main() -> u64 { add(1, 2) }\n";
+        let source =
+            "pub fn add(a: u64, b: u64) -> u64 { a + b }\npub fn main() -> u64 { add(1, 2) }\n";
         let uri = "file:///tmp/hover.lat";
         let mut documents = Documents::new();
         documents.insert(uri.to_string(), source.to_string());
@@ -835,7 +829,11 @@ mod tests {
         let (messages, _) = handle(&completion, &mut documents);
         assert_eq!(messages.len(), 1);
         assert!(messages[0].contains("\"label\":\"add\""), "{}", messages[0]);
-        assert!(messages[0].contains("\"label\":\"main\""), "{}", messages[0]);
+        assert!(
+            messages[0].contains("\"label\":\"main\""),
+            "{}",
+            messages[0]
+        );
     }
 
     #[test]

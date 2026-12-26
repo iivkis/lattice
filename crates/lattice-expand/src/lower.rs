@@ -1726,9 +1726,7 @@ fn same_contract_expr(a: &Expr, b: &Expr) -> bool {
             out.push_str(&rest[..pos]);
             out.push_str("span: ?");
             rest = &rest[pos + "span: ".len()..];
-            let end = rest
-                .find([',', '}', ')'])
-                .unwrap_or(rest.len());
+            let end = rest.find([',', '}', ')']).unwrap_or(rest.len());
             rest = &rest[end..];
         }
         out.push_str(rest);
@@ -1821,11 +1819,16 @@ fn contains_static_array_read(e: &Expr) -> bool {
 
 fn has_index_bound_guard(e: &Expr, name: &str, op: BinOp, bound: i128) -> bool {
     match &e.kind {
-        ExprKind::Binary { op: actual, lhs, rhs, .. } if actual == &op => {
-            let left = contract_path_name(lhs) == Some(name.to_string())
-                && const_int(rhs) == Some(bound);
-            let right = contract_path_name(rhs) == Some(name.to_string())
-                && const_int(lhs) == Some(bound);
+        ExprKind::Binary {
+            op: actual,
+            lhs,
+            rhs,
+            ..
+        } if actual == &op => {
+            let left =
+                contract_path_name(lhs) == Some(name.to_string()) && const_int(rhs) == Some(bound);
+            let right =
+                contract_path_name(rhs) == Some(name.to_string()) && const_int(lhs) == Some(bound);
             left || right
                 || has_index_bound_guard(lhs, name, op.clone(), bound)
                 || has_index_bound_guard(rhs, name, op.clone(), bound)
@@ -1936,19 +1939,9 @@ fn quantified_param_range_conditions(
                 let TypeArg::Range(lo, hi) = &args[0] else {
                     return None;
                 };
-                conditions.push(contract_cmp(
-                    BinOp::Le,
-                    &subst(lo, map),
-                    value,
-                    span,
-                ));
+                conditions.push(contract_cmp(BinOp::Le, &subst(lo, map), value, span));
                 if let Some(hi) = hi {
-                    conditions.push(contract_cmp(
-                        BinOp::Le,
-                        value,
-                        &subst(hi, map),
-                        span,
-                    ));
+                    conditions.push(contract_cmp(BinOp::Le, value, &subst(hi, map), span));
                 }
             } else {
                 return None;
@@ -1965,12 +1958,7 @@ fn quantified_param_range_conditions(
                 value,
                 span,
             ));
-            conditions.push(contract_cmp(
-                BinOp::Lt,
-                value,
-                &subst(&n, map),
-                span,
-            ));
+            conditions.push(contract_cmp(BinOp::Lt, value, &subst(&n, map), span));
         }
         _ => {
             let (lo, hi) = fixed_integer_bounds(ty)?;
@@ -4074,11 +4062,7 @@ impl<'a> Lowerer<'a> {
     /// Run a closure with one loop invariant in the assumption context.  The
     /// saved vector is restored even when lowering returns an error, and a
     /// nested loop therefore retains its outer induction context.
-    fn with_loop_invariant<T>(
-        &mut self,
-        inv: Option<&Expr>,
-        f: impl FnOnce(&mut Self) -> T,
-    ) -> T {
+    fn with_loop_invariant<T>(&mut self, inv: Option<&Expr>, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved = self.loop_invariants.clone();
         if let Some(inv) = inv.filter(|inv| loop_invariant_supported(inv)) {
             self.loop_invariants.push(inv.clone());
@@ -4128,10 +4112,7 @@ impl<'a> Lowerer<'a> {
         names
     }
 
-    fn quantifier_candidate_relevant(
-        candidate: &Expr,
-        names: &BTreeSet<String>,
-    ) -> bool {
+    fn quantifier_candidate_relevant(candidate: &Expr, names: &BTreeSet<String>) -> bool {
         let text = expr_text(candidate);
         if text.is_empty() {
             return false;
@@ -4147,10 +4128,7 @@ impl<'a> Lowerer<'a> {
         // A fresh quantifier variable or a ghost expression can occur in a
         // goal without having been recorded by `record_value_facts`.
         for name in &names {
-            let simple = !name.is_empty()
-                && name
-                    .chars()
-                    .all(|c| c.is_alphanumeric() || c == '_')
+            let simple = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '_')
                 || name.starts_with("#qc");
             if simple || name.parse::<i128>().is_ok() {
                 candidates.push(contract_path(name.clone(), Span::dummy()));
@@ -4191,12 +4169,8 @@ impl<'a> Lowerer<'a> {
         {
             return true;
         }
-        lin_of(candidate).is_some_and(|linear| {
-            linear
-                .coeffs
-                .keys()
-                .any(|name| names.contains(name))
-        })
+        lin_of(candidate)
+            .is_some_and(|linear| linear.coeffs.keys().any(|name| names.contains(name)))
     }
 
     /// Check for a hypothesis of the form `left <= right` (or the integer
@@ -4208,9 +4182,9 @@ impl<'a> Lowerer<'a> {
             return false;
         };
         [-1, 0, 1].into_iter().any(|constant| {
-            diff.clone().checked_add(&LinExpr::constant(constant)).is_some_and(
-                |expected| goal.hypotheses.iter().any(|hyp| hyp.expr == expected),
-            )
+            diff.clone()
+                .checked_add(&LinExpr::constant(constant))
+                .is_some_and(|expected| goal.hypotheses.iter().any(|hyp| hyp.expr == expected))
         })
     }
 
@@ -4227,12 +4201,7 @@ impl<'a> Lowerer<'a> {
         goal: &Goal,
         candidates: &[Expr],
     ) -> Vec<Vec<Expr>> {
-        let fallback = || {
-            vec![vec![
-                candidates[0].clone();
-                params.len()
-            ]]
-        };
+        let fallback = || vec![vec![candidates[0].clone(); params.len()]];
         if params.len() != 2 || candidates.is_empty() {
             return fallback();
         }
@@ -4285,11 +4254,7 @@ impl<'a> Lowerer<'a> {
                     || lin_of(&value).is_none()
                     || !self.quantifier_candidate_in_goal(goal, &selection)
                     || !self.quantifier_candidate_in_goal(goal, &value)
-                    || !seen.insert(format!(
-                        "{}|{}",
-                        expr_text(&selection),
-                        expr_text(&value)
-                    ))
+                    || !seen.insert(format!("{}|{}", expr_text(&selection), expr_text(&value)))
                 {
                     continue;
                 }
@@ -4712,7 +4677,11 @@ impl<'a> Lowerer<'a> {
         let (path, args) = match &e.kind {
             ExprKind::Path { path, args } if args.is_empty() => (path, Vec::new()),
             ExprKind::Call { callee, args } => {
-                let ExprKind::Path { path, args: type_args } = &callee.kind else {
+                let ExprKind::Path {
+                    path,
+                    args: type_args,
+                } = &callee.kind
+                else {
                     return None;
                 };
                 if !type_args.is_empty() {
@@ -4745,10 +4714,7 @@ impl<'a> Lowerer<'a> {
                 ) {
                     if left.0 == right.0 {
                         if left.1 != right.1 {
-                            return Expr::new(
-                                ExprKind::Lit(Lit::Bool(*op == BinOp::Ne)),
-                                e.span,
-                            );
+                            return Expr::new(ExprKind::Lit(Lit::Bool(*op == BinOp::Ne)), e.span);
                         }
                         if left.2.len() != right.2.len() {
                             return e.clone();
@@ -4921,12 +4887,7 @@ impl<'a> Lowerer<'a> {
             if bytes.len() > 8
                 || conditions.iter().any(|condition| {
                     has_index_bound_guard(condition, &name, BinOp::Lt, 0)
-                        || has_index_bound_guard(
-                            condition,
-                            &name,
-                            BinOp::Ge,
-                            bytes.len() as i128,
-                        )
+                        || has_index_bound_guard(condition, &name, BinOp::Ge, bytes.len() as i128)
                 })
             {
                 continue;
@@ -4938,22 +4899,11 @@ impl<'a> Lowerer<'a> {
             // at least the array length.  Nat's non-negativity guard makes
             // the first branch vacuous, but retaining it also makes the split
             // valid for a signed index and fail closed if it is not vacuous.
-            let negative = contract_cmp(
-                BinOp::Lt,
-                &index,
-                &quantified_int(0, span),
-                span,
-            );
+            let negative = contract_cmp(BinOp::Lt, &index, &quantified_int(0, span), span);
             let mut negative_conditions = conditions.to_vec();
             negative_conditions.push(negative);
-            if !self.prove_contract_expr(
-                e,
-                positive,
-                &negative_conditions,
-                span,
-                statement,
-                tactic,
-            ) {
+            if !self.prove_contract_expr(e, positive, &negative_conditions, span, statement, tactic)
+            {
                 return Some(false);
             }
 
@@ -4980,12 +4930,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
 
-            let outside = contract_cmp(
-                BinOp::Ge,
-                &index,
-                &quantified_int(len, span),
-                span,
-            );
+            let outside = contract_cmp(BinOp::Ge, &index, &quantified_int(len, span), span);
             let mut outside_conditions = conditions.to_vec();
             outside_conditions.push(outside);
             return Some(self.prove_contract_expr(
@@ -5078,17 +5023,9 @@ impl<'a> Lowerer<'a> {
                 }
                 if left.1 != right.1 {
                     let value = *op == BinOp::Ne;
-                    let literal = Expr::new(
-                        ExprKind::Lit(Lit::Bool(value)),
-                        e.span,
-                    );
+                    let literal = Expr::new(ExprKind::Lit(Lit::Bool(value)), e.span);
                     return self.prove_contract_expr(
-                        &literal,
-                        positive,
-                        conditions,
-                        span,
-                        statement,
-                        tactic,
+                        &literal, positive, conditions, span, statement, tactic,
                     );
                 }
                 if left.2.len() != right.2.len() {
@@ -5097,9 +5034,11 @@ impl<'a> Lowerer<'a> {
                 let mut equality = if left.2.is_empty() {
                     Expr::new(ExprKind::Lit(Lit::Bool(true)), e.span)
                 } else {
-                    let mut parts = left.2.iter().zip(right.2.iter()).map(|(a, b)| {
-                        contract_cmp(BinOp::Eq, a, b, e.span)
-                    });
+                    let mut parts = left
+                        .2
+                        .iter()
+                        .zip(right.2.iter())
+                        .map(|(a, b)| contract_cmp(BinOp::Eq, a, b, e.span));
                     let Some(mut equality) = parts.next() else {
                         return false;
                     };
@@ -5118,14 +5057,8 @@ impl<'a> Lowerer<'a> {
                 if *op == BinOp::Ne {
                     equality = contract_not(&equality);
                 }
-                return self.prove_contract_expr(
-                    &equality,
-                    positive,
-                    conditions,
-                    span,
-                    statement,
-                    tactic,
-                );
+                return self
+                    .prove_contract_expr(&equality, positive, conditions, span, statement, tactic);
             }
         }
         // A literal outer branch needs no case split at all.  Besides being
@@ -5609,10 +5542,8 @@ impl<'a> Lowerer<'a> {
             ),
         )]);
         if record_shadow {
-            self.shadow_contract_defs.insert(
-                (name.to_string(), span.start),
-                self.contract_defs.clone(),
-            );
+            self.shadow_contract_defs
+                .insert((name.to_string(), span.start), self.contract_defs.clone());
         }
         self.contract_defs = std::mem::take(&mut self.contract_defs)
             .into_iter()
@@ -5706,11 +5637,11 @@ impl<'a> Lowerer<'a> {
         self.quantified_requires
             .iter()
             .any(|expr| expr_mentions_any(expr, &names))
-            || self.require_cases.iter().flatten().any(|hyp| {
-                hyp.coeffs
-                    .keys()
-                    .any(|key| ghost_mentions(key, name))
-            })
+            || self
+                .require_cases
+                .iter()
+                .flatten()
+                .any(|hyp| hyp.coeffs.keys().any(|key| ghost_mentions(key, name)))
             || (self.entry_names.contains(name)
                 && self
                     .fn_ensures
@@ -5780,9 +5711,10 @@ impl<'a> Lowerer<'a> {
         // declared invariant for the later back-edge proof; it must not be
         // assumed again by `require_cases_for_goal` after the state changed.
         let fold_state = self.lookup(name).is_some_and(|binding| binding.is_state)
-            && self.fold_specs.iter().any(|spec| {
-                spec.kind == "fold" && spec.slots.iter().any(|slot| slot == name)
-            });
+            && self
+                .fold_specs
+                .iter()
+                .any(|spec| spec.kind == "fold" && spec.slots.iter().any(|slot| slot == name));
         if fold_state {
             let names = BTreeSet::from([name.to_string()]);
             self.loop_invariants
@@ -5835,9 +5767,7 @@ impl<'a> Lowerer<'a> {
         // A loop body's definitions belong to its explicit step obligations;
         // installing one here could make it visible after a possibly empty
         // loop.  Keep those cases fail-closed instead of exporting the alias.
-        if self.fold_specs.is_empty()
-            && self.loop_invariants.is_empty()
-            && contract_def_expr(value)
+        if self.fold_specs.is_empty() && self.loop_invariants.is_empty() && contract_def_expr(value)
         {
             self.contract_defs.insert(name.to_string(), value.clone());
         }
@@ -5944,12 +5874,7 @@ impl<'a> Lowerer<'a> {
     /// Link a source pattern to the SSA result of a direct call.  Contract
     /// proofs are recorded at call lowering; this separate step runs after
     /// binding so it cannot accidentally prove them in the new scope.
-    fn link_call_result_for_value(
-        &mut self,
-        pattern: &Pattern,
-        value: &Expr,
-        typed: &Typed,
-    ) {
+    fn link_call_result_for_value(&mut self, pattern: &Pattern, value: &Expr, typed: &Typed) {
         let ExprKind::Call { callee, .. } = &value.kind else {
             return;
         };
@@ -6411,10 +6336,7 @@ impl<'a> Lowerer<'a> {
                     let fold_replacement: BTreeMap<String, Expr> = retired
                         .iter()
                         .map(|(name, _, old)| {
-                            (
-                                old.clone(),
-                                contract_path(name.clone(), Span::dummy()),
-                            )
+                            (old.clone(), contract_path(name.clone(), Span::dummy()))
                         })
                         .collect();
                     if !fold_replacement.is_empty() {
@@ -7023,9 +6945,11 @@ impl<'a> Lowerer<'a> {
             return Some((en.clone(), variant));
         }
         if segs.len() == 1 {
-            let mut found = self.table.enums.keys().filter(|en| {
-                self.canonical_variant_name(en, &v).is_some()
-            });
+            let mut found = self
+                .table
+                .enums
+                .keys()
+                .filter(|en| self.canonical_variant_name(en, &v).is_some());
             if let Some(en) = found.next() {
                 if found.next().is_none() {
                     let variant = self.canonical_variant_name(en, &v)?;
@@ -7100,9 +7024,7 @@ impl<'a> Lowerer<'a> {
                     .last()
                     .map(|i| i.name.clone())
                     .unwrap_or_default();
-                let tag = self
-                    .canonical_variant_name(enum_name, &tag)
-                    .unwrap_or(tag);
+                let tag = self.canonical_variant_name(enum_name, &tag).unwrap_or(tag);
                 let subs: Vec<(usize, &Pattern)> = args
                     .iter()
                     .flatten()
@@ -7402,8 +7324,8 @@ impl<'a> Lowerer<'a> {
                             });
                         let function_contract = self.function_contract_mentions(&name.name);
                         let loop_contract = self.loop_contract_mentions(&name.name);
-                        let in_loop = !self.fold_specs.is_empty()
-                            || !self.loop_invariants.is_empty();
+                        let in_loop =
+                            !self.fold_specs.is_empty() || !self.loop_invariants.is_empty();
                         if (function_contract && in_loop)
                             || (loop_contract && !state_update && !function_contract)
                         {
@@ -7698,13 +7620,16 @@ impl<'a> Lowerer<'a> {
                     .skip(body_depth.saturating_sub(1))
                     .flat_map(|scope| scope.keys().cloned())
                     .collect();
-                self.fold_done_paths.entry(exit).or_default().push(FoldDone {
-                    value: value.clone(),
-                    hyps: self.hyps.clone(),
-                    ranges: self.ranges.clone(),
-                    loop_invariants: self.loop_invariants.clone(),
-                    local_names,
-                });
+                self.fold_done_paths
+                    .entry(exit)
+                    .or_default()
+                    .push(FoldDone {
+                        value: value.clone(),
+                        hyps: self.hyps.clone(),
+                        ranges: self.ranges.clone(),
+                        loop_invariants: self.loop_invariants.clone(),
+                        local_names,
+                    });
                 let function_result = self
                     .fold_specs
                     .last()
@@ -12236,8 +12161,7 @@ impl<'a> Lowerer<'a> {
                     .filter(|(p, _)| !matches!(p.kind, ParamKind::AttrOnly(_)))
                     .map(|(_, ty)| ty.unwrap_or_else(|| path_type("?", span)))
                     .collect();
-                let generic_args =
-                    self.generic_substitutions(sig, type_args, &actual, Some(&r.ty));
+                let generic_args = self.generic_substitutions(sig, type_args, &actual, Some(&r.ty));
                 let v = self.emit(
                     Op::Call {
                         target: CallTarget::Builtin(target),
@@ -13094,14 +13018,7 @@ impl<'a> Lowerer<'a> {
                             seen_variants.insert(v);
                         }
                     }
-                    self.test_pattern(
-                        &arm.pattern,
-                        sval,
-                        &scrutinee_enum,
-                        span,
-                        arm_reg,
-                        next_reg,
-                    );
+                    self.test_pattern(&arm.pattern, sval, &scrutinee_enum, span, arm_reg, next_reg);
                 }
                 Pattern::Bind(id) if self.variant_of(&Path::single(id.clone())).is_some() => {
                     let tag = self
@@ -14081,21 +13998,16 @@ impl<'a> Lowerer<'a> {
         }
         if let Some((m, _)) = meas {
             let inv_hyps = inv.map(|e| self.loop_linear_hyps(e)).unwrap_or_default();
-            self.with_loop_invariant(inv, |this| {
-                match lin_div_in_context(m, &inv_hyps) {
-                    Some((lin, ax)) => {
-                        let g = this.make_goal(
-                            lin.neg(),
-                            &inv_hyps.iter().cloned().chain(ax).collect::<Vec<_>>(),
-                            "fold measure non-negative under the invariant".to_string(),
-                        );
-                        this.obligation(ObligationKind::Progress, g, span, "lia", None);
-                    }
-                    None => this.reject_unsupported_contract(
-                        span,
-                        "fold measure is not linear".into(),
-                    ),
+            self.with_loop_invariant(inv, |this| match lin_div_in_context(m, &inv_hyps) {
+                Some((lin, ax)) => {
+                    let g = this.make_goal(
+                        lin.neg(),
+                        &inv_hyps.iter().cloned().chain(ax).collect::<Vec<_>>(),
+                        "fold measure non-negative under the invariant".to_string(),
+                    );
+                    this.obligation(ObligationKind::Progress, g, span, "lia", None);
                 }
+                None => this.reject_unsupported_contract(span, "fold measure is not linear".into()),
             });
         }
         self.fold_specs.push(FoldSpec {
@@ -14301,30 +14213,22 @@ impl<'a> Lowerer<'a> {
             }
             let replacement: BTreeMap<String, Expr> = map
                 .iter()
-                .map(|(old, new)| {
-                    (
-                        old.clone(),
-                        contract_path(new.clone(), done.value.span),
-                    )
-                })
+                .map(|(old, new)| (old.clone(), contract_path(new.clone(), done.value.span)))
                 .collect();
             let mapped: BTreeSet<String> = map.keys().cloned().collect();
-            let unmapped: BTreeSet<String> = done
-                .local_names
-                .difference(&mapped)
-                .cloned()
-                .collect();
+            let unmapped: BTreeSet<String> =
+                done.local_names.difference(&mapped).cloned().collect();
             let mut hyps = Vec::new();
             for hyp in done.hyps {
                 let mut hyp = hyp;
                 for (old, new) in &map {
                     hyp = rename_ghost_expr(&hyp, old, new);
                 }
-                if hyp.coeffs.keys().any(|key| {
-                    unmapped
-                        .iter()
-                        .any(|name| ghost_mentions(key, name))
-                }) {
+                if hyp
+                    .coeffs
+                    .keys()
+                    .any(|key| unmapped.iter().any(|name| ghost_mentions(key, name)))
+                {
                     continue;
                 }
                 hyps.push(hyp);
@@ -14335,10 +14239,7 @@ impl<'a> Lowerer<'a> {
                 for (old, new) in &map {
                     key = rename_ghost_symbol(&key, old, new);
                 }
-                if unmapped
-                    .iter()
-                    .any(|name| ghost_mentions(&key, name))
-                {
+                if unmapped.iter().any(|name| ghost_mentions(&key, name)) {
                     continue;
                 }
                 ranges.insert(key, range);
@@ -14689,10 +14590,7 @@ impl<'a> Lowerer<'a> {
             .iter()
             .any(|(name, _, _)| self.entry_names.contains(name))
         {
-            self.reject_unsupported_contract(
-                span,
-                "fold local shadows an outer parameter".into(),
-            );
+            self.reject_unsupported_contract(span, "fold local shadows an outer parameter".into());
             return;
         }
         let lets = self.expanded_lets();
@@ -14713,7 +14611,10 @@ impl<'a> Lowerer<'a> {
                     Diagnostic::new(
                         ErrorCode::Name,
                         a.name.span,
-                        format!("`next` target `{}` is not a unique fold state slot", a.name.name),
+                        format!(
+                            "`next` target `{}` is not a unique fold state slot",
+                            a.name.name
+                        ),
                     )
                     .with_subcode("NOT_STATE"),
                 );

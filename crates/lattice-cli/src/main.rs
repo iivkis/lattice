@@ -682,9 +682,8 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
     // events; a program with no such events deliberately produces an empty v3
     // trace rather than invented events.
     let trace_path = args.value("trace");
-    let trace = trace_path.map(|_| {
-        std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(0))
-    });
+    let trace =
+        trace_path.map(|_| std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(0)));
     let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
     if let Some(recorder) = &trace {
         machine = machine.with_trace(recorder.clone());
@@ -739,7 +738,10 @@ fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
 
 /// Erasure options for an analysed program: the enum names of its type table,
 /// so enum values keep a layout when they cross a region boundary (§11.1).
-fn erase_options_for_core(a: &pipeline::Analyzed, core: &lattice_ast::core::CoreProgram) -> EraseOptions {
+fn erase_options_for_core(
+    a: &pipeline::Analyzed,
+    core: &lattice_ast::core::CoreProgram,
+) -> EraseOptions {
     let layout = a
         .expansion
         .as_ref()

@@ -589,10 +589,7 @@ fn replace(args: &Args, ctx: &Ctx, rest: &[String]) -> PkgResult<i32> {
     let mut p = locate()?;
     let _lock = ProjectLock::take(&p.dir)?;
     let mut replacements = p.manifest.replace.clone();
-    if let Some((_, old)) = replacements
-        .iter_mut()
-        .find(|(name, _)| name == &module)
-    {
+    if let Some((_, old)) = replacements.iter_mut().find(|(name, _)| name == &module) {
         *old = target.clone();
     } else {
         replacements.push((module.clone(), target.clone()));
@@ -675,7 +672,10 @@ fn release_check(args: &Args, _rest: &[String]) -> PkgResult<i32> {
         return Err(PkgError::new(
             ErrorCode::Package,
             "EDITION",
-            format!("edition `{}` is not supported for release", manifest.edition),
+            format!(
+                "edition `{}` is not supported for release",
+                manifest.edition
+            ),
         ));
     }
     if let Some((module, _, _)) = manifest
@@ -751,7 +751,10 @@ fn release_check(args: &Args, _rest: &[String]) -> PkgResult<i32> {
         format!("v{}", manifest.version)
     };
     let lines = vec![
-        format!("release-check passed for {} {}", manifest.module, manifest.version),
+        format!(
+            "release-check passed for {} {}",
+            manifest.module, manifest.version
+        ),
         format!("git tag {tag}"),
         format!("git push origin {tag}"),
     ];
