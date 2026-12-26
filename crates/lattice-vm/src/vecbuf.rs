@@ -1,0 +1,291 @@
+//! The owned-vector runtime (§12.2 `Vec[T]`).
+//!
+//! A `Vec` is a heap object at a stable address, the same shape as a `String`
+//! plus the element size:
+//!
+//! ```text
+//! offset 0  : u64 len        number of live elements
+//! offset 8  : u64 cap        element capacity
+//! offset 16 : u64 data       an ordinary allocation of `cap * elem_size` bytes
+//! offset 24 : u64 elem_size  bytes per element, fixed by the first push
+//! ```
+//!
+//! The object never moves, so `push(&mut self, v: own T)` grows the element
+//! block without rebinding the owner — a vector passed as `&mut Vec[T]` is
+//! appended to in place.
+//!
+//! Elements are kept as values here, not as bytes: an aggregate element is a
+//! `Value::Agg`, and a byte buffer would have to invent an encoding per element
+//! type. The native runtime stores the same elements as `elem_size` bytes, so the
+//! two executors agree on the length, the order and what a later `get` returns.
+//! This slice holds `Copy` elements only — the front end refuses the rest until
+//! element drop glue exists — so `clear` and `free` release the block and never
+//! an element.
+
+use crate::derive::{DerivedHost, DerivedResult};
+use crate::machine::Trap;
+use crate::value::Value;
+
+/// Bytes of the `Vec` object itself.
+pub const VECTOR_OBJECT_BYTES: usize = 64;
+const LEN_OFFSET: usize = 0;
+const CAP_OFFSET: usize = 8;
+const DATA_OFFSET: usize = 16;
+const ELEM_SIZE_OFFSET: usize = 24;
+/// Elements the first push reserves.
+const MIN_CAPACITY: u64 = 8;
+
+/// Whether `target` is one of the vector runtime's builtins.
+pub fn is_builtin(target: &str) -> bool {
+    target.starts_with("__lat_vec_")
+}
+
+fn require(args: &[Value], count: usize, operation: &str) -> Result<(), Trap> {
+    if args.len() != count {
+        return Err(Trap::Runtime(format!(
+            "`{operation}` expects {count} argument(s), got {}",
+            args.len()
+        )));
+    }
+    Ok(())
+}
+
+fn read_u64(host: &dyn DerivedHost, ptr: u32, offset: usize) -> Result<u64, Trap> {
+    let bytes = host.arena().read(ptr, offset, 8)?;
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(word))
+}
+
+fn write_u64(host: &mut dyn DerivedHost, ptr: u32, offset: usize, value: u64) -> Result<(), Trap> {
+    host.arena_mut().write(ptr, offset, &value.to_le_bytes())
+}
+
+fn object_of(value: &Value, operation: &str) -> Result<u32, Trap> {
+    match value {
+        Value::Ptr(ptr) => Ok(*ptr),
+        other => Err(Trap::Unsupported(format!(
+            "`{operation}` needs a vector, got `{other:?}`"
+        ))),
+    }
+}
+
+/// Execute one `__lat_vec_*` builtin.
+pub fn execute(
+    target: &str,
+    args: &[Value],
+    host: &mut dyn DerivedHost,
+) -> Result<DerivedResult, Trap> {
+    let operation = target
+        .strip_prefix("__lat_vec_")
+        .ok_or_else(|| Trap::Runtime(format!("malformed vector call `{target}`")))?;
+    match operation {
+        "new" => {
+            require(args, 0, operation)?;
+            let object = host.arena_mut().alloc(VECTOR_OBJECT_BYTES)?;
+            for offset in [LEN_OFFSET, CAP_OFFSET, DATA_OFFSET, ELEM_SIZE_OFFSET] {
+                write_u64(host, object, offset, 0)?;
+            }
+            host.vector_elements(object);
+            Ok(DerivedResult::plain(Value::Ptr(object)))
+        }
+        "push" => {
+            require(args, 2, operation)?;
+            let object = object_of(&args[0], operation)?;
+            // The element size is a property of the static type, so the native
+            // runtime takes it from the emitter and this one does not need it:
+            // the element is already a value. The capacity still grows by
+            // elements, which is what `len == cap` has to mean in both.
+            let size = 1u64;
+            let len = read_u64(host, object, LEN_OFFSET)?;
+            let capacity = read_u64(host, object, CAP_OFFSET)?;
+            if capacity == 0 {
+                // The element block is allocated on the first push: an empty
+                // vector owns nothing yet, exactly like the C runtime.
+                let data = host.arena_mut().alloc((MIN_CAPACITY * size) as usize)?;
+                write_u64(host, object, CAP_OFFSET, MIN_CAPACITY)?;
+                write_u64(host, object, DATA_OFFSET, u64::from(data))?;
+            } else if len == capacity {
+                let grown = capacity * 2;
+                let old = read_u64(host, object, DATA_OFFSET)? as u32;
+                let next = host.arena_mut().alloc((grown * size) as usize)?;
+                if len != 0 {
+                    let bytes = host.arena().read(old, 0, (len * size) as usize)?.to_vec();
+                    host.arena_mut().write(next, 0, &bytes)?;
+                }
+                host.arena_mut().free(old)?;
+                write_u64(host, object, CAP_OFFSET, grown)?;
+                write_u64(host, object, DATA_OFFSET, u64::from(next))?;
+            }
+            host.vector_elements(object).push(args[1].clone());
+            let len = read_u64(host, object, LEN_OFFSET)? + 1;
+            write_u64(host, object, LEN_OFFSET, len)?;
+            Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
+        }
+        "len" => {
+            require(args, 1, operation)?;
+            let object = object_of(&args[0], operation)?;
+            let len = read_u64(host, object, LEN_OFFSET)?;
+            Ok(DerivedResult::plain(Value::Int(i128::from(len))))
+        }
+        "clear" => {
+            require(args, 1, operation)?;
+            let object = object_of(&args[0], operation)?;
+            write_u64(host, object, LEN_OFFSET, 0)?;
+            host.vector_elements(object).clear();
+            Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
+        }
+        "free" => {
+            require(args, 1, operation)?;
+            let object = object_of(&args[0], operation)?;
+            let data = read_u64(host, object, DATA_OFFSET)? as u32;
+            if data != 0 {
+                host.arena_mut().free(data)?;
+                write_u64(host, object, DATA_OFFSET, 0)?;
+            }
+            host.drop_vector(object);
+            host.arena_mut().free(object)?;
+            Ok(DerivedResult::plain(Value::Unit))
+        }
+        other => Err(Trap::Runtime(format!(
+            "unknown vector runtime operation `{other}`"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::derive::DerivedHost;
+    use crate::machine::Arena;
+    use std::collections::BTreeMap;
+
+    struct Host {
+        arena: Arena,
+        vectors: BTreeMap<u32, Vec<Value>>,
+    }
+
+    impl DerivedHost for Host {
+        fn arena(&self) -> &Arena {
+            &self.arena
+        }
+        fn arena_mut(&mut self) -> &mut Arena {
+            &mut self.arena
+        }
+        fn call_default(&mut self, type_name: &str) -> Result<Value, Trap> {
+            Err(Trap::NoSuchFunction(type_name.to_string()))
+        }
+        fn vector_elements(&mut self, object: u32) -> &mut Vec<Value> {
+            self.vectors.entry(object).or_default()
+        }
+        fn drop_vector(&mut self, object: u32) {
+            self.vectors.remove(&object);
+        }
+    }
+
+    fn host() -> Host {
+        Host {
+            arena: Arena::new(1 << 16),
+            vectors: BTreeMap::new(),
+        }
+    }
+
+    fn new_vector(h: &mut Host) -> u32 {
+        let DerivedResult { value, .. } = execute("__lat_vec_new", &[], h).unwrap();
+        let Value::Ptr(object) = value else {
+            panic!("`Vec::new` is an object");
+        };
+        object
+    }
+
+    fn push(h: &mut Host, object: u32, value: i128) {
+        execute(
+            "__lat_vec_push",
+            &[Value::Ptr(object), Value::Int(value)],
+            h,
+        )
+        .unwrap();
+    }
+
+    fn len(h: &mut Host, object: u32) -> i128 {
+        let DerivedResult { value, .. } =
+            execute("__lat_vec_len", &[Value::Ptr(object)], h).unwrap();
+        let Value::Int(len) = value else {
+            panic!("a length");
+        };
+        len
+    }
+
+    /// Elements come back in the order they were pushed, across the capacity
+    /// boundary that makes the element block move.
+    #[test]
+    fn push_keeps_order_across_growth() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        for value in 0..11 {
+            push(&mut h, object, value);
+        }
+        assert_eq!(len(&mut h, object), 11);
+        let elements = h.vector_elements(object).clone();
+        assert_eq!(
+            elements,
+            (0..11).map(Value::Int).collect::<Vec<_>>(),
+            "order survives reallocation"
+        );
+    }
+
+    /// The object address is stable; growth replaces only the element block.
+    #[test]
+    fn growth_reallocates_elements_only() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        push(&mut h, object, 1);
+        let before = read_u64(&h, object, DATA_OFFSET).unwrap();
+        for value in 2..10 {
+            push(&mut h, object, value);
+        }
+        let after = read_u64(&h, object, DATA_OFFSET).unwrap();
+        assert_ne!(before, after, "the element block moved");
+        assert_eq!(len(&mut h, object), 9);
+    }
+
+    /// A vector of `Agg` elements holds values, not bytes: nested aggregates
+    /// round-trip unchanged.
+    #[test]
+    fn aggregate_elements_round_trip() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        let element = Value::Agg(vec![Value::Int(1), Value::Bool(true)]);
+        execute(
+            "__lat_vec_push",
+            &[Value::Ptr(object), element.clone()],
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(h.vector_elements(object).clone(), vec![element]);
+    }
+
+    /// `clear` keeps the block and empties the vector.
+    #[test]
+    fn clear_empties_without_freeing_the_block() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        push(&mut h, object, 1);
+        let data = read_u64(&h, object, DATA_OFFSET).unwrap();
+        execute("__lat_vec_clear", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(len(&mut h, object), 0);
+        assert_eq!(read_u64(&h, object, DATA_OFFSET).unwrap(), data);
+        assert!(h.vector_elements(object).is_empty());
+    }
+
+    /// `free` releases the element block and the object; a second free traps.
+    #[test]
+    fn free_releases_elements_and_object() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        push(&mut h, object, 7);
+        execute("__lat_vec_free", &[Value::Ptr(object)], &mut h).unwrap();
+        assert!(!h.vectors.contains_key(&object));
+        assert!(execute("__lat_vec_free", &[Value::Ptr(object)], &mut h).is_err());
+    }
+}

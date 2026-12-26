@@ -243,6 +243,29 @@ else
     fi
 fi
 
+# 4f. Owned `Vec[T]` (§12.2): the object has a stable address, the element block
+#     is reallocated on growth, and appends through a `&mut Vec[u64]` parameter
+#     must add to the caller's vector. Both executors must agree.
+vecbuf_vm=$("$LAT" run "$root/scripts/vecbuf.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (vector)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/vecbuf.lat" --target llvm -o "$tmp/vecbuf" >"$tmp/vecbuf.log" 2>&1; then
+    say "vm == llvm (vector)" "FAILED — see $tmp/vecbuf.log"
+    fail=1
+else
+    "$tmp/vecbuf" >/dev/null 2>&1
+    vecbuf_native=$?
+    if [ -z "$vecbuf_vm" ]; then
+        say "vm == llvm (vector)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$vecbuf_native" -eq "$vecbuf_vm" ]; then
+        say "vm == llvm (vector)" "ok ($vecbuf_vm from both)"
+    else
+        say "vm == llvm (vector)" "MISMATCH — vm=$vecbuf_vm native=$vecbuf_native"
+        fail=1
+    fi
+fi
+
 # 5. The VM is the executor that works: prove it once per run.
 if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
     say "vm run pow10(3)" "ok (1000)"

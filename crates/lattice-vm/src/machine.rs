@@ -271,6 +271,10 @@ pub struct Machine<'p> {
     caps: Vec<String>,
     /// The trace sink (§12.6): capability checks are recorded when present.
     trace: Option<Arc<Recorder>>,
+    /// Element values of live owned vectors, keyed by the object's pointer
+    /// (§12.2 `Vec[T]`). The object header carries the length; the values live
+    /// here because an aggregate element has no byte encoding of its own.
+    vectors: std::collections::BTreeMap<u32, Vec<Value>>,
 }
 
 impl crate::derive::DerivedHost for Machine<'_> {
@@ -280,6 +284,14 @@ impl crate::derive::DerivedHost for Machine<'_> {
 
     fn arena_mut(&mut self) -> &mut Arena {
         &mut self.arena
+    }
+
+    fn vector_elements(&mut self, object: u32) -> &mut Vec<Value> {
+        self.vectors.entry(object).or_default()
+    }
+
+    fn drop_vector(&mut self, object: u32) {
+        self.vectors.remove(&object);
     }
 
     fn call_default(&mut self, type_name: &str) -> Result<Value, Trap> {
@@ -328,6 +340,7 @@ impl<'p> Machine<'p> {
             runtime: Box::new(NoRuntime),
             caps: Vec::new(),
             trace: None,
+            vectors: std::collections::BTreeMap::new(),
         }
     }
 
@@ -733,6 +746,18 @@ impl<'p> Machine<'p> {
                 let mut vals = Vec::with_capacity(args.len());
                 for (a, _) in args {
                     vals.push(self.value(env, *a)?);
+                }
+                if crate::vecbuf::is_builtin(target) {
+                    let executed = crate::vecbuf::execute(target, &vals, self)?;
+                    for (index, replacement) in executed.updates {
+                        let Some((operand, _)) = args.get(index) else {
+                            return Err(Trap::Runtime(
+                                "vector runtime update operand is out of range".into(),
+                            ));
+                        };
+                        env.insert(*operand, replacement);
+                    }
+                    return Ok(Some(executed.value));
                 }
                 if crate::strbuf::is_builtin(target) {
                     let executed = crate::strbuf::execute(target, &vals, self)?;

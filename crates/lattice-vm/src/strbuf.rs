@@ -242,6 +242,10 @@ mod tests {
         fn call_default(&mut self, type_name: &str) -> Result<Value, Trap> {
             Err(Trap::NoSuchFunction(type_name.to_string()))
         }
+        fn vector_elements(&mut self, _object: u32) -> &mut Vec<Value> {
+            unreachable!("the string runtime never touches vector elements")
+        }
+        fn drop_vector(&mut self, _object: u32) {}
     }
 
     fn host() -> Host {

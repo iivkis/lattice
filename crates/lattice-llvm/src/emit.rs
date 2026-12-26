@@ -766,6 +766,119 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
     let _ = writeln!(e.out, "}}");
 }
 
+/// Emit a call into the hosted owned-vector runtime (§12.2 `Vec[T]`).
+///
+/// The object is the same shape as a `String` plus the element size, so the
+/// element block can be reallocated while the vector keeps its address. The
+/// runtime copies `elem_size` bytes per element: a scalar is spilled to a stack
+/// slot first (a `Call` operand of integer type is a value, not an address),
+/// while an aggregate operand is already the pointer to its memory.
+fn emit_vector_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], dst: Option<u32>) {
+    let arg = |index: usize| -> Option<(u32, LirTy)> { args.get(index).cloned() };
+    let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
+        "new" => (e.need_intrinsic("lat_vec_new", "ptr", &[]), "ptr", vec![]),
+        "push" => match (arg(0), arg(1)) {
+            (Some((vector, _)), Some((element, ty))) => {
+                let size = ty.size().unwrap_or(8).max(1);
+                let pointer = match ty {
+                    LirTy::Struct { .. } | LirTy::Ptr { .. } => format!("ptr %v{element}"),
+                    LirTy::Int { .. } | LirTy::Bool | LirTy::Float { .. } => {
+                        let Some(slot) = e.fresh_value() else {
+                            e.fail("no fresh SSA id for a vector element spill");
+                            return;
+                        };
+                        let _ = writeln!(e.out, "  %v{slot} = alloca i8, i64 {size}, align 8");
+                        let _ = writeln!(
+                            e.out,
+                            "  store {} %v{element}, ptr %v{slot}, align {size}",
+                            ir_ty(&ty)
+                        );
+                        format!("ptr %v{slot}")
+                    }
+                    other => {
+                        e.fail(format!("cannot store a `{other:?}` element in a vector"));
+                        return;
+                    }
+                };
+                (
+                    e.need_intrinsic("lat_vec_push", "void", &["ptr", "ptr", "i64"]),
+                    "void",
+                    vec![format!("ptr %v{vector}"), pointer, format!("i64 {size}")],
+                )
+            }
+            _ => {
+                e.fail("`Vec::push` needs the vector and one element");
+                return;
+            }
+        },
+        "len" => match arg(0) {
+            Some((vector, _)) => (
+                e.need_intrinsic("lat_vec_len", "i64", &["ptr"]),
+                "i64",
+                vec![format!("ptr %v{vector}")],
+            ),
+            None => {
+                e.fail("`Vec::len` needs a receiver");
+                return;
+            }
+        },
+        "clear" => match arg(0) {
+            Some((vector, _)) => (
+                e.need_intrinsic("lat_vec_clear", "void", &["ptr"]),
+                "void",
+                vec![format!("ptr %v{vector}")],
+            ),
+            None => {
+                e.fail("`Vec::clear` needs a receiver");
+                return;
+            }
+        },
+        "free" => match arg(0) {
+            Some((vector, _)) => (
+                e.need_intrinsic("lat_vec_free", "void", &["ptr"]),
+                "void",
+                vec![format!("ptr %v{vector}")],
+            ),
+            None => {
+                e.fail("`Vec::free` needs a receiver");
+                return;
+            }
+        },
+        other => {
+            e.fail(format!("unknown vector runtime operation `{other}`"));
+            return;
+        }
+    };
+    let call = format!("@{symbol}({})", arguments.join(", "));
+    match (dst, ret) {
+        (Some(dst), "void") => {
+            let _ = writeln!(e.out, "  call void {call}");
+            let _ = writeln!(e.out, "  %v{dst} = add i64 0, 0 ; unit");
+            e.types.insert(dst, LirTy::u64());
+        }
+        (Some(dst), "i64") => {
+            let _ = writeln!(e.out, "  %v{dst} = call i64 {call}");
+            e.types.insert(dst, LirTy::u64());
+        }
+        (Some(dst), _) => {
+            let _ = writeln!(e.out, "  %v{dst} = call ptr {call}");
+            e.types.insert(
+                dst,
+                LirTy::Ptr {
+                    to: Box::new(LirTy::u64()),
+                    mutable: true,
+                },
+            );
+        }
+        (None, "void") => {
+            let _ = writeln!(e.out, "  call void {call}");
+        }
+        (None, _) => {
+            let _ = writeln!(e.out, "  %lat_vec.tmp = call {ret} {call}");
+        }
+    }
+}
+
 /// Emit a call into the hosted owned-string runtime (§12.2 `String`).
 ///
 /// The layout is the C runtime's: a 64-byte object holding `{len, cap, data}`
@@ -1516,6 +1629,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             rets,
             aggregate,
         } => {
+            if let Some(operation) = target.strip_prefix("__lat_vec_") {
+                emit_vector_runtime(e, operation, args, dst);
+                return;
+            }
             if let Some(operation) = target.strip_prefix("__lat_str_") {
                 emit_string_runtime(e, operation, args, dst);
                 return;

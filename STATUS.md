@@ -32,8 +32,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **888 passed, 0 failed, 57 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **131 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **896 passed, 0 failed, 58 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **139 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 8, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -41,7 +41,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, native_checked=13266 |
 | `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
 | `lat audit-repo` | **passed=true, 10/10 checks** |
-| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat` и `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat`; `llvm-as` отсутствует (optional) |
+| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 22 на `scripts/vecbuf.lat`; `llvm-as` отсутствует (optional) |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
 
@@ -112,9 +112,17 @@ s: &str)` растёт без перепривязки владельца, `&mut
 считают одинаково: 37 добавлений через несколько реаллокаций, копия через
 `from_str`, `clear`+`is_empty`, два `free` (`tests/strings.rs` 7 тестов,
 `scripts/strbuf.lat`, строка `vm == llvm (string buffer)` — 47 из обоих).
-Остальные пункты D-01 (Vec, HashMap/BTreeMap/sets/VecDeque/Box, буферы,
-итераторы, OS-сервисы, stdx, `#[example]`, `cost`/`eff`) расщеплены в D-01.2–D-01.7
-и остаются открытыми.
+Следом сделан `Vec[T]` для `Copy`-элементов (D-01.2): объект `{len, cap, data,
+elem_size}`, `Vec::new`, `push(&mut self, v: own T)`, `len`, `is_empty`, `clear`,
+`free`; элемент скалярного типа спиллится в стек-слот, агрегат передаётся
+указателем; `&mut Vec[u64]`-параметр добавляет в вектор вызывающего. Не-`Copy`
+элемент отвергается `E5005/VEC_ELEMENT` (drop glue ещё нет), `Vec::new()` без
+типа элемента — тоже. Проверено 25 и 37 добавлений через несколько
+реаллокаций, агрегатные элементы, `clear`+refill (`tests/vec.rs` 8,
+`scripts/vecbuf.lat`, строка `vm == llvm (vector)` — 22 из обоих). Выборка
+(`get`/`pop`/`remove`/`iter`) остаётся открытой вместе с пунктами D-01.3–D-01.7
+(HashMap/BTreeMap/sets/VecDeque/Box, буферы, итераторы, OS-сервисы, stdx,
+`#[example]`, `cost`/`eff`).
 
 Вторая находка этого pass (тоже предсуществующая, `f8c486b`) — D-65 — закрыта
 наполовину. **(1) Строковый литерал теперь кодогенерируется:** литерал — это

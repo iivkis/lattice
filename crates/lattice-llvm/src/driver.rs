@@ -208,6 +208,68 @@ void lat_str_free(void *s) {
   lat_free(s);
 }
 
+/* --- owned vectors (§12.2 `Vec[T]`) -------------------------------------
+   The same shape as `String`, with the element size in the object:
+
+     offset 0 : u64 len        number of live elements
+     offset 8 : u64 cap        element capacity
+     offset 16: u64 data       an ordinary allocation of `cap * elem_size` bytes
+     offset 24: u64 elem_size  bytes per element, fixed by the first push
+
+   `Vec::new` has no element to look at, so the size is recorded by the first
+   `push` — the type is static, every push of one vector carries the same size,
+   and the runtime checks that they agree instead of trusting them. A vector
+   holds `Copy` elements in this slice (the front end refuses the rest): there is
+   no element drop glue yet. */
+#define LAT_VECTOR_OBJECT 64u
+#define LAT_VECTOR_MIN_CAPACITY 8u
+
+static uint64_t *lat_vec_fields(void *v) { return (uint64_t *)v; }
+
+void *lat_vec_new(void) {
+  void *v = lat_alloc(LAT_VECTOR_OBJECT);
+  uint64_t *f = lat_vec_fields(v);
+  f[0] = 0;
+  f[1] = 0;
+  f[2] = 0;
+  f[3] = 0;
+  return v;
+}
+
+void lat_vec_push(void *v, const void *element, uint64_t elem_size) {
+  uint64_t *f = lat_vec_fields(v);
+  if (elem_size == 0) abort();
+  if (f[3] == 0) {
+    f[3] = elem_size;
+    f[1] = LAT_VECTOR_MIN_CAPACITY;
+    f[2] = (uint64_t)(uintptr_t)lat_alloc(f[1] * elem_size);
+  } else if (f[3] != elem_size) {
+    abort(); /* one vector, one element type */
+  }
+  if (f[0] == f[1]) {
+    uint64_t grown = f[1] * 2;
+    void *next = lat_alloc(grown * elem_size);
+    memcpy(next, (void *)(uintptr_t)f[2], (size_t)(f[0] * elem_size));
+    lat_free((void *)(uintptr_t)f[2]);
+    f[2] = (uint64_t)(uintptr_t)next;
+    f[1] = grown;
+  }
+  memcpy((char *)(uintptr_t)f[2] + (size_t)(f[0] * elem_size), element,
+         (size_t)elem_size);
+  f[0] += 1;
+}
+
+uint64_t lat_vec_len(void *v) { return lat_vec_fields(v)[0]; }
+
+void lat_vec_clear(void *v) { lat_vec_fields(v)[0] = 0; }
+
+void lat_vec_free(void *v) {
+  if (v == NULL) return;
+  void *data = (void *)(uintptr_t)lat_vec_fields(v)[2];
+  if (data != NULL) lat_free(data);
+  lat_free(v);
+}
+
 uint64_t lat_alloc_len(const void *p) {
   if (p == NULL) abort();
   const LatHeader *h = (const LatHeader *)((const char *)p - LAT_HEADER_BYTES);
@@ -241,8 +303,13 @@ fn needs_hosted_runtime(ir: &str) -> bool {
         "declare void @lat_free(ptr)",
         "declare i64 @lat_alloc_len(ptr)",
     ];
+    // The owned-string and owned-vector runtimes of §12.2 are self-contained
+    // but live in the same translation unit as the allocator they use.
+    const RUNTIME_FAMILIES: [&str; 2] = ["@lat_str_", "@lat_vec_"];
     ir.lines().any(|line| {
-        DECLARATIONS.contains(&line) || line.starts_with("declare ") && line.contains("@lat_str_")
+        DECLARATIONS.contains(&line)
+            || line.starts_with("declare ")
+                && RUNTIME_FAMILIES.iter().any(|family| line.contains(family))
     })
 }
 

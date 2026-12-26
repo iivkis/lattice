@@ -1,0 +1,26 @@
+// `Vec[T]` of §12.2 keeps its elements in a heap object at a stable address, the
+// same shape as `String` plus the element size, so `push(&mut self, v)` grows the
+// element block without rebinding the owner. This fixture crosses the capacity
+// boundary several times, appends through a `&mut Vec[u64]` parameter, and clears
+// and refills the same vector; `scripts/native-check.sh` compares the VM with the
+// native executable.
+fn fill(v: &mut Vec[u64], n: u64) {
+    let mut i = 0;
+    while i < n {
+        v.push(i * 3);
+        i = i + 1;
+    }
+}
+
+pub fn main() -> i64 {
+    let mut v: own Vec[u64] = Vec::new();
+    fill(&mut v, 19);
+    let first = v.len() as i64;
+    let empty = if v.is_empty() { 1 } else { 0 };
+    v.clear();
+    let cleared = v.len() as i64;
+    fill(&mut v, 3);
+    let refilled = v.len() as i64;
+    v.free();
+    first + empty * 7 + cleared + refilled
+}

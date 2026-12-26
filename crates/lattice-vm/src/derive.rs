@@ -39,6 +39,16 @@ pub trait DerivedHost {
     /// frees its byte blocks while a program appends (§12.2 `String`).
     fn arena_mut(&mut self) -> &mut Arena;
     fn call_default(&mut self, type_name: &str) -> Result<Value, Trap>;
+    /// Elements of an owned vector (§12.2 `Vec[T]`).
+    ///
+    /// The VM keeps elements as values rather than bytes: an aggregate element
+    /// is a `Value::Agg`, and a byte buffer would have to invent an encoding per
+    /// element type. The native runtime stores the same elements as
+    /// `elem_size` bytes, so the two executors agree on the length, the order
+    /// and on what a later `get` returns.
+    fn vector_elements(&mut self, object: u32) -> &mut Vec<Value>;
+    /// Forget (and with it release) the elements of a freed vector.
+    fn drop_vector(&mut self, object: u32);
 }
 
 pub fn execute(

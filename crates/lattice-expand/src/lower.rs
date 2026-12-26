@@ -10485,6 +10485,22 @@ fn associated_constructor(
                 span,
             ))
         }
+        // `Vec::new() -> own Self`: the element type comes from the declared
+        // result type or the explicit path arguments; there is no element to
+        // infer it from, so an unannotated `Vec::new` is reported, not guessed.
+        ("Vec", "new") => {
+            let inner = expected
+                .as_ref()
+                .map(|t| t.strip_mode())
+                .filter(|t| head_name(t) == owner)
+                .cloned();
+            Some(Type::new(
+                TypeKind::Own(Box::new(
+                    inner.unwrap_or_else(|| named_type(owner, explicit.to_vec(), span)),
+                )),
+                span,
+            ))
+        }
         ("Str", "new") => Some(path_type(owner, span)),
         ("Arr", "from_static") => {
             let inner = expected
@@ -10804,6 +10820,194 @@ impl<'a> Lowerer<'a> {
             ty,
             label: Label::Public,
         }))
+    }
+
+    /// Lower `Vec::new()` to the owned-vector runtime (§12.2).
+    ///
+    /// The object records the element size on its first push, so the constructor
+    /// needs only the element *type* — from the declared result type. A `Vec` in
+    /// this slice holds `Copy` elements: element drop glue (freeing each `own T`
+    /// on `clear`/`free`) does not exist yet, and silently leaking them would be
+    /// worse than refusing.
+    fn lower_vec_ctor(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        else {
+            return Ok(None);
+        };
+        if path.segments.len() != 2 || path.segments[0].name != "Vec" {
+            return Ok(None);
+        }
+        if path.segments[1].name != "new" {
+            return Ok(None);
+        }
+        if !args.is_empty() {
+            return Err(
+                Diagnostic::new(ErrorCode::Type, span, "`Vec::new` expects no arguments")
+                    .with_subcode("TYPE_MISMATCH"),
+            );
+        }
+        let ty = associated_constructor(path, explicit, &self.expected, span).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                "cannot determine the element type of `Vec::new`; annotate the binding as \
+                 `own Vec[T]` or write `Vec[T]::new()`",
+            )
+            .with_subcode("VEC_ELEMENT")
+        })?;
+        let element = elem_of(ty.strip_mode()).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                "cannot determine the element type of `Vec::new`; annotate the binding as \
+                 `own Vec[T]` or write `Vec[T]::new()`",
+            )
+            .with_subcode("VEC_ELEMENT")
+        })?;
+        if head_name(&element) == "?" {
+            return Err(Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                "cannot determine the element type of `Vec::new`; annotate the binding as \
+                 `own Vec[T]` or write `Vec[T]::new()`",
+            )
+            .with_subcode("VEC_ELEMENT"));
+        }
+        if !self.table.holds(&element, "Copy") {
+            return Err(Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                format!(
+                    "`Vec[{}]` needs element drop glue for a non-`Copy` element, which this \
+                     slice does not have yet (DEVIATIONS D-01.2); only `Copy` elements can be \
+                     stored and released without leaking",
+                    element.describe()
+                ),
+            )
+            .with_subcode("VEC_ELEMENT"));
+        }
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_vec_new".to_string()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+        Ok(Some(Typed {
+            op: Operand::Value(value),
+            ty,
+            label: Label::Public,
+        }))
+    }
+
+    /// The `Vec[T]` methods of §12.2, executed by the owned-vector runtime.
+    ///
+    /// Like a `String`, the object has a stable address, so `push(&mut self, v)`
+    /// and `clear(&mut self)` mutate the receiver in place and a `&mut Vec[T]`
+    /// parameter appends to the caller's vector.
+    fn lower_vec_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        if head_name(receiver) != "Vec" {
+            return Ok(None);
+        }
+        let u64_ty = || path_type("u64", span);
+        let element = elem_of(receiver.strip_mode());
+        // Refuse a non-`Copy` element before anything is emitted: element drop
+        // glue does not exist yet, so an append would leak (§12.2, D-01.2).
+        if matches!(name, "push" | "clear" | "free" | "close" | "drop") {
+            if let Some(element) = element.as_ref() {
+                if !self.table.holds(element, "Copy") {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        format!(
+                            "`Vec[{}]` needs element drop glue for a non-`Copy` element, \
+                             which this slice does not have yet (DEVIATIONS D-01.2); only \
+                             `Copy` elements can be stored and released without leaking",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                }
+            }
+        }
+        let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
+            let value = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin(target.to_string()),
+                    nargs: operands.len() as u32,
+                },
+                operands,
+                vec![],
+            );
+            self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+            Typed {
+                op: Operand::Value(value),
+                ty,
+                label: Label::Public,
+            }
+        };
+        let typed = match name {
+            "len" | "is_empty" => {
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Erasure,
+                            span,
+                            "`Vec::len` produced a literal instead of a runtime length",
+                        )
+                        .with_subcode("VEC_ELEMENT"))
+                    }
+                };
+                if name == "len" {
+                    length
+                } else {
+                    let zero = self.const_operand(0, u64_ty());
+                    let v = self.emit(
+                        Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                        vec![value, zero],
+                        vec![],
+                    );
+                    Typed {
+                        op: Operand::Value(v),
+                        ty: path_type("bool", span),
+                        label: Label::Public,
+                    }
+                }
+            }
+            "push" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::push` expects one element",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                builtin("__lat_vec_push", vec![ops[0], ops[1]], Type::unit(span))
+            }
+            "clear" => builtin("__lat_vec_clear", vec![ops[0]], Type::unit(span)),
+            "free" | "close" | "drop" => builtin("__lat_vec_free", vec![ops[0]], Type::unit(span)),
+            _ => return Ok(None),
+        };
+        Ok(Some(typed))
     }
 
     /// The `String` methods of §12.2, executed by the owned-string runtime.
@@ -11393,6 +11597,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(string) = self.lower_string_ctor(callee, args, span)? {
             return Ok(string);
+        }
+        if let Some(vector) = self.lower_vec_ctor(callee, args, span)? {
+            return Ok(vector);
         }
         if let ExprKind::Path {
             path,
@@ -12723,6 +12930,13 @@ impl<'a> Lowerer<'a> {
             && self
                 .receiver_type(recv)
                 .is_some_and(|ty| head_name(&ty) == "String");
+        // `Vec::push`/`clear` take `&mut self` and `is_empty` takes `&self` for
+        // the same reason: appending to an `own Vec` must not consume it.
+        let vector_borrow = matches!(name, "push" | "clear" | "is_empty")
+            && self
+                .receiver_type(recv)
+                .is_some_and(|ty| head_name(&ty) == "Vec");
+        let string_borrow = string_borrow || vector_borrow;
         let intrinsic_borrow =
             matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
@@ -12963,6 +13177,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(string) = self.lower_string_method(name, &r.ty, &ops, span)? {
             return Ok(string);
+        }
+        if let Some(vector) = self.lower_vec_method(name, &r.ty, &ops, span)? {
+            return Ok(vector);
         }
         match name {
             "len" => {
