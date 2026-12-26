@@ -56,15 +56,14 @@ export PATH="$prefix/bin:$PATH"
 
 ## clang
 
-Zig 0.13.0 предоставляет clang-совместимый драйвер; `lat` ищет имя `clang`:
-
-```sh
-prefix="$HOME/.local"; mkdir -p "$prefix/bin" "$prefix/lib"
-python3 -m pip --disable-pip-version-check install --target "$prefix/lib/lattice-zig" ziglang==0.13.0
-printf '#!/bin/sh\nexec "%s/lib/lattice-zig/ziglang/zig" cc "$@"\n' "$prefix" > "$prefix/bin/clang"
-chmod +x "$prefix/bin/clang"
-export PATH="$prefix/bin:$PATH"
-```
+В текущем snapshot (2026-12-25) `lat` находит clang-совместимый driver `clang`
+на `PATH`; измеренная версия — **clang 18.1.6** (Zig bootstrap,
+`98bc6bf4fc4009888d33941daf6b600d20a42a56`). Отдельная команда `zig` в этом
+snapshot отсутствует. Не следует предполагать, что драйвер предоставляет
+Zig 0.13.0: предыдущая установка `ziglang==0.13.0` — историческая настройка, а
+не текущее измерение. При подготовке окружения фиксируй фактический
+`clang --version` и доступность `llvm-as`; нативные проверки выполняются через
+`scripts/native-check.sh`.
 
 ## Проверки и PR
 

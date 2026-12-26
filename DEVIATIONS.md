@@ -12,14 +12,20 @@ LLVM/clang); помеченные **не сделано** — работа, ко
 не меняет семантику молча: если правило не проверяется, соответствующая
 диагностика отсутствует, а не подменяется успехом.
 
-Текущий проход (2026-12-25, ветка `arena/be64848f-lattice`) обновляет D-39,
-D-48, D-49 и D-52/D-53 и добавляет D-54…D-56 для source `par`, multi-return ABI
-и mutable-borrow предикатов/reborrow. Нормативный текст v3.0.6, включая §11.3/§11.4
-и §16, сохранён в `docs/LATTICE_v3.0.6_SPEC.md`; сверка выполняется по нему, а не
-по комментариям или описаниям PR. Это частичные реализации с регрессиями, а не
-заявка на полную conformance §11.3/§16 или 33/33 suites. Записи D-01…D-32 —
-исторические снимки: описанное в них старое поведение CLI и числа тестов не
-являются текущим статусом; актуальные значения — в [`STATUS.md`](STATUS.md).
+Текущий проход (2026-12-25, ветка `arena/be64848f-lattice`, коммит `3438000`)
+обновляет D-39, D-48, D-49 и D-52/D-53, добавляет D-54…D-57 для source `par`,
+multi-return ABI, mutable-borrow предикатов/reborrow и bounded numeric tables,
+а также D-58 для checked-arithmetic traps, D-59 для native entry result ABI,
+D-60 для quantified/implication contracts, D-61 для расхождения legacy
+corpus-fixtures с текущим §14 и D-62 для оставшихся angle-bracket форм в
+нормативных FFI-примерах. В D-19/D-21 сохранены исторические доказательства с
+отдельными замечаниями о текущем состоянии. Нормативный текст v3.0.6,
+включая §11.3/§11.4 и §16, сохранён в `docs/LATTICE_v3.0.6_SPEC.md`; сверка
+выполняется по нему, а не по комментариям или описаниям PR. Это частичные
+реализации с регрессиями, а не заявка на полную conformance §11.3/§16 или
+33/33 suites. Записи D-01…D-32 сохраняют исторические снимки; явно помеченные
+текущие status notes (например D-08, D-19, D-21, D-28) имеют приоритет над
+старым текстом. Актуальные значения — в [`STATUS.md`](STATUS.md).
 
 ## D-01 — библиотека написана не полностью: `core` и чистые `std`-алгоритмы — **не сделано**
 
@@ -72,12 +78,13 @@ schedule replay проверены в `tests/par.rs`, но byte-identical replay
 Исторический список v3.0.1: `E2004`, `E3004`, `E3009`, `E4001`, `E4003`,
 `E4006`, `E4007`, `E5001`. `E3002` из него вышел: присваивание индексу цикла
 (`for`/`while`) отвергается как `E3002/NOT_ASSIGNABLE`. В текущем v3.0.6 аудит
-видит **46/58** и объявляет **12 `NAMES_ONLY`**: `E1006`, `E2004`, `E3004`,
-`E3009`, `E4001`, `E4003`, `E4006`, `E4007`, `E4008`, `E7013`, `E8005`,
-`E8006`. Три пакетные диагностики (`E1006`/`E8005`/`E8006`) выдаются CLI, но
-сканер исключает весь `lattice-cli`. Правила части остальных кодов есть только
-на уровне представления (метки IFC, abortable-фьючи), проверка ещё не написана.
-Аудит держит список закрытым; актуальные причины и ограничения — в `STATUS.md`.
+видит **47/58** и объявляет **11 `NAMES_ONLY`**: `E1006`, `E2004`, `E3004`,
+`E3009`, `E4001`, `E4006`, `E4007`, `E4008`, `E7013`, `E8005`, `E8006`.
+`E4003` уже не входит в `NAMES_ONLY`. Три пакетные диагностики
+(`E1006`/`E8005`/`E8006`) выдаются CLI, но сканер исключает весь `lattice-cli`.
+Правила части остальных кодов есть только на уровне представления (метки IFC,
+abortable-фьючи), проверка ещё не написана. Аудит держит список закрытым;
+актуальные причины и ограничения — в `STATUS.md`.
 
 ## D-04 — `lat` реализует подмножество §15.2 — **осознанно**
 
@@ -144,13 +151,17 @@ VM-fallback). Тулчейн теперь *воспроизводим*: `Contain
 `lat build --target lbc` говорит об этом прямо и предлагает `c-lib`/`llvm-ir`
 вместо того, чтобы писать пустой файл.
 
-## D-08 — FFI-биндинги не загружаются, `E5003` не порождается — **осознанно**
+## D-08 — CLI не запускает FFI header preflight, `E5003` не наблюдается — **открыто**
 
-`clang -fsyntax-only` preflight недоступен, поэтому `Preflight::Unavailable`;
-`dlopen`-обвязки нет (в `lattice-runtime` нет `unsafe`, и док-комментарий
-исправлен, чтобы это не выглядело иначе). Следствие: `E5002`/`E5004`
-порождаются из объявлений, а `E5003/HEADER_MISMATCH` — нет, потому что сверять
-не с чем.
+В текущем CLI `Options::default().preflight = false`, а `opts_for` это значение
+не переопределяет. Поэтому `lat check`/`lat build` не запускают
+`clang -fsyntax-only` для bind block. Библиотечный `lattice-expand` helper
+существует, но его результат не подключён к CLI diagnostic path; `dlopen`-обвязки
+тоже нет. Fresh probe: копия legacy §14.10 с несуществующим
+`header = "definitely_missing_lattice_header.h"` всё ещё даёт `lat check --json`
+`[]` и exit 0. Это не conformance pass: реальная header валидация и
+`E5003/HEADER_MISMATCH` не evidence этого CLI path. Отдельный current build
+§14.10 останавливается ранее на `E5006/LIR_INVALID`.
 
 ## D-09 — хореография не генерирует Core — **не сделано**
 
@@ -333,31 +344,40 @@ VM. Формально это не D-15: параметры прошиты, ра
   тогда, когда `Copy` все payload'ы (`derive_predicate` в `lattice-core`).
   Вывод сертифицируется, а не предполагается.
 
-Следствие для §14: `14.1` и `14.10` проходят `lat check` целиком (второй — со
-всеми шестью биндами, `opaque type`, проекцией `Tx` и `try`-восстановлением).
+Следствие для legacy fixtures §14: `14.1` и `14.10` проходят `lat check`
+целиком (второй — со всеми шестью биндами, `opaque type`, проекцией `Tx` и
+`try`-восстановлением).
 Регрессии: `crates/lattice-cli/tests/linearity.rs` (9 тестов, включая негативы
 `E3001` и `E3003`).
 
-## D-19 — модель длины массива, среза и `mid` — **не сделано**
+## D-19 — модель длины массива, среза и `mid` — **три исходных дефекта исправлены; остаток legacy fixture §14.2 см. D-60**
 
-Три пробела призрачной модели, все воспроизводятся минимально
+Исторические пробелы призрачной модели и их минимальные воспроизведения
 (`corpus/min/`, таблица — `corpus/CASES.md`):
 
-1. **`a.len()` не связан с `n`.** У параметра `a: &Arr[T, n]` есть гипотеза
+1. **`a.len()` не был связан с `n`.** У параметра `a: &Arr[T, n]` была гипотеза
    `#len(a) == n`, но результат `.len()` — новая переменная без аксиомы:
-   `ensures ret == n` опровергается контрпримером `n = 1, ret = 2`
+   `ensures ret == n` опровергался контрпримером `n = 1, ret = 2`
    (`corpus/min/arr_len_axiom.lat`).
-2. **Обязательство среза названо через `#v<id>`**, а не через исходное
-   выражение, поэтому не доказывается даже при `requires lo <= hi && hi <= n`
+2. **Обязательство среза было названо через `#v<id>`**, а не через исходное
+   выражение, поэтому не доказывалось даже при `requires lo <= hi && hi <= n`
    (`corpus/min/slice_bounds_goal.lat`) — тот же дефект именования, что D-17
    исправил для сдвигов и делителей.
-3. **`mid(lo, hi)` без границ.** Спека (§6.3, §5) делает `mid` примитивом с
+3. **`mid(lo, hi)` был без границ.** Спека (§6.3, §5) делает `mid` примитивом с
    предусловием `a <= b` и леммой TCB `mid_half` (`lo <= mid < hi` при
-   `lo < hi`); ни того, ни другого не порождается, поэтому `a[mid]` в §14.2
-   недоказуем (`corpus/min/mid_bounds.lat`).
+   `lo < hi`); ни того, ни другого не порождалось, поэтому `a[mid]` в §14.2
+   был недоказуем (`corpus/min/mid_bounds.lat`).
 
-Пока это не исправлено, §14.2 и §14.6 не могут пройти, а `lat test --suite 8–10`
-(циклы и стоимость по §16) не имеет на чём стоять.
+**Текущий снимок (2026-12-25, коммит `3438000`):** все три минимальных
+воспроизведения теперь clean: `arr_len_axiom.lat`, `slice_bounds_goal.lat` и
+`mid_bounds.lat`; legacy fixture §14.6 также проходит `lat check`. Это закрывает
+три исходных причины D-19, но не делает legacy fixture §14.2 clean: его две
+текущие диагностики —
+`E2002/UNPROVABLE` для неподдерживаемых quantified/implication `forall`
+`requires` и `ensures`. Это отдельная граница lowering (D-60), а не доказательство
+того, что три закрытых дефекта остались. Полное Required evidence для suites
+8–10 по §16 из dispatcher 33/33 не следует. Негативные controls также проверены:
+false `ensures`, удалённая верхняя граница среза и `a[hi]` дают `E2002`.
 
 ## D-20 — владение не учитывает дивергентные ветви — **исправлено**
 
@@ -369,25 +389,29 @@ VM. Формально это не D-15: параметры прошиты, ра
 по-прежнему объединяется и повторное использование отвергается `E3001`.
 Проверки: `corpus/min/divergent_free.lat`, `tests/ownership_types.rs`.
 
-## D-21 — нет сигнатур встроенных операций и способностей из `state` — **не сделано**
+## D-21 — builtin signatures и capabilities из `state` — **builtin-сигнатуры открыты; state capabilities исправлены**
 
-Два пробела одной природы — «объявленного типа нет, поэтому берём имя»:
+Два исторических пробела одной природы — «объявленного типа нет, поэтому берём
+имя»:
 
 - **Builtin-операции без таблицы сигнатур.** `mmio.read[u32](…)`,
   `vec_splat(…)`, `ptr.vec_load[64](…)`, `region.split(…)` и прочие операции
   §7.1/§4.6 типизируются именем операции, а не результатом
-  (`corpus/min/unknown_callee_type.lat`). Отсюда `E3001` в §14.3 и §14.7.
-  Нужна таблица сигнатур (включая типовой аргумент `read[T] -> T`), а не
-  эвристика по имени.
-- **`&Cap` в `stream fn state(…)` не считается способностью.** §4.4 прямо
+  (`corpus/min/unknown_callee_type.lat`). Отсюда `E3001` в legacy fixtures
+  §14.3 и §14.7. Нужна таблица сигнатур (включая типовой аргумент `read[T] -> T`), а не
+  эвристика по имени. **Эта часть остаётся открытой:** текущий
+  `unknown_callee_type.lat` по-прежнему даёт `E3001/DOUBLE_CONSUME`.
+- **`&Cap` в `stream fn state(…)` не считался способностью.** §4.4 прямо
   перечисляет «async/stream state» среди мест, откуда `&Cap` может быть
-  достижим, но `effects::reachable_caps` видит только `decl.params`:
+  достижим, но `effects::reachable_caps` видел только `decl.params`:
   `state_params` в `crates/lattice-expand/src/effects.rs` вместо `decl.state`
-  обходит `Stmt::Let` **тела** и собирает типы локальных переменных, поэтому
-  параметры `state(…)` не учитываются никогда. Следствие: `stream fn`
-  физически не может объявить непустой эффект. Подтверждено экспериментом —
-  добавление `net_cap: &Cap[net]` в `state(…)` вердикт не меняет
-  (`corpus/min/cap_in_stream_state.lat`).
+  обходил `Stmt::Let` **тела** и собирал типы локальных переменных, поэтому
+  параметры `state(…)` не учитывались. **Эта часть исправлена:** текущий
+  `corpus/min/cap_in_stream_state.lat` с `net_cap: &Cap[net]` проходит clean,
+  а `effect_without_cap.lat` сохраняет `E3005/CAP_MISSING` как negative control.
+  Текущий normative §14.9 уже содержит `net: &Cap[net]` и закрывает E-02 в
+  тексте спеки; старый fixture §14.9 по-прежнему содержит Secret/token shape и
+  отдельно учтён в D-61.
 
 ## D-22 — EPP-инъекция `net` не реализована — **исправлено на уровне источника (этап 17)**
 
@@ -544,9 +568,10 @@ error: '%v0' defined with type 'ptr' but expected 'i64'
   текущий typed `Update` закрывает этот конкретный симптом (см. следующую запись).
 
 **Текущий статус (2026-12-25):** старые формулировки «0 из 10» и «модуль всё ещё
-невалиден» — исторические, а не текущий снимок. Для `corpus/spec/*.lat` сейчас
-**2 из 10** проходят `lat check` (14.1 и 14.10), а **1 из 10** собирается
-`--target llvm` с явным `-o` (`14.1_safe_swap`). «0 runtime bounds checks» для
+невалиден» — исторические, а не текущий снимок. Для legacy `corpus/spec/*.lat`
+сейчас **3 из 10** проходят `lat check` (14.1, 14.6 и 14.10), а **1 из 10**
+собирается `--target llvm` с явным `-o` (`14.1_safe_swap`). Эти файлы не являются
+дословными копиями текущего normative §14 (D-61). «0 runtime bounds checks» для
 §14.1 измерено по IR (ни `icmp`, ни `br`, ни ловушки), а не как доказательство
 полной native conformance.
 
@@ -618,51 +643,46 @@ IR содержит `add i64 4, 0` вместо загрузки runtime length 
 `E5005/ENTRY_ABI`, потому что native entry имеет `&Arr[u64, 4]`-параметр; это
 граница entry ABI, а не неверно свёрнутая длина. Отдельный unresolved `const generic` остаётся в D-30.
 
-## Errata — расхождения в самой спеке
+## Errata — сверка с текущей нормативной спецификацией
 
-Три действующие записи (E-02, E-03, E-04 — последняя предлагаемая) и одна
-снятая (E-01). Правило прежнее: ни одно
-расхождение не «исправляется» ослаблением чекера; если реализация расходится со
-спекой — это D-запись, если спека сама себе противоречит — это эррата.
+В Appendix E текущего `docs/LATTICE_v3.0.6_SPEC.md` записи E-02/E-03/E-04
+помечены как закрытые. Это статус **текста спецификации**, а не доказательство
+implementation conformance или clean legacy fixtures. Правило остаётся:
+несоответствие реализации — D-запись, а не молчаливое ослабление checker.
 
-- **E-01 (§14.4) — снята.** Запись была сделана по одному §4.4 и не
-  подтвердилась: §9 говорит прямо, что «`eff(net)` на уровне chor разряжается
-  EPP-инъекцией; остальные способности — параметры узлов». Значит `chor fn` не
-  нуждается в `&Cap[net]`-параметре, и `E3005` на нём — дефект реализации
-  (D-22), а не расхождение спеки. Проверка: диагностика встаёт на самой
-  функции — `E3005` в `corpus/spec/14.4_atomic_transfer.lat:9:5` (объявление
-  `chor fn atomic_transfer`), а не на хелпере: тел хелперов в фикстуре нет
-  вовсе, только сигнатуры в комментарии.
-- **E-02 (§14.9).** `stream fn bot_step` объявляет `eff(net)`, а в `state(…)`
-  способности нет вовсе — §4.4 требует `&Cap` «from parameters, `self`,
-  async/stream state, or a field of an `own` parameter», и здесь не подходит ни
-  одно из мест. В отличие от E-01, EPP-инъекцией §9 это не разряжается (она
-  говорит только про `chor fn`), поэтому запись остаётся эрратой.
-  Правка спеки: пример получает `net_cap: &Cap[net]` в `state(…)`.
-  Реализационная половина (bindings `state` должны считаться достижимыми) —
-  это D-21, отдельно; каноническую фикстуру `corpus/spec/14.9` до принятия
-  правки **не меняем**, а вариант с `&Cap` в `state` живёт как изолированное
-  воспроизведение `corpus/min/cap_in_stream_state.lat`.
-- **E-03 (§14.8).** Метод трейта записан как `Result<Option[Self::Id], u32>`;
-  §3.1 везде пишет аргументы типа в `[…]`, и парсер форму с угловыми скобками
-  отвергает. Правка: `Result[Option[Self::Id], u32]` (именно так нормализована
-  фикстура).
+- **E-01 (§14.4) — снята как исторический отчёт.** Запись была сделана по
+  одному §4.4 и не подтвердилась: §9 прямо снимает `eff(net)` на уровне
+  `chor fn` через EPP-инъекцию. Старый `E3005` в fixture сохранён только как
+  предисправительное наблюдение; текущий legacy fixture останавливается раньше
+  на `E1004/UNKNOWN_NAME` для `try_debit`. Это не закрывает D-22 и не делает
+  fixture clean.
+- **E-02 (§14.9 capability) — закрыта в текущем тексте спецификации.** §4.4
+  прямо называет `&Cap` в stream/async state закрытием E-02, текущий §14.9
+  содержит `net: &Cap[net]`, а Appendix E R-21 фиксирует исправление.
+  Реализационная половина — D-21b: `corpus/min/cap_in_stream_state.lat` clean.
+  Legacy `corpus/spec/14.9_telegram_bot_step.lat` сохраняет старую
+  Secret/token-схему и поэтому учтена отдельно в D-61, а не как открытая
+  erratum спецификации.
+- **Historical corpus E-03 (`Result` brackets) — закрыта в тексте §14.8.**
+  Текущий §14.8 использует `Result[Option[Self::Id], u32]`, а не angle form из
+  старого комментария fixture. Отдельно названная в Appendix E E-03/R-19
+  относится к CLI inventory и `run --json`; это другой исторический вопрос, его
+  нельзя путать с bracket report. Оставшиеся angle-bracket формы в нормативных
+  FFI-примерах остаются D-62, поэтому blanket-утверждения о нормализации всего
+  синтаксиса не делается.
 
-- **E-04 (§1.2, предлагаемая).** §1.2 задаёт *пример* манифеста
-  (`executor = "multi"`, `deterministic = false`, `allowed = ["sql", "net",
-  "crypto", "env", "clock", "stdio"]`), но не говорит, что делать при
-  отсутствии файла или ключа; единственное исключение — профиль, для которого
-  §8 прямо пишет «`strict` (default)». Реализация поэтому вводит **выбранные
-  умолчания** (chosen defaults), а не «умолчания спеки»: `profile = "strict"`,
-  `executor = "multi"`, `deterministic = false`, `budget_steps = 20000`,
-  `allowed = ["stdio", "env", "clock"]` (пересечение примера §1.2 с тем, что
-  реализация реально умеет: `sql`/`net`/`crypto` — это предмет `extern`-биндингов
-  §14.10, D-08). Правка спеки: в §1.2 добавить абзац «Defaults» с этим списком,
-  чтобы число 20 000 и состав `allowed` были нормой, а не решением
-  реализации. Пока правка не принята, `HELP`, `STATUS.md` и `REVIEW.md`
-  называют их именно *выбранными* умолчаниями.
+- **E-04 (§1.2 defaults) — закрыта в текущем тексте спецификации.** §1.2 теперь
+  содержит normative defaults table (`profile = "strict"`, `executor = "multi"`,
+  `deterministic = false`, `budget_steps = 20000`, `allowed = []`), а Appendix E
+  R-18 фиксирует исправление loader/defaults. Это не утверждает исчерпывающую
+  manifest implementation conformance; отдельное несоответствие реализации
+  остаётся отдельной D-записью.
 
 ## D-16 — `main`-обёртка нативной цели была сломана — **исправлено**
+
+> Это историческая запись о старом zero-argument shim. В текущем снимке native
+> `main` получает фактические process arguments и возвращает supported result;
+> см. `REVIEW-FINDINGS.md` и `STATUS.md`.
 
 До этого этапа `lat build --target llvm` не мог собрать *ничего*: обёртка
 эмитировала `call void @entry()` без аргументов при любом возвращаемом типе и
@@ -675,15 +695,16 @@ IR содержит `add i64 4, 0` вместо загрузки runtime length 
 
 ## D-33 — спецификация v3.0.6: расхождения реализации и открытые пункты — **частично сделано**
 
-Ревизия v3.0.6 (2030 строк) заменяет 3.0.5…2.3.7. Ниже — текущее состояние,
+Ревизия v3.0.6 (2032 строки) заменяет 3.0.5…2.3.7. Ниже — текущее состояние,
 не первоначальный снимок итерации. Проверяемые числа — в `STATUS.md`.
 
-**Сделано (текущий очисточный прогон: 731 тест, 52 harness):**
+**Сделано (текущий снимок на коммите `3438000`: 781 тест в 53 целях):**
 - §15.1 таксономия: `ErrorCode` = 58 кодов (+`E1006 PACKAGE`, `E2008 DERIVE`,
   `E4008 COST_UNDERIVABLE`, `E7013 TRAP_SITE`, `E8004 LOCK`, `E8005 VENDOR`,
-  `E8006 FETCH`); `pipeline::error_code` их отображает. `audit-repo` видит 46/58,
-  12 — `NAMES_ONLY`: сканер исключает весь `lattice-cli`, поэтому CLI-диагностики
+  `E8006 FETCH`); `pipeline::error_code` их отображает. `audit-repo` видит 47/58,
+  11 — `NAMES_ONLY`: сканер исключает весь `lattice-cli`, поэтому CLI-диагностики
   `E1006`/`E8005`/`E8006` тоже входят в этот список, хотя выдаются пакетным кодом.
+  `E4003` больше не объявлен names-only.
 - §15.2 CLI: `args.rs` — 16 команд, 5 непересекающихся категорий (3+1+5+6+1),
   одна таблица `COMMANDS` для `--help`, `--help --json` и `validate()`.
   `lat --help --json` → инвентарь, exit 0. `--ssmf` перенесён в `format`;
@@ -734,15 +755,24 @@ IR содержит `add i64 4, 0` вместо загрузки runtime length 
 5. **Реализационные флаги сверх §15.2** (`run --arg`, `build --quiet`,
    `format --check/--write`, `audit-repo --root`, `doc --json`, `format --json`)
    принимаются `validate()` через `EXTRA_FLAGS`. Нормативные флаги без эффекта
-   перечислены в `docs/cli-inventory.md`; они не отвергаются парсером.
-6. **Остальные разделы v3.0.6** (`TRAP_OP`, `format!` раскрытие, `scope`,
-   `for-in`, §14.10a/§14.11/§14.12, Appendix I-1…I-3, §11.1 L1–L6) — не
-   сверены полностью. `while` и сырые строки реализованы; `#[derive]` частично
-   (D-34); `?` через `From` реализован (D-50). Процент покрытия языка неизвестен.
-7. `README.md`, `PLAN.md`, `STATUS.md` и `docs/cli-inventory.md` обновлены под
-   v3.0.6; `REVIEW.md` и ранние записи этого файла сохранены как история.
-8. Cargo/rustc 1.99.0, rustfmt и Clippy установлены локально; `scripts/native-check.sh`
-   проходит через Zig 0.13.0 (`zig cc` как clang-драйвер). Это среда, не спецификация.
+   перечислены в `docs/cli-inventory.md`; они не отвергаются парсером. Успешный
+   вывод `doc`/`format` остаётся text/Markdown, а их `--json` влияет только на
+   диагностики.
+6. **Остальные разделы v3.0.6** (quantified/implication contracts (D-60),
+   legacy fixture/spec drift (D-61), residual FFI bracket forms (D-62),
+   `format!` раскрытие, `scope`, `for-in`, §14.10a/§14.11/§14.12, Appendix I-1…I-3,
+   §11.1 L1–L6) — не сверены полностью. `TRAP_OP` реализован для undischarged
+   checked `Add`/`Sub`/`Mul`/`Neg`, но `DivZero`, `Shift`, `Cast`, `Index` и
+   `Alloc` ещё не прошли операционную audit coverage (D-58). `while` и сырые
+   строки реализованы; `#[derive]` частично (D-34); `?` через `From` реализован
+   (D-50). Процент покрытия языка неизвестен.
+7. `README.md`, `PLAN.md`, `STATUS.md`, `docs/cli-inventory.md` и corpus
+   documentation обновлены под v3.0.6; `REVIEW.md` и ранние записи этого файла
+   сохранены как история.
+8. Cargo/rustc 1.99.0, rustfmt и Clippy установлены локально;
+   `scripts/native-check.sh` проходит через установленный clang-совместимый driver
+   (в этом снимке `clang 18.1.6`, Zig bootstrap); `llvm-as` отсутствует и является
+   optional-проверкой. Это среда, не спецификация.
 
 ## D-34 — `#[derive(...)]` (§12.2) — **частично сделано**
 
@@ -1457,3 +1487,81 @@ declared precondition и не используется как доказател
 обязательства, а заменяет их конечной, полностью проверяемой реализацией.
 `sum_to` сохраняет counting loop и получает sound linear invariant
 `acc <= 4294967295 * i`.
+
+## D-58 — undischarged checked arithmetic overflow — **исправлено для `Add`/`Sub`/`Mul`/`Neg`; coverage частично**
+
+Коммит `3438000b28ff861a6185d4042659eacc44ddea5b` сохраняет проверку
+operational overflow вместо молчаливого отбрасывания obligation:
+
+- `CoreInstr::trap` помечает instruction, Core display показывает `[trap]`, а
+  canonical и skeleton hashes различают trapped и ordinary instructions.
+- `pipeline` маркирует только operational `Overflow`, когда solver не доказал
+  obligation и результат не является `SOLVER_BUDGET`. Contractual violations
+  остаются static rejections; исчерпание solver budget по-прежнему даёт
+  `E4002/SOLVER_BUDGET` (`budget_steps = 0` — отдельный `E1002/MANIFEST`).
+- LIR/VM/LLVM используют `addTrap`/`subTrap`/`mulTrap`/`negTrap`. Native
+  overflow helpers используют matching `llvm.*with.overflow` intrinsics и
+  завершаются `llvm.trap`; expected native trap outcome — signal/exit 132, а не
+  успешный result. Discharged checked operations lower to a plain operation.
+- Регрессии проверяют Core display/hash, pipeline classification, VM и LLVM
+  helpers, отрицательные controls и guarded proved cases. Текущий полный
+  workspace gate — **781 passed, 0 failed, 53 harness**; fmt, clippy и
+  `scripts/native-check.sh` также проходят.
+
+Это не полная operational conformance: `DivZero`, `Shift`, `Cast`, `Index` и
+`Alloc` ещё не прошли отдельную audit coverage. D-51 также остаётся открытым
+для silent `ffma` addend loss и fictitious operands `ffloor`/`fceil`/`ftrunc`.
+
+## D-59 — native entry result ABI is limited — **открыто**
+
+Native `main` поддерживает только void, bool и integer results. Legacy
+`corpus/spec/14.6_window_energy.lat` проходит `lat check`, но его
+`lat build --target llvm` отклоняется `E5005/ENTRY_ABI`, потому что entry
+возвращает `Result[f64, u32]`. Это отдельная граница native entry result ABI,
+а не internal multi-return ABI (D-55) и не export multi-value C ABI (D-55).
+Native entry с поддерживаемым result и фактическими process arguments
+проверяется `scripts/native-check.sh`; полная result-ABI conformance не заявляется.
+
+## D-60 — quantified/implication contracts are outside the supported linear fragment — **открыто**
+
+Legacy `corpus/spec/14.2_bin_search.lat` даёт два `E2002/UNPROVABLE`:
+`forall`-контракты в `requires` и `ensures` находятся вне поддерживаемого linear
+fragment. Текущий normative §14.2 также использует quantified/implication
+forms, но этот legacy-файл не является его дословной копией (D-61). Три исходных минимальных дефекта D-19 закрыты, поэтому этот диагностик
+не следует относить к ним. Нужно корректное lowering/linear-fragment support для
+quantified/implication contracts; нельзя заменять его `Bool(true)` или ослаблять
+обязательства. Historical note в `REVIEW-FINDINGS.md` о прежнем `Bool(true)` —
+предисправительное доказательство, а не текущий verdict.
+
+## D-61 — legacy `corpus/spec` fixtures diverge from current §14 — **открытая сверка documentation/fixture**
+
+Десять файлов в `corpus/spec/` — regression fixtures, а не дословные копии
+текущих normative §14-блоков. Сравнение текста кода (без комментариев и root
+`pub`) нашло существенные различия в §14.2–§14.10: старая
+Secret/capability-схема в §14.9, ручные `Free` impl в §14.8, `for` вместо
+текущего `fold` в §14.6, другие raw-pointer/choreography формы в §14.3/§14.4 и
+изменения сигнатур/pattern. В текущей спецификации также есть §14.11 и §14.12,
+которых нет в этой десятифайловой matrix.
+
+Поэтому измерения **3/10 check-clean и 1/10 build-clean** в
+`corpus/CASES.md` относятся только к legacy файлам. Их нельзя представлять как
+verdict для текущих нормативных примеров или как §16 evidence. Отдельные
+D-19/D-21b minimal reproductions остаются валидными изоляционными регрессиями;
+их закрытие не делает legacy fixtures или текущие spec программы clean. В этом
+documentation pass ни один `.lat` fixture не изменён. Сверка fixtures с
+нормативными блоками требует отдельного явного corpus-решения и новых измерений.
+
+## D-62 — residual angle-bracket forms in normative FFI examples — **открытый specification audit**
+
+Историческая corpus E-03 note о `Result<Option[...]>` в §14.8 не совпадает с
+текущим §14.8-блоком, который уже использует `Result[...]`. Однако текущие
+нормативные FFI-примеры всё ещё содержат angle-bracket формы вроде
+`Option<&CStr>`, `Option<SqliteDb>` и `Option<SqliteStmt>` в §7.2 и §14.10.
+Legacy §14.10 fixture вместо этого использует square `Option[...]`, поэтому он
+тоже не является дословной копией (D-61).
+
+Appendix E's E-03/R-19 — отдельная erratum про CLI-inventory/`run --json`; её
+нельзя использовать как доказательство, что исторический bracket issue и все
+оставшиеся FFI spellings были аудированы. Этот pass фиксирует оставшиеся формы
+без изменения normative specification и без утверждений о том, принимает ли parser
+каждую из них. Целевой grammar/spec audit ещё требуется.

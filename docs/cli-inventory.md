@@ -6,7 +6,8 @@
 ними нигде не была выписана.
 
 Статусы сверены с кодом на ветке `arena/be64848f-lattice` (снимок 2026-12-25,
-базовый коммит `33fd4aedb2e508317f314d3e451fa68c223bffa4`). В столбце «Проверка» — команда и наблюдаемый код:
+коммит `3438000b28ff861a6185d4042659eacc44ddea5b`; базовый коммит
+`33fd4aedb2e508317f314d3e451fa68c223bffa4`). В столбце «Проверка» — команда и наблюдаемый код:
 0 — успех, 1 — отказ/диагностика, 2 — ошибка использования, 3 — явное
 «не реализовано» или непроверенная обязательная сторона. Полный прогон —
 `scripts/cli-inventory.sh`; текущий whitelist — `lat --help --json`.
@@ -14,7 +15,8 @@
 Обозначения: **есть** — реализовано; **частично** — реализовано подмножество,
 остальное перечислено; **заглушка** — флаг принимается, но семантика §15.2
 не реализована; **нет** — отсутствует реализация. Для трёх флагов ниже
-парсер принимает имя, но команда его не применяет; это отдельно отмечено.
+парсер принимает имя, но команда его не применяет; это отдельно отмечено как
+accepted-without-effect, а не как реализованный флаг.
 Неподдерживаемые подкоманды `mod` возвращают 3, а неизвестные команды/флаги — 2.
 
 ## Команды
@@ -30,7 +32,7 @@
 | `test [<file\|lat.toml>] [--suite <1..33\|all>] [--caps] [--json] [--mod]` | **частично** | С исходным файлом `#[test(suite = N)]` назначает тест семантической сьюте §16, обычный `#[test]` остаётся в `all`; без файла `--suite all` последовательно запускает 33 semantic acceptance groups через их Cargo targets. `--caps` ограничивает grant через манифест для source mode; `--json` emits one suite object with `suite`, `passed`, `failed` and `failures[{code,span,message}]` | `test f.lat --suite 3` → 0; `test --suite all` → `33/33 semantic suites passed` в этом workspace; `--json` → one JSON object |
 | `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | Текущая matrix: 13266 случаев в `strict`, 13728 в `fast`, 0 расхождений на host; оба режима `green` с clang, без clang → `unchecked`. Fast выполняет 36 ordered scalar reduction γ-сэмплов с exact rational reference; four-input samples различают `seq`/`tree`, а VM и LLVM используют общий `reduction_plan` для structured scalar `Reduce`. 0 — полный проверенный прогон, 3 — непроверенная обязательная сторона, 1 — расхождение/ошибка clang. Полная suite 20 не закрыта: нет aarch64/bf16, source-level tensor lowering и моноидных `AxiomApp` certificate для source reduction functions | `conformance --op-matrix all` → 0 с clang, 3 без него; `--fp-mode fast` → 0 с clang, 3 без него; `--op-matrix some` → 2 |
 | `audit-repo [--std-dir] [--runtime-dir] [--json]` | **частично** | `--std-dir` и `--runtime-dir` добавляют проверки существования и читаемости указанных каталогов; корень — cwd, `--root` — расширение | `audit-repo` → 0; `--std-dir stdlib --runtime-dir crates/lattice-runtime` → 0 с дополнительными checks |
-| `doc <file\|std/> -o <dir>` | **частично** | каталог (`std/`) как аргумент; `-o` необязателен (без него — markdown в stdout) | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc stdlib/std` → 1 `E1001/IO` |
+| `doc <file\|std/> -o <dir>` | **частично** | только один `.lat` файл; каталог (`std/`) как аргумент не поддержан (`doc stdlib/std` → 1 `E1001/IO`); `-o` необязателен (без него — markdown в stdout); успешный `--json` не меняет markdown, а `--json`/`--first` влияют только на диагностики | `doc f.lat -o /tmp/d` → 0, `wrote …`; `doc f.lat --json` → markdown; `doc stdlib/std` → 1 `E1001/IO` |
 | `mcp` / `mcp --mask <file\|surface>` / `mcp --stats <file>` | **частично** | JSON-RPC: `CHECK`, `GET_MASK`, `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE`; индекс только по написанному `stdlib/`; `GET_EXAMPLE` возвращает ошибку, если `#[example]` нет. Valued one-shot формы: `mcp --mask surface`, `mcp --mask <file>` и `mcp --stats <file>` → JSON. Bare `--mask`, bare `--stats` и combined `--mask --stats` → exit 2; masks/statistics не являются LL(1) conflict table | `mcp --mask surface` → JSON; `mcp --stats <file>` → JSON; `tools/list` → 6 инструментов |
 | `lsp` | **частично** | JSON-RPC framing, initialize, full-sync didOpen/didChange, publishDiagnostics, shutdown/exit; hover/completion и другие LSP-возможности не анонсируются | `lsp` → 0 на EOF; framed initialize/didOpen → diagnostics |
 | `replay <file.lat> <file.latr> [--entry] [--arg]` | **частично** | `--entry` и типизированные `--arg` используют тот же разбор аргументов, что и `run`; framing/число/плотность записей проверяются для v2 и v3, записи и длина сравниваются до вердикта `E8003` для старой версии. Трассы пишет только библиотека; VM записывает `CapCheck` и `Schedule` для valued `par`, но `lat run` флага записи не имеет. Позитивный one-record replay для `par:1`/`par:2` и отказ на изменённом payload проверены | `replay f.lat t.latr` → 0 для пустой трассы; `replay f.lat t.latr --arg 41` → 0 для entry с одним `u64`; без нужного аргумента → 2; v2 → 0 с `E8003`; мусор/расхождение → 1 `E8001`/`REPLAY` |
@@ -68,9 +70,11 @@
 Три флага в столбце «Нет» принимаются `validate()`, но команда их не читает:
 `run --fp-mode/--trusted-pubkey` и `build --sign-key`. Их нельзя считать
 отвергнутыми: в отличие от неизвестных флагов, они могут возвращать 0 без
-эффекта. `build --emit-header`, `test --caps` и оба `--…-dir` флагов audit имеют
-проверяемые эффекты. `format --surface` эквивалентен режиму по умолчанию;
-`format --ssmf` и `replay --entry` реализованы.
+эффекта. Это явное legacy-исключение из общей формулировки help «а flag a
+command does not read is a usage error»: `validate()` принимает эти три имени,
+а команды их игнорируют. `build --emit-header`, `test --caps` и оба `--…-dir`
+флагов audit имеют проверяемые эффекты. `format --surface` эквивалентен режиму
+по умолчанию; `format --ssmf` и `replay --entry` реализованы.
 
 Отдельно, не входя в эти 34: у `build --target` есть **значение** `lbc`,
 которого нет (флаг есть, значение — нет, exit 2); `doc -o` существует, но
@@ -110,7 +114,7 @@
 | `stats`, `mask` | инструментальные команды §13; не входят в 16 команд §15.2 |
 | `--help [--json]`, `--version` | мета-флаги §15.2, а не команды; `lat --version` печатает версию workspace (`3.0.6`), но уровень conformance L1/L2/L3 ещё не заявляется |
 | `audit-repo --root <dir>` | расширение; позволяет выбрать корень репозитория |
-| `--json` у `doc`, `format` | расширения; `--json` у `conformance`, `audit-repo`, `mod` и `test` также есть в текущем whitelist, но не входил в 34 пары; `test --json` печатает один suite object (§15.2) и возвращает 0 только без failed tests |
+| `--json` у `doc`, `format` | расширения; они влияют на формат диагностик, но не превращают успешный вывод `doc`/`format` в JSON; `--json` у `conformance`, `audit-repo`, `mod` и `test` также есть в текущем whitelist, но не входил в 34 пары; `test --json` печатает один suite object (§15.2) и возвращает 0 только без failed tests |
 | `--mod cache\|vendor` у `check`, `build`, `run`, `test`; `mod --offline` | принимаются текущим CLI; `--mod` проверяет lock/источники, `--offline` управляет пакетным fetch |
 | `format --check`, `--write` | расширения; проверка/запись surface-формата |
 | `run --arg`, `replay --arg`, `build --quiet` | расширения для типизированных entry-аргументов и тихой сборки |

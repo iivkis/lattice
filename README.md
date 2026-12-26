@@ -2,7 +2,7 @@
 
 > **Статус.** Реализация частичная: CLI — 3 команды полностью, 13 частично,
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
-> реализованы частично; статический аудит видит 46 из 58 кодов (он не сканирует
+> реализованы частично; статический аудит видит 47 из 58 кодов (он не сканирует
 > `lattice-cli`). Актуальные проверки и ограничения — в [`STATUS.md`](STATUS.md)
 > и [`DEVIATIONS.md`](DEVIATIONS.md) (D-33 и далее).
 
@@ -11,8 +11,9 @@ systems language with linear ownership, information-flow labels, effect and
 capability tracking, cost contracts with certified proofs, choreographies, and
 reverse-mode differentiation.
 
-Everything is implemented from the specification text — no external crates, no
-network access, no LLM in the loop at build time. The workspace builds offline.
+The implementation is derived from the specification text, with the partial
+coverage and deviations recorded below — no external crates, no network access,
+no LLM in the loop at build time. The workspace builds offline.
 
 ## Quick start
 
@@ -30,7 +31,7 @@ lat test program.lat               # runs #[test] functions in the VM
 lat format program.lat --ssmf      # stable, unbounded SSA naming
 lat stats program.lat --json       # developer helper (§13), outside the 16 commands
 lat mask program.lat --stats       # developer helper (§13)
-lat doc program.lat -o docs/
+lat doc program.lat               # single-file Markdown; directory/std input is unsupported
 lat format program.lat --check     # documented formatting extension
 lat build program.lat --target llvm-ir -o out.ll
 lat conformance --op-matrix all    # VM vs LLVM; clang required
@@ -60,8 +61,8 @@ What made it fast, measured rather than assumed:
 | `concurrency: cancel-in-progress` | a superseded push's run dies instead of queueing |
 | `CARGO_NET_OFFLINE=true` | "no external crates" is a gate, not a sentence |
 
-Recommended (needs a repository admin, so not done here): make the `ci` job a
-required status check on `main`.
+Required-status-check configuration is a repository-administrator setting; this
+documentation pass did not change repository settings.
 
 ## Container
 
@@ -84,6 +85,7 @@ What the host toolchain can do — and cannot — is measured, not assumed:
 ```bash
 scripts/native-check.sh
 # IR compiler                  clang
+# llvm-as                      MISSING (optional: text IR is verified in-process)
 # emit IR (single region)      ok
 # compile IR (clang)           ok
 # emit IR (two regions)        ok
@@ -96,8 +98,9 @@ scripts/native-check.sh
 
 Without a container runtime or a package manager there is still a way to get a
 C/LLVM compiler: `pip install --user ziglang` ships `zig`, whose `zig cc` is a
-clang driver. The local check in `STATUS.md` used Zig 0.13.0 through a `clang`
-wrapper. On the current host, `lat conformance --op-matrix all` compares
+clang driver. The local check in `STATUS.md` used the installed clang-compatible
+driver (in this snapshot `clang 18.1.6`, Zig bootstrap); `llvm-as` was absent and
+is optional. On the current host, `lat conformance --op-matrix all` compares
 **13266** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
 compares **13728** cases, including 36 ordered scalar reduction γ-samples.
 Without clang the required native side is reported as `unchecked` (exit 3).
@@ -125,4 +128,6 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   defects found and fixed by review.
 - [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md) — retained pre-fix review evidence;
   use [`STATUS.md`](STATUS.md) for the current state.
+- [`corpus/CASES.md`](corpus/CASES.md) — legacy fixture measurements, kept
+  separate from the current normative §14 programs (D-61/D-62).
 - [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.
