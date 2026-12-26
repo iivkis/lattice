@@ -31,6 +31,14 @@ impl Monomial {
         }
         Monomial(m)
     }
+    pub fn checked_mul(&self, o: &Monomial) -> Option<Monomial> {
+        let mut m = self.0.clone();
+        for (k, v) in &o.0 {
+            let old = m.get(k).copied().unwrap_or(0);
+            m.insert(k.clone(), old.checked_add(*v)?);
+        }
+        Some(Monomial(m))
+    }
     pub fn describe(&self) -> String {
         if self.0.is_empty() {
             return "1".into();
@@ -104,6 +112,35 @@ impl Poly {
         }
         self.normalize();
         self
+    }
+    pub fn checked_add(mut self, o: &Poly) -> Option<Poly> {
+        for (m, c) in &o.terms {
+            let old = self.terms.get(m).copied().unwrap_or(0);
+            self.terms.insert(m.clone(), old.checked_add(*c)?);
+        }
+        self.normalize();
+        Some(self)
+    }
+    pub fn checked_mul(self, o: &Poly) -> Option<Poly> {
+        let mut out: BTreeMap<Monomial, i128> = BTreeMap::new();
+        for (m1, c1) in &self.terms {
+            for (m2, c2) in &o.terms {
+                let m = m1.checked_mul(m2)?;
+                let old = out.get(&m).copied().unwrap_or(0);
+                let coefficient = c1.checked_mul(*c2)?;
+                out.insert(m, old.checked_add(coefficient)?);
+            }
+        }
+        let mut out = Poly { terms: out };
+        out.normalize();
+        Some(out)
+    }
+    pub fn checked_scale(mut self, k: i128) -> Option<Poly> {
+        for c in self.terms.values_mut() {
+            *c = c.checked_mul(k)?;
+        }
+        self.normalize();
+        Some(self)
     }
     pub fn normalize(&mut self) {
         self.terms.retain(|_, c| *c != 0);

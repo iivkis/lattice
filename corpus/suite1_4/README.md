@@ -13,7 +13,7 @@ are negatives; the swap's native backend result is pinned separately.
 
 | Element | Fixture | Verdict | Note |
 |---|---|---|---|
-| §14.1 swap, no runtime bounds check | `swap.lat` | clean; native build succeeds; IR contains no `icmp`, no `br`, no trap | typed array updates replace the former untyped call |
+| §14.1 swap, no runtime bounds check | `swap.lat` | clean; native shared-library build succeeds; IR contains no `icmp`, no `br`, no trap | typed array updates replace the former untyped call |
 | double consume | `double_consume.lat` | `E3001/DOUBLE_CONSUME` | §4.2 |
 | leak by overwriting a live binding | `leak_overwrite.lat` | `E3003/LEAK` | §4.2 |
 | leak by never consuming an `own` binding | `leak_unused.lat` | `E3003/LEAK` | **D-27**; §4.2 forbids it too |
@@ -56,8 +56,11 @@ element of the array, so the stride is 8 and the load is `i64`.
 
 The former D-29 call-ABI failure is also covered here: `arr.set(i, v)` now
 lowers to typed consuming writes and direct stores, and
-`lat build --target llvm` succeeds for this fixture. This is a result for
-`swap.lat`, not a claim that every §14 fixture builds.
+`lat build --target c-shared -o …` succeeds for this fixture. A direct
+`--target llvm` build of this non-generic `safe_swap` entry is separately
+rejected as `E5005/ENTRY_ABI`; the executable build snapshot in `corpus/CASES.md`
+applies to the different `corpus/spec/14.1_safe_swap.lat` fixture. Neither result
+is a claim that every §14 fixture builds.
 
 ## Still open after this suite
 
@@ -68,5 +71,5 @@ lowers to typed consuming writes and direct stores, and
 - Recovery-on-error `Result` is covered by `tests/ownership_types.rs` with a
   declared helper. The verbatim §14.5 fixture now stops earlier on D-26's
   undeclared `http::parse_id_and_bearer`, not on D-20 ownership.
-- The `build` half of row 1 is now checked by a native build of `swap.lat`;
-  other §14 fixtures keep their own, separately measured status.
+- The `build` half of row 1 is now checked by a native shared-library build of
+  `swap.lat`; other §14 fixtures keep their own, separately measured status.

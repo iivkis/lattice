@@ -611,6 +611,7 @@ impl<'a> Lexer<'a> {
             (">>", Punct::Shr),
             ("=>", Punct::FatArrow),
             ("->", Punct::Arrow),
+            ("<->", Punct::LArrow),
             ("<-", Punct::LArrow),
             ("..", Punct::DotDot),
         ];
@@ -774,6 +775,13 @@ mod tests {
         assert!(matches!(k[1], TokenKind::P(Punct::LArrow)));
         assert!(matches!(k[3], TokenKind::P(Punct::DotDot)));
         assert!(matches!(k[4], TokenKind::P(Punct::DotDotEq)));
+    }
+
+    #[test]
+    fn contract_iff_operator_is_single_token() {
+        let k = kinds("a <-> b");
+        assert!(matches!(k[1], TokenKind::P(Punct::LArrow)), "{k:?}");
+        assert!(matches!(k[2], TokenKind::Ident(_)), "{k:?}");
     }
 
     #[test]

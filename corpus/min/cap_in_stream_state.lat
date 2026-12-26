@@ -1,8 +1,7 @@
 // MIN §4.6 / 14.9 — a `stream fn` state binding of type `&Cap[net]`.
-// Open: E3005. `&Cap` is looked for among the *parameters* only; capabilities
-// carried in `state(…)` are ignored, so no `stream fn` can declare a non-empty
-// effect set. The spec's §14.9 example has no capability at all (see
-// `effect_without_cap.lat`), so it fails for both reasons at once.
+// Closed: signature state is included in reachable capabilities, so this
+// declared `eff(net)` is justified.  The variant without a state capability
+// (`effect_without_cap.lat`) remains the E3005 negative control.
 trait BotApi eff(net) cost(time <= 300000, work <= 300000, mem <= 65536) {
   fn send_text(&self, chat_id: i64, text: &str) -> bool;
 }

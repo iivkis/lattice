@@ -137,6 +137,7 @@ mod tests {
             operands,
             lits: vec![LitVal::Int(1)],
             cert: None,
+            trap: false,
             result_ty: None,
             signature: None,
         };

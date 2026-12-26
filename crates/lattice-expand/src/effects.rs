@@ -58,15 +58,11 @@ fn declared_reachable_caps(decl: &FnDecl) -> EffectSet {
 }
 
 fn state_params(decl: &FnDecl) -> Vec<Type> {
-    let mut out = Vec::new();
-    if let Some(body) = Some(&decl.body) {
-        for stmt in &body.stmts {
-            if let lattice_ast::surface::Stmt::Let { ty: Some(t), .. } = stmt {
-                out.push(t.clone());
-            }
-        }
-    }
-    out
+    // Stream capabilities are signature state, not locals in the body.  The
+    // old implementation walked `body.stmts` and looked at `let` annotations;
+    // that both missed `decl.state` and could accidentally make an unrelated
+    // body binding count as a capability.
+    decl.state.iter().filter_map(|p| p.ty().cloned()).collect()
 }
 
 fn collect_cap_from_type(ty: &Type, caps: &mut BTreeSet<String>) {
@@ -384,6 +380,20 @@ mod tests {
         let f = fn_of("fn q(cap: &Cap[sql]) { }");
         let caps = reachable_caps(&f);
         assert!(caps.caps.contains("sql"));
+    }
+
+    #[test]
+    fn stream_state_capability_is_reachable() {
+        let f = fn_of(
+            "stream fn q() -> bool state(net_cap: &Cap[net]) inv true eff(net) { yield true; }",
+        );
+        assert!(reachable_caps(&f).caps.contains("net"));
+    }
+
+    #[test]
+    fn body_let_annotation_is_not_stream_state() {
+        let f = fn_of("fn q() { let not_a_cap: &Cap[net] = x; }");
+        assert!(!reachable_caps(&f).caps.contains("net"));
     }
 
     #[test]

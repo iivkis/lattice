@@ -28,6 +28,7 @@ fn core_program() -> CoreProgram {
         operands,
         lits,
         cert: None,
+        trap: false,
         result_ty: None,
         signature: None,
     };

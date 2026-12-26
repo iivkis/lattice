@@ -67,7 +67,7 @@ fn spec_programs_report_the_classified_diagnostic() {
         ("spec/14.3_raw_vec_xor.lat", "E3001:DOUBLE_CONSUME"),
         ("spec/14.4_atomic_transfer.lat", "E1004:UNKNOWN_NAME"),
         ("spec/14.5_handle_delete_note.lat", "E1004:UNKNOWN_NAME"),
-        ("spec/14.6_window_energy.lat", "E2002:UNPROVABLE"),
+        ("spec/14.6_window_energy.lat", "clean"),
         ("spec/14.7_uart_tx_byte.lat", "E3001:DOUBLE_CONSUME"),
         ("spec/14.8_clean_users_service.lat", "E3005:CAP_MISSING"),
         ("spec/14.9_telegram_bot_step.lat", "E3005:CAP_MISSING"),
@@ -98,11 +98,11 @@ fn minimal_reproductions_pin_their_cause() {
         ("min/copy_struct_bound.lat", "clean"),
         // D-20 is fixed; the remaining rows are ghost-model/builtin gaps.
         ("min/divergent_free.lat", "clean"),
-        ("min/arr_len_axiom.lat", "E2002:UNPROVABLE"),
-        ("min/slice_bounds_goal.lat", "E2002:UNPROVABLE"),
-        ("min/mid_bounds.lat", "E2002:UNPROVABLE"),
+        ("min/arr_len_axiom.lat", "clean"),
+        ("min/slice_bounds_goal.lat", "clean"),
+        ("min/mid_bounds.lat", "clean"),
         ("min/unknown_callee_type.lat", "E3001:DOUBLE_CONSUME"),
-        ("min/cap_in_stream_state.lat", "E3005:CAP_MISSING"),
+        ("min/cap_in_stream_state.lat", "clean"),
         // Correct by §4.4: this is the rule the §14.4/§14.9 examples break.
         ("min/effect_without_cap.lat", "E3005:CAP_MISSING"),
     ];

@@ -293,7 +293,7 @@ jobs:
           done < "$RUNNER_TEMP/slice.txt"
           exit 0
 
-      # Builds every target (bins, tests, benches) and runs the suite: 425 tests.
+      # Builds every target (bins, tests, benches) and runs the complete suite.
       # Runs every test (no fail-fast) and turns the failing ones into
       # annotations: the step log is not always downloadable, and the
       # annotations are what a failed run shows first.

@@ -4,18 +4,18 @@ version = 4
 
 [[package]]
 name = "lattice-ast"
-version = "3.0.1"
+version = "3.0.6"
 
 [[package]]
 name = "lattice-chor"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
 ]
 
 [[package]]
 name = "lattice-cli"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-core",
@@ -31,14 +31,14 @@ dependencies = [
 
 [[package]]
 name = "lattice-core"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
 ]
 
 [[package]]
 name = "lattice-diff"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-parser",
@@ -46,14 +46,14 @@ dependencies = [
 
 [[package]]
 name = "lattice-exec"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
 ]
 
 [[package]]
 name = "lattice-expand"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-core",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-lir"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-core",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-llvm"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-core",
@@ -81,14 +81,14 @@ dependencies = [
 
 [[package]]
 name = "lattice-parser"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
 ]
 
 [[package]]
 name = "lattice-runtime"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-exec",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-solver"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-core",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-tool"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-core",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "lattice-vm"
-version = "3.0.1"
+version = "3.0.6"
 dependencies = [
  "lattice-ast",
  "lattice-core",

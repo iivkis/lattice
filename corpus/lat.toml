@@ -1,0 +1,4 @@
+[package]
+name = "lattice-corpus"
+edition = "3.0.6"
+kind = "lib"

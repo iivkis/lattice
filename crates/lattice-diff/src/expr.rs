@@ -8,7 +8,7 @@
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 
-/// Why a construct cannot be differentiated in 3.0.1.
+/// Why a construct cannot be differentiated in the current specification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NondiffReason {
     /// `floor`/`ceil`/`trunc`/`round`: derivative 0 a.e., undefined at kinks.
@@ -27,13 +27,13 @@ impl NondiffReason {
     pub fn message(&self) -> String {
         match self {
             NondiffReason::Kink(op) => format!(
-                "`{op}` is not differentiable in 3.0.1: its derivative is 0 a.e. and \
+                "`{op}` is not differentiable in 3.0.6: its derivative is 0 a.e. and \
                  undefined at the kinks; split the function at a declared boundary"
             ),
-            NondiffReason::Cast => "float↔int casts are not differentiable in 3.0.1".to_string(),
+            NondiffReason::Cast => "float↔int casts are not differentiable in 3.0.6".to_string(),
             NondiffReason::ControlFlow => {
                 "a comparison feeding control flow into the differentiated value is not \
-                 differentiable in 3.0.1"
+                 differentiable in 3.0.6"
                     .to_string()
             }
             NondiffReason::Impure(target) => {

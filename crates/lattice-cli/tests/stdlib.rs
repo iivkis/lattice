@@ -84,6 +84,63 @@ fn the_std_layer_contains_the_loop_algorithms() {
 }
 
 #[test]
+fn bounded_numeric_tables_match_reference_values() {
+    let file = workspace().join("stdlib/std/numeric.lat");
+    let path = file.to_str().unwrap();
+    let check = |entry: &str, n: u32, expected: &str| {
+        let arg = n.to_string();
+        let o = lat(&["run", path, "--entry", entry, "--arg", &arg]);
+        assert_eq!(o.status.code(), Some(0), "{entry}({n}): {}", stdout(&o));
+        assert_eq!(stdout(&o).trim(), expected, "{entry}({n})");
+    };
+
+    let powers = [
+        (0, "1"),
+        (1, "10"),
+        (2, "100"),
+        (3, "1000"),
+        (4, "10000"),
+        (5, "100000"),
+        (6, "1000000"),
+        (7, "10000000"),
+        (8, "100000000"),
+        (9, "1000000000"),
+        (10, "10000000000"),
+        (11, "100000000000"),
+        (12, "1000000000000"),
+        (13, "10000000000000"),
+        (14, "100000000000000"),
+        (15, "1000000000000000"),
+        (16, "10000000000000000"),
+        (17, "100000000000000000"),
+        (18, "1000000000000000000"),
+        (19, "10000000000000000000"),
+    ];
+    for (n, expected) in powers {
+        check("pow10", n, expected);
+    }
+
+    let factorials = [
+        (0, "1"),
+        (1, "1"),
+        (2, "2"),
+        (3, "6"),
+        (4, "24"),
+        (5, "120"),
+        (6, "720"),
+        (7, "5040"),
+        (8, "40320"),
+        (9, "362880"),
+        (10, "3628800"),
+        (11, "39916800"),
+        (12, "479001600"),
+    ];
+    for (n, expected) in factorials {
+        check("factorial", n, expected);
+    }
+}
+
+#[test]
 fn the_core_layer_is_documented() {
     // §13: every public item is discoverable. `lat doc` is the human face of
     // that; the JSON face is `check --json` plus the module sources.

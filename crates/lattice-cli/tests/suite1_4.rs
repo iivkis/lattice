@@ -8,7 +8,7 @@
 //!
 //! The table below is that list. Unconsumed `own` bindings are diagnosed
 //! (D-27). The swap test checks both the absence of a bounds guard and a
-//! successful native build of the typed array updates.
+//! successful native shared-library build of the typed array updates.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -136,7 +136,7 @@ fn an_unconsumed_own_binding_is_diagnosed() {
 ///
 /// The audit is the assertion: a bounds check would be an `icmp` against the
 /// length followed by a branch to a trap. `safe_swap`'s body has neither. The
-/// test also checks the retained `Fin` parameters and a successful native build.
+/// test also checks the retained `Fin` parameters and a successful native shared-library build.
 #[test]
 fn the_swap_emits_no_bounds_guard_and_its_indices_are_parameters() {
     let dir = corpus().join("suite1_4");

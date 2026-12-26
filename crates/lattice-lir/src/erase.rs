@@ -1035,9 +1035,14 @@ fn translate(
     let (instr, has_result) = match &ins.op {
         Arith { kind, ty, mode } => {
             let (x, y) = (a(ctx, 0)?, a(ctx, 1)?);
+            let mode = if ins.trap {
+                "Trap".to_string()
+            } else {
+                format!("{mode:?}")
+            };
             (
                 LirInstr::Bin {
-                    op: format!("{}{:?}", arith_name(*kind), mode),
+                    op: format!("{}{}", arith_name(*kind), mode),
                     lhs: x,
                     rhs: y,
                     ty: prim_ty(*ty),
@@ -1065,7 +1070,7 @@ fn translate(
             let ty_l = prim_ty(*ty);
             (
                 LirInstr::Un {
-                    op: "neg".into(),
+                    op: if ins.trap { "negTrap" } else { "neg" }.into(),
                     operand: a(ctx, 0)?,
                     ty: ty_l,
                 },
@@ -2192,6 +2197,7 @@ mod tests {
             operands,
             lits,
             cert: None,
+            trap: false,
             result_ty: None,
             signature: None,
         }
@@ -2251,6 +2257,7 @@ mod tests {
             operands: vec![0, 1],
             lits: Vec::new(),
             cert: None,
+            trap: false,
             result_ty: Some(crate::test_type("f64")),
             signature: None,
         }];

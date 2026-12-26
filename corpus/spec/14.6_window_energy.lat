@@ -1,7 +1,9 @@
 // SPEC §14.6 normative reference program — see corpus/CASES.md.
 // Root: `pub` — the item is a library entry point, so it must not be
 // reported as E7001/DEAD_DECL. Once the manifest is read (§1.2, D-06)
-// `kind = "lib"` makes `pub` functions policy roots by itself.
+// `kind = "lib"` makes `pub` functions policy roots by itself; `corpus/lat.toml`
+// supplies that shape for the corpus fixtures.  The slice guard and loop
+// obligations are checked; removing the upper guard is an E2002 negative control.
 // Verbatim from the specification.
 
 const SCALE: f64 = 0.5;

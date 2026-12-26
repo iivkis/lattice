@@ -2,8 +2,8 @@
 //! the TCB (`lattice-core`) exactly as a build would check it (SPEC §6.2).
 
 use lattice_core::{
-    check_proof, ArrRule, CongCert, CongStep, Cost, CostCert, LemmaTable, LinExpr, Poly, SepCert,
-    SetCert, SetFact, SetRule, VarRange,
+    check_proof, ArrRule, CongCert, CongStep, Cost, CostCert, LemmaTable, LinExpr, Poly,
+    ProductGoal, ProofCert, SepCert, SetCert, SetFact, SetRule, VarRange,
 };
 use lattice_solver::interval::{prove_bit, BitDomain, BitObligation};
 use lattice_solver::tactics::{solve, Obligation, SolveOutcome, Tactic};
@@ -170,6 +170,164 @@ fn congruence_chain_certificate() {
     };
     let cert = accepted(&ob);
     assert_eq!(cert.kind(), "CongChain");
+}
+
+#[test]
+fn one_sided_congruence_hypothesis_cannot_be_symmetrized() {
+    let x = LinExpr::var("x");
+    let goal = Goal::new("x <= 0 does not imply -x <= 0")
+        .assume(x.clone(), "x <= 0")
+        .with_conclusion(x.clone().neg());
+    let cert = ProofCert::CongChain(CongCert {
+        steps: vec![CongStep::Hypothesis(0), CongStep::Symmetry(0)],
+        conclusion: x.clone().neg(),
+    });
+    assert!(check_proof(&goal, &cert, &LemmaTable::default()).is_err());
+
+    let mismatched_goal = goal.with_conclusion(LinExpr::constant(1));
+    let mismatched_cert = ProofCert::CongChain(CongCert {
+        steps: vec![CongStep::Hypothesis(0)],
+        conclusion: x.clone(),
+    });
+    assert!(check_proof(&mismatched_goal, &mismatched_cert, &LemmaTable::default()).is_err());
+}
+
+#[test]
+fn paired_equality_hypotheses_can_be_symmetrized() {
+    let x = LinExpr::var("x");
+    let y = LinExpr::var("y");
+    let diff = x.clone().sub(&y);
+    let goal = Goal::new("x = y entails y = x")
+        .assume(diff.clone(), "x <= y")
+        .assume(diff.clone().neg(), "y <= x")
+        .with_conclusion(y.sub(&x));
+    let cert = ProofCert::CongChain(CongCert {
+        steps: vec![CongStep::Hypothesis(0), CongStep::Symmetry(0)],
+        conclusion: LinExpr::var("y").sub(&LinExpr::var("x")),
+    });
+    assert!(check_proof(&goal, &cert, &LemmaTable::default()).is_ok());
+}
+
+#[test]
+fn product_lower_bound_is_a_checked_cong_certificate() {
+    let factors = vec![
+        LinExpr::var("acc"),
+        LinExpr::var("i").add(&LinExpr::constant(1)),
+    ];
+    let product = ProductGoal::new(factors, 1).expect("product goal");
+    let goal = Goal::new("acc * (i + 1) >= 1")
+        .assume(LinExpr::constant(1).sub(&LinExpr::var("acc")), "acc >= 1")
+        .with_range(
+            "i",
+            VarRange {
+                lo: Some(0),
+                hi: None,
+                integer: true,
+            },
+        )
+        .with_product(product);
+    let ob = Obligation::new(goal, Tactic::Auto);
+    let cert = accepted(&ob);
+    assert_eq!(cert.kind(), "CongChain");
+}
+
+#[test]
+fn product_certificate_tampering_is_rejected() {
+    let product = ProductGoal::new(
+        vec![
+            LinExpr::var("acc"),
+            LinExpr::var("i").add(&LinExpr::constant(1)),
+        ],
+        1,
+    )
+    .expect("product goal");
+    let goal = Goal::new("acc * (i + 1) >= 1")
+        .assume(LinExpr::constant(1).sub(&LinExpr::var("acc")), "acc >= 1")
+        .with_range(
+            "i",
+            VarRange {
+                lo: Some(0),
+                hi: None,
+                integer: true,
+            },
+        )
+        .with_product(product);
+    let cert = accepted(&Obligation::new(goal.clone(), Tactic::Auto));
+    let ProofCert::CongProduct(original) = cert else {
+        panic!("product proof must use CongProduct");
+    };
+
+    let mut bad_bound = original.clone();
+    bad_bound.bounds[0] = 0;
+    assert!(check_proof(
+        &goal,
+        &ProofCert::CongProduct(bad_bound),
+        &LemmaTable::default()
+    )
+    .is_err());
+
+    let mut bad_factor = original.clone();
+    bad_factor.factors[1] = LinExpr::var("i");
+    assert!(check_proof(
+        &goal,
+        &ProofCert::CongProduct(bad_factor),
+        &LemmaTable::default()
+    )
+    .is_err());
+
+    let mut bad_factor_proof = original.clone();
+    bad_factor_proof.proofs[0] = ProofCert::SepInterval(SepCert {
+        pieces: vec![],
+        total: None,
+    });
+    assert!(check_proof(
+        &goal,
+        &ProofCert::CongProduct(bad_factor_proof),
+        &LemmaTable::default()
+    )
+    .is_err());
+
+    let conflicting_goal = goal.with_conclusion(LinExpr::constant(1));
+    assert!(check_proof(
+        &conflicting_goal,
+        &ProofCert::CongProduct(original),
+        &LemmaTable::default()
+    )
+    .is_err());
+}
+
+#[test]
+fn false_product_lower_bound_is_rejected() {
+    let product = ProductGoal::new(
+        vec![
+            LinExpr::var("acc"),
+            LinExpr::var("i").add(&LinExpr::constant(1)),
+        ],
+        1,
+    )
+    .expect("product goal");
+    let goal = Goal::new("nonnegative factors need not have a positive product")
+        .with_range(
+            "acc",
+            VarRange {
+                lo: Some(0),
+                hi: None,
+                integer: true,
+            },
+        )
+        .with_range(
+            "i",
+            VarRange {
+                lo: Some(0),
+                hi: None,
+                integer: true,
+            },
+        )
+        .with_product(product);
+    match solve(&Obligation::new(goal, Tactic::Auto)) {
+        SolveOutcome::Rejected(r) => assert_eq!(r.label(), "E2002/NONLINEAR"),
+        SolveOutcome::Proved(_) => panic!("a zero factor must not prove a positive product"),
+    }
 }
 
 #[test]

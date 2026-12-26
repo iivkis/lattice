@@ -1117,7 +1117,7 @@ fn fmax_ieee(x: f64, y: f64) -> f64 {
 
 fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
     match op {
-        "neg" => match a {
+        "neg" | "negTrap" => match a {
             Value::Float(_) => {
                 let f = a.as_float().unwrap_or(0.0);
                 Ok(Value::float(-f))

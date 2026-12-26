@@ -13,8 +13,9 @@ use crate::omega::{decide, LiaResult};
 use crate::simplex::Budget;
 use lattice_core::{
     check_arr, check_proof, ArrCert, ArrRule, AxiomApp, CongCert, CostCert, Goal, LemmaTable,
-    ProofCert, SepCert, SetCert, SetFact,
+    ProductCert, ProofCert, SepCert, SetCert, SetFact,
 };
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tactic {
@@ -137,6 +138,12 @@ pub fn solve(ob: &Obligation) -> SolveOutcome {
         };
     }
     let mut budget = Budget::new(ob.budget_steps);
+    if ob.goal.product.is_some() {
+        return match ob.kind {
+            Tactic::Auto | Tactic::Cong => prove_product(ob, &mut budget),
+            _ => SolveOutcome::Rejected(Reject::nonlinear(&ob.goal)),
+        };
+    }
     match ob.kind {
         Tactic::Lia | Tactic::Auto => auto(ob, &mut budget),
         Tactic::Bit => match unroll(&ob.goal, &ob.bit, &mut budget) {
@@ -198,6 +205,100 @@ pub fn solve(ob: &Obligation) -> SolveOutcome {
             )),
         },
     }
+}
+
+/// Construct a `cong` product certificate from linear factor proofs.  Candidate
+/// bounds are only a search heuristic: every selected bound is proved by
+/// `decide`, and the final certificate is re-checked by the TCB.
+fn prove_product(ob: &Obligation, budget: &mut Budget) -> SolveOutcome {
+    let product = ob
+        .goal
+        .product
+        .as_ref()
+        .expect("product goal checked above");
+    let mut candidates = BTreeSet::new();
+    candidates.insert(0i128);
+    candidates.insert(1i128);
+    if product.target >= 0 {
+        candidates.insert(product.target);
+    }
+    for hypothesis in &ob.goal.hypotheses {
+        for coefficient in hypothesis.expr.coeffs.values() {
+            if *coefficient >= 0 {
+                candidates.insert(*coefficient);
+            }
+        }
+        if hypothesis.expr.constant >= 0 {
+            candidates.insert(hypothesis.expr.constant);
+        }
+    }
+    for range in ob.goal.ranges.values() {
+        if let Some(lo) = range.lo {
+            if lo >= 0 {
+                candidates.insert(lo);
+            }
+        }
+    }
+    // Try the target first, then the other constants from strongest to
+    // weakest.  The cap keeps an unsupported nonlinear goal inexpensive.
+    let mut ordered = Vec::new();
+    if product.target >= 0 && candidates.contains(&product.target) {
+        ordered.push(product.target);
+    }
+    ordered.extend(candidates.into_iter().rev());
+    ordered.dedup();
+    ordered.truncate(12);
+
+    let mut bounds = Vec::new();
+    let mut proofs = Vec::new();
+    for (index, factor) in product.factors.iter().enumerate() {
+        let mut selected = None;
+        for bound in &ordered {
+            let Some(conclusion) = lattice_core::LinExpr::constant(*bound).checked_sub(factor)
+            else {
+                continue;
+            };
+            let mut subgoal = Goal::new(format!("product factor {index} lower bound"))
+                .with_conclusion(conclusion);
+            subgoal.hypotheses = ob.goal.hypotheses.clone();
+            subgoal.ranges = ob.goal.ranges.clone();
+            let decided = decide(&subgoal, budget);
+            match decided {
+                LiaResult::Proved(cert) => {
+                    selected = Some((*bound, cert));
+                    break;
+                }
+                LiaResult::Counterexample(_) | LiaResult::Rejected(_) => {
+                    if budget.remaining() == 0 {
+                        return SolveOutcome::Rejected(Reject::budget(&ob.goal, budget.used));
+                    }
+                }
+            }
+        }
+        let Some((bound, cert)) = selected else {
+            return SolveOutcome::Rejected(Reject::nonlinear(&ob.goal));
+        };
+        bounds.push(bound);
+        proofs.push(cert);
+    }
+    let mut bound_product = 1i128;
+    for bound in &bounds {
+        let Some(next) = bound_product.checked_mul(*bound) else {
+            return SolveOutcome::Rejected(Reject::nonlinear(&ob.goal));
+        };
+        bound_product = next;
+    }
+    if bound_product < product.target {
+        return SolveOutcome::Rejected(Reject::nonlinear(&ob.goal));
+    }
+    certify(
+        ob,
+        ProofCert::CongProduct(ProductCert {
+            factors: product.factors.clone(),
+            bounds,
+            proofs,
+        }),
+    )
 }
 
 fn auto(ob: &Obligation, budget: &mut Budget) -> SolveOutcome {

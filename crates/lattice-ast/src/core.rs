@@ -712,6 +712,10 @@ pub struct CoreInstr {
     pub operands: Vec<ValueId>,
     pub lits: Vec<LitVal>,
     pub cert: Option<CertRef>,
+    /// An operational obligation remained undischarged. The instruction keeps
+    /// its checked semantics and lowers to an explicit `TRAP_OP` path rather
+    /// than silently dropping the check (§3.3, Appendix H-1).
+    pub trap: bool,
     /// The declared type of the result, when the operation has one. This is
     /// lowering metadata, not a second type inference rule: field projections,
     /// accesses and calls are typed here precisely so L2–L4 can be checked.
@@ -805,7 +809,8 @@ impl fmt::Display for CoreFn {
                     .as_ref()
                     .map(|c| format!(" [proof {}]", c.hash))
                     .unwrap_or_default();
-                writeln!(f, "    {}{}({}){}", res, i.op.family(), ops, cert)?;
+                let trap = if i.trap { " [trap]" } else { "" };
+                writeln!(f, "    {}{}({}){}{}", res, i.op.family(), ops, cert, trap)?;
             }
             match &r.term {
                 Terminator::Br {

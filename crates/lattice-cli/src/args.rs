@@ -520,6 +520,13 @@ mod tests {
     }
 
     #[test]
+    fn mod_release_check_keeps_its_version_value() {
+        let a = Args::parse(&argv("mod release-check --version 3.0.6")).unwrap();
+        assert_eq!(a.value("version"), Some("3.0.6"));
+        assert!(a.validate().is_ok(), "{:?}", a.validate());
+    }
+
+    #[test]
     fn mod_subcommand_flags_are_validated() {
         let a = Args::parse(&argv(
             "mod add github.com/acme/httpie --allow-retracted --json",

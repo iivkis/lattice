@@ -6,7 +6,7 @@
 //! `reshape`, slices, `fold` and `match`; a branch's VJP uses the primal tape, so
 //! the derivative is of the branch that actually ran.
 //!
-//! What is *not* differentiable in 3.0.1 is rejected with `E6004/DIFF_TARGET`
+//! What is *not* differentiable in 3.0.6 is rejected with `E6004/DIFF_TARGET`
 //! rather than given a silently invented subgradient: `floor`/`ceil`/`trunc`/
 //! `round`, float↔int casts, comparisons that feed control flow into the
 //! differentiated value, and any impure or capturing target.

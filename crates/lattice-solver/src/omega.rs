@@ -27,8 +27,14 @@ const MAX_DEPTH: u32 = 24;
 /// Decide `goal` over the integers, producing a checkable certificate or a model.
 pub fn decide(goal: &Goal, budget: &mut Budget) -> LiaResult {
     // The TCB's context is `goal.hypotheses` followed by the declared range
-    // facts (`Goal::context_constraints`); weights are built in that same order.
-    let context = goal.context_constraints();
+    // facts; weights are built in that same order.  If constructing that
+    // context overflows, reject rather than wrapping a hypothesis.
+    let Some(context) = goal.checked_context_constraints() else {
+        return LiaResult::Rejected(Reject::goal_reject(
+            goal,
+            "goal range hypothesis overflowed during solver setup",
+        ));
+    };
     match search(goal, &context, 0, budget) {
         Ok(SearchResult::Proved(tree)) => {
             let cert = ProofCert::FarkasLia(tree);
@@ -75,12 +81,18 @@ fn search(
     // 3. Integer step: `hyps ∧ goal >= 1` contradictory, i.e. `g <= 0` for
     //    integers. The last weight is the goal's own multiplier.
     let mut with_neg = hyps.to_vec();
-    let neg = goal
+    let Some(neg) = goal
         .conclusion
         .expr
         .clone()
-        .neg()
-        .add(&LinExpr::constant(1));
+        .checked_neg()
+        .and_then(|expr| expr.checked_add(&LinExpr::constant(1)))
+    else {
+        return Err(Reject::goal_reject(
+            goal,
+            "integer goal negation overflowed",
+        ));
+    };
     with_neg.push(Constraint::le(neg, "¬goal"));
     if let Some(mut weights) = contradiction_weights(&with_neg, budget) {
         let goal_weight = weights.pop().unwrap_or_else(Fraction::zero);
@@ -129,17 +141,23 @@ fn search(
         .map(|(k, v)| (k.clone(), *v))
         .expect("at least one fractional value");
     let pivot = value.floor();
+    let Some(next_pivot) = pivot.checked_add(1) else {
+        return Err(Reject::goal_reject(goal, "integer case split overflowed"));
+    };
+    let (Some(then_expr), Some(else_expr)) = (
+        LinExpr::var(var.clone()).checked_sub(&LinExpr::constant(pivot)),
+        LinExpr::var(var.clone())
+            .checked_neg()
+            .and_then(|expr| expr.checked_add(&LinExpr::constant(next_pivot))),
+    ) else {
+        return Err(Reject::goal_reject(goal, "integer case split overflowed"));
+    };
     let mut then_hyps = hyps.to_vec();
-    then_hyps.push(Constraint::le(
-        LinExpr::var(var.clone()).sub(&LinExpr::constant(pivot)),
-        format!("case {var} <= {pivot}"),
-    ));
+    then_hyps.push(Constraint::le(then_expr, format!("case {var} <= {pivot}")));
     let mut else_hyps = hyps.to_vec();
     else_hyps.push(Constraint::le(
-        LinExpr::var(var.clone())
-            .neg()
-            .add(&LinExpr::constant(pivot + 1)),
-        format!("case {var} >= {}", pivot + 1),
+        else_expr,
+        format!("case {var} >= {next_pivot}"),
     ));
     let then_tree = search(goal, &then_hyps, depth + 1, budget)?;
     let else_tree = search(goal, &else_hyps, depth + 1, budget)?;
@@ -172,7 +190,7 @@ pub fn prove_bounded(goal: &Goal, budget: &mut Budget) -> Option<LiaTree> {
         return None;
     }
     let vars: Vec<String> = ranges.keys().cloned().collect();
-    let hyps = goal.context_constraints();
+    let hyps = goal.checked_context_constraints()?;
     match boxed(&vars, &ranges, 0, goal, &hyps, budget) {
         Some(tree) => {
             // Only yield a proof the TCB accepts.
@@ -212,18 +230,25 @@ fn boxed(
     if lo >= hi {
         return None;
     }
-    let mid = lo + (hi - lo) / 2;
+    let mid = hi
+        .checked_sub(lo)
+        .map(|width| width / 2)
+        .and_then(|half| lo.checked_add(half))?;
+    let next_mid = mid.checked_add(1)?;
+    let (Some(then_expr), Some(else_expr)) = (
+        LinExpr::var(var.clone()).checked_sub(&LinExpr::constant(mid)),
+        LinExpr::var(var.clone())
+            .checked_neg()
+            .and_then(|expr| expr.checked_add(&LinExpr::constant(next_mid))),
+    ) else {
+        return None;
+    };
     let mut then_hyps = hyps.to_vec();
-    then_hyps.push(Constraint::le(
-        LinExpr::var(var.clone()).sub(&LinExpr::constant(mid)),
-        format!("case {var} <= {mid}"),
-    ));
+    then_hyps.push(Constraint::le(then_expr, format!("case {var} <= {mid}")));
     let mut else_hyps = hyps.to_vec();
     else_hyps.push(Constraint::le(
-        LinExpr::var(var.clone())
-            .neg()
-            .add(&LinExpr::constant(mid + 1)),
-        format!("case {var} >= {}", mid + 1),
+        else_expr,
+        format!("case {var} >= {next_mid}"),
     ));
     let then_tree = boxed(vars, ranges, idx + 1, goal, &then_hyps, budget)?;
     let else_tree = boxed(vars, ranges, idx + 1, goal, &else_hyps, budget)?;

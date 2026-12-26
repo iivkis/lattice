@@ -1,8 +1,7 @@
 // MIN §4.1 / 14.2, 14.6 — `a.len()` must equal the array's declared length.
-// Open: E2002. `Arr[T, n]` carries `#len(a) == n`, but the *result* of `.len()`
-// is a fresh ghost with no axiom tying it back, so `ensures ret == n` fails
-// with a counterexample (`n = 1, ret = 2`) — and any slice bound stated over
-// `.len()` becomes unprovable.
+// Closed: the array type contributes both directions of `#len(a) == n`, and
+// return-path checking instantiates the result with the actual returned value.
+// The mutated `n + 1` postcondition remains an E2002 negative control.
 pub fn len_is_n[const n: Nat](a: &Arr[u64, n]) -> ret: u64
   requires n >= 1
   ensures ret == n

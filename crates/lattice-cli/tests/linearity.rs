@@ -295,6 +295,7 @@ fn a_builtin_result_is_not_consumed() {
         "builtin_result",
         r#"
 pub fn twice(a: u64, b: u64) -> u64
+  requires a <= b
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   let m = mid(a, b);

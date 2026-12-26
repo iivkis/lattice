@@ -112,6 +112,69 @@ pub fn main() -> u64 {
 }
 
 #[test]
+fn par_lane_facts_survive_renamed_destination_pattern() {
+    let path = scratch(
+        "valued-renamed",
+        r#"
+pub fn main() -> u64 {
+  let (left, right) = par {
+    let a = 20;
+    || let b = 22;
+  };
+  left + right
+}
+"#,
+    );
+    let checked = check(&path);
+    assert_eq!(checked.status.code(), Some(0), "{}", both(&checked));
+    let vm = run(&path);
+    assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+    assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+}
+
+#[test]
+fn par_explicit_contract_facts_survive_destination_patterns() {
+    let source = r#"
+pub fn triple() -> (u64, u64, u64)
+  ensures ret.0 == 20 && ret.1 == 22 && ret.2 == 0
+  eff() cost(time <= 2, work <= 2, mem = 0)
+{ (20, 22, 0) }
+pub fn main() -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let (x, y, z) = triple();
+  let (a, b) = par { let a = x + y; || let b = z; };
+  a + b
+}
+"#;
+    let path = scratch("explicit-contract-par", source);
+    let checked = check(&path);
+    assert_eq!(checked.status.code(), Some(0), "{}", both(&checked));
+    let vm = run(&path);
+    assert_eq!(vm.status.code(), Some(0), "{}", both(&vm));
+    assert_eq!(String::from_utf8_lossy(&vm.stdout).trim(), "42");
+    let native = native(&path);
+    assert_eq!(native.status.code(), Some(42), "{}", both(&native));
+
+    // The same facts must not hide a real overflow in the parent expression.
+    let overflow = scratch(
+        "explicit-contract-par-overflow",
+        &source.replace("  a + b\n}", "  a + b + 18446744073709551615\n}"),
+    );
+    // Operational overflow is a checked trap, not a contractual rejection
+    // (§3.3/H-1). The facts must not turn it into a wrapped result.
+    let accepted = check(&overflow);
+    assert_eq!(accepted.status.code(), Some(0), "{}", both(&accepted));
+    let trapped = run(&overflow);
+    assert_ne!(trapped.status.code(), Some(0), "{}", both(&trapped));
+    assert!(
+        both(&trapped).contains("checked arithmetic"),
+        "{}",
+        both(&trapped)
+    );
+}
+
+#[test]
 fn unit_lanes_do_not_shift_runtime_tuple_fields() {
     for (test, source) in [
         (

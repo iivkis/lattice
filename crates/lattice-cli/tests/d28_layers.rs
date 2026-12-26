@@ -143,7 +143,7 @@ fn the_matrix_reads_the_same_at_the_core_and_lir_layers() {
             "get",
             "fn get(s: Slot) -> u64",
             "fn get(%0: Slot) -> u64",
-            "a struct-typed parameter is carried as one opaque word (D-41); field access is D-32",
+            "a struct-typed parameter is carried as one opaque word (D-41); field access is D-31",
         ),
     ];
     for (file, name, core, lir, why) in rows {
@@ -216,8 +216,9 @@ fn the_rows_outside_d28_have_explicit_status() {
         "D-32 len() did not fold to 4:\n{len_ir}"
     );
     // D-47 resolves struct fields by declaration. The former `Slot::base`
-    // symbol is gone; a `Fin` field still loads as `ptr` instead of `i64`, so
-    // native compilation remains open (D-31's field layout).
+    // symbol is gone; a `Fin` field still loads as `ptr` instead of `i64`.
+    // Native entry for this struct parameter remains open (D-31), rather than
+    // the former undefined field-call symbol.
     match llvm_ir("fin_field.lat") {
         Ok(ir) => assert!(
             ir.contains("getelementptr inbounds i8, ptr %v0, i64 0")

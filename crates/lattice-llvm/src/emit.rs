@@ -32,6 +32,25 @@ impl Default for EmitOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum TrapHelperOp {
+    Add,
+    Sub,
+    Mul,
+    Neg,
+}
+
+impl TrapHelperOp {
+    fn name(self) -> &'static str {
+        match self {
+            TrapHelperOp::Add => "add",
+            TrapHelperOp::Sub => "sub",
+            TrapHelperOp::Mul => "mul",
+            TrapHelperOp::Neg => "neg",
+        }
+    }
+}
+
 struct Emitter {
     out: String,
     /// The first unsupported operation encountered. Emission stops returning
@@ -39,6 +58,8 @@ struct Emitter {
     /// different, plausible operation.
     error: Option<Diagnostic>,
     declared: Vec<(String, String)>,
+    /// Runtime trap helpers needed by undischarged operational arithmetic.
+    trap_helpers: std::collections::BTreeMap<String, (TrapHelperOp, LirTy)>,
     /// Type of every LIR value emitted so far.
     ///
     /// LIR does not carry result types — an instruction's type is on the
@@ -120,6 +141,30 @@ impl Emitter {
     fn need_intrinsic(&mut self, name: &str, ret: &str, params: &[&str]) -> String {
         self.declare(name, ret, params);
         name.to_string()
+    }
+
+    fn trap_helper(&mut self, op: TrapHelperOp, ty: &LirTy) -> String {
+        let (bits, signed) = match ty {
+            LirTy::Int { bits, signed } => (*bits, *signed),
+            _ => (64, true),
+        };
+        let name = format!(
+            "lat_trap_{}_{}_{}",
+            op.name(),
+            bits,
+            if signed { "s" } else { "u" }
+        );
+        self.trap_helpers.insert(name.clone(), (op, ty.clone()));
+        name
+    }
+}
+
+fn trap_binary_op(op: &str) -> Option<TrapHelperOp> {
+    match op {
+        "addTrap" => Some(TrapHelperOp::Add),
+        "subTrap" => Some(TrapHelperOp::Sub),
+        "mulTrap" => Some(TrapHelperOp::Mul),
+        _ => None,
     }
 }
 
@@ -215,12 +260,60 @@ fn mangle(name: &str) -> String {
     s
 }
 
+/// Emit the small runtime helpers used when an operational arithmetic proof
+/// was not discharged. A helper keeps the overflow branch out of the source
+/// region graph: overflow calls `llvm.trap`, while the non-overflow path returns
+/// the same wrapped value that the VM would produce before its range check.
+fn emit_trap_helpers(e: &mut Emitter) {
+    let helpers = e
+        .trap_helpers
+        .iter()
+        .map(|(name, (op, ty))| (name.clone(), *op, ty.clone()))
+        .collect::<Vec<_>>();
+    for (name, op, ty) in helpers {
+        let it = ir_ty(&ty);
+        let (bits, signed) = match ty {
+            LirTy::Int { bits, signed } => (bits, signed),
+            _ => (64, true),
+        };
+        let prefix = if signed { "s" } else { "u" };
+        let operation = match op {
+            TrapHelperOp::Add => "add",
+            TrapHelperOp::Sub | TrapHelperOp::Neg => "sub",
+            TrapHelperOp::Mul => "mul",
+        };
+        let intrinsic = format!("llvm.{prefix}{operation}.with.overflow.i{bits}");
+        let pair = format!("{{ {it}, i1 }}");
+        let params = [it.as_str(), it.as_str()];
+        let overflow = e.need_intrinsic(&intrinsic, &pair, &params);
+        let trap = e.need_intrinsic("llvm.trap", "void", &[]);
+        let (signature, args) = if op == TrapHelperOp::Neg {
+            (format!("{it} %a"), format!("{it} 0, {it} %a"))
+        } else {
+            (format!("{it} %a, {it} %b"), format!("{it} %a, {it} %b"))
+        };
+        let _ = writeln!(e.out, "define {it} @{name}({signature}) {{");
+        let _ = writeln!(e.out, "entry:");
+        let _ = writeln!(e.out, "  %pair = call {pair} @{overflow}({args})");
+        let _ = writeln!(e.out, "  %value = extractvalue {pair} %pair, 0");
+        let _ = writeln!(e.out, "  %overflow = extractvalue {pair} %pair, 1");
+        let _ = writeln!(e.out, "  br i1 %overflow, label %trap, label %ok");
+        let _ = writeln!(e.out, "trap:");
+        let _ = writeln!(e.out, "  call void @{trap}()");
+        let _ = writeln!(e.out, "  unreachable");
+        let _ = writeln!(e.out, "ok:");
+        let _ = writeln!(e.out, "  ret {it} %value");
+        let _ = writeln!(e.out, "}}\n");
+    }
+}
+
 /// Emit a whole program.
 pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, Diagnostic> {
     let mut e = Emitter {
         out: String::new(),
         error: None,
         declared: Vec::new(),
+        trap_helpers: std::collections::BTreeMap::new(),
         types: std::collections::BTreeMap::new(),
         next_value: Some(0),
         next_temp: 0,
@@ -272,6 +365,7 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, D
         }
         let _ = writeln!(e.out);
     }
+    emit_trap_helpers(&mut e);
     // Declarations are module-level even when first encountered in a function.
     for (_, declaration) in &e.declared {
         let _ = writeln!(e.out, "{declaration}");
@@ -574,6 +668,14 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             } else {
                 ir_ty(ty)
             };
+            if let Some(helper_op) = trap_binary_op(op) {
+                let helper = e.trap_helper(helper_op, ty);
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = call {it} @{helper}({it} %v{lhs}, {it} %v{rhs})"
+                );
+                return;
+            }
             if let Some(pred) = op.strip_prefix("cmp:") {
                 let p = match pred {
                     "Eq" => "eq",
@@ -772,6 +874,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             let v = d("un");
             let it = ir_ty(ty);
+            if op == "negTrap" {
+                let helper = e.trap_helper(TrapHelperOp::Neg, ty);
+                let _ = writeln!(e.out, "  {v} = call {it} @{helper}({it} %v{operand})");
+                return;
+            }
             match op.as_str() {
                 "neg" => {
                     let _ = writeln!(e.out, "  {v} = sub {it} 0, %v{operand}");
@@ -1809,6 +1916,75 @@ mod tests {
         assert!(ir.contains("add i64 %v0, %v0"));
         assert!(!ir.contains("llvm.sadd.with.overflow"));
         assert!(!ir.contains("br i1"), "no overflow branch is generated");
+    }
+
+    #[test]
+    fn undischarged_arithmetic_has_an_explicit_runtime_trap() {
+        let p = program(
+            vec![LirInstr::Bin {
+                op: "addTrap".into(),
+                lhs: 0,
+                rhs: 0,
+                ty: LirTy::u64(),
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        let ir = emit_for_test(&p, &EmitOptions::default());
+        assert!(ir.contains("call i64 @lat_trap_add_64_u"), "{ir}");
+        assert!(ir.contains("llvm.uadd.with.overflow.i64"), "{ir}");
+        assert!(ir.contains("call void @llvm.trap()"), "{ir}");
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
+    }
+
+    #[test]
+    fn sub_and_mul_trap_helpers_use_the_matching_intrinsics() {
+        for (op, helper, intrinsic) in [
+            (
+                "subTrap",
+                "lat_trap_sub_64_u",
+                "llvm.usub.with.overflow.i64",
+            ),
+            (
+                "mulTrap",
+                "lat_trap_mul_64_u",
+                "llvm.umul.with.overflow.i64",
+            ),
+        ] {
+            let p = program(
+                vec![LirInstr::Bin {
+                    op: op.into(),
+                    lhs: 0,
+                    rhs: 0,
+                    ty: LirTy::u64(),
+                }],
+                vec![Some(1)],
+                LirTerm::Ret(vec![1]),
+            );
+            let ir = emit_for_test(&p, &EmitOptions::default());
+            assert!(ir.contains(helper), "{ir}");
+            assert!(ir.contains(intrinsic), "{ir}");
+            assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
+        }
+    }
+
+    #[test]
+    fn negated_trap_computes_zero_minus_the_operand() {
+        let p = program(
+            vec![LirInstr::Un {
+                op: "negTrap".into(),
+                operand: 0,
+                ty: ty(),
+            }],
+            vec![Some(1)],
+            LirTerm::Ret(vec![1]),
+        );
+        let ir = emit_for_test(&p, &EmitOptions::default());
+        assert!(
+            ir.contains("llvm.ssub.with.overflow.i64(i64 0, i64 %a)"),
+            "{ir}"
+        );
+        assert!(verify_ir(&ir).is_ok(), "{:?}", verify_ir(&ir));
     }
 
     #[test]

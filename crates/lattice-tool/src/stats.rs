@@ -119,6 +119,7 @@ mod tests {
                             operands: Vec::new(),
                             lits: Vec::new(),
                             cert: None,
+                            trap: false,
                             result_ty: None,
                             signature: None,
                         })
