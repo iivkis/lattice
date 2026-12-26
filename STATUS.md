@@ -7,7 +7,12 @@ D-34 (`#[derive(...)]`): закрытие `Default`, `Clone`, `Eq` и `Ord` на
 инстансе generic-типа (`T::clone`/`T::eq`/`T::cmp` — intrinsic, а не символы),
 сквозной Serialize/Deserialize (включая вложенные типы), вывод generic-функции из
 аргумента, проброс ожидаемого типа через `try`/`?`, единая диагностика `Secret`
-и повторная проверка float-исключения `Eq`/`Ord` на конкретном ресивере.
+и повторная проверка float-исключения `Eq`/`Ord` на конкретном ресивере. Этот же
+pass делает исполнимыми опции второго закрытого атрибута
+(`#[ser(skip|rename|rename_all|rename_all_fields|transparent|default)]`,
+`#[dbg(skip|redacted)]`) и производные `Debug` (через `std::fmt::to_string`) и
+`Hash`, а опции, которым нечего делать (полевые на варианте), отвергает
+`E2008/DERIVE_PLACEMENT` вместо хранения без действия.
 Свежие измерения выполнены на рабочем дереве этой ветки.
 ABI
 design подтверждён пользователем: export multi-value uses
@@ -22,8 +27,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **854 passed, 0 failed, 55 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **102 passed, 0 failed** (`--test derive` 32, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **861 passed, 0 failed, 55 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **109 passed, 0 failed** (`--test derive` 39, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -50,12 +55,33 @@ group), `cmp`/`fcmp`, и для `cmp` вызов синтезированног�
 конкретного ресивера. `Eq`/`Ord` на float-инстансе отвергается на `lat check`
 (`E2008/DERIVE_FLOAT_FIELD`), потому что при объявлении generic-поля `T` открыт.
 
+Derived options and Debug/Hash: `#[ser(skip)]` не выводит поле и не читает его
+(заполняет `Default`), у варианта `skip` даёт `UnknownVariant` на чтении вместо
+молчаливого декодирования; `rename`/`rename_all`/`rename_all_fields`/
+`transparent`/`default` доходят до wire в JSON и binary. `#[dbg(skip)]` не
+печатает поле, `#[dbg(redacted)]` печатает `<redacted>` и не требует `Debug` у
+типа поля. `#[derive(Debug)]` исполняется через `std::fmt::to_string`
+(`Outer { i: Inner { a: 1 }, b: true }`, `A(3)`, `B`, `C { x: 4 }`), а
+`#[derive(Hash)]` — через пользовательский `Hasher`: обход идёт по полям в
+порядке объявления, у перечисления первым индекс варианта, и равные значения
+дают равный хеш. Десять новых тестов в `crates/lattice-cli/tests/derive.rs`
+(`--test derive` 32 → 39).
+
 Открытая находка этого pass (не связана с `#[derive]`, воспроизводится на
 `f8c486b`): присваивание локальной переменной внутри `if`/`while` не доходит до
 точки слияния, поэтому `let mut n = 0; if 1 < 2 { n = n + 1; } n` даёт `0` и в
 VM, и в native. `lat check` такую программу принимает. Это D-64 в
 [`DEVIATIONS.md`](DEVIATIONS.md); исправление требует переработки SSA-построения
 для локальных переменных и здесь не делалось.
+
+Вторая находка этого pass (тоже предсуществующая, `f8c486b`): native-бэкенд не
+кодогенерирует строковый литерал (`let text = "abc";` → `%v0 = add ptr 0, 0`,
+clang отвергает IR), и у компиляторного builtin'а производного обхода нет
+native runtime (вызов неопределённого `@lat___lat_derive_…`). Поэтому
+`Debug`/`Hash`/`Serialize`/`Deserialize` исполняются только в VM, а сборка
+native для них падает fail-stop'ом `E5005/CLANG`. Это D-65 в
+[`DEVIATIONS.md`](DEVIATIONS.md); `Clone`/`Eq`/`Ord`/`Free`/`Default` пишутся
+полями и по-прежнему проверяются обоими бэкендами (`vm == llvm (derive)`).
 
 Generic VM/native probes: **16, 2, 3, 16**. Unresolved generic enum payload
 projections and constructors now return exit `1` for both `run` and LLVM-IR
@@ -194,8 +220,8 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
    workspace, но ещё не заявляет обязательный уровень conformance L1/L2/L3.
 9. Языковые разделы v3.0.6 не сверены полностью: bounded quantified/implication
    contract support (D-60; normative §14.2 имеет positive/negative regression),
-   полные derive generators (D-34) и `format!`/`print!` lowering (D-35) остаются
-   ограничениями. D-62 current bracket audit закрыт для текущих examples;
+   исполнимость производных impl'ов вне VM (D-34/D-65) и `format!`/`print!`
+   lowering (D-35) остаются ограничениями. D-62 current bracket audit закрыт для текущих examples;
    parser rejects the old angle-bracket FFI form. `scope`, `for-in`,
    §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются открытыми.
    `TRAP_OP` реализован для undischarged checked

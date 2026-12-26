@@ -6,11 +6,13 @@
 //! (trait resolution, linearity, effects, costs). This module only validates
 //! the closed derive family (`E2008`) and produces the bodies.
 //!
-//! Implemented in this build: `Clone`, `Eq`, `Ord`, `Free` (structs and
-//! enums), and `Default` (structs and enums with one `#[default]` unit
-//! variant). `Debug`, `Hash`, `Serialize`, and `Deserialize` are named by the
-//! closed set but their generators are not implemented yet; they are rejected
-//! with `E2008/DERIVE_NOT_IMPLEMENTED` rather than silently ignored.
+//! All nine names of the closed set have a generator: `Clone`, `Eq`, `Ord`,
+//! `Free` and `Default` write fieldwise source, while `Debug`, `Hash`,
+//! `Serialize` and `Deserialize` hand a typed traversal schema to the runtime
+//! builtin (the schema is built here, executed by the VM/LLVM runtime). An
+//! option from the second closed attribute (`#[ser(...)]`, `#[dbg(...)]`) is
+//! validated here and never left inert; a schema that cannot be built is
+//! `E2008/DERIVE_NOT_IMPLEMENTED` rather than a silently skipped name.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::*;
@@ -196,12 +198,13 @@ fn check_nested_placement(item: &Item, diags: &mut Vec<Diagnostic>) {
 /// Validate the closed derive attribute family at type, field and variant
 /// positions.
 ///
-/// The option generators are deliberately still absent (D-34), but an option
-/// must never become an inert attribute: an unknown option is `E2008`, and a
-/// known `ser`/`dbg` option without its corresponding derive is rejected too.
-/// Type-level `rename_all`/`rename_all_fields` are schema-valid even though
-/// their serialization generators are not implemented; they must not be
-/// misreported as a placement error.
+/// Every option in the closed set has its generator (D-34), so the rules here
+/// are about placement and vocabulary: an unknown option is `SER_OPTION_UNKNOWN`,
+/// an option without its deriving trait, or a field-only option on a variant, is
+/// `E2008`. No option is ever an inert attribute.
+/// Type-level `rename_all`/`rename_all_fields` are the documented exceptions to
+/// the field/variant-only rule; they must not be misreported as a placement
+/// error.
 fn validate_nested_attributes(item: &Item, derives: &[String], diags: &mut Vec<Diagnostic>) {
     let ser_requested = derives
         .iter()
@@ -291,8 +294,9 @@ fn validate_nested_attributes(item: &Item, derives: &[String], diags: &mut Vec<D
                 if valid && valid_type_ser && !ser_requested {
                     diags.push(e2008(
                         *span,
-                        "DERIVE_NOT_IMPLEMENTED",
-                        "type-level `#[ser]` requires Serialize/Deserialize; its generator is not implemented".into(),
+                        "DERIVE_OPTION_WITHOUT_DERIVE",
+                        "type-level `#[ser]` requires `#[derive(Serialize)]` or `#[derive(Deserialize)]`"
+                            .into(),
                     ));
                 }
             }
@@ -381,6 +385,33 @@ fn validate_nested_attributes(item: &Item, derives: &[String], diags: &mut Vec<D
                                 "TRANSPARENT_ARITY",
                                 "`#[ser(transparent)]` requires exactly one field".into(),
                             ));
+                            continue;
+                        }
+                        // `skip`, `rename` and `transparent` are field *and*
+                        // variant options (§12.2).  `dbg` describes how a field
+                        // is rendered, and `ser(default)` fills a missing field,
+                        // so neither has a meaning on a variant: they are
+                        // rejected instead of being stored and ignored.
+                        let misplaced = if is_variant && !is_ser {
+                            Some(
+                                "`#[dbg(...)]` is a field option: Debug renders a value, so \
+                                 `skip`/`redacted` name fields (SPEC §12.2)"
+                                    .to_string(),
+                            )
+                        } else if is_variant
+                            && matches!(arg, AttrArg::Flag(id) if id.name == "default")
+                        {
+                            Some(
+                                "`#[ser(default)]` is a field option; an enum's default variant \
+                                 is marked `#[default]` (SPEC §12.2)"
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        };
+                        if let Some(message) = misplaced {
+                            valid = false;
+                            diags.push(e2008(name.span, "DERIVE_PLACEMENT", message));
                         }
                     }
                     if !valid {
@@ -394,11 +425,15 @@ fn validate_nested_attributes(item: &Item, derives: &[String], diags: &mut Vec<D
                     if !requested {
                         diags.push(e2008(
                             *span,
-                            "DERIVE_NOT_IMPLEMENTED",
+                            "DERIVE_OPTION_WITHOUT_DERIVE",
                             format!(
-                                "`#[{}]` requires `#[derive({})]`; its generator is not implemented",
+                                "`#[{}]` requires `#[derive({})]`",
                                 name.name,
-                                if is_ser { "Serialize/Deserialize" } else { "Debug" }
+                                if is_ser {
+                                    "Serialize/Deserialize"
+                                } else {
+                                    "Debug"
+                                }
                             ),
                         ));
                     }
@@ -1184,7 +1219,7 @@ fn missing_schema_trait(
                 }
                 st.fields
                     .iter()
-                    .filter(|field| !schema_field_omitted(field.flags, trait_name))
+                    .filter(|field| !schema_omitted(field.flags, trait_name))
                     .find_map(|field| {
                         missing_schema_trait(schema, field.ty, trait_name, table, visiting)
                     })
@@ -1197,9 +1232,9 @@ fn missing_schema_trait(
                 }
                 en.variants
                     .iter()
-                    .filter(|variant| !schema_variant_omitted(variant.flags, trait_name))
+                    .filter(|variant| !schema_omitted(variant.flags, trait_name))
                     .flat_map(|variant| variant.fields.iter())
-                    .filter(|field| !schema_field_omitted(field.flags, trait_name))
+                    .filter(|field| !schema_omitted(field.flags, trait_name))
                     .find_map(|field| {
                         missing_schema_trait(schema, field.ty, trait_name, table, visiting)
                     })
@@ -1223,17 +1258,11 @@ fn missing_schema_trait(
     result
 }
 
-/// A variant the generator omits for `trait_name` (`#[ser(skip)]`,
-/// `#[dbg(skip)]`, `#[dbg(redacted)]`).
-fn schema_variant_omitted(flags: u8, trait_name: &str) -> bool {
-    match trait_name {
-        "Serialize" | "Deserialize" => flags & lattice_ast::derive::SER_SKIP != 0,
-        "Debug" => flags & (lattice_ast::derive::DBG_SKIP | lattice_ast::derive::DBG_REDACTED) != 0,
-        _ => false,
-    }
-}
-
-fn schema_field_omitted(flags: u8, trait_name: &str) -> bool {
+/// A field, or a variant, the generator omits for `trait_name`: `#[ser(skip)]`
+/// leaves the form, and for `Debug` a `#[dbg(skip)]`/`#[dbg(redacted)]` field is
+/// neither read nor rendered.  Both omit the field's own trait obligation (`T`
+/// there needs no `Serialize`/`Debug`).
+fn schema_omitted(flags: u8, trait_name: &str) -> bool {
     match trait_name {
         "Serialize" | "Deserialize" => flags & lattice_ast::derive::SER_SKIP != 0,
         "Debug" => flags & (lattice_ast::derive::DBG_SKIP | lattice_ast::derive::DBG_REDACTED) != 0,
@@ -1506,8 +1535,11 @@ fn runtime_body(trait_name: &str, self_ty: &str, schema_hex: &str) -> String {
         "Debug" => format!(
             "fn fmt_debug(&self, out: &mut Formatter) -> Result[(), FmtErr] {{ __lat_derive_debug(self, out, \"{schema_hex}\") }}"
         ),
+        // `hash` returns `()`: the builtin's unit result is discarded with a
+        // statement, otherwise the generated region would be lowered as
+        // returning one value where the signature requires none.
         "Hash" => format!(
-            "fn hash[H: Hasher](&self, state: &mut H) {{ __lat_derive_hash(self, state, \"{schema_hex}\") }}"
+            "fn hash[H: Hasher](&self, state: &mut H) {{ __lat_derive_hash(self, state, \"{schema_hex}\"); }}"
         ),
         "Serialize" => format!(
             "fn serialize[F: Serializer](&self, out: &mut F) -> Result[(), F::Error] {{ __lat_derive_serialize(self, out, \"{schema_hex}\") }}"

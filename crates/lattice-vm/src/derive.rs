@@ -1809,7 +1809,10 @@ fn decode_json(
             build_struct(schema, st, &mut decoded, depth)
         }
         schema::DeriveType::Enum(en) => {
-            if en.variants.len() == 1 && en.variants[0].flags & schema::SER_TRANSPARENT != 0 {
+            if en.variants.len() == 1
+                && en.variants[0].flags & schema::SER_TRANSPARENT != 0
+                && en.variants[0].flags & schema::SER_SKIP == 0
+            {
                 let variant = &en.variants[0];
                 if variant.fields.len() != 1 {
                     return Err(Trap::Runtime(
@@ -1827,12 +1830,22 @@ fn decode_json(
                 }
                 _ => return Err(Trap::Runtime("InvalidType: expected enum object".into())),
             };
+            // `#[ser(skip)]` removes a variant from the form, so a name (or an
+            // index, for the binary format) that was skipped is not a variant
+            // this type knows how to read: it is UnknownVariant, never a silent
+            // decode of a field the writer never emits.
             let index = en
                 .variants
                 .iter()
-                .position(|variant| variant.wire == name)
+                .position(|variant| variant.wire == name && variant.flags & schema::SER_SKIP == 0)
                 .ok_or_else(|| Trap::Runtime("UnknownVariant".into()))?;
             let variant = &en.variants[index];
+            if variant.flags & schema::SER_TRANSPARENT != 0 {
+                return Err(Trap::Runtime(
+                    "InvalidValue: a transparent variant carries no tag to name it in a JSON enum"
+                        .into(),
+                ));
+            }
             if variant.named {
                 let Json::Object(entries) = payload else {
                     return Err(Trap::Runtime("InvalidType: expected variant fields".into()));
@@ -2641,6 +2654,11 @@ fn decode_binary(
                 .variants
                 .get(index)
                 .ok_or_else(|| Trap::Runtime("UnknownVariant".into()))?;
+            // A skipped variant is not part of the form; its index is as
+            // unknown as an index past the end of the table.
+            if variant.flags & schema::SER_SKIP != 0 {
+                return Err(Trap::Runtime("UnknownVariant".into()));
+            }
             if variant.flags & schema::SER_TRANSPARENT != 0 {
                 if variant.fields.len() != 1 {
                     return Err(Trap::Runtime(

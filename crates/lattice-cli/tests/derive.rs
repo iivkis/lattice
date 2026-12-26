@@ -145,11 +145,15 @@ fn unknown_and_inert_field_options_are_rejected() {
     for (name, attribute, expected) in [
         ("unknown-ser-option", "#[ser(bogus)]", "SER_OPTION_UNKNOWN"),
         ("unknown-dbg-option", "#[dbg(bogus)]", "SER_OPTION_UNKNOWN"),
-        ("inert-ser-option", "#[ser(skip)]", "DERIVE_NOT_IMPLEMENTED"),
         (
-            "inert-dbg-option",
+            "optionless-ser",
+            "#[ser(skip)]",
+            "DERIVE_OPTION_WITHOUT_DERIVE",
+        ),
+        (
+            "optionless-dbg",
             "#[dbg(redacted)]",
-            "DERIVE_NOT_IMPLEMENTED",
+            "DERIVE_OPTION_WITHOUT_DERIVE",
         ),
     ] {
         let (code, out) = check(
@@ -179,7 +183,7 @@ fn transparent_arity_is_rejected_for_structs_and_variants() {
         let (code, out) = check(name, source);
         assert_ne!(code, 0, "{out}");
         assert!(out.contains("TRANSPARENT_ARITY"), "{out}");
-        assert!(!out.contains("DERIVE_NOT_IMPLEMENTED"), "{out}");
+        assert!(!out.contains("DERIVE_OPTION_WITHOUT_DERIVE"), "{out}");
         assert!(!out.contains("E1002"), "{out}");
     }
 
@@ -296,13 +300,13 @@ fn type_level_ser_options_have_their_own_schema_diagnostics() {
             "rename-all",
             "#[ser(rename_all = \"snake_case\")]",
             "pub struct S { x: i64 }\npub fn main() -> i64 { 0 }\n",
-            "DERIVE_NOT_IMPLEMENTED",
+            "DERIVE_OPTION_WITHOUT_DERIVE",
         ),
         (
             "rename-all-fields",
             "#[ser(rename_all_fields = \"snake_case\")]",
             "pub enum E { A { x: i64 } }\npub fn main() -> i64 { 0 }\n",
-            "DERIVE_NOT_IMPLEMENTED",
+            "DERIVE_OPTION_WITHOUT_DERIVE",
         ),
         (
             "rename-all-invalid",
@@ -785,4 +789,332 @@ fn a_secret_field_is_reported_once_per_derived_trait() {
     assert_eq!(out.matches("E2008/DERIVE_SECRET_FIELD").count(), 2, "{out}");
     assert!(!out.contains("DERIVE_NO_SERIALIZE"), "{out}");
     assert!(!out.contains("DERIVE_NO_DESERIALIZE"), "{out}");
+}
+
+/// Field-level `#[ser(...)]` options are executed, not merely stored: `skip`
+/// leaves the form, `rename` sets the wire name, `default` fills an absent key,
+/// and `transparent` drops the wrapper of a one-field struct.
+#[test]
+fn ser_field_options_execute() {
+    assert_vm(
+        "ser_field_options",
+        "use std::ser::json;\n\
+         \n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub struct S {\n\
+           a: i64,\n\
+           #[ser(skip)] hidden: i64,\n\
+           #[ser(rename = \"y\")] b: i64,\n\
+           #[ser(default)] c: i64,\n\
+         }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let text = try json::to_json(&S { a: 1, hidden: 2, b: 3, c: 4 }) else |e| { return -1; };\n\
+           let shape = if text.as_str() == \"{\\\"a\\\":1,\\\"y\\\":3,\\\"c\\\":4}\" { 100000i64 } else { 0i64 };\n\
+           text.free();\n\
+           let back: S = try json::from_json(\"{\\\"a\\\":5,\\\"y\\\":6}\") else |e| { return -2; };\n\
+           shape + back.a * 100 + back.b * 10 + back.c + back.hidden\n\
+         }\n",
+        "100560",
+    );
+    assert_vm(
+        "ser_transparent_field",
+        "use std::ser::json;\n\
+         \n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub struct W { #[ser(transparent)] v: i64 }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let text = try json::to_json(&W { v: 5 }) else |e| { return -1; };\n\
+           let bare = if text.as_str() == \"5\" { 100i64 } else { 0i64 };\n\
+           text.free();\n\
+           let back: W = try json::from_json(\"7\") else |e| { return -2; };\n\
+           bare + back.v\n\
+         }\n",
+        "107",
+    );
+}
+
+/// Type-level `rename_all`/`rename_all_fields` and a variant `rename` reach the
+/// wire in both directions, including a struct-variant payload and a unit
+/// variant's `null` body.
+#[test]
+fn ser_type_and_variant_options_execute() {
+    assert_vm(
+        "ser_type_options",
+        "use std::ser::json;\n\
+         \n\
+         #[ser(rename_all = \"snake_case\", rename_all_fields = \"camelCase\")]\n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub enum E { FooBar { some_field: i64 }, Baz }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let named = try json::to_json(&E::FooBar { some_field: 1 }) else |e| { return -1; };\n\
+           let unit = try json::to_json(&E::Baz) else |e| { named.free(); return -2; };\n\
+           let text = (if named.as_str() == \"{\\\"foo_bar\\\":{\\\"someField\\\":1}}\" { 10i64 } else { 0i64 })\n\
+             + (if unit.as_str() == \"{\\\"baz\\\":null}\" { 1i64 } else { 0i64 });\n\
+           named.free();\n\
+           unit.free();\n\
+           let back: E = try json::from_json(\"{\\\"foo_bar\\\":{\\\"someField\\\":7}}\") else |e| { return -3; };\n\
+           text * 1000 + match back { E::FooBar { some_field } => some_field, E::Baz => -4 }\n\
+         }\n",
+        "11007",
+    );
+    assert_vm(
+        "ser_variant_rename",
+        "use std::ser::json;\n\
+         \n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub enum E { A(i64), #[ser(rename = \"other\")] B(i64) }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let text = try json::to_json(&E::B(4)) else |e| { return -1; };\n\
+           let named = if text.as_str() == \"{\\\"other\\\":[4]}\" { 100i64 } else { 0i64 };\n\
+           text.free();\n\
+           let back: E = try json::from_json(\"{\\\"other\\\":[9]}\") else |e| { return -2; };\n\
+           named + match back { E::A(x) => 100 + x, E::B(x) => x }\n\
+         }\n",
+        "109",
+    );
+}
+
+/// `#[ser(skip)]` removes a variant from the form. A writer therefore never
+/// emits it, and a reader must not accept it either: the JSON name and the
+/// binary index are as unknown as a name that was never declared, rather than
+/// silently decoding a field the form does not carry.
+#[test]
+fn a_skipped_variant_is_unknown_in_both_formats() {
+    assert_vm(
+        "skipped_variant",
+        "use std::ser::json;\n\
+         use std::ser::binary;\n\
+         \n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub enum E { A(i64), #[ser(skip)] B(i64) }\n\
+         \n\
+         #[derive(Serialize)]\n\
+         pub enum Writer { A(i64), B(i64) }\n\
+         \n\
+         #[derive(Deserialize)]\n\
+         pub enum Reader { A(i64), #[ser(skip)] B(i64) }\n\
+         \n\
+         fn json_is_unknown() -> bool {\n\
+           let decoded: Result[E, json::JsonError] = json::from_json(\"{\\\"B\\\":[5]}\");\n\
+           match decoded {\n\
+             Err(json::JsonError::UnknownVariant) => true,\n\
+             Err(json::JsonError::MissingField) => false,\n\
+             Err(json::JsonError::InvalidValue) => false,\n\
+             Err(json::JsonError::InvalidType) => false,\n\
+             Err(json::JsonError::DuplicateField) => false,\n\
+             Err(json::JsonError::UnexpectedEnd) => false,\n\
+             Err(json::JsonError::TrailingBytes) => false,\n\
+             Err(json::JsonError::DepthLimit) => false,\n\
+             Err(json::JsonError::BufferFull) => false,\n\
+             Ok(E::A(_)) => false,\n\
+             Ok(E::B(_)) => false,\n\
+           }\n\
+         }\n\
+         \n\
+         fn binary_is_unknown() -> bool {\n\
+           let bytes = try binary::to_bytes(&Writer::B(5)) else |e| { return false; };\n\
+           let decoded = decode(&bytes);\n\
+           bytes.free();\n\
+           match decoded {\n\
+             Err(binary::BinaryError::UnknownVariant) => true,\n\
+             Err(binary::BinaryError::MissingField) => false,\n\
+             Err(binary::BinaryError::InvalidValue) => false,\n\
+             Err(binary::BinaryError::InvalidType) => false,\n\
+             Err(binary::BinaryError::DuplicateField) => false,\n\
+             Err(binary::BinaryError::UnexpectedEnd) => false,\n\
+             Err(binary::BinaryError::TrailingBytes) => false,\n\
+             Err(binary::BinaryError::DepthLimit) => false,\n\
+             Err(binary::BinaryError::BufferFull) => false,\n\
+             Ok(Reader::A(_)) => false,\n\
+             Ok(Reader::B(_)) => false,\n\
+           }\n\
+         }\n\
+         \n\
+         fn decode(s: &[u8]) -> Result[Reader, binary::BinaryError] {\n\
+           binary::from_bytes(s)\n\
+         }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let json = json_is_unknown();\n\
+           let bytes = binary_is_unknown();\n\
+           (if json { 10i64 } else { 0i64 }) + (if bytes { 1i64 } else { 0i64 })\n\
+         }\n",
+        "11",
+    );
+}
+
+/// A derived `Debug` is executable: `std::fmt::to_string` renders the value
+/// through the same schema the JSON format uses, and the shape is the one
+/// §12.2 states — `Name { field: <debug> }`, `Variant(payload)`,
+/// `Variant { field: … }` and a bare unit variant.
+#[test]
+fn derived_debug_renders_through_to_string() {
+    assert_vm(
+        "debug_render",
+        "use std::fmt;\n\
+         \n\
+         #[derive(Debug)]\n\
+         pub struct Inner { a: i64 }\n\
+         \n\
+         #[derive(Debug)]\n\
+         pub struct Outer { i: Inner, b: bool }\n\
+         \n\
+         #[derive(Debug)]\n\
+         pub enum E { A(i64), B, C { x: i64 } }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let nested = try fmt::to_string(&Outer { i: Inner { a: 1 }, b: true }) else |e| { return -1; };\n\
+           let tuple = try fmt::to_string(&E::A(3)) else |e| { nested.free(); return -2; };\n\
+           let named = try fmt::to_string(&E::C { x: 4 }) else |e| { nested.free(); tuple.free(); return -3; };\n\
+           let unit = try fmt::to_string(&E::B) else |e| { nested.free(); tuple.free(); named.free(); return -4; };\n\
+           let code = (if nested.as_str() == \"Outer { i: Inner { a: 1 }, b: true }\" { 1000i64 } else { 0i64 })\n\
+             + (if tuple.as_str() == \"A(3)\" { 100i64 } else { 0i64 })\n\
+             + (if named.as_str() == \"C { x: 4 }\" { 10i64 } else { 0i64 })\n\
+             + (if unit.as_str() == \"B\" { 1i64 } else { 0i64 });\n\
+           nested.free();\n\
+           tuple.free();\n\
+           named.free();\n\
+           unit.free();\n\
+           code\n\
+         }\n",
+        "1111",
+    );
+}
+
+/// `#[dbg(skip)]` omits a field and `#[dbg(redacted)]` prints `<redacted>`
+/// without reading it, so neither field's type needs `Debug`.
+#[test]
+fn dbg_field_options_execute() {
+    assert_vm(
+        "dbg_options",
+        "use std::fmt;\n\
+         \n\
+         pub struct NoDebug { v: i64 }\n\
+         \n\
+         #[derive(Debug)]\n\
+         pub struct S { a: i64, #[dbg(skip)] n: NoDebug, #[dbg(redacted)] m: NoDebug }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let s = S { a: 1, n: NoDebug { v: 2 }, m: NoDebug { v: 3 } };\n\
+           let text = try fmt::to_string(&s) else |e| { return -1; };\n\
+           let shape = if text.as_str() == \"S { a: 1, m: <redacted> }\" { 1i64 } else { 0i64 };\n\
+           text.free();\n\
+           shape\n\
+         }\n",
+        "1",
+    );
+}
+
+/// `skip`, `rename` and `transparent` are field *and* variant options, but
+/// `#[dbg(...)]` describes how a field is rendered and `#[ser(default)]` fills a
+/// missing field, so neither has a meaning on a variant: they are placement
+/// errors instead of attributes that are stored and then ignored.
+#[test]
+fn field_only_options_on_variants_are_rejected() {
+    for (name, attribute) in [
+        ("variant-dbg-skip", "#[dbg(skip)]"),
+        ("variant-dbg-redacted", "#[dbg(redacted)]"),
+        ("variant-ser-default", "#[ser(default)]"),
+    ] {
+        let (code, out) = check(
+            name,
+            &format!(
+                "#[derive(Serialize, Deserialize, Debug)]\n\
+                 pub enum E {{ A, {attribute} B(i64) }}\n\
+                 pub fn main() -> i64 {{ 0 }}\n"
+            ),
+        );
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("E2008/DERIVE_PLACEMENT"), "{out}");
+        assert!(!out.contains("SER_OPTION_UNKNOWN"), "{out}");
+        assert!(!out.contains("E1002"), "{out}");
+    }
+
+    // The variant options that do have a meaning stay accepted.
+    for (name, source) in [
+        ("variant-skip", "pub enum E { A(i64), #[ser(skip)] B(i64) }"),
+        (
+            "variant-rename",
+            "pub enum E { A(i64), #[ser(rename = \"other\")] B(i64) }",
+        ),
+        (
+            "variant-transparent",
+            "pub enum E { #[ser(transparent)] A(i64) }",
+        ),
+    ] {
+        let (code, out) = check(
+            name,
+            &format!(
+                "#[derive(Serialize, Deserialize)]\n\
+                 {source}\n\
+                 pub fn main() -> i64 {{ 0 }}\n"
+            ),
+        );
+        assert_eq!(code, 0, "{out}");
+    }
+}
+
+/// A derived `Hash` is executable: the generated `hash` hands the typed schema
+/// to the runtime builtin, which walks the fields in declaration order (an
+/// enum's variant index first) and writes the result back into the hasher's
+/// state. Equal values hash equal, different values and different variants do
+/// not. The hasher is written here because `std` has no `Hasher` yet (D-01);
+/// the traversal is the schema builtin, so its `write_*` methods are not the
+/// thing being tested.
+#[test]
+fn derived_hash_executes_over_fields_and_variant_indices() {
+    assert_vm(
+        "hash_executes",
+        "use std::hash::Hasher;\n\
+         \n\
+         pub struct State { value: u64 }\n\
+         \n\
+         impl Hasher for State {\n\
+           fn write_u64(self: &mut Self, v: u64) eff() cost(time <= 1, work <= 1, mem = 0) { () }\n\
+           fn write_i64(self: &mut Self, v: i64) eff() cost(time <= 1, work <= 1, mem = 0) { () }\n\
+           fn write_bytes(self: &mut Self, b: &[u8]) eff() cost(time <= 1, work <= 1, mem = 0) { () }\n\
+           fn finish(&self) -> u64 eff() cost(time <= 1, work <= 1, mem = 0) { self.value }\n\
+         }\n\
+         \n\
+         #[derive(Hash)]\n\
+         pub struct P { a: u64, b: bool }\n\
+         \n\
+         #[derive(Hash)]\n\
+         pub enum E { A(u64), B(u64) }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let same = P { a: 7, b: true };\n\
+           let mut first_state = State { value: 0 };\n\
+           same.hash(&mut first_state);\n\
+           let first = first_state.finish();\n\
+           \n\
+           let mut second_state = State { value: 0 };\n\
+           same.hash(&mut second_state);\n\
+           let second = second_state.finish();\n\
+           \n\
+           let different = P { a: 7, b: false };\n\
+           let mut third_state = State { value: 0 };\n\
+           different.hash(&mut third_state);\n\
+           let third = third_state.finish();\n\
+           \n\
+           let left = E::A(1);\n\
+           let mut left_state = State { value: 0 };\n\
+           left.hash(&mut left_state);\n\
+           let left_hash = left_state.finish();\n\
+           \n\
+           let right = E::B(1);\n\
+           let mut right_state = State { value: 0 };\n\
+           right.hash(&mut right_state);\n\
+           let right_hash = right_state.finish();\n\
+           \n\
+           (if first == second { 100i64 } else { 0i64 })\n\
+             + (if first != third { 10i64 } else { 0i64 })\n\
+             + (if left_hash != right_hash { 1i64 } else { 0i64 })\n\
+         }\n",
+        "111",
+    );
 }
