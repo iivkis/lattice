@@ -461,7 +461,7 @@ impl<'p> Machine<'p> {
                         steps: self.steps,
                         zeroized,
                         pending: Some(*state),
-                    })
+                    });
                 }
                 LirTerm::Jmp { target, args } => {
                     let vals: Result<Vec<Value>, Trap> =
@@ -595,14 +595,12 @@ impl<'p> Machine<'p> {
                         })?;
                         Some(read_scalar(bytes, ty)?)
                     }
-                    Value::Agg(values) => values
-                        .get(i)
-                        .cloned()
-                        .map(Some)
-                        .ok_or(Trap::OutOfBounds {
+                    Value::Agg(values) => {
+                        values.get(i).cloned().map(Some).ok_or(Trap::OutOfBounds {
                             offset: i,
                             len: values.len(),
-                        })?,
+                        })?
+                    }
                     _ => return Err(Trap::Unsupported("load through a non-pointer".into())),
                 }
             }
@@ -696,10 +694,9 @@ impl<'p> Machine<'p> {
                             len: bytes.len(),
                         })?;
                         let len = bytes.len();
-                        let slot = bytes.get_mut(offset..end).ok_or(Trap::OutOfBounds {
-                            offset,
-                            len,
-                        })?;
+                        let slot = bytes
+                            .get_mut(offset..end)
+                            .ok_or(Trap::OutOfBounds { offset, len })?;
                         slot.copy_from_slice(&encoded);
                         Some(Value::Bytes(bytes))
                     }
@@ -740,7 +737,9 @@ impl<'p> Machine<'p> {
                     }
                     for (index, value) in derived.updates {
                         let Some((operand, _)) = args.get(index) else {
-                            return Err(Trap::Runtime("derived update operand is out of range".into()));
+                            return Err(Trap::Runtime(
+                                "derived update operand is out of range".into(),
+                            ));
                         };
                         env.insert(*operand, value);
                     }

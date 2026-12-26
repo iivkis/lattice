@@ -559,7 +559,15 @@ fn error_code(code: &str) -> ErrorCode {
 /// `ErrorCode::precedence` already encodes the class order; E5 is split here
 /// because a header mismatch (`E5003`) is a bind-preflight finding while a
 /// missing toolchain (`E5005`) is a backend one, and the spec orders them apart.
-pub fn order(diags: &mut [Diagnostic]) {
+/// Order diagnostics by precedence class, code, position and message, and
+/// collapse exact repeats.
+///
+/// Two stages can legitimately discover the same fact (a declaration-site
+/// check and the instantiated body of the item it generated). Reporting it
+/// twice is noise, and a caller counting diagnostics would double-count a
+/// single defect. Only an identical code, subcode, file, span and message is
+/// dropped — two different findings at one position are both kept.
+pub fn order(diags: &mut Vec<Diagnostic>) {
     diags.sort_by(|a, b| {
         let ka = class(a.code);
         let kb = class(b.code);
@@ -567,6 +575,14 @@ pub fn order(diags: &mut [Diagnostic]) {
             .then(a.code.code().cmp(b.code.code()))
             .then(a.span.start.cmp(&b.span.start))
             .then(a.message.cmp(&b.message))
+            .then(a.subcode.cmp(&b.subcode))
+    });
+    diags.dedup_by(|a, b| {
+        a.code == b.code
+            && a.subcode == b.subcode
+            && a.file == b.file
+            && a.span == b.span
+            && a.message == b.message
     });
 }
 

@@ -106,6 +106,21 @@ fn expand_derives_with_schemas(
     out
 }
 
+/// The one text for a non-skipped `Secret` field reached by a data-model
+/// generator. The declaration site and the instantiated call site both check
+/// this fact; one wording (and one span) makes the second report an identical
+/// diagnostic, which the pipeline collapses instead of stating the same
+/// problem twice in different words.
+fn secret_traversal_diagnostic(trait_name: &str, span: Span) -> Diagnostic {
+    e2008(
+        span,
+        "DERIVE_SECRET_FIELD",
+        format!(
+            "`{trait_name}` reaches a non-skipped Secret field; declassify explicitly or use #[ser(skip)] (SPEC §12.2)"
+        ),
+    )
+}
+
 fn e2008(span: Span, sub: &'static str, msg: String) -> Diagnostic {
     Diagnostic::new(ErrorCode::Derive, span, msg).with_subcode(sub)
 }
@@ -767,12 +782,10 @@ fn schema_contains_secret(
         use lattice_ast::derive::DeriveType;
         match ty {
             DeriveType::Secret(_) => true,
-            DeriveType::Ref(inner)
-            | DeriveType::Option(inner)
-            | DeriveType::Vec(inner) => schema_contains_secret(schema, *inner, visiting),
-            DeriveType::Array { elem, .. } => {
-                schema_contains_secret(schema, *elem, visiting)
+            DeriveType::Ref(inner) | DeriveType::Option(inner) | DeriveType::Vec(inner) => {
+                schema_contains_secret(schema, *inner, visiting)
             }
+            DeriveType::Array { elem, .. } => schema_contains_secret(schema, *elem, visiting),
             DeriveType::Result(ok, err) => {
                 schema_contains_secret(schema, *ok, visiting)
                     || schema_contains_secret(schema, *err, visiting)
@@ -852,29 +865,35 @@ pub fn validate_derived_items(
                     schema_contains_secret(schema, schema.root, &mut BTreeSet::new())
                 })
             {
-                diags.push(e2008(
-                    item.span,
-                    "DERIVE_SECRET_FIELD",
-                    format!(
-                        "`#[derive({name})]` reaches a non-skipped Secret field; declassify explicitly or use #[ser(skip)] (SPEC §12.2)"
-                    ),
-                ));
+                diags.push(secret_traversal_diagnostic(&name, item.span));
             }
             for field in &fields {
                 let ser_skip = has_flag(&field.attrs, "ser", "skip");
                 let needs_default = has_flag(&field.attrs, "ser", "default") || ser_skip;
+                // A `Secret` field has no data-model impl by design (§12.2), so
+                // "does not implement Serialize" is implied by — and noisier
+                // than — the `DERIVE_SECRET_FIELD` finding above.
+                let secret_field = type_has_fact(
+                    &field.ty,
+                    TypeFact::Secret,
+                    table,
+                    &BTreeMap::new(),
+                    &mut BTreeSet::new(),
+                );
                 match name.as_str() {
                     "Serialize" => {
                         if ser_skip {
                             continue;
                         }
-                        if !has_trait_impl(
-                            table,
-                            &field.ty,
-                            "Serialize",
-                            generics,
-                            &mut BTreeSet::new(),
-                        ) {
+                        if !secret_field
+                            && !has_trait_impl(
+                                table,
+                                &field.ty,
+                                "Serialize",
+                                generics,
+                                &mut BTreeSet::new(),
+                            )
+                        {
                             diags.push(e2008(
                                 field.span,
                                 "DERIVE_NO_SERIALIZE",
@@ -941,6 +960,7 @@ pub fn validate_derived_items(
                             ));
                         }
                         if !ser_skip
+                            && !secret_field
                             && !has_trait_impl(
                                 table,
                                 &field.ty,
@@ -964,6 +984,7 @@ pub fn validate_derived_items(
                         let omitted = has_flag(&field.attrs, "dbg", "skip")
                             || has_flag(&field.attrs, "dbg", "redacted");
                         if !omitted
+                            && !secret_field
                             && !has_trait_impl(
                                 table,
                                 &field.ty,
@@ -983,24 +1004,25 @@ pub fn validate_derived_items(
                             ));
                         }
                     }
-                    "Hash" => {
-                        if !has_trait_impl(
-                            table,
-                            &field.ty,
-                            "Hash",
-                            generics,
-                            &mut BTreeSet::new(),
-                        ) {
-                            diags.push(e2008(
-                                field.span,
-                                "DERIVE_NO_HASH",
-                                format!(
-                                    "field `{}` of type `{}` does not implement Hash",
-                                    field.name.name,
-                                    crate::types::type_key(&field.ty)
-                                ),
-                            ));
-                        }
+                    "Hash"
+                        if !secret_field
+                            && !has_trait_impl(
+                                table,
+                                &field.ty,
+                                "Hash",
+                                generics,
+                                &mut BTreeSet::new(),
+                            ) =>
+                    {
+                        diags.push(e2008(
+                            field.span,
+                            "DERIVE_NO_HASH",
+                            format!(
+                                "field `{}` of type `{}` does not implement Hash",
+                                field.name.name,
+                                crate::types::type_key(&field.ty)
+                            ),
+                        ));
                     }
                     _ => {}
                 }
@@ -1014,6 +1036,7 @@ pub fn validate_derived_items(
 /// parameters open; this check sees the actual argument at the call.
 pub fn instantiated_diagnostic(
     ty: &Type,
+    ambient: &BTreeSet<String>,
     table: &crate::types::TypeTable,
     operation: &str,
     span: Span,
@@ -1057,15 +1080,11 @@ pub fn instantiated_diagnostic(
         _ => return None,
     };
     let mut builder = crate::derive_schema::SchemaBuilder::new(&table.derive_declarations);
-    let schema = builder.for_type(ty)?;
+    let schema = builder.with_generics(ambient).for_type(ty)?;
     if matches!(trait_name, "Serialize" | "Deserialize")
         && schema_contains_secret(&schema, schema.root, &mut BTreeSet::new())
     {
-        return Some(e2008(
-            span,
-            "DERIVE_SECRET_FIELD",
-            format!("`{trait_name}` cannot traverse a non-skipped Secret field (SPEC §12.2)"),
-        ));
+        return Some(secret_traversal_diagnostic(trait_name, span));
     }
     if let Some(missing) = missing_schema_trait(
         &schema,
@@ -1083,9 +1102,7 @@ pub fn instantiated_diagnostic(
         return Some(e2008(
             span,
             subcode,
-            format!(
-                "derived `{operation}` requires `{trait_name}` for `{missing}` (SPEC §12.2)"
-            ),
+            format!("derived `{operation}` requires `{trait_name}` for `{missing}` (SPEC §12.2)"),
         ));
     }
     None
@@ -1107,102 +1124,61 @@ fn missing_schema_trait(
     let result = (|| {
         use lattice_ast::derive::DeriveType;
         let node = schema.types.get(id as usize)?;
+        // A derived implementation is generated item by item; the table records
+        // it per (trait, type). A manual impl is a checked opaque implementation
+        // and stops the walk.
+        let generated = |name: &str| {
+            table
+                .derived_impls
+                .contains(&(trait_name.to_string(), name.to_string()))
+        };
         match node {
             DeriveType::Ref(inner)
             | DeriveType::Option(inner)
-            | DeriveType::Vec(inner) => {
-                return missing_schema_trait(schema, *inner, trait_name, table, visiting);
-            }
-            DeriveType::Array { elem, .. } => {
-                return missing_schema_trait(schema, *elem, trait_name, table, visiting);
+            | DeriveType::Vec(inner)
+            | DeriveType::Array { elem: inner, .. } => {
+                missing_schema_trait(schema, *inner, trait_name, table, visiting)
             }
             DeriveType::Result(ok, err) => {
-                return missing_schema_trait(schema, *ok, trait_name, table, visiting)
-                    .or_else(|| {
-                        missing_schema_trait(schema, *err, trait_name, table, visiting)
-                    });
+                missing_schema_trait(schema, *ok, trait_name, table, visiting)
+                    .or_else(|| missing_schema_trait(schema, *err, trait_name, table, visiting))
             }
-            DeriveType::Tuple(elements) => {
-                for element in elements {
-                    if let Some(missing) =
-                        missing_schema_trait(schema, *element, trait_name, table, visiting)
-                    {
-                        return Some(missing);
-                    }
-                }
-                return None;
-            }
+            DeriveType::Tuple(elements) => elements.iter().find_map(|element| {
+                missing_schema_trait(schema, *element, trait_name, table, visiting)
+            }),
             DeriveType::Struct(st) => {
                 let name = st.name.as_str();
-                if !table
-                    .derived_impls
-                    .contains(&(trait_name.to_string(), name.to_string()))
-                {
+                if !generated(name) {
                     return (!named_schema_trait_available(table, name, trait_name))
                         .then(|| name.to_string());
                 }
-                for field in &st.fields {
-                    if schema_field_omitted(field.flags, trait_name) {
-                        continue;
-                    }
-                    if let Some(missing) = missing_schema_trait(
-                        schema,
-                        field.ty,
-                        trait_name,
-                        table,
-                        visiting,
-                    ) {
-                        return Some(missing);
-                    }
-                }
-                return None;
+                st.fields
+                    .iter()
+                    .filter(|field| !schema_field_omitted(field.flags, trait_name))
+                    .find_map(|field| {
+                        missing_schema_trait(schema, field.ty, trait_name, table, visiting)
+                    })
             }
             DeriveType::Enum(en) => {
                 let name = en.name.as_str();
-                if !table
-                    .derived_impls
-                    .contains(&(trait_name.to_string(), name.to_string()))
-                {
+                if !generated(name) {
                     return (!named_schema_trait_available(table, name, trait_name))
                         .then(|| name.to_string());
                 }
-                for variant in &en.variants {
-                    if variant.flags & lattice_ast::derive::SER_SKIP != 0
-                        && matches!(trait_name, "Serialize" | "Deserialize")
-                        || variant.flags
-                            & (lattice_ast::derive::DBG_SKIP | lattice_ast::derive::DBG_REDACTED)
-                            != 0
-                            && trait_name == "Debug"
-                    {
-                        continue;
-                    }
-                    for field in &variant.fields {
-                        if schema_field_omitted(field.flags, trait_name) {
-                            continue;
-                        }
-                        if let Some(missing) = missing_schema_trait(
-                            schema,
-                            field.ty,
-                            trait_name,
-                            table,
-                            visiting,
-                        ) {
-                            return Some(missing);
-                        }
-                    }
-                }
-                return None;
+                en.variants
+                    .iter()
+                    .filter(|variant| !schema_variant_omitted(variant.flags, trait_name))
+                    .flat_map(|variant| variant.fields.iter())
+                    .filter(|field| !schema_field_omitted(field.flags, trait_name))
+                    .find_map(|field| {
+                        missing_schema_trait(schema, field.ty, trait_name, table, visiting)
+                    })
             }
-            DeriveType::Secret(_) => {
-                return (trait_name != "Debug").then(|| "Secret".to_string());
-            }
-            DeriveType::Float { .. } => {
-                return (trait_name == "Hash").then(|| "float".to_string());
-            }
-            DeriveType::Generic(_) => return None,
+            DeriveType::Secret(_) => (trait_name != "Debug").then(|| "Secret".to_string()),
+            DeriveType::Float { .. } => (trait_name == "Hash").then(|| "float".to_string()),
+            DeriveType::Generic(_) => None,
             DeriveType::Opaque(name) => {
-                return (!named_schema_trait_available(table, name, trait_name))
-                    .then(|| name.clone());
+                (!named_schema_trait_available(table, name, trait_name)).then(|| name.clone())
             }
             DeriveType::Unit
             | DeriveType::Bool
@@ -1210,21 +1186,27 @@ fn missing_schema_trait(
             | DeriveType::Int { .. }
             | DeriveType::Str
             | DeriveType::String
-            | DeriveType::Bytes => return None,
+            | DeriveType::Bytes => None,
         }
     })();
     visiting.remove(&id);
     result
 }
 
+/// A variant the generator omits for `trait_name` (`#[ser(skip)]`,
+/// `#[dbg(skip)]`, `#[dbg(redacted)]`).
+fn schema_variant_omitted(flags: u8, trait_name: &str) -> bool {
+    match trait_name {
+        "Serialize" | "Deserialize" => flags & lattice_ast::derive::SER_SKIP != 0,
+        "Debug" => flags & (lattice_ast::derive::DBG_SKIP | lattice_ast::derive::DBG_REDACTED) != 0,
+        _ => false,
+    }
+}
+
 fn schema_field_omitted(flags: u8, trait_name: &str) -> bool {
     match trait_name {
-        "Serialize" | "Deserialize" => {
-            flags & lattice_ast::derive::SER_SKIP != 0
-        }
-        "Debug" => {
-            flags & (lattice_ast::derive::DBG_SKIP | lattice_ast::derive::DBG_REDACTED) != 0
-        }
+        "Serialize" | "Deserialize" => flags & lattice_ast::derive::SER_SKIP != 0,
+        "Debug" => flags & (lattice_ast::derive::DBG_SKIP | lattice_ast::derive::DBG_REDACTED) != 0,
         _ => false,
     }
 }
@@ -1253,7 +1235,10 @@ fn declaration_fields(item: &Item) -> Vec<FieldDecl> {
                         out.push(FieldDecl {
                             attrs: variant.attrs.clone(),
                             vis: Vis::Private,
-                            name: Ident::new(format!("{}_{}", variant.name.name, index), variant.span),
+                            name: Ident::new(
+                                format!("{}_{}", variant.name.name, index),
+                                variant.span,
+                            ),
                             ty: ty.clone(),
                             span: variant.span,
                         });
@@ -1297,7 +1282,11 @@ fn type_has_fact(
                 || type_has_fact(body, fact, table, env, visiting)
         }
         TypeKind::Path { path, args } => {
-            let name = path.segments.last().map(|id| id.name.as_str()).unwrap_or("");
+            let name = path
+                .segments
+                .last()
+                .map(|id| id.name.as_str())
+                .unwrap_or("");
             if (fact == TypeFact::Secret && name == "Secret")
                 || (fact == TypeFact::Float && matches!(name, "f32" | "f64"))
             {
@@ -1315,7 +1304,10 @@ fn type_has_fact(
             }
             let (fields, generic_names) = if let Some(info) = table.structs.get(name) {
                 (
-                    info.fields.iter().map(|(_, ty)| ty.clone()).collect::<Vec<_>>(),
+                    info.fields
+                        .iter()
+                        .map(|(_, ty)| ty.clone())
+                        .collect::<Vec<_>>(),
                     info.generic_arities.clone(),
                 )
             } else if let Some(info) = table.enums.get(name) {
@@ -1344,9 +1336,9 @@ fn type_has_fact(
                         _ => None,
                     })
                     .collect::<BTreeMap<_, _>>();
-                let found = fields.iter().any(|field| {
-                    type_has_fact(field, fact, table, &child_env, visiting)
-                });
+                let found = fields
+                    .iter()
+                    .any(|field| type_has_fact(field, fact, table, &child_env, visiting));
                 visiting.remove(name);
                 if found {
                     return true;
@@ -1374,9 +1366,9 @@ fn has_trait_impl(
     let ty = ty.strip_mode();
     let TypeKind::Path { path, args } = &ty.kind else {
         return match &ty.kind {
-            TypeKind::Tuple(types) => types.iter().all(|ty| {
-                has_trait_impl(table, ty, trait_name, generics, visiting)
-            }),
+            TypeKind::Tuple(types) => types
+                .iter()
+                .all(|ty| has_trait_impl(table, ty, trait_name, generics, visiting)),
             TypeKind::Unit => true,
             TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } | TypeKind::Slice(inner) => {
                 has_trait_impl(table, inner, trait_name, generics, visiting)
@@ -1384,17 +1376,16 @@ fn has_trait_impl(
             _ => false,
         };
     };
-    let name = path.segments.last().map(|id| id.name.as_str()).unwrap_or("");
+    let name = path
+        .segments
+        .last()
+        .map(|id| id.name.as_str())
+        .unwrap_or("");
     // A generic field's obligation is attached to the generated impl header.
     // The declaration itself does not know the eventual argument, so accepting
     // it here is not a fabricated implementation; instantiation/checking still
     // has to satisfy the bound.
-    if path.segments.len() == 1
-        && generics
-            .params
-            .iter()
-            .any(|param| param.name() == name)
-    {
+    if path.segments.len() == 1 && generics.params.iter().any(|param| param.name() == name) {
         return true;
     }
     if table
@@ -1414,9 +1405,9 @@ fn has_trait_impl(
     }
     let result = match name {
         "Secret" => trait_name == "Debug" || trait_name == "Free",
-        "bool" | "char" | "str" | "String" | "StringBuf" | "ByteBuf" | "Bytes" | "Ptr"
-        | "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64"
-        | "isize" | "f16" | "bf16" | "f32" | "f64" => trait_name != "Default" || name != "str",
+        "bool" | "char" | "str" | "String" | "StringBuf" | "ByteBuf" | "Bytes" | "Ptr" | "u8"
+        | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" | "f16"
+        | "bf16" | "f32" | "f64" => trait_name != "Default" || name != "str",
         "Option" => {
             if trait_name == "Default" {
                 true
@@ -1446,13 +1437,8 @@ fn has_trait_impl(
         "Box" => type_arg_has_trait(table, args.first(), trait_name, generics, visiting),
         "Duration" | "SockAddr" | "PathBuf" => true,
         _ => {
-            if trait_name == "Clone" && table.holds(ty, "Copy") {
-                true
-            } else if trait_name == "Free" && !table.is_linear(ty) {
-                true
-            } else {
-                false
-            }
+            (trait_name == "Clone" && table.holds(ty, "Copy"))
+                || (trait_name == "Free" && !table.is_linear(ty))
         }
     };
     visiting.remove(name);
@@ -1476,9 +1462,9 @@ fn param_bounds_have(param: &GenericParam, trait_name: &str) -> bool {
     let GenericParam::Type(_, bounds) = param else {
         return false;
     };
-    bounds.iter().any(|bound| {
-        bound.path.segments.last().map(|id| id.name.as_str()) == Some(trait_name)
-    })
+    bounds
+        .iter()
+        .any(|bound| bound.path.segments.last().map(|id| id.name.as_str()) == Some(trait_name))
 }
 
 /// Bodies for the traversal derives use a private, typed-call builtin. The

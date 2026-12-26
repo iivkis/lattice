@@ -287,6 +287,9 @@ fn const_int(e: &Expr) -> Option<i128> {
 ///
 /// An unsuffixed integer may initialise a float, as before.
 fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
+    // A mode (`own`/`&`) is a use discipline, not part of the literal's type:
+    // `take(x: own u64)` still takes a `u64` literal.
+    let ty = ty.strip_mode();
     if is_unsigned_int(ty) && matches!(const_int(e), Some(v) if v < 0) {
         return Err(negative_unsigned(e.span, ty));
     }
@@ -2034,6 +2037,26 @@ fn loop_invariant_supported(e: &Expr) -> bool {
             linear_condition_cases(component, true).is_some()
         }
     })
+}
+
+/// `true` when `ty` names one of `params` (a type or a const parameter).
+///
+/// This mirrors the surface representation used by [`infer_types`]: a bare
+/// single-segment path, including a symbolic const used in a type position.
+fn mentions_param(ty: &Type, params: &[String]) -> bool {
+    match &ty.kind {
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => mentions_param(inner, params),
+        TypeKind::Borrow { inner, .. } => mentions_param(inner, params),
+        TypeKind::Tuple(items) => items.iter().any(|t| mentions_param(t, params)),
+        TypeKind::Path { path, args } => {
+            (args.is_empty() && path.segments.len() == 1 && params.contains(&path.segments[0].name))
+                || args.iter().any(|arg| match arg {
+                    TypeArg::Type(t) => mentions_param(t, params),
+                    TypeArg::Const(_) | TypeArg::Lifetime(_) | TypeArg::Range(_, _) => false,
+                })
+        }
+        _ => false,
+    }
 }
 
 fn instantiate_quantified_with_values(e: &Expr, values: &[Expr]) -> Option<Expr> {
@@ -8154,6 +8177,36 @@ impl<'a> Lowerer<'a> {
         self.lower_expr_expected(e, expected)
     }
 
+    /// The `Result`/`Option` shape that a `?`/`try` operand must have, derived
+    /// from the expression's expected type and the enclosing function's
+    /// declared return type.
+    ///
+    /// `let o: Outer = try from_json(s) else |e| …` states the *ok* type, not
+    /// the operand's type. Without this, a generic whose only occurrence is
+    /// the result (`from_json[T]`) cannot be inferred at all and the raw
+    /// template `T` reaches the derived-schema validation.
+    fn propagate_operand_type(&self, span: Span, open_error: bool) -> Option<Type> {
+        let want = self.expected.clone()?;
+        let ret_head = self.ret_ty.first().map(head_name).unwrap_or_default();
+        if head_name(&want) == ret_head {
+            return None;
+        }
+        // `try … else` handles the error itself, so the operand's error type is
+        // free when the function does not return `Result`/`Option`. `?` hands
+        // it to the caller, so only the function's own error type is right.
+        let error = match (ret_head.as_str(), open_error) {
+            ("Result", _) => crate::types::type_args(self.ret_ty.first()?)
+                .get(1)
+                .cloned()?,
+            (_, true) => TypeArg::Type(path_type("?", span)),
+            _ => return None,
+        };
+        if ret_head == "Option" {
+            return Some(named_type("Option", vec![TypeArg::Type(want)], span));
+        }
+        Some(named_type("Result", vec![TypeArg::Type(want), error], span))
+    }
+
     fn lower_expr_expected(
         &mut self,
         e: &Expr,
@@ -8681,7 +8734,11 @@ impl<'a> Lowerer<'a> {
                 pattern,
                 handler,
             } => {
-                let t = self.lower_expr(expr)?;
+                let want = self.propagate_operand_type(e.span, true);
+                let t = match &want {
+                    Some(want) => self.lower_expr_expected(expr, Some(want))?,
+                    None => self.lower_expr(expr)?,
+                };
                 if !self.unknown_type(&t.ty)
                     && !matches!(head_name(&t.ty).as_str(), "Result" | "Option")
                 {
@@ -8986,7 +9043,11 @@ impl<'a> Lowerer<'a> {
                     )
                     .with_subcode("PROPAGATE_CONTEXT"));
                 }
-                let t = self.lower_expr(inner)?;
+                let want = self.propagate_operand_type(e.span, false);
+                let t = match &want {
+                    Some(want) => self.lower_expr_expected(inner, Some(want))?,
+                    None => self.lower_expr(inner)?,
+                };
                 // §3.3: `E2 == E`, or `E2: From[E]`. A `From` impl cannot be
                 // written in the surface grammar yet (`ImplDecl` takes a bare
                 // `Path` as trait, §3.1), so a mismatch between two known,
@@ -10898,7 +10959,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 self.lower_call_argument(arg, expected.as_ref())?
             };
-            label = label.join(value.label.clone());
+            label = label.join(value.label);
             operands.push(self.materialise(&value));
             lowered.push(value.ty.clone());
         }
@@ -10923,9 +10984,13 @@ impl<'a> Lowerer<'a> {
             lowered.first().cloned()
         };
         if let Some(ty) = instantiated_ty {
-            if let Some(diagnostic) =
-                crate::derive::instantiated_diagnostic(&ty, &self.table, operation, span)
-            {
+            if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                &ty,
+                &self.generic_names,
+                self.table,
+                operation,
+                span,
+            ) {
                 return Err(diagnostic);
             }
         }
@@ -10948,9 +11013,9 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("DERIVE_UNKNOWN")
             })?;
-            let mut builder = crate::derive_schema::SchemaBuilder::new(
-                &self.table.derive_declarations,
-            );
+            let mut builder =
+                crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
+            builder.with_generics(&self.generic_names);
             let schema = builder.for_type(&schema_ty).ok_or_else(|| {
                 Diagnostic::new(
                     ErrorCode::Derive,
@@ -11388,9 +11453,9 @@ impl<'a> Lowerer<'a> {
         } else {
             path_type("?", span)
         };
-        if let Some(operation) = derived_operation_for_name(
-            target.rsplit("::").next().unwrap_or(target.as_str()),
-        ) {
+        if let Some(operation) =
+            derived_operation_for_name(target.rsplit("::").next().unwrap_or(target.as_str()))
+        {
             let schema_ty = if operation == "deserialize" {
                 derived_result_ok_type(&ty)
             } else {
@@ -11399,7 +11464,8 @@ impl<'a> Lowerer<'a> {
             if let Some(schema_ty) = schema_ty {
                 if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
                     &schema_ty,
-                    &self.table,
+                    &self.generic_names,
+                    self.table,
                     operation,
                     span,
                 ) {
@@ -11421,13 +11487,18 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("DERIVE_UNKNOWN")
             })?;
-            if let Some(diagnostic) =
-                crate::derive::instantiated_diagnostic(&schema_ty, &self.table, operation, span)
-            {
+            if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                &schema_ty,
+                &self.generic_names,
+                self.table,
+                operation,
+                span,
+            ) {
                 return Err(diagnostic);
             }
             let mut builder =
                 crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
+            builder.with_generics(&self.generic_names);
             let schema = builder.for_type(&schema_ty).ok_or_else(|| {
                 Diagnostic::new(
                     ErrorCode::Derive,
@@ -11543,9 +11614,24 @@ impl<'a> Lowerer<'a> {
             }
         }
         // A result-only generic (notably `from_json<T>`) is inferred from the
-        // expected result type when the input cannot mention `T`.
+        // expected result type when the input cannot mention `T`.  A generic
+        // that a parameter *does* mention is inferred from the argument only:
+        // the argument is a concrete value at the call site, and solving the
+        // parameter from the declared result would report a spurious argument
+        // or literal mismatch (`identity(3u8)` returned as `bool` would blame
+        // `3u8`) instead of the real result-type error.
         if let Some(expected) = self.expected.as_ref() {
-            infer_types(&sig.ret, expected, &names, &mut map);
+            let result_only: Vec<String> = names
+                .iter()
+                .filter(|name| {
+                    !sig.params.iter().any(|p| {
+                        p.ty()
+                            .is_some_and(|t| mentions_param(t, std::slice::from_ref(*name)))
+                    })
+                })
+                .cloned()
+                .collect();
+            infer_types(&sig.ret, expected, &result_only, &mut map);
         }
         // Resolve associated paths only after ordinary generic inference.  In
         // particular, `F::Error` is not a module path and must never be left
@@ -11914,8 +12000,16 @@ impl<'a> Lowerer<'a> {
                         || self.vec_slice_borrow_matches(b, a))
             }
             (TypeKind::Own(a), TypeKind::Own(b)) => self.types_match(a, b),
-            (TypeKind::Own(a), _) => self.table.owns(a) && self.types_match(a, b),
-            (_, TypeKind::Own(b)) => self.table.owns(b) && self.types_match(a, b),
+            // For a type with no owned resources the mode carries no
+            // information: `own u64`/`own P` (a copy struct) is the same type
+            // as `u64`/`P`. Keeping them distinct rejected `fn f(x: own u64)
+            // -> u64 { x }` and `let q: P = take(P { .. })`.
+            (TypeKind::Own(a), _) => {
+                self.types_match(a, b) && (self.table.owns(a) || !self.table.is_linear(a))
+            }
+            (_, TypeKind::Own(b)) => {
+                self.types_match(a, b) && (self.table.owns(b) || !self.table.is_linear(b))
+            }
             (TypeKind::Tuple(a), TypeKind::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.types_match(a, b))
             }
@@ -11934,9 +12028,7 @@ impl<'a> Lowerer<'a> {
         let TypeKind::Path { path, args } = &from.kind else {
             return false;
         };
-        if path.segments.last().map(|id| id.name.as_str()) != Some("Vec")
-            || args.len() != 1
-        {
+        if path.segments.last().map(|id| id.name.as_str()) != Some("Vec") || args.len() != 1 {
             return false;
         }
         let Some(TypeArg::Type(element)) = args.first() else {
@@ -12305,8 +12397,9 @@ impl<'a> Lowerer<'a> {
         let head = head_name(&r.ty);
         if let Some(operation) = derived_operation_for_name(name) {
             if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
-                &r.ty.strip_mode(),
-                &self.table,
+                r.ty.strip_mode(),
+                &self.generic_names,
+                self.table,
                 operation,
                 span,
             ) {
@@ -12415,7 +12508,7 @@ impl<'a> Lowerer<'a> {
             // cannot know it yet, so instantiate again with this argument's
             // actual type before checking it.  Checking only the stale `F`
             // made every concrete serializer fail with TYPE_MISMATCH.
-            let inferred_formal = sig.as_ref().map_or(None, |signature| {
+            let inferred_formal = sig.as_ref().and_then(|signature| {
                 let mut with_current = actual.clone();
                 with_current.push(t.ty.clone());
                 self.instantiate(signature, type_args, &with_current, Some(&r.ty))

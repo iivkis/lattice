@@ -53,7 +53,10 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         };
         let generics: Vec<String> = signature.generics.iter().map(|g| g.name()).collect();
         if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
-            eprintln!("mono candidate {} generics={generics:?} params={:?}", function.name, signature.params);
+            eprintln!(
+                "mono candidate {} generics={generics:?} params={:?}",
+                function.name, signature.params
+            );
         }
         if generics.is_empty() {
             continue;
@@ -514,6 +517,27 @@ fn replace_identifier(text: &str, name: &str, replacement: &str) -> String {
 }
 
 fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
+    // A trait call on a type parameter (`T::default()` from a derived `Default`
+    // body) is a statically dispatched call on that parameter. At a closed
+    // instance the parameter is gone, so the callee name must be rewritten
+    // too — otherwise the VM is asked for `T::default` at run time.
+    if let Op::Call {
+        target: CallTarget::Builtin(target),
+        ..
+    } = op
+    {
+        if let Some((owner, rest)) = target.split_once("::") {
+            if let Some(arg) = map.get(owner) {
+                let arg = substitute_arg(arg, map);
+                if let TypeArg::Type(ty) = &arg {
+                    let head = crate::types::head_name(&substitute(ty, map));
+                    if !head.is_empty() && head != owner {
+                        *target = format!("{head}::{rest}");
+                    }
+                }
+            }
+        }
+    }
     match op {
         Op::Cast { from, to, .. } => {
             *from = substitute_key(from, map);
@@ -539,10 +563,7 @@ fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
 /// literal is call metadata, not a stringly type: its root is taken from the
 /// already substituted call signature and all generic arguments are resolved
 /// by `SchemaBuilder` while the declaration is walked again.
-fn specialize_derived_schemas(
-    function: &mut CoreFn,
-    declarations: &[lattice_ast::surface::Item],
-) {
+fn specialize_derived_schemas(function: &mut CoreFn, declarations: &[lattice_ast::surface::Item]) {
     for region in &mut function.regions {
         for ins in &mut region.instrs {
             let Some((operation, _old_hex)) = derived_target(ins) else {
@@ -653,8 +674,58 @@ fn substitute_function(function: &mut CoreFn, map: &BTreeMap<String, TypeArg>) {
                 substitute_signature(signature, map);
             }
             substitute_op(&mut ins.op, map);
+            fold_scalar_default(ins);
         }
     }
+}
+
+/// Close a scalar `Default::default()` left behind by a generic derived body.
+///
+/// A derived `Default` for `struct P[T] { x: T }` lowers `x: Default::default()`
+/// once, with `T` still open, into the statically dispatched call `T::default`.
+/// At an instance `T = u64` there is no `u64::default` runtime symbol — the
+/// scalar impls are intrinsics — so the call becomes the zero value directly.
+/// Erasure turns an instruction that has a result, no operands and one literal
+/// into `Const`, which both backends already emit.
+fn fold_scalar_default(ins: &mut lattice_ast::core::CoreInstr) {
+    let lattice_ast::core::Op::Call {
+        target: lattice_ast::core::CallTarget::Builtin(target),
+        ..
+    } = &ins.op
+    else {
+        return;
+    };
+    let Some((owner, method)) = target.split_once("::") else {
+        return;
+    };
+    if method != "default" || owner.contains("::") || !ins.operands.is_empty() {
+        return;
+    }
+    // Only a scalar owner is folded; a nominal owner (`P::default`) is a real
+    // runtime function and stays a call.
+    let ty = ins
+        .signature
+        .as_ref()
+        .and_then(|signature| signature.rets.first().cloned())
+        .or_else(|| ins.result_ty.clone());
+    let Some(ty) = ty else { return };
+    let literal = match crate::types::scalar_primitive(ty.strip_mode()).as_deref() {
+        Some("bool") => lattice_ast::core::LitVal::Bool(false),
+        Some("char") => lattice_ast::core::LitVal::Char('\0'),
+        Some(name) if name.starts_with('f') => lattice_ast::core::LitVal::Float(0.0),
+        Some(_) => lattice_ast::core::LitVal::Int(0),
+        None if matches!(ty.strip_mode().kind, lattice_ast::surface::TypeKind::Unit) => {
+            lattice_ast::core::LitVal::Unit
+        }
+        None => return,
+    };
+    ins.op = lattice_ast::core::Op::Ghost {
+        note: "scalar default".into(),
+    };
+    ins.operands.clear();
+    ins.lits = vec![literal];
+    ins.result_ty = Some(ty);
+    ins.signature = None;
 }
 
 #[cfg(test)]

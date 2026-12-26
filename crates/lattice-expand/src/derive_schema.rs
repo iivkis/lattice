@@ -42,6 +42,17 @@ impl SchemaBuilder {
         }
     }
 
+    /// Treat `names` (the enclosing function's type and const parameters) as
+    /// open generics rather than as opaque named types. A template lowered at
+    /// its declaration site sees `T`, not the instantiation: a bare `T` must
+    /// become `Generic("T")` so monomorphisation closes it, and so the
+    /// call-site validation can tell "a type parameter, bounded at the
+    /// declaration" from "an unknown type".
+    pub fn with_generics(&mut self, names: &BTreeSet<String>) -> &mut Self {
+        self.generic_names.extend(names.iter().cloned());
+        self
+    }
+
     pub fn for_item(&mut self, item: &Item) -> Option<schema::DeriveSchema> {
         let (name, generics, span) = match &item.kind {
             ItemKind::Struct(s) => (s.name.name.clone(), &s.generics, item.span),
@@ -80,7 +91,10 @@ impl SchemaBuilder {
         self.interned.clear();
         self.types.clear();
         let root = self.intern_type(ty, &BTreeMap::new());
-        Some(schema::DeriveSchema::new(std::mem::take(&mut self.types), root))
+        Some(schema::DeriveSchema::new(
+            std::mem::take(&mut self.types),
+            root,
+        ))
     }
 
     fn intern_type(&mut self, ty: &Type, env: &BTreeMap<String, TypeArg>) -> u32 {
@@ -102,7 +116,10 @@ impl SchemaBuilder {
         match &ty.kind {
             TypeKind::Unit | TypeKind::Never => schema::DeriveType::Unit,
             TypeKind::Tuple(items) => schema::DeriveType::Tuple(
-                items.iter().map(|item| self.intern_type(item, env)).collect(),
+                items
+                    .iter()
+                    .map(|item| self.intern_type(item, env))
+                    .collect(),
             ),
             TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => {
                 // Ownership and borrowing affect checking, not the stored
@@ -121,9 +138,7 @@ impl SchemaBuilder {
                 }
             }
             TypeKind::Path { path, args } => self.path_type(path, args, env),
-            TypeKind::Impl(_) | TypeKind::Exists { .. } => {
-                schema::DeriveType::Opaque(type_key(ty))
-            }
+            TypeKind::Impl(_) | TypeKind::Exists { .. } => schema::DeriveType::Opaque(type_key(ty)),
         }
     }
 
@@ -134,18 +149,19 @@ impl SchemaBuilder {
         env: &BTreeMap<String, TypeArg>,
     ) -> schema::DeriveType {
         let name = path.segments.last().map(|i| i.name.as_str()).unwrap_or("");
-        let type_arg = |index: usize| args.get(index).and_then(|arg| match arg {
-            TypeArg::Type(ty) => Some(ty.clone()),
-            _ => None,
-        });
+        let type_arg = |index: usize| {
+            args.get(index).and_then(|arg| match arg {
+                TypeArg::Type(ty) => Some(ty.clone()),
+                _ => None,
+            })
+        };
         match name {
             "bool" => schema::DeriveType::Bool,
             "char" => schema::DeriveType::Char,
             "str" => schema::DeriveType::Str,
             "String" | "StringBuf" => schema::DeriveType::String,
             "Bytes" | "ByteBuf" => schema::DeriveType::Bytes,
-            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32"
-            | "i64" | "isize" => {
+            "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => {
                 let bits = match name {
                     "u8" | "i8" => 8,
                     "u16" | "i16" => 16,
@@ -217,7 +233,8 @@ impl SchemaBuilder {
                 }
             }
             _ => {
-                if path.segments.len() == 1 && args.is_empty() && self.generic_names.contains(name) {
+                if path.segments.len() == 1 && args.is_empty() && self.generic_names.contains(name)
+                {
                     return schema::DeriveType::Generic(name.to_string());
                 }
                 self.make_named(path, args)
@@ -273,9 +290,7 @@ impl SchemaBuilder {
                                 .map(|field| {
                                     let wire = rename_name(
                                         &field.name.name,
-                                        rename_fields
-                                            .as_deref()
-                                            .or(rename_all.as_deref()),
+                                        rename_fields.as_deref().or(rename_all.as_deref()),
                                         explicit_rename(&field.attrs),
                                     );
                                     self.schema_field_with_wire(field, &map, wire)
@@ -318,11 +333,7 @@ impl SchemaBuilder {
         env: &BTreeMap<String, TypeArg>,
         rename_all: Option<&str>,
     ) -> schema::DeriveField {
-        let wire = rename_name(
-            &field.name.name,
-            rename_all,
-            explicit_rename(&field.attrs),
-        );
+        let wire = rename_name(&field.name.name, rename_all, explicit_rename(&field.attrs));
         self.schema_field_with_wire(field, env, wire)
     }
 
@@ -394,9 +405,7 @@ fn type_rename(attrs: &[Attr], key: &str) -> Option<String> {
             return None;
         }
         args.iter().find_map(|arg| match arg {
-            AttrArg::NameValue(id, AttrValue::Str(value)) if id.name == key => {
-                Some(value.clone())
-            }
+            AttrArg::NameValue(id, AttrValue::Str(value)) if id.name == key => Some(value.clone()),
             _ => None,
         })
     })
@@ -448,7 +457,9 @@ fn snake_case(name: &str) -> String {
             && (chars
                 .get(index - 1)
                 .is_some_and(|previous| previous.is_lowercase() || previous.is_numeric())
-                || (chars.get(index - 1).is_some_and(|previous| previous.is_uppercase())
+                || (chars
+                    .get(index - 1)
+                    .is_some_and(|previous| previous.is_uppercase())
                     && chars.get(index + 1).is_some_and(|next| next.is_lowercase())))
         {
             out.push('_');
@@ -484,9 +495,10 @@ fn field_flags(attrs: &[Attr]) -> u8 {
 
 fn variant_flags(attrs: &[Attr]) -> u8 {
     let mut flags = field_flags(attrs);
-    if attrs.iter().any(|attr| {
-        matches!(attr, Attr::Plain { name, .. } if name.name == "default")
-    }) {
+    if attrs
+        .iter()
+        .any(|attr| matches!(attr, Attr::Plain { name, .. } if name.name == "default"))
+    {
         flags |= schema::DEFAULT_VARIANT;
     }
     flags
@@ -498,8 +510,17 @@ mod tests {
 
     #[test]
     fn renaming_is_deterministic() {
-        assert_eq!(rename_name("HTTPServer", Some("snake_case"), None), "http_server");
-        assert_eq!(rename_name("some_field", Some("camelCase"), None), "someField");
-        assert_eq!(rename_name("some_field", Some("PascalCase"), None), "SomeField");
+        assert_eq!(
+            rename_name("HTTPServer", Some("snake_case"), None),
+            "http_server"
+        );
+        assert_eq!(
+            rename_name("some_field", Some("camelCase"), None),
+            "someField"
+        );
+        assert_eq!(
+            rename_name("some_field", Some("PascalCase"), None),
+            "SomeField"
+        );
     }
 }

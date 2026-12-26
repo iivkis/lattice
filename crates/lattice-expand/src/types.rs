@@ -580,43 +580,47 @@ impl TypeTable {
         for item in standard_type_items() {
             match item.kind {
                 ItemKind::Enum(e) => {
-                    self.enums.entry(e.name.name.clone()).or_insert_with(|| EnumInfo {
-                        name: e.name.name.clone(),
-                        variants: e
-                            .variants
-                            .iter()
-                            .map(|v| (v.name.name.clone(), v.payload_types()))
-                            .collect(),
-                        repr_c: false,
-                        generics: e.generics.params.iter().map(|p| p.name()).collect(),
-                        variant_fields: e
-                            .variants
-                            .iter()
-                            .filter(|v| v.named)
-                            .map(|v| {
-                                (
-                                    v.name.name.clone(),
-                                    v.fields
-                                        .iter()
-                                        .map(|f| (f.name.name.clone(), f.ty.clone()))
-                                        .collect(),
-                                )
-                            })
-                            .collect(),
-                    });
+                    self.enums
+                        .entry(e.name.name.clone())
+                        .or_insert_with(|| EnumInfo {
+                            name: e.name.name.clone(),
+                            variants: e
+                                .variants
+                                .iter()
+                                .map(|v| (v.name.name.clone(), v.payload_types()))
+                                .collect(),
+                            repr_c: false,
+                            generics: e.generics.params.iter().map(|p| p.name()).collect(),
+                            variant_fields: e
+                                .variants
+                                .iter()
+                                .filter(|v| v.named)
+                                .map(|v| {
+                                    (
+                                        v.name.name.clone(),
+                                        v.fields
+                                            .iter()
+                                            .map(|f| (f.name.name.clone(), f.ty.clone()))
+                                            .collect(),
+                                    )
+                                })
+                                .collect(),
+                        });
                 }
                 ItemKind::Struct(s) => {
-                    self.structs.entry(s.name.name.clone()).or_insert_with(|| StructInfo {
-                        name: s.name.name.clone(),
-                        fields: s
-                            .fields
-                            .iter()
-                            .map(|f| (f.name.name.clone(), f.ty.clone()))
-                            .collect(),
-                        repr_c: false,
-                        is_opaque: false,
-                        generic_arities: s.generics.params.iter().map(|p| p.name()).collect(),
-                    });
+                    self.structs
+                        .entry(s.name.name.clone())
+                        .or_insert_with(|| StructInfo {
+                            name: s.name.name.clone(),
+                            fields: s
+                                .fields
+                                .iter()
+                                .map(|f| (f.name.name.clone(), f.ty.clone()))
+                                .collect(),
+                            repr_c: false,
+                            is_opaque: false,
+                            generic_arities: s.generics.params.iter().map(|p| p.name()).collect(),
+                        });
                 }
                 _ => {}
             }
@@ -1107,18 +1111,9 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
                 "core::traits",
                 include_str!("../../../stdlib/core/traits.lat"),
             ),
-            (
-                "core::fmt",
-                include_str!("../../../stdlib/core/fmt.lat"),
-            ),
-            (
-                "core::hash",
-                include_str!("../../../stdlib/core/hash.lat"),
-            ),
-            (
-                "core::ser",
-                include_str!("../../../stdlib/core/ser.lat"),
-            ),
+            ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
+            ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
+            ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
             ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
             ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
             (
@@ -1172,11 +1167,7 @@ fn collect_standard_type_items(items: &[Item], out: &mut Vec<Item>) {
 /// Collect signatures from a standard module, including inline nested modules
 /// such as `std::ser::json`.  Signatures come from the actual source files;
 /// no second hand-maintained API list is introduced.
-fn collect_standard_items(
-    module: &str,
-    items: &[Item],
-    out: &mut BTreeMap<String, FnSignature>,
-) {
+fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<String, FnSignature>) {
     for item in items {
         match &item.kind {
             ItemKind::Fn(f) => {
@@ -1350,6 +1341,13 @@ pub fn infer_types(
     names: &[String],
     out: &mut BTreeMap<String, TypeArg>,
 ) {
+    // Ownership and borrows are checked at the call, not used to infer: an
+    // `own T` result against a `T` expectation still names `T`. Comparing the
+    // modes here would leave `from_json[T](..) -> Result[own T, E]` in a
+    // `Result[Outer, E]` binding unsolved, and the unresolved template would
+    // then be validated as an opaque `T`.
+    let formal = formal.strip_mode();
+    let actual = actual.strip_mode();
     if let TypeKind::Path { path, args } = &formal.kind {
         if args.is_empty() && path.segments.len() == 1 && names.contains(&path.segments[0].name) {
             if !matches!(actual.kind, TypeKind::Path { ref path, .. } if path.segments.len() == 1 && path.segments[0].name == "?")

@@ -535,3 +535,141 @@ fn const_generic_derives_are_monomorphised_and_execute() {
         "97",
     );
 }
+
+/// §12.2 lists `Serialize`/`Deserialize` as part of the closed family, so the
+/// generators must be exercised end to end: a nested struct has to build the
+/// same schema the executor reads, and the `try` form has to infer the
+/// result-only generic `T` of `json::from_json` from the binding's type.
+#[test]
+fn derived_serialize_and_nested_deserialize_execute() {
+    assert_vm(
+        "round_trip",
+        "use std::ser::json;\n\
+         \n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub struct Inner { a: u64 }\n\
+         \n\
+         #[derive(Serialize, Deserialize)]\n\
+         pub struct Outer { i: Inner, b: bool }\n\
+         \n\
+         pub fn round(o: &Outer) -> Result[u64, json::JsonError] {\n\
+           let text = try json::to_json(o) else |e| { return Err(e); };\n\
+           let back: Outer = try json::from_json(text.as_str()) else |e| { text.free(); return Err(e); };\n\
+           text.free();\n\
+           Ok(back.i.a)\n\
+         }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let o = Outer { i: Inner { a: 7 }, b: true };\n\
+           let r = round(&o);\n\
+           match r { Ok(v) => v as i64, Err(e) => -1 }\n\
+         }\n",
+        "7",
+    );
+}
+
+/// The JSON and binary formats report a `JsonError`/`BinaryError` variant, not a
+/// trap. Each malformed case below pins the classification the decoder relies
+/// on, so a change in message wording cannot silently recategorise a failure.
+#[test]
+fn malformed_json_input_maps_to_its_declared_error_kind() {
+    // 1 BufferFull, 2 InvalidValue, 3 DepthLimit, 4 MissingField,
+    // 5 DuplicateField, 6 UnknownVariant, 7 InvalidType, 8 UnexpectedEnd,
+    // 9 TrailingBytes. 0 is the success path.
+    let cases = [
+        ("{\"a\":1}", "0"),
+        ("{\"a\":1", "8"),
+        ("{\"a\":}", "8"),
+        ("", "8"),
+        ("{\"a\":1,}", "8"),
+        ("{\"a\" 1}", "8"),
+        ("{\"a\":1 \"b\":2}", "8"),
+        ("{\"a\":\"x\"}", "7"),
+        ("{\"a\":[1,2]}", "7"),
+        ("{\"a\":1}x", "9"),
+        ("{\"a\":1}{}", "9"),
+        ("{\"b\":1}", "4"),
+        ("{\"a\":1,\"a\":2}", "5"),
+        ("nope", "2"),
+        ("{\"a\":tru}", "2"),
+        ("{\"a\":999999999999999999999999}", "2"),
+        ("{\"a\":\"\\q\"}", "2"),
+        ("[\"", "8"),
+    ];
+    for (input, want) in cases {
+        let src = format!(
+            "use std::ser::json;\n\
+             #[derive(Deserialize)]\n\
+             pub struct P {{ a: u64 }}\n\
+             pub fn kind(e: json::JsonError) -> i64 {{\n\
+               match e {{\n\
+                 json::JsonError::BufferFull => 1,\n\
+                 json::JsonError::InvalidValue => 2,\n\
+                 json::JsonError::DepthLimit => 3,\n\
+                 json::JsonError::MissingField => 4,\n\
+                 json::JsonError::DuplicateField => 5,\n\
+                 json::JsonError::UnknownVariant => 6,\n\
+                 json::JsonError::InvalidType => 7,\n\
+                 json::JsonError::UnexpectedEnd => 8,\n\
+                 json::JsonError::TrailingBytes => 9,\n\
+               }}\n\
+             }}\n\
+             pub fn main() -> i64 {{\n\
+               let r: Result[P, json::JsonError] = json::from_json({:?});\n\
+               match r {{ Ok(v) => 0, Err(e) => kind(e) }}\n\
+             }}\n",
+            input
+        );
+        let (code, out) = run_vm("json_error_kind", &src);
+        assert_eq!(code, 0, "{input:?}: {out}");
+        assert_eq!(out.trim(), want, "{input:?}: {out}");
+    }
+}
+
+/// A derived `Default` for a generic struct lowers `Default::default()` once,
+/// with `T` still open, and the field's scalar impl is an intrinsic rather than
+/// a runtime symbol. The instance must therefore be closed into the zero value,
+/// not into a call to `u64::default`.
+#[test]
+fn generic_default_closes_at_its_scalar_instance() {
+    assert_vm(
+        "generic_default_vm",
+        "#[derive(Default)]\n\
+         pub struct P[T] { x: T, y: bool, z: f64 }\n\
+         \n\
+         pub fn main() -> i64 {\n\
+           let p: P[i64] = P::default();\n\
+           if p.x == 0 && !p.y && p.z == 0.0 { 9 } else { 0 }\n\
+         }\n",
+        "9",
+    );
+    // A nominal field still dispatches to that type's derived impl.
+    assert_vm(
+        "generic_default_nominal_vm",
+        "#[derive(Default)]\n\
+         pub struct Inner { a: u64 }\n\
+         #[derive(Default)]\n\
+         pub struct Outer { i: Inner }\n\
+         \n\
+         pub fn main() -> i64 { let o = Outer::default(); o.i.a as i64 + 2 }\n",
+        "2",
+    );
+}
+
+/// `Secret` is not a data-model type (§12.2), so a `#[derive(Serialize)]` that
+/// reaches one is rejected once per derived trait — with the `Secret` finding
+/// itself, not also a field-level "does not implement Serialize" for every
+/// field that mentions the same type.
+#[test]
+fn a_secret_field_is_reported_once_per_derived_trait() {
+    let (code, out) = check(
+        "secret_once",
+        "#[derive(Serialize, Deserialize)]\n\
+         pub struct S { a: Secret[u64], b: Secret[u64] }\n\
+         pub fn main() -> i64 { 0 }\n",
+    );
+    assert_ne!(code, 0, "{out}");
+    assert_eq!(out.matches("E2008/DERIVE_SECRET_FIELD").count(), 2, "{out}");
+    assert!(!out.contains("DERIVE_NO_SERIALIZE"), "{out}");
+    assert!(!out.contains("DERIVE_NO_DESERIALIZE"), "{out}");
+}

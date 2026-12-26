@@ -2,10 +2,11 @@
 
 ## Текущий incremental снимок — 2026-12-26 UTC
 
-Ветка: `arena/2a3deaad-lattice`; базовый коммит и текущий HEAD:
-`ceba61ad36742b38ce4465ef274972a6ad044b74` (merge PR #29). Текущий рабочий tree содержит
-незакоммиченный pass по D-34/D-35/D-60/D-62 и проверку D-51; свежие измерения ниже выполнены на
-этом tree, а не на merged CI. GitHub CI `fmt · test · audit` для PR #29 прошёл.
+Ветка: `arena/1e021881-lattice`, ответвлена от `05697892` и продолжает pass по
+D-34 (`#[derive(...)]`): закрытие `Default` на скалярном инстансе, сквозной
+Serialize/Deserialize (включая вложенные типы), вывод generic-функции из
+аргумента, проброс ожидаемого типа через `try`/`?`, единая диагностика `Secret`.
+Свежие измерения выполнены на рабочем дереве этой ветки.
 ABI
 design подтверждён пользователем: export multi-value uses
 `void f(..., f_result *out)`; native `main -> Result` uses `Ok=0` и typed `Err`
@@ -19,8 +20,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **843 passed, 0 failed, 55 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **96 passed, 0 failed** |
+| `cargo test --workspace --offline --all-targets` | **851 passed, 0 failed, 55 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **99 passed, 0 failed** (`--test derive` 29, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |

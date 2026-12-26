@@ -17,13 +17,21 @@ pub enum DeriveType {
     Unit,
     Bool,
     Char,
-    Int { bits: u8, signed: bool },
-    Float { bits: u8 },
+    Int {
+        bits: u8,
+        signed: bool,
+    },
+    Float {
+        bits: u8,
+    },
     Str,
     String,
     Bytes,
     Vec(u32),
-    Array { elem: u32, len: u64 },
+    Array {
+        elem: u32,
+        len: u64,
+    },
     Tuple(Vec<u32>),
     Option(u32),
     Result(u32, u32),
@@ -398,7 +406,8 @@ impl<'a> Cursor<'a> {
         if n > 16 * 1024 * 1024 {
             return Err("derive schema string is too large".into());
         }
-        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "derive schema name is not UTF-8".into())
+        String::from_utf8(self.take(n)?.to_vec())
+            .map_err(|_| "derive schema name is not UTF-8".into())
     }
 }
 
@@ -413,11 +422,11 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() % 2 != 0 || text.len() > 64 * 1024 * 1024 {
+    if !text.len().is_multiple_of(2) || text.len() > 64 * 1024 * 1024 {
         return Err("invalid derive schema hex length".into());
     }
     let mut out = Vec::with_capacity(text.len() / 2);
-    for pair in text.as_bytes().chunks_exact(2) {
+    for pair in text.as_bytes().as_chunks::<2>().0 {
         let hi = hex_digit(pair[0])?;
         let lo = hex_digit(pair[1])?;
         out.push((hi << 4) | lo);
@@ -442,7 +451,10 @@ mod tests {
     fn schema_round_trip_and_bounds_are_checked() {
         let schema = DeriveSchema::new(
             vec![
-                DeriveType::Int { bits: 64, signed: true },
+                DeriveType::Int {
+                    bits: 64,
+                    signed: true,
+                },
                 DeriveType::Struct(DeriveStruct {
                     name: "P".into(),
                     fields: vec![DeriveField {

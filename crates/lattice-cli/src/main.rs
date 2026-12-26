@@ -1220,9 +1220,7 @@ fn cmd_mask(args: &Args) -> Result<i32, String> {
         let derived_impls = a
             .expansion
             .as_ref()
-            .map(|expansion| {
-                lattice_expand::derive::derived_impl_counts(&expansion.items)
-            })
+            .map(|expansion| lattice_expand::derive::derived_impl_counts(&expansion.items))
             .unwrap_or_default();
         (mask::opcode_mask(&a.core), derived_impls)
     };
