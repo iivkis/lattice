@@ -3,9 +3,11 @@
 ## Текущий incremental снимок — 2026-12-26 UTC
 
 Ветка: `arena/1e021881-lattice`, ответвлена от `05697892` и продолжает pass по
-D-34 (`#[derive(...)]`): закрытие `Default` на скалярном инстансе, сквозной
-Serialize/Deserialize (включая вложенные типы), вывод generic-функции из
-аргумента, проброс ожидаемого типа через `try`/`?`, единая диагностика `Secret`.
+D-34 (`#[derive(...)]`): закрытие `Default`, `Clone`, `Eq` и `Ord` на скалярном
+инстансе generic-типа (`T::clone`/`T::eq`/`T::cmp` — intrinsic, а не символы),
+сквозной Serialize/Deserialize (включая вложенные типы), вывод generic-функции из
+аргумента, проброс ожидаемого типа через `try`/`?`, единая диагностика `Secret`
+и повторная проверка float-исключения `Eq`/`Ord` на конкретном ресивере.
 Свежие измерения выполнены на рабочем дереве этой ветки.
 ABI
 design подтверждён пользователем: export multi-value uses
@@ -20,8 +22,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **851 passed, 0 failed, 55 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **99 passed, 0 failed** (`--test derive` 29, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **854 passed, 0 failed, 55 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62 CLI + parser suites | **102 passed, 0 failed** (`--test derive` 32, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -29,15 +31,31 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, native_checked=13266 |
 | `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
 | `lat audit-repo` | **passed=true, 10/10 checks** |
-| `scripts/native-check.sh` | **ok**; `llvm-as` отсутствует (optional) |
+| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`; `llvm-as` отсутствует (optional) |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
 
-Строки `normative_examples`, `par`, `lat test --suite all` и `cli-inventory`
-в таблице выше — наследованные результаты previous merged snapshot; в текущем
-pass они не перезапускались. Свежие текущие измерения — full workspace,
-targeted suites, fmt, Clippy, `audit-repo`, native-check и обе conformance
-матрицы (D-51).
+Строки `normative_examples` и `par` в таблице выше — наследованные результаты
+previous merged snapshot; в текущем pass они не перезапускались (`normative_examples`
+покрывает §14-блоки, которые этот pass не менял). `lat test --suite all`,
+`cli-inventory` и обе conformance-матрицы перезапущены на этом дереве (D-51).
+
+Derived generic instances: `#[derive(Clone, Eq, Ord)]` для `P[T]` при `T = i64`
+исполняется в VM и native (`vm == llvm (derive)`). Раньше такие программы
+принимались `lat check`, но падали fail-stop'ом `E5005/VM`
+(`no such function \`i64::clone\``): скалярные impl — intrinsic, символов нет.
+Теперь инстанс несёт операцию сам — `copy` (новая Core-операция, §5 memory
+group), `cmp`/`fcmp`, и для `cmp` вызов синтезированного
+`__lat_scalar_cmp::<ty>` с тем же diamond'ом `Ordering`, что строит lowering для
+конкретного ресивера. `Eq`/`Ord` на float-инстансе отвергается на `lat check`
+(`E2008/DERIVE_FLOAT_FIELD`), потому что при объявлении generic-поля `T` открыт.
+
+Открытая находка этого pass (не связана с `#[derive]`, воспроизводится на
+`f8c486b`): присваивание локальной переменной внутри `if`/`while` не доходит до
+точки слияния, поэтому `let mut n = 0; if 1 < 2 { n = n + 1; } n` даёт `0` и в
+VM, и в native. `lat check` такую программу принимает. Это D-64 в
+[`DEVIATIONS.md`](DEVIATIONS.md); исправление требует переработки SSA-построения
+для локальных переменных и здесь не делалось.
 
 Generic VM/native probes: **16, 2, 3, 16**. Unresolved generic enum payload
 projections and constructors now return exit `1` for both `run` and LLVM-IR

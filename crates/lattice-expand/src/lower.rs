@@ -10367,6 +10367,8 @@ fn is_plain_type_name(name: &str) -> bool {
 /// above still apply; only the callee symbol is replaced after instantiation.
 fn derived_operation_for_name(name: &str) -> Option<&'static str> {
     match name {
+        "eq" => Some("eq"),
+        "cmp" => Some("cmp"),
         "fmt_debug" => Some("debug"),
         "hash" => Some("hash"),
         "serialize" => Some("serialize"),

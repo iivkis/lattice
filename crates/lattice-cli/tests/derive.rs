@@ -656,6 +656,119 @@ fn generic_default_closes_at_its_scalar_instance() {
     );
 }
 
+/// A derived `Clone`/`Eq`/`Ord` for a generic type lowers the field operation
+/// once, with `T` still open (`T::clone`, `T::eq`, `T::cmp`). At a closed
+/// scalar instance those names are lowering intrinsics rather than runtime
+/// symbols, so the instance must carry the operation itself: a value copy, a
+/// comparison, and the `Ordering` diamond for `cmp`.
+#[test]
+fn generic_clone_eq_ord_close_at_their_scalar_instances() {
+    assert_vm(
+        "generic_clone_eq_ord_vm",
+        r#"
+#[derive(Clone, Eq, Ord)]
+pub struct P[T] { x: T }
+
+#[derive(Ord)]
+pub struct Pair[T] { a: T, b: i64 }
+
+#[derive(Clone)]
+pub enum E[T] { None, One(T) }
+
+#[derive(Clone)]
+pub struct F { v: f64 }
+
+fn ord_code(a: i64, b: i64) -> i64 {
+    let p = P[i64] { x: a };
+    let q = P[i64] { x: b };
+    match p.cmp(&q) {
+        Ordering::Less => 1,
+        Ordering::Equal => 2,
+        Ordering::Greater => 3,
+    }
+}
+
+pub fn main() -> i64 {
+    let c = P[i64] { x: 7 }.clone();
+    let eq_same = P[i64] { x: 3 }.eq(&P[i64] { x: 3 });
+    let eq_diff = P[i64] { x: 3 }.eq(&P[i64] { x: 4 });
+    let lt = ord_code(1, 2);
+    let same = ord_code(2, 2);
+    let gt = ord_code(3, 2);
+    // A two-field chain keeps the `cmp` call inside a `match`, not at the tail.
+    let pair = Pair[i64] { a: 1, b: 2 }.cmp(&Pair[i64] { a: 1, b: 3 });
+    let pair_code = match pair {
+        Ordering::Less => 1,
+        Ordering::Equal => 2,
+        Ordering::Greater => 3,
+    };
+    let tagged: E[i64] = E::One(5);
+    let payload = match tagged.clone() {
+        E::None => 0,
+        E::One(v) => v,
+    };
+    let float = F { v: 1.5 }.clone();
+    let total = c.x + lt + same + gt + pair_code + payload;
+    if eq_same && !eq_diff && float.v == 1.5 { total + 1 } else { total }
+}
+"#,
+        "20",
+    );
+}
+
+/// A nominal field still dispatches to that type's own derived impls; only the
+/// scalar instance is closed in place.
+#[test]
+fn generic_clone_eq_dispatch_to_a_nominal_field() {
+    assert_vm(
+        "generic_clone_eq_nominal_vm",
+        r#"
+#[derive(Clone, Eq)]
+pub struct Inner { a: i64 }
+
+#[derive(Clone, Eq)]
+pub struct Outer[T] { i: T }
+
+pub fn main() -> i64 {
+    let x: Outer[Inner] = Outer { i: Inner { a: 3 } };
+    let y = x.clone();
+    if y.i.eq(&x.i) { y.i.a } else { 0 }
+}
+"#,
+        "3",
+    );
+}
+
+/// `Eq`/`Ord` reject f32/f64 fields when the type is declared, but a generic
+/// field is still an open parameter there. The law is enforced at the concrete
+/// receiver of the derived call, so an `f64` instance cannot acquire an `Eq`
+/// that is not reflexive for NaN.
+#[test]
+fn a_generic_eq_at_a_float_instance_is_rejected() {
+    let (code, out) = check(
+        "generic_float_eq",
+        "#[derive(Eq)]\n\
+         pub struct P[T] { x: T }\n\n\
+         pub fn main() -> i64 {\n\
+           let a = P[f64] { x: 1.0 };\n\
+           let b = P[f64] { x: 1.0 };\n\
+           if a.eq(&b) { 1 } else { 0 }\n\
+         }\n",
+    );
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("E2008/DERIVE_FLOAT_FIELD"), "{out}");
+    // The scalar receiver's own `eq` is unaffected: it is not a derived impl.
+    assert_vm(
+        "scalar_float_eq",
+        "pub fn main() -> i64 {\n\
+           let a = 1.5;\n\
+           let b = 1.5;\n\
+           if a.eq(&b) { 1 } else { 0 }\n\
+         }\n",
+        "1",
+    );
+}
+
 /// `Secret` is not a data-model type (§12.2), so a `#[derive(Serialize)]` that
 /// reaches one is rejected once per derived trait — with the `Secret` finding
 /// itself, not also a field-level "does not implement Serialize" for every

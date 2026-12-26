@@ -1041,6 +1041,36 @@ pub fn instantiated_diagnostic(
     operation: &str,
     span: Span,
 ) -> Option<Diagnostic> {
+    // `Eq`/`Ord` reject f32/f64 at the declaration, where a generic field is
+    // still an open parameter. The same law therefore has to be enforced at the
+    // concrete receiver of a derived `eq`/`cmp` call: an instance at `f64` would
+    // otherwise produce an `Eq` that is not reflexive for NaN, and an `Ord` that
+    // is not total. Clone has no such restriction.
+    if matches!(operation, "eq" | "cmp") {
+        let owner = crate::types::head_name(ty.strip_mode());
+        let trait_name = if operation == "eq" { "Eq" } else { "Ord" };
+        let derived = table
+            .derived_impls
+            .contains(&(trait_name.to_string(), owner.clone()));
+        if derived
+            && type_has_fact(
+                ty.strip_mode(),
+                TypeFact::Float,
+                table,
+                &BTreeMap::new(),
+                &mut BTreeSet::new(),
+            )
+        {
+            return Some(e2008(
+                span,
+                "DERIVE_FLOAT_FIELD",
+                format!(
+                    "derived `{operation}` for `{owner}` reaches an f32/f64 instance (SPEC §12.2)"
+                ),
+            ));
+        }
+        return None;
+    }
     let deserialize = matches!(operation, "deserialize" | "from-json" | "from-bytes");
     if deserialize
         && type_has_fact(

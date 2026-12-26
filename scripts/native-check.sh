@@ -147,6 +147,31 @@ C
     fi
 fi
 
+# 4b. Derived `Clone`/`Eq`/`Ord` at a closed scalar instance (§12.2): the
+#     instance carries the operation itself (a value copy, a comparison and the
+#     `Ordering` diamond) instead of a `u64::clone` symbol that does not exist.
+#     A VM-only answer would hide a broken instruction here, so both backends
+#     are run and compared.
+derive_vm=$("$LAT" run "$root/scripts/derive_generic.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (derive)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/derive_generic.lat" --target llvm -o "$tmp/derive" >"$tmp/derive.log" 2>&1; then
+    say "vm == llvm (derive)" "FAILED — see $tmp/derive.log"
+    fail=1
+else
+    "$tmp/derive" >/dev/null 2>&1
+    derive_native=$?
+    if [ -z "$derive_vm" ]; then
+        say "vm == llvm (derive)" "FAILED — the VM rejected the instance"
+        fail=1
+    elif [ "$derive_native" -eq "$derive_vm" ]; then
+        say "vm == llvm (derive)" "ok ($derive_vm)"
+    else
+        say "vm == llvm (derive)" "MISMATCH — vm=$derive_vm native=$derive_native"
+        fail=1
+    fi
+fi
+
 # 5. The VM is the executor that works: prove it once per run.
 if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
     say "vm run pow10(3)" "ok (1000)"

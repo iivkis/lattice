@@ -757,15 +757,16 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             if let Some(dst) = dst {
                 e.types.insert(dst, t.clone());
             }
-            if ir_ty(&t) == "ptr" {
-                let _ = writeln!(
-                    e.out,
-                    "  {} = getelementptr inbounds i8, ptr %v{v}, i64 0",
-                    d("copy")
-                );
-            } else {
-                let _ = writeln!(e.out, "  {} = add {} %v{v}, 0", d("copy"), ir_ty(&t));
-            }
+            let body = match &t {
+                // `add double %v, 0` is not IR: the integer literal is not a
+                // floating-point constant. A float copy needs a float zero.
+                LirTy::Float { .. } => format!("fadd {} %v{v}, 0.0", ir_ty(&t)),
+                _ if ir_ty(&t) == "ptr" => {
+                    format!("getelementptr inbounds i8, ptr %v{v}, i64 0")
+                }
+                _ => format!("add {} %v{v}, 0", ir_ty(&t)),
+            };
+            let _ = writeln!(e.out, "  {} = {body}", d("copy"));
         }
         LirInstr::Bin { op, lhs, rhs, ty } => {
             let v = d("bin");

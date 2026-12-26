@@ -1746,6 +1746,13 @@ fn translate(
                 )
             }
         }
+        Copy { .. } => {
+            // A value copy is the operand under a fresh SSA name. Its LIR form is
+            // `Copy`, which both backends execute without a stack slot: the VM
+            // returns the value, LLVM adds zero (or a null-offset `gep` for a
+            // pointer). `Ghost` cannot express it — erasure drops that result.
+            (LirInstr::Copy(a(ctx, 0)?), true)
+        }
         SliceView | CopySlice => {
             // A slice view is a pointer value; erasure keeps the value identity.
             (
