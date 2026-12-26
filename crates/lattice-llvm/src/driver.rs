@@ -261,6 +261,15 @@ void lat_vec_push(void *v, const void *element, uint64_t elem_size) {
 
 uint64_t lat_vec_len(void *v) { return lat_vec_fields(v)[0]; }
 
+/* `pop` reads the last element through `lat_vec_at` and then drops it: a `Copy`
+   element is already spent once it is in the length-independent copy, so the
+   block keeps the bytes and only the length moves. */
+void lat_vec_shrink(void *v) {
+  uint64_t *f = lat_vec_fields(v);
+  if (f[0] == 0) abort();
+  f[0] -= 1;
+}
+
 void lat_vec_clear(void *v) { lat_vec_fields(v)[0] = 0; }
 
 void lat_vec_free(void *v) {

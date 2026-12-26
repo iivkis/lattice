@@ -773,7 +773,13 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
 /// runtime copies `elem_size` bytes per element: a scalar is spilled to a stack
 /// slot first (a `Call` operand of integer type is a value, not an address),
 /// while an aggregate operand is already the pointer to its memory.
-fn emit_vector_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], dst: Option<u32>) {
+fn emit_vector_runtime(
+    e: &mut Emitter,
+    operation: &str,
+    args: &[(u32, LirTy)],
+    rets: &[LirTy],
+    dst: Option<u32>,
+) {
     let arg = |index: usize| -> Option<(u32, LirTy)> { args.get(index).cloned() };
     let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
         "new" => (e.need_intrinsic("lat_vec_new", "ptr", &[]), "ptr", vec![]),
@@ -811,6 +817,94 @@ fn emit_vector_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
+        // Element access is emitted inline: the object carries the element
+        // block, so element `i` lives at `data + i * elem_size`. A scalar is
+        // loaded at its own width; an aggregate's LIR value *is* its address, so
+        // the address is the result. No runtime function is involved and the
+        // SSA type is exactly what the element type erased to.
+        "at" | "at_last" => match arg(0) {
+            Some((vector, _)) => {
+                let element = rets.first().cloned().unwrap_or_else(LirTy::u64);
+                let size = element.size().unwrap_or(8).max(1);
+                let Some(out) = dst.or_else(|| e.fresh_value()) else {
+                    e.fail("no fresh SSA id for a vector element");
+                    return;
+                };
+                let Some(field) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the element block field");
+                    return;
+                };
+                let Some(base) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the element block");
+                    return;
+                };
+                let Some(offset) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the element offset");
+                    return;
+                };
+                let index = if operation == "at_last" {
+                    let Some(last) = e.fresh_value() else {
+                        e.fail("no fresh SSA id for the last index");
+                        return;
+                    };
+                    let _ = writeln!(e.out, "  %v{last} = load i64, ptr %v{vector}, align 8");
+                    let Some(decremented) = e.fresh_value() else {
+                        e.fail("no fresh SSA id for the decremented index");
+                        return;
+                    };
+                    let _ = writeln!(e.out, "  %v{decremented} = sub i64 %v{last}, 1");
+                    decremented
+                } else {
+                    match arg(1) {
+                        Some((index, _)) => index,
+                        None => {
+                            e.fail("`Vec::get` needs an index");
+                            return;
+                        }
+                    }
+                };
+                let _ = writeln!(
+                    e.out,
+                    "  %v{field} = getelementptr inbounds i8, ptr %v{vector}, i64 16"
+                );
+                let _ = writeln!(e.out, "  %v{base} = load i64, ptr %v{field}, align 8");
+                let _ = writeln!(e.out, "  %v{offset} = mul i64 %v{index}, {size}");
+                let Some(pointer) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for the element block pointer");
+                    return;
+                };
+                let _ = writeln!(e.out, "  %v{pointer} = inttoptr i64 %v{base} to ptr");
+                match &element {
+                    LirTy::Struct { .. } | LirTy::Ptr { .. } => {
+                        let _ = writeln!(
+                            e.out,
+                            "  %v{out} = getelementptr inbounds i8, ptr %v{pointer}, i64 %v{offset}"
+                        );
+                    }
+                    scalar => {
+                        let Some(address) = e.fresh_value() else {
+                            e.fail("no fresh SSA id for the element address");
+                            return;
+                        };
+                        let _ = writeln!(
+                            e.out,
+                            "  %v{address} = getelementptr inbounds i8, ptr %v{pointer}, i64 %v{offset}"
+                        );
+                        let _ = writeln!(
+                            e.out,
+                            "  %v{out} = load {}, ptr %v{address}, align {size}",
+                            ir_ty(scalar)
+                        );
+                    }
+                }
+                e.types.insert(out, element);
+                return;
+            }
+            _ => {
+                e.fail("element access needs a vector (and an index for `get`)");
+                return;
+            }
+        },
         "len" => match arg(0) {
             Some((vector, _)) => (
                 e.need_intrinsic("lat_vec_len", "i64", &["ptr"]),
@@ -819,6 +913,17 @@ fn emit_vector_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
             ),
             None => {
                 e.fail("`Vec::len` needs a receiver");
+                return;
+            }
+        },
+        "shrink" => match arg(0) {
+            Some((vector, _)) => (
+                e.need_intrinsic("lat_vec_shrink", "void", &["ptr"]),
+                "void",
+                vec![format!("ptr %v{vector}")],
+            ),
+            None => {
+                e.fail("`Vec::pop` needs a receiver");
                 return;
             }
         },
@@ -1630,7 +1735,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             aggregate,
         } => {
             if let Some(operation) = target.strip_prefix("__lat_vec_") {
-                emit_vector_runtime(e, operation, args, dst);
+                emit_vector_runtime(e, operation, args, rets, dst);
                 return;
             }
             if let Some(operation) = target.strip_prefix("__lat_str_") {

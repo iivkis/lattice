@@ -41,6 +41,33 @@ fn check(name: &str, src: &str) -> String {
     stdout(&o)
 }
 
+fn native(name: &str, src: &str) -> i64 {
+    let p = scratch(name, src);
+    let exe = p.with_extension("native");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}{}",
+        stdout(&o),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    // A native exit status is eight bits, so the VM answer is compared modulo
+    // 256: the two executors can be held to the same number without a channel.
+    Command::new(exe)
+        .status()
+        .expect("run native program")
+        .code()
+        .unwrap() as i64
+}
+
 fn ir(name: &str, src: &str) -> String {
     let p = scratch(name, src);
     let out = p.with_extension("ll");
@@ -218,4 +245,122 @@ pub fn main() -> i64 {
 "#;
     let out = check("untyped", src);
     assert!(out.contains("VEC_ELEMENT"), "{out}");
+}
+
+/// `get(&self, i) -> Option[&T]` selects an element and answers `None` past the
+/// end. The read is emitted inline, guarded by the length, so an out-of-range
+/// index never touches the block.
+#[test]
+fn get_selects_an_element_or_none() {
+    // Each selection is asserted against its expected element and the answer is
+    // a constant: D-68 makes a chain of checked arithmetic on opaque values
+    // expensive to verify, and a comparison is a stricter check anyway.
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(7u64);
+  v.push(9u64);
+  let first = v.get(0);
+  let second = v.get(1);
+  let past = v.get(2);
+  v.free();
+  let mut ok = match first { Some(x) => x == 7u64, None => false };
+  ok = ok && match second { Some(x) => x == 9u64, None => false };
+  ok = ok && match past { Some(x) => x == 0u64, None => true };
+  if ok { 26 } else { 99 }
+}
+"#;
+    let text = ir("get", src);
+    assert!(!text.contains("call i64 @lat_vec_at"), "{text}");
+    assert!(text.contains("inttoptr i64"), "{text}");
+    assert!(text.contains("mul i64 %v"), "{text}");
+    let vm: i64 = run("get", src).parse().unwrap();
+    assert_eq!(vm, 26);
+    assert_eq!(native("get", src), vm, "the two executors agree");
+}
+
+/// `pop(&mut self) -> Option[T]` takes the last element, in order, and reports
+/// `None` once the vector is empty — not a trap.
+#[test]
+fn pop_takes_elements_until_empty() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(3u64);
+  v.push(4u64);
+  let a = v.pop();
+  let b = v.pop();
+  let c = v.pop();
+  let n = v.len();
+  v.free();
+  let mut ok = match a { Some(x) => x == 4u64, None => false };
+  ok = ok && match b { Some(x) => x == 3u64, None => false };
+  ok = ok && match c { Some(x) => x == 0u64, None => true };
+  ok = ok && n == 0u64;
+  if ok { 26 } else { 99 }
+}
+"#;
+    let text = ir("pop", src);
+    assert!(text.contains("call void @lat_vec_shrink"), "{text}");
+    let vm: i64 = run("pop", src).parse().unwrap();
+    assert_eq!(vm, 26);
+    assert_eq!(native("pop", src), vm);
+}
+
+/// An aggregate element comes back by address, which is what an aggregate LIR
+/// value is: `get` hands out the same value `push` took in.
+#[test]
+fn get_returns_an_aggregate_element() {
+    let src = r#"
+pub struct Pair { a: u64, b: u64 }
+
+pub fn main() -> i64 {
+  let mut v: own Vec[Pair] = Vec::new();
+  v.push(Pair { a: 5, b: 6 });
+  v.push(Pair { a: 8, b: 9 });
+  let second = match v.get(1) { Some(p) => (p.a * 10 + p.b) as i64, None => -1 };
+  let past = match v.get(9) { Some(p) => p.a as i64, None => -2 };
+  v.free();
+  second * 10 - past
+}
+"#;
+    let text = ir("get_aggregate", src);
+    assert!(!text.contains("call ptr @lat_vec_at"), "{text}");
+    let vm: i64 = run("get_aggregate", src).parse().unwrap();
+    assert_eq!(vm, 89 * 10 + 2);
+    assert_eq!(native("get_aggregate", src), vm % 256);
+}
+
+/// `get`/`pop` borrow the vector: a caller keeps ownership across both and
+/// frees once, exactly as `push` and `len` allow.
+#[test]
+fn get_and_pop_do_not_consume_the_vector() {
+    let src = r#"
+fn peek(v: &Vec[u64]) -> u64 {
+  match v.get(0) { Some(x) => x, None => 0u64 }
+}
+
+fn drain_one(v: &mut Vec[u64]) -> u64 {
+  match v.pop() { Some(x) => x, None => 0u64 }
+}
+
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(2u64);
+  v.push(3u64);
+  let head = peek(&v);
+  let tail = drain_one(&mut v);
+  let n = v.len() as i64;
+  v.free();
+  (head * 100 + tail * 10) as i64 - n
+}
+"#;
+    // Neither `get` nor `pop` consumes the receiver, so no `E3001` (use after
+    // move) and exactly one `free` for one `new`: no `E3003` leak either.
+    let out = check("borrowed", src);
+    assert!(!out.contains("E3001"), "{out}");
+    assert!(!out.contains("E3003"), "{out}");
+    let vm: i64 = run("borrowed", src).parse().unwrap();
+    assert_eq!(vm, 2 * 100 + 3 * 10 - 1);
+    assert_eq!(native("borrowed", src), vm % 256);
 }

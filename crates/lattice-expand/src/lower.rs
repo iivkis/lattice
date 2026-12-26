@@ -10910,6 +10910,85 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// `Option[T]` from a runtime condition: `Some(payload)` on the `true` edge,
+    /// `None` on the `false` edge, joined as one value.
+    ///
+    /// The payload is evaluated *inside* the `Some` region. That matters: an
+    /// element read out of range must not happen at all, not happen and be
+    /// discarded, because the native backend would read past the live elements.
+    fn lower_option_branch(
+        &mut self,
+        cond: ValueId,
+        payload_ty: &Type,
+        span: Span,
+        payload: &mut dyn FnMut(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<Typed, Diagnostic> {
+        let result_ty = named_type("Option", vec![TypeArg::Type(payload_ty.clone())], span);
+        let some_region = self.new_region("vec.some");
+        let none_region = self.new_region("vec.none");
+        let join = self.new_region("vec.join");
+        let current = self.regions[self.cur].id;
+        self.set_term(
+            current,
+            Terminator::Br {
+                cond,
+                then_args: vec![],
+                then_region: some_region,
+                else_args: vec![],
+                else_region: none_region,
+            },
+        );
+
+        self.cur = self.index_of(some_region);
+        let value = payload(self)?;
+        let some_value = self.construct_variant_typed(
+            "Option",
+            "Some",
+            result_ty.clone(),
+            vec![value],
+            Label::Public,
+            span,
+        );
+        let some_value = self.materialise(&some_value);
+        self.set_term(
+            some_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![some_value],
+            },
+        );
+
+        self.cur = self.index_of(none_region);
+        let none_value = self.construct_variant_typed(
+            "Option",
+            "None",
+            result_ty.clone(),
+            vec![],
+            Label::Public,
+            span,
+        );
+        let none_value = self.materialise(&none_value);
+        self.set_term(
+            none_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![none_value],
+            },
+        );
+
+        let join_index = self.index_of(join);
+        self.cur = join_index;
+        let result = self.fresh_value();
+        self.regions[join_index]
+            .params
+            .push((result, result_ty.clone()));
+        Ok(Typed {
+            op: Operand::Value(result),
+            ty: result_ty,
+            label: Label::Public,
+        })
+    }
+
     /// The `Vec[T]` methods of §12.2, executed by the owned-vector runtime.
     ///
     /// Like a `String`, the object has a stable address, so `push(&mut self, v)`
@@ -10991,6 +11070,121 @@ impl<'a> Lowerer<'a> {
                         label: Label::Public,
                     }
                 }
+            }
+            // §12.2 `get(&self, i) -> Option[&T]` and `pop(&mut self) ->
+            // Option[T]`, as `Option[T]`: this slice holds `Copy` elements, so
+            // selecting one copies it, and the borrow form needs a view whose
+            // lifetime is tied to the vector (D-67) rather than a copy.
+            "get" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::get` expects an index",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `Vec::get`",
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                };
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let length_value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            "`Vec::get` produced a literal length",
+                        )
+                        .with_subcode("VEC_ELEMENT"))
+                    }
+                };
+                let in_range = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![ops[1], length_value],
+                    vec![],
+                );
+                let mut read = |this: &mut Self| {
+                    let value = this.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at".to_string()),
+                            nargs: 2,
+                        },
+                        vec![ops[0], ops[1]],
+                        vec![],
+                    );
+                    this.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                    Ok(value)
+                };
+                return self
+                    .lower_option_branch(in_range, &element, span, &mut read)
+                    .map(Some);
+            }
+            "pop" => {
+                if !ops.is_empty() && ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::pop` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `Vec::pop`",
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                };
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let length_value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            "`Vec::pop` produced a literal length",
+                        )
+                        .with_subcode("VEC_ELEMENT"))
+                    }
+                };
+                // `Some` on the non-empty edge: `lower_option_branch` reads
+                // its condition as "produce the payload".
+                let zero = self.const_operand(0, u64_ty());
+                let filled = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Ne),
+                    vec![length_value, zero],
+                    vec![],
+                );
+                let mut take = |this: &mut Self| {
+                    let value = this.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at_last".to_string()),
+                            nargs: 1,
+                        },
+                        vec![ops[0]],
+                        vec![],
+                    );
+                    this.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                    this.emit_void(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_shrink".to_string()),
+                            nargs: 1,
+                        },
+                        vec![ops[0]],
+                        vec![],
+                    );
+                    Ok(value)
+                };
+                return self
+                    .lower_option_branch(filled, &element, span, &mut take)
+                    .map(Some);
             }
             "push" => {
                 if ops.len() != 2 {
@@ -12932,7 +13126,9 @@ impl<'a> Lowerer<'a> {
                 .is_some_and(|ty| head_name(&ty) == "String");
         // `Vec::push`/`clear` take `&mut self` and `is_empty` takes `&self` for
         // the same reason: appending to an `own Vec` must not consume it.
-        let vector_borrow = matches!(name, "push" | "clear" | "is_empty")
+        // `get` takes `&self`, `pop`/`push`/`clear` take `&mut self`: none of
+        // them consumes the `own Vec` binding, which is still freed once.
+        let vector_borrow = matches!(name, "push" | "clear" | "is_empty" | "get" | "pop")
             && self
                 .receiver_type(recv)
                 .is_some_and(|ty| head_name(&ty) == "Vec");

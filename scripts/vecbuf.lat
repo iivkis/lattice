@@ -1,26 +1,68 @@
 // `Vec[T]` of §12.2 keeps its elements in a heap object at a stable address, the
 // same shape as `String` plus the element size, so `push(&mut self, v)` grows the
 // element block without rebinding the owner. This fixture crosses the capacity
-// boundary several times, appends through a `&mut Vec[u64]` parameter, and clears
-// and refills the same vector; `scripts/native-check.sh` compares the VM with the
-// native executable.
+// boundary several times, appends through a `&mut Vec[u64]` parameter, clears and
+// refills the same vector, then selects elements with `get` and drains them with
+// `pop`. Every observable is asserted against its expected value, and the answer
+// is a constant: the return value has to fit in one exit status byte, which is
+// the channel `scripts/native-check.sh` compares, and a checksum built from long
+// arithmetic chains makes the overflow solver superlinear (see STATUS).
 fn fill(v: &mut Vec[u64], n: u64) {
     let mut i = 0;
     while i < n {
-        v.push(i * 3);
+        v.push(i * 3 + 1);
         i = i + 1;
+    }
+}
+
+fn head(v: &Vec[u64]) -> u64 {
+    match v.get(0) {
+        Some(x) => x,
+        None => 7u64,
+    }
+}
+
+fn tail(v: &mut Vec[u64]) -> u64 {
+    match v.pop() {
+        Some(x) => x,
+        None => 8u64,
     }
 }
 
 pub fn main() -> i64 {
     let mut v: own Vec[u64] = Vec::new();
     fill(&mut v, 19);
-    let first = v.len() as i64;
-    let empty = if v.is_empty() { 1 } else { 0 };
+    let first = v.len();
+    let was_empty = v.is_empty();
     v.clear();
-    let cleared = v.len() as i64;
+    let cleared = v.len();
+    // A drained vector reports `None` rather than trapping.
+    let drained = tail(&mut v);
     fill(&mut v, 3);
-    let refilled = v.len() as i64;
+    let refilled = v.len();
+    let picked = head(&v);
+    let past = match v.get(19) {
+        Some(x) => x,
+        None => 5u64,
+    };
+    let last = tail(&mut v);
+    let left = v.len();
+    let now_empty = v.is_empty();
     v.free();
-    first + empty * 7 + cleared + refilled
+
+    let mut ok = first == 19u64;
+    ok = ok && cleared == 0u64;
+    ok = ok && was_empty == false;
+    ok = ok && drained == 8u64;
+    ok = ok && refilled == 3u64;
+    ok = ok && picked == 1u64;
+    ok = ok && past == 5u64;
+    ok = ok && last == 7u64;
+    ok = ok && left == 2u64;
+    ok = ok && now_empty == false;
+    if ok {
+        26
+    } else {
+        99
+    }
 }

@@ -139,6 +139,96 @@ pub fn execute(
             write_u64(host, object, LEN_OFFSET, len)?;
             Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
         }
+        "at" => {
+            require(args, 2, operation)?;
+            let index = args[1]
+                .as_int()
+                .ok_or_else(|| Trap::Runtime("`at` needs an integer index".into()))?;
+            match &args[0] {
+                Value::Ptr(object) => {
+                    let len = read_u64(host, *object, LEN_OFFSET)? as i128;
+                    if index < 0 || index >= len {
+                        return Err(Trap::OutOfBounds {
+                            offset: index as usize,
+                            len: len as usize,
+                        });
+                    }
+                    let elements = host.vector_elements(*object);
+                    let value = elements
+                        .get(index as usize)
+                        .cloned()
+                        .ok_or(Trap::OutOfBounds {
+                            offset: index as usize,
+                            len: elements.len(),
+                        })?;
+                    Ok(DerivedResult::plain(value))
+                }
+                Value::Bytes(bytes) => {
+                    // A negative index cannot select a byte, and `max(0)` keeps
+                    // the offset reported by the trap non-negative.
+                    let offset = index.max(0) as usize;
+                    let Some(byte) = bytes.get(offset).copied() else {
+                        return Err(Trap::OutOfBounds {
+                            offset,
+                            len: bytes.len(),
+                        });
+                    };
+                    Ok(DerivedResult::plain(Value::Int(i128::from(byte))))
+                }
+                other => Err(Trap::Unsupported(format!(
+                    "`{other:?}` is not a vector value"
+                ))),
+            }
+        }
+        "at_last" => {
+            require(args, 1, operation)?;
+            match &args[0] {
+                Value::Ptr(object) => {
+                    let object = *object;
+                    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+                    if len == 0 {
+                        return Err(Trap::OutOfBounds { offset: 0, len: 0 });
+                    }
+                    let elements = host.vector_elements(object);
+                    let value = elements.last().cloned().ok_or(Trap::OutOfBounds {
+                        offset: (len - 1) as usize,
+                        len: elements.len(),
+                    })?;
+                    Ok(DerivedResult::plain(value))
+                }
+                Value::Bytes(bytes) => match bytes.last() {
+                    Some(byte) => Ok(DerivedResult::plain(Value::Int(i128::from(*byte)))),
+                    None => Err(Trap::OutOfBounds { offset: 0, len: 0 }),
+                },
+                other => Err(Trap::Unsupported(format!(
+                    "`{other:?}` is not a vector value"
+                ))),
+            }
+        }
+        "shrink" => {
+            require(args, 1, operation)?;
+            match &args[0] {
+                Value::Ptr(object) => {
+                    let object = *object;
+                    let len = read_u64(host, object, LEN_OFFSET)?;
+                    if len == 0 {
+                        return Err(Trap::Runtime("`pop` of an empty vector".into()));
+                    }
+                    write_u64(host, object, LEN_OFFSET, len - 1)?;
+                    let elements = host.vector_elements(object);
+                    elements.pop();
+                    Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
+                }
+                Value::Bytes(bytes) => {
+                    let mut shrunk = bytes.clone();
+                    shrunk.pop();
+                    Ok(DerivedResult::updated(0, Value::Bytes(shrunk), Value::Unit))
+                }
+                other => Err(Trap::Unsupported(format!(
+                    "`{other:?}` is not a vector value"
+                ))),
+            }
+        }
         "len" => {
             require(args, 1, operation)?;
             let len = match &args[0] {
@@ -337,6 +427,83 @@ mod tests {
         // A copy-valued vector holds no allocation, so freeing it releases
         // nothing and must not trap.
         execute("__lat_vec_free", &[Value::Bytes(vec![1, 2])], &mut h).unwrap();
+    }
+
+    fn at(h: &mut Host, object: u32, index: i128) -> Result<Value, Trap> {
+        execute("__lat_vec_at", &[Value::Ptr(object), Value::Int(index)], h).map(|r| r.value)
+    }
+
+    fn at_last(h: &mut Host, object: u32) -> Result<Value, Trap> {
+        execute("__lat_vec_at_last", &[Value::Ptr(object)], h).map(|r| r.value)
+    }
+
+    /// Element selection is bounds-checked: an in-range index answers the
+    /// element, one at or past the length traps instead of reading the block.
+    #[test]
+    fn element_selection_is_bounds_checked() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        push(&mut h, object, 11);
+        push(&mut h, object, 22);
+        assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(11));
+        assert_eq!(at(&mut h, object, 1).unwrap(), Value::Int(22));
+        // The block has room for eight elements; `2` is past the length but
+        // inside the allocation, and must still trap.
+        assert!(matches!(
+            at(&mut h, object, 2),
+            Err(Trap::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            at(&mut h, object, -1),
+            Err(Trap::OutOfBounds { .. })
+        ));
+    }
+
+    /// `at_last` reads the last live element and `shrink` drops the length,
+    /// which is what `pop` lowers to; an empty vector traps on both.
+    #[test]
+    fn pop_reads_the_last_element_and_shrinks() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        assert!(at_last(&mut h, object).is_err());
+        push(&mut h, object, 5);
+        push(&mut h, object, 6);
+        assert_eq!(at_last(&mut h, object).unwrap(), Value::Int(6));
+        execute("__lat_vec_shrink", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(len(&mut h, object), 1);
+        assert_eq!(at_last(&mut h, object).unwrap(), Value::Int(5));
+        execute("__lat_vec_shrink", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(len(&mut h, object), 0);
+        assert!(h.vector_elements(object).is_empty());
+        // Shrinking below zero is a trap, not a wrap-around length.
+        assert!(execute("__lat_vec_shrink", &[Value::Ptr(object)], &mut h).is_err());
+        // The block survives a full drain, so a refill reuses it.
+        push(&mut h, object, 9);
+        assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(9));
+    }
+
+    /// A copy-valued byte vector answers element reads without an object.
+    #[test]
+    fn copy_valued_element_selection() {
+        let mut h = host();
+        let value = execute(
+            "__lat_vec_at",
+            &[Value::Bytes(vec![4, 5, 6]), Value::Int(2)],
+            &mut h,
+        )
+        .unwrap()
+        .value;
+        assert_eq!(value, Value::Int(6));
+        assert!(execute(
+            "__lat_vec_at",
+            &[Value::Bytes(vec![4]), Value::Int(1)],
+            &mut h
+        )
+        .is_err());
+        let last = execute("__lat_vec_at_last", &[Value::Bytes(vec![4, 5])], &mut h)
+            .unwrap()
+            .value;
+        assert_eq!(last, Value::Int(5));
     }
 
     /// `free` releases the element block and the object; a second free traps.
