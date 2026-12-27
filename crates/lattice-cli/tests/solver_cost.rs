@@ -329,58 +329,67 @@ fn the_neighbourhood_does_not_grow_with_the_function() {
 /// up is noise.
 #[test]
 fn the_cost_grows_linearly_with_the_number_of_instructions() {
-    let time_for = |terms: usize| {
+    let time_for = |terms: usize, op: &str| {
         let mut src = String::from(
             "pub fn f(n: u64) -> u64\n  requires n < 100u64\n  eff() cost(time <= 65536, work <= 65536, mem = 0)\n{\n  let a0 = n + 1u64;\n",
         );
         for i in 1..=terms {
-            src.push_str(&format!("  let a{i} = a{} + 1u64;\n", i - 1));
+            src.push_str(&format!("  let a{i} = a{} {op} 1u64;\n", i - 1));
         }
         src.push_str(&format!("  a{terms}\n}}\n"));
-        let path = project_local(&format!("timing{terms}"), 20_000, 16, &src);
+        let path = project_local(&format!("timing{terms}{}", op.len()), 20_000, 16, &src);
         let start = std::time::Instant::now();
         let output = lat(&["check", path.to_str().unwrap()]);
         assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
         start.elapsed()
     };
-    let small = time_for(256);
-    let large = time_for(1024);
-    assert!(
-        large < small * 8,
-        "four times the instructions took {large:?} against {small:?}: the obligation \
-         stopped being local"
-    );
+    // Both of the shapes the criterion names: a chain of additions and a chain of
+    // products. A product chain is a chain of aliases, and aliases used to keep
+    // their facts instead of telescoping, so `* 1` links were refused from 12 on
+    // and every later link paid for the whole prefix (D-72).
+    for op in ["+", "*"] {
+        let small = time_for(256, op);
+        let large = time_for(1024, op);
+        assert!(
+            large < small * 8,
+            "{op}: four times the instructions took {large:?} against {small:?}: the obligation \
+             stopped being local"
+        );
+    }
 }
 
-/// A chain of checked products is refused when its neighbourhood leaves the
-/// budget — with the place to split it, not after a slow search.
+/// A chain of products ends in one summary, not in its own length.
 ///
-/// Products do not telescope the way additions do: `a = b * 1` is recorded as an
-/// alias (`a = b`) rather than as a step with a summary, so the neighbourhood of
-/// the n-th link is the whole chain. Eight steps fit inside the default budget;
-/// twelve do not, and the answer is the split point rather than two minutes of
-/// checking. Making `* 1` chains telescope is open work (DEVIATIONS D-72), and
-/// this test is what keeps the refusal honest until then.
+/// `a = b * 1` is an alias: the composed summary states `a = root`, so the n-th
+/// link's neighbourhood is the base and not the chain. Keeping the alias
+/// uncompressed instead put the whole prefix into every link: eight links fit the
+/// default budget, twelve were refused with `E4002/NONLOCAL`. The budget here is
+/// sixteen facts, tight enough that a neighbourhood which really grows is still
+/// refused (see `an_obligation_past_the_declared_budget_is_refused_with_the_place_to_split_it`),
+/// so a 256-link chain checking clean is a statement about the chain and not about
+/// the budget.
 #[test]
-fn a_product_chain_is_refused_when_its_neighbourhood_leaves_the_budget() {
-    let chain = |terms: usize| {
+fn a_product_chain_telescopes_instead_of_carrying_its_length() {
+    let chain = |terms: usize, factor: &str| {
         let mut src = String::from(
             "pub fn f(n: u64) -> u64\n  requires n < 100u64\n  eff() cost(time <= 65536, work <= 65536, mem = 0)\n{\n  let a0 = n + 1u64;\n",
         );
         for i in 1..=terms {
-            src.push_str(&format!("  let a{i} = a{} * 1u64;\n", i - 1));
+            src.push_str(&format!("  let a{i} = a{} * {factor};\n", i - 1));
         }
         src.push_str(&format!("  a{terms}\n}}\n"));
         src
     };
-    let path = scratch("products_ok", &chain(8));
+    for terms in [8usize, 256] {
+        let path = project_local(&format!("products{terms}"), 20_000, 16, &chain(terms, "1u64"));
+        let output = lat(&["check", path.to_str().unwrap()]);
+        let text = stdout(&output);
+        assert_eq!(output.status.code(), Some(0), "{terms} links: {text}");
+        assert!(!text.contains("NONLOCAL"), "{terms} links: {text}");
+    }
+    // A product that is not an alias is still decided rather than refused:
+    // `n < 100` bounds every link of `a{i} = a{i-1} * 2`.
+    let path = project_local("products_twice", 20_000, 16, &chain(4, "2u64"));
     let output = lat(&["check", path.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
-
-    let path = scratch("products_long", &chain(12));
-    let output = lat(&["check", path.to_str().unwrap()]);
-    let text = stdout(&output);
-    assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(text.contains("NONLOCAL"), "{text}");
-    assert!(text.contains("split `f`"), "{text}");
 }

@@ -9,11 +9,17 @@
 переживший владельца) — все четыре закрыты на этом дереве. До этого закрыты
 D-68, D-69, D-64/D-66, D-74, D-73 (частично: `derived;`). По дороге закрытие
 D-71 нашло и исправило беззнаковый `>>` (`ashr` вместо `lshr`), а закрытие D-72
-— пять мест, где обязательство тянуло весь префикс функции (см. `DEVIATIONS.md`,
-D-72). Открытым остаётся D-75: переполнение `<<` VM считает ловушкой, а native
+— восемь мест, где обязательство тянуло весь префикс функции (см.
+`DEVIATIONS.md`, D-72), включая общий растущий `SummaryPool` вместо снимка
+таблицы сводок в каждую цель и телескопирование alias-цепочек (`a * 1`). Оба
+записанных остатка D-72 закрыты: работа солвера на обязательство постоянна
+(≈0.47 мс), цепочки произведений проходят 8192 звена в бюджете 16 фактов.
+Открытыми остаются D-75: переполнение `<<` VM считает ловушкой, а native
 заворачивает; это записанное расхождение, и `lat test` печатает для него
 `DIVERGED` (раньше эту роль играла программа D-67, теперь она отвергается
-компилятором).
+компилятором). И найденный в этом pass **D-76**: в теле цикла проверки
+переполнения считаются по состоянию входа в цикл, поэтому `lat check` бывает
+чист там, где native заворачивает; записан с воспроизведением, не закрыт.
 
 Направление работ и критерий отбора задач — [`docs/DIRECTION.md`](docs/DIRECTION.md):
 сначала то, что закрывает класс ошибок (дифференциальное исполнение,
@@ -33,7 +39,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Дерево собирается без предупреждений, но **это расхождение с гейтом, а не «чисто»** |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **994 passed, 0 failed, 65 harness**; exit 0 |
+| `cargo test --workspace --offline --all-targets` | **994 passed, 0 failed, 65 harness**; exit 0 (включая обновлённый `solver_cost`: линейность на цепочках `+ 1` и `* 1`, 256 звеньев произведения в бюджете 16) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
@@ -41,7 +47,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat test --suite all` | **33/33 dispatcher suites passed** — 67 проверок по 38 уникальным target'ам, каждый target запускается один раз (было 67 запусков) |
 | `lat conformance --op-matrix all --fp-mode strict` | **13950/13950**, native_checked=13950 (было 13266: добавлены семейства сравнений и сдвигов, D-71) |
 | `lat conformance --op-matrix all --fp-mode fast` | **14412/14412**, native_checked=14412 |
-| `lat audit-repo` | **passed=true, 10/10 checks** |
+| `lat audit-repo` | **passed=true, 10/10 checks** (48/58 кодов видны статическому аудиту) |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat`; `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --backend both` — **3/3 tests agree (vm == native)**; `tests/backend.rs` **10/10** |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |

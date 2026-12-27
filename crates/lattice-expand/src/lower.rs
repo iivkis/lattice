@@ -3859,13 +3859,12 @@ impl std::ops::Deref for Hypotheses {
     }
 }
 
-#[allow(dead_code)]
 /// A function's derived facts, shared between the goals that cite them.
 ///
-/// A goal holds a pointer to the pool and the length of the prefix it may cite,
-/// so stating a goal costs a reference count rather than a copy of the chain the
+/// A goal holds the table itself and the length of the prefix it may cite, so
+/// stating a goal costs a reference count and never a copy of the chain the
 /// function has derived so far (D-72).
-type SummaryPool = std::rc::Rc<Vec<std::rc::Rc<Summary>>>;
+type SummaryPool = std::rc::Rc<lattice_core::term::SummaryPool>;
 
 pub struct Lowerer<'a> {
     table: &'a TypeTable,
@@ -3891,6 +3890,11 @@ pub struct Lowerer<'a> {
     generic_bounds: BTreeMap<String, Vec<String>>,
     leaked: BTreeSet<(String, u32, u32)>,
     regions: Vec<CoreRegion>,
+    /// Where each value was produced: `(region position, instruction index)`.
+    /// Filled by the emitter, so typing a value or asking what produced it is one
+    /// lookup instead of a scan over the whole function (D-72). Regions are only
+    /// ever appended, so a position stays valid while lowering runs.
+    value_site: HashMap<ValueId, (usize, usize)>,
     /// Structured parent region for each CFG region.  This is lowering
     /// metadata, not an additional runtime edge; it lets fold proof updates
     /// distinguish a dominating assignment from a sibling-branch assignment.
@@ -3907,12 +3911,9 @@ pub struct Lowerer<'a> {
     /// Linear hypotheses in force (loop guards, branch refinements, ranges).
     hyps: Hypotheses,
     /// The summaries recorded so far in this function, in dependency order. An
-    /// obligation carries a prefix of it.
-    summary_table: Vec<std::rc::Rc<Summary>>,
-    /// The last snapshot of `summary_table` published for goals, with its length.
-    /// Snapshots are taken at powers of two, so the total copying stays linear in
-    /// the number of summaries even though every goal shares a pool (D-72).
-    summary_pool_cache: std::cell::RefCell<Option<(usize, SummaryPool)>>,
+    /// obligation carries a prefix of it and shares the table itself, so the n-th
+    /// obligation neither copies the table nor walks it (D-72).
+    summary_table: SummaryPool,
     /// Telescoped definitions in force. Cleared whenever `hyps` is restored or
     /// captured, because a summary may only restate facts the current path has.
     spine: HashMap<String, SpineEntry>,
@@ -4034,6 +4035,7 @@ impl<'a> Lowerer<'a> {
             generic_bounds: BTreeMap::new(),
             leaked: BTreeSet::new(),
             regions: Vec::new(),
+            value_site: HashMap::new(),
             region_parents: BTreeMap::new(),
             region_contexts: BTreeMap::new(),
             cur: 0,
@@ -4043,8 +4045,7 @@ impl<'a> Lowerer<'a> {
             rets: Vec::new(),
             env: vec![BTreeMap::new()],
             hyps: Hypotheses::default(),
-            summary_table: Vec::new(),
-            summary_pool_cache: std::cell::RefCell::new(None),
+            summary_table: std::rc::Rc::new(lattice_core::term::SummaryPool::new()),
             spine: HashMap::new(),
             scope_snapshots: Vec::new(),
             ranges: BTreeMap::new(),
@@ -4244,6 +4245,7 @@ impl<'a> Lowerer<'a> {
     ) -> ValueId {
         let v = self.fresh_value();
         let idx = self.index_of(region);
+        let slot = self.regions[idx].instrs.len();
         self.regions[idx].instrs.push(CoreInstr {
             result: Some(v),
             op,
@@ -4254,6 +4256,9 @@ impl<'a> Lowerer<'a> {
             result_ty: None,
             signature: None,
         });
+        // Where the value was produced, so typing it later does not scan the
+        // whole function (D-72: `materialise` runs for every operand).
+        self.value_site.insert(v, (idx, slot));
         v
     }
 
@@ -4354,14 +4359,24 @@ impl<'a> Lowerer<'a> {
 
     fn set_result_ty(&mut self, value: ValueId, ty: Type) {
         self.value_ty.insert(value, ty.clone());
-        for region in &mut self.regions {
-            for ins in &mut region.instrs {
-                if ins.result == Some(value) {
-                    ins.result_ty = Some(ty);
-                    return;
-                }
+        // Every operand of every instruction passes through here, so finding the
+        // producing instruction by scanning all of them made typing quadratic in
+        // the size of the function. The emitter records where each value was
+        // produced, which is one lookup instead (D-72).
+        let Some((region, slot)) = self.value_site.get(&value).copied() else {
+            return;
+        };
+        if let Some(instruction) = self.regions[region].instrs.get_mut(slot) {
+            if instruction.result == Some(value) {
+                instruction.result_ty = Some(ty);
             }
         }
+    }
+
+    /// The instruction that produced `value`, by the emitter's index.
+    fn instruction_of(&self, value: ValueId) -> Option<&CoreInstr> {
+        let (region, slot) = *self.value_site.get(&value)?;
+        self.regions[region].instrs.get(slot)
     }
 
     /// Fill metadata for operations whose result type is already determined by
@@ -5065,10 +5080,25 @@ impl<'a> Lowerer<'a> {
             }
             if let Some(entry) = self.spine.get(variable) {
                 // A summarised variable stands for its summary: the root joins the
-                // walk, the intermediate variables of the chain do not.
+                // walk, the intermediate variables of the chain do not. What the
+                // summary replaces is the *definition*, not every fact about the
+                // name: a bound or range stated about the variable itself is still
+                // a fact of this point of the program, and dropping it loses
+                // whatever the definition-chain would have said about it (that is
+                // how `mid(lo, hi)` bounds disappeared behind a summary).
                 summaries.insert(variable.to_string());
                 if entry.root.as_str() != variable {
                     queue.push(entry.root.as_str());
+                }
+                for position in self.hyps.positions(variable) {
+                    let position = *position;
+                    if !keep.insert(position) {
+                        continue;
+                    }
+                    if entry.holds_definition(&self.hyps[position]) {
+                        continue;
+                    }
+                    kept.push(position);
                 }
                 continue;
             }
@@ -5627,18 +5657,25 @@ impl<'a> Lowerer<'a> {
             self.spine.remove(&var);
             return;
         }
-        // `x = y` between two ghost names is an alias, not a translation: the
-        // summary would be the definition itself. Compressing it buys nothing and
-        // hides whatever the aliased variable stands for, so aliases keep their
-        // facts and stay walkable.
-        if definition.constant == 0 && definition.coeffs.len() == 2 && coefficient == 1 {
-            self.spine.remove(&var);
-            return;
-        }
+        // `x = y` is an alias: the composed summary states `x = root` and the
+        // root joins the walk, so the alias is not *hidden*, it is one step of the
+        // same chain. Keeping aliases uncompressed instead made every alias chain
+        // — and a chain of `a * 1` is a chain of aliases — carry its whole length
+        // in each obligation's neighbourhood, which is the cost D-72 removes.
         let previous = self.spine.remove(&var);
         // Compose with the *source's* summary, not with this variable's previous
         // one: the chain is `x = k*y + c` over `y = k'*root + c'`.
         let parent = self.spine.get(&source);
+        // An alias whose source is not summarised stays walkable. Summarising it
+        // would state `x = y` *instead of* the definition, and every later fact
+        // about `x` — a bound, a range, another alias — would then hang off a name
+        // whose own facts are no longer attached. That is how `mid(lo, hi)`'s
+        // bounds disappeared; a chain of `a = b` on top of a summarised base is
+        // still compressed, which is the case that matters for a product chain.
+        if parent.is_none() && coefficient == 1 && constant == 0 {
+            self.spine.remove(&var);
+            return;
+        }
         let (root, scale, offset, inherited) = match parent {
             Some(parent) => {
                 let Some(scale) = parent.scale.checked_mul(coefficient) else {
@@ -5717,26 +5754,16 @@ impl<'a> Lowerer<'a> {
         self.spine.insert(var, entry);
     }
 
-    /// A shared pool of the function's summary table, of which `len` entries are
-    /// visible to the obligation being stated.
+    /// The function's summary table, of which `len` entries are visible to the
+    /// obligation being stated.
     ///
-    /// The table only grows, so a snapshot is never stale — only too short. The
-    /// snapshot is published at the next power of two, which bounds the total
-    /// copying and keeps stating a goal a pointer copy (D-72).
-    fn summary_pool(&self, len: usize) -> SummaryPool {
-        let total = self.summary_table.len();
-        let want = len.next_power_of_two().max(1).min(total);
-        {
-            let cache = self.summary_pool_cache.borrow();
-            if let Some((have, pool)) = cache.as_ref() {
-                if *have >= want {
-                    return std::rc::Rc::clone(pool);
-                }
-            }
-        }
-        let pool = std::rc::Rc::new(self.summary_table[..want].to_vec());
-        *self.summary_pool_cache.borrow_mut() = Some((want, std::rc::Rc::clone(&pool)));
-        pool
+    /// The table is shared, not copied: publishing an immutable snapshot instead
+    /// copied the whole prefix into almost every obligation, because the table
+    /// grows by a couple of entries per statement and so is rarely at a power of
+    /// two — the last quadratic term of the attachment (D-72). `len` travels on
+    /// the goal as `summary_len`, which is what bounds what it may cite.
+    fn summary_pool(&self, _len: usize) -> SummaryPool {
+        std::rc::Rc::clone(&self.summary_table)
     }
 
     fn normalize_contract_expr_versioned(&self, e: &Expr) -> Option<Expr> {
@@ -8652,10 +8679,10 @@ impl<'a> Lowerer<'a> {
     /// has a well-defined source value even when the aggregate itself has no
     /// linear arithmetic representation.
     fn is_enum_projection(&self, value: ValueId) -> bool {
-        self.regions
-            .iter()
-            .flat_map(|region| region.instrs.iter())
-            .any(|ins| ins.result == Some(value) && matches!(ins.op, Op::Project { .. }))
+        // By producer, not by scanning the function: this runs for every binding,
+        // and a scan per binding was quadratic in the function's size (D-72).
+        self.instruction_of(value)
+            .is_some_and(|ins| matches!(ins.op, Op::Project { .. }))
     }
 
     /// Materialise an operand in a named region instead of the current one.
@@ -10909,11 +10936,7 @@ impl<'a> Lowerer<'a> {
             if !visiting.insert(value) {
                 return None;
             }
-            let ins = lowerer
-                .regions
-                .iter()
-                .flat_map(|region| region.instrs.iter())
-                .find(|ins| ins.result == Some(value))?;
+            let ins = lowerer.instruction_of(value)?;
             let result = match &ins.op {
                 Op::Ghost { .. } => match ins.lits.first() {
                     Some(LitVal::Float(value)) => Some(*value),
