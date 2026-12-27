@@ -92,9 +92,9 @@ jobs:
           i=0
           for f in "$RUNNER_TEMP"/chunk.*; do
             if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
-              # Newlines become @@NL@@: GitHub keeps only the first paragraph of
-              # a multi-line annotation, and about 4 KB of a single one.
-              msg=$(awk '{ printf "%s@@NL@@", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
+              # Newlines become ~~ (one char, so a chunk stays under the 4 KB only the first paragraph of
+              # message limit of an annotation; `~~` never occurs in Rust source).
+              msg=$(awk '{ printf "%s~~", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
               echo "::error::FMTDIFF|$i|$n|$files|${msg}"
             fi
             i=$((i + 1))
@@ -117,9 +117,9 @@ jobs:
           i=0
           for f in "$RUNNER_TEMP"/chunk.*; do
             if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
-              # Newlines become @@NL@@: GitHub keeps only the first paragraph of
-              # a multi-line annotation, and about 4 KB of a single one.
-              msg=$(awk '{ printf "%s@@NL@@", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
+              # Newlines become ~~ (one char, so a chunk stays under the 4 KB only the first paragraph of
+              # message limit of an annotation; `~~` never occurs in Rust source).
+              msg=$(awk '{ printf "%s~~", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
               echo "::error::FMTDIFF|$i|$n|$files|${msg}"
             fi
             i=$((i + 1))
@@ -142,9 +142,9 @@ jobs:
           i=0
           for f in "$RUNNER_TEMP"/chunk.*; do
             if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
-              # Newlines become @@NL@@: GitHub keeps only the first paragraph of
-              # a multi-line annotation, and about 4 KB of a single one.
-              msg=$(awk '{ printf "%s@@NL@@", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
+              # Newlines become ~~ (one char, so a chunk stays under the 4 KB only the first paragraph of
+              # message limit of an annotation; `~~` never occurs in Rust source).
+              msg=$(awk '{ printf "%s~~", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
               echo "::error::FMTDIFF|$i|$n|$files|${msg}"
             fi
             i=$((i + 1))
