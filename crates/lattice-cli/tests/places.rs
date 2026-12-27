@@ -86,7 +86,6 @@ fn run_native(name: &str, src: &str) -> (String, i64) {
     )
 }
 
-
 /// A view is the pointer it views, so it can be handed to a callee — and the
 /// callee's `requires` on the view's length is provable, because a cut with
 /// constant bounds has a length both executors agree on (D-82).
@@ -144,7 +143,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
     vm_and_native("slice_view_binding", src, "4\n");
 }
 
-
 /// A view whose upper bound is a parameter has that bound as its length, so the
 /// callee's `requires` is provable exactly when the caller's own contract says
 /// the range fits — and refused when it does not (D-82).
@@ -187,7 +185,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
         "{text}"
     );
 }
-
 
 /// A view's runtime length is the range it was built from, not the allocation
 /// behind it: `&xs[0..2].len()` is 2 even though the array holds four bytes.
@@ -269,7 +266,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
         "{text}"
     );
 }
-
 
 /// A view starts where its range starts. Dropping the start made every read
 /// through `&xs[1..3]` land on `xs[0]` — in both executors at once, which is why
