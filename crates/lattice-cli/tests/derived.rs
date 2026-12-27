@@ -164,3 +164,63 @@ fn a_state_machine_body_is_not_derivable() {
     assert!(text.contains("cannot be derived"), "{text}");
     assert!(!text.contains("expected `{`"), "{text}");
 }
+
+/// A const parameter is a type-level quantity: the contract may say `ret == n`,
+/// a body has no binding for `n`. The refusal names the reason instead of
+/// reporting an unknown name, because "write `ensures ret == n`" is exactly what
+/// a reader would try first for a `len`-shaped function.
+#[test]
+fn a_const_parameter_is_not_a_body_name() {
+    let path = scratch(
+        "constparam",
+        "pub fn len_is_n[const n: Nat](a: &Arr[u64, n]) -> ret: u64\n  requires n >= 1\n  ensures ret == n\n  eff() cost(time <= 2, work <= 2, mem = 0)\nderived;\n",
+    );
+    let output = lat(&["check", path.to_str().unwrap()]);
+    assert_ne!(output.status.code(), Some(0));
+    let text = stdout(&output);
+    assert!(text.contains("DERIVED_BODY"), "{text}");
+    assert!(text.contains("const parameter"), "{text}");
+}
+
+/// A term may branch: `if` is an expression, and the obligation is proved on
+/// each branch rather than assumed.
+#[test]
+fn a_derived_body_may_branch_on_a_parameter() {
+    let path = scratch(
+        "branch",
+        "pub fn pick(x: u64, y: u64, z: u64) -> ret: u64\n  requires x <= 1000u64\n  requires y <= 1000u64\n  requires z <= 1000u64\n  ensures ret == if x == 0u64 { y } else { z }\n  eff() cost(time <= 3, work <= 3, mem = 0)\nderived;\n",
+    );
+    let output = lat(&["check", path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+}
+
+/// The same term with a contradicting clause is a rejection, so the branch is
+/// checked and not merely believed.
+#[test]
+fn a_branching_term_is_still_proved() {
+    let path = scratch(
+        "branch-bad",
+        "pub fn pick(x: u64, y: u64, z: u64) -> ret: u64\n  requires x <= 1000u64\n  requires y <= 1000u64\n  requires z <= 1000u64\n  ensures ret == if x == 0u64 { y } else { z }\n  ensures ret <= y\n  eff() cost(time <= 3, work <= 3, mem = 0)\nderived;\n",
+    );
+    let output = lat(&["check", path.to_str().unwrap()]);
+    assert_ne!(output.status.code(), Some(0));
+    assert!(stdout(&output).contains("E2002"), "{}", stdout(&output));
+}
+
+/// A derived body may be generic, and a generic derived function runs: the body
+/// is checked once at the declaration and instantiated like any other.
+#[test]
+fn a_derived_generic_identity_runs() {
+    let path = scratch(
+        "generic",
+        "pub fn id[T](x: T) -> ret: T\n  ensures ret == x\n  eff() cost(time <= 0, work <= 0, mem = 0)\nderived;\n\npub fn main() -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  id(41u64) + id(1u64)\n}\n",
+    );
+    let output = lat(&["check", path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    let run = lat(&["run", path.to_str().unwrap()]);
+    let text = std::str::from_utf8(&run.stdout)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    assert_eq!(text, "42", "{}", stdout(&run));
+}

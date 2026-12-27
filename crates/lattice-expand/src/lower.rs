@@ -3324,6 +3324,68 @@ fn specification_only(term: &Expr) -> Option<&'static str> {
     }
 }
 
+/// The const parameter this term names, if it names one.
+///
+/// A const parameter is a type-level quantity: a contract may state `ret == n`,
+/// but a *body* has no binding for `n` — the value exists only in the
+/// instantiated type. Naming it is the same kind of mistake as naming the
+/// pre-state, so it is reported as one instead of surfacing as `unknown name`.
+///
+/// The walk covers the shapes a defining term realistically takes. It is a
+/// diagnostic aid, not a check: anything missed falls back to the ordinary
+/// unknown-name rule when the synthesised body is lowered, and nothing is
+/// accepted because of it.
+fn const_parameter(term: &Expr, consts: &BTreeSet<String>) -> Option<String> {
+    let path_name = |path: &Path, args: &[TypeArg]| -> Option<String> {
+        if !args.is_empty() || path.segments.len() != 1 {
+            return None;
+        }
+        let name = &path.segments[0].name;
+        consts.contains(name).then(|| name.clone())
+    };
+    match &term.kind {
+        ExprKind::Path { path, args } => path_name(path, args),
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => block
+            .tail
+            .as_deref()
+            .and_then(|tail| const_parameter(tail, consts)),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => const_parameter(expr, consts),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            const_parameter(lhs, consts).or_else(|| const_parameter(rhs, consts))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => const_parameter(cond, consts)
+            .or_else(|| {
+                then_block
+                    .tail
+                    .as_deref()
+                    .and_then(|tail| const_parameter(tail, consts))
+            })
+            .or_else(|| {
+                else_block
+                    .as_deref()
+                    .and_then(|other| const_parameter(other, consts))
+            }),
+        ExprKind::Tuple(items) => items.iter().find_map(|e| const_parameter(e, consts)),
+        ExprKind::Call { callee, args } => const_parameter(callee, consts)
+            .or_else(|| args.iter().find_map(|a| const_parameter(a, consts))),
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => const_parameter(recv, consts)
+            .or_else(|| call_args.iter().find_map(|a| const_parameter(a, consts))),
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            const_parameter(recv, consts)
+        }
+        ExprKind::Index { recv, index, .. } => {
+            const_parameter(recv, consts).or_else(|| const_parameter(index, consts))
+        }
+        _ => None,
+    }
+}
+
 /// `expr` is a bare variable: `x`.
 fn is_plain_variable(expr: &LinExpr) -> bool {
     expr.coeffs.len() == 1 && expr.constant == 0 && expr.coeffs.values().next() == Some(&1)
@@ -7349,6 +7411,29 @@ impl<'a> Lowerer<'a> {
             );
             return None;
         };
+        let consts: BTreeSet<String> = decl
+            .generics
+            .params
+            .iter()
+            .filter_map(|param| match param {
+                GenericParam::Const(id, _) => Some(id.name.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(name) = const_parameter(&term, &consts) {
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Contract,
+                    term.span,
+                    format!(
+                        "`{}` is derived, but the expression that defines its result names the const parameter `{name}`, which is a type-level quantity: a body has no binding for it. State the result in terms the body can compute, or write the body",
+                        decl.name.name
+                    ),
+                )
+                .with_subcode("DERIVED_BODY"),
+            );
+            return None;
+        }
         let span = term.span;
         Some(Block {
             stmts: Vec::new(),
