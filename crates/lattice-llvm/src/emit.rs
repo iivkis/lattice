@@ -304,6 +304,9 @@ fn ir_ty(t: &LirTy) -> String {
         LirTy::Float { bits: 32 } => "float".into(),
         LirTy::Float { .. } => "double".into(),
         // Opaque pointers: an aggregate lives in memory and is reached by `ptr`.
+        // A slice is two words: the address and the live element count. It is a
+        // first-class value, not a pointer plus a convention (D-01.4).
+        LirTy::Slice { .. } => "{ ptr, i64 }".into(),
         LirTy::Ptr { .. } | LirTy::Arr { .. } | LirTy::Struct { .. } | LirTy::Fn { .. } => {
             "ptr".into()
         }
@@ -332,6 +335,7 @@ fn llvm_c_ty(ty: &LirTy) -> String {
         LirTy::Float { bits: 32 } => "float".into(),
         LirTy::Float { .. } => "double".into(),
         LirTy::Ptr { .. } | LirTy::Fn { .. } => "ptr".into(),
+        LirTy::Slice { .. } => "{ ptr, i64 }".into(),
         LirTy::Arr { elem, len } => format!("[{} x {}]", len, llvm_c_ty(elem)),
         LirTy::Struct { name, .. } => llvm_struct_name(name),
     }
@@ -1330,6 +1334,21 @@ fn emit_io_write(e: &mut Emitter, args: &[(u32, LirTy)], dst: Option<u32>) {
     }
 }
 
+/// The address an operand denotes. A slice is a `{ ptr, i64 }` value whose
+/// first field is the address, so every consumer of the address extracts it —
+/// the length rides in the value instead of beside it (DEVIATIONS D-01.4).
+fn operand_ptr(e: &mut Emitter, value: u32, tag: u32) -> String {
+    if matches!(e.types.get(&value), Some(LirTy::Slice { .. })) {
+        let _ = writeln!(
+            e.out,
+            "  %slice_ptr{tag} = extractvalue {{ ptr, i64 }} %v{value}, 0"
+        );
+        format!("%slice_ptr{tag}")
+    } else {
+        format!("%v{value}")
+    }
+}
+
 fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
     // A void instruction still needs distinct temporary names. In particular,
     // `par_map` emits one store per element and all of those stores have no LIR
@@ -1936,10 +1955,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, ty.clone());
             }
             let size = ty.size().unwrap_or(1).max(1);
+            let base = operand_ptr(e, *ptr, tag);
             let _ = writeln!(e.out, "  %off{d} = mul i64 %v{index}, {size}", d = tag);
             let _ = writeln!(
                 e.out,
-                "  %addr{d} = getelementptr inbounds i8, ptr %v{ptr}, i64 %off{d}",
+                "  %addr{d} = getelementptr inbounds i8, ptr {base}, i64 %off{d}",
                 d = tag
             );
             let _ = writeln!(
@@ -1956,10 +1976,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             ty,
         } => {
             let size = ty.size().unwrap_or(1).max(1);
+            let base = operand_ptr(e, *ptr, tag);
             let _ = writeln!(e.out, "  %soff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,
-                "  %saddr{tag} = getelementptr inbounds i8, ptr %v{ptr}, i64 %soff{tag}"
+                "  %saddr{tag} = getelementptr inbounds i8, ptr {base}, i64 %soff{tag}"
             );
             let _ = writeln!(
                 e.out,
@@ -1972,8 +1993,17 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             if let Some(dst) = dst {
                 e.types.insert(dst, LirTy::u64());
             }
-            let f = e.need_intrinsic("lat_alloc_len", "i64", &["ptr"]);
-            let _ = writeln!(e.out, "  {v} = call i64 @{f}(ptr %v{v0})");
+            if matches!(e.types.get(v0), Some(LirTy::Slice { .. })) {
+                // The slice carries its own live count; the allocation behind it
+                // may be longer (D-01.4).
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = extractvalue {{ ptr, i64 }} %v{v0}, 1"
+                );
+            } else {
+                let f = e.need_intrinsic("lat_alloc_len", "i64", &["ptr"]);
+                let _ = writeln!(e.out, "  {v} = call i64 @{f}(ptr %v{v0})");
+            }
         }
         LirInstr::Construct {
             ty,
@@ -2009,6 +2039,52 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 );
             }
         }
+        LirInstr::MakeSlice {
+            base,
+            begin,
+            end,
+            elem,
+        }
+        | LirInstr::SliceAt {
+            base,
+            begin,
+            length: end,
+            elem,
+        } => {
+            // A slice value is `{ ptr, i64 }`: the address of the first live
+            // element and the count. `MakeSlice` counts `end - begin`;
+            // `SliceAt` is handed the count directly.
+            let v = d("slice");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Slice {
+                        elem: Box::new(elem.clone()),
+                        mutable: true,
+                    },
+                );
+            }
+            let size = elem.size().unwrap_or(1).max(1);
+            let from = operand_ptr(e, *base, tag);
+            let _ = writeln!(e.out, "  %sbeg{tag} = mul i64 %v{begin}, {size}");
+            let _ = writeln!(
+                e.out,
+                "  %saddr{tag} = getelementptr inbounds i8, ptr {from}, i64 %sbeg{tag}"
+            );
+            let _ = writeln!(e.out, "  %slen{tag} = sub i64 %v{end}, %v{begin} ; count");
+            let count = match ins {
+                LirInstr::MakeSlice { .. } => format!("%slen{tag}"),
+                _ => format!("%v{end}"),
+            };
+            let _ = writeln!(
+                e.out,
+                "  %spair{tag} = insertvalue {{ ptr, i64 }} undef, ptr %saddr{tag}, 0"
+            );
+            let _ = writeln!(
+                e.out,
+                "  {v} = insertvalue {{ ptr, i64 }} %spair{tag}, i64 {count}, 1"
+            );
+        }
         LirInstr::Offset { base, index, ty } => {
             let v = d("offset");
             if let Some(dst) = dst {
@@ -2022,9 +2098,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             // A typed `gep` scales the index by the element size exactly as the
             // VM's `Offset` does.
+            let from = operand_ptr(e, *base, tag);
             let _ = writeln!(
                 e.out,
-                "  {v} = getelementptr inbounds {}, ptr %v{base}, i64 %v{index}",
+                "  {v} = getelementptr inbounds {}, ptr {from}, i64 %v{index}",
                 ir_ty(ty)
             );
         }
@@ -2098,10 +2175,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, result.clone());
             }
             let size = ty.size().unwrap_or(1).max(1);
+            let from = operand_ptr(e, *ptr, tag);
             let _ = writeln!(e.out, "  %usoff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,
-                "  %uaddr{tag} = getelementptr inbounds i8, ptr %v{ptr}, i64 %usoff{tag}"
+                "  %uaddr{tag} = getelementptr inbounds i8, ptr {from}, i64 %usoff{tag}"
             );
             let _ = writeln!(
                 e.out,
@@ -2109,7 +2187,18 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 ir_ty(ty),
                 ty.align().unwrap_or(1).max(1)
             );
-            if ir_ty(result) == "ptr" {
+            if matches!(e.types.get(ptr), Some(LirTy::Slice { .. })) {
+                // Writing through a view leaves the view itself unchanged, count
+                // and address alike (D-01.4).
+                let _ = writeln!(
+                    e.out,
+                    "  %uaddr0{tag} = extractvalue {{ ptr, i64 }} %v{ptr}, 0"
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = insertvalue {{ ptr, i64 }} %v{ptr}, ptr %uaddr0{tag}, 0"
+                );
+            } else if ir_ty(result) == "ptr" {
                 let _ = writeln!(
                     e.out,
                     "  {v} = getelementptr inbounds i8, ptr %v{ptr}, i64 0"

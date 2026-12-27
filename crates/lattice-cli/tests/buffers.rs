@@ -14,9 +14,11 @@
 //!
 //! Appending is one guarded store: `try_push` writes the byte at `#len` and the
 //! new length into the header, or returns `Err((value, capacity))` without
-//! touching either. The remaining surface of the family (`as_str`, `as_bytes`,
-//! `as_mut_bytes`, `try_from_str`, `DynVec`) is not implemented; DEVIATIONS
-//! D-01.4 states each remainder and what it is waiting for.
+//! touching either. A view is a value with an address *and* a live count, so
+//! `as_bytes`/`as_mut_bytes`/`as_slice` answer `.len()` themselves and an index
+//! into a view is an index into the data. What is still missing — `as_str`
+//! (waiting for a length-carrying `&str`, D-01.5) and `DynVec::get`/`get_mut`
+//! (waiting for `*x`, D-79) — is stated with its reason in DEVIATIONS D-01.4.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};

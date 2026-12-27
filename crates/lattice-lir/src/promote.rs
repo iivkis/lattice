@@ -116,6 +116,9 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                     mark(*value);
                 }
                 LirInstr::Copy(value) | LirInstr::Free(value) => mark(*value),
+                // A slice value holds the address of its first element, so the
+                // base keeps its identity for as long as the slice can be used.
+                LirInstr::MakeSlice { base, .. } | LirInstr::SliceAt { base, .. } => mark(*base),
                 // A view's address is derived from the base, so the base must
                 // keep its identity (no stack promotion of the viewed object).
                 LirInstr::Offset { base, index, .. } => {

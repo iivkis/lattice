@@ -4179,12 +4179,6 @@ pub struct Lowerer<'a> {
     shadow_names: BTreeMap<(String, u32), String>,
     /// Contract definitions immediately before each lexical shadowing site.
     shadow_contract_defs: BTreeMap<(String, u32), BTreeMap<String, Expr>>,
-    /// The `(lo, hi)` bounds a slice view was built from, keyed by its SSA
-    /// value. A view has no runtime length of its own — `.len()` on it used to
-    /// read the whole allocation (D-01.4) — so the length is answered from the
-    /// bounds the view was created with. `ValueId`s are SSA, so no versioning
-    /// is needed: a value that is absent here was not created from a range.
-    slice_bounds: BTreeMap<ValueId, (ValueId, ValueId)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -4257,7 +4251,6 @@ impl<'a> Lowerer<'a> {
             proof_context: 0,
             shadow_names: BTreeMap::new(),
             shadow_contract_defs: BTreeMap::new(),
-            slice_bounds: BTreeMap::new(),
         }
     }
 
@@ -13466,9 +13459,12 @@ impl<'a> Lowerer<'a> {
                 // element sits `data_offset` bytes into the block, and the live
                 // length indexes the elements from there.
                 let start = self.const_operand(i128::from(data_offset), path_type("u64", span));
+                // The data area as a view of the live bytes: `SliceAt` carries
+                // both the address and the stored length, so a value declared
+                // `&[u8]` really is a slice (D-01.4).
                 let data = self.emit_typed(
-                    Op::Offset { ty: "u8".into() },
-                    vec![base, start],
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![base, start, length],
                     Vec::new(),
                     slice_view_ty(path_type("u8", span), span),
                 );
@@ -13616,18 +13612,17 @@ impl<'a> Lowerer<'a> {
                     Vec::new(),
                     u64_ty(),
                 );
-                let zero = self.const_operand(0, u64_ty());
                 let first = buffer_data_offset(1);
                 let first = self.const_operand(i128::from(first), u64_ty());
-                // An address is a `&u8`: the declared type of the value has to
-                // say pointer, or erasure gives it the pointee's LIR type.
+                // The view is one value: the byte at `first` and the stored
+                // length. `SliceAt` puts both in it, so nothing has to remember
+                // the length on the side.
                 let data = self.emit_typed(
-                    Op::Offset { ty: "u8".into() },
-                    vec![ops[0], first],
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![ops[0], first, length],
                     Vec::new(),
                     slice_view_ty(path_type("u8", span), span),
                 );
-                self.slice_bounds.insert(data, (zero, length));
                 let slice_ty = Type::new(
                     TypeKind::Borrow {
                         lifetime: None,
@@ -13684,18 +13679,16 @@ impl<'a> Lowerer<'a> {
                     Vec::new(),
                     u64_ty(),
                 );
-                let zero = self.const_operand(0, u64_ty());
                 let first = buffer_data_offset(stride) / stride;
                 let first = self.const_operand(i128::from(first), u64_ty());
                 let data = self.emit_typed(
-                    Op::Offset {
+                    Op::SliceAt {
                         ty: type_key(&element),
                     },
-                    vec![ops[0], first],
+                    vec![ops[0], first, length],
                     Vec::new(),
                     slice_view_ty(element.clone(), span),
                 );
-                self.slice_bounds.insert(data, (zero, length));
                 let slice_ty = Type::new(
                     TypeKind::Borrow {
                         lifetime: None,
@@ -16832,36 +16825,10 @@ impl<'a> Lowerer<'a> {
                         ty: path_type("u64", span),
                         label,
                     })
-                } else if let Some((lo, hi)) = self.slice_bounds.get(&base).copied() {
-                    // `&xs[lo..hi].len()` is `hi - lo`. `Op::Len` would read the
-                    // allocation, which is the array behind the view, not the
-                    // view (D-01.4).
-                    let v = self.emit(
-                        Op::Arith {
-                            kind: ArithKind::Sub,
-                            ty: PrimTy::U64,
-                            mode: ArithMode::Wrap,
-                        },
-                        vec![hi, lo],
-                        vec![],
-                    );
-                    Ok(Typed {
-                        op: Operand::Value(v),
-                        ty: path_type("u64", span),
-                        label,
-                    })
-                } else if head_name(&r.ty) == "[T]" {
-                    Err(Diagnostic::new(
-                        ErrorCode::Type,
-                        span,
-                        "the length of a view is not carried at runtime: this view did \
-                         not come from a range in this function, so its length cannot be \
-                         read (DEVIATIONS D-01.4 — the view with a length is not in the \
-                         ABI yet). Pass the length as a parameter and state it in the \
-                         contract",
-                    )
-                    .with_subcode("SLICE_LENGTH"))
                 } else {
+                    // A view carries its own live count, so `Op::Len` reads the
+                    // view's value — no side table and no refusal for a view
+                    // that came from elsewhere (D-01.4).
                     let v = self.emit(Op::Len, vec![base], vec![]);
                     Ok(Typed {
                         op: Operand::Value(v),
@@ -17181,7 +17148,6 @@ impl<'a> Lowerer<'a> {
                 vec![],
                 slice_ty.clone(),
             );
-            self.slice_bounds.insert(view, (idx_op, hi));
             let lo = lin_of_expr(recv, index);
             if let Some(lo) = lo {
                 let g = self.make_goal(

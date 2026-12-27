@@ -210,24 +210,40 @@ fn a_view_length_is_the_range_it_was_built_from() {
 /// A view whose range is not in the function that reads its length has no
 /// length to read: the ABI carries a pointer, not a pointer and a length. That
 /// is refused rather than answered with the allocation's size.
+/// A view is a value with an address *and* a live count, so a callee can ask
+/// it how long it is. A bare address could not answer: it would read the
+/// allocation behind the view, which is longer than the view (D-01.4).
 #[test]
-fn the_length_of_a_view_from_elsewhere_is_refused() {
+fn a_view_carries_its_length_across_a_call() {
     let src = r#"fn take(xs: &[u8]) -> u64 { xs.len() }
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 64)
 {
   let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
-  println!("{}", take(&xs[0u64..2u64]));
+  println!("{} {}", take(&xs[0u64..2u64]), take(&xs[1u64..4u64]));
   0
 }
 "#;
-    let (code, text) = check("slice_view_len_bad", src);
-    assert_ne!(code, 0, "an unreadable view length must be refused: {text}");
-    assert!(
-        text.contains("E2001") && text.contains("SLICE_LENGTH"),
-        "{text}"
-    );
+    vm_and_native("slice_view_len_call", src, "2 3\n");
+}
+
+/// A view of a view is the same rule applied twice: the inner view is the base,
+/// so the outer one starts where *it* starts and counts its own elements. A
+/// representation that kept a length beside the address could not say this.
+#[test]
+fn a_view_of_a_view_keeps_its_own_count() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 64)
+{
+  let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  let v = &xs[1u64..4u64];
+  let w = &v[1u64..3u64];
+  println!("{} {} {}", v.len(), w.len(), w[0u64]);
+  0
+}
+"#;
+    vm_and_native("slice_view_of_view", src, "3 2 3\n");
 }
 
 /// A view's length is `hi - lo` **because** the range has to be valid, so an

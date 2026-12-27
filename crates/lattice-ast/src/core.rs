@@ -472,6 +472,20 @@ pub enum Op {
     Offset {
         ty: String,
     },
+    /// A slice over `[begin, end)` of operand 0: `base + begin * size_of(ty)`
+    /// and `end - begin` live elements, as one value. The length travels in the
+    /// value, so `.len()` on a view needs neither a side table nor the viewed
+    /// allocation (DEVIATIONS D-01.4).
+    Slice {
+        ty: String,
+    },
+    /// A slice of operands `[base, begin, length]` where the count is already a
+    /// value: `base + begin * size_of(ty)`, `length` elements. A buffer's inline
+    /// bytes and a `DynVec`'s elements are addressed this way, their length
+    /// being the stored header (DEVIATIONS D-01.4).
+    SliceAt {
+        ty: String,
+    },
     /// Static field replacement (§3.4 `p.f = e`): operand 1 becomes field
     /// `index` of operand 0, and the result is the updated aggregate. The
     /// result keeps the operand's type, so the caller rebinds the place's root:
@@ -585,6 +599,8 @@ impl Op {
             Copy { .. } => "copy",
             SliceView => "slice_view",
             Offset { .. } => "offset",
+            Slice { .. } => "slice",
+            SliceAt { .. } => "slice_at",
             CopySlice => "copy_slice",
             ArrLenSet => "arr_len_set",
             CrispArr => "crisp_arr",

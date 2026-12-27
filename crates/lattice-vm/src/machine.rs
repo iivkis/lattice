@@ -590,7 +590,8 @@ impl<'p> Machine<'p> {
     fn free_value(&mut self, value: Value) -> Result<(), Trap> {
         match value {
             Value::Ptr(pointer) => self.arena.free(pointer),
-            Value::Str(_) | Value::Bytes(_) => Ok(()),
+            // A slice borrows; it does not own the block it points into.
+            Value::Str(_) | Value::Bytes(_) | Value::Slice { .. } => Ok(()),
             Value::Agg(values) => {
                 for value in values {
                     self.free_value(value)?;
@@ -715,7 +716,11 @@ impl<'p> Machine<'p> {
                 let p = self.value(env, *base)?;
                 let i = self.value(env, *index)?.as_int().unwrap_or(0);
                 let size = i128::from(ty.size().unwrap_or(1));
-                let Some(Value::Ptr(p)) = Some(p) else {
+                let p = match p {
+                    Value::Ptr(p) | Value::Slice { ptr: p, .. } => Value::Ptr(p),
+                    other => other,
+                };
+                let Value::Ptr(p) = p else {
                     return Err(Trap::Unsupported("offset of a non-pointer".into()));
                 };
                 let moved = i128::from(p).checked_add(i.checked_mul(size).ok_or_else(|| {
@@ -726,13 +731,53 @@ impl<'p> Machine<'p> {
                 })?;
                 Some(Value::Ptr(moved as u32))
             }
+            LirInstr::MakeSlice {
+                base,
+                begin,
+                end,
+                elem,
+            }
+            | LirInstr::SliceAt {
+                base,
+                begin,
+                length: end,
+                elem,
+            } => {
+                // `MakeSlice` counts `end - begin` elements; `SliceAt` is handed
+                // the count directly. Both put the address and the count into one
+                // value.
+                let p = self.value(env, *base)?;
+                let ptr = match p {
+                    Value::Ptr(p) => p,
+                    Value::Slice { ptr, .. } => ptr,
+                    _ => return Err(Trap::Unsupported("slice of a non-pointer".into())),
+                };
+                let begin = self.value(env, *begin)?.as_int().unwrap_or(0);
+                let size = i128::from(elem.size().unwrap_or(1));
+                let moved = i128::from(ptr).checked_add(begin.checked_mul(size).ok_or_else(|| {
+                    Trap::Unsupported("slice address overflow".into())
+                })?);
+                let moved = moved
+                    .filter(|v| (0..=u32::MAX as i128).contains(v))
+                    .ok_or_else(|| Trap::Unsupported("slice address out of the arena".into()))?;
+                let other = self.value(env, *end)?.as_int().unwrap_or(0);
+                let len = match ins {
+                    LirInstr::MakeSlice { .. } => other.saturating_sub(begin),
+                    _ => other,
+                };
+                let len = u64::try_from(len.max(0)).unwrap_or(0);
+                Some(Value::Slice {
+                    ptr: moved as u32,
+                    len,
+                })
+            }
             LirInstr::Load { ptr, index, ty } => {
                 let p = self.value(env, *ptr)?;
                 let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
                 match p {
-                    Value::Ptr(p) => {
+                    Value::Ptr(p) | Value::Slice { ptr: p, .. } => {
                         if handle_slot(ty) {
                             let bytes = self.arena.read(p, off, 4)?;
                             return Ok(Some(get_handle(bytes)?));
@@ -769,8 +814,9 @@ impl<'p> Machine<'p> {
                 let p = self.value(env, *ptr)?;
                 let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
                 let v = self.value(env, *value)?;
-                let Value::Ptr(p) = p else {
-                    return Err(Trap::Unsupported("store through a non-pointer".into()));
+                let p = match p {
+                    Value::Ptr(p) | Value::Slice { ptr: p, .. } => p,
+                    _ => return Err(Trap::Unsupported("store through a non-pointer".into())),
                 };
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
@@ -786,6 +832,7 @@ impl<'p> Machine<'p> {
                 let p = self.value(env, *v)?;
                 match p {
                     Value::Ptr(p) => Some(Value::Int(self.arena.len_at(p)? as i128)),
+                    Value::Slice { len, .. } => Some(Value::Int(len as i128)),
                     Value::Str(s) => Some(Value::Int(s.len() as i128)),
                     Value::Bytes(b) => Some(Value::Int(b.len() as i128)),
                     Value::Agg(values) => Some(Value::Int(values.len() as i128)),
@@ -906,6 +953,18 @@ impl<'p> Machine<'p> {
                         };
                         self.arena.write(p, i.saturating_mul(size), &bytes)?;
                         Some(Value::Ptr(p))
+                    }
+                    // A write through a view returns the view, count included:
+                    // the write moves no address (D-01.4).
+                    Value::Slice { ptr: p, len } => {
+                        let size = ty.size().unwrap_or(1) as usize;
+                        let bytes = if handle_slot(&ty) {
+                            put_handle(&v)?
+                        } else {
+                            write_scalar(&v, &ty, size)?
+                        };
+                        self.arena.write(p, i.saturating_mul(size), &bytes)?;
+                        Some(Value::Slice { ptr: p, len })
                     }
                     Value::Agg(mut values) => {
                         let len = values.len();

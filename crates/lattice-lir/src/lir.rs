@@ -26,6 +26,14 @@ pub enum LirTy {
         to: Box<LirTy>,
         mutable: bool,
     },
+    /// A borrowed slice: the address of the first element **and** how many
+    /// elements are live. The length is part of the value, so `.len()` is a
+    /// field read rather than a proof obligation, an address computation, or a
+    /// guess about the allocation behind it (DEVIATIONS D-01.4).
+    Slice {
+        elem: Box<LirTy>,
+        mutable: bool,
+    },
     /// `Arr[T, n]` — length is part of the type, as in Core.
     Arr {
         elem: Box<LirTy>,
@@ -69,6 +77,8 @@ impl LirTy {
             LirTy::Int { bits, .. } => (*bits as u32) / 8,
             LirTy::Float { bits } => (*bits as u32) / 8,
             LirTy::Ptr { .. } => 8,
+            // A slice value is a pointer and a `u64` length.
+            LirTy::Slice { .. } => 16,
             LirTy::Arr { elem, len } => elem.size()? * *len,
             LirTy::Struct { size, .. } => *size,
             LirTy::Fn { .. } => 8,
@@ -82,6 +92,7 @@ impl LirTy {
             LirTy::Int { bits, .. } => std::cmp::max(1, (*bits as u32) / 8),
             LirTy::Float { bits } => (*bits as u32) / 8,
             LirTy::Ptr { .. } | LirTy::Fn { .. } => 8,
+            LirTy::Slice { .. } => 8,
             LirTy::Arr { elem, .. } => elem.align()?,
             LirTy::Struct { align, .. } => *align,
             LirTy::Erased => return None,
@@ -118,6 +129,8 @@ impl LirTy {
             LirTy::Float { bits: 32 } => "float".into(),
             LirTy::Float { .. } => "double".into(),
             LirTy::Ptr { to, .. } => format!("{}*", to.c_name()),
+            // A slice crosses the C boundary as its two words.
+            LirTy::Slice { .. } => "lat_slice".into(),
             LirTy::Arr { elem, .. } => format!("{}*", elem.c_name()),
             LirTy::Struct { name, .. } => name.clone(),
             LirTy::Fn { .. } => "void*".into(),
@@ -217,6 +230,24 @@ pub enum LirInstr {
         base: LirValue,
         index: LirValue,
         ty: LirTy,
+    },
+    /// A slice over `[begin, end)` of `base`, in elements of `elem`: the address
+    /// is `base + begin * size(elem)` and the live count is `end - begin`. This
+    /// is where a view becomes a value that carries its own length.
+    MakeSlice {
+        base: LirValue,
+        begin: LirValue,
+        end: LirValue,
+        elem: LirTy,
+    },
+    /// A slice with a length that is already a value: `base + begin *
+    /// size(elem)`, `length` elements. A buffer's inline bytes and a `DynVec`'s
+    /// elements are addressed this way (their length is a header field).
+    SliceAt {
+        base: LirValue,
+        begin: LirValue,
+        length: LirValue,
+        elem: LirTy,
     },
     /// `*p[i]` with an explicit element type.
     Load {
@@ -333,7 +364,9 @@ impl LirInstr {
             LirInstr::Load { .. }
             | LirInstr::Store { .. }
             | LirInstr::Update { .. }
-            | LirInstr::Offset { .. } => "mem",
+            | LirInstr::Offset { .. }
+            | LirInstr::MakeSlice { .. }
+            | LirInstr::SliceAt { .. } => "mem",
             LirInstr::Len(_) => "len",
             LirInstr::Construct { .. } | LirInstr::Field { .. } | LirInstr::FieldStore { .. } => {
                 "aggregate"
