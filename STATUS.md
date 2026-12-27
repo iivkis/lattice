@@ -30,7 +30,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **953 passed, 0 failed, 61 harness**; exit 0 |
+| `cargo test --workspace --offline --all-targets` | **961 passed, 0 failed, 62 harness**; exit 0 |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
@@ -50,7 +50,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 
 ```lattice
 pub fn doubled(x: u64) -> ret: u64
-  requires x <= 9223372036854775806
+  requires x <= 1000u64
   ensures ret == x + x
   eff() cost(time <= 1, work <= 1, mem = 0)
 derived;
@@ -388,7 +388,23 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
 Аудит также проверяет LoC-бюджеты, запрет `unsafe`, отсутствие внешних
 зависимостей и relaxation-флагов, константы формата и наличие `corpus/min`.
 
-### Что реализовано
+#### Границы типов: `T::MAX` / `T::MIN` и `MAGIC_BOUND`
+
+`u64::MAX`, `u32::MAX`, `i64::MIN` и остальные fixed-width границы разрешаются
+в значение — в теле литералом, в контракте константой `LinExpr`, поэтому
+`ensures ret <= u8::MAX` доказуемо, а `lat check` не «верит» имени. Литерал
+границы в контракте отвергается (`E4001/MAGIC_BOUND`), причём правило читает
+сравнение, а не цифры: `x <= 18446744073709551615u64` при `x: u64` — это
+`u64::MAX`, а `n <= 2147483647` при `n: u64` (§14.10) — предел предметной
+области, и его не трогают; `n > 0` не превращается в `n > u64::MIN`. В
+определении константы литерал уместен. Правило строже спеки v3.0.6 — записано в
+D-74 вместе с остатком: **пользовательская** константа в контракте пока
+непрозрачна (`CE: M=-1`), значение несёт только примитивная граница.
+Тексты, где раньше стояли литералы (`pipeline.rs`, `cli.rs`, `cli_inventory.rs`,
+`ghost_soundness.rs`, `corpus/min/derived_body.lat`, `scripts/derived_body.lat`),
+переписаны на константы — правило нашло их само.
+
+## Что реализовано
 
 - 14 крейтов workspace без внешних зависимостей; offline-сборка и тесты.
 - Surface/Core/LIR lowering, проверка ownership/IFC/effects/cost, сертификаты

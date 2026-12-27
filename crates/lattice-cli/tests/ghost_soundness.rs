@@ -731,7 +731,7 @@ pub fn f(a: i64) -> i64
     );
     let guarded_negation = negation.replace(
         "pub fn f(a: i64) -> i64\n",
-        "pub fn f(a: i64) -> i64\n  requires a > -9223372036854775808\n",
+        "pub fn f(a: i64) -> i64\n  requires a > i64::MIN\n",
     );
     clean("checked-guarded-negation", &guarded_negation);
 }
@@ -860,7 +860,7 @@ pub fn bad(a: i64) -> ret: i64
     clean("division-true-signed", &signed_true);
 
     let min_true = signed_true
-        .replace("a == -1", "a == -9223372036854775808")
+        .replace("a == -1", "a == i64::MIN")
         .replace("ensures ret == 0", "ensures ret == -4611686018427387904");
     clean("division-true-signed-min", &min_true);
     let min_false = min_true.replace("ensures ret == -4611686018427387904", "ensures ret == 0");
@@ -959,7 +959,7 @@ pub fn f() -> u64
 
     let overflow = r#"
 pub fn g() -> ret: u64
-  ensures ret == 18446744073709551615
+  ensures ret == u64::MAX
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   18446744073709551615

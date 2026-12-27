@@ -674,7 +674,7 @@ pub fn test_cases(a: &Analyzed) -> Vec<TestCase> {
 mod tests {
     use super::*;
 
-    const OK: &str = "pub fn add(a: u64, b: u64) -> u64\n  requires a + b <= 18446744073709551615\n  eff() cost(time <= 4, work <= 4, mem = 0) { a + b }\n";
+    const OK: &str = "pub fn add(a: u64, b: u64) -> u64\n  requires a + b <= u64::MAX\n  eff() cost(time <= 4, work <= 4, mem = 0) { a + b }\n";
 
     #[test]
     fn a_clean_program_has_no_diagnostics_and_one_core_function() {

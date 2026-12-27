@@ -1,0 +1,153 @@
+//! Primitive boundaries are named, not spelled.
+//!
+//! `u64::MAX` exists so a contract can state a bound *as* the type's bound. The
+//! number it replaces is not merely less readable: it says nothing about which
+//! type it belongs to, and it does not move when the type does. So the constant
+//! is both a value the solver knows and the only spelling a contract may use
+//! (`E4001/MAGIC_BOUND`).
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn scratch(name: &str, src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-bounds-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.lat"));
+    std::fs::write(&path, src).unwrap();
+    path
+}
+
+fn stdout(output: &Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text
+}
+
+fn core_view(path: &Path) -> String {
+    stdout(&lat(&["view", "--core", path.to_str().unwrap()]))
+}
+
+fn check(name: &str, src: &str) -> (Option<i32>, String) {
+    let path = scratch(name, src);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    (output.status.code(), stdout(&output))
+}
+
+/// The constant is a value on both sides: `ret <= u8::MAX` is provable only
+/// because the checker knows `u8::MAX` is 255 and that a `u8` is at most that.
+#[test]
+fn a_primitive_bound_carries_its_value() {
+    let (code, text) = check(
+        "u8max",
+        "pub fn f(x: u8) -> ret: u8\n  ensures ret <= u8::MAX\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n",
+    );
+    assert_eq!(code, Some(0), "{text}");
+}
+
+/// In a body the constant is the same value as the number: identical Core.
+#[test]
+fn a_primitive_bound_is_a_value_in_a_body() {
+    let constant = scratch(
+        "body-const",
+        "pub fn f() -> ret: u64\n  ensures ret == 0u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  u64::MAX - u64::MAX\n}\n",
+    );
+    let number = scratch(
+        "body-number",
+        "pub fn f() -> ret: u64\n  ensures ret == 0u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  18446744073709551615u64 - 18446744073709551615u64\n}\n",
+    );
+    assert_eq!(
+        core_view(&constant),
+        core_view(&number),
+        "`u64::MAX` must lower to the same value as the literal it names"
+    );
+}
+
+/// A boundary written as a number in a contract is a rejection that says which
+/// constant to use.
+#[test]
+fn a_boundary_written_as_a_number_is_rejected() {
+    let (code, text) = check(
+        "magic",
+        "pub fn f(x: u64) -> ret: u64\n  requires x <= 18446744073709551615u64\n  ensures ret == x\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+    );
+    assert_ne!(code, Some(0));
+    assert!(text.contains("MAGIC_BOUND"), "{text}");
+    assert!(text.contains("u64::MAX"), "{text}");
+}
+
+/// The rule reads the comparison, not the digits: `4294967295` compared with a
+/// `u64` is not that type's boundary, and `n <= 2147483647` (the §14.10 shape) is
+/// a domain limit of the program — demanding `i32::MAX` there would be worse than
+/// the number.
+#[test]
+fn a_number_that_is_not_this_types_boundary_is_left_alone() {
+    for (name, src) in [
+        (
+            "u32-max-on-u64",
+            "pub fn f(x: u64) -> ret: u64\n  requires x <= 4294967295u64\n  ensures ret == x\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+        ),
+        (
+            "sql-text-limit",
+            "pub fn f(n: u64) -> ret: u64\n  requires n > 0u64 && n <= 2147483647u64\n  ensures ret == n\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+        ),
+        (
+            "not-a-boundary",
+            "pub fn f(x: u8) -> ret: u8\n  requires x <= 100u8\n  ensures ret == x\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+        ),
+    ] {
+        let (code, text) = check(name, src);
+        assert_eq!(code, Some(0), "{name}: {text}");
+    }
+}
+
+/// Zero is the minimum of every unsigned type, so `n > 0` must not turn into
+/// `n > u64::MIN`: a boundary worth naming is one a reader cannot derive from the
+/// type they see.
+#[test]
+fn zero_is_not_reported_as_a_boundary() {
+    let (code, text) = check(
+        "zero",
+        "pub fn f(n: u64) -> ret: u64\n  requires n > 0u64\n  ensures ret == n\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+    );
+    assert_eq!(code, Some(0), "{text}");
+}
+
+/// `i64::MIN` has no literal of its own — it can only be written as a negated
+/// magnitude — so the negative form has to be recognised too.
+#[test]
+fn a_signed_boundary_is_recognised_in_its_negative_form() {
+    let (code, text) = check(
+        "magic-min",
+        "pub fn f(a: i64) -> ret: i64\n  requires a >= -9223372036854775808i64\n  ensures ret == a\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+    );
+    assert_ne!(code, Some(0));
+    assert!(text.contains("MAGIC_BOUND"), "{text}");
+    assert!(text.contains("i64::MIN"), "{text}");
+}
+
+/// A number that is not a boundary is just a number.
+#[test]
+fn an_ordinary_number_is_not_a_boundary() {
+    let (code, text) = check(
+        "ordinary",
+        "pub fn f(x: u64) -> ret: u64\n  requires x <= 1000u64\n  ensures ret == x\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+    );
+    assert_eq!(code, Some(0), "{text}");
+}
+
+/// The number belongs in the constant's definition, not in a contract: defining
+/// a value is exactly where a literal is the right thing to write.
+#[test]
+fn a_constant_definition_may_hold_the_number() {
+    let (code, text) = check(
+        "const-def",
+        "pub const M: u64 = 18446744073709551615u64;\n\npub fn f(x: u64) -> ret: u64\n  requires x <= 1000u64\n  ensures ret == x\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+    );
+    assert_eq!(code, Some(0), "{text}");
+}
