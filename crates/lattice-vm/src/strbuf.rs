@@ -223,12 +223,12 @@ pub fn render_float(value: f64, single: bool, debug: bool) -> Vec<u8> {
             out.extend_from_slice(&digits[whole..]);
         } else {
             out.extend_from_slice(&digits);
-            out.extend(std::iter::repeat(b'0').take(whole - digits.len()));
+            out.resize(out.len() + (whole - digits.len()), b'0');
         }
     } else {
         out.push(b'0');
         out.push(b'.');
-        out.extend(std::iter::repeat(b'0').take(-exponent as usize - 1));
+        out.resize(out.len() + (-exponent as usize - 1), b'0');
         out.extend_from_slice(&digits);
     }
     // `Debug` keeps a `.` or an exponent: `1.0` and `1e16`, but never `1e16.0`.
