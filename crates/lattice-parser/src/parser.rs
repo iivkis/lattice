@@ -3204,8 +3204,14 @@ impl Parser {
                     kind: ParamKind::SelfRef { mutable: false },
                     span: start,
                 });
-            } else if self.at(Punct::Amp) && self.nth(1).is_soft("mut") && self.nth(2).is_kw("self")
+            } else if self.at(Punct::Amp)
+                && self.nth(1).is_soft("mut")
+                && self.nth(2).is_soft("self")
             {
+                // `self` lexes as an identifier, not a hard keyword (`tok.rs`
+                // `is_soft`), so asking `is_kw("self")` here made this branch
+                // unreachable and `&mut self` fell through to the type parser —
+                // `expected ")", found "&"`. DEVIATIONS D-78.
                 self.bump();
                 self.bump();
                 self.bump();
