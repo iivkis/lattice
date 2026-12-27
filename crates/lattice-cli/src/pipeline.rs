@@ -623,6 +623,9 @@ pub fn tool_diagnostic(code: ErrorCode, sub: &'static str, msg: impl Into<String
 pub struct TestCase {
     pub name: String,
     pub suites: Vec<usize>,
+    /// The test answers `bool`, so a second executor can report the same verdict
+    /// rather than merely "did not trap".
+    pub returns_bool: bool,
 }
 
 /// Tests in source order (attributes are visible on the expanded items).
@@ -660,9 +663,18 @@ pub fn test_cases(a: &Analyzed) -> Vec<TestCase> {
                 }
             }
             if is_test {
+                let returns_bool = f.ret.as_ref().is_some_and(|ret| {
+                    matches!(ret.components.as_slice(),
+                        [component] if matches!(&component.ty.kind,
+                            lattice_ast::surface::TypeKind::Path { path, args }
+                                if args.is_empty()
+                                    && path.segments.len() == 1
+                                    && path.segments[0].name == "bool"))
+                });
                 out.push(TestCase {
                     name: f.name.name.clone(),
                     suites,
+                    returns_bool,
                 });
             }
         }

@@ -33,6 +33,7 @@ use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
 use pipeline::{analyze_file, tool_diagnostic, Options};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Command;
 
 /// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
 /// command line itself was wrong.
@@ -906,6 +907,14 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
     let suite = args.value("suite").unwrap_or("all");
     let suite_index = suite_selection(args.value("suite"))?;
     if args.positional.is_empty() {
+        // `--cross` compares one program's tests in two executors. The acceptance
+        // suites already run their own binaries, so accepting the flag here would be
+        // a silent no-op — and a flag a command does not read is a usage error.
+        if args.flag("cross") {
+            return Err(usage_error(
+                "`--cross` needs a source file: it runs that program's `#[test]` functions natively as well",
+            ));
+        }
         let numbers = match suite_index {
             Some(number) => vec![number],
             None => (1..=33).collect(),
@@ -950,6 +959,116 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
         println!("\n{passed} passed, {failed} failed (suite {suite})");
     }
     Ok(if failed == 0 { OK } else { REJECTED })
+}
+
+/// Native side of `lat test --cross` (D-70).
+///
+/// The program is built **once** as a static archive, and each test gets a C driver
+/// that calls its exported symbol. What is compared is the executor's own verdict —
+/// "the driver exited 0" against "the VM said the test passed" — so a trap in either
+/// executor is an observation, not a crash to interpret. A test whose symbol cannot
+/// be reached natively is reported as *not cross-checked*: silence about it would
+/// mean claiming a comparison that never happened.
+struct CrossNative {
+    dir: PathBuf,
+    clang: PathBuf,
+    archive: PathBuf,
+    /// Held for as long as the driver may need it: the source deletes itself when
+    /// dropped, and a static archive never carries the runtime.
+    runtime: Option<lattice_llvm::HostedRuntime>,
+}
+
+/// What the second executor saw for one test.
+enum CrossRun {
+    /// No native observation: the reason is shown instead of a verdict, and the VM
+    /// verdict stands alone.
+    Unavailable(String),
+    Observed {
+        passed: bool,
+    },
+}
+
+impl CrossNative {
+    /// Build the archive. `None` means "there is no second executor", and the note
+    /// says why — a machine without a C compiler is not a failing test, it is a
+    /// comparison that did not happen.
+    fn prepare(a: &pipeline::Analyzed, lir: &LirProgram) -> (Option<Self>, Option<String>) {
+        let toolchain = Toolchain::detect();
+        let Some(clang) = toolchain.clang.clone() else {
+            return (None, Some("skipped: no C compiler on PATH".to_string()));
+        };
+        let dir = std::env::temp_dir().join(format!("lat-cross-{}", std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return (
+                None,
+                Some(format!("skipped: cannot create `{}`: {e}", dir.display())),
+            );
+        }
+        let archive = dir.join("libcross.a");
+        let emit = EmitOptions {
+            triple: toolchain.triple.clone(),
+            strict_fp: true,
+            emit_main: false,
+            native_results: native_result_metadata(a),
+        };
+        let out = archive.to_string_lossy().to_string();
+        match build(lir, &emit, BuildTarget::StaticLib, &toolchain, &out) {
+            Ok(artifacts) => match lattice_llvm::hosted_runtime_for(&artifacts.ir) {
+                Ok(runtime) => (
+                    Some(CrossNative {
+                        dir,
+                        clang,
+                        archive,
+                        runtime,
+                    }),
+                    None,
+                ),
+                Err(d) => (
+                    None,
+                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
+                ),
+            },
+            Err(d) => (
+                None,
+                Some(format!("skipped: {} {}", d.code.code(), d.message)),
+            ),
+        }
+    }
+
+    fn run(&self, name: &str, returns_bool: bool) -> CrossRun {
+        let symbol = format!("lat_{name}");
+        let driver = self.dir.join(format!("drive_{name}.c"));
+        let exe = self.dir.join(format!("drive_{name}"));
+        let body = if returns_bool {
+            format!("extern unsigned char {symbol}(void);\nint main(void) {{ return {symbol}() ? 0 : 1; }}\n")
+        } else {
+            format!("extern void {symbol}(void);\nint main(void) {{ {symbol}(); return 0; }}\n")
+        };
+        if let Err(e) = std::fs::write(&driver, body) {
+            return CrossRun::Unavailable(format!("cannot write a driver: {e}"));
+        }
+        let mut link = Command::new(&self.clang);
+        link.arg("-O1").arg(&driver).arg(&self.archive);
+        if let Some(runtime) = &self.runtime {
+            link.arg(runtime.path());
+        }
+        let link = link.arg("-o").arg(&exe).output();
+        match link {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let detail = String::from_utf8_lossy(&out.stderr);
+                let first = detail.lines().next().unwrap_or("").to_string();
+                return CrossRun::Unavailable(format!("no native entry `{symbol}`: {first}"));
+            }
+            Err(e) => return CrossRun::Unavailable(format!("clang failed: {e}")),
+        }
+        match Command::new(&exe).output() {
+            Ok(out) => CrossRun::Observed {
+                passed: out.status.code() == Some(0),
+            },
+            Err(e) => CrossRun::Unavailable(format!("cannot start `{}`: {e}", exe.display())),
+        }
+    }
 }
 
 fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Result<i32, String> {
@@ -1028,12 +1147,84 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             return Ok(report_one(&a.path, &a.src, &d, false));
         }
     };
+    // A second executor, when asked for: the program is built once, and every test
+    // is run natively as well, because a test whose behaviour cannot be compared
+    // cannot be called verified (§3.1, D-70).
+    let (cross, cross_note) = if args.flag("cross") {
+        CrossNative::prepare(&a, &lir)
+    } else {
+        (None, None)
+    };
+    if let Some(note) = &cross_note {
+        if !json {
+            println!("cross: {note}");
+        }
+    }
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut failures = Vec::new();
-    for (_, name) in &selected {
+    for (index, name) in &selected {
         let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
-        match machine.run(name, Vec::new()) {
+        let vm = machine.run(name, Vec::new());
+        let native = cross
+            .as_ref()
+            .map(|c| c.run(name, cases[*index].returns_bool));
+        // Divergence is a diagnostic, not silence: the same test, two executors, two
+        // answers. A VM trap and a native failure are the *same* answer.
+        let native_passed = match &native {
+            Some(CrossRun::Observed { passed }) => Some(*passed),
+            _ => None,
+        };
+        let divergence = match (&native, &vm) {
+            (
+                Some(CrossRun::Observed {
+                    passed: native_passed,
+                }),
+                Ok(_),
+            ) => {
+                let vm_passed = match vm.as_ref().ok().and_then(|o| o.rets.first()) {
+                    Some(lattice_vm::value::Value::Bool(b)) => *b,
+                    Some(lattice_vm::value::Value::Unit) | None => true,
+                    Some(_) => false,
+                };
+                Some(*native_passed != vm_passed)
+            }
+            (
+                Some(CrossRun::Observed {
+                    passed: native_passed,
+                }),
+                Err(_),
+            ) => Some(*native_passed),
+            _ => None,
+        };
+        if divergence == Some(true) {
+            failed += 1;
+            let vm_text = match &vm {
+                Ok(outcome) => match outcome.rets.first() {
+                    Some(lattice_vm::value::Value::Bool(b)) => format!("bool {b}"),
+                    Some(lattice_vm::value::Value::Unit) | None => "unit".to_string(),
+                    Some(other) => format!("{other:?}"),
+                },
+                Err(d) => format!("trap {} {}", d.code.code(), d.message),
+            };
+            let native_text = if native_passed == Some(true) {
+                "pass"
+            } else {
+                "a failure"
+            };
+            let d = Diagnostic::new(
+                ErrorCode::Backend,
+                lattice_ast::Span::dummy(),
+                format!("test `{name}` diverges: VM saw {vm_text}, native saw {native_text}"),
+            )
+            .with_subcode("DIVERGENCE");
+            failures.push(test_failure_json(&d, &a.path, &a.src));
+            if !json {
+                println!("DIVERGED {name} (VM saw {vm_text}, native saw {native_text})");
+            }
+            continue;
+        }
+        match vm {
             Ok(outcome) => {
                 let verdict = match outcome.rets.first() {
                     None | Some(lattice_vm::value::Value::Unit) => true,
@@ -1043,7 +1234,15 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
                 if verdict {
                     passed += 1;
                     if !json {
-                        println!("ok      {name}");
+                        match &native {
+                            Some(CrossRun::Observed { .. }) => {
+                                println!("ok      {name} (vm == native)")
+                            }
+                            Some(CrossRun::Unavailable(reason)) => {
+                                println!("ok      {name} (not cross-checked: {reason})")
+                            }
+                            None => println!("ok      {name}"),
+                        }
                     }
                 } else {
                     failed += 1;

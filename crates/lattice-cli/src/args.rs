@@ -46,6 +46,7 @@ const VALUE_FLAGS: &[&str] = &[
 /// Boolean flags known to the parser.
 const BOOL_FLAGS: &[&str] = &[
     "json",
+    "cross",
     "first",
     "ssmf",
     "core",
@@ -131,7 +132,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "test",
         category: "Run & test",
         summary: "run #[test] functions and acceptance suites",
-        flags: &["--suite", "--caps", "--json", "--mod"],
+        flags: &["--suite", "--caps", "--json", "--mod", "--cross"],
     },
     CommandSpec {
         name: "verify-bundle",

@@ -305,11 +305,23 @@ uint64_t lat_alloc_len(const void *p) {
 
 static RUNTIME_SOURCE_ID: AtomicU64 = AtomicU64::new(0);
 
-struct RuntimeSource {
+/// The hosted runtime, as a temporary C source that deletes itself when dropped.
+///
+/// Executables and shared libraries link it automatically; a static archive does
+/// not, because its C caller owns the runtime ABI. A tool that links an archive
+/// itself therefore has to hold this for as long as it needs the file.
+pub struct HostedRuntime {
     path: PathBuf,
 }
 
-impl Drop for RuntimeSource {
+impl HostedRuntime {
+    /// The source path to pass to the C compiler.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for HostedRuntime {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -337,7 +349,20 @@ fn needs_hosted_runtime(ir: &str) -> bool {
     })
 }
 
-fn write_hosted_runtime() -> Result<RuntimeSource, Diagnostic> {
+/// The hosted runtime this program needs, when it needs one.
+///
+/// `build` links it into executables and shared libraries. A static archive is
+/// deliberately left alone — its C caller owns the runtime ABI — so whoever links
+/// that archive (a test driver, a host program) has to link the same support, and
+/// this is how it asks for it.
+pub fn hosted_runtime_for(ir: &str) -> Result<Option<HostedRuntime>, Diagnostic> {
+    if !needs_hosted_runtime(ir) {
+        return Ok(None);
+    }
+    write_hosted_runtime().map(Some)
+}
+
+fn write_hosted_runtime() -> Result<HostedRuntime, Diagnostic> {
     for _ in 0..128 {
         let id = RUNTIME_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
@@ -357,7 +382,7 @@ fn write_hosted_runtime() -> Result<RuntimeSource, Diagnostic> {
                         path.display()
                     )));
                 }
-                return Ok(RuntimeSource { path });
+                return Ok(HostedRuntime { path });
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
