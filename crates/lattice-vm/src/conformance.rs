@@ -710,6 +710,98 @@ fn int_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) 
     }
 }
 
+/// Integer comparisons over the boundary operands (D-71).
+///
+/// The arithmetic family enumerates operations on edge *values*; nothing looked at
+/// comparison at all, which is why a signed predicate on an unsigned operand could
+/// keep 13266 arithmetic cases green. The reference here is the ordering of the
+/// mathematical integers the operands denote: for an unsigned type every operand is
+/// non-negative, so `i128` ordering *is* the unsigned ordering, and for a signed
+/// type it is the signed one.
+fn int_cmp_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) {
+    let ty = int(bits, signed);
+    let name = format!("{}{bits}", if signed { "i" } else { "u" });
+    let edges = int_edges(bits, signed);
+    for &x in &edges {
+        for &y in &edges {
+            for (pred, want) in [
+                ("Eq", x == y),
+                ("Ne", x != y),
+                ("Lt", x < y),
+                ("Le", x <= y),
+                ("Gt", x > y),
+                ("Ge", x >= y),
+            ] {
+                let op = format!("cmp:{pred}");
+                let got = bin_op(&op, &ty, &Value::Int(x), &Value::Int(y)).ok();
+                native.record(
+                    report.cases.len(),
+                    Op::IntCmp(pred, ty.clone()),
+                    x as u64,
+                    y as u64,
+                    got.as_ref(),
+                );
+                let actual = got.and_then(|v| match v {
+                    Value::Bool(b) => Some(b),
+                    _ => None,
+                });
+                report.cases.push(Case {
+                    family: "cmp",
+                    ty: name.clone(),
+                    operands: vec![x.to_string(), y.to_string()],
+                    expected: want.to_string(),
+                    actual: actual.map_or("trap".into(), |b| b.to_string()),
+                    ok: actual == Some(want),
+                });
+            }
+        }
+    }
+}
+
+/// Shifts over the boundary operands (D-71).
+///
+/// A right shift is the second place where signedness hides: `lshr` and `ashr`
+/// agree below `2^(w-1)` and disagree everywhere above it, and an unsigned `>>`
+/// lowered as `ashr` answers `-1` for `u64::MAX >> 1` instead of `2^63-1`. The
+/// shift amounts stay below the width, where both backends define the result.
+fn int_shift_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) {
+    let ty = int(bits, signed);
+    let name = format!("{}{bits}", if signed { "i" } else { "u" });
+    let (min, max) = int_bounds(bits, signed);
+    let fits = |v: i128| v >= min && v <= max;
+    let edges = int_edges(bits, signed);
+    for &x in &edges {
+        for amount in [0i128, 1, (bits - 1) as i128] {
+            let shifted = x << amount;
+            let in_range = if fits(shifted) {
+                Some(wrap(shifted, bits, signed))
+            } else {
+                None
+            };
+            for (op, want) in [
+                // A left shift whose exact result leaves the width is a trap in both
+                // executors, so the expectation is "no value" rather than a wrapped
+                // one.
+                ("bit:Shl", in_range),
+                // An arithmetic shift of a negative value is floor division by
+                // `2^k`, which is exactly what `i128 >>` does here.
+                ("bit:Shr", Some(wrap(x >> amount, bits, signed))),
+            ] {
+                let got = bin_op(op, &ty, &Value::Int(x), &Value::Int(amount)).ok();
+                record_int(
+                    report,
+                    native,
+                    Op::Bin(op, ty.clone()),
+                    name.clone(),
+                    IntInput::ints(x, amount),
+                    want,
+                    got,
+                );
+            }
+        }
+    }
+}
+
 fn wrap(raw: i128, bits: u8, signed: bool) -> i128 {
     if bits >= 128 {
         return raw;
@@ -1199,6 +1291,19 @@ fn run_with_toolchain(
     int_family(&mut report, &mut native, 32, true);
     int_family(&mut report, &mut native, 64, true);
     int_family(&mut report, &mut native, 64, false);
+    // Comparisons are their own family: the operations above all answer in the
+    // operand type, and the predicate's signedness is a separate translation step
+    // (D-69 → D-71).
+    int_cmp_family(&mut report, &mut native, 8, true);
+    int_cmp_family(&mut report, &mut native, 8, false);
+    int_cmp_family(&mut report, &mut native, 32, true);
+    int_cmp_family(&mut report, &mut native, 64, true);
+    int_cmp_family(&mut report, &mut native, 64, false);
+    int_shift_family(&mut report, &mut native, 8, true);
+    int_shift_family(&mut report, &mut native, 8, false);
+    int_shift_family(&mut report, &mut native, 32, true);
+    int_shift_family(&mut report, &mut native, 64, true);
+    int_shift_family(&mut report, &mut native, 64, false);
     cast_family(&mut report, &mut native, 64);
     cast_family(&mut report, &mut native, 32);
     int_to_float_family(&mut report, &mut native);
@@ -1254,6 +1359,44 @@ mod tests {
         }
         assert_eq!(r.failed(), 0, "{} cases disagree", r.failed());
         assert!(r.passed() > 1000, "matrix too small: {}", r.passed());
+    }
+
+    /// The comparison and shift families exist because the matrix used to enumerate
+    /// arithmetic only: 13266 green cases said nothing about `cmp`, and D-69 lived
+    /// exactly there. Both families must cover the boundary operands of every
+    /// signedness, and both must be compared with the emitted LLVM, not only with
+    /// the reference.
+    #[test]
+    fn comparisons_and_shifts_are_in_the_matrix_at_the_boundaries() {
+        let r = run("all", FpMode::Strict).expect("matrix runs");
+        let u64_max = u64::MAX.to_string();
+        assert!(
+            r.cases
+                .iter()
+                .any(|c| c.family == "cmp" && c.ty == "u64" && c.operands.contains(&u64_max)),
+            "a `u64` comparison must see `u64::MAX`; D-69 hid above 2^63"
+        );
+        for ty in ["u8", "i8", "i32", "i64", "u64"] {
+            assert!(
+                r.cases
+                    .iter()
+                    .any(|c| c.family == "cmp" && c.ty == ty && c.operands.len() == 2),
+                "no comparison cell for {ty}"
+            );
+        }
+        assert!(
+            r.cases
+                .iter()
+                .any(|c| c.family == "int" && c.ty == "u64" && c.operands.contains(&u64_max)),
+            "an unsigned shift must see `u64::MAX`"
+        );
+        if r.native_skipped.is_none() {
+            assert_eq!(
+                r.native_checked,
+                r.cases.len(),
+                "every case, comparisons included, must be compared with the LLVM side"
+            );
+        }
     }
 
     #[test]

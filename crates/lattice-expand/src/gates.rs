@@ -1464,7 +1464,7 @@ fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
+pub(crate) fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr)) {
     f(e);
     match &e.kind {
         ExprKind::Call { callee, args } => {

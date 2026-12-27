@@ -23,6 +23,11 @@ pub(super) enum Op {
     Tern(&'static str, LirTy),
     Un(&'static str, LirTy),
     FloatCmp(&'static str, LirTy),
+    /// An integer comparison. It is its own operation rather than a `Bin` because
+    /// the result is `bool`, and because the predicate has to be interpreted with
+    /// the operand's signedness — the matrix cell that D-69 walked straight
+    /// through while it enumerated arithmetic only.
+    IntCmp(&'static str, LirTy),
     /// A structured scalar reduction over `count` inputs. The native harness
     /// supplies up to four inputs; both backends lower this one LIR operation
     /// through the shared ordered plan rather than a runtime primitive. `order`
@@ -39,7 +44,9 @@ pub(super) enum Op {
 impl Op {
     fn inputs(&self) -> Vec<LirTy> {
         match self {
-            Op::Bin(_, ty) | Op::FloatCmp(_, ty) => vec![ty.clone(), ty.clone()],
+            Op::Bin(_, ty) | Op::FloatCmp(_, ty) | Op::IntCmp(_, ty) => {
+                vec![ty.clone(), ty.clone()]
+            }
             Op::Tern(_, ty) => vec![ty.clone(), ty.clone(), ty.clone()],
             Op::Un(_, ty) => vec![ty.clone()],
             Op::Reduce { ty, count, .. } => vec![ty.clone(); *count],
@@ -50,7 +57,7 @@ impl Op {
     fn output(&self) -> LirTy {
         match self {
             Op::Bin(_, ty) | Op::Tern(_, ty) | Op::Un(_, ty) | Op::Reduce { ty, .. } => ty.clone(),
-            Op::FloatCmp(_, _) => LirTy::Bool,
+            Op::FloatCmp(_, _) | Op::IntCmp(_, _) => LirTy::Bool,
             Op::Cast(_, to) => to.clone(),
         }
     }
@@ -91,6 +98,12 @@ impl Op {
             },
             Op::FloatCmp(pred, ty) => LirInstr::Bin {
                 op: format!("fcmp:{pred}"),
+                lhs: 0,
+                rhs: 1,
+                ty: ty.clone(),
+            },
+            Op::IntCmp(pred, ty) => LirInstr::Bin {
+                op: format!("cmp:{pred}"),
                 lhs: 0,
                 rhs: 1,
                 ty: ty.clone(),
@@ -144,6 +157,7 @@ impl Op {
                 format!("{op} {}", ty_label(ty))
             }
             Op::FloatCmp(pred, ty) => format!("fcmp:{pred} {}", ty_label(ty)),
+            Op::IntCmp(pred, ty) => format!("cmp:{pred} {}", ty_label(ty)),
             Op::Reduce {
                 op,
                 ty,
@@ -545,7 +559,15 @@ impl Op {
         };
         let checked = matches!(
             *op,
-            "add" | "addChecked" | "sub" | "subChecked" | "mul" | "mulChecked" | "div" | "mod"
+            "add"
+                | "addChecked"
+                | "sub"
+                | "subChecked"
+                | "mul"
+                | "mulChecked"
+                | "div"
+                | "mod"
+                | "bit:Shl"
         );
         if !checked {
             return None;
@@ -561,6 +583,33 @@ impl Op {
                 out,
                 "        uint64_t a = x & UINT{bits}_MAX, b = y & UINT{bits}_MAX;"
             );
+        }
+        // A left shift traps in the VM when its exact result leaves the width, so the
+        // native side must not execute it there: the same discipline the checked
+        // arithmetic above uses. (The emitted `shl` wraps, which is the open residual
+        // recorded in DEVIATIONS D-71.)
+        if *op == "bit:Shl" {
+            let _ = writeln!(out, "        if (b < 0 || b >= 128) {{ trap = 1; break; }}");
+            if *signed {
+                let _ = writeln!(
+                    out,
+                    "        __int128 wide = (__int128)a * ((__int128)1 << b);"
+                );
+                let _ = writeln!(
+                    out,
+                    "        if (wide < INT{bits}_MIN || wide > INT{bits}_MAX) {{ trap = 1; break; }}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "        unsigned __int128 wide = (unsigned __int128)a * ((unsigned __int128)1 << b);"
+                );
+                let _ = writeln!(
+                    out,
+                    "        if (wide > UINT{bits}_MAX) {{ trap = 1; break; }}"
+                );
+            }
+            return Some(out);
         }
         let condition = if *signed {
             let min = format!("INT{bits}_MIN");

@@ -212,6 +212,34 @@ impl Emitter {
         );
     }
 
+    /// Write one instruction only after the translator agrees that this is what
+    /// the LIR operation means for its operand type (D-71).
+    ///
+    /// The backend is not trusted here: the emitter still decides what to write,
+    /// and the decision is checked against an independent table before the
+    /// instruction reaches the module. A disagreement — and a cell the table does
+    /// not describe — fails the build instead of shipping a "similar" instruction.
+    fn emit_translated(&mut self, line: String, expected: Option<crate::translate::Expected>) {
+        let Some(expected) = expected else {
+            let d = crate::translate::refusal(
+                &line,
+                "the translation table has no cell for this operation",
+            );
+            if self.error.is_none() {
+                self.error = Some(d);
+            }
+            return;
+        };
+        if let Err(problem) = crate::translate::validate(&line, &expected) {
+            let d = crate::translate::refusal(&line, &problem);
+            if self.error.is_none() {
+                self.error = Some(d);
+            }
+            return;
+        }
+        let _ = writeln!(self.out, "  {line}");
+    }
+
     fn fail(&mut self, message: impl Into<String>) {
         if self.error.is_none() {
             self.error = Some(
@@ -1303,7 +1331,14 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         return;
                     }
                 };
-                let _ = writeln!(e.out, "  {v} = icmp {p} {it} %v{lhs}, %v{rhs}");
+                let line = format!("{v} = icmp {p} {it} %v{lhs}, %v{rhs}");
+                // The oracle reads the *operand's type*, not the `unsigned` flag the
+                // decision above used: a wrong flag is exactly the defect that has
+                // to be caught, so it cannot also be its own referee (D-71).
+                let operand_signed = matches!(e.ty_of(lhs), LirTy::Int { signed: true, .. });
+                let expected = crate::translate::integer_compare(pred, operand_signed)
+                    .map(|expected| expected.with_ty(it.clone()));
+                e.emit_translated(line, expected);
                 return;
             }
             if let Some(rest) = op.strip_prefix("fcmp:") {
@@ -1319,7 +1354,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         return;
                     }
                 };
-                let _ = writeln!(e.out, "  {v} = fcmp {p} {it} %v{lhs}, %v{rhs}");
+                let line = format!("{v} = fcmp {p} {it} %v{lhs}, %v{rhs}");
+                let expected = crate::translate::float_compare(rest)
+                    .map(|expected| expected.with_ty(it.clone()));
+                e.emit_translated(line, expected);
                 return;
             }
             if op.starts_with('f') && !op.starts_with("fcmp") {
@@ -1361,7 +1399,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         return;
                     }
                 };
-                let _ = writeln!(e.out, "  {v} = {instr} {it} %v{lhs}, %v{rhs}");
+                let line = format!("{v} = {instr} {it} %v{lhs}, %v{rhs}");
+                e.emit_translated(
+                    line,
+                    Some(crate::translate::Expected::new(instr).with_ty(it.clone())),
+                );
                 return;
             }
             // Integer arithmetic. Note the `checked` modes: they lower to the plain
@@ -1391,7 +1433,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         e.out,
                         "  {v}_den = select i1 {v}_neg1, {it} 1, {it} %v{rhs}"
                     );
-                    let _ = writeln!(e.out, "  {v} = srem {it} %v{lhs}, {v}_den");
+                    let line = format!("{v} = srem {it} %v{lhs}, {v}_den");
+                    let expected = crate::translate::integer_binop(op, true)
+                        .map(|expected| expected.with_ty(it.clone()));
+                    e.emit_translated(line, expected);
                     return;
                 }
             } else if let Some(kind) = op.strip_prefix("bit:") {
@@ -1400,7 +1445,18 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "Or" => "or",
                     "Xor" => "xor",
                     "Shl" => "shl",
-                    "Shr" => "ashr",
+                    // A logical shift right only exists for an unsigned value:
+                    // shifting in a sign bit changes the magnitude of a number
+                    // whose top bit is a magnitude bit. This is the shift half of
+                    // the D-69 family, and the translation check refuses the other
+                    // answer before it can be written (D-71).
+                    "Shr" => {
+                        if matches!(ty, LirTy::Int { signed: true, .. }) {
+                            "ashr"
+                        } else {
+                            "lshr"
+                        }
+                    }
                     other => {
                         e.fail(format!("unsupported bit op `{other}`"));
                         return;
@@ -1418,7 +1474,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 };
                 let _ = writeln!(e.out, "  {v}_and = and {it} %v{lhs}, %v{rhs}");
                 let _ = writeln!(e.out, "  {v}_xor = xor {it} %v{lhs}, %v{rhs}");
-                let _ = writeln!(e.out, "  {v}_half = {shift} {it} {v}_xor, 1");
+                let line = format!("{v}_half = {shift} {it} {v}_xor, 1");
+                let mid_signed = matches!(ty, LirTy::Int { signed: true, .. });
+                let expected = crate::translate::integer_binop("bit:Shr", mid_signed)
+                    .map(|expected| expected.with_ty(it.clone()));
+                e.emit_translated(line, expected);
                 let _ = writeln!(e.out, "  {v} = add {it} {v}_and, {v}_half");
                 return;
             } else if op == "min" || op == "max" {
@@ -1430,7 +1490,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     ("max", false) => "ugt",
                     _ => unreachable!(),
                 };
-                let _ = writeln!(e.out, "  {v}_cmp = icmp {predicate} {it} %v{lhs}, %v{rhs}");
+                let line = format!("{v}_cmp = icmp {predicate} {it} %v{lhs}, %v{rhs}");
+                let predicate_name = if op == "min" { "Lt" } else { "Gt" };
+                let expected = crate::translate::integer_compare(predicate_name, signed)
+                    .map(|expected| expected.with_ty(it.clone()));
+                e.emit_translated(line, expected);
                 let _ = writeln!(
                     e.out,
                     "  {v} = select i1 {v}_cmp, {it} %v{lhs}, {it} %v{rhs}"
@@ -1441,7 +1505,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 return;
             };
             if !instr.is_empty() {
-                let _ = writeln!(e.out, "  {v} = {instr} {it} %v{lhs}, %v{rhs}");
+                let line = format!("{v} = {instr} {it} %v{lhs}, %v{rhs}");
+                let signed = matches!(ty, LirTy::Int { signed: true, .. });
+                let expected = crate::translate::integer_binop(op, signed)
+                    .map(|expected| expected.with_ty(it.clone()));
+                e.emit_translated(line, expected);
             }
         }
         LirInstr::Tern {
@@ -1488,13 +1556,28 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             match op.as_str() {
                 "neg" => {
-                    let _ = writeln!(e.out, "  {v} = sub {it} 0, %v{operand}");
+                    // `0 - x` is the negation for both signednesses; the operand
+                    // order is reversed, which the validator does not care about,
+                    // but the instruction and its type are checked.
+                    let line = format!("{v} = sub {it} 0, %v{operand}");
+                    e.emit_translated(
+                        line,
+                        Some(crate::translate::Expected::new("sub").with_ty(it.clone())),
+                    );
                 }
                 "not" => {
-                    let _ = writeln!(e.out, "  {v} = xor {it} %v{operand}, -1");
+                    let line = format!("{v} = xor {it} %v{operand}, -1");
+                    e.emit_translated(
+                        line,
+                        Some(crate::translate::Expected::new("xor").with_ty(it.clone())),
+                    );
                 }
                 "fneg" => {
-                    let _ = writeln!(e.out, "  {v} = fneg {it} %v{operand}");
+                    let line = format!("{v} = fneg {it} %v{operand}");
+                    e.emit_translated(
+                        line,
+                        Some(crate::translate::Expected::new("fneg").with_ty(it.clone())),
+                    );
                 }
                 "fabs" => {
                     let f =
@@ -1612,7 +1695,35 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     return;
                 }
             };
-            let _ = writeln!(e.out, "  {v} = {body}");
+            let expected = match (from, to) {
+                (LirTy::Int { bits: fb, signed }, LirTy::Int { bits: tb, .. }) => {
+                    // The table is given both type spellings, because the shape of a
+                    // cast depends on them: `trunc i32 %v to i8` carries a `to`, the
+                    // same-width `add i64 %v, 0` does not (D-71).
+                    let ir = crate::translate::Cast { from: &fi, to: &ti };
+                    crate::translate::integer_cast(*fb, *signed, *tb, ir)
+                }
+                (LirTy::Float { bits: fb }, LirTy::Float { bits: tb }) => {
+                    let ir = crate::translate::Cast { from: &fi, to: &ti };
+                    crate::translate::float_cast(*fb, *tb, ir)
+                }
+                (LirTy::Int { signed, .. }, LirTy::Float { .. }) => Some(
+                    crate::translate::Expected::new(if *signed { "sitofp" } else { "uitofp" })
+                        .with_ty(fi.clone())
+                        .with_to(ti.clone()),
+                ),
+                (LirTy::Ptr { .. }, LirTy::Int { .. }) => {
+                    Some(crate::translate::Expected::new("ptrtoint").with_to(ti.clone()))
+                }
+                (LirTy::Int { .. }, LirTy::Ptr { .. }) => {
+                    Some(crate::translate::Expected::new("inttoptr").with_to(ti.clone()))
+                }
+                // Float→int is a saturating intrinsic call, and the cast table
+                // describes instructions, not calls: `None` refuses it here.
+                _ => None,
+            };
+            let line = format!("{v} = {body}");
+            e.emit_translated(line, expected);
         }
         LirInstr::Alloca { ty, align } => {
             let v = d("alloca");

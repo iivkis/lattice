@@ -500,7 +500,6 @@ fn describe_rlin(e: &RLinExpr) -> String {
 /// hypotheses; what the check binds is the step from those facts to this one, so
 /// no summary can be accepted that the premises do not entail.
 fn check_summaries(goal: &Goal, lemmas: &LemmaTable) -> Result<(), CertError> {
-    let summaries = goal.summaries();
     for root in goal.summary_roots() {
         // An obligation asks about the same derived facts once per tactic and
         // once per obligation of the same shape. The answer depends on the steps
@@ -514,7 +513,12 @@ fn check_summaries(goal: &Goal, lemmas: &LemmaTable) -> Result<(), CertError> {
         }
         let order = summary_closure(goal, *root)?;
         for index in &order {
-            let summary = &summaries[*index];
+            let Some(summary) = goal.summary(*index) else {
+                return Err(CertError::new(format!(
+                    "summary {index} is cited but the obligation does not carry it"
+                )));
+            };
+            let summary = &summary;
             if summary.premises.is_empty() && summary.support.is_empty() {
                 return Err(CertError::new(format!(
                     "summary {index} `{} <= 0` has no premises: a derived fact must name what it \
@@ -533,8 +537,13 @@ fn check_summaries(goal: &Goal, lemmas: &LemmaTable) -> Result<(), CertError> {
                 premise_goal = premise_goal.assume(premise.clone(), "summary premise");
             }
             for citation in &summary.support {
-                premise_goal =
-                    premise_goal.assume(summaries[*citation].fact.clone(), "summary support");
+                let Some(support) = goal.summary(*citation) else {
+                    return Err(CertError::new(format!(
+                        "summary {index} cites summary {citation}, which the obligation does not \
+                         carry"
+                    )));
+                };
+                premise_goal = premise_goal.assume(support.fact.clone(), "summary support");
             }
             let premise_goal = premise_goal.with_conclusion(summary.fact.clone());
             check_proof(&premise_goal, &summary.derivation, lemmas).map_err(|error| {
@@ -564,12 +573,11 @@ fn check_summaries(goal: &Goal, lemmas: &LemmaTable) -> Result<(), CertError> {
 /// established. Refuses a citation of itself or of a later entry: that order is
 /// what makes "already checked" true for every fact a step is allowed to use.
 fn summary_closure(goal: &Goal, root: usize) -> Result<Vec<usize>, CertError> {
-    let summaries = goal.summaries();
     let mut order: Vec<usize> = Vec::new();
-    let mut visited = vec![false; summaries.len()];
+    let mut visited = vec![false; goal.visible_summaries()];
     let mut stack = vec![(root, false)];
     while let Some((index, expanded)) = stack.pop() {
-        let Some(summary) = summaries.get(index) else {
+        let Some(summary) = goal.summary(index) else {
             return Err(CertError::new(format!(
                 "summary {index} is cited but the obligation does not carry it"
             )));
@@ -611,13 +619,14 @@ fn summary_closure(goal: &Goal, root: usize) -> Result<Vec<usize>, CertError> {
 type SummaryKey = (Vec<LinExpr>, LinExpr, Vec<(i128, i128)>, (i128, i128));
 
 fn summary_key(goal: &Goal, index: usize) -> Option<SummaryKey> {
-    let summary = &goal.summaries()[index];
+    let summary = goal.summary(index)?;
+    let summary = &summary;
     let ProofCert::FarkasLia(LiaTree::Leaf(farkas)) = &summary.derivation else {
         return None;
     };
     let mut assumptions = summary.premises.clone();
     for citation in &summary.support {
-        assumptions.push(goal.summaries()[*citation].fact.clone());
+        assumptions.push(goal.summary(*citation)?.fact.clone());
     }
     Some((
         assumptions,
@@ -631,13 +640,52 @@ fn summary_key(goal: &Goal, index: usize) -> Option<SummaryKey> {
     ))
 }
 
+/// A bounded memo of steps that have already been checked, in two generations.
+///
+/// The cache is a speed-up, never state: an entry that is dropped costs a re-check,
+/// not correctness. What it must not do is *forget in the wrong order* — a chain
+/// grows one link at a time and every new link is justified by the one before it,
+/// so evicting everything when the cache fills forces each remaining obligation to
+/// walk its whole chain again. That is quadratic in the number of steps, which is
+/// exactly the cost D-72 exists to remove.
+///
+/// Two generations give a sliding window: when the newest generation fills, the
+/// old one is dropped and the filled one becomes the old one. The steps a chain is
+/// currently built on are in the newest generation by construction.
+struct SummaryMemo {
+    current: std::collections::HashSet<SummaryKey>,
+    previous: std::collections::HashSet<SummaryKey>,
+}
+
+impl SummaryMemo {
+    const GENERATION: usize = 1 << 14;
+
+    fn new() -> SummaryMemo {
+        SummaryMemo {
+            current: std::collections::HashSet::new(),
+            previous: std::collections::HashSet::new(),
+        }
+    }
+
+    fn contains(&self, key: &SummaryKey) -> bool {
+        self.current.contains(key) || self.previous.contains(key)
+    }
+
+    fn insert(&mut self, key: SummaryKey) {
+        if self.current.len() >= Self::GENERATION {
+            self.previous = std::mem::take(&mut self.current);
+        }
+        self.current.insert(key);
+    }
+}
+
 thread_local! {
-    static CHECKED_SUMMARIES: std::cell::RefCell<std::collections::HashSet<SummaryKey>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    static CHECKED_SUMMARIES: std::cell::RefCell<SummaryMemo> =
+        std::cell::RefCell::new(SummaryMemo::new());
     /// Steps whose *whole chain* has been checked, so a fact of this shape is
     /// established and need not be walked to again.
-    static ESTABLISHED_SUMMARIES: std::cell::RefCell<std::collections::HashSet<SummaryKey>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
+    static ESTABLISHED_SUMMARIES: std::cell::RefCell<SummaryMemo> =
+        std::cell::RefCell::new(SummaryMemo::new());
 }
 
 fn established_summaries_contains(key: &SummaryKey) -> bool {
@@ -645,13 +693,7 @@ fn established_summaries_contains(key: &SummaryKey) -> bool {
 }
 
 fn remember_established(key: SummaryKey) {
-    ESTABLISHED_SUMMARIES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= 4096 {
-            cache.clear();
-        }
-        cache.insert(key);
-    })
+    ESTABLISHED_SUMMARIES.with(|cache| cache.borrow_mut().insert(key))
 }
 
 fn checked_summaries_contains(key: &SummaryKey) -> bool {
@@ -659,15 +701,7 @@ fn checked_summaries_contains(key: &SummaryKey) -> bool {
 }
 
 fn remember_summary(key: SummaryKey) {
-    CHECKED_SUMMARIES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        // A cache is a speed-up, not state: dropping it costs work, never
-        // correctness, so it is emptied rather than left to grow without bound.
-        if cache.len() >= 4096 {
-            cache.clear();
-        }
-        cache.insert(key);
-    })
+    CHECKED_SUMMARIES.with(|cache| cache.borrow_mut().insert(key))
 }
 
 fn check_lia(goal: &Goal, tree: &LiaTree, hyps: &[Constraint]) -> Result<(), CertError> {
@@ -2126,10 +2160,10 @@ mod tests {
         };
         // Only the composed fact enters the context, and it decides `b <= 5`.
         let g = goal_le(
-            vec![(a_le_1, "a<=1"), (b_minus_a, "b<=a")],
+            vec![(a_le_1.clone(), "a<=1"), (b_minus_a.clone(), "b<=a")],
             LinExpr::var("b").sub(&LinExpr::constant(5)),
         )
-        .with_summary(base)
+        .with_summary(base.clone())
         .with_summary(composed)
         .with_summary_roots(vec![1]);
         let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
@@ -2140,9 +2174,10 @@ mod tests {
         assert!(check_proof(&g, &cert, &LemmaTable::default()).is_ok());
 
         // The same step without the parent's fact does not follow from its own
-        // premise alone, and the checker says so.
-        let mut forged = g.clone();
-        forged.summaries[1] = std::rc::Rc::new(crate::term::Summary {
+        // premise alone, and the checker says so. The table belongs to the
+        // function and is shared, so a forged entry is a goal of its own rather
+        // than an entry rewritten inside `g`.
+        let tampered = crate::term::Summary {
             fact: LinExpr::var("b"),
             premises: vec![LinExpr::var("b").sub(&LinExpr::var("a"))],
             support: vec![0],
@@ -2150,7 +2185,14 @@ mod tests {
                 Fraction::one(),
                 Fraction::one(),
             ]))),
-        });
+        };
+        let forged = goal_le(
+            vec![(a_le_1, "a<=1"), (b_minus_a, "b<=a")],
+            LinExpr::var("b").sub(&LinExpr::constant(5)),
+        )
+        .with_summary(base)
+        .with_summary(tampered)
+        .with_summary_roots(vec![1]);
         let error = check_proof(&forged, &cert, &LemmaTable::default()).unwrap_err();
         assert!(error.message.contains("not entailed"), "{}", error.message);
     }

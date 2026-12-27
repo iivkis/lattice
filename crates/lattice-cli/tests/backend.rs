@@ -42,10 +42,11 @@ fn stdout(out: &Output) -> String {
 
 const AGREEING: &str = "#[test]\npub fn adds() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  1u64 + 1u64 == 2u64\n}\n\n#[test]\npub fn units() -> bool\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  true\n}\n";
 
-/// `D-67`'s stale view: the VM copies the bytes and answers `2`, the native build
-/// reads a freed block and dies. One test, two honest answers — which is why it is
-/// the fixture for "which executor actually ran".
-const DIVERGING: &str = "#[test]\npub fn stale_view() -> bool\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  let mut s: own String = String::new();\n  s.push_str(\"ab\");\n  let text = s.as_str();\n  s.free();\n  text.len() == 2u64\n}\n";
+/// One test, two honest answers: `u64::MAX << 1` is a trap in the VM (checked
+/// arithmetic — the exact value does not fit) and a wrapped `shl` in native. That is
+/// an open divergence (D-75), which is what makes it the fixture for "which executor
+/// actually ran".
+const DIVERGING: &str = "#[test]\npub fn overflowing_shift() -> bool\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  (u64::MAX << 1u64) == 18446744073709551614u64\n}\n";
 
 #[test]
 fn both_executors_run_by_default() {
@@ -93,22 +94,28 @@ fn each_backend_is_really_used() {
     let p = file("diverges.lat", DIVERGING);
     let path = p.to_str().unwrap();
 
+    // The VM refuses the overflowing shift, and says so.
     let vm = lat(&["test", path, "--backend", "vm"]);
     let text = stdout(&vm);
-    assert_eq!(vm.status.code(), Some(0), "{text}");
-    assert!(text.contains("ok      stale_view (vm)"), "{text}");
+    assert_eq!(vm.status.code(), Some(1), "{text}");
+    assert!(text.contains("FAILED  overflowing_shift"), "{text}");
+    assert!(text.contains("does not fit in u64"), "{text}");
 
+    // The native side wraps it and passes: two honest, different answers.
     let native = lat(&["test", path, "--backend", "native"]);
     let text = stdout(&native);
-    assert_eq!(native.status.code(), Some(1), "{text}");
-    assert!(text.contains("FAILED  stale_view"), "{text}");
+    assert_eq!(native.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("ok      overflowing_shift (native, exit 0)"),
+        "{text}"
+    );
 
     let both = lat(&["test", path]);
     let text = stdout(&both);
     assert_eq!(both.status.code(), Some(1), "{text}");
-    assert!(text.contains("DIVERGED stale_view"), "{text}");
+    assert!(text.contains("DIVERGED overflowing_shift"), "{text}");
     assert!(
-        text.contains("VM saw bool true") && text.contains("native saw"),
+        text.contains("VM saw trap") && text.contains("native saw exit 0"),
         "the diagnosis must say what each executor saw: {text}"
     );
 }
@@ -124,6 +131,7 @@ fn a_divergence_is_a_diagnostic() {
     assert!(text.contains("\"code\":\"E5005\""), "{text}");
     assert!(text.contains("\"backend\":\"both\""), "{text}");
     assert!(text.contains("diverges"), "{text}");
+    assert!(text.contains("overflowing_shift"), "{text}");
     assert!(text.contains("\"failed\":1"), "{text}");
 }
 
