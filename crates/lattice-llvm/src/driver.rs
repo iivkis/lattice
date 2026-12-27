@@ -518,9 +518,11 @@ void lat_str_free(void *s) {
 
    `Vec::new` has no element to look at, so the size is recorded by the first
    `push` — the type is static, every push of one vector carries the same size,
-   and the runtime checks that they agree instead of trusting them. A vector
-   holds `Copy` elements in this slice (the front end refuses the rest): there is
-   no element drop glue yet. */
+   and the runtime checks that they agree instead of trusting them. A `Copy`
+   element owns nothing, so `clear`/`free` release the block and never an
+   element; a `String` or `Vec` element owns an object, so the `_owned` forms
+   below release it first. A nominal element with its own `Free` impl is still
+   refused by the front end: its drop glue would have to run in the program. */
 #define LAT_VECTOR_OBJECT 64u
 #define LAT_VECTOR_MIN_CAPACITY 8u
 
@@ -533,7 +535,15 @@ void *lat_vec_new(void) {
   f[1] = 0;
   f[2] = 0;
   f[3] = 0;
+  f[4] = 0;
   return v;
+}
+
+/* What the elements own, from the static element type: `0` `Copy`, `1` owned
+   `String`, `2` owned `Vec`. Written once, right after `lat_vec_new`. */
+void lat_vec_kind(void *v, uint64_t kind) {
+  if (kind > 2) abort();
+  lat_vec_fields(v)[4] = kind;
 }
 
 void lat_vec_push(void *v, const void *element, uint64_t elem_size) {
@@ -585,13 +595,55 @@ void lat_vec_shrink(void *v) {
   f[0] -= 1;
 }
 
-void lat_vec_clear(void *v) { lat_vec_fields(v)[0] = 0; }
+/* Declared here because `clear` and `free` release owning elements, and the
+   release helper itself is defined below (it recurses through `lat_vec_free`). */
+static void lat_vec_drop_elements(void *v);
+
+void lat_vec_clear(void *v) {
+  lat_vec_drop_elements(v);
+  lat_vec_fields(v)[0] = 0;
+}
 
 void lat_vec_free(void *v) {
   if (v == NULL) return;
+  /* The elements live in the block, so they are released before it. */
+  lat_vec_drop_elements(v);
   void *data = (void *)(uintptr_t)lat_vec_fields(v)[2];
   if (data != NULL) lat_free(data);
   lat_free(v);
+}
+
+/* --- owning elements (§12.2, DEVIATIONS D-01.2) -------------------------
+   Offset 32 of a vector object records what its elements own, written once by
+   the front end from the static element type: `0` nothing (`Copy`), `1` an owned
+   `String`, `2` an owned `Vec`. So the runtime releases elements without a
+   callback into the program and without guessing from the bytes. A nominal
+   element with its own `Free` impl is still refused by the front end: its drop
+   glue lives in the program, not here. */
+static void lat_drop_element(void *element, uint64_t kind) {
+  if (element == NULL) return;
+  if (kind == 2) {
+    lat_vec_free(element);
+    return;
+  }
+  /* `String` and `Vec` share the `{len, cap, data, …}` shape, so an owned
+     `String` is its payload block at offset 16 and then the object. */
+  void *data = (void *)(uintptr_t)((uint64_t *)element)[2];
+  if (data != NULL) lat_free(data);
+  lat_free(element);
+}
+
+/* Release every live element and leave the block in place: the `clear` half of
+   `lat_vec_clear`, which the empty kind (`Copy` elements) skips. */
+static void lat_vec_drop_elements(void *v) {
+  uint64_t *f = lat_vec_fields(v);
+  uint64_t kind = f[4];
+  if (kind == 0) return;
+  void **data = (void **)(uintptr_t)f[2];
+  if (data != NULL) {
+    for (uint64_t i = 0; i < f[0]; i++) lat_drop_element(data[i], kind);
+  }
+  f[0] = 0;
 }
 
 /* Two views compare by their bytes, the same rule the VM's `slice_cmp` follows:

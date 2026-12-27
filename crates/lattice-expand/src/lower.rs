@@ -13163,19 +13163,23 @@ impl<'a> Lowerer<'a> {
             )
             .with_subcode("VEC_ELEMENT"));
         }
-        if !self.table.holds(&element, "Copy") {
+        let Some(kind) = self
+            .element_kind(&element)
+            .or_else(|| self.element_copy_or_parameter(&element).then_some(0))
+        else {
             return Err(Diagnostic::new(
                 ErrorCode::Backend,
                 span,
                 format!(
-                    "`Vec[{}]` needs element drop glue for a non-`Copy` element, which this \
-                     slice does not have yet (DEVIATIONS D-01.2); only `Copy` elements can be \
-                     stored and released without leaking",
+                    "`Vec[{}]` needs element drop glue, and this build has it only for \
+                     `String`, `Vec` and `Copy` elements (DEVIATIONS D-01.2): the elements of \
+                     a nominal type are released by that type's `Free` impl, which the vector \
+                     runtime cannot call",
                     element.describe()
                 ),
             )
             .with_subcode("VEC_ELEMENT"));
-        }
+        };
         let value = self.emit(
             Op::Call {
                 target: CallTarget::Builtin("__lat_vec_new".to_string()),
@@ -13185,6 +13189,19 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+        if kind != 0 {
+            // What the elements own is a property of the static element type, so
+            // it is written once here instead of being guessed per operation.
+            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
+            self.emit_void(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
+                    nargs: 2,
+                },
+                vec![value, kind_value],
+                vec![],
+            );
+        }
         Ok(Some(Typed {
             op: Operand::Value(value),
             ty,
@@ -13888,6 +13905,31 @@ impl<'a> Lowerer<'a> {
     /// Like a `String`, the object has a stable address, so `push(&mut self, v)`
     /// and `clear(&mut self)` mutate the receiver in place and a `&mut Vec[T]`
     /// parameter appends to the caller's vector.
+    /// Whether a vector element is `Copy`, or a type parameter whose `Copy`-ness
+    /// is only settled by monomorphisation.
+    fn element_copy_or_parameter(&self, element: &Type) -> bool {
+        self.table.holds(element, "Copy") || self.generic_bounds.contains_key(&head_name(element))
+    }
+
+    /// What a vector element owns, as the runtime's element kind (D-01.2).
+    ///
+    /// `String` and `Vec` are heap objects of one shape, so releasing one is a
+    /// payload free followed by the object; a `Vec` element recurses, which is
+    /// what kind `2` tells the runtime. A nominal element with its own `Free`
+    /// impl has no kind: its drop glue lives in the program, which the vector
+    /// runtime cannot call, so it stays refused.
+    fn element_kind(&self, element: &Type) -> Option<i64> {
+        let element = element.strip_mode();
+        if self.table.holds(element, "Copy") {
+            return Some(0);
+        }
+        match head_name(element).as_str() {
+            "String" => Some(1),
+            "Vec" => Some(2),
+            _ => None,
+        }
+    }
+
     fn lower_vec_method(
         &mut self,
         name: &str,
@@ -13900,18 +13942,20 @@ impl<'a> Lowerer<'a> {
         }
         let u64_ty = || path_type("u64", span);
         let element = elem_of(receiver.strip_mode());
-        // Refuse a non-`Copy` element before anything is emitted: element drop
-        // glue does not exist yet, so an append would leak (§12.2, D-01.2).
-        if matches!(name, "push" | "clear" | "free" | "close" | "drop") {
+        // `push` is a move, so it is sound for any element the front end let in.
+        // `clear`/`free` have to release what the elements own, so they need an
+        // element kind (D-01.2).
+        if matches!(name, "clear" | "free" | "close" | "drop") {
             if let Some(element) = element.as_ref() {
-                if !self.table.holds(element, "Copy") {
+                if self.element_kind(element).is_none() && !self.table.holds(element, "Copy") {
                     return Err(Diagnostic::new(
                         ErrorCode::Backend,
                         span,
                         format!(
-                            "`Vec[{}]` needs element drop glue for a non-`Copy` element, \
-                             which this slice does not have yet (DEVIATIONS D-01.2); only \
-                             `Copy` elements can be stored and released without leaking",
+                            "`Vec[{}]` cannot be released: this build has element drop glue \
+                             for `String`, `Vec` and `Copy` elements only (DEVIATIONS \
+                             D-01.2), and a nominal element's own `Free` impl cannot be \
+                             called from the vector runtime",
                             element.describe()
                         ),
                     )
@@ -13919,6 +13963,11 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
+        // Read before the `builtin` closure borrows `self`: `get` copies the
+        // element, and only a `Copy` element survives that (D-01.2).
+        let element_copies = element
+            .as_ref()
+            .is_some_and(|element| self.table.holds(element, "Copy"));
         let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
             let value = self.emit(
                 Op::Call {
@@ -13970,6 +14019,26 @@ impl<'a> Lowerer<'a> {
             // selecting one copies it, and the borrow form needs a view whose
             // lifetime is tied to the vector (D-67) rather than a copy.
             "get" => {
+                // §12.2 spells `get` as `Option[&T]`, and there is no deref in the
+                // value language, so this build answers `Option[T]` by copying
+                // the element. That is sound only for a `Copy` element: a copied
+                // `String`/`Vec` handle would be released twice (D-01.2).
+                if let Some(element) = element.as_ref() {
+                    if !element_copies {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            format!(
+                                "`Vec[{}]::get` would copy the element, and `{}` owns a \
+                                 resource that the copy does not get (DEVIATIONS D-01.2); \
+                                 take the element with `pop`/`remove`, which move it",
+                                element.describe(),
+                                element.describe()
+                            ),
+                        )
+                        .with_subcode("VEC_ELEMENT"));
+                    }
+                }
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,

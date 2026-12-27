@@ -290,6 +290,30 @@ else
     fi
 fi
 
+# 4f2. A `Vec[T]` of *owning* elements (§12.2, D-01.2): the vector records what
+#      its elements own, so `free`/`clear` release each `String` element and each
+#      nested vector. Both executors must release the same things in the same
+#      order and answer the same number.
+vecown_vm=$("$LAT" run "$root/scripts/vecown.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (owning elements)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/vecown.lat" --target llvm -o "$tmp/vecown" >"$tmp/vecown.log" 2>&1; then
+    say "vm == llvm (owning elements)" "FAILED — see $tmp/vecown.log"
+    fail=1
+else
+    "$tmp/vecown" >/dev/null 2>&1
+    vecown_native=$?
+    if [ -z "$vecown_vm" ]; then
+        say "vm == llvm (owning elements)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$vecown_native" -eq "$vecown_vm" ]; then
+        say "vm == llvm (owning elements)" "ok ($vecown_vm from both)"
+    else
+        say "vm == llvm (owning elements)" "MISMATCH — vm=$vecown_vm native=$vecown_native"
+        fail=1
+    fi
+fi
+
 # 4f. The `format!`/`print!` expansion (§3.4, §12.2; D-35) is the one place where
 #     a *value* is produced by two independent runtime implementations — Rust in
 #     the VM, C natively — so the interesting question is not whether both run,
