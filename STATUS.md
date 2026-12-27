@@ -30,7 +30,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **970 passed, 0 failed, 63 harness**; exit 0 |
+| `cargo test --workspace --offline --all-targets` | **975 passed, 0 failed, 63 harness**; exit 0 |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
@@ -40,7 +40,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
 | `lat audit-repo` | **passed=true, 10/10 checks** |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat`; `llvm-as` отсутствует (optional) |
-| `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --cross` — **3/3 tests agree (vm == native)**; `tests/cross.rs` **5/5** |
+| `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --backend both` — **3/3 tests agree (vm == native)**; `tests/backend.rs` **10/10** |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
 
@@ -361,12 +361,12 @@ bracket forms учтены отдельно в D-62.
 push run `51868269312` и pull_request run `51868273960`. Эти runs не включают
 последующие незакоммиченные правки документации.
 
-### Дифференциальный запуск: `lat test --cross`
+### Дифференциальный запуск: `lat test --backend vm|native|both`
 
 Два исполнителя — самый сильный оракул проекта, но согласие проверялось вручную
 (`scripts/native-check.sh` с поддерживаемым списком фикстур). Теперь `lat test
-<file> --cross` исполняет каждый `#[test]` этого файла дважды: в VM и нативно, и
-сравнивает вердикты. Программа собирается один раз в статический архив
+<file>` исполняет каждый `#[test]` этого файла в **обоих** исполнителях по
+умолчанию, а `--backend vm|native|both` выбирает один или оба явно. Программа собирается один раз в статический архив
 (`--target c-lib`), на каждый тест пишется C-драйвер, вызывающий символ
 `lat_<имя>` и возвращающий код 0/1; `bool`-тест объявляется `unsigned char`,
 unit-тест — `void`, потому что ABI у них разный. Наблюдение — вердикт
@@ -375,15 +375,18 @@ unit-тест — `void`, потому что ABI у них разный. Наб
 
 Расхождение — `E5005/DIVERGENCE` и exit 1; предлагавшийся в DIRECTION
 `E6001/DIVERGENCE` недоступен (блок `E6xxx` занят CHOR_*/DIFF_TARGET), поэтому
-взято `E5005` с подкодом. Отсутствие C-компилятора или символа теста — не
-«ok», а `cross: skipped` / `not cross-checked`: заявка на сравнение, которого не
-было, была бы ложью. `--cross --suite all` — usage error (exit 2).
+взято `E5005` с подкодом. Отсутствие C-компилятора или символа теста — не «ok», а
+`native: skipped` / `not cross-checked`: заявка на сравнение, которого не было,
+была бы ложью, поэтому итоговая строка и `--json` печатают фактическое множество
+исполнителей (`backend vm`, а не `both`). `--backend native` при недоступном
+нативном исполнении — отказ (`E5005/NATIVE`), а не тихий переход на VM; `--backend
+--suite all` — usage error (exit 2).
 
 Проверено на настоящем расхождении: программа из D-67 (вид читается после
-`free`) — VM отвечает `true`, native падает, `lat test --cross` печатает
-`DIVERGED stale_view (VM saw bool true, native saw a failure)`.
-Гейт: `scripts/cross-check.sh` (3/3 на `scripts/cross.lat` — арифметика,
-`String`, `Vec`), тесты `crates/lattice-cli/tests/cross.rs` (5).
+`free`) — `--backend vm` даёт `ok`, `--backend native` даёт `FAILED`, умолчание
+(`both`) печатает `DIVERGED stale_view (VM saw bool true, native saw terminated by
+a signal)`. Гейт: `scripts/cross-check.sh` (3/3 на `scripts/cross.lat` —
+арифметика, `String`, `Vec`), тесты `crates/lattice-cli/tests/backend.rs` (10).
 
 ### CLI §15.2
 

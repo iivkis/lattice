@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The differential check itself (D-70): the same tests, two executors.
 #
-# `lat test --cross` runs every `#[test]` in the VM and natively, compares the two
-# verdicts, and reports `E5005/DIVERGENCE` when they differ. This script is the gate
+# `lat test --backend both` (the default) runs every `#[test]` in the VM and
+# natively, compares the two verdicts, and reports `E5005/DIVERGENCE` when they
+# differ. This script is the gate
 # form of that: it runs `scripts/cross.lat`, requires every test to say
 # `(vm == native)`, and reports an environment without a C compiler instead of
 # claiming a comparison that did not happen.
@@ -22,11 +23,11 @@ if [ ! -x "$LAT" ]; then
     exit 2
 fi
 
-out=$("$LAT" test "$root/scripts/cross.lat" --cross 2>&1)
+out=$("$LAT" test "$root/scripts/cross.lat" --backend both 2>&1)
 status=$?
 echo "$out"
 
-if printf '%s' "$out" | grep -q '^cross: skipped'; then
+if printf '%s' "$out" | grep -q '^native: skipped'; then
     # Not a failure of the tool: this host cannot run native code at all, and the
     # report says so. The Rust tests (`--test cross`) cover the mechanism itself.
     echo "cross: comparison skipped on this host (no C compiler)"
