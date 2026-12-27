@@ -86,6 +86,108 @@ fn run_native(name: &str, src: &str) -> (String, i64) {
     )
 }
 
+
+/// A view is the pointer it views, so it can be handed to a callee — and the
+/// callee's `requires` on the view's length is provable, because a cut with
+/// constant bounds has a length both executors agree on (D-82).
+#[test]
+fn a_slice_view_can_be_passed_where_a_slice_is_required() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn total(xs: &[Cell]) -> u64
+  requires xs.len() >= 2u64
+  eff() cost(time <= 32, work <= 32, mem <= 32)
+{
+  xs[0].n + xs[1].n
+}
+
+/// The empty view is the boundary of the same rule: `lo == hi` is a length of
+/// zero, which is a fact and not a trap.
+pub fn empty(xs: &[Cell]) -> u64
+  requires xs.len() >= 0u64
+  eff() cost(time <= 8, work <= 8, mem <= 8)
+{
+  0u64
+}
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let xs: Arr[Cell, 2] = [Cell { n: 4u64 }, Cell { n: 5u64 }];
+  let t = total(&xs[0u64..2u64]);
+  let e = empty(&xs[1u64..1u64]);
+  println!("{} {}", t, e);
+  0
+}
+"#;
+    vm_and_native("slice_view_call", src, "9 0\n");
+}
+
+/// A view bound to a name knows its own length, so indexing into it is proved
+/// the same way indexing into the array it views is (D-82).
+#[test]
+fn a_bound_slice_view_knows_its_length() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let xs: Arr[Cell, 2] = [Cell { n: 4u64 }, Cell { n: 5u64 }];
+  let sub = &xs[0u64..1u64];
+  let t = sub[0u64].n;
+  println!("{}", t);
+  0
+}
+"#;
+    vm_and_native("slice_view_binding", src, "4\n");
+}
+
+
+/// A view whose upper bound is a parameter has that bound as its length, so the
+/// callee's `requires` is provable exactly when the caller's own contract says
+/// the range fits — and refused when it does not (D-82).
+#[test]
+fn a_slice_view_with_a_variable_bound_needs_its_range_required() {
+    let guarded = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn total(xs: &[Cell]) -> u64
+  requires xs.len() >= 2u64
+  eff() cost(time <= 32, work <= 32, mem <= 32)
+{
+  xs[0].n + xs[1].n
+}
+
+pub fn take(xs: &[Cell], n: u64) -> u64
+  requires n >= 2u64 && n <= xs.len()
+  eff() cost(time <= 32, work <= 32, mem <= 32)
+{
+  total(&xs[0u64..n])
+}
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let xs: Arr[Cell, 2] = [Cell { n: 4u64 }, Cell { n: 5u64 }];
+  let t = take(&xs[0u64..2u64], 2u64);
+  println!("{}", t);
+  0
+}
+"#;
+    vm_and_native("slice_view_bound", guarded, "9\n");
+    // The same program without the range in the contract must be refused: a
+    // length that was never required is not a length that is known.
+    let unguarded = guarded.replace("  requires n >= 2u64 && n <= xs.len()\n", "  requires n >= 2u64\n");
+    let (code, text) = check("slice_view_bound_bad", &unguarded);
+    assert_ne!(code, 0, "an unrequired range must be refused: {text}");
+    assert!(
+        text.contains("E2002") && text.contains("slice bounds within the array"),
+        "{text}"
+    );
+}
+
 /// Both executors must print the same bytes, and the refusal rule for the same
 /// source must be the same too — one runtime is a bug report, not a proof.
 fn vm_and_native(name: &str, src: &str, expected: &str) {

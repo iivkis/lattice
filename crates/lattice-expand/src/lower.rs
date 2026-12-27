@@ -1315,6 +1315,37 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
             call_args,
             ..
         } if name.name == "len" && call_args.is_empty() => {
+            // A slice cut out of a *statically known* range has a known length:
+            // `x[a..b]` with constant bounds is exactly `b - a` elements, and
+            // the slice is only formed when `a <= b` (the same rule that makes
+            // the range's own obligations discharge), so the equality is exact
+            // rather than merely a bound. A variable bound is left symbolic
+            // here: this rewrite has no context, and the bound's ghost name may
+            // have been rebound since the view was formed. Those cases are
+            // covered where the bounds are still current — at the binding and at
+            // the call argument (DEVIATIONS D-82).
+            let view = match &recv.kind {
+                ExprKind::Unary {
+                    op: UnOp::Deref,
+                    expr,
+                } => expr.as_ref(),
+                _ => recv.as_ref(),
+            };
+            if let ExprKind::Index {
+                index,
+                range_end: Some(Some(hi)),
+                ..
+            } = &view.kind
+            {
+                if let (Some(lo), Some(hi)) = (
+                    lin_of(index).and_then(|l| l.as_constant()),
+                    lin_of(hi).and_then(|l| l.as_constant()),
+                ) {
+                    if lo <= hi {
+                        return Some(LinExpr::constant(hi - lo));
+                    }
+                }
+            }
             Some(LinExpr::var(format!("#len({})", expr_text(recv))))
         }
         ExprKind::Index {
@@ -7425,6 +7456,34 @@ impl<'a> Lowerer<'a> {
         }
         map.entry("ret".to_string()).or_insert(result_expr);
 
+        // A view handed straight to a callee carries its own length: the atom the
+        // precondition talks about is the text of this very argument, so the fact
+        // is stated here — after the result is bound, where the proof context is
+        // rebuilt, and while the bounds still mean what they meant when the view
+        // was formed. The range obligation `lo <= hi` holds at this point (the
+        // view could not have been formed otherwise), so `hi - lo` is its exact
+        // length, not merely a bound (D-82).
+        for arg in args {
+            let viewed = match &arg.kind {
+                ExprKind::Unary {
+                    op: UnOp::Deref | UnOp::MutRef,
+                    expr,
+                } => expr.as_ref(),
+                _ => arg,
+            };
+            if let ExprKind::Index {
+                index,
+                range_end: Some(Some(end)),
+                ..
+            } = &viewed.kind
+            {
+                if let (Some(lo), Some(hi)) = (lin_of(index), lin_of(&end)) {
+                    if let Some(len) = hi.checked_sub(&lo) {
+                        self.add_ghost_eq(LinExpr::var(format!("#len({})", expr_text(arg))), len);
+                    }
+                }
+            }
+        }
         for req in &sig.clauses.requires {
             let instantiated = subst(req, &map);
             let statement = format!("requires of {}: {}", sig.symbol, expr_text(&instantiated));
@@ -7616,15 +7675,42 @@ impl<'a> Lowerer<'a> {
                 return;
             }
         }
+        // A view carries the length of the range it was cut from, so a binding of
+        // `x[a..b]` knows its own length — whether it is written as the view or as
+        // `&x[a..b]`, which is the same pointer. The equality is sound because the
+        // range must satisfy `a <= b` for the view to be formed at all (a range
+        // already known to be inverted carries no fact: it traps first), which is
+        // also why an inverted literal is skipped here (DEVIATIONS D-82).
+        let viewed = match &value.kind {
+            ExprKind::Unary {
+                op: UnOp::Deref | UnOp::MutRef,
+                expr,
+            } => expr.as_ref(),
+            _ => value,
+        };
         if let ExprKind::Index {
             index,
             range_end: Some(Some(end)),
             ..
-        } = &value.kind
+        } = &viewed.kind
         {
-            if let (Some(lo), Some(hi)) = (lin_of(index), lin_of(end)) {
+            let bounds = (lin_of(index), lin_of(end));
+            let inverted = matches!(
+                (&bounds.0, &bounds.1),
+                (Some(lo), Some(hi))
+                    if lo.as_constant().zip(hi.as_constant()).is_some_and(|(a, b)| a > b)
+            );
+            if let (false, (Some(lo), Some(hi))) = (inverted, bounds) {
                 if let Some(len) = hi.checked_sub(&lo) {
                     self.add_ghost_eq(LinExpr::var(format!("#len({name})")), len);
+                    self.ranges.insert(
+                        format!("#len({name})"),
+                        VarRange {
+                            lo: Some(0),
+                            hi: None,
+                            integer: true,
+                        },
+                    );
                 }
             }
         }
@@ -16399,7 +16485,16 @@ impl<'a> Lowerer<'a> {
                     Some(len_lin.clone()),
                 ),
             };
-            self.emit(Op::SliceView, vec![base, idx_op, hi], vec![]);
+            // The view *is* the base pointer (erasure keeps the identity), so
+            // the expression has a value: passing `&xs[lo..hi]` to a callee must
+            // hand over that pointer, not `unit` (DEVIATIONS D-82).
+            let slice_ty = Type::new(TypeKind::Slice(Box::new(elem_ty.clone())), span);
+            let view = self.emit_typed(
+                Op::SliceView,
+                vec![base, idx_op, hi],
+                vec![],
+                slice_ty.clone(),
+            );
             let lo = lin_of_expr(recv, index);
             if let Some(lo) = lo {
                 let g = self.make_goal(
@@ -16426,8 +16521,8 @@ impl<'a> Lowerer<'a> {
                 self.obligation(ObligationKind::Index, g, span, "lia", None);
             }
             return Ok(IndexPlace::Slice(Typed {
-                op: Operand::Lit(LitVal::Unit),
-                ty: Type::new(TypeKind::Slice(Box::new(elem_ty)), span),
+                op: Operand::Value(view),
+                ty: slice_ty,
                 label: r.label,
             }));
         }

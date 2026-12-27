@@ -1760,6 +1760,16 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         let _ = writeln!(e.out, "  {v} = call {} @{f}({it} %v{operand})", it);
                     }
                 }
+                // A slice view is its base pointer: erasure keeps the value
+                // identity (`SliceView | CopySlice`), so both backends return
+                // the operand itself (DEVIATIONS D-82).
+                "slice_view" => {
+                    let v = d("slice_view");
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = getelementptr inbounds i8, ptr %v{operand}, i64 0"
+                    );
+                }
                 other => {
                     e.fail(format!("unsupported un op `{other}`"));
                 }

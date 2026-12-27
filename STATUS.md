@@ -16,8 +16,8 @@ D-72 — восемь мест, где обязательство тянуло �
 вакуумные доказательства в телах циклов, D-77 (см. ниже) — непроверяемую
 величину сдвига.
 
-Что осталось и как это читается: **39** открытых записей `DEVIATIONS.md`
-(11 «не сделано», 28 «частично») плюс 6 осознанных решений — это покрытие
+Что осталось и как это читается: **40** открытых записей `DEVIATIONS.md`
+(11 «не сделано», 29 «частично») плюс 5 осознанных решений — это покрытие
 функциональности, а не классы тихих ошибок. Известных расхождений исполнителей в
 дереве нет: последнее (**D-77** — величина сдвига) закрыто отказом на компиляции.
 `x << 64u64` теперь `E2002` с моделью-свидетелем, а не `DIVERGED` в рантайме;
@@ -57,7 +57,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Форматирование сверено прокси-оракулом (wasm-сборка `rustfmt`, edition 2021): он воспроизводит все 157 неизменённых `.rs` файлов дерева байт в байт, и по его выводу выправлены 7 файлов этой ветки — 0 расхождений осталось. Дерево собирается без предупреждений, но **пока CI не подтвердил гейт, это расхождение, а не «чисто»** |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **1064 passed, 0 failed, 74 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
+| `cargo test --workspace --offline --all-targets` | **1067 passed, 0 failed, 74 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | D-35 targeted | **29 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 18 — рендеринг (включая таблицу float-границ и паритет двух лестниц точности), паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |

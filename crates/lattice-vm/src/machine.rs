@@ -1517,6 +1517,10 @@ fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
             }
             _ => Ok(Value::Int(fit(-a.as_int().unwrap_or(0), ty)?)),
         },
+        // A slice view is the value it views: erasure keeps the identity of the
+        // base pointer (`SliceView | CopySlice` in `erase`), so the VM must
+        // agree with LLVM instead of refusing the instruction (DEVIATIONS D-82).
+        "slice_view" => Ok(a.clone()),
         "not" => match a {
             Value::Bool(b) => Ok(Value::Bool(!b)),
             _ => Ok(Value::Int(!a.as_int().unwrap_or(0))),
