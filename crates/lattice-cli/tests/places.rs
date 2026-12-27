@@ -177,7 +177,10 @@ pub fn main(cap: &Cap[stdio]) -> i64
     vm_and_native("slice_view_bound", guarded, "9\n");
     // The same program without the range in the contract must be refused: a
     // length that was never required is not a length that is known.
-    let unguarded = guarded.replace("  requires n >= 2u64 && n <= xs.len()\n", "  requires n >= 2u64\n");
+    let unguarded = guarded.replace(
+        "  requires n >= 2u64 && n <= xs.len()\n",
+        "  requires n >= 2u64\n",
+    );
     let (code, text) = check("slice_view_bound_bad", &unguarded);
     assert_ne!(code, 0, "an unrequired range must be refused: {text}");
     assert!(

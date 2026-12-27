@@ -13,7 +13,7 @@
 //! `module::Container::method` as well as by the shorter `Container::method`
 //! spelling, and a type is never shadowed by one of its own methods.
 
-use lattice_ast::surface::{Item, ImplItem, ItemKind, TraitItem, Type, TypeKind};
+use lattice_ast::surface::{ImplItem, Item, ItemKind, TraitItem, Type, TypeKind};
 use std::path::{Path, PathBuf};
 
 /// One `.lat` file, or one nested `mod` inside such a file, of the stdlib tree.
@@ -222,9 +222,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
                 let (kind, name, span) = match inner {
                     TraitItem::Fn(f) => ("method", f.name.name.clone(), f.span),
                     TraitItem::Const(c) => ("const", c.name.name.clone(), c.span),
-                    TraitItem::AssocType { name, span, .. } => {
-                        ("type", name.name.clone(), *span)
-                    }
+                    TraitItem::AssocType { name, span, .. } => ("type", name.name.clone(), *span),
                     TraitItem::Lemma(l) => ("lemma", l.name.name.clone(), l.span),
                 };
                 index.entries.push(entry(
@@ -245,9 +243,7 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
                 let (kind, name, span) = match inner {
                     ImplItem::Fn(f) => ("method", f.name.name.clone(), f.span),
                     ImplItem::Const(c) => ("const", c.name.name.clone(), c.span),
-                    ImplItem::AssocTypeDef { name, span, .. } => {
-                        ("type", name.name.clone(), *span)
-                    }
+                    ImplItem::AssocTypeDef { name, span, .. } => ("type", name.name.clone(), *span),
                 };
                 index.entries.push(entry(
                     Some(container.clone()),

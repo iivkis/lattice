@@ -11226,7 +11226,13 @@ impl<'a> Lowerer<'a> {
                         &expr.kind,
                         ExprKind::Path { path, args }
                             if args.is_empty() && path.segments.len() == 1
-                    ) || matches!(&expr.kind, ExprKind::Unary { op: UnOp::Deref, .. });
+                    ) || matches!(
+                        &expr.kind,
+                        ExprKind::Unary {
+                            op: UnOp::Deref,
+                            ..
+                        }
+                    );
                     if !whole_value {
                         if let TypeKind::Borrow { inner, .. } = &ty.kind {
                             if !self.value_has_address(inner) {
@@ -13044,7 +13050,12 @@ impl<'a> Lowerer<'a> {
             vec![buffer, shift, cap_value, source],
             vec![],
         );
-        self.annotate_call(copied, vec![], vec![path_type("u64", span)], BTreeMap::new());
+        self.annotate_call(
+            copied,
+            vec![],
+            vec![path_type("u64", span)],
+            BTreeMap::new(),
+        );
         let refused = self.const_operand(-1, path_type("u64", span));
         let cond = self.emit(
             Op::Cmp(lattice_ast::core::CmpPred::Ne),
@@ -13383,7 +13394,10 @@ impl<'a> Lowerer<'a> {
         ops: &[u32],
         span: Span,
     ) -> Result<Option<Typed>, Diagnostic> {
-        if !matches!(head_name(receiver).as_str(), "StringBuf" | "ByteBuf" | "DynVec") {
+        if !matches!(
+            head_name(receiver).as_str(),
+            "StringBuf" | "ByteBuf" | "DynVec"
+        ) {
             return Ok(None);
         }
         let u64_ty = || path_type("u64", span);
@@ -13550,10 +13564,7 @@ impl<'a> Lowerer<'a> {
                 );
                 let result_ty = named_type(
                     "Result",
-                    vec![
-                        TypeArg::Type(unit_ty),
-                        TypeArg::Type(err_ty.clone()),
-                    ],
+                    vec![TypeArg::Type(unit_ty), TypeArg::Type(err_ty.clone())],
                     span,
                 );
                 let err_ty_ok = err_ty.clone();
@@ -13563,9 +13574,10 @@ impl<'a> Lowerer<'a> {
                 // (`lat_str_push`/`lat_vec_push` add one under the same guard).
                 let length_atom = LinExpr::var(format!("#v{length}"));
                 let cap_atom = LinExpr::constant(i128::from(capacity));
-                let ok_hyps = vec![
-                    length_atom.clone().sub(&cap_atom).add(&LinExpr::constant(1)),
-                ];
+                let ok_hyps = vec![length_atom
+                    .clone()
+                    .sub(&cap_atom)
+                    .add(&LinExpr::constant(1))];
                 let err_hyps = vec![cap_atom.sub(&length_atom)];
                 self.lower_result_branch(
                     cond,
@@ -13750,12 +13762,10 @@ impl<'a> Lowerer<'a> {
             // (DEVIATIONS D-79).
             "get" if head_name(receiver) == "DynVec" => {
                 if ops.len() != 2 {
-                    return Err(Diagnostic::new(
-                        ErrorCode::Type,
-                        span,
-                        "`get` expects an index",
-                    )
-                    .with_subcode("TYPE_MISMATCH"));
+                    return Err(
+                        Diagnostic::new(ErrorCode::Type, span, "`get` expects an index")
+                            .with_subcode("TYPE_MISMATCH"),
+                    );
                 }
                 let element = dynvec_element(receiver).ok_or_else(|| {
                     Diagnostic::new(
@@ -14360,11 +14370,7 @@ impl<'a> Lowerer<'a> {
                     path_type("u64", span),
                 );
                 let shift = self.const_operand(8, path_type("u64", span));
-                self.fmt_void_call(
-                    "__lat_str_push_buf",
-                    vec![acc, value, shift, length],
-                    span,
-                );
+                self.fmt_void_call("__lat_str_push_buf", vec![acc, value, shift, length], span);
             }
             "bool" => {
                 // A `bool` is `i1` in the LIR and the runtime formatter takes it
@@ -14715,11 +14721,7 @@ impl<'a> Lowerer<'a> {
     /// silently converted value. The elements are stored one by one into a
     /// block, which gives both backends the same representation and lets the
     /// promotion pass keep a non-escaping array on the frame.
-    fn lower_array_literal(
-        &mut self,
-        elems: &[Expr],
-        span: Span,
-    ) -> Result<Typed, Diagnostic> {
+    fn lower_array_literal(&mut self, elems: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
         let expected = self.expected.as_ref().and_then(|ty| {
             (head_name(ty) == "Arr")
                 .then(|| Self::fixed_array(ty))
@@ -17100,10 +17102,8 @@ impl<'a> Lowerer<'a> {
                     Vec::new(),
                     path_type("u64", span),
                 );
-                let first = self.const_operand(
-                    i128::from(buffer_data_offset(1)),
-                    path_type("u64", span),
-                );
+                let first =
+                    self.const_operand(i128::from(buffer_data_offset(1)), path_type("u64", span));
                 let view_ty = borrowed_type(path_type("str", span), span);
                 let data = self.emit_typed(
                     Op::SliceAt { ty: "u8".into() },
@@ -17120,19 +17120,17 @@ impl<'a> Lowerer<'a> {
             // Bytes are not text: a `ByteBuf` view says `&[u8]`, and calling
             // it a string would be the substitution this ABI exists to
             // prevent. A vector is not text either, and has `as_slice`.
-            "as_str" if matches!(head.as_str(), "ByteBuf" | "DynVec") => {
-                Err(Diagnostic::new(
-                    ErrorCode::Type,
-                    span,
-                    format!(
-                        "`{head}::as_str` is not a string: the view that carries a length \
+            "as_str" if matches!(head.as_str(), "ByteBuf" | "DynVec") => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`{head}::as_str` is not a string: the view that carries a length \
                          exists now, and its kind is part of the type — a byte buffer is \
                          `&[u8]` (`as_bytes`) and a vector is `&[T]` (`as_slice`) \
                          (DEVIATIONS D-01.5)"
-                    ),
-                )
-                .with_subcode("TYPE_MISMATCH"))
-            }
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH")),
             "as_str" => Ok(Typed {
                 op: Operand::Value(base),
                 ty: borrowed_type(path_type("str", span), span),
@@ -20308,15 +20306,7 @@ fn is_addressable_at_runtime(ty: &Type) -> bool {
         TypeKind::Own(inner) => is_addressable_at_runtime(inner),
         TypeKind::Path { .. } => matches!(
             head_name(ty).as_str(),
-            "Arr"
-                | "Bytes"
-                | "Str"
-                | "str"
-                | "String"
-                | "Vec"
-                | "DynVec"
-                | "StringBuf"
-                | "ByteBuf"
+            "Arr" | "Bytes" | "Str" | "str" | "String" | "Vec" | "DynVec" | "StringBuf" | "ByteBuf"
         ),
         _ => false,
     }

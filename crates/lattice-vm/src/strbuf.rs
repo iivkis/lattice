@@ -319,7 +319,9 @@ pub fn execute(
         "buf_from_str" => {
             require(args, 4, operation)?;
             let Value::Ptr(base) = args[0] else {
-                return Err(Trap::Runtime("`from_str` destination is not a buffer".into()));
+                return Err(Trap::Runtime(
+                    "`from_str` destination is not a buffer".into(),
+                ));
             };
             let shift = args[1].as_int().unwrap_or(0).max(0) as usize;
             let capacity = args[2].as_int().unwrap_or(0).max(0) as usize;

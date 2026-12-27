@@ -1094,11 +1094,7 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
         "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
         "push_buf" => match (arg(0), arg(1), num(2), num(3)) {
             (Some(acc), Some(base), Some(shift), Some(len)) => (
-                e.need_intrinsic(
-                    "lat_str_push_buf",
-                    "ptr",
-                    &["ptr", "ptr", "i64", "i64"],
-                ),
+                e.need_intrinsic("lat_str_push_buf", "ptr", &["ptr", "ptr", "i64", "i64"]),
                 "ptr",
                 vec![acc, base, shift, len],
             ),
@@ -1465,7 +1461,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         "  {v} = insertvalue {{ ptr, i64 }} %litpair{tag}, i64 {n}, 1"
                     );
                 } else {
-                    let _ = writeln!(e.out, "  {v} = getelementptr inbounds i8, ptr {data}, i64 0");
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = getelementptr inbounds i8, ptr {data}, i64 0"
+                    );
                 }
                 return;
             }
@@ -1544,10 +1543,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 let rhs_ty = e.ty_of(rhs);
                 // `text_parts` reports a non-view operand itself; a failed
                 // comparison emits nothing rather than a malformed call.
-                let (Some((lp, ln)), Some((rp, rn))) = (
-                    text_parts(e, *lhs, &lhs_ty),
-                    text_parts(e, *rhs, &rhs_ty),
-                ) else {
+                let (Some((lp, ln)), Some((rp, rn))) =
+                    (text_parts(e, *lhs, &lhs_ty), text_parts(e, *rhs, &rhs_ty))
+                else {
                     return;
                 };
                 let cmp = e.need_intrinsic("lat_view_cmp", "i64", &["ptr", "i64", "ptr", "i64"]);
@@ -2106,10 +2104,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             if matches!(e.types.get(v0), Some(LirTy::Slice { .. })) {
                 // The slice carries its own live count; the allocation behind it
                 // may be longer (D-01.4).
-                let _ = writeln!(
-                    e.out,
-                    "  {v} = extractvalue {{ ptr, i64 }} %v{v0}, 1"
-                );
+                let _ = writeln!(e.out, "  {v} = extractvalue {{ ptr, i64 }} %v{v0}, 1");
             } else {
                 let f = e.need_intrinsic("lat_alloc_len", "i64", &["ptr"]);
                 let _ = writeln!(e.out, "  {v} = call i64 @{f}(ptr %v{v0})");
@@ -3553,7 +3548,11 @@ mod tests {
 
     #[test]
     fn zeroize_is_a_real_memset() {
-        let p = program(vec![LirInstr::Zeroize(0)], vec![None], LirTerm::Ret(vec![], Vec::new()));
+        let p = program(
+            vec![LirInstr::Zeroize(0)],
+            vec![None],
+            LirTerm::Ret(vec![], Vec::new()),
+        );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.memset.p0.i64"));
         assert!(ir.contains(", i8 0,"));

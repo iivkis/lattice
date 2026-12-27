@@ -455,9 +455,17 @@ pub mod inner {
             method.contains("method") && method.contains("fn norm(&self) -> u64"),
             "{method}"
         );
-        let full = call_at(&root, "GET_SIGNATURE", r#""path":"core::tree::Point::norm""#);
+        let full = call_at(
+            &root,
+            "GET_SIGNATURE",
+            r#""path":"core::tree::Point::norm""#,
+        );
         assert!(full.contains("core::tree::Point::norm"), "{full}");
-        let nested = call_at(&root, "GET_SIGNATURE", r#""path":"core::tree::inner::depth""#);
+        let nested = call_at(
+            &root,
+            "GET_SIGNATURE",
+            r#""path":"core::tree::inner::depth""#,
+        );
         assert!(
             nested.contains("pub fn depth() -> u64"),
             "a nested module keeps its own items: {nested}"
@@ -486,8 +494,13 @@ pub mod inner {
     /// worse than none.
     #[test]
     fn every_indexed_example_is_a_program_that_checks() {
-        let index = lattice_tool::stdlib_index::build(std::path::Path::new(&stdlib_root())).unwrap();
-        let examples: Vec<_> = index.entries.iter().filter(|e| e.example.is_some()).collect();
+        let index =
+            lattice_tool::stdlib_index::build(std::path::Path::new(&stdlib_root())).unwrap();
+        let examples: Vec<_> = index
+            .entries
+            .iter()
+            .filter(|e| e.example.is_some())
+            .collect();
         assert!(
             !examples.is_empty(),
             "no #[example] in stdlib: GET_EXAMPLE would answer nothing"

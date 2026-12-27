@@ -462,7 +462,10 @@ pub fn main(cap: &Cap[stdio]) -> i64
     let o = lat(&["check", p.to_str().unwrap()]);
     let text = format!("{}{}", stdout(&o), stderr(&o));
     assert_ne!(o.status.code(), Some(0), "{text}");
-    assert!(text.contains("BUFFER_CAPACITY") && text.contains("D-01.4"), "{text}");
+    assert!(
+        text.contains("BUFFER_CAPACITY") && text.contains("D-01.4"),
+        "{text}"
+    );
 }
 
 /// `StringBuf::from_str` copies the text into a fixed capacity: the accepted
@@ -586,7 +589,10 @@ fn debug_of_a_buffer_is_refused() {
     let o = lat(&["check", p.to_str().unwrap()]);
     let text = format!("{}{}", stdout(&o), stderr(&o));
     assert_ne!(o.status.code(), Some(0), "{text}");
-    assert!(text.contains("FMT_SPEC") && text.contains("D-01.4"), "{text}");
+    assert!(
+        text.contains("FMT_SPEC") && text.contains("D-01.4"),
+        "{text}"
+    );
 }
 
 /// An index into a view is an index into the *data*, whatever its offset: the

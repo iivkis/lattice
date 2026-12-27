@@ -2714,7 +2714,10 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                         check_lir_values(defined, &f.name, r.id, [*base, *begin, *end], &site)?;
                     }
                     LirInstr::SliceAt {
-                        base, begin, length, ..
+                        base,
+                        begin,
+                        length,
+                        ..
                     } => {
                         check_lir_values(defined, &f.name, r.id, [*base, *begin, *length], &site)?;
                     }

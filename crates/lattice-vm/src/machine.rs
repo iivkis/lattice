@@ -572,13 +572,11 @@ impl<'p> Machine<'p> {
                         // the parameter's own id still holds the *incoming*
                         // value. The exit names the final one, and the caller
                         // writes it back into its operand (DEVIATIONS D-79).
-                        let final_value = match writebacks
-                            .iter()
-                            .find(|(slot, _)| *slot as usize == index)
-                        {
-                            Some((_, id)) => self.value(&env, *id)?,
-                            None => self.value(&env, *param)?,
-                        };
+                        let final_value =
+                            match writebacks.iter().find(|(slot, _)| *slot as usize == index) {
+                                Some((_, id)) => self.value(&env, *id)?,
+                                None => self.value(&env, *param)?,
+                            };
                         updates.push((index, final_value));
                     }
                     break Ok(RunOutcome {
@@ -802,12 +800,13 @@ impl<'p> Machine<'p> {
                 let Value::Ptr(p) = p else {
                     return Err(Trap::Unsupported("offset of a non-pointer".into()));
                 };
-                let moved = i128::from(p).checked_add(i.checked_mul(size).ok_or_else(|| {
-                    Trap::Unsupported("pointer offset overflow".into())
-                })?);
-                let moved = moved.filter(|v| (0..=u32::MAX as i128).contains(v)).ok_or_else(|| {
-                    Trap::Unsupported("pointer offset out of the arena".into())
-                })?;
+                let moved = i128::from(p).checked_add(
+                    i.checked_mul(size)
+                        .ok_or_else(|| Trap::Unsupported("pointer offset overflow".into()))?,
+                );
+                let moved = moved
+                    .filter(|v| (0..=u32::MAX as i128).contains(v))
+                    .ok_or_else(|| Trap::Unsupported("pointer offset out of the arena".into()))?;
                 Some(Value::Ptr(moved as u32))
             }
             LirInstr::MakeSlice {
@@ -835,9 +834,11 @@ impl<'p> Machine<'p> {
                 };
                 let begin = self.value(env, *begin)?.as_int().unwrap_or(0);
                 let size = i128::from(elem.size().unwrap_or(1));
-                let moved = i128::from(ptr).checked_add(begin.checked_mul(size).ok_or_else(|| {
-                    Trap::Unsupported("slice address overflow".into())
-                })?);
+                let moved = i128::from(ptr).checked_add(
+                    begin
+                        .checked_mul(size)
+                        .ok_or_else(|| Trap::Unsupported("slice address overflow".into()))?,
+                );
                 let moved = moved
                     .filter(|v| (0..=u32::MAX as i128).contains(v))
                     .ok_or_else(|| Trap::Unsupported("slice address out of the arena".into()))?;

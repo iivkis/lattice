@@ -252,11 +252,9 @@ fn materialize_derived_value(
             match resolve_ref(schema, id, 0)? {
                 // A view of wider elements is a run of values, not a byte
                 // sequence; decoding it as bytes would invent a shape.
-                schema::DeriveType::Vec(inner) if !is_byte_elem(schema, inner)? => {
-                    Err(Trap::Runtime(
-                        "a view of non-byte elements reached derive as bytes".into(),
-                    ))
-                }
+                schema::DeriveType::Vec(inner) if !is_byte_elem(schema, inner)? => Err(
+                    Trap::Runtime("a view of non-byte elements reached derive as bytes".into()),
+                ),
                 // Where the schema names the kind too, the two must agree.
                 schema::DeriveType::Str => Ok(Value::Str(view_text(bytes, *text)?)),
                 schema::DeriveType::Bytes => {
