@@ -161,3 +161,35 @@ fn a_summary_decides_a_relational_goal_across_a_chain() {
     let output = lat(&["check", path.to_str().unwrap()]);
     assert_ne!(output.status.code(), Some(0), "{}", stdout(&output));
 }
+
+/// The value this file's doc comment is about: the shape of the *obligation*, not
+/// the size of the prefix, decides the cost.
+///
+/// Ninety-six checked additions with an assertion per step (192 obligations, and
+/// the assertions relate two links of the chain) used to take 8.4 s in a debug
+/// build, because every obligation re-derived the whole summary chain and hashed
+/// the whole prefix into its certificate identifier. The bound below is a
+/// regression guard with an order of magnitude of headroom, not a benchmark: a
+/// quadratic step would break it, and machine load would not.
+#[test]
+fn ninety_six_steps_with_an_assertion_each_stay_cheap() {
+    let mut src = String::from(
+        "pub fn f(n: u64) -> u64\n  requires n < 100\n  eff() cost(time <= 512, work <= 512, mem = 0)\n{\n  let a0 = n + 1u64;\n  assert a0 >= n;\n",
+    );
+    for i in 1..=96 {
+        src.push_str(&format!("  let a{i} = a{} + 1u64;\n", i - 1));
+        src.push_str(&format!("  assert a{i} >= a{};\n", i - 1));
+    }
+    src.push_str("  a96\n}\n");
+    let path = scratch("ninety_six", &src);
+    let start = std::time::Instant::now();
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let elapsed = start.elapsed();
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains("E2002"), "{text}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(3),
+        "96 steps took {elapsed:?}: the obligation grew with the prefix again"
+    );
+}

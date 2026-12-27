@@ -3199,8 +3199,12 @@ struct FoldSpec {
 struct Attachment {
     /// Facts the obligation may use, in context order.
     facts: Vec<LinExpr>,
-    /// Derived facts with their derivations, attached one per summary.
-    summaries: Vec<Summary>,
+    /// Derived facts with their derivations, in dependency order. These are
+    /// pointers into the lowering's own table, so an obligation costs a pointer
+    /// per entry instead of a copy of the chain.
+    summaries: Vec<std::rc::Rc<Summary>>,
+    /// The entries of `summaries` whose facts this obligation may use.
+    summary_roots: Vec<usize>,
     /// Range facts, restricted to the variables this obligation mentions.
     ranges: Vec<(String, VarRange)>,
     /// Every variable the obligation mentions, including summary roots.
@@ -3231,12 +3235,10 @@ struct SpineEntry {
     /// recognised by value — and only for a variable whose summary this obligation
     /// actually attached, so nothing is dropped without being replaced.
     definition: (LinExpr, LinExpr),
-    /// Declared facts each derivation uses, in weight order: this step's
-    /// definition, then the parent summary's premises of the same direction.
-    forward_premises: Vec<LinExpr>,
-    backward_premises: Vec<LinExpr>,
-    forward_weights: Vec<Fraction>,
-    backward_weights: Vec<Fraction>,
+    /// The multiplier of this step: `x = step*source + constant`.
+    step: i128,
+    /// This entry's `(forward, backward)` summaries in `Lowerer::summary_table`.
+    summaries: (usize, usize),
 }
 
 impl SpineEntry {
@@ -3279,6 +3281,161 @@ fn affine_step(ab: &LinExpr, var: &str) -> Option<(String, i128, i128)> {
     ))
 }
 
+/// The hypotheses of the current point of the program, with the two indexes the
+/// lowering needs to answer questions about them in constant time.
+///
+/// Both questions used to be full scans: "which hypotheses mention `x`?" (built
+/// from scratch for every obligation) and "is `h` itself a hypothesis?" (asked
+/// inside a scan over all hypotheses, which made recovering a definition
+/// `x = e` quadratic in the size of the prefix). The list is the single source of
+/// truth; the indexes are derived from it by the same three mutators, so they
+/// cannot drift: `push`/`extend` add, and `assign`/`truncate`/`retain` rebuild.
+#[derive(Default)]
+struct Hypotheses {
+    list: Vec<LinExpr>,
+    /// Positions of the hypotheses that mention a variable, by variable name.
+    by_name: HashMap<String, Vec<usize>>,
+    /// Positions of the hypotheses with no variables. A constant contradiction
+    /// closes any goal, so the attachment needs them for every obligation.
+    constants: Vec<usize>,
+    /// Positions of the hypotheses by a fingerprint of their exact content, so
+    /// "is the opposite direction also present?" is a lookup over a handful of
+    /// candidates. The fingerprint only narrows the search: every candidate is
+    /// still compared structurally, so a collision costs time, never an answer.
+    by_fingerprint: HashMap<u64, Vec<usize>>,
+    /// Each hypothesis's fingerprint of its negation, when that negation is
+    /// representable. This is what makes "the opposite direction is also a
+    /// hypothesis" one lookup per candidate instead of one built expression.
+    negated_fingerprints: Vec<Option<u64>>,
+}
+
+/// A deterministic fingerprint of a linear expression. `LinExpr::hash` follows the
+/// map's order, so equal expressions fingerprint equally.
+fn fingerprint(hypothesis: &LinExpr) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hypothesis.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether `b` is exactly `-a`, decided structurally: no negation is materialised,
+/// and an overflowing negation is "no such hypothesis".
+fn is_negation(a: &LinExpr, b: &LinExpr) -> bool {
+    if a.coeffs.len() != b.coeffs.len() {
+        return false;
+    }
+    if a.constant.checked_neg() != Some(b.constant) {
+        return false;
+    }
+    a.coeffs.iter().all(|(name, coefficient)| {
+        coefficient
+            .checked_neg()
+            .and_then(|negated| b.coeffs.get(name).copied().map(|other| other == negated))
+            == Some(true)
+    })
+}
+
+impl Hypotheses {
+    fn index_one(&mut self, position: usize, hypothesis: &LinExpr) {
+        for name in hypothesis.coeffs.keys() {
+            self.by_name.entry(name.clone()).or_default().push(position);
+        }
+        if hypothesis.coeffs.is_empty() {
+            self.constants.push(position);
+        }
+        self.by_fingerprint
+            .entry(fingerprint(hypothesis))
+            .or_default()
+            .push(position);
+        let negated = hypothesis
+            .coeffs
+            .iter()
+            .map(|(name, coefficient)| coefficient.checked_neg().map(|other| (name.clone(), other)))
+            .collect::<Option<Vec<(String, i128)>>>()
+            .zip(hypothesis.constant.checked_neg())
+            .map(|(coeffs, constant)| {
+                fingerprint(&LinExpr {
+                    coeffs: coeffs.into_iter().collect(),
+                    constant,
+                })
+            });
+        self.negated_fingerprints.push(negated);
+    }
+
+    fn push(&mut self, hypothesis: LinExpr) {
+        let position = self.list.len();
+        self.index_one(position, &hypothesis);
+        self.list.push(hypothesis);
+    }
+
+    fn extend(&mut self, hypotheses: impl IntoIterator<Item = LinExpr>) {
+        for hypothesis in hypotheses {
+            self.push(hypothesis);
+        }
+    }
+
+    fn assign(&mut self, list: Vec<LinExpr>) {
+        self.list = list;
+        self.by_name.clear();
+        self.constants.clear();
+        self.by_fingerprint.clear();
+        self.negated_fingerprints.clear();
+        for position in 0..self.list.len() {
+            let hypothesis = self.list[position].clone();
+            self.index_one(position, &hypothesis);
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.list.len() {
+            let kept = self.list[..len].to_vec();
+            self.assign(kept);
+        }
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&LinExpr) -> bool) {
+        let kept: Vec<LinExpr> = self.list.drain(..).filter(keep).collect();
+        self.assign(kept);
+    }
+
+    fn positions(&self, name: &str) -> &[usize] {
+        self.by_name.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn constants(&self) -> &[usize] {
+        &self.constants
+    }
+
+    /// Whether the hypothesis at `position` also has its opposite in the list —
+    /// the condition that makes it an equality rather than a one-sided bound.
+    fn contains_negation_at(&self, position: usize) -> bool {
+        let Some(negated) = self.negated_fingerprints[position] else {
+            return false;
+        };
+        let Some(candidates) = self.by_fingerprint.get(&negated) else {
+            return false;
+        };
+        candidates
+            .iter()
+            .any(|candidate| is_negation(&self.list[position], &self.list[*candidate]))
+    }
+}
+
+impl std::iter::FromIterator<LinExpr> for Hypotheses {
+    fn from_iter<I: IntoIterator<Item = LinExpr>>(iter: I) -> Self {
+        let mut hypotheses = Hypotheses::default();
+        hypotheses.extend(iter);
+        hypotheses
+    }
+}
+
+impl std::ops::Deref for Hypotheses {
+    type Target = Vec<LinExpr>;
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
 #[allow(dead_code)]
 pub struct Lowerer<'a> {
     table: &'a TypeTable,
@@ -3318,7 +3475,10 @@ pub struct Lowerer<'a> {
     rets: Vec<Type>,
     env: Vec<BTreeMap<String, Bind>>,
     /// Linear hypotheses in force (loop guards, branch refinements, ranges).
-    hyps: Vec<LinExpr>,
+    hyps: Hypotheses,
+    /// The summaries recorded so far in this function, in dependency order. An
+    /// obligation carries a prefix of it.
+    summary_table: Vec<std::rc::Rc<Summary>>,
     /// Telescoped definitions in force. Cleared whenever `hyps` is restored or
     /// captured, because a summary may only restate facts the current path has.
     spine: HashMap<String, SpineEntry>,
@@ -3445,7 +3605,8 @@ impl<'a> Lowerer<'a> {
             params: Vec::new(),
             rets: Vec::new(),
             env: vec![BTreeMap::new()],
-            hyps: Vec::new(),
+            hyps: Hypotheses::default(),
+            summary_table: Vec::new(),
             spine: HashMap::new(),
             scope_snapshots: Vec::new(),
             ranges: BTreeMap::new(),
@@ -4257,6 +4418,7 @@ impl<'a> Lowerer<'a> {
         for summary in attachment.summaries {
             g = g.with_summary(summary);
         }
+        g = g.with_summary_roots(attachment.summary_roots);
         for (variable, range) in attachment.ranges {
             g = g.with_range(variable, range);
         }
@@ -4281,6 +4443,7 @@ impl<'a> Lowerer<'a> {
         for summary in attachment.summaries {
             g = g.with_summary(summary);
         }
+        g = g.with_summary_roots(attachment.summary_roots);
         for (variable, range) in attachment.ranges {
             g = g.with_range(variable, range);
         }
@@ -4316,65 +4479,44 @@ impl<'a> Lowerer<'a> {
         if self.hyps.is_empty() {
             return attachment;
         }
-        // One pass to index which hypotheses mention which variable, so the walk
-        // visits each hypothesis at most once instead of scanning the context per
-        // discovered variable.
-        let mut index: HashMap<&str, Vec<usize>> = HashMap::with_capacity(self.hyps.len());
-        for (position, hypothesis) in self.hyps.iter().enumerate() {
-            for name in hypothesis.coeffs.keys() {
-                index.entry(name.as_str()).or_default().push(position);
-            }
-        }
         let seeds: Vec<&str> = seeds
             .flat_map(|seed| seed.coeffs.keys().map(String::as_str))
             .collect();
-        // Attaching a summary makes the definitions it replaces droppable, and a
-        // dropped definition can take its other variables out of the cone — which
-        // can make a further summary the only way to reach a fact. So the walk is a
-        // fixpoint: repeat it until the set of attached summaries stops growing.
-        let (attached, keep) = self.walk_context(&index, &seeds);
-        for (position, hypothesis) in self.hyps.iter().enumerate() {
-            if hypothesis.coeffs.is_empty() && hypothesis.constant > 0 {
-                // A constant contradiction closes any goal; keep it.
-                attachment.facts.push(hypothesis.clone());
-                continue;
-            }
-            if keep[position] {
-                attachment.facts.push(hypothesis.clone());
-            }
+        let (attached, kept) = self.walk_context(&seeds);
+        // A constant contradiction closes any goal, so it is kept for every
+        // obligation; the rest of the context is the walk's result.
+        let mut carried: Vec<usize> = kept;
+        carried.extend(
+            self.hyps
+                .constants()
+                .iter()
+                .copied()
+                .filter(|position| self.hyps[*position].constant > 0),
+        );
+        carried.sort_unstable();
+        carried.dedup();
+        for position in &carried {
+            attachment.facts.push(self.hyps[*position].clone());
         }
+        // An obligation carries a prefix of the function's summary table — the
+        // entries recorded so far — and names the ones it uses as roots. Sharing
+        // the entries keeps a goal's summaries independent of the chain length.
+        let mut roots: Vec<usize> = Vec::new();
         for variable in &attached {
             if let Some(entry) = self.spine.get(variable) {
-                if let (Some(forward), Some(backward)) =
-                    (entry.forward_fact(variable), entry.backward_fact(variable))
-                {
-                    // The facts enter the context through `summaries` only: adding
-                    // them here as well would put every summary fact in the context
-                    // twice, which is both wasted work and, for the reduction, two
-                    // identical rows to keep straight.
-                    attachment.summaries.push(Summary {
-                        fact: forward,
-                        premises: entry.forward_premises.clone(),
-                        derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(
-                            entry.forward_weights.clone(),
-                        ))),
-                    });
-                    attachment.summaries.push(Summary {
-                        fact: backward,
-                        premises: entry.backward_premises.clone(),
-                        derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(
-                            entry.backward_weights.clone(),
-                        ))),
-                    });
-                }
+                roots.push(entry.summaries.0);
+                roots.push(entry.summaries.1);
             }
         }
+        if let Some(last) = roots.iter().max() {
+            attachment.summaries = self.summary_table[..=*last].to_vec();
+        }
+        roots.sort_unstable();
+        attachment.summary_roots = roots;
         let mut variables = attached.clone();
         variables.extend(seeds.iter().map(|seed| seed.to_string()));
-        for (position, hypothesis) in self.hyps.iter().enumerate() {
-            if keep[position] {
-                variables.extend(hypothesis.coeffs.keys().cloned());
-            }
+        for position in &carried {
+            variables.extend(self.hyps[*position].coeffs.keys().cloned());
         }
         for variable in &variables {
             attachment.variables.insert(variable.clone());
@@ -4394,17 +4536,9 @@ impl<'a> Lowerer<'a> {
 
     /// One walk of the context. Returns the variables whose summaries this walk
     /// attaches, and which hypotheses it keeps.
-    fn walk_context(
-        &self,
-        index: &HashMap<&str, Vec<usize>>,
-        seeds: &[&str],
-    ) -> (HashSet<String>, Vec<bool>) {
-        // A summary answers a question about one variable ("is this in range?", "can
-        // this be added?"). A goal that relates several variables needs the relation
-        // between them, which is the definitions — so such a goal keeps them and the
-        // walk stays exactly as it was before summaries existed.
-        let summarised = seeds.len() == 1;
+    fn walk_context(&self, seeds: &[&str]) -> (HashSet<String>, Vec<usize>) {
         let mut keep = vec![false; self.hyps.len()];
+        let mut kept: Vec<usize> = Vec::new();
         let mut summaries: HashSet<String> = HashSet::new();
         let mut visited: HashSet<&str> = HashSet::new();
         let mut queue: Vec<&str> = seeds.to_vec();
@@ -4412,12 +4546,7 @@ impl<'a> Lowerer<'a> {
             if !visited.insert(variable) {
                 continue;
             }
-            let entry = if summarised {
-                self.spine.get(variable)
-            } else {
-                None
-            };
-            if let Some(entry) = entry {
+            if let Some(entry) = self.spine.get(variable) {
                 // A summarised variable stands for its summary: the root joins the
                 // walk, the intermediate variables of the chain do not.
                 summaries.insert(variable.to_string());
@@ -4426,10 +4555,8 @@ impl<'a> Lowerer<'a> {
                 }
                 continue;
             }
-            let Some(positions) = index.get(variable) else {
-                continue;
-            };
-            for position in positions.iter().copied() {
+            for position in self.hyps.positions(variable) {
+                let position = *position;
                 if keep[position] {
                     continue;
                 }
@@ -4437,12 +4564,7 @@ impl<'a> Lowerer<'a> {
                 // variable's summary, and the summary's root joins the walk. Both
                 // halves happen in this one place, so a dropped definition always
                 // has its summary attached instead.
-                let defined = if summarised {
-                    self.replaced_definition(&self.hyps[position])
-                } else {
-                    None
-                };
-                if let Some(defined) = defined {
+                if let Some(defined) = self.replaced_definition(&self.hyps[position]) {
                     if let Some(entry) = self.spine.get(&defined) {
                         summaries.insert(defined.clone());
                         if entry.root.as_str() != defined {
@@ -4452,10 +4574,11 @@ impl<'a> Lowerer<'a> {
                     continue;
                 }
                 keep[position] = true;
+                kept.push(position);
                 queue.extend(self.hyps[position].coeffs.keys().map(String::as_str));
             }
         }
-        (summaries, keep)
+        (summaries, kept)
     }
 
     /// The summarised variable whose definition `hypothesis` is, if any.
@@ -4497,7 +4620,8 @@ impl<'a> Lowerer<'a> {
         context: &(Vec<LinExpr>, BTreeMap<String, VarRange>),
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let old_hyps = std::mem::replace(&mut self.hyps, context.0.clone());
+        let old_hyps = std::mem::take(&mut self.hyps);
+        self.hyps.assign(context.0.clone());
         let old_ranges = std::mem::replace(&mut self.ranges, context.1.clone());
         let result = f(self);
         self.hyps = old_hyps;
@@ -4576,7 +4700,7 @@ impl<'a> Lowerer<'a> {
         for constraint in goal.context_constraints() {
             add(&constraint.expr);
         }
-        for hyp in &self.hyps {
+        for hyp in self.hyps.iter() {
             add(hyp);
         }
         for case in &self.require_cases {
@@ -4980,16 +5104,8 @@ impl<'a> Lowerer<'a> {
         let previous = self.spine.remove(&var);
         // Compose with the *source's* summary, not with this variable's previous
         // one: the chain is `x = k*y + c` over `y = k'*root + c'`.
-        let parent = self.spine.get(&source).cloned();
-        let (
-            root,
-            scale,
-            offset,
-            forward_premises,
-            backward_premises,
-            forward_weights,
-            backward_weights,
-        ) = match parent.as_ref() {
+        let parent = self.spine.get(&source);
+        let (root, scale, offset, inherited) = match parent {
             Some(parent) => {
                 let Some(scale) = parent.scale.checked_mul(coefficient) else {
                     return;
@@ -5000,68 +5116,70 @@ impl<'a> Lowerer<'a> {
                 let Some(offset) = shift.checked_add(constant) else {
                     return;
                 };
-                let mut forward_premises = vec![definition.clone()];
-                forward_premises.extend(parent.forward_premises.iter().cloned());
-                let mut backward_premises = vec![definition.clone()];
-                backward_premises.extend(parent.backward_premises.iter().cloned());
-                let step = Fraction::from_int(coefficient);
-                let mut forward = vec![Fraction::one()];
-                forward.extend(parent.forward_weights.iter().map(|w| w.mul(step)));
-                let mut backward = vec![Fraction::one()];
-                backward.extend(parent.backward_weights.iter().map(|w| w.mul(step)));
-                (
-                    parent.root.clone(),
-                    scale,
-                    offset,
-                    forward_premises,
-                    backward_premises,
-                    forward,
-                    backward,
-                )
+                (parent.root.clone(), scale, offset, Some(parent.summaries))
             }
-            None => (
-                source,
-                coefficient,
-                constant,
-                vec![definition.clone()],
-                vec![definition
-                    .clone()
-                    .checked_neg()
-                    .unwrap_or_else(|| definition.clone())],
-                vec![Fraction::one()],
-                vec![Fraction::one()],
-            ),
+            None => (source, coefficient, constant, None),
         };
-        let entry = SpineEntry {
+        let definition = (
+            definition.clone(),
+            definition
+                .clone()
+                .checked_neg()
+                .unwrap_or_else(|| definition.clone()),
+        );
+        let mut entry = SpineEntry {
             root,
             scale,
             offset,
-            definition: (
-                definition.clone(),
-                definition
-                    .clone()
-                    .checked_neg()
-                    .unwrap_or_else(|| definition.clone()),
-            ),
-            forward_premises,
-            backward_premises,
-            forward_weights,
-            backward_weights,
+            definition,
+            step: coefficient,
+            summaries: (0, 0),
         };
         // An unrepresentable summary must leave the definitions alone.
         if entry.forward_fact(&var).is_none() || entry.backward_fact(&var).is_none() {
             return;
         }
-        if previous.is_some() {
-            if let Some(mut old) = previous {
-                if old.root == entry.root && old.scale == entry.scale && old.offset == entry.offset
-                {
-                    old.definition = entry.definition;
-                    self.spine.insert(var, old);
-                    return;
-                }
+        if let Some(mut old) = previous {
+            if old.root == entry.root && old.scale == entry.scale && old.offset == entry.offset {
+                old.definition = entry.definition;
+                self.spine.insert(var, old);
+                return;
             }
         }
+        // One step per direction: this definition, plus the parent's fact scaled by
+        // the step. The parent is cited by index, so its own derivation is not
+        // copied — the chain lives in the citation order, not in the premises.
+        let (Some(forward_fact), Some(backward_fact)) =
+            (entry.forward_fact(&var), entry.backward_fact(&var))
+        else {
+            return;
+        };
+        let step = Fraction::from_int(entry.step);
+        let mut forward = Summary {
+            fact: forward_fact,
+            premises: vec![entry.definition.0.clone()],
+            support: Vec::new(),
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        let mut backward = Summary {
+            fact: backward_fact,
+            premises: vec![entry.definition.1.clone()],
+            support: Vec::new(),
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        if let Some((parent_forward, parent_backward)) = inherited {
+            forward.support = vec![parent_forward];
+            forward.derivation =
+                ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one(), step])));
+            backward.support = vec![parent_backward];
+            backward.derivation =
+                ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one(), step])));
+        }
+        let forward_index = self.summary_table.len();
+        self.summary_table.push(std::rc::Rc::new(forward));
+        let backward_index = self.summary_table.len();
+        self.summary_table.push(std::rc::Rc::new(backward));
+        entry.summaries = (forward_index, backward_index);
         self.spine.insert(var, entry);
     }
 
@@ -6208,7 +6326,8 @@ impl<'a> Lowerer<'a> {
         for ensures in &mut self.fn_ensures {
             *ensures = subst(ensures, &replacement);
         }
-        self.hyps = std::mem::take(&mut self.hyps)
+        let taken = std::mem::take(&mut self.hyps).to_vec();
+        self.hyps = taken
             .into_iter()
             .map(|h| rename_ghost_expr(&h, name, &old))
             .collect();
@@ -7009,6 +7128,7 @@ impl<'a> Lowerer<'a> {
                     // assigned in this straight-line scope.  Facts mentioning
                     // a local binding are deliberately dropped: that local
                     // does not exist at the scope exit.
+                    let current_hyps: Vec<LinExpr> = current_hyps.to_vec();
                     self.hyps.extend(current_hyps.into_iter().filter(|h| {
                         (mentions_changed(h) || mentions_entry(h))
                             && !h.coeffs.keys().any(mentions_local)
@@ -9453,7 +9573,7 @@ impl<'a> Lowerer<'a> {
                 let saved_quantified_requires = self.quantified_requires.clone();
                 let saved_entry_ghost = self.entry_ghost.clone();
                 self.cur = self.index_of(err_reg);
-                self.hyps = saved_hyps.clone();
+                self.hyps.assign(saved_hyps.clone());
                 self.ranges = saved_ranges.clone();
                 self.contract_defs = saved_contract_defs.clone();
                 self.quantified_requires = saved_quantified_requires.clone();
@@ -9532,7 +9652,7 @@ impl<'a> Lowerer<'a> {
                     self.quantified_requires =
                         intersect_exprs(&[success.3.clone(), handler.3.clone()]);
                 } else {
-                    self.hyps = saved_hyps;
+                    self.hyps.assign(saved_hyps);
                     self.ranges = saved_ranges;
                     self.contract_defs = saved_contract_defs;
                     self.quantified_requires = saved_quantified_requires;
@@ -10046,29 +10166,24 @@ impl<'a> Lowerer<'a> {
     /// chain reduces to a constant.
     fn equality_rhs(&self, name: &str) -> Option<LinExpr> {
         let mut fallback = None;
-        for hypothesis in &self.hyps {
+        for position in self.hyps.positions(name).iter().copied() {
+            let hypothesis = &self.hyps[position];
             if hypothesis.coeffs.get(name) != Some(&1) {
                 continue;
             }
-            let Some(reverse) = hypothesis.clone().checked_neg() else {
-                continue;
-            };
-            if !self.hyps.iter().any(|candidate| {
-                candidate.coeffs == reverse.coeffs && candidate.constant == reverse.constant
-            }) {
+            if !self.hyps.contains_negation_at(position) {
                 continue;
             }
-            let Some(rhs) = LinExpr::var(name).checked_sub(hypothesis) else {
-                continue;
-            };
             // Destination linking may add `x = field` before the contract's
             // `field = constant`.  Prefer the constant equation so resolving
-            // `x` does not get stuck on the linking cycle.
-            if rhs.coeffs.is_empty() {
-                return Some(rhs);
+            // `x` does not get stuck on the linking cycle. `name - hypothesis`
+            // has no variables left exactly when the hypothesis mentions nothing
+            // but `name`, so that case needs no subtraction at all.
+            if hypothesis.coeffs.len() == 1 {
+                return hypothesis.constant.checked_neg().map(LinExpr::constant);
             }
             if fallback.is_none() {
-                fallback = Some(rhs);
+                fallback = LinExpr::var(name).checked_sub(hypothesis);
             }
         }
         fallback
@@ -14264,7 +14379,7 @@ impl<'a> Lowerer<'a> {
         // `arr` as already consumed in the else arm).
         let saved_env = self.env.clone();
         // then-branch
-        self.hyps = saved_hyps.clone();
+        self.hyps.assign(saved_hyps.clone());
         self.contract_defs = saved_contract_defs.clone();
         self.quantified_requires = saved_quantified_requires.clone();
         if let Some(cs) = constraints_of(cond, true) {
@@ -14293,7 +14408,7 @@ impl<'a> Lowerer<'a> {
         ));
         // else-branch
         self.env = saved_env.clone();
-        self.hyps = saved_hyps.clone();
+        self.hyps.assign(saved_hyps.clone());
         self.contract_defs = saved_contract_defs.clone();
         self.quantified_requires = saved_quantified_requires.clone();
         if let Some(cs) = constraints_of(cond, false) {
@@ -14410,13 +14525,13 @@ impl<'a> Lowerer<'a> {
         );
         match contexts.len() {
             0 => {
-                self.hyps = saved_hyps;
+                self.hyps.assign(saved_hyps);
                 self.ranges = saved_ranges;
                 self.contract_defs = saved_contract_defs;
                 self.quantified_requires = saved_quantified_requires;
             }
             1 => {
-                self.hyps = contexts[0].0.clone();
+                self.hyps.assign(contexts[0].0.clone());
                 self.ranges = contexts[0].1.clone();
                 self.contract_defs = contexts[0].2.clone();
                 self.quantified_requires = contexts[0].3.clone();
@@ -14643,7 +14758,7 @@ impl<'a> Lowerer<'a> {
             let next_reg = self.new_region(&format!("match.test{i}"));
             self.env = saved_env.clone();
             // test condition
-            self.hyps = saved_hyps.clone();
+            self.hyps.assign(saved_hyps.clone());
             self.ranges = saved_ranges.clone();
             self.contract_defs = saved_contract_defs.clone();
             self.quantified_requires = saved_quantified_requires.clone();
@@ -14906,7 +15021,7 @@ impl<'a> Lowerer<'a> {
             let quantified: Vec<_> = arm_contexts.iter().map(|ctx| ctx.3.clone()).collect();
             self.quantified_requires = intersect_exprs(&quantified);
         } else {
-            self.hyps = saved_hyps;
+            self.hyps.assign(saved_hyps);
             self.ranges = saved_ranges;
             self.contract_defs = saved_contract_defs;
             self.quantified_requires = saved_quantified_requires;
@@ -15389,7 +15504,7 @@ impl<'a> Lowerer<'a> {
             );
         }
         self.fold_specs.pop();
-        self.hyps = saved;
+        self.hyps.assign(saved);
         // exit
         self.cur = self.index_of(exit);
         let mut st_vals = Vec::new();
@@ -15730,7 +15845,7 @@ impl<'a> Lowerer<'a> {
             );
         }
         self.fold_specs.pop();
-        self.hyps = saved;
+        self.hyps.assign(saved);
         self.cur = self.index_of(exit);
         // The exit receives the state the guard rejected, so it declares the same
         // parameters the head passes; a carried local's parameter is what the

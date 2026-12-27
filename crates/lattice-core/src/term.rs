@@ -218,6 +218,20 @@ pub struct LinExpr {
     pub constant: i128,
 }
 
+/// Hashing follows the map's own order, so it is deterministic; equality stays
+/// the derived, exact one, so a hash collision costs a comparison and never an
+/// answer.
+impl std::hash::Hash for LinExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.constant.hash(state);
+        self.coeffs.len().hash(state);
+        for (name, coefficient) in &self.coeffs {
+            name.hash(state);
+            coefficient.hash(state);
+        }
+    }
+}
+
 impl LinExpr {
     pub fn constant(c: i128) -> LinExpr {
         LinExpr {
@@ -547,9 +561,19 @@ impl ProductGoal {
 pub struct Summary {
     /// The fact this summary makes available, `expr <= 0`.
     pub fact: LinExpr,
-    /// The declared facts the derivation uses, in certificate weight order.
+    /// The declared facts the derivation uses, in certificate weight order. A
+    /// step that telescopes a chain names one definition here and the fact it is
+    /// composed with in `support`.
     pub premises: Vec<LinExpr>,
-    /// `premises ⊨ fact`, re-derived by `cert_check`.
+    /// Summaries of this same goal whose facts the derivation uses, by index.
+    ///
+    /// This is what keeps a derived fact cheap at any depth: the step from a
+    /// parent's fact to this one does not carry the parent's own derivation, only
+    /// its index, and `cert_check` walks the indices in order. An index must be
+    /// smaller than the citing summary's own, so the order is a dependency order
+    /// and no summary can depend on itself or on a later one.
+    pub support: Vec<usize>,
+    /// `premises ∪ support ⊨ fact`, re-derived by `cert_check`.
     pub derivation: crate::cert_check::ProofCert,
 }
 
@@ -567,10 +591,16 @@ pub struct Goal {
     /// A certified product lower bound, when this is not a linear goal.  The
     /// ordinary linear conclusion is deliberately not used in this case.
     pub product: Option<ProductGoal>,
-    /// Derived facts this obligation may use, each with its own derivation.
-    /// They follow the hypotheses and the range facts in `context_constraints`,
-    /// so every certificate written before summaries existed keeps its indices.
-    pub summaries: Vec<Summary>,
+    /// Derived facts this obligation may use, each with its own derivation, in a
+    /// dependency order: a summary's `support` indexes name entries before it.
+    ///
+    /// The entries are shared with the rest of the obligation's function (the
+    /// producer keeps one table and this is a prefix of it), so an obligation
+    /// costs a pointer per entry, not a copy.
+    pub summaries: Vec<std::rc::Rc<Summary>>,
+    /// The summaries whose facts enter this obligation's context. Everything else
+    /// in `summaries` is there to be cited by them.
+    pub summary_roots: Vec<usize>,
 }
 
 impl Goal {
@@ -583,6 +613,7 @@ impl Goal {
             monoid: None,
             product: None,
             summaries: Vec::new(),
+            summary_roots: Vec::new(),
         }
     }
     pub fn with_product(mut self, product: ProductGoal) -> Goal {
@@ -602,12 +633,41 @@ impl Goal {
         self
     }
     /// Attach a derived fact together with the derivation that establishes it.
-    pub fn with_summary(mut self, summary: Summary) -> Goal {
-        self.summaries.push(summary);
+    pub fn with_summary(mut self, summary: impl Into<std::rc::Rc<Summary>>) -> Goal {
+        self.summaries.push(summary.into());
         self
     }
-    pub fn summaries(&self) -> &[Summary] {
+    /// The summaries this obligation needs, in dependency order.
+    pub fn summaries(&self) -> &[std::rc::Rc<Summary>] {
         &self.summaries
+    }
+    /// Mark summaries whose facts the goal may use directly.
+    pub fn with_summary_roots(mut self, roots: Vec<usize>) -> Goal {
+        self.summary_roots = roots;
+        self
+    }
+    pub fn summary_roots(&self) -> &[usize] {
+        &self.summary_roots
+    }
+    /// A canonical description of what this obligation claims, for hashing into a
+    /// certificate reference.
+    ///
+    /// It covers the hypotheses, the ranges, the conclusion and the facts of the
+    /// summaries the obligation actually uses — and deliberately not the rest of
+    /// the summary table. Those entries are shared bookkeeping of the function, so
+    /// including them would make the identifier of a proof grow with the length of
+    /// the prefix it happened to be built in.
+    pub fn cert_seed(&self) -> String {
+        let roots: Vec<&LinExpr> = self
+            .summary_roots
+            .iter()
+            .filter_map(|root| self.summaries.get(*root))
+            .map(|summary| &summary.fact)
+            .collect();
+        format!(
+            "{}|{:?}|{:?}|{:?}|{:?}",
+            self.statement, self.hypotheses, self.ranges, self.conclusion.expr, roots
+        )
     }
     pub fn with_range(mut self, var: impl Into<String>, r: VarRange) -> Goal {
         self.ranges.insert(var.into(), r);
@@ -632,8 +692,10 @@ impl Goal {
                 ));
             }
         }
-        for summary in &self.summaries {
-            v.push(Constraint::le(summary.fact.clone(), "summary"));
+        for root in &self.summary_roots {
+            if let Some(summary) = self.summaries.get(*root) {
+                v.push(Constraint::le(summary.fact.clone(), "summary"));
+            }
         }
         v
     }
@@ -658,7 +720,8 @@ impl Goal {
                 ));
             }
         }
-        for summary in &self.summaries {
+        for root in &self.summary_roots {
+            let summary = self.summaries.get(*root)?;
             v.push(Constraint::le(summary.fact.clone(), "summary"));
         }
         Some(v)

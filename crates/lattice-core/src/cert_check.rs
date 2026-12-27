@@ -500,27 +500,174 @@ fn describe_rlin(e: &RLinExpr) -> String {
 /// hypotheses; what the check binds is the step from those facts to this one, so
 /// no summary can be accepted that the premises do not entail.
 fn check_summaries(goal: &Goal, lemmas: &LemmaTable) -> Result<(), CertError> {
-    for (index, summary) in goal.summaries().iter().enumerate() {
-        if summary.premises.is_empty() {
-            return Err(CertError::new(format!(
-                "summary {index} `{} <= 0` has no premises: a derived fact must name what it follows from",
-                summary.fact
-            )));
+    let summaries = goal.summaries();
+    for root in goal.summary_roots() {
+        // An obligation asks about the same derived facts once per tactic and
+        // once per obligation of the same shape. The answer depends on the steps
+        // only, never on which obligation asked, so a chain already established in
+        // this process is not walked again.
+        let root_key = summary_key(goal, *root);
+        if let Some(key) = &root_key {
+            if established_summaries_contains(key) {
+                continue;
+            }
         }
-        let mut premise_goal = Goal::new(format!("summary {index}"));
-        for premise in &summary.premises {
-            premise_goal = premise_goal.assume(premise.clone(), "summary premise");
+        let order = summary_closure(goal, *root)?;
+        for index in &order {
+            let summary = &summaries[*index];
+            if summary.premises.is_empty() && summary.support.is_empty() {
+                return Err(CertError::new(format!(
+                    "summary {index} `{} <= 0` has no premises: a derived fact must name what it \
+                     follows from",
+                    summary.fact
+                )));
+            }
+            let key = summary_key(goal, *index);
+            if let Some(key) = &key {
+                if checked_summaries_contains(key) {
+                    continue;
+                }
+            }
+            let mut premise_goal = Goal::new(format!("summary {index}"));
+            for premise in &summary.premises {
+                premise_goal = premise_goal.assume(premise.clone(), "summary premise");
+            }
+            for citation in &summary.support {
+                premise_goal =
+                    premise_goal.assume(summaries[*citation].fact.clone(), "summary support");
+            }
+            let premise_goal = premise_goal.with_conclusion(summary.fact.clone());
+            check_proof(&premise_goal, &summary.derivation, lemmas).map_err(|error| {
+                CertError::new(format!(
+                    "summary {index} `{} <= 0` is not entailed by its premises: {}",
+                    summary.fact, error.message
+                ))
+                .with_residual(error.residual.unwrap_or_default())
+            })?;
+            if let Some(key) = key {
+                remember_summary(key);
+            }
         }
-        let premise_goal = premise_goal.with_conclusion(summary.fact.clone());
-        check_proof(&premise_goal, &summary.derivation, lemmas).map_err(|error| {
-            CertError::new(format!(
-                "summary {index} `{} <= 0` is not entailed by its premises: {}",
-                summary.fact, error.message
-            ))
-            .with_residual(error.residual.unwrap_or_default())
-        })?;
+        // Every entry of `order` has now been checked with its citations already
+        // checked, which is exactly the claim "this fact follows from the declared
+        // premise chain" — the one thing worth remembering.
+        for index in &order {
+            if let Some(key) = summary_key(goal, *index) {
+                remember_established(key);
+            }
+        }
     }
     Ok(())
+}
+
+/// The entries a summary rests on, deepest first, stopping at anything already
+/// established. Refuses a citation of itself or of a later entry: that order is
+/// what makes "already checked" true for every fact a step is allowed to use.
+fn summary_closure(goal: &Goal, root: usize) -> Result<Vec<usize>, CertError> {
+    let summaries = goal.summaries();
+    let mut order: Vec<usize> = Vec::new();
+    let mut visited = vec![false; summaries.len()];
+    let mut stack = vec![(root, false)];
+    while let Some((index, expanded)) = stack.pop() {
+        let Some(summary) = summaries.get(index) else {
+            return Err(CertError::new(format!(
+                "summary {index} is cited but the obligation does not carry it"
+            )));
+        };
+        if let Some(key) = summary_key(goal, index) {
+            if established_summaries_contains(&key) {
+                continue;
+            }
+        }
+        if expanded {
+            order.push(index);
+            continue;
+        }
+        if visited[index] {
+            continue;
+        }
+        visited[index] = true;
+        stack.push((index, true));
+        for citation in &summary.support {
+            if *citation >= index {
+                return Err(CertError::new(format!(
+                    "summary {index} cites summary {citation}: a summary may only use summaries \
+                     before it, so every step is checked before it is used"
+                )));
+            }
+            stack.push((*citation, false));
+        }
+    }
+    Ok(order)
+}
+
+/// Everything a summary's check depends on: the premises, the fact, and the
+/// Farkas weights that are supposed to connect them.
+///
+/// Only a plain Farkas leaf is keyed. Anything else (a case split, a composed
+/// certificate, a lemma application) is re-checked every time: a key that does
+/// not cover the whole derivation could accept a different proof of the same
+/// fact, and that is the one thing a cache in the TCB must never do.
+type SummaryKey = (Vec<LinExpr>, LinExpr, Vec<(i128, i128)>, (i128, i128));
+
+fn summary_key(goal: &Goal, index: usize) -> Option<SummaryKey> {
+    let summary = &goal.summaries()[index];
+    let ProofCert::FarkasLia(LiaTree::Leaf(farkas)) = &summary.derivation else {
+        return None;
+    };
+    let mut assumptions = summary.premises.clone();
+    for citation in &summary.support {
+        assumptions.push(goal.summaries()[*citation].fact.clone());
+    }
+    Some((
+        assumptions,
+        summary.fact.clone(),
+        farkas
+            .weights
+            .iter()
+            .map(|weight| (weight.num, weight.den))
+            .collect(),
+        (farkas.goal_weight.num, farkas.goal_weight.den),
+    ))
+}
+
+thread_local! {
+    static CHECKED_SUMMARIES: std::cell::RefCell<std::collections::HashSet<SummaryKey>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+    /// Steps whose *whole chain* has been checked, so a fact of this shape is
+    /// established and need not be walked to again.
+    static ESTABLISHED_SUMMARIES: std::cell::RefCell<std::collections::HashSet<SummaryKey>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+fn established_summaries_contains(key: &SummaryKey) -> bool {
+    ESTABLISHED_SUMMARIES.with(|cache| cache.borrow().contains(key))
+}
+
+fn remember_established(key: SummaryKey) {
+    ESTABLISHED_SUMMARIES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(key);
+    })
+}
+
+fn checked_summaries_contains(key: &SummaryKey) -> bool {
+    CHECKED_SUMMARIES.with(|cache| cache.borrow().contains(key))
+}
+
+fn remember_summary(key: SummaryKey) {
+    CHECKED_SUMMARIES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        // A cache is a speed-up, not state: dropping it costs work, never
+        // correctness, so it is emptied rather than left to grow without bound.
+        if cache.len() >= 4096 {
+            cache.clear();
+        }
+        cache.insert(key);
+    })
 }
 
 fn check_lia(goal: &Goal, tree: &LiaTree, hyps: &[Constraint]) -> Result<(), CertError> {
@@ -1892,6 +2039,7 @@ mod tests {
         let summary = crate::term::Summary {
             fact: premise.clone(),
             premises: vec![premise.clone()],
+            support: vec![],
             derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
         };
         // `x <= 1` is in the context twice (hypothesis and summary); either copy
@@ -1900,7 +2048,8 @@ mod tests {
             vec![(premise.clone(), "x<=1")],
             LinExpr::var("x").sub(&LinExpr::constant(5)),
         )
-        .with_summary(summary);
+        .with_summary(summary)
+        .with_summary_roots(vec![0]);
         let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
             Fraction::one(),
             Fraction::zero(),
@@ -1915,13 +2064,15 @@ mod tests {
         let summary = crate::term::Summary {
             fact: LinExpr::var("x").add(&LinExpr::constant(1)),
             premises: vec![premise.clone()],
+            support: vec![],
             derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
         };
         let g = goal_le(
             vec![(premise.clone(), "x<=1")],
             LinExpr::var("x").sub(&LinExpr::constant(5)),
         )
-        .with_summary(summary);
+        .with_summary(summary)
+        .with_summary_roots(vec![0]);
         // The goal itself is still dischargeable, so only the summary is wrong.
         let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
             Fraction::one(),
@@ -1938,12 +2089,127 @@ mod tests {
         let summary = crate::term::Summary {
             fact: LinExpr::var("x").sub(&LinExpr::constant(1)),
             premises: vec![],
+            support: vec![],
             derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![]))),
         };
-        let g = Goal::new("empty summary").with_summary(summary);
+        let g = Goal::new("empty summary")
+            .with_summary(summary)
+            .with_summary_roots(vec![0]);
         let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![])));
         let error = check_proof(&g, &cert, &LemmaTable::default()).unwrap_err();
         assert!(error.message.contains("no premises"), "{}", error.message);
+    }
+
+    /// A summary may rest on an earlier summary instead of restating the whole
+    /// chain in its premises. The step is `definition + parent's fact`, so the
+    /// obligation's own context stays small however long the chain is.
+    #[test]
+    fn a_summary_may_be_composed_from_an_earlier_one() {
+        // `a <= 1` for `b`, `b <= 1` from `b - a <= 0` and the summary of `a`.
+        let a_le_1 = LinExpr::var("a").sub(&LinExpr::constant(1));
+        let b_minus_a = LinExpr::var("b").sub(&LinExpr::var("a"));
+        let base = crate::term::Summary {
+            fact: a_le_1.clone(),
+            premises: vec![a_le_1.clone()],
+            support: vec![],
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        let composed = crate::term::Summary {
+            fact: LinExpr::var("b").sub(&LinExpr::constant(1)),
+            premises: vec![b_minus_a.clone()],
+            support: vec![0],
+            // (b - a) + (a - 1) = b - 1
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
+                Fraction::one(),
+                Fraction::one(),
+            ]))),
+        };
+        // Only the composed fact enters the context, and it decides `b <= 5`.
+        let g = goal_le(
+            vec![(a_le_1, "a<=1"), (b_minus_a, "b<=a")],
+            LinExpr::var("b").sub(&LinExpr::constant(5)),
+        )
+        .with_summary(base)
+        .with_summary(composed)
+        .with_summary_roots(vec![1]);
+        let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
+            Fraction::zero(),
+            Fraction::zero(),
+            Fraction::one(),
+        ])));
+        assert!(check_proof(&g, &cert, &LemmaTable::default()).is_ok());
+
+        // The same step without the parent's fact does not follow from its own
+        // premise alone, and the checker says so.
+        let mut forged = g.clone();
+        forged.summaries[1] = std::rc::Rc::new(crate::term::Summary {
+            fact: LinExpr::var("b"),
+            premises: vec![LinExpr::var("b").sub(&LinExpr::var("a"))],
+            support: vec![0],
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
+                Fraction::one(),
+                Fraction::one(),
+            ]))),
+        });
+        let error = check_proof(&forged, &cert, &LemmaTable::default()).unwrap_err();
+        assert!(error.message.contains("not entailed"), "{}", error.message);
+    }
+
+    /// The citation order is a dependency order: nothing may cite itself or a
+    /// later entry, because "already checked" would stop being true.
+    #[test]
+    fn a_summary_may_not_cite_itself_or_a_later_summary() {
+        let fact = LinExpr::var("x").sub(&LinExpr::constant(1));
+        let step = |support: Vec<usize>| crate::term::Summary {
+            fact: fact.clone(),
+            premises: vec![fact.clone()],
+            support,
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        let g = goal_le(
+            vec![(fact.clone(), "x<=1")],
+            LinExpr::var("x").sub(&LinExpr::constant(5)),
+        )
+        .with_summary(step(vec![0]))
+        .with_summary_roots(vec![0]);
+        let error = check_proof(&g, &cert_one(), &LemmaTable::default()).unwrap_err();
+        assert!(error.message.contains("cites summary"), "{}", error.message);
+
+        let g = goal_le(
+            vec![(fact.clone(), "x<=1")],
+            LinExpr::var("x").sub(&LinExpr::constant(5)),
+        )
+        .with_summary(step(vec![1]))
+        .with_summary(step(vec![]))
+        .with_summary_roots(vec![0]);
+        let error = check_proof(&g, &cert_one(), &LemmaTable::default()).unwrap_err();
+        assert!(error.message.contains("cites summary"), "{}", error.message);
+    }
+
+    /// An entry the obligation does not name as a root is not part of its
+    /// context: dropping facts can only make a goal harder, never easier, and a
+    /// goal that needs the unnamed fact fails.
+    #[test]
+    fn a_summary_outside_the_roots_is_not_in_the_context() {
+        let fact = LinExpr::var("x").sub(&LinExpr::constant(1));
+        let summary = crate::term::Summary {
+            fact: fact.clone(),
+            premises: vec![fact],
+            support: vec![],
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        let g = Goal::new("unnamed")
+            .with_summary(summary)
+            .with_conclusion(LinExpr::var("x").sub(&LinExpr::constant(5)));
+        let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()])));
+        assert!(check_proof(&g, &cert, &LemmaTable::default()).is_err());
+    }
+
+    fn cert_one() -> ProofCert {
+        ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
+            Fraction::one(),
+            Fraction::zero(),
+        ])))
     }
 
     #[test]
