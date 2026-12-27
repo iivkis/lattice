@@ -29,7 +29,7 @@ fn file(name: &str, src: &str) -> PathBuf {
 
 const PROGRAM: &str = r#"
 pub fn add(a: u64, b: u64) -> u64
-  requires a + b <= 18446744073709551615
+  requires a + b <= u64::MAX
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   a + b
@@ -406,7 +406,7 @@ fn suite_selection_is_semantic_and_validated() {
 /// addresses, and `--regression` that exits 1 on any changed item.
 #[test]
 fn hash_is_present_and_checks_regressions() {
-    let src = "pub fn add(a: u64, b: u64) -> u64\n  requires a + b <= 18446744073709551615\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let src = "pub fn add(a: u64, b: u64) -> u64\n  requires a + b <= u64::MAX\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
     let p = file("hashed.lat", src);
     let p = p.to_str().unwrap();
     let c = lat(&["hash", "--domain", "constants"]);

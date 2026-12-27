@@ -34,9 +34,9 @@ fn core_view(path: &Path) -> String {
     stdout(&lat(&["view", "--core", path.to_str().unwrap()]))
 }
 
-const DERIVED: &str = "pub fn doubled(x: u64) -> ret: u64\n  requires x <= 9223372036854775806\n  ensures ret == x + x\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n";
+const DERIVED: &str = "pub fn doubled(x: u64) -> ret: u64\n  requires x <= 1000u64\n  ensures ret == x + x\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n";
 
-const EXPLICIT: &str = "pub fn doubled(x: u64) -> ret: u64\n  requires x <= 9223372036854775806\n  ensures ret == x + x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x + x\n}\n";
+const EXPLICIT: &str = "pub fn doubled(x: u64) -> ret: u64\n  requires x <= 1000u64\n  ensures ret == x + x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x + x\n}\n";
 
 /// The derived body is the contract's term, and nothing else changed because of
 /// the way it was written: the two functions lower to the same Core.
@@ -102,7 +102,7 @@ fn the_pre_state_is_not_a_body() {
 fn the_derived_body_is_proved_against_the_whole_contract() {
     let path = scratch(
         "contradiction",
-        "pub fn f(x: u64) -> ret: u64\n  requires x <= 9223372036854775806\n  ensures ret == x + x\n  ensures ret >= x + 1u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+        "pub fn f(x: u64) -> ret: u64\n  requires x <= 1000u64\n  ensures ret == x + x\n  ensures ret >= x + 1u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
     );
     let output = lat(&["check", path.to_str().unwrap()]);
     assert_ne!(output.status.code(), Some(0));
@@ -128,7 +128,7 @@ fn the_derived_body_costs_what_the_clause_claims() {
 fn derived_is_still_an_identifier() {
     let path = scratch(
         "identifier",
-        "pub fn derived(x: u64) -> ret: u64\n  requires x <= 9223372036854775806\n  ensures ret == x + 1u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x + 1u64\n}\n\npub fn g(derived: u64) -> ret: u64\n  requires derived <= 9223372036854775806\n  ensures ret == derived + 1u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  derived + 1u64\n}\n",
+        "pub fn derived(x: u64) -> ret: u64\n  requires x <= 1000u64\n  ensures ret == x + 1u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x + 1u64\n}\n\npub fn g(derived: u64) -> ret: u64\n  requires derived <= 1000u64\n  ensures ret == derived + 1u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  derived + 1u64\n}\n",
     );
     let output = lat(&["check", path.to_str().unwrap()]);
     assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));

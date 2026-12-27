@@ -382,6 +382,150 @@ fn int_bits(ty: &Type) -> Option<u32> {
     })
 }
 
+/// The value of a primitive boundary constant: `u64::MAX`, `i8::MIN`, …
+///
+/// These spellings exist so a contract can state a bound *as* the type's bound.
+/// Before them the only way to write one was the number, which says nothing about
+/// which type it belongs to and drifts silently when the type changes; the
+/// checker rejects such a literal in a contract (`E4001/MAGIC_BOUND`), so the
+/// constant has to exist for the rejection to have a target.
+fn primitive_bound(path: &Path, args: &[TypeArg]) -> Option<(String, i128)> {
+    if !args.is_empty() || path.segments.len() != 2 {
+        return None;
+    }
+    let ty = path.segments[0].name.clone();
+    let (lo, hi) = fixed_integer_bounds(&path_type(&ty, path.span))?;
+    match path.segments[1].name.as_str() {
+        "MAX" => Some((ty, hi)),
+        "MIN" => Some((ty, lo)),
+        _ => None,
+    }
+}
+
+/// The integer a term spells directly: `4294967295`, `-9223372036854775808`.
+fn spelled_integer(term: &Expr) -> Option<i128> {
+    match &term.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Lit(Lit::Int { value, .. }) => value.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The type a contract term has without inference: a parameter, `ret`, a cast,
+/// a primitive bound, or arithmetic over those.
+///
+/// Only what a clause may name is resolved here. The point is not to type-check
+/// clauses (that happens later); it is to know *which* type a literal is being
+/// compared with, so a boundary is recognised as this type's boundary.
+fn contract_type_of(term: &Expr, env: &BTreeMap<String, Type>) -> Option<Type> {
+    match &term.kind {
+        ExprKind::Path { path, args } => {
+            if let Some((ty, _)) = primitive_bound(path, args) {
+                return Some(path_type(&ty, path.span));
+            }
+            if !args.is_empty() || path.segments.len() != 1 {
+                return None;
+            }
+            env.get(&path.segments[0].name).cloned()
+        }
+        ExprKind::Cast { ty, .. } => Some(ty.clone()),
+        ExprKind::Unary { expr, .. } => contract_type_of(expr, env),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let arithmetic = matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+            );
+            if !arithmetic {
+                return None;
+            }
+            let (a, b) = (contract_type_of(lhs, env), contract_type_of(rhs, env));
+            match (a, b) {
+                (Some(a), Some(b)) if head_name(&a) == head_name(&b) => Some(a),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A boundary of the *type it is compared with*, spelled as a number.
+///
+/// The comparison is what makes it a boundary claim: `x <= 4294967295u64` with
+/// `x: u64` is `u64::MAX` written out; `n <= 2147483647` with `n: u64` is not —
+/// that is some domain limit of the program, and rewriting it as `i32::MAX` would
+/// be worse than the number, not better.
+fn magic_bound(term: &Expr, env: &BTreeMap<String, Type>) -> Option<(i128, String, Span)> {
+    if let ExprKind::Binary { op, lhs, rhs } = &term.kind {
+        let comparison = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
+        if comparison {
+            for (literal, other) in [(lhs, rhs), (rhs, lhs)] {
+                let Some(value) = spelled_integer(literal) else {
+                    continue;
+                };
+                let Some(ty) = contract_type_of(other, env) else {
+                    continue;
+                };
+                let head = head_name(&ty);
+                let Some((lo, hi)) = fixed_integer_bounds(&ty) else {
+                    continue;
+                };
+                // Zero is the minimum of every unsigned type, so `n > 0` would
+                // be "fixed" into `n > u64::MIN` — noise, not clarity. A boundary
+                // worth naming is the one a reader cannot derive from the type
+                // they see.
+                if value == 0 {
+                    continue;
+                }
+                let which = if value == hi {
+                    "MAX"
+                } else if value == lo {
+                    "MIN"
+                } else {
+                    continue;
+                };
+                return Some((value, format!("{head}::{which}"), literal.span));
+            }
+        }
+    }
+    let found = |e: &Expr| magic_bound(e, env);
+    match &term.kind {
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
+            block.tail.as_deref().and_then(found)
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => found(expr),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Implies { lhs, rhs, .. } => {
+            found(lhs).or_else(|| found(rhs))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => found(cond)
+            .or_else(|| then_block.tail.as_deref().and_then(found))
+            .or_else(|| else_block.as_deref().and_then(found)),
+        ExprKind::Quantified { body, .. } => found(body),
+        ExprKind::Tuple(items) => items.iter().find_map(found),
+        ExprKind::Call { callee, args } => found(callee).or_else(|| args.iter().find_map(found)),
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => found(recv).or_else(|| call_args.iter().find_map(found)),
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => found(recv),
+        ExprKind::Index { recv, index, .. } => found(recv).or_else(|| found(index)),
+        _ => None,
+    }
+}
+
 /// Exact endpoints for a fixed-width primitive integer. `Fin`, `Nat`, and
 /// `Int` are deliberately excluded: their bounds are type arguments or are
 /// unbounded, not a fixed-width machine integer.
@@ -870,7 +1014,16 @@ fn return_value_exprs(values: &[Expr], count: usize) -> Vec<Expr> {
 pub fn lin_of(e: &Expr) -> Option<LinExpr> {
     match &e.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(LinExpr::constant(*value)),
-        ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+        ExprKind::Path { path, args } => {
+            // `u64::MAX` is a *value* in a contract, not an opaque name: the
+            // constant exists so a bound can be stated as the type's bound and so
+            // the solver knows the number.
+            if let Some((_, value)) = primitive_bound(path, args) {
+                return Some(LinExpr::constant(value));
+            }
+            if !args.is_empty() || path.segments.len() != 1 {
+                return None;
+            }
             let name = &path.segments[0].name;
             if let Ok(v) = name.parse::<i128>() {
                 Some(LinExpr::constant(v))
@@ -7442,7 +7595,45 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// A primitive boundary written as a number is rejected: the constant says
+    /// which type it bounds, and it cannot drift from that type.
+    fn reject_magic_bounds(&mut self, decl: &FnDecl) {
+        let mut env = BTreeMap::new();
+        for param in &decl.params {
+            if let ParamKind::Named { name, ty, .. } = &param.kind {
+                env.insert(name.name.clone(), ty.clone());
+            }
+        }
+        if let Some(ret) = &decl.ret {
+            if let [component] = ret.components.as_slice() {
+                env.insert("ret".to_string(), component.ty.clone());
+            }
+        }
+        let mut terms: Vec<&Expr> = Vec::new();
+        terms.extend(decl.clauses.requires.iter());
+        terms.extend(decl.clauses.ensures.iter());
+        terms.extend(decl.clauses.cost.iter().map(|bound| &bound.expr));
+        if let Some((meas, _)) = &decl.clauses.meas {
+            terms.push(meas);
+        }
+        for term in terms {
+            if let Some((value, spelling, span)) = magic_bound(term, &env) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Contract,
+                        span,
+                        format!(
+                            "`{value}` is the boundary of the type it is compared with, written as a number; write `{spelling}` instead — the constant names the type and cannot drift from it"
+                        ),
+                    )
+                    .with_subcode("MAGIC_BOUND"),
+                );
+            }
+        }
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
+        self.reject_magic_bounds(decl);
         // A derived function has no body in the source; the body is the term its
         // contract defines the result by. Everything below — typing, effects,
         // cost, both executors, the obligations — sees an ordinary function.
@@ -9223,6 +9414,9 @@ impl<'a> Lowerer<'a> {
                         }
                         _ => {}
                     }
+                }
+                if let Some((ty, value)) = primitive_bound(path, args) {
+                    return Ok(Typed::lit(LitVal::Int(value), path_type(&ty, e.span)));
                 }
                 let name = path
                     .segments
