@@ -11564,8 +11564,12 @@ impl<'a> Lowerer<'a> {
                 // was rejected as unprovable).
                 let amount = lin_of(rhs)
                     .unwrap_or_else(|| LinExpr::var(format!("#v{}", self.obligation_var(&b, bo))));
+                // The goal is `amount - (bits - 1) <= 0`, i.e. `amount < bits`:
+                // goals are stated as non-positive expressions, so subtracting
+                // the width itself would accept `x << width` — the one amount
+                // LLVM defines as poison (D-77).
                 let g = self.make_goal(
-                    amount.sub(&LinExpr::constant(bits)),
+                    amount.sub(&LinExpr::constant(bits - 1)),
                     &[],
                     format!("shift amount below {bits}"),
                 );
