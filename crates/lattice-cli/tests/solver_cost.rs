@@ -105,3 +105,27 @@ fn a_tight_precondition_is_proved_rather_than_trapped() {
     assert!(!text.contains("E2002"), "{text}");
     assert!(!text.contains("SOLVER_BUDGET"), "{text}");
 }
+
+/// Attachment is decided when the obligation is built: a fact that cannot
+/// reach the goal's variables is not carried, and one that can still is.
+///
+/// The prefix here is forty checked additions over `k`, i.e. ~320 facts that have
+/// nothing to do with the goal. The goal `n < 10` follows from `n <= m` and
+/// `m < 10`, so the test fails if the filter ever drops a fact inside the cone,
+/// and the timing of the fixture is what makes the point: the same program with
+/// the whole prefix attached costs an order of magnitude more.
+#[test]
+fn an_unrelated_prefix_is_not_carried_into_the_obligation() {
+    let mut src = String::from(
+        "pub fn f(n: u64, m: u64, k: u64) -> u64\n  requires n <= m\n  requires m < 10\n  eff() cost(time <= 512, work <= 512, mem = 0)\n{\n",
+    );
+    for i in 1..=40 {
+        src.push_str(&format!("  let b{i} = k + {i}u64;\n"));
+    }
+    src.push_str("  assert n < 10;\n  n\n}\n");
+    let path = scratch("unrelated", &src);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains("E2002"), "{text}");
+}

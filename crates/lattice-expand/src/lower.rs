@@ -31,7 +31,7 @@ use lattice_ast::surface::{
 use lattice_ast::Span;
 use lattice_core::cert_check::{AxiomApp, ProofCert};
 use lattice_core::{CaptureCert, Goal, Label, LinExpr, MonoidProp, ProductGoal, VarRange};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObligationKind {
@@ -4159,7 +4159,10 @@ impl<'a> Lowerer<'a> {
     ) -> Goal {
         let statement = statement.into();
         let mut g = Goal::new(statement);
-        for h in self.hyps.iter().chain(extra.iter()) {
+        for h in self.relevant_context(std::iter::once(&conclusion).chain(extra.iter())) {
+            g = g.assume(h, "context");
+        }
+        for h in extra {
             g = g.assume(h.clone(), "context");
         }
         // A binding's own variable is also itself a variable of the goal; the
@@ -4175,12 +4178,73 @@ impl<'a> Lowerer<'a> {
         extra: &[LinExpr],
         statement: impl Into<String>,
     ) -> Goal {
+        let context = self.relevant_context(product.factors.iter().chain(extra.iter()));
         let mut g = Goal::new(statement).with_product(product);
-        for h in self.hyps.iter().chain(extra.iter()) {
+        for h in context {
+            g = g.assume(h, "context");
+        }
+        for h in extra {
             g = g.assume(h.clone(), "context");
         }
         g.ranges = self.ranges.clone();
         g
+    }
+
+    /// The part of the accumulated context an obligation can use: the facts that
+    /// share a variable with the goal, transitively, plus any constant
+    /// contradiction (which closes any goal).
+    ///
+    /// Attachment is decided here, when the obligation is built, instead of being
+    /// left to the solver to rediscover from the whole prefix. Dropping an
+    /// assumption can only strengthen the obligation, so the filter cannot make a
+    /// proof unsound; what it can do is fail to prove something that a fact
+    /// outside the cone would have decided, which the TCB then rejects rather
+    /// than accepts.
+    fn relevant_context<'e>(&self, seeds: impl Iterator<Item = &'e LinExpr>) -> Vec<LinExpr> {
+        if self.hyps.is_empty() {
+            return Vec::new();
+        }
+        // One pass to index which hypotheses mention which variable, so the walk
+        // visits each hypothesis at most once instead of scanning the context per
+        // discovered variable.
+        let mut index: HashMap<&str, Vec<usize>> = HashMap::with_capacity(self.hyps.len());
+        for (position, hypothesis) in self.hyps.iter().enumerate() {
+            for name in hypothesis.coeffs.keys() {
+                index.entry(name.as_str()).or_default().push(position);
+            }
+        }
+        let mut keep = vec![false; self.hyps.len()];
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: Vec<&str> = Vec::new();
+        for seed in seeds {
+            queue.extend(seed.coeffs.keys().map(String::as_str));
+        }
+        while let Some(variable) = queue.pop() {
+            if !visited.insert(variable) {
+                continue;
+            }
+            let Some(positions) = index.get(variable) else {
+                continue;
+            };
+            for position in positions {
+                if keep[*position] {
+                    continue;
+                }
+                keep[*position] = true;
+                queue.extend(self.hyps[*position].coeffs.keys().map(String::as_str));
+            }
+        }
+        for (position, hypothesis) in self.hyps.iter().enumerate() {
+            if hypothesis.coeffs.is_empty() && hypothesis.constant > 0 {
+                keep[position] = true;
+            }
+        }
+        self.hyps
+            .iter()
+            .zip(keep)
+            .filter(|(_, keep)| *keep)
+            .map(|(hypothesis, _)| hypothesis.clone())
+            .collect()
     }
 
     /// Run a loop-step obligation with the hypotheses and ranges from the
