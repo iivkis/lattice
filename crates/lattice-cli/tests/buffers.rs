@@ -415,3 +415,72 @@ fn from_str_agree(cap: &Cap[stdio]) -> bool
     assert!(text.contains("vm == native"), "{text}");
     assert!(!text.contains("DIVERGED"), "{text}");
 }
+
+/// §12.2 `Display` for a buffer is its contents, read with the stored length:
+/// two pushed bytes print as `AB`, and `from_str`'s copied text prints whole —
+/// which is also the first observation of those bytes.
+#[test]
+fn a_buffer_prints_as_its_contents() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut t: own ByteBuf[4] = ByteBuf::new();
+  let a = t.try_push(65u8);
+  let b = t.try_push(66u8);
+  println!("[{}]", &t);
+  t.free();
+  let text: Result[own StringBuf[8], u64] = StringBuf::from_str("hi there");
+  match text {
+    Ok(s) => { println!("[{}]", &s); s.free(); }
+    Err(n) => { println!("full {}", n); }
+  }
+  0
+}
+"#;
+    let p = scratch("display", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "[AB]\n[hi there]\n0\n");
+}
+
+/// The same contents print identically through both executors.
+#[test]
+fn display_of_a_buffer_agrees_between_the_executors() {
+    let src = r#"#[test]
+fn display_agree(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut t: own ByteBuf[4] = ByteBuf::new();
+  let a = t.try_push(65u8);
+  let b = t.try_push(66u8);
+  println!("[{}]", &t);
+  t.free();
+  true
+}
+"#;
+    let p = scratch("display_both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// `{:?}` on a buffer is refused with its reason instead of inventing quoting.
+#[test]
+fn debug_of_a_buffer_is_refused() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut t: own ByteBuf[4] = ByteBuf::new();
+  println!("[{:?}]", &t);
+  t.free();
+  0
+}
+"#;
+    let p = scratch("debug_buf", src);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("FMT_SPEC") && text.contains("D-01.4"), "{text}");
+}

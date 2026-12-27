@@ -14146,6 +14146,37 @@ impl<'a> Lowerer<'a> {
                 };
                 self.fmt_void_call(target, vec![acc, value], span);
             }
+            // §12.2: `StringBuf`/`ByteBuf` are `Display`ed as their contents. The
+            // bytes are read with the stored length, so nothing about the
+            // allocation's size can leak into the text.
+            "StringBuf" | "ByteBuf" => {
+                if debug {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{{:?}}` on a `{head}` is not implemented: quoting and escaping \
+                             the contents is text behaviour this slice does not have \
+                             (DEVIATIONS D-01.4) — use `{{}}`, which renders the contents"
+                        ),
+                    )
+                    .with_subcode("FMT_SPEC"));
+                }
+                let value = self.materialise(&argument);
+                let header = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![value, header],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let shift = self.const_operand(8, path_type("u64", span));
+                self.fmt_void_call(
+                    "__lat_str_push_buf",
+                    vec![acc, value, shift, length],
+                    span,
+                );
+            }
             "bool" => {
                 // A `bool` is `i1` in the LIR and the runtime formatter takes it
                 // that way: erasure has no `Bool` → `Int` cast, and widening it

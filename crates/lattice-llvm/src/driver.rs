@@ -183,6 +183,31 @@ uint64_t lat_buf_from_str(void *base, uint64_t shift, uint64_t cap, void *src) {
   return len;
 }
 
+/* `Display` for a fixed-capacity buffer: append `len` bytes from `(char*)base +
+   shift`. Same growth rule as `lat_str_push`, with the source given explicitly
+   instead of read from the appended object's header. */
+void *lat_str_push_buf(void *s, void *base, uint64_t shift, uint64_t len) {
+  uint64_t *f = lat_str_fields(s);
+  uint64_t used = f[0];
+  uint64_t capacity = f[1];
+  void *data = lat_str_data(s);
+  if (used + len > capacity) {
+    uint64_t needed = used + len;
+    uint64_t grown = capacity * 2 > needed ? capacity * 2 : needed;
+    if (grown < LAT_STRING_MIN_CAPACITY) grown = LAT_STRING_MIN_CAPACITY;
+    void *next = lat_str_bytes(grown);
+    if (used != 0) memcpy(next, data, (size_t)used);
+    lat_free(data);
+    data = next;
+    f[1] = grown;
+    f[2] = (uint64_t)(uintptr_t)data;
+  }
+  if (len != 0) memcpy((char *)data + used, (char *)base + shift, (size_t)len);
+  f[0] = used + len;
+  lat_str_len_set(data, used + len);
+  return s;
+}
+
 void *lat_str_push(void *s, void *add) {
   uint64_t extra = lat_alloc_len(add);
   uint64_t *f = lat_str_fields(s);

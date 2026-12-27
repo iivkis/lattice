@@ -322,6 +322,27 @@ pub fn execute(
             host.arena_mut().write(base, shift, &bytes)?;
             Ok(DerivedResult::plain(Value::Int(bytes.len() as i128)))
         }
+        // `Display` for `StringBuf`/`ByteBuf` is their contents (§12.2): the
+        // bytes are read from the block at `shift` with the stored length and
+        // appended like any other string.
+        "push_buf" => {
+            require(args, 4, operation)?;
+            let Value::Ptr(base) = args[1] else {
+                return Err(Trap::Runtime("`Display` source is not a buffer".into()));
+            };
+            let shift = args[2].as_int().unwrap_or(0).max(0) as usize;
+            let len = args[3].as_int().unwrap_or(0).max(0) as usize;
+            let bytes = if len == 0 {
+                Vec::new()
+            } else {
+                host.arena().read(base, shift, len)?.to_vec()
+            };
+            return execute(
+                "__lat_str_push",
+                &[args[0].clone(), Value::Bytes(bytes)],
+                host,
+            );
+        }
         "len" => {
             require(args, 1, operation)?;
             let len = match &args[0] {

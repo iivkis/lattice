@@ -1088,6 +1088,21 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
     };
     let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
         "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
+        "push_buf" => match (arg(0), arg(1), num(2), num(3)) {
+            (Some(acc), Some(base), Some(shift), Some(len)) => (
+                e.need_intrinsic(
+                    "lat_str_push_buf",
+                    "ptr",
+                    &["ptr", "ptr", "i64", "i64"],
+                ),
+                "ptr",
+                vec![acc, base, shift, len],
+            ),
+            _ => {
+                e.fail("`Display` of a buffer needs the accumulator, the buffer and its extent");
+                return;
+            }
+        },
         "buf_from_str" => match (arg(0), num(1), num(2), arg(3)) {
             (Some(base), Some(shift), Some(cap), Some(src)) => (
                 e.need_intrinsic(
