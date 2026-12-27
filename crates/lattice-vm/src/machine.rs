@@ -275,6 +275,12 @@ pub struct Machine<'p> {
     /// (§12.2 `Vec[T]`). The object header carries the length; the values live
     /// here because an aggregate element has no byte encoding of its own.
     vectors: std::collections::BTreeMap<u32, Vec<Value>>,
+    /// Bytes a program wrote through the `print!` family (§12.2). The machine
+    /// collects them instead of writing to the process streams directly, so a
+    /// caller that is itself producing structured output (`--json`, the test
+    /// runner) decides when they reach a terminal.
+    out: Vec<u8>,
+    err: Vec<u8>,
 }
 
 impl crate::derive::DerivedHost for Machine<'_> {
@@ -341,7 +347,24 @@ impl<'p> Machine<'p> {
             caps: Vec::new(),
             trace: None,
             vectors: std::collections::BTreeMap::new(),
+            out: Vec::new(),
+            err: Vec::new(),
         }
+    }
+
+    /// Program output on stdout, in the order it was written (§12.2 `print!`).
+    pub fn stdout_bytes(&self) -> &[u8] {
+        &self.out
+    }
+
+    /// Program output on stderr (§12.2 `eprint!`).
+    pub fn stderr_bytes(&self) -> &[u8] {
+        &self.err
+    }
+
+    /// Take the collected program output and leave the machine empty-handed.
+    pub fn take_output(&mut self) -> (Vec<u8>, Vec<u8>) {
+        (std::mem::take(&mut self.out), std::mem::take(&mut self.err))
     }
 
     pub fn with_runtime(mut self, runtime: Box<dyn RuntimeHook>) -> Machine<'p> {
@@ -758,6 +781,45 @@ impl<'p> Machine<'p> {
                         env.insert(*operand, replacement);
                     }
                     return Ok(Some(executed.value));
+                }
+                if target == "__lat_io_write" {
+                    // §12.2: `print!`/`println!` end in exactly one write of
+                    // the finished string. `fd` 1 is stdout, 2 is stderr; the
+                    // capability itself is checked by the effect certificate at
+                    // compile time (`eff(stdio)` + reachable `&Cap[stdio]`,
+                    // E3005), and the runtime grant by `--caps` (E8002).
+                    let mut vals = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        vals.push(self.value(env, *a)?);
+                    }
+                    let Some(bytes) = vals.first() else {
+                        return Err(Trap::Runtime("`print!` write has no string".into()));
+                    };
+                    let fd = vals.get(1).and_then(|v| v.as_int()).unwrap_or(1);
+                    let rendered = crate::strbuf::execute(
+                        "__lat_str_as_str",
+                        std::slice::from_ref(bytes),
+                        self,
+                    )?;
+                    let text = match rendered.value {
+                        Value::Str(text) => text.into_bytes(),
+                        Value::Bytes(bytes) => bytes,
+                        other => {
+                            return Err(Trap::Runtime(format!(
+                                "`print!` cannot write {other:?}"
+                            )))
+                        }
+                    };
+                    match fd {
+                        2 => self.err.extend_from_slice(&text),
+                        1 => self.out.extend_from_slice(&text),
+                        other => {
+                            return Err(Trap::Runtime(format!(
+                                "`print!` writes to stdout or stderr, not to descriptor {other}"
+                            )))
+                        }
+                    }
+                    return Ok(None);
                 }
                 if crate::strbuf::is_builtin(target) {
                     let executed = crate::strbuf::execute(target, &vals, self)?;

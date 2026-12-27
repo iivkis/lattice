@@ -703,6 +703,34 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
             return Ok(report_one(&a.path, &a.src, &d, args.flag("json")));
         }
     }
+    // §12.2: the bytes a program wrote with `print!`/`println!`/`eprint!`
+    // go to the real streams, in the order the program wrote them and before the
+    // entry result line. Under `--json` stdout carries the report, so the
+    // program's own stdout goes to stderr rather than corrupting it.
+    let (program_out, program_err) = machine.take_output();
+    if !program_out.is_empty() || !program_err.is_empty() {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let mut err = std::io::stderr();
+        if !program_out.is_empty() {
+            if args.flag("json") {
+                let _ = err.write_all(&program_out);
+            } else {
+                let _ = out.write_all(&program_out);
+                // The result line is the CLI's own report, not the program's
+                // output: a program whose last byte is not a newline would
+                // otherwise have its last line glued to it.
+                if !program_out.ends_with(b"\n") {
+                    let _ = out.write_all(b"\n");
+                }
+            }
+        }
+        if !program_err.is_empty() {
+            let _ = err.write_all(&program_err);
+        }
+        let _ = out.flush();
+        let _ = err.flush();
+    }
     match outcome {
         Ok(outcome) => {
             let text = outcome
@@ -1081,12 +1109,14 @@ fn native_verdict(name: &str, native: &Option<NativeRun>) -> Verdict {
         Some(NativeRun::Observed {
             passed: true,
             detail,
+            ..
         }) => Verdict::Pass {
             note: format!(" (native, {detail})"),
         },
         Some(NativeRun::Observed {
             passed: false,
             detail,
+            ..
         }) => Verdict::Fail {
             diagnostic: Diagnostic::new(
                 ErrorCode::Type,
@@ -1117,15 +1147,74 @@ fn native_verdict(name: &str, native: &Option<NativeRun>) -> Verdict {
     }
 }
 
+/// How a run's printed bytes read in a diagnostic: quoted, escaped, bounded.
+fn printed(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut escaped = String::new();
+    for ch in text.chars().take(120) {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\t' => escaped.push_str("\\t"),
+            '\r' => escaped.push_str("\\r"),
+            ch => escaped.push(ch),
+        }
+    }
+    if text.chars().count() > 120 {
+        escaped.push('…');
+    }
+    format!("\"{escaped}\"")
+}
+
 /// Both executors: agreement is the verdict, disagreement is the diagnostic.
-fn both_verdict(name: &str, vm: &Option<VmAnswer>, native: &Option<NativeRun>) -> Verdict {
+///
+/// Agreement covers the printed bytes, not only the returned value. The
+/// `print!` family is an assembly followed by one write (§12.2), so a runtime
+/// that rendered a number, a quote or an escape differently would otherwise be
+/// invisible: every test would pass in both executors while producing different
+/// output.
+fn both_verdict(
+    name: &str,
+    vm: &Option<VmAnswer>,
+    native: &Option<NativeRun>,
+    vm_printed: &(Vec<u8>, Vec<u8>),
+) -> Verdict {
     let vm_passed = match vm {
         Some(VmAnswer::Pass(_)) => Some(true),
         Some(_) => Some(false),
         None => None,
     };
     match native {
-        Some(NativeRun::Observed { passed, detail }) => {
+        Some(NativeRun::Observed {
+            passed,
+            detail,
+            stdout,
+            stderr,
+        }) => {
+            if vm.is_some() && (*stdout != vm_printed.0 || *stderr != vm_printed.1) {
+                let (vm_out, vm_err) = vm_printed;
+                let detail = if vm_out != stdout {
+                    format!(
+                        "VM printed {}, native printed {}",
+                        printed(vm_out),
+                        printed(stdout)
+                    )
+                } else {
+                    format!(
+                        "VM wrote {} to stderr, native wrote {}",
+                        printed(vm_err),
+                        printed(stderr)
+                    )
+                };
+                return Verdict::Fail {
+                    diagnostic: Diagnostic::new(
+                        ErrorCode::Backend,
+                        lattice_ast::Span::dummy(),
+                        format!("test `{name}` diverges: {detail}"),
+                    )
+                    .with_subcode("DIVERGENCE"),
+                    line: format!("DIVERGED {name} ({detail})"),
+                };
+            }
             if vm_passed == Some(*passed) {
                 if *passed {
                     Verdict::Pass {
@@ -1190,6 +1279,11 @@ enum NativeRun {
         passed: bool,
         /// What the process returned — `exit 0`, `exit 1`, or that a signal ended it.
         detail: String,
+        /// Bytes the test wrote to its streams. The `print!` family is an
+        /// assembly plus one write (§12.2), so *what was printed* is part of what
+        /// the two executors have to agree on, not an invisible side channel.
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
     },
 }
 
@@ -1274,6 +1368,8 @@ impl NativeSide {
                     Some(code) => format!("exit {code}"),
                     None => "terminated by a signal".to_string(),
                 },
+                stdout: out.stdout,
+                stderr: out.stderr,
             },
             Err(e) => NativeRun::Unavailable(format!("cannot start `{}`: {e}", exe.display())),
         }
@@ -1430,9 +1526,10 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     let mut native_observed = false;
     for (index, name) in &selected {
         let returns_bool = cases[*index].returns_bool;
+        let mut vm_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
         let vm = if backend.runs_vm() {
             let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
-            Some(match machine.run(name, Vec::new()) {
+            let answer = Some(match machine.run(name, Vec::new()) {
                 Ok(outcome) => match outcome.rets.first() {
                     None | Some(lattice_vm::value::Value::Unit) => {
                         VmAnswer::Pass("unit".to_string())
@@ -1446,7 +1543,12 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
                     Some(other) => VmAnswer::Fail(format!("{other:?}")),
                 },
                 Err(d) => VmAnswer::Rejected(d),
-            })
+            });
+            vm_printed = (
+                machine.stdout_bytes().to_vec(),
+                machine.stderr_bytes().to_vec(),
+            );
+            answer
         } else {
             None
         };
@@ -1463,7 +1565,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         let verdict = match backend {
             TestBackend::Vm => vm_verdict(name, &vm),
             TestBackend::Native => native_verdict(name, &native),
-            TestBackend::Both => both_verdict(name, &vm, &native),
+            TestBackend::Both => both_verdict(name, &vm, &native, &vm_printed),
         };
         match verdict {
             Verdict::Pass { note } => {
@@ -2152,8 +2254,10 @@ mod tests {
         let native = Some(NativeRun::Observed {
             passed: true,
             detail: "exit 0".to_string(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
         });
-        match both_verdict("wraps", &vm, &native) {
+        match both_verdict("wraps", &vm, &native, &(Vec::new(), Vec::new())) {
             Verdict::Fail { diagnostic, line } => {
                 assert_eq!(diagnostic.subcode, Some("DIVERGENCE"));
                 assert_eq!(diagnostic.code, ErrorCode::Backend);
@@ -2167,12 +2271,48 @@ mod tests {
         let native = Some(NativeRun::Observed {
             passed: false,
             detail: "exit 1".to_string(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
         });
-        match both_verdict("misses", &vm, &native) {
+        match both_verdict("misses", &vm, &native, &(Vec::new(), Vec::new())) {
             Verdict::Fail { line, .. } => {
                 assert!(line.starts_with("DIVERGED misses (VM saw true"), "{line}")
             }
             Verdict::Pass { note } => panic!("a disagreement is not a pass: {note}"),
+        }
+    }
+
+    /// Same verdict, different bytes: the `print!` family (§12.2) makes output a
+    /// first-class part of the answer, so two executors that both return `true`
+    /// while printing different text are a divergence, not a pass.
+    #[test]
+    fn a_difference_in_printed_bytes_is_a_divergence() {
+        let vm = Some(VmAnswer::Pass("bool true".to_string()));
+        let native = Some(NativeRun::Observed {
+            passed: true,
+            detail: "exit 0".to_string(),
+            stdout: b"-0\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        match both_verdict("prints", &vm, &native, &(b"0\n".to_vec(), Vec::new())) {
+            Verdict::Fail { diagnostic, line } => {
+                assert_eq!(diagnostic.subcode, Some("DIVERGENCE"));
+                assert!(line.starts_with("DIVERGED prints (VM printed"), "{line}");
+                assert!(line.contains("\"0\\n\""), "{line}");
+                assert!(line.contains("\"-0\\n\""), "{line}");
+            }
+            Verdict::Pass { note } => panic!("different output is not a pass: {note}"),
+        }
+        // Identical bytes on both sides leave the ordinary verdict alone.
+        let native = Some(NativeRun::Observed {
+            passed: true,
+            detail: "exit 0".to_string(),
+            stdout: b"0\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        match both_verdict("prints", &vm, &native, &(b"0\n".to_vec(), Vec::new())) {
+            Verdict::Pass { note } => assert!(note.contains("vm == native"), "{note}"),
+            Verdict::Fail { line, .. } => panic!("same bytes are not a divergence: {line}"),
         }
     }
 

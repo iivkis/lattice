@@ -26,19 +26,40 @@ pub fn is_builtin(name: &str) -> bool {
     BUILTIN_FORMS.contains(&name)
 }
 
-/// The placeholder count of a format literal, or the reason it is malformed.
+/// One piece of a format literal: a literal run, or a hole with its mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Segment {
+    /// Literal text, with `{{`/`}}` already unescaped.
+    Text(String),
+    /// `{}` — rendered through `core::fmt::Display` (§12.2).
+    Display,
+    /// `{:?}` — rendered through `core::fmt::Debug` (§12.2).
+    Debug,
+}
+
+/// Split a format literal into literal runs and holes, or say why it is
+/// malformed.
 ///
 /// `{}` and `{:?}` are placeholders; `{{` and `}}` are literal braces. Any
 /// other brace content, a lone `{` or `}`, or an unterminated placeholder is
-/// rejected (§3.4).
-pub fn placeholder_count(fmt: &str) -> Result<usize, String> {
-    let mut count = 0usize;
+/// rejected (§3.4). Adjacent literal runs never occur: text between two holes is
+/// one `Text` segment, and text before or after a hole is one `Text` segment
+/// (possibly empty, in which case it is dropped).
+pub fn segments(fmt: &str) -> Result<Vec<Segment>, String> {
+    let mut out: Vec<Segment> = Vec::new();
+    let mut run = String::new();
+    let flush = |run: &mut String, out: &mut Vec<Segment>| {
+        if !run.is_empty() {
+            out.push(Segment::Text(std::mem::take(run)));
+        }
+    };
     let mut chars = fmt.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '{' => {
                 if chars.peek() == Some(&'{') {
                     chars.next();
+                    run.push('{');
                     continue;
                 }
                 let mut inner = String::new();
@@ -50,7 +71,12 @@ pub fn placeholder_count(fmt: &str) -> Result<usize, String> {
                     }
                 }
                 if inner.is_empty() || inner == ":?" {
-                    count += 1;
+                    flush(&mut run, &mut out);
+                    out.push(if inner.is_empty() {
+                        Segment::Display
+                    } else {
+                        Segment::Debug
+                    });
                 } else {
                     return Err(format!(
                         "unsupported placeholder `{{{inner}}}` (only `{{}}` and `{{:?}}`)"
@@ -60,19 +86,67 @@ pub fn placeholder_count(fmt: &str) -> Result<usize, String> {
             '}' => {
                 if chars.peek() == Some(&'}') {
                     chars.next();
+                    run.push('}');
                 } else {
                     return Err("lone `}` (write `}}` for a literal brace)".into());
                 }
             }
-            _ => {}
+            _ => run.push(c),
         }
     }
-    Ok(count)
+    flush(&mut run, &mut out);
+    Ok(out)
+}
+
+/// The placeholder count of a format literal, or the reason it is malformed.
+///
+/// This is `segments(..)` counted: the parser needs the number at the literal,
+/// the lowering needs the pieces themselves, and both must agree on what a
+/// placeholder is.
+pub fn placeholder_count(fmt: &str) -> Result<usize, String> {
+    Ok(segments(fmt)?
+        .into_iter()
+        .filter(|segment| !matches!(segment, Segment::Text(_)))
+        .count())
+}
+
+/// The literal and the argument token trees of a validated builtin call.
+///
+/// The parser has already rejected every malformed shape (§3.4), so `None`
+/// here means the call reached lowering in a form the checker never accepted —
+/// the caller reports it rather than guessing at an interpretation. `name` is
+/// only used to decide the newline forms.
+pub fn call_parts(
+    name: &str,
+    tokens: &[TokenTree],
+) -> Option<(String, Vec<Vec<TokenTree>>)> {
+    let newline_form = matches!(name, "println" | "eprintln");
+    if tokens.is_empty() {
+        // `println!()`/`eprintln!()` print the newline alone.
+        return newline_form.then(|| (String::new(), Vec::new()));
+    }
+    let (TokenTree::Leaf(first), rest) = tokens.split_first()? else {
+        return None;
+    };
+    let TokenKind::Str(text) = &first.kind else {
+        return None;
+    };
+    if rest.is_empty() {
+        return Some((text.clone(), Vec::new()));
+    }
+    let (TokenTree::Leaf(comma), after) = rest.split_first()? else {
+        return None;
+    };
+    if !matches!(comma.kind, TokenKind::P(Punct::Comma)) {
+        return None;
+    }
+    let args = split_args(after).ok()?;
+    Some((text.clone(), args))
 }
 
 /// Split the argument token trees at top-level commas. A trailing comma is
 /// allowed; an empty argument between commas is not.
-fn split_args(rest: &[TokenTree]) -> Result<Vec<Vec<TokenTree>>, Span> {
+pub fn split_args(rest: &[TokenTree]) -> Result<Vec<Vec<TokenTree>>, Span> {
     let mut args: Vec<Vec<TokenTree>> = vec![Vec::new()];
     for (index, tt) in rest.iter().enumerate() {
         let is_comma = matches!(

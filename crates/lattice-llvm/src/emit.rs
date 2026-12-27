@@ -191,6 +191,7 @@ impl Emitter {
         let what = match operation {
             "debug" => "`Debug::fmt_debug`",
             "to-string" => "`std::fmt::to_string` (derived `Debug`)",
+            "render" => "`Debug::fmt_debug` (a `format!` hole)",
             "hash" | "hash-value" => "`Hash::hash`",
             "serialize" | "to-json" | "to-bytes" => "`Serialize::serialize`",
             "deserialize" | "from-json" | "from-bytes" => "`Deserialize::deserialize`",
@@ -1067,6 +1068,15 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
     let arg = |index: usize| -> Option<String> {
         args.get(index).map(|(value, _)| format!("ptr %v{value}"))
     };
+    // A scalar operand keeps its own width: the runtime signature says which,
+    // and truncating or widening here would change the numbers being printed.
+    let num = |index: usize| -> Option<String> {
+        args.get(index).map(|(value, ty)| match ty {
+            LirTy::Int { bits, .. } => format!("i{bits} %v{value}"),
+            LirTy::Bool => format!("i1 %v{value}"),
+            _ => format!("i64 %v{value}"),
+        })
+    };
     let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
         "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
         "from_str" => match arg(0) {
@@ -1110,6 +1120,62 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
             ),
             _ => {
                 e.fail("`String::push_str` needs the string and a `&str`");
+                return;
+            }
+        },
+        // §12.2 formatting: the hole's rendered text is produced by the runtime
+        // and appended, so `format!` needs no `Formatter` object. The third
+        // operand is the debug flag (`{}` vs `{:?}` for `bool`/`char`/integers).
+        "push_u64" | "push_i64" => {
+            let w = if operation == "push_u64" { "u" } else { "i" };
+            match (arg(0), num(1), num(2)) {
+                (Some(s), Some(v), Some(flag)) => (
+                    e.need_intrinsic(
+                        &format!("lat_str_push_{w}64"),
+                        "void",
+                        &["ptr", "i64", "i64"],
+                    ),
+                    "void",
+                    vec![s, v, flag],
+                ),
+                _ => {
+                    e.fail(format!("`{operation}` needs the string, a value and a flag"));
+                    return;
+                }
+            }
+        }
+        "push_bool" => match (arg(0), num(1), num(2)) {
+            (Some(s), Some(v), Some(flag)) => (
+                // `bool` erases to `i1`, and the runtime's own declaration says
+                // so: a C `_Bool` parameter is the same machine-level contract.
+                e.need_intrinsic("lat_str_push_bool", "void", &["ptr", "i1", "i64"]),
+                "void",
+                vec![s, v, flag],
+            ),
+            _ => {
+                e.fail("`push_bool` needs the string, a value and a flag");
+                return;
+            }
+        },
+        "push_char" => match (arg(0), num(1), num(2)) {
+            (Some(s), Some(v), Some(flag)) => (
+                e.need_intrinsic("lat_str_push_char", "void", &["ptr", "i32", "i64"]),
+                "void",
+                vec![s, v, flag],
+            ),
+            _ => {
+                e.fail("`push_char` needs the string, a code point and a flag");
+                return;
+            }
+        },
+        "push_debug" => match arg(1) {
+            Some(b) => (
+                e.need_intrinsic("lat_str_push_debug", "void", &["ptr", "ptr"]),
+                "void",
+                vec![arg(0).unwrap_or_default(), b],
+            ),
+            None => {
+                e.fail("`push_debug` needs the string and a `&str`");
                 return;
             }
         },
@@ -1169,6 +1235,34 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
         (None, _) => {
             let _ = writeln!(e.out, "  %lat_str.tmp = call {ret} {call}");
         }
+    }
+}
+
+/// Emit the single write a `print!`/`println!` expansion ends in (§12.2).
+///
+/// The expansion builds the whole line in an `own String` and writes it once,
+/// so this is one call: the runtime takes the finished object and the
+/// descriptor (`1` stdout, `2` stderr). The capability is not an operand — it is
+/// the compile-time `eff(stdio)` certificate with a reachable `&Cap[stdio]`
+/// (E3005) plus the runtime grant (`--caps`, E8002).
+fn emit_io_write(e: &mut Emitter, args: &[(u32, LirTy)], dst: Option<u32>) {
+    let Some((string, _)) = args.first() else {
+        e.fail("`print!` write has no string operand");
+        return;
+    };
+    let descriptor = match args.get(1) {
+        Some((value, ty)) => match ty {
+            LirTy::Int { bits, .. } => format!("i{bits} %v{value}"),
+            _ => format!("i64 %v{value}"),
+        },
+        None => "i64 2".to_string(),
+    };
+    let symbol = e.need_intrinsic("lat_io_write", "void", &["ptr", "i64"]);
+    let _ = writeln!(e.out, "  call void @{symbol}(ptr %v{string}, {descriptor})");
+    if let Some(dst) = dst {
+        // A unit value has no IR representation of its own.
+        let _ = writeln!(e.out, "  %v{dst} = add i64 0, 0 ; unit");
+        e.types.insert(dst, LirTy::u64());
     }
 }
 
@@ -1910,6 +2004,10 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             if let Some(operation) = target.strip_prefix("__lat_str_") {
                 emit_string_runtime(e, operation, args, dst);
+                return;
+            }
+            if target == "__lat_io_write" {
+                emit_io_write(e, args, dst);
                 return;
             }
             if let Some(operation) = target.strip_prefix("__lat_derive_") {

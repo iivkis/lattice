@@ -109,6 +109,85 @@ fn object_from_bytes(host: &mut dyn DerivedHost, bytes: &[u8]) -> Result<u32, Tr
     Ok(object)
 }
 
+/// The escaping rule of `{:?}` for `char` and `&str` (§12.2).
+///
+/// It is fixed here and implemented identically by the hosted runtime
+/// (`lat_str_append_escaped_byte`), because the two executors have to produce
+/// the same bytes: `\t`, `\r`, `\n`, `\\` and the surrounding quote are
+/// escaped, every other byte below `0x20` and `0x7f` becomes `\u{..}` with
+/// lowercase hex, and everything else — including the bytes of a non-ASCII code
+/// point — is copied through. That last clause is where this differs from
+/// Rust's `{:?}`, which also escapes non-ASCII control characters: escaping
+/// those would need Unicode tables in the C runtime, and a disagreement between
+/// the executors is worse than a narrower escape set that both implement.
+fn escape_debug(bytes: &[u8], quote: u8) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    for &byte in bytes {
+        match byte {
+            b'\t' => out.extend_from_slice(b"\\t"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            byte if byte == quote => {
+                out.push(b'\\');
+                out.push(quote);
+            }
+            byte if byte < 0x20 || byte == 0x7f => {
+                out.extend_from_slice(format!("\\u{{{byte:x}}}").as_bytes());
+            }
+            // A byte, not a `char`: the bytes of a non-ASCII code point pass
+            // through unchanged, because the escape set above is byte-shaped.
+            byte => out.push(byte),
+        }
+    }
+    out
+}
+
+/// Append bytes to a string value, growing the object's byte block in place.
+///
+/// A `String` is a heap object at a stable address, so the caller's operand
+/// keeps pointing at the same string; a copy-valued `Value::Str` is rebuilt as
+/// a new value and reported back through `updates`.
+fn append_bytes(
+    host: &mut dyn DerivedHost,
+    target: &Value,
+    extra: &[u8],
+) -> Result<DerivedResult, Trap> {
+    match target {
+        Value::Ptr(ptr) => {
+            let object = *ptr;
+            let len = read_u64(host, object, LEN_OFFSET)? as usize;
+            let capacity = read_u64(host, object, CAP_OFFSET)? as usize;
+            let data = read_u64(host, object, DATA_OFFSET)? as u32;
+            let needed = len + extra.len();
+            let data = if needed > capacity {
+                let grown = needed.max(capacity.saturating_mul(2)).max(MIN_CAPACITY);
+                let next = host.arena_mut().alloc(grown)?;
+                if len != 0 {
+                    let old = host.arena().read(data, 0, len)?.to_vec();
+                    write_bytes(host, next, 0, &old)?;
+                }
+                host.arena_mut().free(data)?;
+                write_u64(host, object, CAP_OFFSET, grown as u64)?;
+                write_u64(host, object, DATA_OFFSET, u64::from(next))?;
+                next
+            } else {
+                data
+            };
+            write_bytes(host, data, len, extra)?;
+            write_u64(host, object, LEN_OFFSET, needed as u64)?;
+            Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
+        }
+        value => {
+            let mut bytes = bytes_of(host, value)?;
+            bytes.extend_from_slice(extra);
+            let text = String::from_utf8(bytes)
+                .map_err(|_| Trap::Runtime("string bytes are not valid UTF-8".to_string()))?;
+            Ok(DerivedResult::updated(0, Value::Str(text), Value::Unit))
+        }
+    }
+}
+
 /// Execute one `__lat_str_*` builtin.
 pub fn execute(
     target: &str,
@@ -155,40 +234,57 @@ pub fn execute(
         "push" => {
             require(args, 2, operation)?;
             let extra = bytes_of(host, &args[1])?;
-            match &args[0] {
-                Value::Ptr(ptr) => {
-                    let object = *ptr;
-                    let len = read_u64(host, object, LEN_OFFSET)? as usize;
-                    let capacity = read_u64(host, object, CAP_OFFSET)? as usize;
-                    let data = read_u64(host, object, DATA_OFFSET)? as u32;
-                    let needed = len + extra.len();
-                    let data = if needed > capacity {
-                        let grown = needed.max(capacity.saturating_mul(2)).max(MIN_CAPACITY);
-                        let next = host.arena_mut().alloc(grown)?;
-                        if len != 0 {
-                            let old = host.arena().read(data, 0, len)?.to_vec();
-                            write_bytes(host, next, 0, &old)?;
-                        }
-                        host.arena_mut().free(data)?;
-                        write_u64(host, object, CAP_OFFSET, grown as u64)?;
-                        write_u64(host, object, DATA_OFFSET, u64::from(next))?;
-                        next
-                    } else {
-                        data
-                    };
-                    write_bytes(host, data, len, &extra)?;
-                    write_u64(host, object, LEN_OFFSET, needed as u64)?;
-                    Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
-                }
-                value => {
-                    let mut bytes = bytes_of(host, value)?;
-                    bytes.extend_from_slice(&extra);
-                    let text = String::from_utf8(bytes).map_err(|_| {
-                        Trap::Runtime("string bytes are not valid UTF-8".to_string())
-                    })?;
-                    Ok(DerivedResult::updated(0, Value::Str(text), Value::Unit))
-                }
-            }
+            append_bytes(host, &args[0], &extra)
+        }
+        // §12.2 formatting: a scalar is rendered by the runtime and appended,
+        // so `format!`'s typed holes need no `Formatter` object to thread. The
+        // third operand is the debug flag: `{}` and `{:?}` of an integer agree,
+        // of a `bool`/`char` they do not (`true` vs `'c'`).
+        "push_u64" => {
+            require(args, 3, operation)?;
+            let value = args[1].as_int().unwrap_or(0) as u64;
+            append_bytes(host, &args[0], value.to_string().as_bytes())
+        }
+        "push_i64" => {
+            require(args, 3, operation)?;
+            let value = args[1].as_int().unwrap_or(0) as i64;
+            append_bytes(host, &args[0], value.to_string().as_bytes())
+        }
+        "push_bool" => {
+            require(args, 3, operation)?;
+            let value = args[1].as_int().unwrap_or(0) != 0;
+            append_bytes(host, &args[0], if value { b"true" } else { b"false" })
+        }
+        "push_char" => {
+            require(args, 3, operation)?;
+            let code = args[1].as_int().unwrap_or(0);
+            let ch = u32::try_from(code)
+                .ok()
+                .and_then(char::from_u32)
+                .ok_or_else(|| {
+                    Trap::Runtime(format!("`{{}}` on a `char` that is not a scalar value: {code}"))
+                })?;
+            let debug = args[2].as_int().unwrap_or(0) != 0;
+            let text = if debug {
+                let mut quoted = vec![b'\''];
+                quoted.extend_from_slice(&escape_debug(
+                    ch.encode_utf8(&mut [0u8; 4]).as_bytes(),
+                    b'\'',
+                ));
+                quoted.push(b'\'');
+                quoted
+            } else {
+                ch.to_string().into_bytes()
+            };
+            append_bytes(host, &args[0], &text)
+        }
+        "push_debug" => {
+            require(args, 2, operation)?;
+            let bytes = bytes_of(host, &args[1])?;
+            let mut quoted = vec![b'"'];
+            quoted.extend_from_slice(&escape_debug(&bytes, b'"'));
+            quoted.push(b'"');
+            append_bytes(host, &args[0], &quoted)
         }
         "clear" => {
             require(args, 1, operation)?;

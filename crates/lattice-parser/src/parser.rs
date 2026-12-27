@@ -82,6 +82,32 @@ pub(crate) fn validate_expr_tokens(
     in_contract: bool,
     no_struct_lit: bool,
 ) -> Option<Span> {
+    parse_captured(tokens, in_contract, no_struct_lit)
+        .err()
+        .map(|e| e.0)
+}
+
+/// Parse one captured token-tree sequence as an expression.
+///
+/// Builtin format arguments are captured as token trees at the invocation site
+/// (§3.4) and typed holes are lowered later, in `lattice-expand`. Re-parsing the
+/// captured trees with the real expression grammar is what keeps `x as u64`,
+/// `try x` and a struct literal in an argument all meaning what they mean
+/// anywhere else. `Err` carries the first diagnostic or the first unconsumed
+/// token, exactly like `validate_expr_tokens`.
+pub fn parse_expr_tokens(
+    tokens: &[TokenTree],
+    in_contract: bool,
+    no_struct_lit: bool,
+) -> Result<lattice_ast::surface::Expr, Span> {
+    parse_captured(tokens, in_contract, no_struct_lit).map_err(|e| e.0)
+}
+
+fn parse_captured(
+    tokens: &[TokenTree],
+    in_contract: bool,
+    no_struct_lit: bool,
+) -> Result<lattice_ast::surface::Expr, (Span, Vec<Diagnostic>)> {
     fn flatten(tt: &TokenTree, out: &mut Vec<Token>) {
         match tt {
             TokenTree::Leaf(token) => out.push(token.clone()),
@@ -112,20 +138,19 @@ pub(crate) fn validate_expr_tokens(
         no_struct_lit,
         depth: 0,
     };
-    if in_contract {
-        parser.parse_expr_contract();
+    let expr = if in_contract {
+        parser.parse_expr_contract()
     } else {
-        parser.parse_expr();
-    }
+        parser.parse_expr()
+    };
     if parser.diags.is_empty() && parser.at_eof() {
-        None
+        Ok(expr)
     } else {
-        Some(
-            parser
-                .diags
-                .first()
-                .map_or_else(|| parser.cur().span, |d| d.span),
-        )
+        let span = parser
+            .diags
+            .first()
+            .map_or_else(|| parser.cur().span, |d| d.span);
+        Err((span, parser.diags))
     }
 }
 
