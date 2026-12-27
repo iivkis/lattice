@@ -90,11 +90,13 @@ jobs:
           n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
           i=0
           for f in "$RUNNER_TEMP"/chunk.*; do
-            msg=$(sed 's/%/%25/g; s/$/%0A/' "$f" | tr -d '\r')
+            # Newlines become @@NL@@: GitHub keeps only the first paragraph of
+            # a multi-line annotation message, so the payload stays one line.
+            msg=$(awk '{ printf "%s@@NL@@", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
             if [ "$i" -lt 10 ]; then lvl=error
             elif [ "$i" -lt 20 ]; then lvl=warning
             else lvl=notice; fi
-            echo "::${lvl}::FMTDIFF $i/$n%0A${msg}"
+            echo "::${lvl}::FMTDIFF|$i|$n|${msg}"
             i=$((i + 1))
           done
           exit 0
