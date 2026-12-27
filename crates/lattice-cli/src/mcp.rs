@@ -30,7 +30,8 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "GET_SIGNATURE",
-        "the header text of a public stdlib item (`path`: `Name` or `module::Name`)",
+        "the header text of a public stdlib item (`path`: `Name`, `module::Name`, \
+         `Type::method` or `module::Type::method`)",
     ),
     (
         "GET_EXAMPLE",
@@ -201,14 +202,16 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             let e = idx
                 .find(&path)
                 .ok_or_else(|| format!("no public stdlib item `{path}`"))?;
-            Ok(json_object(vec![
-                (
-                    "path",
-                    Json::Str(format!("{}::{}", e.module.replace('/', "::"), e.name)),
-                ),
+            let mut out = vec![
+                ("path", Json::Str(e.path())),
+                ("module", Json::Str(e.module.clone())),
                 ("kind", Json::Str(e.kind.into())),
-                ("signature", Json::Str(e.signature.clone())),
-            ]))
+            ];
+            if let Some(container) = &e.container {
+                out.push(("container", Json::Str(container.clone())));
+            }
+            out.push(("signature", Json::Str(e.signature.clone())));
+            Ok(json_object(out))
         }
         ("GET_EXAMPLE", _) => {
             let path = item_path_arg(args)?;
@@ -218,10 +221,7 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 .ok_or_else(|| format!("no public stdlib item `{path}`"))?;
             match &e.example {
                 Some(code) => Ok(json_object(vec![
-                    (
-                        "path",
-                        Json::Str(format!("{}::{}", e.module.replace('/', "::"), e.name)),
-                    ),
+                    ("path", Json::Str(e.path())),
                     ("example", Json::Str(code.clone())),
                 ])),
                 None => Err(format!("no #[example] for `{path}`")),
@@ -401,6 +401,123 @@ mod tests {
     fn get_example_without_an_example_attribute_is_an_error_not_data() {
         let r = call("GET_EXAMPLE", r#""path":"Clone""#);
         assert!(r.contains("-32602") && r.contains("no #[example]"), "{r}");
+    }
+
+    /// A throwaway stdlib tree: `files` are `(relative path, source)` pairs.
+    fn temp_root(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("lat-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, src) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, src).unwrap();
+        }
+        root
+    }
+
+    fn call_at(root: &std::path::Path, name: &str, extra: &str) -> String {
+        let args = if extra.is_empty() {
+            format!(r#""root":"{}""#, root.display())
+        } else {
+            format!(r#""root":"{}",{extra}"#, root.display())
+        };
+        handle(&format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{name}","arguments":{{{args}}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// §13 covers every public item, including the ones that are not at file
+    /// scope: a nested `mod` extends the module path, and an `impl` block's
+    /// methods belong to the type that declares them.
+    #[test]
+    fn nested_modules_and_impl_methods_are_indexed() {
+        let root = temp_root(
+            "nested",
+            &[(
+                "core/tree.lat",
+                r#"pub struct Point { x: u64 }
+
+impl Point {
+    fn norm(&self) -> u64 { self.x }
+}
+
+pub mod inner {
+    pub fn depth() -> u64 { 3u64 }
+}
+"#,
+            )],
+        );
+        let listing = call_at(&root, "LIST_STDLIB", "");
+        assert!(listing.contains("core/tree/inner"), "{listing}");
+        let method = call_at(&root, "GET_SIGNATURE", r#""path":"Point::norm""#);
+        assert!(
+            method.contains("method") && method.contains("fn norm(&self) -> u64"),
+            "{method}"
+        );
+        let full = call_at(&root, "GET_SIGNATURE", r#""path":"core::tree::Point::norm""#);
+        assert!(full.contains("core::tree::Point::norm"), "{full}");
+        let nested = call_at(&root, "GET_SIGNATURE", r#""path":"core::tree::inner::depth""#);
+        assert!(
+            nested.contains("pub fn depth() -> u64"),
+            "a nested module keeps its own items: {nested}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A trait's methods are public elements of their own: an implementor has to
+    /// provide them, so `GET_SIGNATURE` reaches them by both spellings, and a
+    /// method never shadows the type it belongs to.
+    #[test]
+    fn trait_methods_are_reachable_without_parsing_the_trait_header() {
+        let short = call("GET_SIGNATURE", r#""path":"Clone::clone""#);
+        assert!(short.contains("fn clone(&self) -> Self"), "{short}");
+        let full = call("GET_SIGNATURE", r#""path":"core::traits::Clone::clone""#);
+        assert!(full.contains("core::traits::Clone::clone"), "{full}");
+        let trait_itself = call("GET_SIGNATURE", r#""path":"core::traits::Clone""#);
+        assert!(
+            trait_itself.contains("pub trait Clone") && !trait_itself.contains(r#""container""#),
+            "a type must not be shadowed by its own method: {trait_itself}"
+        );
+    }
+
+    /// `GET_EXAMPLE` answers with a real program, and every example the index
+    /// carries is one the checker accepts — an example that does not compile is
+    /// worse than none.
+    #[test]
+    fn every_indexed_example_is_a_program_that_checks() {
+        let index = lattice_tool::stdlib_index::build(std::path::Path::new(&stdlib_root())).unwrap();
+        let examples: Vec<_> = index.entries.iter().filter(|e| e.example.is_some()).collect();
+        assert!(
+            !examples.is_empty(),
+            "no #[example] in stdlib: GET_EXAMPLE would answer nothing"
+        );
+        for entry in examples {
+            let program = entry.example.clone().unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "lat-mcp-example-{}-{}.lat",
+                std::process::id(),
+                entry.name
+            ));
+            std::fs::write(&path, &program).unwrap();
+            let checked = call("CHECK", &format!(r#""path":"{}""#, path.display()));
+            assert!(
+                checked.contains(r#""[]""#),
+                "example of `{}` does not check: {checked}",
+                entry.path()
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn get_example_returns_the_program_of_an_annotated_item() {
+        let r = call("GET_EXAMPLE", r#""path":"core::numeric::is_even""#);
+        assert!(
+            r.contains("core::numeric::is_even")
+                && r.contains("pub fn main(cap: &Cap[stdio]) -> i64"),
+            "{r}"
+        );
     }
 
     #[test]

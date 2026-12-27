@@ -5,18 +5,26 @@
 //! parser. A signature is the source text of the item from its first token up
 //! to its body (`{`) or terminator (`;`), with whitespace collapsed. Nothing is
 //! typed in by hand, so the index cannot drift from the code it describes.
+//!
+//! §13 asks that *every* public item be discoverable, which includes the items
+//! that do not live at file scope: nested `mod` blocks add their path to the
+//! module, and the methods of a trait or of an `impl` block get an entry whose
+//! `container` is the trait or the type. A method is therefore reachable as
+//! `module::Container::method` as well as by the shorter `Container::method`
+//! spelling, and a type is never shadowed by one of its own methods.
 
-use lattice_ast::surface::{Item, ItemKind, TraitItem};
+use lattice_ast::surface::{Item, ImplItem, ItemKind, TraitItem, Type, TypeKind};
 use std::path::{Path, PathBuf};
 
-/// One `.lat` file of the stdlib tree.
+/// One `.lat` file, or one nested `mod` inside such a file, of the stdlib tree.
 #[derive(Clone, Debug)]
 pub struct ModuleInfo {
     /// `core`, `std` or `stdx`: the first path component under the root.
     pub layer: String,
     /// The module path without extension, e.g. `core/traits`.
     pub module: String,
-    /// Number of public items the module declares.
+    /// Number of public items this module itself declares (nested modules count
+    /// their own declarations, not their children's).
     pub items: usize,
 }
 
@@ -24,13 +32,29 @@ pub struct ModuleInfo {
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub module: String,
+    /// The trait or type a method belongs to; `None` for an item at module scope.
+    pub container: Option<String>,
     pub kind: &'static str,
     pub name: String,
     pub signature: String,
     /// Method names of a trait, in declaration order (empty otherwise).
     pub methods: Vec<String>,
-    /// The string of an `#[example(\"…\")]` attribute, when present.
+    /// The string of an `#[example("…")]` attribute, when present.
     pub example: Option<String>,
+}
+
+impl Entry {
+    /// The full `module::Container::name` path §13 answers with.
+    pub fn path(&self) -> String {
+        let mut out = self.module.replace('/', "::");
+        if let Some(container) = &self.container {
+            out.push_str("::");
+            out.push_str(container);
+        }
+        out.push_str("::");
+        out.push_str(&self.name);
+        out
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -61,15 +85,7 @@ pub fn build(root: &Path) -> Result<Index, String> {
                 d.message
             ));
         }
-        let before = index.entries.len();
-        for item in &out.program.items {
-            index_item(&src, &module, item, &mut index.entries);
-        }
-        index.modules.push(ModuleInfo {
-            layer,
-            module: module.clone(),
-            items: index.entries.len() - before,
-        });
+        index_items(&src, &module, &layer, &out.program.items, &mut index);
     }
     Ok(index)
 }
@@ -86,19 +102,104 @@ fn collect(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
     Ok(())
 }
 
-fn index_item(src: &str, module: &str, item: &Item, out: &mut Vec<Entry>) {
-    if !item.vis.is_public() {
-        return;
+/// Index one scope's items. A nested `mod` becomes its own module whose path
+/// extends this one; it is indexed after this scope so that a module's own item
+/// count never includes its children's.
+fn index_items(src: &str, module: &str, layer: &str, items: &[Item], index: &mut Index) {
+    let before = index.entries.len();
+    let mut nested = Vec::new();
+    for item in items {
+        if let ItemKind::Mod(m) = &item.kind {
+            if let Some(inner) = &m.items {
+                nested.push((m.name.name.clone(), inner.clone()));
+            }
+            continue;
+        }
+        index_item(src, module, item, index);
     }
-    let (kind, name, methods) = match &item.kind {
-        ItemKind::Fn(f) => ("fn", f.name.name.clone(), Vec::new()),
-        ItemKind::Struct(s) => ("struct", s.name.name.clone(), Vec::new()),
-        ItemKind::Enum(e) => ("enum", e.name.name.clone(), Vec::new()),
-        ItemKind::Opaque(o) => ("opaque", o.name.name.clone(), Vec::new()),
-        ItemKind::TypeAlias(t) => ("type", t.name.name.clone(), Vec::new()),
-        ItemKind::Const(c) => ("const", c.name.name.clone(), Vec::new()),
+    index.modules.push(ModuleInfo {
+        layer: layer.to_string(),
+        module: module.to_string(),
+        items: index.entries.len() - before,
+    });
+    for (name, inner) in nested {
+        let path = format!("{module}/{name}");
+        index_items(src, &path, layer, &inner, index);
+    }
+}
+
+fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
+    let entry = |container: Option<String>,
+                 kind: &'static str,
+                 name: String,
+                 signature: String,
+                 methods: Vec<String>,
+                 example: Option<String>| Entry {
+        module: module.to_string(),
+        container,
+        kind,
+        name,
+        signature,
+        methods,
+        example,
+    };
+    match &item.kind {
+        // The header starts at the item, not at the `fn` keyword: `pub` is part
+        // of what a reader has to see.
+        ItemKind::Fn(f) => index.entries.push(entry(
+            None,
+            "fn",
+            f.name.name.clone(),
+            signature_at(src, item.span),
+            Vec::new(),
+            example_of(item),
+        )),
+        ItemKind::Struct(s) => index.entries.push(entry(
+            None,
+            "struct",
+            s.name.name.clone(),
+            signature_at(src, item.span),
+            Vec::new(),
+            example_of(item),
+        )),
+        ItemKind::Enum(e) => index.entries.push(entry(
+            None,
+            "enum",
+            e.name.name.clone(),
+            signature_at(src, item.span),
+            Vec::new(),
+            example_of(item),
+        )),
+        ItemKind::Opaque(o) => index.entries.push(entry(
+            None,
+            "opaque",
+            o.name.name.clone(),
+            signature_at(src, item.span),
+            Vec::new(),
+            example_of(item),
+        )),
+        ItemKind::TypeAlias(t) => index.entries.push(entry(
+            None,
+            "type",
+            t.name.name.clone(),
+            signature_at(src, item.span),
+            Vec::new(),
+            example_of(item),
+        )),
+        ItemKind::Const(c) => index.entries.push(entry(
+            None,
+            "const",
+            c.name.name.clone(),
+            signature_at(src, item.span),
+            Vec::new(),
+            example_of(item),
+        )),
         ItemKind::Trait(t) => {
-            let methods = t
+            if !item.vis.is_public() {
+                return;
+            }
+            let container = t.name.name.clone();
+            let methods: Vec<String> = t
                 .items
                 .iter()
                 .filter_map(|i| match i {
@@ -106,26 +207,75 @@ fn index_item(src: &str, module: &str, item: &Item, out: &mut Vec<Entry>) {
                     _ => None,
                 })
                 .collect();
-            ("trait", t.name.name.clone(), methods)
+            index.entries.push(entry(
+                None,
+                "trait",
+                container.clone(),
+                signature_at(src, item.span),
+                methods,
+                example_of(item),
+            ));
+            // A trait's methods are public elements of their own: they are what
+            // an implementor has to provide, so `GET_SIGNATURE` must reach them
+            // without the reader parsing the trait header.
+            for inner in &t.items {
+                let (kind, name, span) = match inner {
+                    TraitItem::Fn(f) => ("method", f.name.name.clone(), f.span),
+                    TraitItem::Const(c) => ("const", c.name.name.clone(), c.span),
+                    TraitItem::AssocType { name, span, .. } => {
+                        ("type", name.name.clone(), *span)
+                    }
+                    TraitItem::Lemma(l) => ("lemma", l.name.name.clone(), l.span),
+                };
+                index.entries.push(entry(
+                    Some(container.clone()),
+                    kind,
+                    name,
+                    signature_at(src, span),
+                    Vec::new(),
+                    None,
+                ));
+            }
         }
-        // `impl` blocks name no item of their own; their methods are reached
-        // through the type or trait they implement.
-        ItemKind::Impl(_) => return,
-        _ => return,
-    };
-    out.push(Entry {
-        module: module.to_string(),
-        kind,
-        name,
-        signature: signature_of(src, item),
-        methods,
-        example: example_of(item),
-    });
+        ItemKind::Impl(i) => {
+            let Some(container) = type_head(&i.self_ty) else {
+                return;
+            };
+            for inner in &i.items {
+                let (kind, name, span) = match inner {
+                    ImplItem::Fn(f) => ("method", f.name.name.clone(), f.span),
+                    ImplItem::Const(c) => ("const", c.name.name.clone(), c.span),
+                    ImplItem::AssocTypeDef { name, span, .. } => {
+                        ("type", name.name.clone(), *span)
+                    }
+                };
+                index.entries.push(entry(
+                    Some(container.clone()),
+                    kind,
+                    name,
+                    signature_at(src, span),
+                    Vec::new(),
+                    None,
+                ));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The head name of a type: the last segment of its path, through `own`/`&`.
+fn type_head(ty: &Type) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Path { path, .. } => path.segments.last().map(|s| s.name.clone()),
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => type_head(inner),
+        TypeKind::Borrow { inner, .. } => type_head(inner),
+        _ => None,
+    }
 }
 
 /// The item's header text: from its first byte to the first `{` or `;`.
-fn signature_of(src: &str, item: &Item) -> String {
-    let start = (item.span.start as usize).min(src.len());
+fn signature_at(src: &str, span: lattice_ast::Span) -> String {
+    let start = (span.start as usize).min(src.len());
     let rest = &src[start..];
     let end = rest.find(['{', ';']).unwrap_or(rest.len());
     rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
@@ -150,15 +300,33 @@ fn example_of(item: &Item) -> Option<String> {
 }
 
 impl Index {
-    /// Find a public item by bare name (`Clone`) or by `module::name`
-    /// (`core/traits::Clone` or `core::traits::Clone`).
+    /// Find a public item by its §13 path.
+    ///
+    /// Accepted spellings, longest module first: `module::Container::name`
+    /// (`core::traits::Clone::clone`), `Container::name` (`Clone::clone`), and
+    /// `module::name` / `name`. A bare or module-qualified name never resolves to
+    /// a method, so adding a method cannot shadow the type it belongs to.
     pub fn find(&self, path: &str) -> Option<&Entry> {
-        let (module, name) = match path.rsplit_once("::") {
-            Some((m, n)) => (Some(m.replace("::", "/")), n),
-            None => (None, path),
-        };
-        self.entries
-            .iter()
-            .find(|e| e.name == name && module.as_ref().is_none_or(|m| &e.module == m))
+        let segments: Vec<&str> = path.split("::").collect();
+        let name = *segments.last()?;
+        let head = &segments[..segments.len() - 1];
+        for take in (0..=head.len()).rev() {
+            // Everything before the container is the module; the segment right
+            // after it names the container and must be exactly one segment.
+            if take + 1 < head.len() {
+                continue;
+            }
+            let module = (take > 0).then(|| head[..take].join("/"));
+            let container = (take < head.len()).then(|| head[take]);
+            let found = self.entries.iter().find(|e| {
+                e.name == name
+                    && e.container.as_deref() == container
+                    && module.as_ref().is_none_or(|m| &e.module == m)
+            });
+            if found.is_some() {
+                return found;
+            }
+        }
+        None
     }
 }
