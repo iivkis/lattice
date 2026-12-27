@@ -77,26 +77,76 @@ jobs:
           exit $status
 
       # TEMPORARY (reverted before merge): rustfmt prints at most ten
-      # "Diff in" lines, so the whole formatting diff is emitted here in
-      # numbered chunks — 10 error + 10 warning + 10 notice, the most GitHub
-      # keeps per step.
-      - name: format diff (temporary)
+      # "Diff in" lines, so the whole formatting diff is emitted as annotation
+      # chunks, ten per step — the most GitHub keeps for one level of a step.
+      - name: format diff 1 (temporary)
         if: failure()
+        env:
+          FROM: "0"
         run: |
           cargo fmt --all > /dev/null 2>&1
           git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
-          echo "fmt diff: $(wc -c < "$RUNNER_TEMP/fmt.diff") bytes in $(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff") files"
-          split -b 19000 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
+          split -b 3800 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
           n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
+          files=$(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff")
           i=0
           for f in "$RUNNER_TEMP"/chunk.*; do
-            # Newlines become @@NL@@: GitHub keeps only the first paragraph of
-            # a multi-line annotation message, so the payload stays one line.
-            msg=$(awk '{ printf "%s@@NL@@", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
-            if [ "$i" -lt 10 ]; then lvl=error
-            elif [ "$i" -lt 20 ]; then lvl=warning
-            else lvl=notice; fi
-            echo "::${lvl}::FMTDIFF|$i|$n|${msg}"
+            if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
+              # Newlines become @@NL@@: GitHub keeps only the first paragraph of
+              # a multi-line annotation, and about 4 KB of a single one.
+              msg=$(awk '{ printf "%s@@NL@@", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
+              echo "::error::FMTDIFF|$i|$n|$files|${msg}"
+            fi
+            i=$((i + 1))
+          done
+          exit 0
+
+      # TEMPORARY (reverted before merge): rustfmt prints at most ten
+      # "Diff in" lines, so the whole formatting diff is emitted as annotation
+      # chunks, ten per step — the most GitHub keeps for one level of a step.
+      - name: format diff 2 (temporary)
+        if: failure()
+        env:
+          FROM: "10"
+        run: |
+          cargo fmt --all > /dev/null 2>&1
+          git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
+          split -b 3800 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
+          n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
+          files=$(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff")
+          i=0
+          for f in "$RUNNER_TEMP"/chunk.*; do
+            if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
+              # Newlines become @@NL@@: GitHub keeps only the first paragraph of
+              # a multi-line annotation, and about 4 KB of a single one.
+              msg=$(awk '{ printf "%s@@NL@@", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
+              echo "::error::FMTDIFF|$i|$n|$files|${msg}"
+            fi
+            i=$((i + 1))
+          done
+          exit 0
+
+      # TEMPORARY (reverted before merge): rustfmt prints at most ten
+      # "Diff in" lines, so the whole formatting diff is emitted as annotation
+      # chunks, ten per step — the most GitHub keeps for one level of a step.
+      - name: format diff 3 (temporary)
+        if: failure()
+        env:
+          FROM: "20"
+        run: |
+          cargo fmt --all > /dev/null 2>&1
+          git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
+          split -b 3800 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
+          n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
+          files=$(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff")
+          i=0
+          for f in "$RUNNER_TEMP"/chunk.*; do
+            if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
+              # Newlines become @@NL@@: GitHub keeps only the first paragraph of
+              # a multi-line annotation, and about 4 KB of a single one.
+              msg=$(awk '{ printf "%s@@NL@@", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
+              echo "::error::FMTDIFF|$i|$n|$files|${msg}"
+            fi
             i=$((i + 1))
           done
           exit 0
