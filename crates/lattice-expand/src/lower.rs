@@ -3487,7 +3487,8 @@ struct FoldSpec {
 
 // `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
 // that later stages (`stream` state, `chor` locality, LIR emission) consume; they
-// are recorded now so that Core never has to be re-derived from Surface.
+// are recorded now so that Core never has to be re-derived from Surface, which is
+// also why the ones nothing here reads yet are `allow(dead_code)` rather than gone.
 /// The slice of the accumulated context one obligation gets.
 #[derive(Default)]
 struct Attachment {
@@ -3923,7 +3924,12 @@ pub struct Lowerer<'a> {
     scope_snapshots: Vec<ScopeSnapshot>,
     ranges: BTreeMap<String, VarRange>,
     ctx: Vec<Ctx>,
+    // The function's exit region and its parameters are lowering context that the
+    // later stages (stream state, `chor` locality, LIR emission) consume; this
+    // file records them and does not read them back yet.
+    #[allow(dead_code)]
     exit: Option<RegionId>,
+    #[allow(dead_code)]
     exit_params: Vec<ValueId>,
     loop_head: Option<RegionId>,
     loop_exit: Option<RegionId>,
@@ -3944,6 +3950,7 @@ pub struct Lowerer<'a> {
     /// the result names with the expressions actually returned on that path.
     fn_ensures: Vec<Expr>,
     fn_return_names: Vec<Option<String>>,
+    #[allow(dead_code)] // recorded for later stages, like `exit` above
     state_slots: u32,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
