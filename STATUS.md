@@ -1,36 +1,32 @@
 # Состояние реализации LATTICE (спека v3.0.6)
 
-## Текущий incremental снимок — 2026-12-26 UTC
+## Снимок — 2026-12-27 UTC
 
-Ветка: `arena/1e021881-lattice`, ответвлена от `05697892`. Фокус этого этапа —
-**закрытие классов ошибок, а не функциональность**: D-70 (дифференциальное
-исполнение `--backend vm|native|both`, умолчание — оба), D-71 (трансляционная
-валидация LLVM-бэкенда), D-72 (бюджет и локальность обязательств) и D-67 (вид,
-переживший владельца) — все четыре закрыты на этом дереве. До этого закрыты
-D-68, D-69, D-64/D-66, D-74, D-73 (частично: `derived;`). По дороге закрытие
-D-71 нашло и исправило беззнаковый `>>` (`ashr` вместо `lshr`), а закрытие D-72
-— восемь мест, где обязательство тянуло весь префикс функции (см.
-`DEVIATIONS.md`, D-72), включая общий растущий `SummaryPool` вместо снимка
-таблицы сводок в каждую цель и телескопирование alias-цепочек (`a * 1`). Оба
-записанных остатка D-72 закрыты: работа солвера на обязательство постоянна
-(≈0.47 мс), цепочки произведений проходят 8192 звена в бюджете 16 фактов.
-Оба остатка, записанных в предыдущем pass, закрыты в этом же дереве.
-**D-75**: спор шёл не о реализации, а о том, что обещает §3.3 — обязательство
-сдвига там `Public(shift) ∧ shift < width`, то есть ширина, а не значение;
-`shl` отбрасывает выехавшие биты, и VM теперь делает то же (`wrap_to`), а
-матрица сравнивает эти ячейки по значению вместо «обе ловушки» (13950 strict /
-14412 fast, 0 failed). **D-76**: тело цикла больше не наследует определения
-входа — `while`- и `for`-головы сбрасывают определения присваиваемых в теле
-имён, сохраняя страж и `inv(...)`, поэтому `fill` из отчёта ставит три ловушки,
-счётчик `i = i + 1u8` остаётся без ловушки, а инвариант делает тело доказуемым
-(подробности и таблица контролей — `DEVIATIONS.md`, D-75/D-76). Известных
-расхождений исполнителей в дереве больше нет: вердикт `DIVERGED` остаётся
-честной веткой (`both_verdict`) и закреплён юнит-тестом, а не фикстурой.
+Ветка: `arena/1e021881-lattice`; всё описанное ниже уже в `main` (merge
+`47bca2e`, PR #37).
 
-Направление работ и критерий отбора задач — [`docs/DIRECTION.md`](docs/DIRECTION.md):
-сначала то, что закрывает класс ошибок (дифференциальное исполнение,
-валидация бэкенда, бюджет обязательств — D-70/D-71/D-72), потом новая
-функциональность.
+Фокус этапа — **закрытие классов ошибок, а не функциональность**, и он выполнен:
+D-70 (дифференциальное исполнение, `--backend vm|native|both`, по умолчанию оба),
+D-71 (трансляционная валидация LLVM-бэкенда), D-72 (бюджет и локальность
+обязательств), D-67 (вид, переживший владельца), D-75 (переполнение `<<`
+заворачивает в обоих исполнителях) и D-76 (тело цикла рассуждает о шаге, а не о
+входе). Три опоры доверия из [`docs/DIRECTION.md`](docs/DIRECTION.md) стали
+свойствами сборки. По дороге D-71 нашёл беззнаковый `>>` (`ashr` вместо `lshr`),
+D-72 — восемь мест, где обязательство тянуло весь префикс функции, D-76 —
+вакуумные доказательства в телах циклов, D-77 (см. ниже) — непроверяемую
+величину сдвига.
+
+Что осталось и как это читается: **39** открытых записей `DEVIATIONS.md`
+(12 «не сделано», 27 «частично») плюс 6 осознанных решений — это покрытие
+функциональности, а не классы тихих ошибок. Единственное известное расхождение
+исполнителей — величина сдвига вне ширины (**D-77**): `x << 64u64` проходит
+`lat check`, ловушек в IR нет, VM заворачивает, native получает poison, и
+`lat test` печатает `DIVERGED`. Сам вердикт `DIVERGED` закреплён юнит-тестом на
+сравнении (`both_verdict`), а не фикстурой.
+
+Порядок работ — [`docs/DIRECTION.md`](docs/DIRECTION.md): сначала то, что
+закрывает класс ошибок (закрыто — D-70/D-71/D-72/D-75/D-76), теперь
+функциональность (D-01.x, D-35, D-37) и покрытие §16 (D-02).
 
 Свежие измерения выполнены на рабочем дереве этой ветки.
 ABI design подтверждён пользователем: export multi-value uses
@@ -45,7 +41,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Дерево собирается без предупреждений, но **это расхождение с гейтом, а не «чисто»** |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **1000 passed, 0 failed, 65 harness**; exit 0 (включая `ghost_soundness`: тело цикла рассуждает о шаге — D-76, и `backend`: сдвиг согласен в обоих исполнителях — D-75) |
+| `cargo test --workspace --offline --all-targets` | **1005 passed, 0 failed, 67 harness**; exit 0 (включая `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
@@ -87,7 +83,7 @@ derived;
 задан предикатом (`a[i] == k`), остаётся рукописным — контракт его не определяет,
 и равенство доказательств у разных тел как раз это и означает. Аргумент и порядок
 дальнейших шагов (выразительные постусловия → объявленные стратегии → кандидаты
-со стоимостью) — [`docs/SYNTHESIS.md`](docs/SYNTHESIS.md), статус — D-73.
+со стоимостью) — [`docs/DERIVED.md`](docs/DERIVED.md), статус — D-73.
 
 Строки `normative_examples` и `par` в таблице выше — наследованные результаты
 previous merged snapshot; в текущем pass они не перезапускались (`normative_examples`
@@ -330,51 +326,24 @@ Host ABI probes: exported `(P, u64)` result copied into C caller storage gives
 errors use the documented fallback/conversion rules. These are host measurements,
 not cross-target or full §16 evidence (D-55/D-59).
 
-## Предыдущий снимок — 2026-12-25 UTC
+## Доказательства по областям
 
-Ветка: `arena/be64848f-lattice`; измерения выполнены на коммите
-`3438000b28ff861a6185d4042659eacc44ddea5b`
-(`fix: trap undischarged checked arithmetic overflow`). Базовый коммит:
-`33fd4aedb2e508317f314d3e451fa68c223bffa4`. Нормативный источник —
-[`docs/LATTICE_v3.0.6_SPEC.md`](docs/LATTICE_v3.0.6_SPEC.md), SHA-256
-`7f2f845694a711931169abdf6e58b682bb4653c848fdad78e05ef3fdeea0e9ee`
-(2032 строки).
+Числа — в таблице выше; здесь то, что не сводится к одной строке: чем измерено
+и что из этого не следует.
 
-Это предыдущий статус, сохранённый как исторический снимок. Исторические этапы и предисправительные
-доказательства сохранены в [`REVIEW.md`](REVIEW.md), [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md)
-и ранних записях [`DEVIATIONS.md`](DEVIATIONS.md); здесь они не дублируются как
-актуальные утверждения.
+- Нативный драйвер в этом снимке — clang-совместимый `zig cc` (`clang 22.1.8`).
+  `llvm-as` отсутствует, это optional-проверка: текстовый IR проверяется
+  in-process. Прогон host target не закрывает cross-target/`bf16`, TSan/ASan
+  stress и весь обязательный корпус §16 (D-02, D-49).
+- CI — `.github/workflows/ci.yml`: `fmt --check` → clippy (`-D warnings`) →
+  `cargo test --workspace` → `lat audit-repo` → `scripts/native-check.sh`. На
+  коммите `4a64a3e` (PR #37) job зелёный, то есть форматирование и clippy в этом
+  окружении проверяет CI, а не локальный прогон.
+- Старый `corpus/spec/` fixture matrix удалён в рамках no-legacy. Текущий
+  [`corpus/CASES.md`](corpus/CASES.md) описывает `corpus/min/` и другие
+  регрессионные сьюты; нормативные §14-программы остаются в спецификации и
+  извлекаются `normative_examples.rs`; residual FFI bracket forms — D-62.
 
-### Измеренная проверка
-
-В этой среде выполнены следующие проверки:
-
-| Проверка | Результат |
-|---|---|
-| `cargo fmt --all -- --check` | недоступен в этой среде (`cargo-fmt` не установлен) — расхождение с гейтом |
-| `cargo clippy --workspace --offline --all-targets -- -D warnings` | недоступен в этой среде (`cargo-clippy` не установлен) |
-| `cargo test --workspace --offline --all-targets --no-fail-fast` | **1000 passed, 0 failed, 65 harness** |
-| `lat test --suite all` | **33/33 semantic suites passed, 0 failed**; это dispatcher, а не полное Required evidence §16 |
-| `lat audit-repo --root . --json` | **10 проверок, passed=true**; **47/58** codes raised, **11** `NAMES_ONLY` |
-| `lat conformance --op-matrix all --fp-mode strict --json` | **13950/13950**, `native_checked=13950`, `green` (D-71 добавил сравнения и сдвиги) |
-| `lat conformance --op-matrix all --fp-mode fast --json` | **14412/14412**, `native_checked=14412`, `green` |
-| `scripts/native-check.sh` | IR, native executable, entry ABI, статический archive и VM == LLVM: **ok**; `llvm-as` absent (optional) |
-
-Нативные проверки выполнены через установленный clang-совместимый driver
-(в этом снимке `clang 18.1.6`, Zig bootstrap). `llvm-as` отсутствует; это
-optional-проверка, текстовый IR проверяется in-process. Полного соответствия
-§11.4/§16 не заявляется: проверен host target, а не cross-target/bf16,
-TSan/ASan stress и весь обязательный корпус §16.
-
-Старый `corpus/spec/` fixture matrix удалён в рамках no-legacy. Текущий
-[`corpus/CASES.md`](corpus/CASES.md) описывает только `corpus/min/` и другие
-регрессионные сьюты. Нормативные §14-программы остаются в спецификации и
-проверяются dedicated-тестами там, где реализована поддержка; residual FFI
-bracket forms учтены отдельно в D-62.
-
-Для закоммиченного implementation HEAD `3438000` GitHub CI также зелёный:
-push run `51868269312` и pull_request run `51868273960`. Эти runs не включают
-последующие незакоммиченные правки документации.
 
 ### Дифференциальный запуск: `lat test --backend vm|native|both`
 
@@ -512,8 +481,9 @@ D-74. Константа теперь несёт **значение**: `pub cons
    parser rejects the old angle-bracket FFI form. `scope`, `for-in`,
    §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются открытыми.
    `TRAP_OP` реализован для undischarged checked
-   `Add`/`Sub`/`Mul`/`Neg`; `DivZero`, `Shift`, `Cast`, `Index` и `Alloc`
-   остаются вне операционной audit coverage (D-58).
+   `Add`/`Sub`/`Mul`/`Neg`; `DivZero`, `Cast`, `Index` и `Alloc` остаются вне
+   операционной coverage (D-58), а величина сдвига не проверяется вовсе — VM
+   заворачивает, native получает poison, `lat test` печатает `DIVERGED` (D-77).
 10. Native `main -> Result` и export multi-value C ABI реализованы для host
     scalar/C-struct/array result fields (D-55/D-59). Single-array export,
     16-bit float C ABI и cross-target layouts не закрыты.

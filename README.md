@@ -2,9 +2,14 @@
 
 > **Статус.** Реализация частичная: CLI — 3 команды полностью, 13 частично,
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
-> реализованы частично; статический аудит видит 47 из 58 кодов (он не сканирует
-> `lattice-cli`). Актуальные проверки и ограничения — в [`STATUS.md`](STATUS.md)
-> и [`DEVIATIONS.md`](DEVIATIONS.md) (D-33 и далее).
+> реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
+> names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
+> 39 записей `DEVIATIONS.md` (12 «не сделано», 27 «частично») плюс 6 осознанных
+> решений, и ни одной из них в классах тихих ошибок: дифференциальное
+> исполнение, валидация бэкенда и бюджет обязательств закрыты.
+> Единственное известное расхождение исполнителей — величина сдвига вне ширины
+> (D-77), и `lat test` печатает на нём `DIVERGED`, а не тихий успех. Актуальные проверки и ограничения —
+> в [`STATUS.md`](STATUS.md).
 
 A Rust implementation of the LATTICE v3.0.6 specification: a statically checked
 systems language with linear ownership, information-flow labels, effect and
@@ -23,15 +28,15 @@ design goal is not "syntax a model finds easy" — models read Rust fine — but
 > **Wrong code does not compile; right code checks locally.**
 
 "Locally" is about the reviewer: understanding a claim should need a function,
-its types and its declared contracts, not the repository. The three pillars that
-make this true rather than aspirational are tracked as deviations, because none
-of them is implemented yet:
+its types and its declared contracts, not the repository. Three pillars make that
+true rather than aspirational, and all three are properties of the build now, not
+habits — they were deviations until they were closed:
 
-| Pillar | Why | Tracked as |
+| Pillar | What it means now | Closed as |
 |---|---|---|
-| differential execution | two executors are an oracle, not a spare implementation: VM/native divergence must be a build error | D-70 |
-| translation validation of the backend | expansion is untrusted and re-checked (`gate_cert`); the LLVM backend is trusted wholesale — which is where a signed/unsigned comparison bug silently read past a `Vec` boundary | D-71 |
-| bounded, local obligations | a cheap-to-verify language: an obligation provable only from a long chain is a design defect, not a hard program | D-72 |
+| differential execution | two executors are an oracle, not a spare implementation: `lat test` runs every `#[test]` in both and a divergence is `E5005/DIVERGENCE`, not silence | D-70 |
+| translation validation of the backend | expansion is untrusted and re-checked (`gate_cert`); the LLVM backend is now validated cell by cell against the VM, because trusting it wholesale is how a signed/unsigned comparison went on to read past a `Vec` boundary | D-71 |
+| bounded, local obligations | a cheap-to-verify language: an obligation provable only from a long chain is a design defect, not a hard program — the solver's cost per obligation is constant (≈0.47 ms) | D-72 |
 
 The same document sets the surface rules (no gratuitous keyword collisions,
 symmetry between affordances, diagnostics that name the fix), treats module
@@ -119,6 +124,12 @@ scripts/native-check.sh
 # native exe (clang)           ok — add(3, 4) => 7
 # native entry ABI             ok — 20 + 22 => 42; missing argument => 2
 # vm == llvm (clang)           ok (7; archive verified)
+# vm == llvm (derive)          ok (15)
+# vm == llvm (loop state)      ok (16 from both)
+# vm == llvm (derived body)    ok (48 from both)
+# vm == llvm (string)          ok (22 from both)
+# vm == llvm (string buffer)   ok (47 from both)
+# vm == llvm (vector)          ok (26 from both)
 # vm run pow10(3)              ok (1000)
 ```
 
@@ -128,8 +139,8 @@ clang driver. The local check in `STATUS.md` used the installed clang-compatible
 driver (in this snapshot `clang 22.1.8`, the `ziglang` bootstrap); `llvm-as` was
 absent and is optional. An older snapshot used `clang 18.1.6`, which is history,
 not a claim about the current host. On the current host, `lat conformance --op-matrix all` compares
-**13266** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
-compares **13728** cases, including 36 ordered scalar reduction γ-samples.
+**13950** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
+compares **14412** cases, including 36 ordered scalar reduction γ-samples.
 Without clang the required native side is reported as `unchecked` (exit 3).
 These are host measurements, not a claim of complete §11.4/§16 conformance.
 
@@ -149,14 +160,27 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/DIRECTION.md`](docs/DIRECTION.md) — why the language is shaped this way,
   the rules that follow from it, and the order of work (D-70/D-71/D-72 first).
 - [`STATUS.md`](STATUS.md) — what works and on what evidence, claim by claim.
-- [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated.
+- [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated;
+  the index at the top is checked against the entries by `tests/deviations.rs`.
+- [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.
 - [`docs/cli-inventory.md`](docs/cli-inventory.md) — the §15.2 contract row by
   row: every command and flag, marked present / partial / stub / absent, with
   the command that shows it (pinned by `tests/cli_inventory.rs`).
-- [`REVIEW.md`](REVIEW.md) — the historical stage-by-stage review log, including
-  defects found and fixed by review.
-- [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md) — retained pre-fix review evidence;
-  use [`STATUS.md`](STATUS.md) for the current state.
+- [`docs/DERIVED.md`](docs/DERIVED.md) — how much of a body a contract can
+  actually supply (`derived;`), measured, and why a constraining contract is not
+  derived (D-73).
+- [`docs/constants.md`](docs/constants.md) — the §2.4 domain constants; the
+  binary values are cross-checked by `lat audit-repo`.
+- [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
+  which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
-  other regression suites; normative §14 programs remain in the specification.
-- [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.
+  other regression suites ([`suite1_4`](corpus/suite1_4/README.md),
+  [`suite31`](corpus/suite31/README.md)); normative §14 programs remain in the
+  specification.
+- [`AGENTS.md`](AGENTS.md) — how to build and test in a fresh sandbox, and the
+  rules a change is reviewed against.
+
+The historical stage-by-stage review log lived in `REVIEW.md`, and the pre-fix
+review evidence in `REVIEW-FINDINGS.md`; both were removed once every defect in
+them had become a closed `D-xx` record with its date and evidence. History is
+`git log`; the current state is `STATUS.md`.

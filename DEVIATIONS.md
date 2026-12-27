@@ -15,51 +15,86 @@ D-01…D-32 — исторический журнал v3.0.1; некоторые
 ## Открытые записи — краткий индекс
 
 Список только для навигации: правда — в самой записи ниже. Записи со
-статусом **закрыто/исправлено** остаются в файле как история и здесь не
-перечисляются. Индекс ведётся вручную: закрывая запись, убери строку.
+статусом **закрыто** остаются в файле как история и здесь не перечисляются.
+Статус записи — это слово в её заголовке (`**закрыто**`, `**частично**`,
+`**не сделано**`, `**осознанно**`), и индекс сверяется с заголовками тестом
+`crates/lattice-cli/tests/deviations.rs`: запись, закрытая без правки индекса
+(или наоборот), роняет `cargo test`, а не тихо стареет.
 
-### Не сделано (6)
+### Не сделано (12)
 
 | Запись | О чём |
 |---|---|
+| D-01.3 | карты, множества, `VecDeque`, `Box` |
+| D-01.5 | текст, итераторы, sync/task, OS-сервисы за трейтами |
+| D-01.6 | `stdx`, `sha256`, побитовые алгоритмы, `egcd`/`gcd` через `%` |
+| D-01.7 | `#[example]`-программы и валидация `cost`/`eff` §12.4 |
 | D-02 | приёмочные сьюты §16: полное покрытие отсутствует |
-| D-35 | builtin `format!`/`print!`-семейство: проверка есть, раскрытия нет |
 | D-03 | коды §15, не видимые статическому аудиту |
+| D-08 | CLI не запускает FFI header preflight, `E5003` не наблюдается |
 | D-09 | хореография не генерирует Core |
 | D-13 | `bf16`/`f16`: тип есть, операций нет |
 | D-24 | §15.2 реализован частично |
 | D-25 | вызов макроса в выражении не раскрывается |
+| D-77 | величина сдвига не проверяется: VM заворачивает, native — poison |
 
-### Частично (15)
+Закрытые и осознанные записи перечислены ниже только как навигация по
+решениям; исправленные записи в индексе не перечисляются — они остаются в
+файле историей.
+
+### Частично (27)
 
 | Запись | О чём |
 |---|---|
 | D-01 | библиотека написана не полностью: `core` и чистые `std`-алгоритмы |
-| D-11 | `VM ≡ LLVM` побитово |
+| D-01.4 | буферы `StringBuf`/`ByteBuf`/`DynVec` |
+| D-05 | нативные цели: тулчейн есть только там, где его поставили |
+| D-06 | манифест и lock читаются; сборка пакета частичная |
+| D-11 | `VM ≡ LLVM` побитово: измерено на матрице, глобально не заявлено |
+| D-21 | builtin-сигнатуры открыты (`state`-capabilities исправлены) |
+| D-30 | константный generic не подставляется в `Arr[T, n]` |
 | D-31 | обращение к полю структуры — вызов необъявленного символа |
 | D-33 | спецификация v3.0.6: расхождения реализации и открытые пункты |
 | D-34 | `#[derive(...)]` (§12.2) |
-| D-68 | цена обязательства росла с префиксом программы: box-фрагмент решён, общий поиск ограничен, тотальная цена `O(n²)` |
+| D-35 | builtin `format!`/`print!`-семейство: проверка есть, раскрытия нет |
 | D-36 | `?` на `Result`, конструкторы вариантов, `From` |
-| D-37 | `lat mcp`: запросы `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` (§13) |
+| D-37 | `lat mcp`: `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` |
 | D-38 | `lat verify-bundle` (§11.4, §15.2) |
+| D-39 | `lat mod` (§1.3): ядро есть, отступления перечислены |
+| D-41 | структуры и enum через границы регионов; native layout частичен |
 | D-48 | `lat replay <file.lat> <file.latr>` (§12.6, §15.2) |
-| D-49 | `lat conformance --op-matrix all [--fp-mode strict|fast] [--json]` (§11.4, §15.2) |
+| D-49 | `lat conformance --op-matrix all` (§11.4, §15.2) |
 | D-52 | executor context, spawned children and bounded polling |
 | D-53 | LIR validation, export symbols and arithmetic edges |
 | D-54 | source `par`, valued joins and deterministic schedule replay |
-| D-58 | undischarged checked arithmetic overflow |
+| D-55 | multi-value tuple-return ABI |
+| D-58 | undischarged checked arithmetic overflow: coverage частично |
+| D-59 | native entry result ABI: full entry/corpus conformance открыт |
 | D-60 | quantified/implication contracts: bounded support |
+| D-65 | native: строка и производный обход (fail-closed) |
+| D-73 | тело из ограничивающего контракта: `derived;` есть, синтеза нет |
 
-Подпункты коллекционного слоя — `### D-01.1`…`D-01.7` ниже: закрыты D-01.1
+### Осознанно (6)
+
+| Запись | О чём |
+|---|---|
+| D-04 | `lat` реализует подмножество §15.2 |
+| D-07 | `--target lbc` не эмитится |
+| D-10 | узкий тензорный путь AD и Revolve-расписание |
+| D-12 | исполнитель детерминирован, но без OS-адаптеров |
+| D-14 | числа в `STATUS.md` — снимок, а не инвариант |
+| D-57 | bounded `pow10`/`factorial` используют таблицы |
+
+Подпункты коллекционного слоя — `### D-01.1`…`D-01.7` выше: закрыты D-01.1
 (`String`) и D-01.2 (`Vec[T]` для `Copy`-элементов), открыты D-01.3 (карты,
 множества, `VecDeque`, `Box`), D-01.4 (буферы, частично), D-01.5 (текст,
 итераторы, OS-сервисы), D-01.6 (`stdx`, `sha256`), D-01.7 (`#[example]`,
 `cost`/`eff` §12.4).
 
-Приоритет среди открытых задан в [`docs/DIRECTION.md`](docs/DIRECTION.md):
-сначала закрытие классов ошибок (D-70, D-71, D-72, D-67, D-68), затем
-функциональность (D-01.x, D-35, D-37).
+Классы ошибок из [`docs/DIRECTION.md`](docs/DIRECTION.md) закрыты (D-70, D-71,
+D-72, D-67, D-68, затем D-75 и D-76), поэтому в индексе остались
+функциональность (D-01.x, D-35, D-37, D-24, D-25) и записи, чей остаток
+объявлен осознанно или ждёт своей очереди.
 
 Список ведётся по правилу «одно расхождение — одна запись», с указанием
 раздела спеки, фактического поведения и последствий. Записи, помеченные
@@ -74,14 +109,14 @@ LLVM/clang); помеченные **не сделано** — работа, ко
 почему) — в [`docs/DIRECTION.md`](docs/DIRECTION.md).
 
 Историю предыдущих снимков (2026-12-25/26: D-39/D-48/D-49/D-52…D-57,
-D-58…D-62, D-64/D-65/D-66 и pass по D-34) сохраняют записи ниже и
-[`REVIEW.md`](REVIEW.md); датированные числа в них относятся к моменту
-написания, а не к текущему коду. Нормативный текст v3.0.6, включая §11.3/§11.4
+D-58…D-62, D-64/D-65/D-66 и pass по D-34) сохраняют записи ниже и история
+git; датированные числа в них относятся к моменту написания, а не к текущему
+коду. Нормативный текст v3.0.6, включая §11.3/§11.4
 и §16, — `docs/LATTICE_v3.0.6_SPEC.md`; сверка выполняется по нему, а не по
 описаниям PR. Ни одна частичная реализация здесь не выдаётся за полную
 conformance §11.3/§16.
 
-## D-01 — библиотека написана не полностью: `core` и чистые `std`-алгоритмы — **частично; `String` и `Vec[T]` (Copy) сделаны**
+## D-01 — библиотека написана не полностью: `core` и чистые `std`-алгоритмы — **частично** (`String` и `Vec[T]` (Copy) сделаны)
 
 Спека описывает три слоя: `core`, `std`, `stdx` (§12.1–§12.4), с
 `GET_SIGNATURE`/`LIST_STDLIB` (§13) и `#[example]`-программами для каждого
@@ -100,12 +135,13 @@ conformance §11.3/§16.
 два вложенных счётных `fold`), `numeric.lat` (`pow10`, `sum_to`, `gcd` через
 вычитание, `factorial`), `fmt.lat`, `ser.lat`. У каждого цикла доказываются
 инвариант на входе, индуктивность инварианта и убывание меры (строгое для
-`LINEAR`, вдвое для `HALF`) — см. `REVIEW.md`, этап 9.
+`LINEAR`, вдвое для `HALF`) — это правила §3.3 `WhileExpr`, и они
+закреплены тестами `crates/lattice-cli/tests/loops.rs`.
 
 Отклонение расщеплено на пункты, чтобы «библиотека не написана» не оставалось
 одной неразложимой строкой.
 
-### D-01.1 — `String` (§12.2 collections) — **сделано: объект, байты, рост**
+### D-01.1 — `String` (§12.2 collections) — **закрыто** (объект, байты, рост)
 
 `String` — не «вид на чужие байты», а объект в куче по стабильному адресу:
 
@@ -139,7 +175,7 @@ offset 16 : u64 data     обычная аллокация, в которой л
 `vm == llvm (string buffer)` в `scripts/native-check.sh` (47 из обоих),
 плюс 5 модульных тестов раскладки в `crates/lattice-vm/src/strbuf.rs`.
 
-### D-01.2 — `Vec[T]` — **сделано для `Copy`-элементов (включая `get`/`pop`/`remove`)**
+### D-01.2 — `Vec[T]` — **закрыто** (`Copy`-элементы, включая `get`/`pop`/`remove`)
 
 Та же форма, что у `String`, плюс размер элемента в объекте:
 
@@ -237,7 +273,7 @@ offset 24 : u64 elem_size  байт на элемент, фиксируется 
 трейтов, нет `spawn`/`Join` поверх будущих коллекций, нет OS-сервисов. Это же
 блокирует §4.4-часть `print!`/`println!` (`eff(stdio)`, `&Cap[stdio]`) — D-35.
 
-### D-01.6 — `stdx`, `sha256`, побитовые алгоритмы, `egcd`/`gcd` через `%` — **не сделано, часть заблокирована**
+### D-01.6 — `stdx`, `sha256`, побитовые алгоритмы, `egcd`/`gcd` через `%` — **не сделано** (часть заблокирована)
 
 `sha256` и побитовые алгоритмы по-прежнему нечем сформулировать: у верификатора
 нет модели слова, поэтому у цикла нет обязательства. `egcd` и `gcd` через `%`
@@ -260,8 +296,8 @@ matrix удалён и не используется как источник ver
 ## D-02 — приёмочные сьюты §16: полное покрытие отсутствует — **не сделано**
 
 В v3.0.6 спецификация перечисляет 33 сьюты. В историческом v3.0.1 `--suite N`
-выбирал `#[test]`-функции по остатку индекса — это была заглушка, описанная в
-`REVIEW.md` (этап 6). В текущей реализации source mode выбирает
+выбирал `#[test]`-функции по остатку индекса — это была заглушка
+исторического v3.0.1. В текущей реализации source mode выбирает
 `#[test(suite = N)]`, а source-less `lat test --suite all` запускает dispatcher
 33 групп; dispatcher не заменяет полное Required evidence §16. В репозитории
 есть частичные измерения (например, сьюты 31 и 33), но полностью не покрыта ни
@@ -297,7 +333,7 @@ abortable-фьючи), проверка ещё не написана. Аудит
 `docs/cli-inventory.md`; неподдерживаемые флаги возвращают usage error, а не
 принимаются без эффекта. Актуальный снимок — в `STATUS.md`.
 
-## D-05 — нативные цели: тулчейн есть только там, где его поставили — **сузилось**
+## D-05 — нативные цели: тулчейн есть только там, где его поставили — **частично** (тулчейн воспроизводим, среда — нет)
 
 `lat build --target llvm|c-lib|c-shared` вызывает `clang`/`ar`; если их нет на
 `PATH`, команда возвращает `E5005/BACKEND` (как и требует §11.2: без
@@ -307,15 +343,15 @@ VM-fallback). Тулчейн теперь *воспроизводим*: `Contain
 регион компилируется в объект и `.a`, `--target llvm` даёт исполняемый файл,
 который принимает аргументы процесса и возвращает результат entry; `scripts/native-check.sh` проверяет `add(3, 4) = 7` и код 2 при отсутствующем аргументе.
 
-Граница, которая была здесь, снята этапом 13: параметры блоков прошиты (D-15),
+Граница, которая была здесь, снята: параметры блоков прошиты (D-15),
 поэтому многорегиональная программа даёт валидный IR — `scripts/native-check.sh`
 собирает две области и цикл, а `vm == llvm` сходится на одном примере
-`add(3, 4) = 7`. Отдельная матрица `lat conformance` сейчас сравнивает 13266
-случаев в `strict` и 13728 в `fast`.
+`add(3, 4) = 7`. Отдельная матрица `lat conformance` сейчас сравнивает 13950
+случаев в `strict` и 14412 в `fast`.
 `opt -passes=verify` недоступен (его нет даже в образе), поэтому структурная
 проверка IR выполняется внутри `lat`.
 
-## D-06 — манифест и lock читаются; сборка пакета частичная — **сузилось**
+## D-06 — манифест и lock читаются; сборка пакета частичная — **частично** (настройки читаются, сборка пакета — частично)
 
 Было: `lat.toml` парсился, но CLI его не читал — профиль, бюджет, executor и
 способности не применялись, `lat check lat.toml` не работал.
@@ -351,7 +387,7 @@ VM-fallback). Тулчейн теперь *воспроизводим*: `Contain
 `lat build --target lbc` говорит об этом прямо и предлагает `c-lib`/`llvm-ir`
 вместо того, чтобы писать пустой файл.
 
-## D-08 — CLI не запускает FFI header preflight, `E5003` не наблюдается — **открыто**
+## D-08 — CLI не запускает FFI header preflight, `E5003` не наблюдается — **не сделано**
 
 В текущем CLI `Options::default().preflight = false`, а `opts_for` это значение
 не переопределяет. Поэтому `lat check`/`lat build` не запускают
@@ -378,10 +414,10 @@ check clean, но его LLVM-IR build останавливается на `E500
 Revolve даёт план чекпойнтов (бюджет, пик памяти `O(log N)`), а не исполнитель
 forward-over-reverse: цикла по шагам нет.
 
-## D-11 — `VM ≡ LLVM` побитово — **частично измерено, глобально не заявлено**
+## D-11 — `VM ≡ LLVM` побитово — **частично** (измерено на матрице, глобально не заявлено)
 
 `lat conformance --op-matrix all` компилирует LIR через clang и после текущих
-правок сравнивает 13266 случаев (`strict`) и 13728 случаев (`fast`) с VM:
+правок сравнивает 13950 случаев (`strict`) и 14412 случаев (`fast`) с VM:
 float-арифметика, сравнения, унарные операции, целочисленная арифметика, касты
 и ordered scalar reductions; NaN сравнивается по классу, знак нуля различается.
 Fast включает 36 γ-bound reduction cases с exact rational reference.
@@ -412,7 +448,7 @@ IR также проверяется структурно (использова�
 наблюдаемым результатом на момент записи; бюджет LoC проверяется аудитом, а не
 текстом документа.
 
-## D-15 — параметры регионов не прошивались — **исправлено (этап 13)**
+## D-15 — параметры регионов не прошивались — **закрыто**
 
 Lowering оставлял захваченные значения неявными: тело `if` читало `x`,
 определённый в объемлющем регионе, вместо того чтобы получить его параметром, а
@@ -453,7 +489,7 @@ Lowering оставлял захваченные значения неявным
 типом `()` получает стирание и уносит операнд — поэтому у параметров есть карта
 типов, а не догадка.
 
-## D-17 — операция не знала своей ширины — **исправлено (этап 14)**
+## D-17 — операция не знала своей ширины — **закрыто**
 
 Проверка типов принимала `b + a` при `b: u64`, `a: u32`, но *операции* ширина не
 передавалась: lowering отдавал операнды как есть, и бэкенд получал
@@ -523,7 +559,7 @@ clang. Лечение — унификация типов операндов в 
 до тех пор программы со смешанной шириной в условии цикла собираются только в
 VM. Формально это не D-15: параметры прошиты, расходятся *типы*.
 
-## D-18 — результат вызова типизировался именем кале — **исправлено (этап 15)**
+## D-18 — результат вызова типизировался именем кале — **закрыто**
 
 Нашлось при разборе §14 (`corpus/CASES.md`): `let x = g();` объявлял `x` типа
 `g` — не «результат `g`», а сам *путь* `g`. `is_linear` = «не `Copy`», а путь
@@ -551,7 +587,7 @@ VM. Формально это не D-15: параметры прошиты, ра
 Регрессии: `crates/lattice-cli/tests/linearity.rs` (9 тестов, включая негативы
 `E3001` и `E3003`).
 
-## D-19 — модель длины массива, среза и `mid` — **три исходных дефекта исправлены; current §14.2 см. D-60**
+## D-19 — модель длины массива, среза и `mid` — **закрыто** (три исходных дефекта; текущий §14.2 — D-60)
 
 Исторические пробелы призрачной модели и их минимальные воспроизведения
 (`corpus/min/`, таблица — `corpus/CASES.md`):
@@ -578,7 +614,7 @@ normative §14.2 block также проходит `lat check` через `norma
 Негативные controls также проверены: false `ensures`, удалённая верхняя граница
 среза и `a[hi]` дают `E2002`.
 
-## D-20 — владение не учитывает дивергентные ветви — **исправлено**
+## D-20 — владение не учитывает дивергентные ветви — **закрыто**
 
 `if c { v.free(); return 0; } v.free();` теперь принимается: в слияние
 попадает только состояние открытых путей. Завершающий `return`, `break`,
@@ -588,7 +624,7 @@ normative §14.2 block также проходит `lat check` через `norma
 по-прежнему объединяется и повторное использование отвергается `E3001`.
 Проверки: `corpus/min/divergent_free.lat`, `tests/ownership_types.rs`.
 
-## D-21 — builtin signatures и capabilities из `state` — **builtin-сигнатуры открыты; state capabilities исправлены**
+## D-21 — builtin signatures и capabilities из `state` — **частично** (builtin-сигнатуры открыты, `state`-capabilities исправлены)
 
 Два исторических пробела одной природы — «объявленного типа нет, поэтому берём
 имя»:
@@ -612,7 +648,7 @@ normative §14.2 block также проходит `lat check` через `norma
   `normative_examples.rs`; старый fixture §14.9 в историческом снимке содержал
   Secret/token shape и удалён вместе с matrix (D-61).
 
-## D-22 — EPP-инъекция `net` не реализована — **исправлено на уровне источника (этап 17)**
+## D-22 — EPP-инъекция `net` не реализована — **закрыто**
 
 §9: «`eff(net)` на уровне chor разряжается EPP-инъекцией; остальные
 способности — параметры узлов». Инъекции не было: `reachable_caps` собирал
@@ -641,7 +677,7 @@ normative §14.2 block также проходит `lat check` через `norma
   понижаются. Поэтому `lat build`/сертификат для §14.4 не утверждаются: закрыт
   `lat check`, а не весь тракт.
 
-## D-23 — литерал в хвосте функции терялся — **исправлено (этап 17)**
+## D-23 — литерал в хвосте функции терялся — **закрыто**
 
 Терминаторы несут только SSA-значения, а сбор хвостового выражения шёл через
 `value_list`, который любой не-`()` литерал превращал в `vec![]`. Следствие:
@@ -656,7 +692,7 @@ normative §14.2 block также проходит `lat check` через `norma
 значение в VM (`7`, `9`, литерал в ветви) и `ret i64` в IR; `lat run` для
 `s1.lat` печатает `7`.
 
-## D-24 — §15.2 реализован частично — **не сделано, измерено построчно**
+## D-24 — §15.2 реализован частично — **не сделано** (измерено построчно)
 
 Не «команда есть», а «команда соответствует»: см.
 [`docs/cli-inventory.md`](docs/cli-inventory.md) — 16 команд и 34 исходные пары
@@ -685,7 +721,7 @@ whitelist: дополнительные флаги перечислены в д�
 (`c_macro_item.lat` — зелено). Не хватает интеграции `expand_tokens` в
 `lower_expr` с повторным разбором фрагмента и сохранением гигиенических меток.
 
-## D-26 — вызов необъявленной функции не диагностируется — **исправлено**
+## D-26 — вызов необъявленной функции не диагностируется — **закрыто**
 
 `nonexistent(3) + 1` теперь отвергается на `lat check` как
 `E1004/UNKNOWN_NAME`; неизвестное имя не превращается в тип результата и не
@@ -696,7 +732,7 @@ whitelist: дополнительные флаги перечислены в д�
 хелпер, а §14.5 — `http::parse_id_and_bearer` без объявления/импорта.
 Проверки: `tests/ownership_types.rs`, `tests/file_modules.rs`, `tests/corpus14.rs`.
 
-## D-27 — неиспользованный `own`-биндинг не диагностируется — **исправлено**
+## D-27 — неиспользованный `own`-биндинг не диагностируется — **закрыто**
 
 §4.2: линейное значение обязано быть потреблено. `E3003/LEAK` диагностирует
 живой `own`-биндинг при выходе из области видимости, в том числе
@@ -705,7 +741,7 @@ whitelist: дополнительные флаги перечислены в д�
 считается утечкой само по себе; диагностики дедуплицируются по имени и span.
 Проверки: `corpus/suite1_4/leak_unused.lat`, `tests/ownership_types.rs`.
 
-## D-28 — IR для индексирования массива не компилировался — **исправлено**
+## D-28 — IR для индексирования массива не компилировался — **закрыто**
 
 `lat build corpus/suite1_4/swap.lat --target llvm` (то есть §14.1) падал:
 
@@ -773,7 +809,7 @@ error: '%v0' defined with type 'ptr' but expected 'i64'
 bounds checks» для §14.1 измерено по IR (ни `icmp`, ни `br`, ни ловушки), а не
 как доказательство полной native conformance.
 
-## D-29 — вызовы в LIR не типизированы: агрегат уезжает в `i64` — **исторический симптом; `arr.set` закрыт**
+## D-29 — вызовы в LIR не типизированы: агрегат уезжает в `i64` — **закрыто** (исторический симптом; `arr.set` закрыт)
 
 > **Текущий статус:** для `arr.set`/`arr.with` используется типизированная
 > consuming `LirInstr::Update`, а не undeclared `i64`-call; direct stores и
@@ -802,7 +838,7 @@ clang отвергает модуль (`'%v0' defined with type 'ptr' but expect
 отдельная запись, а не довесок к D-28. Тест на симптом —
 `tests/suite1_4.rs::the_swap_emits_no_bounds_guard_and_its_indices_are_parameters`.
 
-## D-30 — константный generic не подставляется в `Arr[T, n]` — **executable boundary закрыта omission; general instantiation не закрыта**
+## D-30 — константный generic не подставляется в `Arr[T, n]` — **частично** (executable boundary закрыта omission, general instantiation — нет)
 
 > **Текущий статус (2026-12-26):** `lat check corpus/d28/const_len.lat` чист, а
 > `lat build --target llvm-ir` succeeds. Неиспользуемый generic template
@@ -815,7 +851,7 @@ clang отвергает модуль (`'%v0' defined with type 'ptr' but expect
 массива — 0. Current pipeline не отправляет этот template в LIR; исходный lowered
 Core остаётся доступен для inspection. Воспроизведение: `corpus/d28/const_len.lat`.
 
-## D-31 — обращение к полю структуры — вызов необъявленного символа — **частично исправлено; native entry/layout остаётся**
+## D-31 — обращение к полю структуры — вызов необъявленного символа — **частично** (native entry/layout остаётся)
 
 > **Текущий статус (2026-12-25):** `corpus/d28/fin_field.lat` собирает
 > `llvm-ir` с field offsets вместо необъявленного `Slot::base`; исходный
@@ -831,7 +867,7 @@ Core остаётся доступен для inspection. Воспроизвед
 структуры, которую он не видел), то есть теряется и сам агрегат. Воспроизведение:
 `corpus/d28/fin_field.lat`.
 
-## D-32 — `len()` массива с константной длиной не сворачивается — **исправлено для `len_const.lat`**
+## D-32 — `len()` массива с константной длиной не сворачивается — **закрыто** (для `len_const.lat`)
 
 **Текущий статус (2026-12-25):** `corpus/d28/len_const.lat` собирает `llvm-ir`;
 IR содержит `add i64 4, 0` вместо загрузки runtime length field и unresolved
@@ -877,13 +913,13 @@ implementation conformance или clean historical fixtures. Правило ос
   manifest implementation conformance; отдельное несоответствие реализации
   остаётся отдельной D-записью.
 
-## D-16 — `main`-обёртка нативной цели была сломана — **исправлено**
+## D-16 — `main`-обёртка нативной цели была сломана — **закрыто**
 
 > Это историческая запись о старом zero-argument shim. В текущем снимке native
 > `main` получает фактические process arguments и возвращает supported result;
-> см. `REVIEW-FINDINGS.md` и `STATUS.md`.
+> см. `STATUS.md`.
 
-До этого этапа `lat build --target llvm` не мог собрать *ничего*: обёртка
+До этого `lat build --target llvm` не мог собрать *ничего*: обёртка
 эмитировала `call void @entry()` без аргументов при любом возвращаемом типе и
 прикрепляла метаданные `!lat.entry !0`, которые нигде не определены — clang
 отвечал `use of undefined metadata '!0'`. Путь не покрывался ни одним тестом.
@@ -892,7 +928,7 @@ implementation conformance или clean historical fixtures. Правило ос
 `the_main_shim_matches_the_entry_signature_and_defines_its_metadata` и
 `a_void_entry_is_still_called_as_void`.
 
-## D-33 — спецификация v3.0.6: расхождения реализации и открытые пункты — **частично сделано**
+## D-33 — спецификация v3.0.6: расхождения реализации и открытые пункты — **частично**
 
 Ревизия v3.0.6 (2032 строки) заменяет 3.0.5…2.3.7. Ниже — текущее состояние,
 не первоначальный снимок итерации. Проверяемые числа — в `STATUS.md`.
@@ -967,14 +1003,14 @@ implementation conformance или clean historical fixtures. Правило ос
    строки реализованы; `#[derive]` частично (D-34); `?` через `From` реализован
    (D-50). Процент покрытия языка неизвестен.
 7. `README.md`, `PLAN.md`, `STATUS.md`, `docs/cli-inventory.md` и corpus
-   documentation обновлены под v3.0.6; `REVIEW.md` и ранние записи этого файла
-   сохранены как история.
+   documentation обновлены под v3.0.6; ранние записи этого файла сохранены как
+   история.
 8. Cargo/rustc 1.99.0, rustfmt и Clippy установлены локально;
    `scripts/native-check.sh` проходит через установленный clang-совместимый driver
    (в этом снимке `python-zig cc` = `clang 22.1.8`, см. `AGENTS.md`); `llvm-as`
    отсутствует и является optional-проверкой. Это среда, не спецификация.
 
-## D-34 — `#[derive(...)]` (§12.2) — **частично сделано**
+## D-34 — `#[derive(...)]` (§12.2) — **частично**
 
 Закрытое семейство `#[derive(...)]` теперь разбирается и проверяется, а не
 отвергается как `E1002/UNKNOWN_ATTRIBUTE`. Парсер принимает имена семейства
@@ -1137,7 +1173,7 @@ implementation conformance или clean historical fixtures. Правило ос
 - `audit-repo`: код `E2008` снят с `NAMES_ONLY`, так как теперь выдаётся. Аудит
   считает коды, а не подкоды, поэтому частичность фиксируется здесь, а не там.
 
-## D-35 — builtin `format!`/`print!` family (§3.4, §12.2) — **проверка сделана, раскрытие нет**
+## D-35 — builtin `format!`/`print!` family (§3.4, §12.2) — **частично** (проверка есть, раскрытия нет)
 
 Пять встроенных форм (`format!`, `print!`, `println!`, `eprint!`, `eprintln!`)
 распознаются парсером (`crates/lattice-parser/src/builtin_fmt.rs`) и проверяются
@@ -1166,7 +1202,7 @@ implementation conformance или clean historical fixtures. Правило ос
 аргументов принимаются (печатают только перевод строки); `print!()`,
 `format!()` без строки — `E1002/FMT_SPEC`.
 
-## D-36 — `?` на `Result`, конструкторы вариантов, `From` — **частично сделано** (конверсия через `From` — D-50)
+## D-36 — `?` на `Result`, конструкторы вариантов, `From` — **частично** (конверсия через `From` — D-50)
 
 **`?` (§3.3, §4.2) — сделано в проверке и исполнении.** Лоуэринг
 `ExprKind::Propagate` сравнивает тип ошибки внутреннего `Result[T, E1]` с типом
@@ -1230,7 +1266,7 @@ D-44; историческая ошибка `E5005 does not fit in u64` закр
 §1.3.12). Без такой зависимости файловый `mod helper;` загружается (D-42);
 отсутствующий файл диагностируется как `MODULE_FILE_NOT_FOUND`.
 
-## D-37 — `lat mcp`: запросы `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` (§13) — **частично сделано**
+## D-37 — `lat mcp`: запросы `LIST_STDLIB`, `LIST_TRAITS`, `GET_SIGNATURE`, `GET_EXAMPLE` (§13) — **частично**
 
 Четыре запроса стандартной библиотеки реализованы и объявлены в `tools/list`.
 Индекс строится из исходников `stdlib/` (по умолчанию, аргумент `root` меняет
@@ -1264,7 +1300,7 @@ D-44; историческая ошибка `E5005 does not fit in u64` закр
 воспринимается как operand `--mask`; combined spelling не поддерживается. Эти
 выводы — masks/statistics, а не LL(1) conflict table.
 
-## D-38 — `lat verify-bundle` (§11.4, §15.2) — **частично сделано**
+## D-38 — `lat verify-bundle` (§11.4, §15.2) — **частично**
 
 Команда реализована как шаг доверия (`crates/lattice-cli/src/main.rs`,
 `cmd_verify_bundle`; тесты `crates/lattice-cli/tests/verify_bundle.rs`, 6 шт.).
@@ -1285,7 +1321,7 @@ D-44; историческая ошибка `E5005 does not fit in u64` закр
   сборка контейнера — «stage-4 packing», которого нет). Бандлы в тестах строятся
   API `Container::new` + `sign`, как в тестах `lattice-vm`.
 
-## D-39 — `lat mod` (§1.3): реализовано ядро, отступления перечислены
+## D-39 — `lat mod` (§1.3): реализовано ядро, отступления перечислены — **частично** (ядро есть, отступления перечислены)
 
 Код: `crates/lattice-cli/src/pkg/` (`version`, `git`, `fetch`, `resolve`,
 `imports`, `cmd`); проверка строковых импортов подключена в
@@ -1360,7 +1396,7 @@ lock/replace», «module import cycle → PACKAGE_CYCLE», «REPLACE_SYSLIB»,
 «concurrent downloads»); `verify --online` проверяет достижимость коммита в
 зеркале после `fetch`, не через сеть отдельно.
 
-## D-40 — импорты в компиляторе: `as` и содержательные импорты (§1.3.9, §3.1) — **сделано**
+## D-40 — импорты в компиляторе: `as` и содержательные импорты (§1.3.9, §3.1) — **закрыто**
 
 - Строковый (`use "github.com/…" as x;`) и содержательный (`use "#<hash>" as x;`,
   `use #<hash> as x;`) импорт без `as` отвергается `E1004/IMPORT_ALIAS`. Спецификация
@@ -1375,7 +1411,7 @@ lock/replace», «module import cycle → PACKAGE_CYCLE», «REPLACE_SYSLIB»,
 
 Тесты: `crates/lattice-cli/tests/imports.rs` (5).
 
-## D-41 — структуры и enum через границы регионов (§4.1) — **сделано для регионов; native layout частичен**
+## D-41 — структуры и enum через границы регионов (§4.1) — **частично** (для регионов — да, native layout — нет)
 
 Значение структуры (без `repr(C)`) или enum, захваченное регионом (`match`,
 `if`, ветка), раньше отбрасывалось эрейзером: `lir_ty` не находил раскладки
@@ -1404,7 +1440,7 @@ const-length folding.
 Тесты: `crates/lattice-cli/tests/variants.rs` (значения структур через `if`/`match`
 добавлены ниже).
 
-## D-42 — файловые модули `mod name;` (§3.2) — **сделано**
+## D-42 — файловые модули `mod name;` (§3.2) — **закрыто**
 
 `mod name;` без тела загружается из `<dir>/name.lat` или `<dir>/name/mod.lat`:
 ровно один файл. Нет обоих — `E1004/MODULE_FILE_NOT_FOUND`; оба — `E1004/AMBIGUOUS_MODULE_FILE`.
@@ -1425,7 +1461,7 @@ const-length folding.
 `suite31.rs::file_modules_and_package_boundaries_are_checked` проверяет загрузку
 и `MODULE_FILE_NOT_FOUND`, а не blanket-отказ.
 
-## D-43 — однофайловый режим: строковые импорты без `as` (§1.3, §1.3.9) — **сделано**
+## D-43 — однофайловый режим: строковые импорты без `as` (§1.3, §1.3.9) — **закрыто**
 
 В однофайловом режиме (нет манифеста) любой строковый или содержательный импорт
 отвечает `E1004/UNKNOWN_IMPORT`, включая импорт **без** `as`. Раньше импорт без
@@ -1433,7 +1469,7 @@ const-length folding.
 Правило алиаса (`IMPORT_ALIAS`) остаётся для пакетного режима. Точка правки:
 `crates/lattice-cli/src/pkg/imports.rs::check`. Тест: `tests/imports.rs`.
 
-## D-44 — отрицательные целочисленные константы и литеральные типы — **сделано** (регрессия с `main`)
+## D-44 — отрицательные целочисленные константы и литеральные типы — **закрыто** (регрессия с `main`)
 
 Регрессия: на `main` `-1`, `0 - 3`, `let c: i64 = -7` падали с `E5005/VM`
 (`-1 does not fit in u64`). Причина: беззнаковый литерал без суффикса по
@@ -1458,7 +1494,7 @@ const-length folding.
 Проверка: `lat check` по 53 файлам `corpus/`, `stdlib/`, `examples/` на `main` и на
 ветке даёт одинаковые коды. Тесты: `tests/negative_literals.rs` (14).
 
-## D-45 — вызов метода трейта: диспетчеризация — **сделано** (найдено при D-44)
+## D-45 — вызов метода трейта: диспетчеризация — **закрыто** (найдено при D-44)
 
 `lat run` на программе с методом трейта (`a.get(5)`, `impl Get for A`) падал
 `E5005/VM: no such function A::get`. Вызов ищет `Тип::метод` (`lower_method`), а
@@ -1468,7 +1504,7 @@ const-length folding.
 
 Тесты: `tests/call_binding.rs` (6).
 
-## D-46 — связывание параметров и тип `self` — **сделано** (найдено при D-45)
+## D-46 — связывание параметров и тип `self` — **закрыто** (найдено при D-45)
 
 Два дефекта, оба давали **тихо неверные значения** (не ошибку):
 
@@ -1486,7 +1522,7 @@ const-length folding.
 
 Тесты: `tests/call_binding.rs` (6).
 
-## D-47 — проверка типов выражений (§3.1) — **исправлено**
+## D-47 — проверка типов выражений (§3.1) — **закрыто**
 
 `E2001/TYPE_MISMATCH` применяется, когда тип выражения надёжно известен:
 объявленные и выведенные биндинги, свободные/методные/обобщённые вызовы,
@@ -1519,7 +1555,7 @@ Clippy: до этой ветки в `ci.yml` его не было. Шаг доб
 audit-repo и native-check). Текущий базовый коммит и состояние ветки — в
 `STATUS.md`.
 
-## D-48 — `lat replay <file.lat> <file.latr>` (§12.6, §15.2) — **частично сделано**
+## D-48 — `lat replay <file.lat> <file.latr>` (§12.6, §15.2) — **частично**
 
 Реализовано:
 
@@ -1552,7 +1588,7 @@ audit-repo и native-check). Текущий базовый коммит и со�
 Тесты: `tests/replay.rs` (11), `machine::tests::capability_checks_are_recorded_in_order`.
 Инвентарь: `replay` — «частично» (`tests/cli_inventory.rs`, `docs/cli-inventory.md`).
 
-## D-49 — `lat conformance --op-matrix all [--fp-mode strict|fast] [--json]` (§11.4, §15.2) — **частично сделано**
+## D-49 — `lat conformance --op-matrix all [--fp-mode strict|fast] [--json]` (§11.4, §15.2) — **частично**
 
 Реализовано:
 
@@ -1560,8 +1596,9 @@ audit-repo и native-check). Текущий базовый коммит и со�
   `fneg fabs fsqrt ffloor fceil ftrunc ffma`, `fcmp`, целочисленные `add/sub/mul/div/mod`
   и `*Wrap` для `i8/u8/i32/i64/u64`, касты `f32/f64 ↔ i8/i32/i64/u64`) ×
   граничные операнды §11.4 (`0, ±0, ±1, ±∞, MIN, MAX, qNaN, sNaN, subnormal`,
-  отфильтрованные по применимости). После добавления ordered reduction текущая
-  matrix содержит 13266 случаев в `strict` и 13728 в `fast`; эталон — IEEE-754
+  отфильтрованные по применимости). После добавления ordered reduction, семейств
+  сравнений и сдвигов (D-71) текущая matrix содержит 13950 случаев в `strict` и
+  14412 в `fast`; эталон — IEEE-754
   и точная арифметика хоста, `f32` округляется через `f32`.
 - LLVM-сторона: одна LIR-функция на операцию/тип, `emit_module` → структурная
   проверка → `clang -c` → C-harness → один нативный процесс. Каждый результат
@@ -1643,7 +1680,7 @@ audit-repo и native-check). Текущий базовый коммит и со�
 Инвентарь: `conformance` — «частично» (`tests/cli_inventory.rs`,
 `docs/cli-inventory.md`); флаги `--op-matrix`, `--fp-mode` — «есть».
 
-## D-50 — `impl From[E] for T` и `?` через `From` (§3.2, §3.3, §12.1) — **сделано**
+## D-50 — `impl From[E] for T` и `?` через `From` (§3.2, §3.3, §12.1) — **закрыто**
 
 Реализовано:
 
@@ -1683,7 +1720,7 @@ audit-repo и native-check). Текущий базовый коммит и со�
 
 Инвентарь не меняется (это язык, не CLI).
 
-## D-51 — `ffma` теряет слагаемое; `ffloor/fceil/ftrunc` с фиктивным операндом — **закрыто для host Core/LIR/VM/LLVM**
+## D-51 — `ffma` теряет слагаемое; `ffloor/fceil/ftrunc` с фиктивным операндом — **закрыто** (host Core/LIR/VM/LLVM)
 
 - **`ffma`.** `erase.rs` сохраняет все три операнда в `LirInstr::Tern`
   (`lhs`, `rhs`, `addend`). VM вызывает `mul_add` на ширине операции, а LLVM
@@ -1698,9 +1735,9 @@ audit-repo и native-check). Текущий базовый коммит и со�
   `fma_uses_its_addend_and_unary_rounding_ops_are_unary` проверяет VM;
   `fma_and_rounding_ops_preserve_their_operand_arity` проверяет LLVM IR. Матрица
   conformance проверяет f32/f64 и сравнивает VM с native LLVM.
-- **Измерение host:** `lat conformance --op-matrix all --fp-mode strict --json`
-  — `green`, 13266/13266, `native_checked = 13266`; для `fast` — `green`,
-  13728/13728, `native_checked = 13728`.
+- **Измерение host (2026-12-27):** `lat conformance --op-matrix all --fp-mode
+  strict --json` — `green`, 13950/13950, `native_checked = 13950`; для `fast` —
+  `green`, 14412/14412, `native_checked = 14412`.
 
 Это закрывает только латентный дефект Core/LIR арности и addend. Поверхностные
 `fma`/`floor`/`ceil`/`trunc` в stdlib и полная conformance §16, cross-target
@@ -1708,7 +1745,7 @@ audit-repo и native-check). Текущий базовый коммит и со�
 
 
 
-## D-52 — executor context, spawned children and bounded polling — **частично исправлено**
+## D-52 — executor context, spawned children and bounded polling — **частично**
 
 В `lattice-exec::single` closure jobs теперь полчатся через `poll_with_cx` с тем
 же `Cx`, который принадлежит executor. Раньше каждая closure poll создавала bare
@@ -1732,7 +1769,7 @@ byte-identical replay для suites 23–24 остаются отдельным 
 Нормативная сверка §12.6 выполняется
 по `docs/LATTICE_v3.0.6_SPEC.md`.
 
-## D-53 — LIR validation, export symbols and arithmetic edges — **частично исправлено**
+## D-53 — LIR validation, export symbols and arithmetic edges — **частично**
 
 - `lattice-lir::erase` теперь проверяет undefined operands и missing edges и
   сохраняет imported values при borrowing definition set; добавлены негативные
@@ -1756,7 +1793,7 @@ byte-identical replay для suites 23–24 остаются отдельным 
   `Reduce` уже имеет structured LIR path. Нормативный текст —
   `docs/LATTICE_v3.0.6_SPEC.md`.
 
-## D-54 — source `par`, valued joins and deterministic schedule replay — **частично сделано**
+## D-54 — source `par`, valued joins and deterministic schedule replay — **частично**
 
 Реализовано по §4.6.5/§12.6:
 
@@ -1782,7 +1819,7 @@ implementation-local `run --trace <path>` для записи фактическ
 остальных events и semantic replay остаётся D-48. Это не заявка на полную conformance
 §16.
 
-## D-55 — multi-value tuple-return ABI — **исправлено для host scalar/C-struct/array result fields**
+## D-55 — multi-value tuple-return ABI — **частично** (host scalar/C-struct/array result fields)
 
 Сопоставление tuple returns с несколькими LIR returns ранее приводило к
 `ret ptr %vN`, где `%vN` был скаляром, а VM call сохранял только первый return.
@@ -1811,7 +1848,7 @@ fields не имеют здесь portable C11 spelling и отклоняютс�
 16-bit float C ABI остаются отдельной boundary: нужен explicit trampoline or
 target-specific ABI design. Cross-target layout conformance не измерена.
 
-## D-56 — `&mut T` is not `Copy`; call arguments implicitly reborrow — **сделано**
+## D-56 — `&mut T` is not `Copy`; call arguments implicitly reborrow — **закрыто**
 
 По §4.1/§4.2 `derive_predicate(..., "Copy")` теперь возвращает `None` для
 `&mut T`, а shared `&T` остаётся `Copy`. Ordinary path use по-прежнему consumes
@@ -1821,7 +1858,7 @@ arguments делают implicit reborrow без move; repeated `take(r)` про�
 VM и native. Регрессии: `mutable_borrows_are_not_copy`, scalar borrow/reborrow cases
 в `tests/par.rs` и существующие ownership suites.
 
-## D-57 — bounded `pow10`/`factorial` use exhaustive tables — **осознанное deviation**
+## D-57 — bounded `pow10`/`factorial` use exhaustive tables — **осознанно**
 
 Для `pow10(n: u32)` с `n <= 19` и `factorial(n: u32)` с `n <= 12` вместо
 циклов с экспоненциальным или нелинейным accumulator invariant использованы
@@ -1835,7 +1872,7 @@ declared precondition и не используется как доказател
 `sum_to` сохраняет counting loop и получает sound linear invariant
 `acc <= 4294967295 * i`.
 
-## D-58 — undischarged checked arithmetic overflow — **исправлено для `Add`/`Sub`/`Mul`/`Neg`; coverage частично**
+## D-58 — undischarged checked arithmetic overflow — **частично** (`Add`/`Sub`/`Mul`/`Neg` — да, coverage — нет)
 
 Коммит `3438000b28ff861a6185d4042659eacc44ddea5b` сохраняет проверку
 operational overflow вместо молчаливого отбрасывания obligation:
@@ -1859,7 +1896,7 @@ operational overflow вместо молчаливого отбрасывани�
 `Alloc` ещё не прошли отдельную audit coverage. D-51 закрыт только для host
 Core/LIR/VM/LLVM; это не расширяет claim на общую conformance.
 
-## D-59 — native entry result ABI — **Result support добавлено; full entry/corpus conformance открыто**
+## D-59 — native entry result ABI — **частично** (`Result` в entry есть, full conformance — нет)
 
 Native `main` поддерживает void, bool, integer и один `Result[T, E]` result.
 Native shim использует caller-owned storage (D-55), возвращает `0` для `Ok`.
@@ -1880,7 +1917,7 @@ Cross-target entry ABI и все остальные entry signatures остаю�
 `main -> Result` probes above — отдельное измерение, не full result-ABI
 conformance.
 
-## D-60 — quantified/implication contracts: bounded support — **частично закрыто**
+## D-60 — quantified/implication contracts: bounded support — **частично**
 
 Точную двухстороннюю форму normative §14.2 из
 `docs/LATTICE_v3.0.6_SPEC.md` проверяет регрессионный тест
@@ -1896,10 +1933,11 @@ unsupported runtime proof expression теперь отклоняется как 
 
 Это не blanket support для произвольных quantified contract: finite instantiation,
 congruence между независимыми fresh index и unsupported existential/effectful
-формы остаются границами proof search. Historical note в `REVIEW-FINDINGS.md` о
-прежнем `Bool(true)` — предисправительное доказательство, а не текущий verdict.
+формы остаются границами proof search. Historical note: до исправления кванторные
+контракты доходили до `Bool(true)` — это предисправительное поведение, а не
+текущий verdict.
 
-## D-61 — obsolete §14 fixture matrix removed — **closed by no-legacy cleanup**
+## D-61 — obsolete §14 fixture matrix removed — **закрыто** (no-legacy cleanup)
 
 Десять старых `corpus/spec/` fixtures и их harness удалены 2026-12-26. Они не
 сохраняются как compatibility corpus и не используются для verdict текущих
@@ -1909,10 +1947,10 @@ congruence между независимыми fresh index и unsupported existe
 D-19/D-21b проверки сохранены в `corpus/min/`. §14.10a остаётся fragment внутри
 `mod sql`, а не отдельным fixture. Текущий `corpus/CASES.md` описывает только
 этот минимальный корпус, текущие verdictы normative examples и другие
-регрессионные сьюты. Ранние измерения старого matrix выше и в `REVIEW.md` —
+регрессионные сьюты. Ранние измерения старого matrix выше —
 исторические snapshots.
 
-## D-62 — residual angle-bracket forms in normative examples — **current examples normalized**
+## D-62 — residual angle-bracket forms in normative examples — **закрыто** (current examples normalized)
 
 Точный audit текущего `docs/LATTICE_v3.0.6_SPEC.md` не подтвердил прежнее
 утверждение о `Option<&CStr>`/`Option<SqliteDb>`/`Option<SqliteStmt>` в §7.2 и
@@ -1933,7 +1971,7 @@ syntax. Остальные uppercase `<...>` совпадения — lifetimes,
 Это specification/parser audit, а не assertion о полной поддержке generic
 instantiations или всех §14-программ.
 
-## D-63 — generic enum payloads, §11.1 `VariantGet`, and native SSA regressions — **closed instances и fail-closed unresolved layouts сделаны**
+## D-63 — generic enum payloads, §11.1 `VariantGet`, and native SSA regressions — **закрыто** (closed instances и fail-closed unresolved layouts)
 
 ### Typing and erasure
 
@@ -2013,7 +2051,7 @@ unresolved enum erasure, not a claim of complete §16 Required evidence or full
 generic-language conformance. Other generic functions and methods retain the
 separate limitations recorded above.
 
-## D-64 — присваивание локальной переменной внутри ветви/цикла не доходит до точки слияния — **исправлено для `if`/`if`-`else`/`while`/`for`**
+## D-64 — присваивание локальной переменной внутри ветви/цикла не доходит до точки слияния — **закрыто** (`if`/`if`-`else`/`while`/`for`)
 
 Найдено при проверке D-34 и воспроизводилось на коммите `f8c486b`:
 
@@ -2114,7 +2152,7 @@ y3(x8:()): -> ret x8                    (* param типа (), значение n
 непрямолинейные формы (присваивание через поле агрегата, `&mut`-алиасы) идут
 своими записями (D-56 и др.).
 
-## D-65 — у native-бэкенда нет ни строкового литерала, ни runtime производного обхода — **(1) исправлено; (2) fail-closed с собственной диагностикой**
+## D-65 — у native-бэкенда нет ни строкового литерала, ни runtime производного обхода — **частично** ((1) исправлено, (2) fail-closed)
 
 Найдено при проверке D-34, воспроизводилось на коммите `f8c486b`. Два независимых
 дефекта; оба делали «исполняется» в D-34 утверждением только про VM.
@@ -2308,7 +2346,7 @@ self.no_struct_lit = saved;
   естественной форме `0..k`, то есть проверяют это исправление сквозь
   исполнение (VM и native, `scripts/loop_state.lat`).
 
-## D-67 — вид `as_str`, переживший `free` владельца, не отвергается — **закрыто (2026-12-26)**
+## D-67 — вид `as_str`, переживший `free` владельца, не отвергается — **закрыто** (2026-12-26)
 
 Найдено при первом прогоне `String` в native. Программа
 
@@ -2357,7 +2395,7 @@ text.len()            // значение вида читается после �
 не сделан; учтены освобождение и переприсваивание, то есть те два события,
 которые уже наблюдаемо расходились между исполнителями.
 
-## D-68 — цена обязательства росла с префиксом программы, а не с самим обязательством — **закрыто (2026-12-26)**
+## D-68 — цена обязательства росла с префиксом программы, а не с самим обязательством — **закрыто** (2026-12-26)
 
 Симптом: `lat check` программы, складывающей несколько `u64`, тем медленнее, чем
 длиннее цепочка checked-арифметики (2 слагаемых — 0.2 с, 5 — 8.7 с, 9 — 101 с;
@@ -2611,7 +2649,7 @@ derivation }` и `Goal::summaries`: обязательство может нес
   сейчас упирается в бюджет, то есть выглядит как `E4002/SOLVER_BUDGET` на
   доказуемой цели. Такие случаи надо сводить к нулю, а не к «бюджету».
 
-## D-69 — порядковые сравнения целых в native всегда знаковые — **закрыто (2026-12-26)**
+## D-69 — порядковые сравнения целых в native всегда знаковые — **закрыто** (2026-12-26)
 
 Найдено при разборе вопроса «нужен ли `unsafe`, чтобы пользоваться `Vec`».
 `LirTy::Int` несёт знаковость, но эмиттер LLVM для любой инструкции `cmp:`
@@ -2653,7 +2691,7 @@ derivation }` и `Goal::summaries`: обязательство может нес
 проверены только для ширин до 64 бит.
 
 
-## D-70 — расхождение исполнителей не является ошибкой сборки — **закрыто (2026-12-26)**
+## D-70 — расхождение исполнителей не является ошибкой сборки — **закрыто** (2026-12-26)
 
 Два исполнителя (VM и native) — самый сильный оракул, который есть у проекта, и
 единственный, который уже поймал тихую ошибку: D-69 (знаковое сравнение вместо
@@ -2717,7 +2755,7 @@ bool true, native saw terminated by a signal)` и возвращает 1.
 окружения (есть ли clang/lld и совпадает ли ABI входа), а не единственным
 доказательством согласия. Тесты: `crates/lattice-cli/tests/backend.rs` (10).
 
-## D-71 — бэкенд LLVM доверенный, трансляционной валидации нет — **закрыто (2026-12-26)**
+## D-71 — бэкенд LLVM доверенный, трансляционной валидации нет — **закрыто** (2026-12-26)
 
 Expansion в проекте недоверенный: `gate_cert` перепроверяет сертификаты в TCB.
 LLVM-бэкенд, наоборот, доверенный целиком — и именно в нём жил D-69: LIR
@@ -2774,7 +2812,7 @@ float-арифметику, `srem`, целочисленный бинарь, `sh
 native), закрыт в **D-75** ниже: сдвиг заворачивает в обоих исполнителях, и
 матрица теперь сравнивает эти ячейки по значению, а не «обе ловушки».
 
-## D-72 — цена обязательства не ограничена и не локальна — **закрыто (2026-12-26)**
+## D-72 — цена обязательства не ограничена и не локальна — **закрыто** (2026-12-26)
 
 D-68 показал цену: сумма из 9 непрозрачных `u64` проверялась 101 с, из 7 —
 больше 25 с, из 2 — 0.2 с. Это не «медленный солвер вообще», а следствие
@@ -2883,7 +2921,7 @@ instructions`: 1024 шага < 8 × 256).
 постоянной на обязательство работы, а не следствие префикса; в release-профиле
 она не измерялась и здесь не заявляется.
 
-## D-75 — переполнение сдвига влево: VM — ловушка, native — заворачивание — **закрыто (2026-12-26)**
+## D-75 — переполнение сдвига влево: VM — ловушка, native — заворачивание — **закрыто** (2026-12-26)
 
 Найдено при наращивании матрицы для D-71: `u64::MAX << 1u64` — VM считает
 checked-операцию и отказывает (`E5005 … does not fit in u64 (checked
@@ -2943,16 +2981,20 @@ ok      overflowing_shift (native, exit 0)
 `each_backend_is_really_used` строит три разных ответа на `fmt::to_string` —
 VM исполняет, native отказывается (`E5005`, «no runtime for this target»),
 `--backend both` называет несделанное сравнение вместо тихого успеха. Сам
-вердикт `DIVERGED` больше не достижим ни одной программой дерева, поэтому он
+вердикт `DIVERGED` не достижим программой из этого класса (`x << 1u64`
+согласован; расходится только непроверенная величина — D-77), поэтому он
 закреплён юнит-тестом на `both_verdict`
 (`crates/lattice-cli/src/main.rs::a_disagreement_between_the_executors_is_a_divergence`),
 а не фикстурой, которая для этого обязана была бы быть багом.
 
 Критерий закрытия (был): «`--backend vm` и `--backend native` дают один
-вердикт». Выполнен на фикстуре и на матрице; известных расхождений исполнителей
-в дереве не остаётся.
+вердикт». Выполнен для того, что закрывал D-75, — значения, которое заворачивает
+`shl`, — на фикстуре и на матрице. Отдельное обязательство `shift < width`
+(величина, а не значение) этим не закрыто: пока величина не проверяется, VM
+заворачивает, а native получает poison, и `lat test` печатает `DIVERGED` — это
+записано отдельно как D-77.
 
-## D-76 — арифметика в теле цикла доказывается по состоянию входа — **закрыто (2026-12-26)**
+## D-76 — арифметика в теле цикла доказывается по состоянию входа — **закрыто** (2026-12-26)
 
 Найдено при разборе вопроса «почему в фикстуре с `Vec` нигде не требуется
 доказательство»: часть этих доказательств была вакуумной. В теле цикла проверки
@@ -3050,7 +3092,89 @@ $ lat test wrap.lat                    FAILED  (оба сказали «нет»
 пока инвариант не объявлен явно. Это осознанный выбор в сторону fail-stop: цена
 — ловушка у корректной программы, а не молчание у некорректной.
 
-## D-74 — граница типа пишется константой, и константа несёт значение — **закрыто (2026-12-26)**
+## D-77 — величина сдвига не проверяется: VM заворачивает, native — poison — **не сделано** (найдено 2026-12-27)
+
+§3.3 требует от сдвига одного операционного обязательства — `Public(shift) ∧
+shift < width`. У D-75 спор шёл о *значении* (`shl` отбрасывает выехавшие биты),
+а это обязательство — про *величину*, и оно до сих пор не операционально: D-58
+перечисляет `Shift` среди видов, для которых `TRAP_OP` не выдаётся.
+
+```rust
+pub fn big(x: u64) -> u64 {
+  x << 64u64        // 64 = ширина: LLVM `shl` на таком количестве — poison
+}
+```
+
+Измерено (2026-12-27, debug-сборка):
+
+```
+$ lat check big.lat                          # exit 0, ни одной диагностики
+$ lat build big.lat --target llvm-ir | grep -c '@lat_trap_'    # 0
+$ lat test big.lat --backend vm       ok     (big(1) == 0)
+$ lat test big.lat --backend native   FAILED (exit 1)
+$ lat test big.lat                    DIVERGED t_shift_amount
+                                      (VM saw bool true, native saw exit 1)
+```
+
+То есть расхождение исполнителей детектор видит и называет честно (D-70), но
+компилятор пропускает программу, у которой поведение нативного бэкенда не
+определено. Обязательство есть в спеке, нет в реализации.
+
+**Почему не «просто добавить ловушку».** `bit:Shl` стирается без trap-ячейки:
+в `TrapHelperOp` нет варианта для сдвига, поэтому проверяемый путь требует новой
+trap-операции в LIR, её эмиссии в LLVM, реализации в VM и новой ячейки в
+translation-матрице (D-71). Это изменение TCB-поверхности, а не правка одного
+матча.
+
+**Что гарантировано сейчас.** Сдвиг на доказуемую величину согласован в обоих
+исполнителях: `x << 1u64` — `ok`, `2` в VM и native (контроль). Величина
+считается частью контракта, поэтому `requires shift < 64u64` в вызывающем коде
+обязательство закрывает — но не закрывает его отсутствие в реализации.
+
+**Критерий закрытия.** `big.lat` либо отвергается (`E2002`, как любое
+недоказуемое обязательство), либо получает ловушку в обоих исполнителях; в
+матрице появляется ячейка `bit:Shl` с величиной, а `lat test` на этой программе
+печатает `ok` или общий отказ, но не `DIVERGED`.
+
+## D-73 — тело функции из ограничивающего контракта — **частично** (`derived;` есть, вывод из ограничивающей спеки — нет)
+
+Запрос звучал как «взять тело из доказательства», но это два разных утверждения,
+и различие решает всё: контракт **определяет** значение (`ensures ret == e`) или
+контракт значение **ограничивает** (`ensures a[i] == k`). В первом случае тело —
+это сам терм `e`, выбора нет. Во втором тел, удовлетворяющих контракту, много, и
+«вывести» из него одно значит *выбрать*: перебором, эвристикой или угадыванием.
+
+**Сделано.** `derived;` на месте блока принимается, когда результат задаёт ровно
+один `ensures ret == e`: расширитель подставляет терм до типизации, дальше это
+обычная функция — тот же Core, что у написанной руками, те же эффекты,
+стоимость, обязательства и оба исполнителя (`crates/lattice-cli/tests/derived.rs`,
+13 тестов; `corpus/min/derived_*.lat`). Отказы, а не догадки: ноль определяющих
+клауз — `E4001/DERIVED_UNDEFINED`, две — `E4001/DERIVED_AMBIGUOUS`,
+«спецификация вместо терма» (`old(..)`, квантор, `ret` в правой части,
+const-параметр) — `E4001/DERIVED_BODY`.
+
+**Не сделано и почему.** Ограничивающую спеку вывести нельзя без выбора, а
+выбор тела — это поиск, который обязан быть виден в исходнике: равенство
+доказательств у разных тел и означает, что контракт тело не фиксирует. Поэтому
+граница проведена явно: «тело не пишется там, где контракт его называет», и отказ
+там, где он его лишь ограничивает.
+
+**Измеренная оболочка** (release, `lat check`): принимаются одно выражение без
+`let`/циклов/`?`, линейная арифметика с константными множителями, `if`/`else`,
+поля и элементы при доказанной границе, `Option`, generic, методы `impl Trait`.
+Отклоняются произведения двух переменных, любые вызовы (включая саморекурсию),
+`match`, `-> bool`-предикаты, `len()` (const-параметр — величина уровня типа).
+У написанного руками тела того же вида — те же пределы, а стоимость проверки от
+`derived` не растёт (4–5 мс для мелкой функции, ~0.1 с на отказе при ~64
+слагаемых). Разбор с числами — [`docs/DERIVED.md`](docs/DERIVED.md).
+
+**Если двигаться дальше** (порядок записан в `docs/DIRECTION.md` §3.4): сначала
+выразительные постусловия о коллекциях (D-60) — иначе нечего выводить; потом
+объявленные в исходнике стратегии (`by match`/`by fold`); только потом —
+кандидаты со стоимостью, где победитель доказуемо дешевле (`CostMonotone`).
+Приоритет ниже P0/P1: фича убирает повторение, а не закрывает класс ошибок.
+
+## D-74 — граница типа пишется константой, и константа несёт значение — **закрыто** (2026-12-26)
 
 Правило, которого в v3.0.6 нет: **граница типа в контракте пишется константой**.
 `requires x <= 18446744073709551615u64` при `x: u64` теперь отвергается как
