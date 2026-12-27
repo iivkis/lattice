@@ -196,6 +196,22 @@ pub fn main() -> bool { let s = S { x: 3 }; s.value() }
     );
 }
 
+/// A borrow of a `Copy` scalar is read as the scalar at a use site: §3.1 has no
+/// `*` operator, and `&u64` is represented by the value itself, so the read
+/// emits no instruction and both executors see the same number (DEVIATIONS
+/// D-79). The direction is one-way — the `borrow` case below still rejects a
+/// value where a borrow is declared, because that borrow was never taken.
+#[test]
+fn a_borrow_of_a_scalar_is_read_as_its_value() {
+    clean(
+        "read_through",
+        r#"
+fn plus_one(x: &u64) -> u64 { x + 1u64 }
+pub fn main() -> u64 { let n = 41u64; let y = plus_one(&n); y * 2u64 }
+"#,
+    );
+}
+
 #[test]
 fn conditions_fields_tuples_and_references_are_checked() {
     rejected(

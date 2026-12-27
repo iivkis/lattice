@@ -189,9 +189,12 @@ elem_size}`, `Vec::new`, `push(&mut self, v: own T)`, `len`, `is_empty`, `clear`
 `remove` первого/среднего/последнего индекса и за границей, агрегатный элемент
 через `get`/`remove`, `&Vec`/`&mut Vec`-получатель без расхода владения
 (`tests/vec.rs` 13, 10 модульных в `lattice-vm/src/vecbuf.rs`,
-`scripts/vecbuf.lat`, строка `vm == llvm (vector)` — 26 из обоих). Осталось:
-`get`/`pop`/`remove` отдают копию, а не `Option[&T]`/вью, `get_mut`, `iter`,
-`try_push`, drop glue; затем пункты D-01.3–D-01.7 (HashMap/BTreeMap/sets/VecDeque/
+`scripts/vecbuf.lat`, строка `vm == llvm (vector)` — 26 из обоих). У `DynVec[T,cap]`
+сделан `get(&self, i) -> Option[&T]` (страж — настоящая ветка, payload читается
+правилом D-83: заимствование `Copy`-скаляра есть само значение), поэтому в
+`tests/buffers.rs` он проверен в обоих исполнителях. Осталось: `get`/`pop`/`remove`
+у `Vec` отдают копию, а не `Option[&T]`/вью, `DynVec::get_mut` (ждёт записи через
+заимствование, D-82), `iter`, `try_push`, drop glue; затем пункты D-01.3–D-01.7 (HashMap/BTreeMap/sets/VecDeque/
 Box, буферы, итераторы, OS-сервисы, stdx, `#[example]`, `cost`/`eff`).
 
 Третья находка этого pass — производительность, не корректность: решатель

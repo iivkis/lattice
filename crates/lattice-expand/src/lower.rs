@@ -11474,6 +11474,10 @@ impl<'a> Lowerer<'a> {
     /// same widths: erasure types the instruction, the VM truncates/extends, and
     /// the backend emits `zext`/`sext`/`trunc` instead of an ill-typed `add`.
     fn unify_operands(&mut self, a: &Typed, b: &Typed, span: Span) -> (ValueId, ValueId, Type) {
+        // `x + 1` with `x: &u64` reads the value: the borrow of a `Copy` scalar
+        // is the scalar itself, so this re-labels the operand and emits no
+        // instruction (DEVIATIONS D-79).
+        let (a, b) = (&read_through(a), &read_through(b));
         // §2: an unsuffixed literal is a typing variable solved by its context.
         // `a + 1` with `a: u32` therefore runs at `u32` — taking the literal's
         // default `i64` as the common type would widen the whole expression and
@@ -11568,6 +11572,10 @@ impl<'a> Lowerer<'a> {
     }
 
     fn check_binary(&self, op: &BinOp, a: &Typed, b: &Typed, span: Span) -> Result<(), Diagnostic> {
+        // The operands are checked under the scalars their borrows stand for:
+        // `x + 1` with `x: &u64` is arithmetic on the value the borrow reads
+        // (DEVIATIONS D-79).
+        let (a, b) = (&read_through(a), &read_through(b));
         if self.unknown_type(&a.ty) || self.unknown_type(&b.ty) {
             return Ok(());
         }
@@ -12430,6 +12438,34 @@ fn elem_of(ty: &Type) -> Option<Type> {
             _ => None,
         }),
         _ => None,
+    }
+}
+
+/// The scalar a borrow of it is read as: `&u64` -> `u64`.
+///
+/// §3.1 has no dereference operator, and a borrow of a `Copy` scalar is
+/// represented by the scalar itself (`borrow_lir_ty` keeps `Int`/`Float`/`Bool`),
+/// so an `&T` used where `T` is expected is a read of the same value in both
+/// executors. A borrow of an aggregate is an address, not a value, and stays a
+/// different type (DEVIATIONS D-79).
+fn scalar_behind_borrow(ty: &Type) -> Option<Type> {
+    let TypeKind::Borrow { inner, .. } = &ty.kind else {
+        return None;
+    };
+    scalar_primitive(inner)?;
+    Some(inner.as_ref().clone())
+}
+
+/// The same value under the scalar its borrow stands for: no instruction, no new
+/// name, only the declared type a use site sees (see `scalar_behind_borrow`).
+fn read_through(t: &Typed) -> Typed {
+    match scalar_behind_borrow(&t.ty) {
+        Some(ty) => Typed {
+            op: t.op.clone(),
+            ty,
+            label: t.label.clone(),
+        },
+        None => t.clone(),
     }
 }
 
@@ -13705,6 +13741,102 @@ impl<'a> Lowerer<'a> {
                     ty: slice_ty,
                     label: Label::Public,
                 }
+            }
+            // §12.2 `get(&self, i) -> Option[&T]`: a checked form, so the
+            // guard `i < #len` is a real branch and the read can neither trap
+            // nor need an obligation. The element is read where it lives (past
+            // the length header, `stride` apart); the borrow of a `Copy` scalar
+            // is the value itself, so the payload needs no address of its own
+            // (DEVIATIONS D-79).
+            "get" if head_name(receiver) == "DynVec" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`get` expects an index",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let element = dynvec_element(receiver).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`get` is defined for `DynVec[T, cap]`",
+                    )
+                    .with_subcode("TYPE_MISMATCH")
+                })?;
+                let stride = dynvec_stride(&element).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "`DynVec[{}]::get` needs the element's byte stride, and lowering \
+                             computes one only for scalars (DEVIATIONS D-01.4)",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?;
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let in_range = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![ops[1], length],
+                    vec![],
+                );
+                let borrowed = borrowed_type(element.clone(), span);
+                let mut read = |this: &mut Self| {
+                    let first =
+                        this.const_operand(i128::from(buffer_data_offset(stride)), u64_ty());
+                    let data =
+                        this.emit(Op::Offset { ty: "u8".into() }, vec![ops[0], first], vec![]);
+                    Ok(this.emit_typed(
+                        Op::Read {
+                            ty: type_key(&element),
+                        },
+                        vec![data, ops[1]],
+                        Vec::new(),
+                        borrowed.clone(),
+                    ))
+                };
+                return self
+                    .lower_option_branch(in_range, &borrowed, span, &mut read)
+                    .map(Some);
+            }
+            // §12.2 gives `get_mut` a `&mut T` payload. Writing through that
+            // borrow is the place discipline of §3.4 (the root of a place must
+            // be a `mut` binding, and a payload is not one), which is the case
+            // D-82 still defers for an element. Handing out a `&mut T` that
+            // cannot be written would be a value with no use, so the refusal
+            // names both readable alternatives instead (DEVIATIONS D-79).
+            "get_mut" => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`get_mut` needs a writable place through the returned `&mut T`; writing \
+                     through a borrow of an element is still deferred to the place discipline \
+                     of §3.4 (DEVIATIONS D-82). Read with `get`, or take a writable view with \
+                     `as_slice`/`as_mut_bytes`",
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            // §12.2 gives `get` to sequences. A fixed buffer's bytes or text
+            // are read as a view, not element by element: `ByteBuf` has
+            // `as_bytes`/`as_mut_bytes`, `StringBuf` has `as_str`.
+            "get" => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`get` is defined for `DynVec[T, cap]`; a buffer's contents are a view \
+                     (`as_bytes`/`as_str`), and `get` is not in §12.2 for it \
+                     (DEVIATIONS D-01.4)",
+                )
+                .with_subcode("TYPE_MISMATCH"));
             }
             // §12.2 `clear(&mut self)`: reset the length, keep the allocation.
             // The bytes are not touched — they are not live past the length, and
@@ -15966,8 +16098,35 @@ impl<'a> Lowerer<'a> {
     /// Types are checked at their use site, not only for a hand-picked set of
     /// expression shapes. Unknown external/generic types are genuinely unknown;
     /// all other types (including references and aggregates) are comparable.
+    /// Two arms agree when their types match, or when one of them is a borrow of
+    /// a `Copy` scalar and the other is that scalar: the value is the same in
+    /// both executors, and with no `*` in the grammar the payload of
+    /// `Option[&T]` reaches the join only this way (DEVIATIONS D-79).
+    fn arm_types_agree(&self, prev: &Type, body: &Typed) -> bool {
+        let prev_read = scalar_behind_borrow(prev);
+        let body_read = scalar_behind_borrow(&body.ty);
+        self.types_match(prev, &body.ty)
+            || self.types_match(
+                prev_read.as_ref().unwrap_or(prev),
+                body_read.as_ref().unwrap_or(&body.ty),
+            )
+    }
+
     fn check_typed(&self, declared: &Type, t: &Typed, e: &Expr) -> Result<(), Diagnostic> {
-        if self.types_match(declared, &t.ty) {
+        // A borrow of a `Copy` scalar reads as the scalar at a use site: with no
+        // `*` in the grammar this is how an `Option[&T]` payload reaches a value
+        // position (DEVIATIONS D-79). The direction matters — the *expression*
+        // is read, the declared type is not — so passing an `own` value where a
+        // `&T` is declared stays a type error (that would be a borrow the
+        // program never took).
+        let read = scalar_behind_borrow(&t.ty);
+        let actual = match declared.kind {
+            // The declared type is a borrow: the borrow is what is expected, so
+            // it is passed as one (and a plain value is not a borrow).
+            TypeKind::Borrow { .. } => &t.ty,
+            _ => read.as_ref().unwrap_or(&t.ty),
+        };
+        if self.types_match(declared, actual) {
             return Ok(());
         }
         let want = scalar_primitive(declared).unwrap_or_else(|| type_key(declared));
@@ -16539,6 +16698,7 @@ impl<'a> Lowerer<'a> {
                 | "as_bytes"
                 | "as_mut_bytes"
                 | "as_slice"
+                | "get"
                 | "get_mut"
         ) && self.receiver_type(recv).is_some_and(|ty| {
             matches!(head_name(&ty).as_str(), "StringBuf" | "ByteBuf" | "DynVec")
@@ -17855,7 +18015,7 @@ impl<'a> Lowerer<'a> {
                             self.retype_literal(*v, &body.ty);
                         }
                         result_ty = Some(body.ty.clone());
-                    } else if !self.types_match(prev, &body.ty) {
+                    } else if !self.arm_types_agree(prev, &body) {
                         self.diags.push(
                             Diagnostic::new(
                                 ErrorCode::Type,

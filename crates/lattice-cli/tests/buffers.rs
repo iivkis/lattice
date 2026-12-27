@@ -212,6 +212,106 @@ fn as_bytes_agrees(cap: &Cap[stdio]) -> bool
     assert!(!text.contains("DIVERGED"), "{text}");
 }
 
+/// §12.2 `get(&self, i) -> Option[&T]`: a checked form — the guard `i < #len`
+/// is a branch, so a past-the-end index answers `None` instead of trapping, and
+/// the payload reaches value positions with no dereference (the borrow of a
+/// `Copy` scalar *is* the scalar, DEVIATIONS D-79).
+#[test]
+fn dynvec_get_is_a_checked_read() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut v: own DynVec[u64, 4] = DynVec::new();
+  let a = v.try_push(7u64);
+  let b = v.try_push(9u64);
+  let first = match v.get(0u64) { Some(x) => x, None => 0u64 };
+  let second = match v.get(1u64) { Some(x) => x + 1u64, None => 0u64 };
+  let past = match v.get(2u64) { Some(x) => x, None => 42u64 };
+  println!("{} {} {}", first, second, past);
+  v.free();
+  (first + second + past) as i64
+}
+"#;
+    let p = scratch("dynvec_get", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "7 10 42\n59\n");
+}
+
+/// The same read through both executors: the element is loaded where it lives
+/// (past the length header, one stride apart), so the answers must agree and
+/// nothing may `DIVERGE`.
+#[test]
+fn dynvec_get_agrees_between_the_executors() {
+    let src = r#"#[test]
+fn get_agrees(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut v: own DynVec[u32, 3] = DynVec::new();
+  let a = v.try_push(5u32);
+  let b = v.try_push(6u32);
+  let first = match v.get(0u64) { Some(x) => x, None => 0u32 };
+  let past = match v.get(2u64) { Some(x) => x, None => 99u32 };
+  v.free();
+  first == 5u32 && past == 99u32
+}
+"#;
+    let p = scratch("dynvec_get_both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// `get_mut` needs a writable place through the returned `&mut T`, which is the
+/// place discipline D-82 still defers for an element: refused with that reason
+/// instead of handing out a `&mut` nothing can write.
+#[test]
+fn get_mut_is_refused_with_its_reason() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut v: own DynVec[u64, 4] = DynVec::new();
+  let a = v.try_push(7u64);
+  let m = v.get_mut(0u64);
+  v.free();
+  0
+}
+"#;
+    let p = scratch("dynvec_get_mut", src);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(o.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("E2001/TYPE_MISMATCH") && text.contains("D-82"),
+        "{text}"
+    );
+}
+
+/// §12.2 gives `get` to sequences, not to a fixed buffer's storage: a buffer is
+/// read as a view, and the refusal says which view.
+#[test]
+fn a_buffers_get_is_refused_as_not_a_sequence() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let b: own ByteBuf[4] = ByteBuf::new();
+  let g = b.get(0u64);
+  b.free();
+  0
+}
+"#;
+    let p = scratch("bytebuf_get", src);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(o.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("E2001/TYPE_MISMATCH") && text.contains("DynVec[T, cap]"),
+        "{text}"
+    );
+}
+
 /// A byte buffer is not text: `as_str` on it is refused with the reason, rather
 /// than answered with a view whose kind would be a lie. The length-carrying
 /// view exists now (D-01.5); what is refused is calling bytes a string.
