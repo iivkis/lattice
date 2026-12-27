@@ -189,6 +189,47 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 
 
+/// A view's runtime length is the range it was built from, not the allocation
+/// behind it: `&xs[0..2].len()` is 2 even though the array holds four bytes.
+/// Before this, `len` read the whole block and answered 4 — the ghost said 2, so
+/// the two disagreed without either executor noticing (D-01.4, D-82).
+#[test]
+fn a_view_length_is_the_range_it_was_built_from() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  let v = &xs[0u64..2u64];
+  println!("{} {}", v.len(), xs.len());
+  0
+}
+"#;
+    vm_and_native("slice_view_len", src, "2 4\n");
+}
+
+/// A view whose range is not in the function that reads its length has no
+/// length to read: the ABI carries a pointer, not a pointer and a length. That
+/// is refused rather than answered with the allocation's size.
+#[test]
+fn the_length_of_a_view_from_elsewhere_is_refused() {
+    let src = r#"fn take(xs: &[u8]) -> u64 { xs.len() }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  println!("{}", take(&xs[0u64..2u64]));
+  0
+}
+"#;
+    let (code, text) = check("slice_view_len_bad", src);
+    assert_ne!(code, 0, "an unreadable view length must be refused: {text}");
+    assert!(
+        text.contains("E2001") && text.contains("SLICE_LENGTH"),
+        "{text}"
+    );
+}
+
 /// A view's length is `hi - lo` **because** the range has to be valid, so an
 /// inverted range must not reach either executor — that refusal is what makes
 /// the equality sound instead of merely convenient (D-82).

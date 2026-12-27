@@ -4179,6 +4179,12 @@ pub struct Lowerer<'a> {
     shadow_names: BTreeMap<(String, u32), String>,
     /// Contract definitions immediately before each lexical shadowing site.
     shadow_contract_defs: BTreeMap<(String, u32), BTreeMap<String, Expr>>,
+    /// The `(lo, hi)` bounds a slice view was built from, keyed by its SSA
+    /// value. A view has no runtime length of its own — `.len()` on it used to
+    /// read the whole allocation (D-01.4) — so the length is answered from the
+    /// bounds the view was created with. `ValueId`s are SSA, so no versioning
+    /// is needed: a value that is absent here was not created from a range.
+    slice_bounds: BTreeMap<ValueId, (ValueId, ValueId)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -4251,6 +4257,7 @@ impl<'a> Lowerer<'a> {
             proof_context: 0,
             shadow_names: BTreeMap::new(),
             shadow_contract_defs: BTreeMap::new(),
+            slice_bounds: BTreeMap::new(),
         }
     }
 
@@ -16359,6 +16366,35 @@ impl<'a> Lowerer<'a> {
                         ty: path_type("u64", span),
                         label,
                     })
+                } else if let Some((lo, hi)) = self.slice_bounds.get(&base).copied() {
+                    // `&xs[lo..hi].len()` is `hi - lo`. `Op::Len` would read the
+                    // allocation, which is the array behind the view, not the
+                    // view (D-01.4).
+                    let v = self.emit(
+                        Op::Arith {
+                            kind: ArithKind::Sub,
+                            ty: PrimTy::U64,
+                            mode: ArithMode::Wrap,
+                        },
+                        vec![hi, lo],
+                        vec![],
+                    );
+                    Ok(Typed {
+                        op: Operand::Value(v),
+                        ty: path_type("u64", span),
+                        label,
+                    })
+                } else if head_name(&r.ty) == "[T]" {
+                    Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "the length of a view is not carried at runtime: this view did \
+                         not come from a range in this function, so its length cannot be \
+                         read (DEVIATIONS D-01.4 — the view with a length is not in the \
+                         ABI yet). Pass the length as a parameter and state it in the \
+                         contract",
+                    )
+                    .with_subcode("SLICE_LENGTH"))
                 } else {
                     let v = self.emit(Op::Len, vec![base], vec![]);
                     Ok(Typed {
@@ -16659,6 +16695,7 @@ impl<'a> Lowerer<'a> {
                 vec![],
                 slice_ty.clone(),
             );
+            self.slice_bounds.insert(view, (idx_op, hi));
             let lo = lin_of_expr(recv, index);
             if let Some(lo) = lo {
                 let g = self.make_goal(
