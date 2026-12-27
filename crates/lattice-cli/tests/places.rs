@@ -14,11 +14,14 @@
 //! not a textual copy of `p = p op e`: the index is evaluated by the place walk
 //! and the same operand is handed to the arithmetic and to the store.
 //!
-//! A store through a *borrow* is refused (`E2007/THROUGH_BORROW`) rather than
-//! miscompiled: the VM holds an aggregate by value, so the write would land in
-//! the callee's copy while the native backend writes through the pointer. That
-//! boundary is asserted here so it cannot drift silently — closing it is the
-//! remainder of D-79.
+//! A store through a *borrow* is legal exactly when both executors have the
+//! owner's storage to write into: `&mut Arr`, `&mut String`, `&mut Vec`,
+//! `&mut StringBuf`/`ByteBuf`, `&mut Bytes` and `&mut [T]` erase to a handle
+//! (`LirTy::Ptr`), so the VM and the native backend write through the same
+//! thing and the update reaches the owner. A `&mut` of a *value* aggregate (a
+//! struct or an enum, carried as `Value::Agg` in the VM) still has no address on
+//! the VM side, so it stays `E2007/THROUGH_BORROW` — the remainder of D-79,
+//! pinned here so it cannot drift silently.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -275,12 +278,12 @@ pub fn main(cap: &Cap[stdio]) -> i64
     assert!(out.contains("h.text"), "{out}");
 }
 
-/// A store whose root is a borrow is refused instead of being handed to one
-/// executor that writes through the pointer and another that does not.
-/// Closing this is the remainder of D-79, so the refusal is pinned with the
-/// reason it gives.
+/// A `&mut` of a *value* aggregate is still refused, and the refusal names the
+/// type: the VM carries `Counter` by value, so the write would stay in the
+/// callee's copy while native writes through the pointer. Closing this is the
+/// remainder of D-79, so the refusal is pinned with the reason it gives.
 #[test]
-fn a_store_through_a_borrow_is_refused() {
+fn a_store_through_a_value_aggregate_borrow_is_refused() {
     let receiver = r#"pub struct Counter { total: u64 }
 
 impl Counter {
@@ -304,20 +307,65 @@ pub fn main(cap: &Cap[stdio]) -> i64
     let (code, out) = check("borrow_receiver_store", receiver);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("E2007/THROUGH_BORROW"), "{out}");
+    assert!(out.contains("needs an address for `Counter`"), "{out}");
 
-    let parameter = r#"pub fn store(a: &mut Arr[u8, 4], i: u64) -> u64
-  requires i < 4
+    // A shared borrow has no permission to write at all: the diagnostic says to
+    // take the parameter as `&mut`, not to restructure the program.
+    let shared = r#"pub struct Sink { total: u64 }
+pub fn read(s: &Sink) -> u64
   eff() cost(time <= 16, work <= 16, mem <= 16)
 {
-  a[i] = 1u8;
-  a[i] as u64
+  s.total = 1u64;
+  s.total
 }
-
 pub fn main() -> i64 { 0 }
 "#;
-    let (code, out) = check("borrow_param_store", parameter);
+    let (code, out) = check("shared_borrow_store", shared);
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("E2007/THROUGH_BORROW"), "{out}");
+    assert!(out.contains("is a shared borrow"), "{out}");
+}
+
+/// §3.4 through a *borrow of an addressable type*: `&mut Arr`, `&mut Vec` and
+/// `&mut ByteBuf` all erase to a handle, so the VM and the native backend write
+/// through the same storage and the update reaches the owner. The programs are
+/// run in both executors — `--backend both` is what makes the claim testable
+/// rather than asserted.
+#[test]
+fn a_store_through_a_borrow_of_an_addressable_type_reaches_the_owner() {
+    let src = r#"pub fn put(a: &mut Arr[u8, 4]) -> u8
+  eff() cost(time <= 8, work <= 8, mem <= 8)
+{
+  a[0] = 9u8;
+  a[3] += 1u8;
+  a[0]
+}
+
+#[test]
+fn a_store_reaches_the_owner(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut xs = Arr::from_static("abcd");
+  put(&mut xs);
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(7u64);
+  let mut b: own ByteBuf[8] = ByteBuf::new();
+  b.clear();
+  let n = v.len();
+  let empty = b.is_empty();
+  let ok = xs[0] == 9u8 && xs[3] == 101u8 && xs[1] == 98u8 && n == 1u64 && empty;
+  v.free();
+  b.free();
+  println!("{} {} {}", xs[0], xs[3], n);
+  ok
+}
+"#;
+    let p = scratch("borrow_owner", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
 }
 
 /// §3.4: `p op= e` evaluates the place's own subexpressions **once**. The index

@@ -11492,25 +11492,54 @@ impl<'a> Lowerer<'a> {
             )
             .with_subcode("NOT_ASSIGNABLE"));
         }
-        // A store *through a borrow* is refused rather than miscompiled: the VM
-        // holds an aggregate by value, so `self.total = …` would write into the
-        // callee's copy while the native backend writes through the pointer, and
-        // the two executors would disagree. Writing into a `mut` value and
-        // returning it is the supported form (DEVIATIONS D-79).
-        if matches!(binding.ty.kind, TypeKind::Borrow { .. }) {
-            return Err(Diagnostic::new(
-                ErrorCode::MutBorrow,
-                place.root.span,
-                format!(
-                    "assignment through the borrow `{root}` is not implemented: the VM holds an \
-                     aggregate by value, so the write would not reach the owner (DEVIATIONS D-79). \
-                     Assign into a `let mut` value and return it instead"
-                ),
-            )
-            .with_subcode("THROUGH_BORROW"));
+        // A store through a borrow writes into the *owner's* storage, so it is
+        // legal exactly when both executors have such storage: `&mut Arr`,
+        // `&mut String`, `&mut Vec`, `&mut StringBuf`/`ByteBuf`, `&mut Bytes`
+        // and `&mut [T]` all erase to a handle (`LirTy::Ptr`), and the VM and the
+        // native backend then write through the same thing. A `&mut` of a
+        // *value* aggregate (a struct or an enum, carried as `Value::Agg` in the
+        // VM) still has no address on the VM side, so it stays refused rather
+        // than silently diverging (DEVIATIONS D-79).
+        let mutably_borrowed = match &binding.ty.kind {
+            TypeKind::Borrow {
+                mutable: true,
+                inner,
+                ..
+            } => Some((**inner).clone()),
+            TypeKind::Borrow { inner, .. } => {
+                return Err(Diagnostic::new(
+                    ErrorCode::MutBorrow,
+                    place.root.span,
+                    format!(
+                        "`{root}` is a shared borrow (`{}`), so it cannot be written; take the \
+                         parameter as `&mut` instead (§4.2)",
+                        inner.describe()
+                    ),
+                )
+                .with_subcode("THROUGH_BORROW"));
+            }
+            _ => None,
+        };
+        if let Some(pointee) = &mutably_borrowed {
+            if !is_addressable_at_runtime(pointee) {
+                return Err(Diagnostic::new(
+                    ErrorCode::MutBorrow,
+                    place.root.span,
+                    format!(
+                        "assignment through the borrow `{root}` needs an address for `{}`: the VM \
+                         carries a struct or an enum by value, so the write would stay in its copy \
+                         while native writes through the pointer (DEVIATIONS D-79). Assign into a \
+                         `let mut` value and return it instead",
+                        pointee.describe()
+                    ),
+                )
+                .with_subcode("THROUGH_BORROW"));
+            }
         }
-        // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)".
-        if !binding.mutable {
+        // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)". A `&mut`
+        // borrow *is* that permission — the owner had to be `mut` where the
+        // borrow was taken — so only a plain binding has to be declared `mut`.
+        if !binding.mutable && mutably_borrowed.is_none() {
             return Err(Diagnostic::new(
                 ErrorCode::MutBorrow,
                 place.root.span,
@@ -19092,6 +19121,33 @@ impl<'a> Lowerer<'a> {
                 Ok(Typed::unit(span))
             }
         }
+    }
+}
+
+/// Whether a value of `ty` is a handle at runtime in *both* executors.
+///
+/// These are the types that erase to `LirTy::Ptr`: the VM keeps them in the
+/// arena or in a byte/string payload and the native backend passes the same
+/// pointer, so a store through `&mut` reaches the owner in both. A struct or an
+/// enum is carried by value in the VM (`Value::Agg`), which is exactly why it is
+/// not here (DEVIATIONS D-79).
+fn is_addressable_at_runtime(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Slice(_) => true,
+        TypeKind::Own(inner) => is_addressable_at_runtime(inner),
+        TypeKind::Path { .. } => matches!(
+            head_name(ty).as_str(),
+            "Arr"
+                | "Bytes"
+                | "Str"
+                | "str"
+                | "String"
+                | "Vec"
+                | "DynVec"
+                | "StringBuf"
+                | "ByteBuf"
+        ),
+        _ => false,
     }
 }
 
