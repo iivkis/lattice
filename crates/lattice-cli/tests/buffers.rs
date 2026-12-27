@@ -285,3 +285,78 @@ fn view_store(cap: &Cap[stdio]) -> bool
     assert!(text.contains("vm == native"), "{text}");
     assert!(!text.contains("DIVERGED"), "{text}");
 }
+
+/// `DynVec[T, cap]` appends elements of a scalar stride: the header counts them
+/// and `is_empty` reads the same header.
+#[test]
+fn a_dynvec_appends_and_reports_its_length() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut d: own DynVec[u32, 4] = DynVec::new();
+  let a = d.try_push(11u32);
+  let b = d.try_push(22u32);
+  let c = d.try_push(33u32);
+  println!("{} {}", d.len(), d.is_empty());
+  d.free();
+  0
+}
+"#;
+    let p = scratch("dynvec", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "3 false\n0\n");
+}
+
+/// The elements sit after the padded header and are addressed by the element
+/// stride: `as_slice` reads them back through both executors.
+#[test]
+fn a_dynvec_slice_reads_the_elements() {
+    let src = r#"#[test]
+fn slice_read(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut d: own DynVec[u32, 4] = DynVec::new();
+  let a = d.try_push(11u32);
+  let b = d.try_push(22u32);
+  let c = d.try_push(33u32);
+  let ok = if d.len() >= 2u64 {
+    let s = d.as_slice();
+    println!("{} {} {}", s[0u64], s[1u64], s.len());
+    s[0u64] == 11u32 && s[1u64] == 22u32
+  } else {
+    false
+  };
+  d.free();
+  ok
+}
+"#;
+    let p = scratch("dynvec_slice", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// A `DynVec` of a struct is refused with the reason: lowering computes a stride
+/// for scalars, and a struct's layout is its own deviation.
+#[test]
+fn a_dynvec_of_a_struct_is_refused_with_its_reason() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut d: own DynVec[Cell, 4] = DynVec::new();
+  d.free();
+  0
+}
+"#;
+    let p = scratch("dynvec_struct", src);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("BUFFER_CAPACITY") && text.contains("D-01.4"), "{text}");
+}

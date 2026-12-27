@@ -7701,7 +7701,11 @@ impl<'a> Lowerer<'a> {
             ..
         } = &value.kind
         {
-            if matches!(method.name.as_str(), "as_bytes" | "as_mut_bytes") && call_args.is_empty() {
+            if matches!(
+                method.name.as_str(),
+                "as_bytes" | "as_mut_bytes" | "as_slice"
+            ) && call_args.is_empty()
+            {
                 let len = LinExpr::var(format!("#len({})", expr_text(recv)));
                 self.state_view_length(format!("#len({name})"), len);
                 return;
@@ -12530,7 +12534,7 @@ fn associated_constructor(
         .as_str();
     let name = path.segments.last()?.name.as_str();
     match (owner, name) {
-        ("StringBuf" | "ByteBuf", "new") => {
+        ("StringBuf" | "ByteBuf" | "DynVec", "new") => {
             let inner = expected
                 .as_ref()
                 .map(|t| t.strip_mode())
@@ -12818,7 +12822,7 @@ impl<'a> Lowerer<'a> {
         } else {
             return Ok(None);
         };
-        if !matches!(owner, "StringBuf" | "ByteBuf")
+        if !matches!(owner, "StringBuf" | "ByteBuf" | "DynVec")
             || path.segments.last().map(|id| id.name.as_str()) != Some("new")
         {
             return Ok(None);
@@ -12853,7 +12857,30 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("BUFFER_CAPACITY")
             })?;
-        let count = capacity.checked_add(8).ok_or_else(|| {
+        // A byte buffer holds bytes; a `DynVec` holds `cap` elements of a known
+        // stride, so its block is the padded header plus `cap * stride` bytes.
+        let stride = match dynvec_element(&ty) {
+            Some(element) => dynvec_stride(&element).ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    format!(
+                        "`DynVec[{}]` needs the element's byte stride, and lowering computes \
+                         one only for scalars — a struct element's layout is D-41 (DEVIATIONS \
+                         D-01.4)",
+                        element.describe()
+                    ),
+                )
+                .with_subcode("BUFFER_CAPACITY")
+            })?,
+            None => 1,
+        };
+        let data = buffer_data_offset(stride);
+        let payload = capacity.checked_mul(stride).ok_or_else(|| {
+            Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
+                .with_subcode("BUFFER_CAPACITY")
+        })?;
+        let count = data.checked_add(payload).ok_or_else(|| {
             Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
                 .with_subcode("BUFFER_CAPACITY")
         })?;
@@ -13171,7 +13198,7 @@ impl<'a> Lowerer<'a> {
         ops: &[u32],
         span: Span,
     ) -> Result<Option<Typed>, Diagnostic> {
-        if !matches!(head_name(receiver).as_str(), "StringBuf" | "ByteBuf") {
+        if !matches!(head_name(receiver).as_str(), "StringBuf" | "ByteBuf" | "DynVec") {
             return Ok(None);
         }
         let u64_ty = || path_type("u64", span);
@@ -13213,16 +13240,33 @@ impl<'a> Lowerer<'a> {
             // its element is not pinned to `u8`, so it is refused rather than
             // guessed.
             "try_push" => {
-                if head_name(receiver) != "ByteBuf" {
+                let element = dynvec_element(receiver);
+                if element.is_none() && head_name(receiver) != "ByteBuf" {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
                         span,
-                        "`try_push` is defined for `ByteBuf[cap]`: a text buffer takes \
-                         `try_from_str`, and its element is not a `u8` by definition \
-                         (DEVIATIONS D-01.4)",
+                        "`try_push` is defined for `ByteBuf[cap]` and `DynVec[T, cap]`: a text \
+                         buffer takes `try_from_str`, and its element is not a `u8` by \
+                         definition (DEVIATIONS D-01.4)",
                     )
                     .with_subcode("TYPE_MISMATCH"));
                 }
+                let stride = match &element {
+                    Some(element) => dynvec_stride(element).ok_or_else(|| {
+                        Diagnostic::new(
+                            ErrorCode::Erasure,
+                            span,
+                            format!(
+                                "`DynVec[{}]::try_push` needs the element's byte stride, and \
+                                 lowering computes one only for scalars (DEVIATIONS D-01.4)",
+                                element.describe()
+                            ),
+                        )
+                        .with_subcode("BUFFER_CAPACITY")
+                    })?,
+                    None => 1,
+                };
+                let shift = buffer_data_offset(stride) / stride.max(1);
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
@@ -13262,14 +13306,14 @@ impl<'a> Lowerer<'a> {
                 // the new length. Both are wrapping adds on purpose: the guard
                 // above is the bound that matters, and a live length never
                 // approaches `u64::MAX`.
-                let eight = self.const_operand(8, path_type("u64", span));
+                let shift = self.const_operand(i128::from(shift), path_type("u64", span));
                 let offset = self.emit(
                     Op::Arith {
                         kind: ArithKind::Add,
                         ty: PrimTy::U64,
                         mode: ArithMode::Wrap,
                     },
-                    vec![length, eight],
+                    vec![length, shift],
                     vec![],
                 );
                 let one = self.const_operand(1, path_type("u64", span));
@@ -13299,12 +13343,20 @@ impl<'a> Lowerer<'a> {
                         integer: true,
                     },
                 );
+                let element_key = element
+                    .as_ref()
+                    .map(type_key)
+                    .unwrap_or_else(|| "u8".to_string());
                 let ok_atom = len_atom.clone();
                 let ok_atom_inner = ok_atom.clone();
                 let err_atom = len_atom;
                 let unit_ty = Type::unit(span);
+                // The refused value keeps *its* type: a `DynVec[u32]` hands back a
+                // `u32`, so a `u8` slot here was not just a wrong annotation — the
+                // native backend stored an i32 through an i8 field (D-01.4).
+                let refused_ty = element.clone().unwrap_or_else(|| path_type("u8", span));
                 let err_ty = Type::new(
-                    TypeKind::Tuple(vec![path_type("u8", span), path_type("u64", span)]),
+                    TypeKind::Tuple(vec![refused_ty, path_type("u64", span)]),
                     span,
                 );
                 let result_ty = named_type(
@@ -13330,7 +13382,9 @@ impl<'a> Lowerer<'a> {
                             LinExpr::var(format!("#v{length}")).add(&LinExpr::constant(1)),
                         );
                         this.emit_void(
-                            Op::Write { ty: "u8".into() },
+                            Op::Write {
+                                ty: element_key.clone(),
+                            },
                             vec![base, offset, value],
                             vec![],
                         );
@@ -13402,6 +13456,66 @@ impl<'a> Lowerer<'a> {
                         mutable: name == "as_mut_bytes",
                         inner: Box::new(Type::new(
                             TypeKind::Slice(Box::new(path_type("u8", span))),
+                            span,
+                        )),
+                    },
+                    span,
+                );
+                Typed {
+                    op: Operand::Value(ops[0]),
+                    ty: slice_ty,
+                    label: Label::Public,
+                }
+            }
+            // §12.2 `as_slice(&self) -> &[T]`: the elements after the padded
+            // header, as long as the stored length. Same shape as `as_bytes` on
+            // a `ByteBuf`, with the element stride deciding the shift.
+            "as_slice" => {
+                let element = dynvec_element(receiver).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_slice` is defined for `DynVec[T, cap]`",
+                    )
+                    .with_subcode("TYPE_MISMATCH")
+                })?;
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_slice` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let stride = dynvec_stride(&element).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "`DynVec[{}]::as_slice` needs the element's byte stride, and \
+                             lowering computes one only for scalars (DEVIATIONS D-01.4)",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?;
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let zero = self.const_operand(0, u64_ty());
+                self.slice_bounds.insert(ops[0], (zero, length));
+                self.slice_shift
+                    .insert(ops[0], u64::from(buffer_data_offset(stride) / stride));
+                let slice_ty = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: false,
+                        inner: Box::new(Type::new(
+                            TypeKind::Slice(Box::new(element.clone())),
                             span,
                         )),
                     },
@@ -16483,7 +16597,7 @@ impl<'a> Lowerer<'a> {
                         ty: path_type("u64", span),
                         label,
                     })
-                } else if matches!(head.as_str(), "StringBuf" | "ByteBuf") {
+                } else if matches!(head.as_str(), "StringBuf" | "ByteBuf" | "DynVec") {
                     // L5: a dynamic buffer length is the stored `u64` header,
                     // not the allocator's capacity (or its allocation length).
                     let index = self.const_operand(0, path_type("u64", span));
@@ -19817,10 +19931,44 @@ fn is_addressable_at_runtime(ty: &Type) -> bool {
 /// `own` and borrowed forms. Unlike an array's element/capacity pair, a buffer
 /// has only the capacity type argument.
 fn buffer_capacity(ty: &Type) -> Option<lattice_ast::surface::Expr> {
-    if !matches!(head_name(ty).as_str(), "StringBuf" | "ByteBuf") {
+    match head_name(ty).as_str() {
+        "StringBuf" | "ByteBuf" => type_args(ty).first().and_then(type_arg_expr),
+        // `DynVec[T, cap]` carries the element first, the capacity second.
+        "DynVec" => type_args(ty).get(1).and_then(type_arg_expr),
+        _ => None,
+    }
+}
+
+/// Element type of `DynVec[T, cap]`, through `own` and `&`.
+fn dynvec_element(ty: &Type) -> Option<Type> {
+    if head_name(ty) != "DynVec" {
         return None;
     }
-    type_args(ty).first().and_then(type_arg_expr)
+    match type_args(ty).first()? {
+        TypeArg::Type(ty) => Some(ty.clone()),
+        _ => None,
+    }
+}
+
+/// Byte stride of a `DynVec` element, or `None` when the element needs a layout
+/// lowering does not compute (a struct with its padding, a nested aggregate).
+fn dynvec_stride(ty: &Type) -> Option<u32> {
+    match head_name(ty).as_str() {
+        "u8" | "i8" | "bool" => Some(1),
+        "u16" | "i16" => Some(2),
+        "u32" | "i32" | "f32" | "char" => Some(4),
+        "u64" | "i64" | "f64" | "usize" | "isize" => Some(8),
+        _ => None,
+    }
+}
+
+/// Where a fixed-capacity buffer's elements start, given the stride of one
+/// element: the eight-byte length header padded up to a whole number of
+/// elements, so `index = i + shift` addresses element `i` with the ordinary
+/// element scaling (DEVIATIONS D-01.4).
+fn buffer_data_offset(stride: u32) -> u32 {
+    let stride = stride.max(1);
+    stride * (8u32.div_ceil(stride))
 }
 
 /// `n` from `Arr[T, n]`, `&Arr[T, n]`, `Vec[T, n]` — a linear form.
