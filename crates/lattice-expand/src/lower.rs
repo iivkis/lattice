@@ -223,14 +223,12 @@ enum IndexPlace {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // `Closure` is entered once closure bodies are lowered in place
 enum Ctx {
     Fn,
     Fold,
     Loop,
     Stream,
     Chor,
-    Closure,
 }
 
 /// Whether a binding can be safely unfolded in a pure contract expression.
@@ -1243,6 +1241,47 @@ fn return_value_exprs(values: &[Expr], count: usize) -> Vec<Expr> {
     Vec::new()
 }
 
+/// The bounds of a slice view, when `e` is one. A view is spelled `x[a..b]`, and
+/// its borrow `&x[a..b]` is the same pointer, so both forms are the same place.
+fn slice_view_bounds(e: &Expr) -> Option<(LinExpr, LinExpr)> {
+    let view = match &e.kind {
+        ExprKind::Unary {
+            op: UnOp::Deref | UnOp::MutRef,
+            expr,
+        } => expr.as_ref(),
+        _ => e,
+    };
+    let ExprKind::Index {
+        index,
+        range_end: Some(Some(end)),
+        ..
+    } = &view.kind
+    else {
+        return None;
+    };
+    Some((lin_of(index)?, lin_of(end)?))
+}
+
+/// The exact length of a slice view, in elements.
+///
+/// `len(x[a..b]) == b - a` is an equality and not a lower bound, because a view
+/// only exists when `a <= b` — the compiler refuses a range that is known to be
+/// inverted (`slice start <= slice end`) and traps on one that is not known to be
+/// valid. A range already known to be inverted therefore carries no fact here.
+/// The caller is responsible for the other half of the soundness rule: the
+/// bounds' ghost names must still mean what they meant where the view was
+/// formed, which is why the fact is stated at the binding and at the call
+/// argument rather than read back later (DEVIATIONS D-82).
+fn slice_view_length(e: &Expr) -> Option<LinExpr> {
+    let (lo, hi) = slice_view_bounds(e)?;
+    if let (Some(a), Some(b)) = (lo.as_constant(), hi.as_constant()) {
+        if a > b {
+            return None;
+        }
+    }
+    hi.checked_sub(&lo)
+}
+
 pub fn lin_of(e: &Expr) -> Option<LinExpr> {
     match &e.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(LinExpr::constant(*value)),
@@ -1315,36 +1354,14 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
             call_args,
             ..
         } if name.name == "len" && call_args.is_empty() => {
-            // A slice cut out of a *statically known* range has a known length:
-            // `x[a..b]` with constant bounds is exactly `b - a` elements, and
-            // the slice is only formed when `a <= b` (the same rule that makes
-            // the range's own obligations discharge), so the equality is exact
-            // rather than merely a bound. A variable bound is left symbolic
-            // here: this rewrite has no context, and the bound's ghost name may
-            // have been rebound since the view was formed. Those cases are
-            // covered where the bounds are still current — at the binding and at
-            // the call argument (DEVIATIONS D-82).
-            let view = match &recv.kind {
-                ExprKind::Unary {
-                    op: UnOp::Deref,
-                    expr,
-                } => expr.as_ref(),
-                _ => recv.as_ref(),
-            };
-            if let ExprKind::Index {
-                index,
-                range_end: Some(Some(hi)),
-                ..
-            } = &view.kind
-            {
-                if let (Some(lo), Some(hi)) = (
-                    lin_of(index).and_then(|l| l.as_constant()),
-                    lin_of(hi).and_then(|l| l.as_constant()),
-                ) {
-                    if lo <= hi {
-                        return Some(LinExpr::constant(hi - lo));
-                    }
-                }
+            // A view with *constant* bounds has a known length in every
+            // context, so the atom is not needed at all: `#len(x[0..2])` is 2.
+            // A variable bound stays symbolic here — this rewrite has no state,
+            // and the bound's ghost name may have been rebound since the view
+            // was formed. Those cases are stated where the bounds are still
+            // current: at the binding and at the call argument (D-82).
+            if let Some(len) = slice_view_length(recv).filter(|len| len.coeffs.is_empty()) {
+                return Some(len);
             }
             Some(LinExpr::var(format!("#len({})", expr_text(recv))))
         }
@@ -1803,7 +1820,7 @@ fn normalize_contract_expr(
             // particular, `let mid = mid(lo, hi)` must not expand the callee
             // `mid` through the definition of the local `mid` and recurse
             // until the normalization fuel is exhausted.
-            let _ = callee;
+            let _callee = callee;
             for arg in args {
                 *arg = normalize_contract_expr(arg, defs, bound, fuel - 1, inline)?;
             }
@@ -2745,10 +2762,7 @@ pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
     }
     if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
         let (a, b) = (lin_of(lhs)?, lin_of(rhs)?);
-        let (op, positive) = (op.clone(), positive);
-        let (op, flip) = if positive { (op, false) } else { (op, true) };
-        let _ = flip;
-        return constraints_from_cmp(&op, &a, &b, positive);
+        return constraints_from_cmp(op, &a, &b, positive);
     }
     None
 }
@@ -3634,10 +3648,11 @@ struct FoldSpec {
     function_result: bool,
 }
 
-// `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
-// that later stages (`stream` state, `chor` locality, LIR emission) consume; they
-// are recorded now so that Core never has to be re-derived from Surface, which is
-// also why the ones nothing here reads yet are `allow(dead_code)` rather than gone.
+// `module` and `ctx` carry the lowering context that later stages (`stream`
+// state, `chor` locality, LIR emission) consume. A field nothing reads is not
+// kept "for later": it is either wired where it is needed or removed, because a
+// recorded-but-unread context is a claim the tree cannot check (D-52 owns the
+// async state slots when that stage arrives).
 /// The slice of the accumulated context one obligation gets.
 #[derive(Default)]
 struct Attachment {
@@ -4073,13 +4088,6 @@ pub struct Lowerer<'a> {
     scope_snapshots: Vec<ScopeSnapshot>,
     ranges: BTreeMap<String, VarRange>,
     ctx: Vec<Ctx>,
-    // The function's exit region and its parameters are lowering context that the
-    // later stages (stream state, `chor` locality, LIR emission) consume; this
-    // file records them and does not read them back yet.
-    #[allow(dead_code)]
-    exit: Option<RegionId>,
-    #[allow(dead_code)]
-    exit_params: Vec<ValueId>,
     loop_head: Option<RegionId>,
     loop_exit: Option<RegionId>,
     loop_state_args: Vec<ValueId>,
@@ -4099,8 +4107,6 @@ pub struct Lowerer<'a> {
     /// the result names with the expressions actually returned on that path.
     fn_ensures: Vec<Expr>,
     fn_return_names: Vec<Option<String>>,
-    #[allow(dead_code)] // recorded for later stages, like `exit` above
-    state_slots: u32,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
     /// Done paths collected while lowering a fold body, keyed by its exit.
@@ -4206,8 +4212,6 @@ impl<'a> Lowerer<'a> {
             scope_snapshots: Vec::new(),
             ranges: BTreeMap::new(),
             ctx: vec![Ctx::Fn],
-            exit: None,
-            exit_params: Vec::new(),
             loop_head: None,
             loop_exit: None,
             loop_state_args: Vec::new(),
@@ -4222,7 +4226,6 @@ impl<'a> Lowerer<'a> {
             ret_ty: Vec::new(),
             fn_ensures: Vec::new(),
             fn_return_names: Vec::new(),
-            state_slots: 0,
             fold_specs: Vec::new(),
             fold_done_paths: BTreeMap::new(),
             fold_results: BTreeMap::new(),
@@ -5785,6 +5788,25 @@ impl<'a> Lowerer<'a> {
         self.hyps.push(ab.clone());
         self.hyps.push(ba.clone());
         self.record_spine(&a, &b, &ab, &ba);
+    }
+
+    /// State what a view's length is, in one place.
+    ///
+    /// Both places that can know a slice view's length go through here — the
+    /// binding that names it and the call argument that passes it — so the fact
+    /// cannot be stated one way in one place and another way in the other. A
+    /// length is also a non-negative integer, which an indexing obligation needs
+    /// before it can compare it with an index (D-82).
+    fn state_view_length(&mut self, atom: String, len: LinExpr) {
+        self.add_ghost_eq(LinExpr::var(atom.clone()), len);
+        self.ranges.insert(
+            atom,
+            VarRange {
+                lo: Some(0),
+                hi: None,
+                integer: true,
+            },
+        );
     }
 
     /// Record the telescoped form of a definition `a = b`, when `a` is a plain
@@ -7456,32 +7478,14 @@ impl<'a> Lowerer<'a> {
         }
         map.entry("ret".to_string()).or_insert(result_expr);
 
-        // A view handed straight to a callee carries its own length: the atom the
+        // A view handed straight to a callee carries its own length: the atom a
         // precondition talks about is the text of this very argument, so the fact
         // is stated here — after the result is bound, where the proof context is
-        // rebuilt, and while the bounds still mean what they meant when the view
-        // was formed. The range obligation `lo <= hi` holds at this point (the
-        // view could not have been formed otherwise), so `hi - lo` is its exact
-        // length, not merely a bound (D-82).
+        // rebuilt, and while the bounds still mean what they meant where the view
+        // was formed (D-82).
         for arg in args {
-            let viewed = match &arg.kind {
-                ExprKind::Unary {
-                    op: UnOp::Deref | UnOp::MutRef,
-                    expr,
-                } => expr.as_ref(),
-                _ => arg,
-            };
-            if let ExprKind::Index {
-                index,
-                range_end: Some(Some(end)),
-                ..
-            } = &viewed.kind
-            {
-                if let (Some(lo), Some(hi)) = (lin_of(index), lin_of(&end)) {
-                    if let Some(len) = hi.checked_sub(&lo) {
-                        self.add_ghost_eq(LinExpr::var(format!("#len({})", expr_text(arg))), len);
-                    }
-                }
+            if let Some(len) = slice_view_length(arg) {
+                self.state_view_length(format!("#len({})", expr_text(arg)), len);
             }
         }
         for req in &sig.clauses.requires {
@@ -7675,44 +7679,10 @@ impl<'a> Lowerer<'a> {
                 return;
             }
         }
-        // A view carries the length of the range it was cut from, so a binding of
-        // `x[a..b]` knows its own length — whether it is written as the view or as
-        // `&x[a..b]`, which is the same pointer. The equality is sound because the
-        // range must satisfy `a <= b` for the view to be formed at all (a range
-        // already known to be inverted carries no fact: it traps first), which is
-        // also why an inverted literal is skipped here (DEVIATIONS D-82).
-        let viewed = match &value.kind {
-            ExprKind::Unary {
-                op: UnOp::Deref | UnOp::MutRef,
-                expr,
-            } => expr.as_ref(),
-            _ => value,
-        };
-        if let ExprKind::Index {
-            index,
-            range_end: Some(Some(end)),
-            ..
-        } = &viewed.kind
-        {
-            let bounds = (lin_of(index), lin_of(end));
-            let inverted = matches!(
-                (&bounds.0, &bounds.1),
-                (Some(lo), Some(hi))
-                    if lo.as_constant().zip(hi.as_constant()).is_some_and(|(a, b)| a > b)
-            );
-            if let (false, (Some(lo), Some(hi))) = (inverted, bounds) {
-                if let Some(len) = hi.checked_sub(&lo) {
-                    self.add_ghost_eq(LinExpr::var(format!("#len({name})")), len);
-                    self.ranges.insert(
-                        format!("#len({name})"),
-                        VarRange {
-                            lo: Some(0),
-                            hi: None,
-                            integer: true,
-                        },
-                    );
-                }
-            }
+        // A binding of a view names its length, so `let v = x[a..b]; v[i]` is
+        // proved the same way an indexing into the array is (D-82).
+        if let Some(len) = slice_view_length(value) {
+            self.state_view_length(format!("#len({name})"), len);
         }
         if let Some(lin) = lin_of(value) {
             self.add_ghost_eq(LinExpr::var(name.clone()), lin);
@@ -7781,7 +7751,8 @@ impl<'a> Lowerer<'a> {
         &self.regions[self.cur].term
     }
 
-    #[allow(dead_code)] // used by the terminator-context check when it descends
+    /// True once the current region has a terminator that leaves the function
+    /// (`return`, `stop`, `yield`): the value path can no longer fall through.
     fn diverges(&self) -> bool {
         matches!(
             self.current_term(),
@@ -8585,11 +8556,7 @@ impl<'a> Lowerer<'a> {
                         .with_subcode("TYPE_MISMATCH"),
                     );
                 }
-                if !matches!(v.ty.kind, TypeKind::Never)
-                    && !matches!(self.current_term(), Terminator::Ret(_, _))
-                    && !matches!(self.current_term(), Terminator::Stop(_))
-                    && !matches!(self.current_term(), Terminator::Yield(_))
-                {
+                if !matches!(v.ty.kind, TypeKind::Never) && !self.diverges() {
                     let args = self.value_list(&v);
                     let cur = self.regions[self.cur].id;
                     let writebacks = self.ret_writebacks();
@@ -10169,7 +10136,7 @@ impl<'a> Lowerer<'a> {
                         label: Label::Public,
                     });
                 }
-                let _ = args;
+                let _args = args;
                 Err(self.unknown_name(&path.text(), e.span))
             }
             ExprKind::Block(b) => self.lower_block(b),
@@ -11731,7 +11698,6 @@ impl<'a> Lowerer<'a> {
         // through it in both executors, and an aggregate the VM carries by value
         // travels back through the exit terminator, which the caller applies to
         // its own operand (DEVIATIONS D-79).
-        let _ = &mutably_borrowed;
         // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)". A `&mut`
         // borrow *is* that permission — the owner had to be `mut` where the
         // borrow was taken — so only a plain binding has to be declared `mut`.
@@ -13773,7 +13739,6 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         }
         let str_ref = || borrowed_type(path_type("str", span), span);
-        #[allow(unused_mut)]
         let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
             let value = self.emit(
                 Op::Call {
@@ -15261,7 +15226,6 @@ impl<'a> Lowerer<'a> {
         }
         let mut payload = Vec::new();
         let mut label = Label::Public;
-        let mut actual = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let formal = fields.get(i).map(|f| substitute(f, &subs));
             let t = self.lower_expr_expected(a, formal.as_ref())?;
@@ -15271,11 +15235,9 @@ impl<'a> Lowerer<'a> {
             if let Some(f) = fields.get(i) {
                 infer_types(f, &t.ty, &info.generics, &mut subs);
             }
-            actual.push(t.ty.clone());
             label = label.join(t.label);
             payload.push(self.materialise(&t));
         }
-        let _ = actual;
         let mut out = self.construct_variant(en, vn, payload, label, span);
         if let Operand::Value(result) = out.op.clone() {
             for (index, arg) in args.iter().enumerate() {

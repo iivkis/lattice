@@ -188,6 +188,31 @@ pub fn main(cap: &Cap[stdio]) -> i64
     );
 }
 
+
+/// A view's length is `hi - lo` **because** the range has to be valid, so an
+/// inverted range must not reach either executor — that refusal is what makes
+/// the equality sound instead of merely convenient (D-82).
+#[test]
+fn an_inverted_slice_range_is_rejected() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let xs: Arr[Cell, 2] = [Cell { n: 4u64 }, Cell { n: 5u64 }];
+  let v = &xs[2u64..1u64];
+  0
+}
+"#;
+    let (code, text) = check("inverted_slice", src);
+    assert_ne!(code, 0, "an inverted range must be refused: {text}");
+    assert!(
+        text.contains("E2002") && text.contains("slice start <= slice end"),
+        "{text}"
+    );
+}
+
 /// Both executors must print the same bytes, and the refusal rule for the same
 /// source must be the same too — one runtime is a bug report, not a proof.
 fn vm_and_native(name: &str, src: &str, expected: &str) {
