@@ -573,6 +573,60 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Whether this aggregate is materialised as an image in the arena rather
+    /// than carried as a value. Only a `repr(C)` aggregate has an L4 layout to
+    /// materialise at; an enum or a non-`repr(C)` aggregate is a value
+    /// (DEVIATIONS D-79).
+    fn has_image(&self, ty: &LirTy) -> bool {
+        let LirTy::Struct { name, size, .. } = ty else {
+            return false;
+        };
+        if *size == 0 {
+            return false;
+        }
+        self.program
+            .layouts
+            .structs
+            .get(name)
+            .map(|(repr, _)| *repr == lattice_lir::layout::Repr::C)
+            .unwrap_or(false)
+    }
+
+    /// Take an aggregate image apart into the value shape `Construct` would have
+    /// produced, reading declared fields in order. A nested aggregate comes back
+    /// as the handle the slot holds, not as a nested value: its own image is what
+    /// `Field` addresses.
+    fn image_values(&self, addr: u32, name: &str) -> Result<Vec<Value>, Trap> {
+        let layouts = &self.program.layouts;
+        let Some((_, fields)) = layouts.structs.get(name) else {
+            return Ok(Vec::new());
+        };
+        let mut sizes = Vec::with_capacity(fields.len());
+        for field in fields {
+            match layouts.layout(field) {
+                Some(l) => sizes.push(l),
+                None => return Ok(Vec::new()),
+            }
+        }
+        let mut out = Vec::with_capacity(fields.len());
+        for (index, field) in fields.iter().enumerate() {
+            let Some(offset) = lattice_lir::layout::Layout::field_offset(&sizes, index) else {
+                break;
+            };
+            let Some(ty) = lattice_lir::erase::stored_lir_ty(field, layouts) else {
+                continue;
+            };
+            if handle_slot(&ty) {
+                let bytes = self.arena.read(addr, offset as usize, 4)?;
+                out.push(get_handle(bytes)?);
+            } else if let Some(size) = ty.size().filter(|s| *s > 0) {
+                let bytes = self.arena.read(addr, offset as usize, size as usize)?;
+                out.push(read_scalar(bytes, &ty)?);
+            }
+        }
+        Ok(out)
+    }
+
     fn value(&self, env: &BTreeMap<LirValue, Value>, v: LirValue) -> Result<Value, Trap> {
         match env.get(&v) {
             Some(Value::Poison) | None => Err(Trap::UnboundValue(v)),
@@ -633,6 +687,10 @@ impl<'p> Machine<'p> {
                 let off = i.saturating_mul(size);
                 match p {
                     Value::Ptr(p) => {
+                        if handle_slot(ty) {
+                            let bytes = self.arena.read(p, off, 4)?;
+                            return Ok(Some(get_handle(bytes)?));
+                        }
                         let bytes = self.arena.read(p, off, size)?;
                         Some(read_scalar(bytes, ty)?)
                     }
@@ -670,7 +728,11 @@ impl<'p> Machine<'p> {
                 };
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
-                let bytes = write_scalar(&v, ty, size)?;
+                let bytes = if handle_slot(ty) {
+                    put_handle(&v)?
+                } else {
+                    write_scalar(&v, ty, size)?
+                };
                 self.arena.write(p, off, &bytes)?;
                 None
             }
@@ -684,12 +746,37 @@ impl<'p> Machine<'p> {
                     _ => Some(Value::Int(0)),
                 }
             }
-            LirInstr::Construct { nargs, args, .. } => {
+            LirInstr::Construct {
+                ty,
+                fields,
+                nargs,
+                args,
+                ..
+            } => {
                 let mut vals = Vec::with_capacity(*nargs as usize);
                 for a in args.iter().take(*nargs as usize) {
                     vals.push(self.value(env, *a)?);
                 }
-                Some(Value::Agg(vals))
+                // A `repr(C)` aggregate is materialised at its L4 layout in the
+                // arena, so it has an address — which is what `&mut` into a
+                // field needs (DEVIATIONS D-79). A nested aggregate occupies a
+                // four-byte handle on its own image. Anything without a layout
+                // (enums, non-`repr(C)` aggregates, engine tuples) stays a value.
+                if self.has_image(ty) && !vals.is_empty() {
+                    let size = ty.size().unwrap_or(0) as usize;
+                    let addr = self.arena.alloc(size)?;
+                    for (field, value) in fields.iter().zip(vals.iter()) {
+                        if handle_slot(&field.ty) {
+                            let bytes = put_handle(value)?;
+                            self.arena.write(addr, field.offset as usize, &bytes)?;
+                        } else if let Some(bytes) = write_scalar_opt(value, &field.ty)? {
+                            self.arena.write(addr, field.offset as usize, &bytes)?;
+                        }
+                    }
+                    Some(Value::Ptr(addr))
+                } else {
+                    Some(Value::Agg(vals))
+                }
             }
             LirInstr::Field {
                 base,
@@ -705,6 +792,10 @@ impl<'p> Machine<'p> {
                         .ok_or(Trap::Unsupported("field index out of range".into()))
                         .map(Some)?,
                     Value::Ptr(p) => {
+                        if handle_slot(ty) {
+                            let bytes = self.arena.read(p, *offset as usize, 4)?;
+                            return Ok(Some(get_handle(bytes)?));
+                        }
                         let size = ty.size().unwrap_or(1) as usize;
                         let bytes = self.arena.read(p, *offset as usize, size)?;
                         Some(read_scalar(bytes, ty)?)
@@ -736,6 +827,11 @@ impl<'p> Machine<'p> {
                         Some(Value::Agg(values))
                     }
                     Value::Ptr(p) => {
+                        if handle_slot(ty) {
+                            let bytes = put_handle(&v)?;
+                            self.arena.write(p, *offset as usize, &bytes)?;
+                            return Ok(Some(Value::Ptr(p)));
+                        }
                         let size = ty.size().unwrap_or(1) as usize;
                         let bytes = write_scalar(&v, ty, size)?;
                         self.arena.write(p, *offset as usize, &bytes)?;
@@ -757,7 +853,11 @@ impl<'p> Machine<'p> {
                 match base {
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
-                        let bytes = write_scalar(&v, ty, size)?;
+                        let bytes = if handle_slot(&ty) {
+                            put_handle(&v)?
+                        } else {
+                            write_scalar(&v, &ty, size)?
+                        };
                         self.arena.write(p, i.saturating_mul(size), &bytes)?;
                         Some(Value::Ptr(p))
                     }
@@ -876,6 +976,22 @@ impl<'p> Machine<'p> {
                     return Ok(Some(executed.value));
                 }
                 if target.starts_with("__lat_derive_") {
+                    // A derived operation reads an aggregate by its fields, so the
+                    // root image is taken apart here: the schema-driven
+                    // materialiser inside `derive` then sees the same value shape
+                    // it saw when aggregates were carried by value.
+                    let mut decoded = Vec::with_capacity(args.len());
+                    for (operand, ty) in args {
+                        let value = self.value(env, *operand)?;
+                        let value = match (&value, ty) {
+                            (Value::Ptr(p), LirTy::Struct { name, .. }) if self.has_image(ty) => {
+                                Value::Agg(self.image_values(*p, name)?)
+                            }
+                            _ => value,
+                        };
+                        decoded.push(value);
+                    }
+                    let vals = decoded;
                     let derived = crate::derive::execute(target, &vals, self)?;
                     if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
                         eprintln!("derived {target} returned {value:?}", value = derived.value);
@@ -1511,6 +1627,38 @@ fn scalar_array<const N: usize>(bytes: &[u8], ty: &LirTy) -> Result<[u8; N], Tra
         .get(..N)
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| Trap::Unsupported(format!("short memory read for {ty:?}")))
+}
+
+/// An aggregate nested in another aggregate occupies a four-byte handle to its
+/// own image, not inline bytes: the VM addresses every `repr(C)` aggregate,
+/// which is what `&mut` into a field needs (DEVIATIONS D-79).
+pub(crate) fn handle_slot(ty: &LirTy) -> bool {
+    matches!(
+        ty,
+        LirTy::Struct { .. } | LirTy::Arr { .. } | LirTy::Fn { .. } | LirTy::Ptr { .. }
+    )
+}
+
+fn put_handle(v: &Value) -> Result<Vec<u8>, Trap> {
+    match v {
+        Value::Ptr(p) => Ok(p.to_le_bytes().to_vec()),
+        other => Err(Trap::Unsupported(format!(
+            "an aggregate field holds an image address, not {other:?}"
+        ))),
+    }
+}
+
+fn get_handle(bytes: &[u8]) -> Result<Value, Trap> {
+    let four = scalar_array::<4>(bytes, &LirTy::u64())?;
+    Ok(Value::Ptr(u32::from_le_bytes(four)))
+}
+
+/// `write_scalar`, but a zero-sized field writes nothing instead of trapping.
+fn write_scalar_opt(v: &Value, ty: &LirTy) -> Result<Option<Vec<u8>>, Trap> {
+    match ty.size().unwrap_or(0) {
+        0 => Ok(None),
+        size => write_scalar(v, ty, size as usize).map(Some),
+    }
 }
 
 fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {

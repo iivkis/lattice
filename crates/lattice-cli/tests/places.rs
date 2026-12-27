@@ -377,6 +377,43 @@ fn a_projection_borrow(cap: &Cap[stdio]) -> bool
     assert!(text.contains("h.inner"), "{text}");
 }
 
+/// A `&mut` of a field of a *layout-bearing* aggregate reaches the owner in
+/// both executors: the VM materialises a `#[repr("C")]` aggregate as an image in
+/// its arena, so `h.inner` is an address there just as it is in native code
+/// (DEVIATIONS D-79, step 4).
+#[test]
+fn a_store_through_a_field_borrow_reaches_the_owner() {
+    let src = r#"#[repr("C")]
+pub struct Inner { n: u64 }
+#[repr("C")]
+pub struct Holder { inner: Inner, tag: u64 }
+
+pub fn bump(i: &mut Inner) -> u64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  i.n += 1u64;
+  i.n
+}
+
+#[test]
+fn nested_writes_are_visible(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut h = Holder { inner: Inner { n: 0u64 }, tag: 7u64 };
+  bump(&mut h.inner);
+  bump(&mut h.inner);
+  println!("{} {}", h.inner.n, h.tag);
+  h.inner.n == 2u64 && h.tag == 7u64
+}
+"#;
+    let p = scratch("field_borrow", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
 /// §3.4 through a *borrow of an addressable type*: `&mut Arr`, `&mut Vec` and
 /// `&mut ByteBuf` all erase to a handle, so the VM and the native backend write
 /// through the same storage and the update reaches the owner. The programs are

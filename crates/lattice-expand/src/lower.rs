@@ -8123,6 +8123,23 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Whether the VM has storage this type can be written through: a handle in
+    /// both executors (`Arr`, `String`, `Vec`, a buffer), or an aggregate image
+    /// in the arena, which the VM materialises for every `repr(C)` aggregate
+    /// (DEVIATIONS D-79). A scalar and an enum are values on both sides of a
+    /// call and have no address to borrow.
+    fn value_has_address(&self, ty: &Type) -> bool {
+        if is_addressable_at_runtime(ty) {
+            return true;
+        }
+        let name = head_name(ty);
+        self.table
+            .structs
+            .get(&name)
+            .map(|info| info.repr_c)
+            .unwrap_or(false)
+    }
+
     /// What the exit must carry back for `&mut` parameters the caller holds no
     /// address for. A `&mut Arr`, `&mut String`, `&mut Vec` or buffer is a
     /// pointer in both executors, so writing through it already reaches the
@@ -8143,7 +8160,7 @@ impl<'a> Lowerer<'a> {
             else {
                 continue;
             };
-            if is_addressable_at_runtime(inner) {
+            if self.value_has_address(inner) {
                 continue;
             }
             if let Some(bind) = self.lookup(&param.name) {
@@ -11104,17 +11121,18 @@ impl<'a> Lowerer<'a> {
                     ) || matches!(&expr.kind, ExprKind::Unary { op: UnOp::Deref, .. });
                     if !whole_value {
                         if let TypeKind::Borrow { inner, .. } = &ty.kind {
-                            if !is_addressable_at_runtime(inner) {
+                            if !self.value_has_address(inner) {
                                 return Err(Diagnostic::new(
                                     ErrorCode::MutBorrow,
                                     span,
                                     format!(
-                                        "`&mut` of a projection has no address for `{}`: the VM \
-                                         carries a struct or an enum by value, so a write through \
-                                         this borrow would stay in the callee's copy while native \
-                                         writes into `{}` itself (DEVIATIONS D-79). Take the \
-                                         borrow of a whole `mut` value, or write the field inside \
-                                         the callee and return the value",
+                                        "`&mut` of a projection has no address for `{}`: a write \
+                                         through this borrow would stay in the callee's copy \
+                                         while native writes into `{}` itself (DEVIATIONS D-79). \
+                                         An aggregate needs a layout to have an address — \
+                                         annotate it `#[repr(\"C\")]` — or take the borrow of a \
+                                         whole `mut` value, or write the field inside the callee \
+                                         and return the value",
                                         inner.describe(),
                                         expr_text(expr)
                                     ),
@@ -11590,10 +11608,10 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         };
-        // A `&mut` of any type is writable now: an addressable pointee writes
-        // through a pointer in both executors, and an aggregate (struct, enum,
-        // tuple) travels back through the exit terminator, which the VM applies
-        // to the caller's operand (DEVIATIONS D-79).
+        // A `&mut` of any type is writable now: a pointee with an address writes
+        // through it in both executors, and an aggregate the VM carries by value
+        // travels back through the exit terminator, which the caller applies to
+        // its own operand (DEVIATIONS D-79).
         let _ = &mutably_borrowed;
         // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)". A `&mut`
         // borrow *is* that permission — the owner had to be `mut` where the
