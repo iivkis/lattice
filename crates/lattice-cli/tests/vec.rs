@@ -1,11 +1,14 @@
 //! The owned `Vec[T]` of §12.2 (DEVIATIONS D-01.2).
 //!
 //! A `Vec` is a heap object at a stable address holding `{len, cap, data,
-//! elem_size}`; the element block is a separate allocation that growth replaces.
-//! That is what makes `push(&mut self, v: own T)` work without rebinding the
-//! owner, so a `&mut Vec[T]` parameter appends to the caller's vector. This slice
-//! holds `Copy` elements: element drop glue does not exist yet, and a leak is
-//! worse than a refusal.
+//! elem_size, kind}`; the element block is a separate allocation that growth
+//! replaces. That is what makes `push(&mut self, v: own T)` work without rebinding
+//! the owner, so a `&mut Vec[T]` parameter appends to the caller's vector.
+//!
+//! `kind` says what the elements own, which is what lets `clear`/`free` release
+//! them instead of leaking: `Copy` elements own nothing, `String` and `Vec`
+//! elements own an object (and a `Vec` recurses). An element of a nominal type is
+//! refused — its `Free` impl lives in the program, which the runtime cannot call.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -217,13 +220,16 @@ pub fn main() -> i64 {
     assert!(out.contains("E3003/LEAK"), "{out}");
 }
 
-/// A non-`Copy` element needs drop glue this slice does not have: it is refused
-/// with a diagnostic that names the gap, rather than leaking the elements.
+/// A nominal element's drop glue is its own `Free` impl, which lives in the
+/// program: the vector runtime cannot call it, so the element is refused with a
+/// diagnostic that names the gap rather than leaking the elements.
 #[test]
-fn a_non_copy_element_is_refused() {
+fn a_nominal_element_without_glue_is_refused() {
     let src = r#"
+pub struct Bag { name: String }
+
 pub fn main() -> i64 {
-  let mut v: own Vec[String] = Vec::new();
+  let mut v: own Vec[own Bag] = Vec::new();
   v.free();
   0
 }
@@ -231,6 +237,91 @@ pub fn main() -> i64 {
     let out = check("drop_glue", src);
     assert!(out.contains("E5005/VEC_ELEMENT"), "{out}");
     assert!(out.contains("D-01.2"), "{out}");
+}
+
+/// `String` is an owning element: the vector carries the element kind, so a
+/// `push` stores the handle (not the object's first field), `pop` moves it out,
+/// and `free` releases every element through the runtime.
+#[test]
+fn owning_string_elements_round_trip() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[own String] = Vec::new();
+  let mut a = String::new();
+  a.push_str("hello");
+  v.push(a);
+  let mut b = String::new();
+  b.push_str("world!");
+  v.push(b);
+  let n = v.len() as i64;
+  let popped = match v.pop() {
+    Some(s) => s,
+    None => String::new(),
+  };
+  let len = popped.len() as i64;
+  popped.free();
+  v.free();
+  n * 10 + len
+}
+"#;
+    let text = ir("owning", src);
+    assert!(text.contains("call void @lat_vec_kind(ptr"), "{text}");
+    assert!(text.contains("call void @lat_vec_free(ptr"), "{text}");
+    // A pointer element is spilled to a slot, so `push` copies the handle.
+    assert!(text.contains("store ptr %v"), "{text}");
+    assert_eq!(
+        run("owning", src),
+        "26",
+        "two elements, the last one six bytes"
+    );
+    // The native runtime releases the same elements: same answer, same order.
+    assert_eq!(native("owning", src), 26);
+}
+
+/// A `Vec` element recurses: the nested vector's own kind says what it owns, so
+/// `Vec[Vec[String]]` is released at both levels.
+#[test]
+fn owning_vector_elements_nest() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut outer: own Vec[own Vec[own String]] = Vec::new();
+  let mut inner: own Vec[own String] = Vec::new();
+  let mut s = String::new();
+  s.push_str("abc");
+  inner.push(s);
+  outer.push(inner);
+  let mut empty: own Vec[own String] = Vec::new();
+  outer.push(empty);
+  let n = outer.len() as i64;
+  outer.free();
+  n
+}
+"#;
+    assert_eq!(run("nested", src), "2", "two nested vectors");
+    assert_eq!(native("nested", src), 2);
+}
+
+/// `get` copies the element and a copy of a handle frees the resource twice, so
+/// an owning element is refused there and moved out with `pop`/`remove` instead.
+#[test]
+fn get_on_an_owning_element_is_refused() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[own String] = Vec::new();
+  let mut a = String::new();
+  a.push_str("x");
+  v.push(a);
+  let first = v.get(0);
+  v.free();
+  match first {
+    Some(x) => x.len() as i64,
+    None => 0,
+  }
+}
+"#;
+    let out = check("get_owning", src);
+    assert!(out.contains("E5005/VEC_ELEMENT"), "{out}");
+    assert!(out.contains("pop"), "{out}");
 }
 
 /// `Vec::new` with no element type to infer from is reported, not guessed.

@@ -819,9 +819,14 @@ fn emit_vector_runtime(
         "push" => match (arg(0), arg(1)) {
             (Some((vector, _)), Some((element, ty))) => {
                 let size = ty.size().unwrap_or(8).max(1);
+                // An aggregate's LIR value *is* its address, so it is already
+                // the source `lat_vec_push` copies from. A pointer is a value
+                // (the handle of a `String` or a nested `Vec`), so it is spilled
+                // to a slot and the slot's address is the source — reading the
+                // bytes at the handle would store the object's first field.
                 let pointer = match ty {
-                    LirTy::Struct { .. } | LirTy::Ptr { .. } => format!("ptr %v{element}"),
-                    LirTy::Int { .. } | LirTy::Bool | LirTy::Float { .. } => {
+                    LirTy::Struct { .. } => format!("ptr %v{element}"),
+                    LirTy::Ptr { .. } | LirTy::Int { .. } | LirTy::Bool | LirTy::Float { .. } => {
                         let Some(slot) = e.fresh_value() else {
                             e.fail("no fresh SSA id for a vector element spill");
                             return;
@@ -908,7 +913,7 @@ fn emit_vector_runtime(
                 };
                 let _ = writeln!(e.out, "  %v{pointer} = inttoptr i64 %v{base} to ptr");
                 match &element {
-                    LirTy::Struct { .. } | LirTy::Ptr { .. } => {
+                    LirTy::Struct { .. } => {
                         let _ = writeln!(
                             e.out,
                             "  %v{out} = getelementptr inbounds i8, ptr %v{pointer}, i64 %v{offset}"
@@ -962,7 +967,7 @@ fn emit_vector_runtime(
                     "  call void @{symbol}(ptr %v{vector}, i64 %v{index}, ptr %v{slot})"
                 );
                 match &element {
-                    LirTy::Struct { .. } | LirTy::Ptr { .. } => {
+                    LirTy::Struct { .. } => {
                         let _ = writeln!(
                             e.out,
                             "  %v{out} = getelementptr inbounds i8, ptr %v{slot}, i64 0"
@@ -981,6 +986,19 @@ fn emit_vector_runtime(
             }
             _ => {
                 e.fail("`Vec::remove` needs the vector and an index");
+                return;
+            }
+        },
+        // What the elements own, from the static element type (`0` `Copy`, `1`
+        // owned `String`, `2` owned `Vec`): written once, right after `new`.
+        "kind" => match (arg(0), arg(1)) {
+            (Some((vector, _)), Some((kind, _))) => (
+                e.need_intrinsic("lat_vec_kind", "void", &["ptr", "i64"]),
+                "void",
+                vec![format!("ptr %v{vector}"), format!("i64 %v{kind}")],
+            ),
+            _ => {
+                e.fail("`Vec::kind` needs the vector and the element kind");
                 return;
             }
         },

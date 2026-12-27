@@ -18,9 +18,18 @@
 //! `Value::Agg`, and a byte buffer would have to invent an encoding per element
 //! type. The native runtime stores the same elements as `elem_size` bytes, so the
 //! two executors agree on the length, the order and what a later `get` returns.
-//! This slice holds `Copy` elements only — the front end refuses the rest until
-//! element drop glue exists — so `clear` and `free` release the block and never
-//! an element.
+//!
+//! Offset 32 records what the elements own (DEVIATIONS D-01.2):
+//!
+//! ```text
+//! 0 : the elements own nothing — a `Copy` element, so `clear`/`free` release the
+//!     block and never an element
+//! 1 : every element is an owned `String` — an object `{len, cap, data}`
+//! 2 : every element is an owned `Vec` — so releasing it recurses
+//! ```
+//!
+//! The kind is a property of the static element type, so the front end writes it
+//! once at `Vec::new`; the runtime never guesses it from the bytes.
 
 use crate::derive::{DerivedHost, DerivedResult};
 use crate::machine::Trap;
@@ -32,8 +41,15 @@ const LEN_OFFSET: usize = 0;
 const CAP_OFFSET: usize = 8;
 const DATA_OFFSET: usize = 16;
 const ELEM_SIZE_OFFSET: usize = 24;
+const KIND_OFFSET: usize = 32;
 /// Elements the first push reserves.
 const MIN_CAPACITY: u64 = 8;
+/// The element owns nothing: a `Copy` element.
+pub const KIND_COPY: u64 = 0;
+/// Every element is an owned `String`.
+pub const KIND_STRING: u64 = 1;
+/// Every element is an owned `Vec`, whose own kind decides what it owns.
+pub const KIND_VEC: u64 = 2;
 
 /// Whether `target` is one of the vector runtime's builtins.
 pub fn is_builtin(target: &str) -> bool {
@@ -70,6 +86,60 @@ fn object_of(value: &Value, operation: &str) -> Result<u32, Trap> {
     }
 }
 
+/// Release an object of the `{len, cap, data}` shape that owns only its payload
+/// block: an owned `String`, or a `Vec` whose elements are `Copy`.
+fn free_payload_object(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
+    let data = read_u64(host, object, DATA_OFFSET)? as u32;
+    if data != 0 {
+        host.arena_mut().free(data)?;
+        write_u64(host, object, DATA_OFFSET, 0)?;
+    }
+    host.arena_mut().free(object)
+}
+
+/// Release one element of a vector whose element kind is `kind`.
+///
+/// A `Value::Str`/`Value::Bytes` element is copy-valued bytes the walker carries
+/// in the value, so it owns no allocation and leaking cannot happen here.
+fn drop_element(host: &mut dyn DerivedHost, value: &Value, kind: u64) -> Result<(), Trap> {
+    match value {
+        Value::Ptr(object) => match kind {
+            KIND_VEC => free_vector(host, *object),
+            KIND_STRING => free_payload_object(host, *object),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    }
+}
+
+/// Release every live element of `object` and leave the block in place.
+fn drop_elements(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
+    let kind = read_u64(host, object, KIND_OFFSET)?;
+    if kind == KIND_COPY {
+        return Ok(());
+    }
+    let elements = host.vector_elements(object).clone();
+    for element in &elements {
+        drop_element(host, element, kind)?;
+    }
+    host.vector_elements(object).clear();
+    write_u64(host, object, LEN_OFFSET, 0)
+}
+
+/// Release a vector object: what its elements own, then the element block, then
+/// the object itself. The order matters — the block is what the elements live
+/// in, so reading an element after freeing the block would read freed memory.
+fn free_vector(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
+    drop_elements(host, object)?;
+    let data = read_u64(host, object, DATA_OFFSET)? as u32;
+    if data != 0 {
+        host.arena_mut().free(data)?;
+        write_u64(host, object, DATA_OFFSET, 0)?;
+    }
+    host.drop_vector(object);
+    host.arena_mut().free(object)
+}
+
 /// Execute one `__lat_vec_*` builtin.
 pub fn execute(
     target: &str,
@@ -83,7 +153,13 @@ pub fn execute(
         "new" => {
             require(args, 0, operation)?;
             let object = host.arena_mut().alloc(VECTOR_OBJECT_BYTES)?;
-            for offset in [LEN_OFFSET, CAP_OFFSET, DATA_OFFSET, ELEM_SIZE_OFFSET] {
+            for offset in [
+                LEN_OFFSET,
+                CAP_OFFSET,
+                DATA_OFFSET,
+                ELEM_SIZE_OFFSET,
+                KIND_OFFSET,
+            ] {
                 write_u64(host, object, offset, 0)?;
             }
             host.vector_elements(object);
@@ -283,6 +359,17 @@ pub fn execute(
                 ))),
             }
         }
+        // What the elements own, written once by the front end from the static
+        // element type: `0` `Copy`, `1` owned `String`, `2` owned `Vec`.
+        "kind" => {
+            require(args, 2, operation)?;
+            let object = object_of(&args[0], operation)?;
+            let kind = args[1]
+                .as_int()
+                .ok_or_else(|| Trap::Runtime("`kind` needs an integer kind".into()))?;
+            write_u64(host, object, KIND_OFFSET, kind as u64)?;
+            Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
+        }
         "len" => {
             require(args, 1, operation)?;
             let len = match &args[0] {
@@ -306,6 +393,7 @@ pub fn execute(
                 ));
             }
             let object = object_of(&args[0], operation)?;
+            drop_elements(host, object)?;
             write_u64(host, object, LEN_OFFSET, 0)?;
             host.vector_elements(object).clear();
             Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
@@ -317,13 +405,7 @@ pub fn execute(
                 return Ok(DerivedResult::plain(Value::Unit));
             }
             let object = object_of(&args[0], operation)?;
-            let data = read_u64(host, object, DATA_OFFSET)? as u32;
-            if data != 0 {
-                host.arena_mut().free(data)?;
-                write_u64(host, object, DATA_OFFSET, 0)?;
-            }
-            host.drop_vector(object);
-            host.arena_mut().free(object)?;
+            free_vector(host, object)?;
             Ok(DerivedResult::plain(Value::Unit))
         }
         other => Err(Trap::Runtime(format!(
@@ -606,6 +688,98 @@ mod tests {
             .unwrap()
             .value;
         assert_eq!(last, Value::Int(5));
+    }
+
+    /// An owned object of the `{len, cap, data, …}` shape: what `__lat_str_new`
+    /// builds, and what an owning element points at.
+    fn owning_object(h: &mut Host, len: u64) -> u32 {
+        let object = h.arena.alloc(64).unwrap();
+        let payload = h.arena.alloc(len.max(1) as usize).unwrap();
+        write_u64(h, object, LEN_OFFSET, len).unwrap();
+        write_u64(h, object, DATA_OFFSET, u64::from(payload)).unwrap();
+        object
+    }
+
+    fn kind(h: &mut Host, object: u32, kind: u64) {
+        execute(
+            "__lat_vec_kind",
+            &[Value::Ptr(object), Value::Int(i128::from(kind))],
+            h,
+        )
+        .unwrap();
+    }
+
+    /// An owning element is released with the vector: object and payload alike,
+    /// which a `Copy`-only runtime would have leaked. `live_blocks` is the arena's
+    /// own count, so the assertion is about what actually happened, not about
+    /// which operation was called.
+    #[test]
+    fn owning_elements_are_released() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        kind(&mut h, object, KIND_STRING);
+        for len in [3u64, 5] {
+            let element = owning_object(&mut h, len);
+            execute(
+                "__lat_vec_push",
+                &[Value::Ptr(object), Value::Ptr(element)],
+                &mut h,
+            )
+            .unwrap();
+        }
+        // object + block + two elements + two payloads.
+        assert_eq!(h.arena.live_blocks(), 6);
+        execute("__lat_vec_free", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(h.arena.live_blocks(), 0, "nothing survived the free");
+    }
+
+    /// A `Vec` element is released by recursion: the nested vector's own kind says
+    /// what it owns, so a `Vec[Vec[String]]` frees both levels.
+    #[test]
+    fn nested_owning_elements_recurse() {
+        let mut h = host();
+        let outer = new_vector(&mut h);
+        kind(&mut h, outer, KIND_VEC);
+        let inner = new_vector(&mut h);
+        kind(&mut h, inner, KIND_STRING);
+        let element = owning_object(&mut h, 4);
+        execute(
+            "__lat_vec_push",
+            &[Value::Ptr(inner), Value::Ptr(element)],
+            &mut h,
+        )
+        .unwrap();
+        execute(
+            "__lat_vec_push",
+            &[Value::Ptr(outer), Value::Ptr(inner)],
+            &mut h,
+        )
+        .unwrap();
+        execute("__lat_vec_free", &[Value::Ptr(outer)], &mut h).unwrap();
+        assert_eq!(h.arena.live_blocks(), 0, "both levels released");
+    }
+
+    /// `clear` releases the elements and keeps the block, so a refill does not
+    /// have to allocate one — the same contract the `Copy` form has.
+    #[test]
+    fn clear_releases_owning_elements_and_keeps_the_block() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        kind(&mut h, object, KIND_STRING);
+        let element = owning_object(&mut h, 2);
+        execute(
+            "__lat_vec_push",
+            &[Value::Ptr(object), Value::Ptr(element)],
+            &mut h,
+        )
+        .unwrap();
+        let data = read_u64(&h, object, DATA_OFFSET).unwrap();
+        execute("__lat_vec_clear", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(len(&mut h, object), 0);
+        assert_eq!(read_u64(&h, object, DATA_OFFSET).unwrap(), data);
+        // The vector object and its block remain; the element and its payload are
+        // gone.
+        assert_eq!(h.arena.live_blocks(), 2);
     }
 
     /// `free` releases the element block and the object; a second free traps.
