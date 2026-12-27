@@ -5,8 +5,9 @@
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    Attr, AttrArg, Clauses, ExprKind, GenericParam, Generics, Ident, ImplItem, Item, ItemKind,
-    Param, ParamKind, Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UseDecl,
+    Attr, AttrArg, BinOp, Clauses, Expr, ExprKind, GenericParam, Generics, Ident, ImplItem, Item,
+    ItemKind, Lit, Param, ParamKind, Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UnOp,
+    UseDecl,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,6 +202,15 @@ pub struct TypeTable {
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSignature>>,
     pub uses: BTreeMap<Vec<String>, Vec<UseDecl>>,
     pub constants: BTreeMap<String, Type>,
+    /// Initialisers of the module-level `const` items, by qualified name.
+    ///
+    /// A contract that names a constant must see its *value*, not a symbol that
+    /// happens to have the same name in the goal and in the body: otherwise
+    /// `requires x <= M` with `const M: u8 = 255u8` proves nothing about 255.
+    /// The expression is kept (not the value) so a constant may be defined in
+    /// terms of another one and still be evaluated at use, without depending on
+    /// declaration order.
+    pub const_exprs: BTreeMap<String, Expr>,
     pub generics: BTreeSet<String>,
     /// Method names declared with `&self`/`&mut self` (a borrow of the
     /// receiver), and those declared with `self` (a move of it). A call of a
@@ -831,8 +841,9 @@ impl TypeTable {
                         .extend(e.generics.params.iter().map(|g| g.name()));
                 }
                 ItemKind::Const(c) => {
-                    self.constants
-                        .insert(qualified(module, &c.name.name), c.ty.clone());
+                    let name = qualified(module, &c.name.name);
+                    self.constants.insert(name.clone(), c.ty.clone());
+                    self.const_exprs.insert(name, c.value.clone());
                 }
                 ItemKind::Mod(m) => {
                     if let Some(inner) = &m.items {
@@ -971,6 +982,61 @@ impl TypeTable {
 
     pub fn trait_method(&self, trait_name: &str, name: &str) -> Option<&FnSignature> {
         self.trait_methods.get(trait_name).and_then(|m| m.get(name))
+    }
+
+    /// The integer value of a module-level `const`, if it has one.
+    ///
+    /// Evaluation is by use, with a depth limit instead of a visited set: a
+    /// constant defined in terms of another is resolved in place, and a cycle
+    /// simply stops resolving (`None`), which is the same answer as "not an
+    /// integer constant" and keeps the contract opaque rather than wrong.
+    pub fn const_value(&self, module: &[String], path: &Path) -> Option<i128> {
+        let expr = self
+            .const_exprs
+            .get(&qualified(module, &path.text()))
+            .or_else(|| self.const_exprs.get(&path.text()))?;
+        self.eval_const(expr, module, 32)
+    }
+
+    fn eval_const(&self, expr: &Expr, module: &[String], depth: usize) -> Option<i128> {
+        if depth == 0 {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => self.eval_const(expr, module, depth - 1)?.checked_neg(),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let a = self.eval_const(lhs, module, depth - 1)?;
+                let b = self.eval_const(rhs, module, depth - 1)?;
+                match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div => a.checked_div(b),
+                    BinOp::Rem => a.checked_rem(b),
+                    _ => None,
+                }
+            }
+            ExprKind::Cast { expr, .. } => self.eval_const(expr, module, depth - 1),
+            ExprKind::Path { path, args } => {
+                if let Some((_, value)) = crate::lower::primitive_bound(path, args) {
+                    return Some(value);
+                }
+                if !args.is_empty() || path.segments.len() != 1 {
+                    return None;
+                }
+                let expr = self
+                    .const_exprs
+                    .get(&qualified(module, &path.text()))
+                    .or_else(|| self.const_exprs.get(&path.text()))?
+                    .clone();
+                self.eval_const(&expr, module, depth - 1)
+            }
+            _ => None,
+        }
     }
 
     pub fn constant(&self, module: &[String], path: &Path) -> Option<&Type> {

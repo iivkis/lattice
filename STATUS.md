@@ -30,7 +30,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **961 passed, 0 failed, 62 harness**; exit 0 |
+| `cargo test --workspace --offline --all-targets` | **965 passed, 0 failed, 63 harness**; exit 0 |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
@@ -398,8 +398,12 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
 `u64::MAX`, а `n <= 2147483647` при `n: u64` (§14.10) — предел предметной
 области, и его не трогают; `n > 0` не превращается в `n > u64::MIN`. В
 определении константы литерал уместен. Правило строже спеки v3.0.6 — записано в
-D-74 вместе с остатком: **пользовательская** константа в контракте пока
-непрозрачна (`CE: M=-1`), значение несёт только примитивная граница.
+D-74. Константа теперь несёт **значение**: `pub const M: u8 = 255u8;` в
+`ensures ret <= M` доказуемо через 255 (было `CE: M=-1`), в том числе для
+констант, определённых выражением, и в `derived`-теле (`ensures ret == M` даёт
+тот же Core, что `ensures ret == 42u64`). Параметр затеняет константу с тем же
+именем; обычная программа не переписывается — замена происходит, только если
+константа названа в клаузе.
 Тексты, где раньше стояли литералы (`pipeline.rs`, `cli.rs`, `cli_inventory.rs`,
 `ghost_soundness.rs`, `corpus/min/derived_body.lat`, `scripts/derived_body.lat`),
 переписаны на константы — правило нашло их само.

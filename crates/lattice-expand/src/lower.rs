@@ -25,8 +25,8 @@ use lattice_ast::core::{
 };
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    BinOp, Block, Expr, ExprKind, FieldInit, FnDecl, GenericParam, Ident, Lit, Mode, ParamKind,
-    Path, Pattern, Stmt, Type, TypeArg, TypeKind, UnOp,
+    BinOp, Block, Clauses, CostBound, Expr, ExprKind, FieldInit, FnDecl, GenericParam, Ident, Lit,
+    Mode, ParamKind, Path, Pattern, Stmt, Type, TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
 use lattice_core::cert_check::{AxiomApp, Farkas, LiaTree, ProofCert};
@@ -389,7 +389,7 @@ fn int_bits(ty: &Type) -> Option<u32> {
 /// which type it belongs to and drifts silently when the type changes; the
 /// checker rejects such a literal in a contract (`E4001/MAGIC_BOUND`), so the
 /// constant has to exist for the rejection to have a target.
-fn primitive_bound(path: &Path, args: &[TypeArg]) -> Option<(String, i128)> {
+pub(crate) fn primitive_bound(path: &Path, args: &[TypeArg]) -> Option<(String, i128)> {
     if !args.is_empty() || path.segments.len() != 2 {
         return None;
     }
@@ -398,6 +398,99 @@ fn primitive_bound(path: &Path, args: &[TypeArg]) -> Option<(String, i128)> {
     match path.segments[1].name.as_str() {
         "MAX" => Some((ty, hi)),
         "MIN" => Some((ty, lo)),
+        _ => None,
+    }
+}
+
+/// Replace a contract's references to integer `const` items with their values.
+///
+/// A constant must reach the solver as a number, or `requires x <= M` with
+/// `const M: u8 = 255u8` says nothing about 255. Names bound by the function
+/// itself (parameters) shadow a constant of the same name, so they are left
+/// alone. Returns `None` when nothing changed — an ordinary program pays nothing.
+fn const_substituted(
+    term: &Expr,
+    table: &crate::types::TypeTable,
+    module: &[String],
+    bound: &BTreeSet<String>,
+) -> Option<Expr> {
+    let rewrite = |e: &Expr| const_substituted(e, table, module, bound);
+    let rebuilt = |kind: ExprKind| Some(Expr::new(kind, term.span));
+    match &term.kind {
+        ExprKind::Path { path, args } => {
+            if !args.is_empty() || path.segments.len() != 1 {
+                return None;
+            }
+            let name = &path.segments[0].name;
+            if bound.contains(name) {
+                return None;
+            }
+            let value = table.const_value(module, path)?;
+            rebuilt(ExprKind::Lit(Lit::Int {
+                value,
+                suffix: None,
+            }))
+        }
+        ExprKind::Unary { op, expr } => rebuilt(ExprKind::Unary {
+            op: op.clone(),
+            expr: Box::new(rewrite(expr)?),
+        }),
+        ExprKind::Cast { expr, ty } => rebuilt(ExprKind::Cast {
+            expr: Box::new(rewrite(expr)?),
+            ty: ty.clone(),
+        }),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (a, b) = (rewrite(lhs), rewrite(rhs));
+            if a.is_none() && b.is_none() {
+                return None;
+            }
+            rebuilt(ExprKind::Binary {
+                op: op.clone(),
+                lhs: Box::new(a.unwrap_or_else(|| (**lhs).clone())),
+                rhs: Box::new(b.unwrap_or_else(|| (**rhs).clone())),
+            })
+        }
+        ExprKind::Call { callee, args } => {
+            let head = rewrite(callee);
+            let replaced: Vec<Option<Expr>> = args.iter().map(&rewrite).collect();
+            if head.is_none() && replaced.iter().all(Option::is_none) {
+                return None;
+            }
+            rebuilt(ExprKind::Call {
+                callee: Box::new(head.unwrap_or_else(|| (**callee).clone())),
+                args: args
+                    .iter()
+                    .zip(replaced)
+                    .map(|(old, new)| new.unwrap_or_else(|| old.clone()))
+                    .collect(),
+            })
+        }
+        ExprKind::Quantified {
+            forall,
+            params,
+            body,
+        } => rebuilt(ExprKind::Quantified {
+            forall: *forall,
+            params: params.clone(),
+            body: Box::new(rewrite(body)?),
+        }),
+        ExprKind::Implies { lhs, rhs, iff } => {
+            let (a, b) = (rewrite(lhs), rewrite(rhs));
+            if a.is_none() && b.is_none() {
+                return None;
+            }
+            rebuilt(ExprKind::Implies {
+                lhs: Box::new(a.unwrap_or_else(|| (**lhs).clone())),
+                rhs: Box::new(b.unwrap_or_else(|| (**rhs).clone())),
+                iff: *iff,
+            })
+        }
+        ExprKind::Block(block) => {
+            let tail = rewrite(block.tail.as_deref()?)?;
+            let mut block = block.clone();
+            block.tail = Some(Box::new(tail));
+            rebuilt(ExprKind::Block(block))
+        }
         _ => None,
     }
 }
@@ -6473,6 +6566,18 @@ impl<'a> Lowerer<'a> {
         if ensures.is_empty() {
             return;
         }
+        // The clause names `ret`, and the value substituted for it is the
+        // returned expression as written. If that expression is an integer
+        // constant, its *value* has to stand there, or the obligation talks about
+        // a symbol nothing constrains (D-74).
+        let substituted: Vec<Expr> = values
+            .iter()
+            .map(|value| {
+                const_substituted(value, self.table, &self.module, &self.entry_names)
+                    .unwrap_or_else(|| value.clone())
+            })
+            .collect();
+        let values = substituted.as_slice();
         // A proof state is only comparable within the same return-path
         // context.  In particular, do not reuse a proof from an earlier exit
         // whose hypotheses or returned values were different.
@@ -7632,8 +7737,72 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The function's clauses with integer constants replaced by their values.
+    ///
+    /// `None` when no clause mentions one: the substitution is for constants, and
+    /// an ordinary contract is not rewritten at all.
+    fn const_clauses(&self, decl: &FnDecl) -> Option<Clauses> {
+        let bound: BTreeSet<String> = decl
+            .params
+            .iter()
+            .filter_map(|param| match &param.kind {
+                ParamKind::Named { name, .. } => Some(name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let table = self.table;
+        let module = self.module.as_slice();
+        let mut changed = false;
+        let mut rewrite = |term: &Expr| {
+            let new = const_substituted(term, table, module, &bound);
+            changed |= new.is_some();
+            new.unwrap_or_else(|| term.clone())
+        };
+        let requires: Vec<Expr> = decl.clauses.requires.iter().map(&mut rewrite).collect();
+        let ensures: Vec<Expr> = decl.clauses.ensures.iter().map(&mut rewrite).collect();
+        let cost: Vec<CostBound> = decl
+            .clauses
+            .cost
+            .iter()
+            .map(|bound| {
+                let expr = rewrite(&bound.expr);
+                CostBound {
+                    expr,
+                    ..bound.clone()
+                }
+            })
+            .collect();
+        let meas = decl.clauses.meas.as_ref().map(|(expr, why)| {
+            let expr = rewrite(expr);
+            (Box::new(expr), why.clone())
+        });
+        if !changed {
+            return None;
+        }
+        Some(Clauses {
+            requires,
+            ensures,
+            cost,
+            meas,
+            ..decl.clauses.clone()
+        })
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
         self.reject_magic_bounds(decl);
+        // A constant named in a clause reaches the solver as its value; this is
+        // the only rewrite, and everything after it sees an ordinary contract.
+        let substituted;
+        let decl = match self.const_clauses(decl) {
+            Some(clauses) => {
+                substituted = FnDecl {
+                    clauses,
+                    ..decl.clone()
+                };
+                &substituted
+            }
+            None => decl,
+        };
         // A derived function has no body in the source; the body is the term its
         // contract defines the result by. Everything below — typing, effects,
         // cost, both executors, the obligations — sees an ordinary function.
@@ -9431,6 +9600,14 @@ impl<'a> Lowerer<'a> {
                     return self.lower_variant_call(&en, &vn, &[], args, e.span);
                 }
                 if let Some(ty) = self.table.constant(&self.module, path) {
+                    // An integer constant is its value, everywhere: a symbol here
+                    // would leave `ret` opaque to the solver, so `requires x <= M`
+                    // would say nothing about the number `M` stands for (D-74).
+                    if path.segments.len() == 1 {
+                        if let Some(value) = self.table.const_value(&self.module, path) {
+                            return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
+                        }
+                    }
                     return Ok(Typed {
                         op: Operand::Lit(LitVal::Sym(path.text())),
                         ty: ty.clone(),
