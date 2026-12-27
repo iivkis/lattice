@@ -11088,6 +11088,42 @@ impl<'a> Lowerer<'a> {
                         span,
                     ),
                 };
+                // A `&mut` of a *projection* (`&mut h.inner`, `&mut xs[i]`)
+                // is only sound when the value sits at a stable address in both
+                // executors. An addressable value (`Arr`, `String`, `Vec`, a
+                // buffer) already is one, so passing the projection by value is
+                // passing the handle. Anything else is a copy in the callee
+                // while native writes through a pointer into the caller's
+                // storage: refuse it instead of letting the executors disagree
+                // (DEVIATIONS D-79).
+                if *op == UnOp::MutRef {
+                    let whole_value = matches!(
+                        &expr.kind,
+                        ExprKind::Path { path, args }
+                            if args.is_empty() && path.segments.len() == 1
+                    ) || matches!(&expr.kind, ExprKind::Unary { op: UnOp::Deref, .. });
+                    if !whole_value {
+                        if let TypeKind::Borrow { inner, .. } = &ty.kind {
+                            if !is_addressable_at_runtime(inner) {
+                                return Err(Diagnostic::new(
+                                    ErrorCode::MutBorrow,
+                                    span,
+                                    format!(
+                                        "`&mut` of a projection has no address for `{}`: the VM \
+                                         carries a struct or an enum by value, so a write through \
+                                         this borrow would stay in the callee's copy while native \
+                                         writes into `{}` itself (DEVIATIONS D-79). Take the \
+                                         borrow of a whole `mut` value, or write the field inside \
+                                         the callee and return the value",
+                                        inner.describe(),
+                                        expr_text(expr)
+                                    ),
+                                )
+                                .with_subcode("THROUGH_BORROW"));
+                            }
+                        }
+                    }
+                }
                 Ok(Typed {
                     op: t.op,
                     ty,

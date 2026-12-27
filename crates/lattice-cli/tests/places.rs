@@ -342,6 +342,41 @@ pub fn main() -> i64 { 0 }
     assert!(out.contains("is a shared borrow"), "{out}");
 }
 
+/// A `&mut` of a *projection* (`&mut h.inner`) is refused rather than
+/// silently diverging: the field is a copy in the callee's frame, while native
+/// writes through a pointer into the caller's struct. Measured before the
+/// refusal existed: VM printed `0`, native printed `1`. The diagnostic names
+/// the type and the two ways out, so the refusal is pinned here.
+#[test]
+fn a_store_through_a_field_borrow_is_refused() {
+    let src = r#"pub struct Inner { n: u64 }
+pub struct Holder { inner: Inner, tag: u64 }
+
+pub fn bump(i: &mut Inner) -> u64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  i.n += 1u64;
+  i.n
+}
+
+#[test]
+fn a_projection_borrow(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut h = Holder { inner: Inner { n: 0u64 }, tag: 7u64 };
+  bump(&mut h.inner);
+  h.inner.n == 1u64
+}
+"#;
+    let p = scratch("projection_borrow", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("E2007/THROUGH_BORROW"), "{text}");
+    assert!(text.contains("no address for `Inner`"), "{text}");
+    assert!(text.contains("h.inner"), "{text}");
+}
+
 /// §3.4 through a *borrow of an addressable type*: `&mut Arr`, `&mut Vec` and
 /// `&mut ByteBuf` all erase to a handle, so the VM and the native backend write
 /// through the same storage and the update reaches the owner. The programs are
