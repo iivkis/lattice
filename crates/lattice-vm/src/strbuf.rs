@@ -575,7 +575,8 @@ mod tests {
             panic!("a string view");
         };
         assert!(text, "`as_str` yields text, not bytes");
-        assert_eq!(ptr, after as u32, "the view follows the bytes, not the object");
+        // The view follows the bytes, not the object: growth moved them.
+        assert_eq!(ptr, after as u32);
         assert_eq!(len, 128);
         let bytes = h.arena.read(ptr, 0, len as usize).unwrap();
         assert!(bytes.starts_with("x".repeat(64).as_bytes()));

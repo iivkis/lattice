@@ -16940,8 +16940,10 @@ impl<'a> Lowerer<'a> {
                     Vec::new(),
                     path_type("u64", span),
                 );
-                let first =
-                    self.const_operand(i128::from(buffer_data_offset(1)), path_type("u64", span));
+                let first = self.const_operand(
+                    i128::from(buffer_data_offset(1)),
+                    path_type("u64", span),
+                );
                 let view_ty = borrowed_type(path_type("str", span), span);
                 let data = self.emit_typed(
                     Op::SliceAt { ty: "u8".into() },

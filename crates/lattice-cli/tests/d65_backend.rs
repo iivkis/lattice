@@ -150,7 +150,8 @@ pub fn main() -> i64 {
     let ir = llvm_ir("owned_literal", src).expect("an owned literal must build");
     assert!(ir.contains("; free of a view: nothing to release"), "{ir}");
     assert!(!ir.contains("call void @lat_free"), "{ir}");
-    assert_eq!(run("owned_literal", src), "3", "the view still knows its length");
+    // The view still knows its own length after the no-op `free`.
+    assert_eq!(run("owned_literal", src), "3");
 }
 
 /// A derived traversal has no native runtime: the backend says so itself.
