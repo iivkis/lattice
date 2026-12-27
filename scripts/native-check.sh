@@ -196,6 +196,30 @@ else
     fi
 fi
 
+# 4c2. Derived bodies (D-73): two functions whose bodies are terms the contracts
+#      define, called from `main`. Nothing about the backends should differ —
+#      the body is in the surface before typing — so a mismatch would mean the
+#      replacement happened somewhere later than it claims to.
+derived_vm=$("$LAT" run "$root/scripts/derived_body.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (derived body)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/derived_body.lat" --target llvm -o "$tmp/derived_body" >"$tmp/derived.log" 2>&1; then
+    say "vm == llvm (derived body)" "FAILED — see $tmp/derived.log"
+    fail=1
+else
+    "$tmp/derived_body" >/dev/null 2>&1
+    derived_native=$?
+    if [ -z "$derived_vm" ]; then
+        say "vm == llvm (derived body)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$derived_native" -eq "$derived_vm" ]; then
+        say "vm == llvm (derived body)" "ok ($derived_vm from both)"
+    else
+        say "vm == llvm (derived body)" "MISMATCH — vm=$derived_vm native=$derived_native"
+        fail=1
+    fi
+fi
+
 # 4d. String literals (D-65): a literal is a module-level object with the
 #     allocation header `len` reads, so byte lengths must agree across backends.
 #     Before this the emitter wrote `add ptr 0, 0` and clang refused the module.

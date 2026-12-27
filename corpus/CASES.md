@@ -50,6 +50,10 @@ supported; it never restores an old fixture to make a check pass.
 | `unknown_callee_type.lat` | `E3001` (open, D-21a) | builtin results (`read[u32]`, `vec_splat`) still lack complete signature typing |
 | `cap_in_stream_state.lat` | **clean (D-21b closed)** | a `&Cap` carried in `stream fn state(…)` is reachable; removing `net_cap` remains an `E3005` negative control |
 | `effect_without_cap.lat` | `E3005` (**correct**) | the §4.4 capability rule; this is a negative control |
+| `derived_body.lat` | clean | `derived;` — the body is the term `ensures ret == e` defines |
+| `derived_undefined.lat` | `E4001/DERIVED_UNDEFINED` (**correct**) | a relation (`ret >= x`) never determines a body |
+| `derived_ambiguous.lat` | `E4001/DERIVED_AMBIGUOUS` (**correct**) | two definitions would make the body a choice |
+| `derived_spec_term.lat` | `E4001/DERIVED_BODY` (**correct**) | `old(..)` names the pre-state; a body cannot return it |
 
 Run the pinned checks with:
 

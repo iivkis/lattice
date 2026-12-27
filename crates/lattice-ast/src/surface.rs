@@ -970,6 +970,9 @@ pub struct FnDecl {
     pub state: Vec<Param>,
     /// `chor fn @nodes` (§9).
     pub chor: Option<ChorInfo>,
+    /// `derived;` instead of a body: the body is the term the contract defines
+    /// the result by (`ensures ret == e`), materialised by the expander.
+    pub derived: bool,
     pub span: Span,
 }
 

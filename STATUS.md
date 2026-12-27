@@ -30,8 +30,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **931 passed, 0 failed, 60 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **144 passed, 0 failed** (`--test derive` 40, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **949 passed, 0 failed, 61 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **153 passed, 0 failed** (`--test derive` 40, `--test derived` 9, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -39,9 +39,38 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, native_checked=13266 |
 | `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
 | `lat audit-repo` | **passed=true, 10/10 checks** |
-| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`; `llvm-as` отсутствует (optional) |
+| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat`; `llvm-as` отсутствует (optional) |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
+
+### Тело из контракта: `derived;`
+
+Функция, у которой контракт *определяет* результат (`ensures ret == e`), больше
+не требует тела:
+
+```lattice
+pub fn doubled(x: u64) -> ret: u64
+  requires x <= 9223372036854775806
+  ensures ret == x + x
+  eff() cost(time <= 1, work <= 1, mem = 0)
+derived;
+```
+
+`derived;` — мягкое слово, стоящее на месте блока. Расширитель подставляет
+`e` до типизации, поэтому дальше это обычная функция: одинаковый Core с
+написанной руками (`crates/lattice-cli/tests/derived.rs`, 9 тестов), те же
+эффекты, стоимость, обязательства и оба исполнителя. Ноль определяющих клауз —
+`E4001/DERIVED_UNDEFINED`, две — `E4001/DERIVED_AMBIGUOUS`, «спецификация вместо
+терма» (`old(..)`, квантор, ссылка на `ret`) — `E4001/DERIVED_BODY`; у
+`stream fn`/`chor fn` тело — форма, а не значение, и `derived` отклоняется по
+имени. Та же граница показана на `corpus/min/derived_*.lat` (4 строки в
+`corpus/CASES.md`).
+
+Чего это **не** делает: не выводит алгоритмы. Бинарный поиск и всё, чей результат
+задан предикатом (`a[i] == k`), остаётся рукописным — контракт его не определяет,
+и равенство доказательств у разных тел как раз это и означает. Аргумент и порядок
+дальнейших шагов (выразительные постусловия → объявленные стратегии → кандидаты
+со стоимостью) — [`docs/SYNTHESIS.md`](docs/SYNTHESIS.md), статус — D-73.
 
 Строки `normative_examples` и `par` в таблице выше — наследованные результаты
 previous merged snapshot; в текущем pass они не перезапускались (`normative_examples`
@@ -346,9 +375,12 @@ push run `51868269312` и pull_request run `51868273960`. Эти runs не вк�
 ### Диагностики и аудит
 
 `ErrorCode::ALL` содержит **58 кодов**. Статический `audit-repo` видит
-**47 из 58**; **11** остаются в `NAMES_ONLY`:
-`E1006`, `E2004`, `E3004`, `E3009`, `E4001`, `E4006`, `E4007`,
-`E4008`, `E7013`, `E8005`, `E8006`. `E4003` больше не входит в этот список.
+**48 из 58**; **10** остаются в `NAMES_ONLY`:
+`E1006`, `E2004`, `E3004`, `E3009`, `E4006`, `E4007`,
+`E4008`, `E7013`, `E8005`, `E8006`. `E4003` и `E4001` больше не входят в этот
+список: `E4001` выдаётся подкодами `derived`-тел (`DERIVED_UNDEFINED`,
+`DERIVED_AMBIGUOUS`, `DERIVED_BODY`), хотя правила trait LSP по-прежнему
+относятся к тому же коду и ещё не написаны.
 Сканер исключает `lattice-cli`, поэтому этот список — не полная метрика выдачи
 диагностик во всём репозитории.
 
