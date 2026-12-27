@@ -465,6 +465,13 @@ pub enum Op {
         index: u32,
         ty: String,
     },
+    /// Address of element `index` of `base`, scaled by the stride of `ty`:
+    /// `base + index * size_of(ty)`. The address *is* the value, so a view of
+    /// inline bytes is a pointer to those bytes and not an index bias carried
+    /// beside the value (DEVIATIONS D-01.4).
+    Offset {
+        ty: String,
+    },
     /// Static field replacement (§3.4 `p.f = e`): operand 1 becomes field
     /// `index` of operand 0, and the result is the updated aggregate. The
     /// result keeps the operand's type, so the caller rebinds the place's root:
@@ -577,6 +584,7 @@ impl Op {
             Write { .. } => "write",
             Copy { .. } => "copy",
             SliceView => "slice_view",
+            Offset { .. } => "offset",
             CopySlice => "copy_slice",
             ArrLenSet => "arr_len_set",
             CrispArr => "crisp_arr",

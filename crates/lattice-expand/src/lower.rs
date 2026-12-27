@@ -4185,10 +4185,6 @@ pub struct Lowerer<'a> {
     /// bounds the view was created with. `ValueId`s are SSA, so no versioning
     /// is needed: a value that is absent here was not created from a range.
     slice_bounds: BTreeMap<ValueId, (ValueId, ValueId)>,
-    /// The element shift of a view's first byte, keyed by the same SSA value.
-    /// `ByteBuf::as_bytes` shows the bytes *after* the eight-byte length header,
-    /// so indexing the view indexes the block eight bytes in (`u8` elements).
-    slice_shift: BTreeMap<ValueId, u64>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -4262,7 +4258,6 @@ impl<'a> Lowerer<'a> {
             shadow_names: BTreeMap::new(),
             shadow_contract_defs: BTreeMap::new(),
             slice_bounds: BTreeMap::new(),
-            slice_shift: BTreeMap::new(),
         }
     }
 
@@ -13039,6 +13034,10 @@ impl<'a> Lowerer<'a> {
             cond,
             &result_ty,
             span,
+            // The copied length is whatever the runtime answered; the term is
+            // exact by construction, so the branches add no hypotheses.
+            Vec::new(),
+            Vec::new(),
             &mut move |this| {
                 let zero = this.const_operand(0, path_type("u64", span));
                 this.emit_void(
@@ -13234,6 +13233,8 @@ impl<'a> Lowerer<'a> {
         cond: ValueId,
         result_ty: &Type,
         span: Span,
+        ok_hyps: Vec<LinExpr>,
+        err_hyps: Vec<LinExpr>,
         ok: &mut dyn FnMut(&mut Self) -> Result<Vec<ValueId>, Diagnostic>,
         err: &mut dyn FnMut(&mut Self) -> Result<Vec<ValueId>, Diagnostic>,
     ) -> Result<Typed, Diagnostic> {
@@ -13259,6 +13260,10 @@ impl<'a> Lowerer<'a> {
             },
         );
 
+        // The guard is a proof, not only a branch: what the condition states in
+        // ghost form becomes a hypothesis of the region, exactly as `lower_if`
+        // does with `constraints_of`.
+        self.hyps.extend(ok_hyps);
         self.cur = self.index_of(ok_region);
         self.capture_region_context(ok_region);
         let payload = ok(self)?;
@@ -13286,6 +13291,7 @@ impl<'a> Lowerer<'a> {
         self.ranges = saved_ranges.clone();
         self.contract_defs = saved_contract_defs.clone();
         self.quantified_requires = saved_quantified_requires.clone();
+        self.hyps.extend(err_hyps);
         self.cur = self.index_of(err_region);
         self.capture_region_context(err_region);
         let payload = err(self)?;
@@ -13416,7 +13422,7 @@ impl<'a> Lowerer<'a> {
                     })?,
                     None => 1,
                 };
-                let shift = buffer_data_offset(stride) / stride.max(1);
+                let data_offset = buffer_data_offset(stride);
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
@@ -13456,16 +13462,17 @@ impl<'a> Lowerer<'a> {
                 // the new length. Both are wrapping adds on purpose: the guard
                 // above is the bound that matters, and a live length never
                 // approaches `u64::MAX`.
-                let shift = self.const_operand(i128::from(shift), path_type("u64", span));
-                let offset = self.emit(
-                    Op::Arith {
-                        kind: ArithKind::Add,
-                        ty: PrimTy::U64,
-                        mode: ArithMode::Wrap,
-                    },
-                    vec![length, shift],
-                    vec![],
+                // The data area is an address, not an index bias: the first
+                // element sits `data_offset` bytes into the block, and the live
+                // length indexes the elements from there.
+                let start = self.const_operand(i128::from(data_offset), path_type("u64", span));
+                let data = self.emit_typed(
+                    Op::Offset { ty: "u8".into() },
+                    vec![base, start],
+                    Vec::new(),
+                    slice_view_ty(path_type("u8", span), span),
                 );
+                let offset = length;
                 let one = self.const_operand(1, path_type("u64", span));
                 let next = self.emit(
                     Op::Arith {
@@ -13518,10 +13525,22 @@ impl<'a> Lowerer<'a> {
                     span,
                 );
                 let err_ty_ok = err_ty.clone();
+                // The guard as a proof: inside `Ok` the buffer was not full, so
+                // `#len < cap` holds and a counter increment cannot pass the
+                // capacity — the same bound the owned-vector runtime relies on
+                // (`lat_str_push`/`lat_vec_push` add one under the same guard).
+                let length_atom = LinExpr::var(format!("#v{length}"));
+                let cap_atom = LinExpr::constant(i128::from(capacity));
+                let ok_hyps = vec![
+                    length_atom.clone().sub(&cap_atom).add(&LinExpr::constant(1)),
+                ];
+                let err_hyps = vec![cap_atom.sub(&length_atom)];
                 self.lower_result_branch(
                     cond,
                     &result_ty,
                     span,
+                    ok_hyps,
+                    err_hyps,
                     &mut move |this| {
                         this.add_ghost_eq(
                             LinExpr::var(ok_atom_inner.clone()),
@@ -13535,7 +13554,7 @@ impl<'a> Lowerer<'a> {
                             Op::Write {
                                 ty: element_key.clone(),
                             },
-                            vec![base, offset, value],
+                            vec![data, offset, value],
                             vec![],
                         );
                         let zero = this.const_operand(0, path_type("u64", span));
@@ -13598,8 +13617,17 @@ impl<'a> Lowerer<'a> {
                     u64_ty(),
                 );
                 let zero = self.const_operand(0, u64_ty());
-                self.slice_bounds.insert(ops[0], (zero, length));
-                self.slice_shift.insert(ops[0], 8);
+                let first = buffer_data_offset(1);
+                let first = self.const_operand(i128::from(first), u64_ty());
+                // An address is a `&u8`: the declared type of the value has to
+                // say pointer, or erasure gives it the pointee's LIR type.
+                let data = self.emit_typed(
+                    Op::Offset { ty: "u8".into() },
+                    vec![ops[0], first],
+                    Vec::new(),
+                    slice_view_ty(path_type("u8", span), span),
+                );
+                self.slice_bounds.insert(data, (zero, length));
                 let slice_ty = Type::new(
                     TypeKind::Borrow {
                         lifetime: None,
@@ -13612,7 +13640,7 @@ impl<'a> Lowerer<'a> {
                     span,
                 );
                 Typed {
-                    op: Operand::Value(ops[0]),
+                    op: Operand::Value(data),
                     ty: slice_ty,
                     label: Label::Public,
                 }
@@ -13657,9 +13685,17 @@ impl<'a> Lowerer<'a> {
                     u64_ty(),
                 );
                 let zero = self.const_operand(0, u64_ty());
-                self.slice_bounds.insert(ops[0], (zero, length));
-                self.slice_shift
-                    .insert(ops[0], u64::from(buffer_data_offset(stride) / stride));
+                let first = buffer_data_offset(stride) / stride;
+                let first = self.const_operand(i128::from(first), u64_ty());
+                let data = self.emit_typed(
+                    Op::Offset {
+                        ty: type_key(&element),
+                    },
+                    vec![ops[0], first],
+                    Vec::new(),
+                    slice_view_ty(element.clone(), span),
+                );
+                self.slice_bounds.insert(data, (zero, length));
                 let slice_ty = Type::new(
                     TypeKind::Borrow {
                         lifetime: None,
@@ -13672,7 +13708,7 @@ impl<'a> Lowerer<'a> {
                     span,
                 );
                 Typed {
-                    op: Operand::Value(ops[0]),
+                    op: Operand::Value(data),
                     ty: slice_ty,
                     label: Label::Public,
                 }
@@ -17106,21 +17142,7 @@ impl<'a> Lowerer<'a> {
         let idx_result = self.lower_borrowed_receiver(index);
         self.expected = old_expected;
         let idx = idx_result?;
-        let mut idx_op = self.materialise(&idx);
-        // A view of a buffer starts after the length header, so its index is
-        // shifted by that many elements (DEVIATIONS D-01.4).
-        if let Some(shift) = self.slice_shift.get(&base).copied().filter(|s| *s > 0) {
-            let shift = self.const_operand(shift as i128, path_type("u64", span));
-            idx_op = self.emit(
-                Op::Arith {
-                    kind: ArithKind::Add,
-                    ty: PrimTy::U64,
-                    mode: ArithMode::Wrap,
-                },
-                vec![idx_op, shift],
-                vec![],
-            );
-        }
+        let idx_op = self.materialise(&idx);
         self.push_field_index_facts(index);
         // The element type comes from the *array*, seen through `own` and `&`:
         // `arr[i]` on an `own Arr[u64, 2]` used to fall through to `u8`, which
@@ -20132,6 +20154,20 @@ fn dynvec_element(ty: &Type) -> Option<Type> {
         TypeArg::Type(ty) => Some(ty.clone()),
         _ => None,
     }
+}
+
+/// `&[T]` — the declared type of a view value. An address has to be declared as
+/// a borrow of a slice: erasure derives the LIR type of a value from its declared
+/// type, and a pointee type would make the value an element, not a pointer.
+fn slice_view_ty(element: Type, span: Span) -> Type {
+    Type::new(
+        TypeKind::Borrow {
+            lifetime: None,
+            mutable: false,
+            inner: Box::new(Type::new(TypeKind::Slice(Box::new(element)), span)),
+        },
+        span,
+    )
 }
 
 /// Byte stride of a `DynVec` element, or `None` when the element needs a layout

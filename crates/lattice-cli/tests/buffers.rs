@@ -484,3 +484,33 @@ fn debug_of_a_buffer_is_refused() {
     assert_ne!(o.status.code(), Some(0), "{text}");
     assert!(text.contains("FMT_SPEC") && text.contains("D-01.4"), "{text}");
 }
+
+/// An index into a view is an index into the *data*, whatever its offset: the
+/// second byte written through `as_mut_bytes` lands one byte after the first,
+/// not on the header. With the old index bias this case pinned the bias; now it
+/// pins the address.
+#[test]
+fn a_view_index_is_an_index_into_the_data() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[4] = ByteBuf::new();
+  let a = b.try_push(65u8);
+  let c = b.try_push(66u8);
+  if b.len() >= 2u64 {
+    let w = b.as_mut_bytes();
+    w[1u64] = 90u8;
+    let v = b.as_bytes();
+    println!("[{}] {} {}", &b, v[0u64], v[1u64]);
+  } else {
+    println!("short");
+  }
+  b.free();
+  0
+}
+"#;
+    let p = scratch("view_index_two", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "[AZ] 65 90\n0\n");
+}

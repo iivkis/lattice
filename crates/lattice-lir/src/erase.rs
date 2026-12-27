@@ -1765,6 +1765,20 @@ fn translate(
             // pointer). `Ghost` cannot express it — erasure drops that result.
             (LirInstr::Copy(a(ctx, 0)?), true)
         }
+        Offset { ty } => {
+            // `base + index * size_of(ty)`: the address is the value. Every
+            // consumer then sees a pointer whose bytes start where they say they
+            // start — no side table decides what an index means.
+            let element = elem_lir_ty(ty);
+            (
+                LirInstr::Offset {
+                    base: a(ctx, 0)?,
+                    index: a(ctx, 1)?,
+                    ty: element,
+                },
+                true,
+            )
+        }
         SliceView | CopySlice => {
             // A slice view is the base pointer advanced to the range's start: a
             // zero start is the identity, any other start must move the pointer.
