@@ -12828,6 +12828,85 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// The fixed-capacity buffer methods of §12.2 (`StringBuf[cap]`,
+    /// `ByteBuf[cap]`).
+    ///
+    /// The layout is `lower_buffer_new`'s: a dynamic length in the first eight
+    /// bytes, the inline bytes after it. Everything here is therefore a header
+    /// read or a header write — no runtime symbol, and the same two
+    /// instructions in both executors.
+    ///
+    /// What is *not* here needs a view of the inline bytes or a bounded append
+    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `try_push`, `try_from_str`), and
+    /// `DynVec` is not started at all: DEVIATIONS D-01.4 states each remainder
+    /// and why it is one.
+    fn lower_buffer_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        if !matches!(head_name(receiver).as_str(), "StringBuf" | "ByteBuf") {
+            return Ok(None);
+        }
+        let u64_ty = || path_type("u64", span);
+        let typed = match name {
+            // §12.2 `is_empty(&self) -> bool`: the stored length is zero.
+            "is_empty" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`is_empty` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let index = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], index],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let zero = self.const_operand(0, u64_ty());
+                let v = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![length, zero],
+                    vec![],
+                );
+                Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("bool", span),
+                    label: Label::Public,
+                }
+            }
+            // §12.2 `clear(&mut self)`: reset the length, keep the allocation.
+            // The bytes are not touched — they are not live past the length, and
+            // a buffer of `Copy` bytes has nothing to release.
+            "clear" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`clear` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let index = self.const_operand(0, u64_ty());
+                let zero = self.const_operand(0, u64_ty());
+                self.emit_void(
+                    Op::Write { ty: "u64".into() },
+                    vec![ops[0], index, zero],
+                    Vec::new(),
+                );
+                Typed::unit(span)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(typed))
+    }
+
     /// The `Vec[T]` methods of §12.2, executed by the owned-vector runtime.
     ///
     /// Like a `String`, the object has a stable address, so `push(&mut self, v)`
@@ -15473,7 +15552,25 @@ impl<'a> Lowerer<'a> {
         ) && self
             .receiver_type(recv)
             .is_some_and(|ty| head_name(&ty) == "Vec");
-        let string_borrow = string_borrow || vector_borrow;
+        // `StringBuf`/`ByteBuf`/`DynVec` are fixed-capacity objects of the same
+        // runtime family as `String`/`Vec`: `clear`/`try_push` take `&mut self`,
+        // `is_empty`/`as_str`/`as_bytes`/`as_slice` take `&self`. None of them
+        // consumes the `own` binding, which is freed once by `free`.
+        let buffer_borrow = matches!(
+            name,
+            "is_empty"
+                | "clear"
+                | "try_push"
+                | "try_from_str"
+                | "as_str"
+                | "as_bytes"
+                | "as_mut_bytes"
+                | "as_slice"
+                | "get_mut"
+        ) && self.receiver_type(recv).is_some_and(|ty| {
+            matches!(head_name(&ty).as_str(), "StringBuf" | "ByteBuf" | "DynVec")
+        });
+        let string_borrow = string_borrow || vector_borrow || buffer_borrow;
         let intrinsic_borrow =
             matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
@@ -15746,6 +15843,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(vector) = self.lower_vec_method(name, &r.ty, &ops, span)? {
             return Ok(vector);
+        }
+        if let Some(buffer) = self.lower_buffer_method(name, &r.ty, &ops, span)? {
+            return Ok(buffer);
         }
         match name {
             "len" => {

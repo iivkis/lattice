@@ -1,0 +1,87 @@
+//! Fixed-capacity buffers (SPEC §12.2 `StringBuf`/`ByteBuf`/`DynVec`; D-01.4).
+//!
+//! A buffer is one allocation whose first eight bytes hold the dynamic length;
+//! the declared capacity is in the type, not in the object. Two consequences are
+//! pinned here: `is_empty` is a header comparison, and `clear` is a header
+//! write that leaves the allocation and the `own` binding alone — a method that
+//! consumed the buffer would make the next statement on it `E3001`.
+//!
+//! The remaining surface of the family (`as_str`, `as_bytes`, `as_mut_bytes`,
+//! `try_push`, `try_from_str`, `DynVec`) is not implemented; DEVIATIONS D-01.4
+//! states each remainder and what it is waiting for.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).to_string()
+}
+
+fn scratch(name: &str, src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-buffers-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(format!("{name}.lat"));
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
+/// Both buffer kinds answer `len`, `is_empty` and `clear` from the header, and
+/// neither call consumes the binding: the second line prints after a `clear`.
+#[test]
+fn a_buffer_answers_len_is_empty_and_clear_from_its_header() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut s: own StringBuf[16] = StringBuf::new();
+  let mut b: own ByteBuf[8] = ByteBuf::new();
+  println!("{} {}", s.len(), s.is_empty());
+  println!("{} {}", b.len(), b.is_empty());
+  s.clear();
+  b.clear();
+  println!("{} {}", s.is_empty(), b.is_empty());
+  s.free();
+  b.free();
+  0
+}
+"#;
+    let p = scratch("header", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "0 true\n0 true\ntrue true\n0\n");
+}
+
+/// The same program through `#[test] --backend both`: a header write is one
+/// `Write` in both executors, so the verdicts must agree and nothing may
+/// `DIVERGE`.
+#[test]
+fn the_buffer_header_agrees_between_the_executors() {
+    let src = r#"#[test]
+fn buffers_agree(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[8] = ByteBuf::new();
+  let started_empty = b.is_empty();
+  b.clear();
+  let cleared_empty = b.is_empty();
+  let length: u64 = b.len();
+  b.free();
+  started_empty && cleared_empty && length == 0u64
+}
+"#;
+    let p = scratch("both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
