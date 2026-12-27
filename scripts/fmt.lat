@@ -1,0 +1,28 @@
+// The `format!`/`print!` expansion, end to end (SPEC §3.4, §12.2; DEVIATIONS
+// D-35). The line is assembled as an `own String` — a literal run is a
+// `push_str`, a typed hole is a rendered scalar — and written once. Two
+// independent runtimes produce those bytes: Rust in the VM, C natively, so the
+// claim is not "it runs in both" but "both write the same bytes".
+// `scripts/native-check.sh` compares the two outputs byte for byte.
+// `{:?}` of a `#[derive(Debug)]` type is the §12.2 traversal, which only the VM
+// implements (D-65): a program that formats one cannot be built natively at all,
+// so this file stays inside the rendering both targets share. The derived half of
+// the expansion is pinned by `tests/format_expand.rs` instead.
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 4096, work <= 4096, mem <= 8192)
+{
+    print!("[{}][{}][{}][{}][{}][{:?}][{:?}][{}]\n",
+      42u64, -7i64, 255u8, true, 'x', "hey", 'y', "z");
+    print!("{} {}\n", 18446744073709551615u64, -9223372036854775808i64);
+    println!("{}", "héllo");
+    println!("{:?}", "q\"b\\t\tn\nc\u{1}");
+    println!("{:?}", '\'');
+    println!("{:?}", '\n');
+    println!();
+    print!("no newline at the end");
+    eprintln!("stderr {}", 4u8);
+    let text: own String = format!("{} {:?}", 12u32, "ab");
+    let len = text.len();
+    text.free();
+    len as i64
+}

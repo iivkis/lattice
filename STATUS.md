@@ -26,7 +26,10 @@ D-72 — восемь мест, где обязательство тянуло �
 
 Порядок работ — [`docs/DIRECTION.md`](docs/DIRECTION.md): сначала то, что
 закрывает класс ошибок (закрыто — D-70/D-71/D-72/D-75/D-76), теперь
-функциональность (D-01.x, D-35, D-37) и покрытие §16 (D-02).
+функциональность (D-01.x, D-37) и покрытие §16 (D-02). Первым пунктом этой
+очереди был `format!`/`print!` (D-35): раскрытие есть, `print!` печатает через
+`&Cap[stdio]`, байты совпадают у VM и native; остаток (float-рендеринг,
+`Display` пользовательских типов, синтез стоимости) записан в самой записи.
 
 Свежие измерения выполнены на рабочем дереве этой ветки.
 ABI design подтверждён пользователем: export multi-value uses
@@ -39,18 +42,19 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Дерево собирается без предупреждений, но **это расхождение с гейтом, а не «чисто»** |
+| `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Форматирование сверено прокси-оракулом (wasm-сборка `rustfmt`, edition 2021): он воспроизводит все 157 неизменённых `.rs` файлов дерева байт в байт, и по его выводу выправлены 7 файлов этой ветки — 0 расхождений осталось. Дерево собирается без предупреждений, но **пока CI не подтвердил гейт, это расхождение, а не «чисто»** |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **1011 passed, 0 failed, 68 harness**; exit 0 (включая `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
+| `cargo test --workspace --offline --all-targets` | **1029 passed, 0 failed, 69 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
+| D-35 targeted | **27 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 16 — рендеринг, паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
-| `lat test --suite all` | **33/33 dispatcher suites passed** — 67 проверок по 38 уникальным target'ам, каждый target запускается один раз (было 67 запусков) |
+| `lat test --suite all` | **33/33 dispatcher suites passed** — 68 проверок по 39 уникальным target'ам, каждый target запускается один раз (было 67 запусков) |
 | `lat conformance --op-matrix all --fp-mode strict` | **13950/13950**, native_checked=13950 (было 13266: добавлены семейства сравнений и сдвигов, D-71) |
 | `lat conformance --op-matrix all --fp-mode fast` | **14412/14412**, native_checked=14412 |
-| `lat audit-repo` | **passed=true, 10/10 checks** (48/58 кодов видны статическому аудиту) |
-| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat`; `llvm-as` отсутствует (optional) |
+| `lat audit-repo` | **passed=true, 10/10 checks** (48/58 кодов видны статическому аудиту: E3004 намеренно не выдаётся — см. D-35) |
+| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat` и `vm == llvm (format!)` — 7 на `scripts/fmt.lat` (сравниваются печатные байты, не только код возврата); `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --backend both` — **3/3 tests agree (vm == native)**; `tests/backend.rs` **10/10** |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
@@ -444,8 +448,9 @@ D-74. Константа теперь несёт **значение**: `pub cons
   `lsp` (базовый JSON-RPC/diagnostics), `audit-repo` и частичные package,
   bundle, replay и conformance команды.
 - `lat.lock`/manifest loader, local path requirements и root `[replace]` —
-  частично; `#[derive]` — частично; `format!`/`print!` — validation без
-  раскрытия; source `par` и внутренние multi-return ABI — частично.
+  частично; `#[derive]` — частично; `format!`/`print!` раскрываются в `own
+  String` и одну запись (D-35), но float-дырки и `Display` пользовательских
+  типов отвергаются; source `par` и внутренние multi-return ABI — частично.
 
 ### Открытые границы
 
@@ -475,9 +480,10 @@ D-74. Константа теперь несёт **значение**: `pub cons
    (exit 2), а не принимаются без эффекта. `lat --version` печатает версию
    workspace, но ещё не заявляет обязательный уровень conformance L1/L2/L3.
 9. Языковые разделы v3.0.6 не сверены полностью: bounded quantified/implication
-   contract support (D-60; normative §14.2 имеет positive/negative regression),
-   исполнимость производных impl'ов вне VM (D-34/D-65) и `format!`/`print!`
-   lowering (D-35) остаются ограничениями. D-62 current bracket audit закрыт для текущих examples;
+   contract support (D-60; normative §14.2 имеет positive/negative regression)
+   и исполнимость производных impl'ов вне VM (D-34/D-65) остаются
+   ограничениями. `format!`/`print!` раскрываются (D-35), но float-дырки,
+   `Display` пользовательских типов и синтез стоимости — нет. D-62 current bracket audit закрыт для текущих examples;
    parser rejects the old angle-bracket FFI form. `scope`, `for-in`,
    §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются открытыми.
    `TRAP_OP` реализован для undischarged checked

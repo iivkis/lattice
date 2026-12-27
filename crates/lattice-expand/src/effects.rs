@@ -237,6 +237,45 @@ fn walk_expr(
         ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
             walk_expr(recv, callees, binds, caps)
         }
+        ExprKind::MacroCall { name, tokens, .. } => {
+            // `print!`/`println!`/`eprint!`/`eprintln!` expand (§12.2) to a
+            // `String` assembly — pure — followed by one `stdio` write. The
+            // write is the only effectful step, so it is the one that
+            // contributes, and it contributes at the call site: a function that
+            // prints must declare `eff(stdio)`, and declaring it without a
+            // reachable `&Cap[stdio]` is `E3005` (`check_effect` below).
+            if matches!(
+                name.name.as_str(),
+                "print" | "println" | "eprint" | "eprintln"
+            ) {
+                caps.insert("stdio".to_string());
+            }
+            // The arguments are captured token trees, not expressions, so the
+            // walk cannot see the calls inside them. Every identifier in the
+            // invocation therefore contributes the declared effects of a callee
+            // with that name — a conservative over-approximation: it can make a
+            // function declare an effect it does not use (and so be rejected for
+            // a missing cap), but an effectful call inside a hole cannot be
+            // hidden from the certificate.
+            let mut pending: Vec<&lattice_ast::surface::TokenTree> = tokens.iter().collect();
+            while let Some(tt) = pending.pop() {
+                match tt {
+                    lattice_ast::surface::TokenTree::Leaf(token) => {
+                        if let lattice_ast::tok::TokenKind::Ident(name) = &token.kind {
+                            if let Some(cs) = callees.get(name) {
+                                caps.extend(cs.iter().cloned());
+                            }
+                            if let Some(cs) = binds.get(name) {
+                                caps.extend(cs.iter().cloned());
+                            }
+                        }
+                    }
+                    lattice_ast::surface::TokenTree::Delimited { inner, .. } => {
+                        pending.extend(inner.iter());
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }

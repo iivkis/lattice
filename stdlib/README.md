@@ -52,6 +52,19 @@ Every valid table entry is checked by the compiler and covered by a runtime
 reference-value regression. The wildcard is outside the function precondition;
 it is not an assumption used to discharge an arithmetic obligation.
 
+## Formatting
+
+`core/fmt.lat` declares `Formatter` and the `Display`/`Debug` contracts of §12.1,
+and `std/fmt.lat` wraps the derived `Debug` traversal in
+`std::fmt::to_string`. Two limits are real and recorded in `DEVIATIONS.md` D-35:
+
+- the formatting *forms* (`format!`/`print!`/`println!`/`eprint!`/`eprintln!`) do
+  not call `fmt_display`/`fmt_debug`: the compiler renders each hole with the
+  runtime form of its static type (integers, `bool`, `char`, strings) or with the
+  derived `Debug` traversal, and the two executors must produce the same bytes;
+- a user `impl Display` is therefore not honoured by `format!` (`E2001/FMT_DISPLAY`
+  at the hole), and `std::fmt::to_string` executes only in the VM (D-65).
+
 ## What is deliberately missing
 
 - `sha256` and the other bit-twiddling algorithms: they need word operations the

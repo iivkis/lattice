@@ -65,6 +65,7 @@ fn backend_error(msg: impl Into<String>) -> Diagnostic {
 /// Static libraries deliberately do not link this file: their C caller owns the
 /// runtime ABI and may provide a different allocator.
 const HOSTED_RUNTIME_C: &str = r#"#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -194,6 +195,150 @@ void *lat_str_push(void *s, void *add) {
   f[0] = len;
   lat_str_len_set(data, len);
   return s;
+}
+
+/* --- formatting one hole (§3.4, §12.2) ---------------------------------
+   The typed holes of `format!` are rendered here and appended to the string
+   being assembled, so the expansion needs no `Formatter` object to thread. The
+   escaping rule of `{:?}` is fixed below and implemented identically by the VM
+   (`strbuf.rs`): `\t`, `\r`, `\n`, `\\` and the quote character are escaped,
+   every other byte below 0x20 and 0x7f become `\u{..}`, and every other byte —
+   including the bytes of a non-ASCII code point — is copied through. */
+
+static void lat_str_append(void *s, const char *bytes, uint64_t n) {
+  uint64_t *f = lat_str_fields(s);
+  uint64_t len = f[0];
+  uint64_t capacity = f[1];
+  void *data = lat_str_data(s);
+  if (len + n > capacity) {
+    uint64_t needed = len + n;
+    uint64_t grown = capacity * 2 > needed ? capacity * 2 : needed;
+    if (grown < LAT_STRING_MIN_CAPACITY) grown = LAT_STRING_MIN_CAPACITY;
+    void *next = lat_str_bytes(grown);
+    if (len != 0) memcpy(next, data, (size_t)len);
+    lat_free(data);
+    data = next;
+    f[1] = grown;
+    f[2] = (uint64_t)(uintptr_t)data;
+  }
+  if (n != 0) memcpy((char *)data + len, bytes, (size_t)n);
+  len += n;
+  f[0] = len;
+  lat_str_len_set(data, len);
+}
+
+static void lat_str_append_escaped_byte(void *s, unsigned char c, char quote) {
+  switch (c) {
+    case '\t': lat_str_append(s, "\\t", 2); return;
+    case '\r': lat_str_append(s, "\\r", 2); return;
+    case '\n': lat_str_append(s, "\\n", 2); return;
+    case '\\': lat_str_append(s, "\\\\", 2); return;
+    default: break;
+  }
+  if (c == (unsigned char)quote) {
+    char escaped[2];
+    escaped[0] = '\\';
+    escaped[1] = quote;
+    lat_str_append(s, escaped, 2);
+    return;
+  }
+  if (c < 0x20 || c == 0x7f) {
+    char escaped[8];
+    /* `\u{..}` with lowercase hex and no padding, exactly as the VM writes it. */
+    static const char hex[] = "0123456789abcdef";
+    char digits[4];
+    int count = 0;
+    unsigned value = c;
+    do {
+      digits[count++] = hex[value & 0xf];
+      value >>= 4;
+    } while (value != 0 && count < 4);
+    int at = 0;
+    escaped[at++] = '\\';
+    escaped[at++] = 'u';
+    escaped[at++] = '{';
+    while (count > 0) escaped[at++] = digits[--count];
+    escaped[at++] = '}';
+    lat_str_append(s, escaped, (uint64_t)at);
+    return;
+  }
+  char plain = (char)c;
+  lat_str_append(s, &plain, 1);
+}
+
+static void lat_str_append_signed(void *s, long long v) {
+  char buffer[32];
+  int n = snprintf(buffer, sizeof buffer, "%lld", v);
+  if (n > 0) lat_str_append(s, buffer, (uint64_t)n);
+}
+
+void lat_str_push_u64(void *s, uint64_t v, int64_t debug) {
+  (void)debug; /* `{}` and `{:?}` of an integer are the same digits */
+  char buffer[32];
+  int n = snprintf(buffer, sizeof buffer, "%llu", (unsigned long long)v);
+  if (n > 0) lat_str_append(s, buffer, (uint64_t)n);
+}
+
+void lat_str_push_i64(void *s, int64_t v, int64_t debug) {
+  (void)debug;
+  lat_str_append_signed(s, (long long)v);
+}
+
+void lat_str_push_bool(void *s, _Bool v, int64_t debug) {
+  (void)debug;
+  if (v != 0) {
+    lat_str_append(s, "true", 4);
+  } else {
+    lat_str_append(s, "false", 5);
+  }
+}
+
+void lat_str_push_char(void *s, uint32_t code, int64_t debug) {
+  char utf8[4];
+  int n = 0;
+  if (code < 0x80) {
+    utf8[n++] = (char)code;
+  } else if (code < 0x800) {
+    utf8[n++] = (char)(0xc0 | (code >> 6));
+    utf8[n++] = (char)(0x80 | (code & 0x3f));
+  } else if (code < 0x10000) {
+    utf8[n++] = (char)(0xe0 | (code >> 12));
+    utf8[n++] = (char)(0x80 | ((code >> 6) & 0x3f));
+    utf8[n++] = (char)(0x80 | (code & 0x3f));
+  } else {
+    utf8[n++] = (char)(0xf0 | (code >> 18));
+    utf8[n++] = (char)(0x80 | ((code >> 12) & 0x3f));
+    utf8[n++] = (char)(0x80 | ((code >> 6) & 0x3f));
+    utf8[n++] = (char)(0x80 | (code & 0x3f));
+  }
+  if (debug == 0) {
+    lat_str_append(s, utf8, (uint64_t)n);
+    return;
+  }
+  lat_str_append(s, "'", 1);
+  for (int i = 0; i < n; i++) lat_str_append_escaped_byte(s, (unsigned char)utf8[i], '\'');
+  lat_str_append(s, "'", 1);
+}
+
+void lat_str_push_debug(void *s, void *src) {
+  uint64_t len = lat_alloc_len(src);
+  const unsigned char *bytes = (const unsigned char *)src;
+  lat_str_append(s, "\"", 1);
+  for (uint64_t i = 0; i < len; i++) lat_str_append_escaped_byte(s, bytes[i], '"');
+  lat_str_append(s, "\"", 1);
+}
+
+/* --- one write of a finished string (§12.2 `print!`) -------------------
+   `fd` 1 is stdout, 2 is stderr. The capability is a compile-time certificate
+   (`eff(stdio)` + reachable `&Cap[stdio]`, E3005) and a runtime grant
+   (`--caps`, E8002); this is only the system call. */
+void lat_io_write(void *s, int64_t fd) {
+  uint64_t len = lat_str_fields(s)[0];
+  void *data = lat_str_data(s);
+  if (len == 0) return;
+  FILE *stream = fd == 2 ? stderr : stdout;
+  fwrite(data, 1, (size_t)len, stream);
+  fflush(stream);
 }
 
 void lat_str_clear(void *s) {
@@ -341,7 +486,7 @@ fn needs_hosted_runtime(ir: &str) -> bool {
     ];
     // The owned-string and owned-vector runtimes of §12.2 are self-contained
     // but live in the same translation unit as the allocator they use.
-    const RUNTIME_FAMILIES: [&str; 2] = ["@lat_str_", "@lat_vec_"];
+    const RUNTIME_FAMILIES: [&str; 3] = ["@lat_str_", "@lat_vec_", "@lat_io_write"];
     ir.lines().any(|line| {
         DECLARATIONS.contains(&line)
             || line.starts_with("declare ")

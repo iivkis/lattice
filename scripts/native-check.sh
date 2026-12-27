@@ -290,6 +290,38 @@ else
     fi
 fi
 
+# 4f. The `format!`/`print!` expansion (§3.4, §12.2; D-35) is the one place where
+#     a *value* is produced by two independent runtime implementations — Rust in
+#     the VM, C natively — so the interesting question is not whether both run,
+#     but whether they write the same bytes. Exit codes are compared (the program
+#     returns the length of a `format!` result), and so is the printed text: the
+#     VM's own entry-result line is dropped, because a native executable has no
+#     such line.
+fmt_vm_out=$("$LAT" run "$root/scripts/fmt.lat" 2>/dev/null | sed '$d')
+fmt_vm_code=$("$LAT" run "$root/scripts/fmt.lat" 2>/dev/null | tail -n 1)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (format!)" "skipped (needs clang)"
+elif ! "$LAT" build "$root/scripts/fmt.lat" --target llvm -o "$tmp/fmt" >"$tmp/fmt.log" 2>&1; then
+    say "vm == llvm (format!)" "FAILED — see $tmp/fmt.log"
+    fail=1
+else
+    fmt_native_out=$("$tmp/fmt" 2>/dev/null)
+    "$tmp/fmt" >/dev/null 2>&1
+    fmt_native_code=$?
+    if [ -z "$fmt_vm_out" ]; then
+        say "vm == llvm (format!)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$fmt_native_out" != "$fmt_vm_out" ]; then
+        say "vm == llvm (format!)" "MISMATCH — the printed bytes differ"
+        fail=1
+    elif [ "$fmt_native_code" -ne "$fmt_vm_code" ]; then
+        say "vm == llvm (format!)" "MISMATCH — vm=$fmt_vm_code native=$fmt_native_code"
+        fail=1
+    else
+        say "vm == llvm (format!)" "ok ($fmt_vm_code from both; bytes agree)"
+    fi
+fi
+
 # 5. The VM is the executor that works: prove it once per run.
 if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
     say "vm run pow10(3)" "ok (1000)"

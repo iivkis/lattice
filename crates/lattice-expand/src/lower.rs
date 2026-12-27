@@ -10771,23 +10771,21 @@ impl<'a> Lowerer<'a> {
                     label: t.label,
                 })
             }
-            ExprKind::MacroCall { name, .. } => {
-                // Builtin forms are validated by the parser (§3.4); their
-                // lowering is not implemented yet (D-35), so they are reported
-                // as such rather than as an unknown user macro.
-                let (msg, sub) = if lattice_parser::builtin_fmt::is_builtin(&name.name) {
-                    (
-                        format!("builtin `{}!` is recognised and validated, but its String/core::fmt expansion is not implemented yet", name.name),
-                        "BUILTIN_UNLOWERED",
-                    )
-                } else {
-                    (
+            ExprKind::MacroCall { name, tokens, .. } => {
+                // The five builtin formatting forms are not user macros: the
+                // parser validates them at the literal (§3.4) and this pass
+                // expands them into `String` assembly and one write (§12.2).
+                if lattice_parser::builtin_fmt::is_builtin(&name.name) {
+                    return self.lower_builtin_fmt(name, tokens, e.span);
+                }
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Macro,
+                        name.span,
                         format!("macro `{}` was not expanded before lowering", name.name),
-                        "UNEXPANDED",
                     )
-                };
-                self.diags
-                    .push(Diagnostic::new(ErrorCode::Macro, name.span, msg).with_subcode(sub));
+                    .with_subcode("UNEXPANDED"),
+                );
                 Ok(Typed::unit(e.span))
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
@@ -12648,6 +12646,344 @@ impl<'a> Lowerer<'a> {
             _ => return Ok(None),
         };
         Ok(Some(typed))
+    }
+
+    /// Expand one builtin formatting form (§3.4, §12.2).
+    ///
+    /// The parser has already validated the literal and the argument count; this
+    /// is the typed half the specification places here: the arguments are
+    /// ordinary expressions evaluated left to right exactly once, and the result
+    /// is built as an `own String` by appending literal runs and rendered
+    /// arguments. `format!` returns that string; `print!`/`println!` (resp.
+    /// `eprint!`/`eprintln!`) append the newline, write the finished string once
+    /// and free it. The write is the only effectful step and it carries `stdio`
+    /// (§4.4), which is what makes the capability requirement bite: a function
+    /// that prints must declare `eff(stdio)`, and declaring it without a
+    /// reachable `&Cap[stdio]` is `E3005`.
+    ///
+    /// Rendering is type-directed because the hole decides it: `{}` and `{:?}`
+    /// of a scalar are the same decimal/`true`/`'c'` text, `&str`/`String` pass
+    /// through (Debug adds the quotes and escapes), and any other value is
+    /// rendered by its derived `Debug` traversal, whose schema this pass knows
+    /// and the call site does not. A type with no `#[derive(Debug)]` cannot be
+    /// formatted, and `{}` on a user type asks for a `Display` impl that this
+    /// implementation does not synthesize — both are diagnosed at the hole
+    /// rather than silently rendered as something else.
+    fn lower_builtin_fmt(
+        &mut self,
+        name: &Ident,
+        tokens: &[lattice_ast::surface::TokenTree],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        use lattice_parser::builtin_fmt::{self, Segment};
+
+        let spec = |message: String| Diagnostic::new(ErrorCode::Parse, span, message);
+        let form = name.name.as_str();
+        let Some((literal, raw_args)) = builtin_fmt::call_parts(form, tokens) else {
+            return Err(spec(format!(
+                "`{form}!` reached lowering in a shape the format checker never accepts (SPEC §3.4)"
+            ))
+            .with_subcode("FMT_SPEC"));
+        };
+        let segments = builtin_fmt::segments(&literal).map_err(|why| {
+            spec(format!(
+                "malformed format string in `{form}!`: {why} (SPEC §3.4)"
+            ))
+            .with_subcode("FMT_SPEC")
+        })?;
+        let holes = segments
+            .iter()
+            .filter(|segment| !matches!(segment, Segment::Text(_)))
+            .count();
+        if holes != raw_args.len() {
+            return Err(spec(format!(
+                "`{form}!` format string has {holes} placeholder(s) but {} argument(s) were given (SPEC §3.4)",
+                raw_args.len()
+            ))
+            .with_subcode("FMT_ARITY"));
+        }
+        // Left-to-right, exactly once: every argument is lowered before the
+        // accumulator exists, so a `?` inside an argument cannot leak the
+        // string being assembled.
+        let mut arguments = Vec::with_capacity(raw_args.len());
+        let mut label = Label::Public;
+        for tokens in &raw_args {
+            let argument = lattice_parser::parser::parse_expr_tokens(tokens, false, false)
+                .map_err(|_| {
+                    spec(format!(
+                        "an argument of `{form}!` could not be read as an expression (SPEC §3.4)"
+                    ))
+                    .with_subcode("FMT_SPEC")
+                })?;
+            let typed = self.lower_expr(&argument)?;
+            label = label.join(typed.label);
+            arguments.push(typed);
+        }
+        let string_ty = Type::new(TypeKind::Own(Box::new(path_type("String", span))), span);
+        let acc = self.fmt_new_string(span);
+        let mut holes = arguments.into_iter();
+        for segment in segments {
+            match segment {
+                Segment::Text(text) => self.fmt_push_text(acc, &text, span),
+                Segment::Display | Segment::Debug => {
+                    let debug = matches!(segment, Segment::Debug);
+                    let argument = holes.next().expect("arity was checked above");
+                    self.fmt_push_value(acc, argument, debug, span)?;
+                }
+            }
+        }
+        if form == "format" {
+            return Ok(Typed {
+                op: Operand::Value(acc),
+                ty: string_ty,
+                label,
+            });
+        }
+        let newline_form = matches!(form, "println" | "eprintln");
+        if newline_form {
+            self.fmt_push_text(acc, "\n", span);
+        }
+        // §4.4 says a `Secret`-labelled value may not reach a log. That rule is
+        // not enforced here, because this pass has no label to enforce it on:
+        // nothing propagates a flow label yet, so every operand is `Public` and a
+        // check on `label` would be a branch that can never be taken. The write
+        // is where such a rule belongs when labels exist (DEVIATIONS D-35).
+        let _ = &label;
+        let fd = if matches!(form, "eprint" | "eprintln") {
+            2
+        } else {
+            1
+        };
+        let fd = self.const_operand(fd, path_type("i64", span));
+        self.fmt_void_call("__lat_io_write", vec![acc, fd], span);
+        self.fmt_void_call("__lat_str_free", vec![acc], span);
+        Ok(Typed::unit(span))
+    }
+
+    fn fmt_new_string(&mut self, span: Span) -> ValueId {
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_new".to_string()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        let string_ty = Type::new(TypeKind::Own(Box::new(path_type("String", span))), span);
+        self.annotate_call(value, vec![], vec![string_ty], BTreeMap::new());
+        value
+    }
+
+    fn fmt_void_call(&mut self, target: &str, operands: Vec<ValueId>, span: Span) {
+        let nargs = operands.len() as u32;
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(target.to_string()),
+                nargs,
+            },
+            operands,
+            vec![],
+        );
+        self.annotate_call(value, vec![], vec![Type::unit(span)], BTreeMap::new());
+    }
+
+    /// Append one literal run. The literal is a `&str` constant, so this is the
+    /// same `push_str` an author would write by hand.
+    fn fmt_push_text(&mut self, acc: ValueId, text: &str, span: Span) {
+        let literal = self.materialise(&Typed {
+            op: Operand::Lit(LitVal::Str(text.to_string())),
+            ty: borrowed_type(path_type("str", span), span),
+            label: Label::Public,
+        });
+        self.fmt_void_call("__lat_str_push", vec![acc, literal], span);
+    }
+
+    /// Append one `{}`/`{:?}` hole, rendered by its static type.
+    fn fmt_push_value(
+        &mut self,
+        acc: ValueId,
+        argument: Typed,
+        debug: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let head = head_name(&argument.ty);
+        // The debug-mode flag: the holes whose Display and Debug texts differ
+        // (a `char` is `'c'` with quotes, a `&str` is `"…"` with escapes) read
+        // it; an integer prints the same digits either way and ignores it.
+        let mode = |this: &mut Self, flag: bool| -> ValueId {
+            this.const_operand(i128::from(flag), path_type("u64", span))
+        };
+        match head.as_str() {
+            "str" | "String" => {
+                let value = self.materialise(&argument);
+                let target = if debug {
+                    "__lat_str_push_debug"
+                } else {
+                    "__lat_str_push"
+                };
+                self.fmt_void_call(target, vec![acc, value], span);
+            }
+            "bool" => {
+                // A `bool` is `i1` in the LIR and the runtime formatter takes it
+                // that way: erasure has no `Bool` → `Int` cast, and widening it
+                // here would be the only cast in this expansion that changes a
+                // value's LIR type without a source construct asking for it.
+                let value = self.materialise(&argument);
+                let flag = mode(self, debug);
+                self.fmt_void_call("__lat_str_push_bool", vec![acc, value, flag], span);
+            }
+            "char" => {
+                let value = self.materialise(&argument);
+                let flag = mode(self, debug);
+                self.fmt_void_call("__lat_str_push_char", vec![acc, value, flag], span);
+            }
+            "u8" | "u16" | "u32" | "u64" => {
+                let wide = self.fmt_widen(&argument, "u64", span);
+                let flag = mode(self, debug);
+                self.fmt_void_call("__lat_str_push_u64", vec![acc, wide, flag], span);
+            }
+            "i8" | "i16" | "i32" | "i64" => {
+                let wide = self.fmt_widen(&argument, "i64", span);
+                let flag = mode(self, debug);
+                self.fmt_void_call("__lat_str_push_i64", vec![acc, wide, flag], span);
+            }
+            "f16" | "bf16" | "f32" | "f64" => {
+                // §12.2 requires shortest-round-trip float rendering, which is a
+                // rendering rule of its own and not a variant of the integer one;
+                // saying so is better than printing a float through the integer
+                // path or refusing it as a missing `Display` impl.
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "formatting a `{head}` is not implemented: §12.2 requires shortest-round-trip \
+                         float rendering and the expansion has no rule for it yet (DEVIATIONS D-35)"
+                    ),
+                )
+                .with_subcode("FMT_FLOAT"));
+            }
+            other => {
+                if !debug {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{{}}` on a `{other}` value needs `core::fmt::Display` (SPEC §12.2); \
+                             this implementation has it for scalars and strings, not for named types — \
+                             use `{{:?}}` with `#[derive(Debug)]` (DEVIATIONS D-35)"
+                        ),
+                    )
+                    .with_subcode("FMT_DISPLAY"));
+                }
+                let derived = crate::types::head_name(argument.ty.strip_mode());
+                if !self
+                    .table
+                    .derived_impls
+                    .contains(&("Debug".to_string(), derived.clone()))
+                {
+                    // A named type can gain the trait; a tuple, an array or a
+                    // slice cannot, and telling the author to derive `Debug` for
+                    // one of those would be advice that does not exist.
+                    let named = self.table.structs.contains_key(&derived)
+                        || self.table.enums.contains_key(&derived);
+                    return Err(if named {
+                        Diagnostic::new(
+                            ErrorCode::Derive,
+                            span,
+                            format!(
+                                "`{{:?}}` needs `Debug` for `{derived}`; add `#[derive(Debug)]` (SPEC §12.2)"
+                            ),
+                        )
+                        .with_subcode("DERIVE_MISSING")
+                    } else {
+                        Diagnostic::new(
+                            ErrorCode::Type,
+                            span,
+                            format!(
+                                "`{{:?}}` of a `{other}` is not implemented: the expansion renders \
+                                 scalars, strings and `#[derive(Debug)]` types (DEVIATIONS D-35)"
+                            ),
+                        )
+                        .with_subcode("FMT_UNSUPPORTED")
+                    });
+                }
+                if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                    &argument.ty,
+                    &self.generic_names,
+                    self.table,
+                    "to-string",
+                    span,
+                ) {
+                    return Err(diagnostic);
+                }
+                let rendered = self.fmt_derived_to_string(&argument, span)?;
+                self.fmt_void_call("__lat_str_push", vec![acc, rendered], span);
+                self.fmt_void_call("__lat_str_free", vec![rendered], span);
+            }
+        }
+        Ok(())
+    }
+
+    /// `__lat_derive_render:<schema>(value)`: the text of the derived `Debug`
+    /// traversal (§12.2). The schema is per type and is built here, at the
+    /// hole, where the static type is known; the text is appended to the line
+    /// being assembled rather than wrapped in a `Result` the hole would have to
+    /// unwrap again.
+    fn fmt_derived_to_string(
+        &mut self,
+        argument: &Typed,
+        span: Span,
+    ) -> Result<ValueId, Diagnostic> {
+        let mut builder = crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
+        builder.with_generics(&self.generic_names);
+        let schema = builder.for_type(&argument.ty).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Derive,
+                span,
+                "could not construct a typed traversal schema for a `{:?}` argument",
+            )
+            .with_subcode("DERIVE_UNKNOWN")
+        })?;
+        let schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
+        let value = self.materialise(argument);
+        let rendered = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(format!("__lat_derive_render:{schema_hex}")),
+                nargs: 1,
+            },
+            vec![value],
+            vec![],
+        );
+        self.annotate_call(
+            rendered,
+            vec![argument.ty.clone()],
+            vec![borrowed_type(path_type("str", span), span)],
+            BTreeMap::new(),
+        );
+        Ok(rendered)
+    }
+
+    /// Widen a scalar to the width a runtime formatter takes, without changing
+    /// the value: `zext` for an unsigned source, `sext` for a signed one. A
+    /// narrowing cast would be the only alternative and it would be a silent
+    /// truncation of the number being printed.
+    fn fmt_widen(&mut self, argument: &Typed, to: &str, span: Span) -> ValueId {
+        let from = type_key(&argument.ty);
+        if from == to {
+            return self.materialise(argument);
+        }
+        let operand = self.materialise(argument);
+        let value = self.emit(
+            Op::Cast {
+                kind: lattice_ast::core::CastKind::IntToInt,
+                from,
+                to: to.to_string(),
+            },
+            vec![operand],
+            vec![],
+        );
+        self.set_result_ty(value, path_type(to, span));
+        value
     }
 
     /// The `String` methods of §12.2, executed by the owned-string runtime.

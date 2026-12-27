@@ -130,6 +130,15 @@ pub fn execute(
                 .map(ok);
             Ok(DerivedResult::plain(format_outcome(result)?))
         }
+        // The formatting expansion (§3.4 `format!`) needs the debug text
+        // itself, not the `Result[String, FmtErr]` a library-facing
+        // `to_string` returns: it appends the bytes to the line it is
+        // assembling. Same traversal, no wrapper.
+        "render" => {
+            require_args(args, 1, operation)?;
+            let text = debug_value(&schema, schema.root, &args[0], 0)?;
+            Ok(DerivedResult::plain(Value::Str(text)))
+        }
         "to-json" => {
             require_args(args, 1, operation)?;
             let result = serialize_json(&schema, schema.root, &args[0], 0)

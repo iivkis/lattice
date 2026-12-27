@@ -461,6 +461,27 @@ fn collect_expr_mentions(e: &Expr, out: &mut BTreeSet<String>, fields: &mut BTre
             }
         }
         ExprKind::Closure { body, .. } => collect_expr_mentions(body, out, fields),
+        // A builtin formatting form keeps its arguments as token trees until
+        // lowering (§3.4), so a name used only inside a `format!` hole would not
+        // be seen by this walk — and a private function called only there was
+        // reported as `E7001` unreachable. Every identifier in the invocation is
+        // treated as a mention: a conservative over-approximation, which can lose
+        // a dead-declaration finding but cannot invent one.
+        ExprKind::MacroCall { tokens, .. } => {
+            let mut pending: Vec<&lattice_ast::surface::TokenTree> = tokens.iter().collect();
+            while let Some(tt) = pending.pop() {
+                match tt {
+                    lattice_ast::surface::TokenTree::Leaf(token) => {
+                        if let lattice_ast::tok::TokenKind::Ident(name) = &token.kind {
+                            out.insert(name.clone());
+                        }
+                    }
+                    lattice_ast::surface::TokenTree::Delimited { inner, .. } => {
+                        pending.extend(inner.iter());
+                    }
+                }
+            }
+        }
         ExprKind::StructLit {
             path,
             fields: fs,
