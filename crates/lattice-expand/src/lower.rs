@@ -29,8 +29,10 @@ use lattice_ast::surface::{
     Path, Pattern, Stmt, Type, TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
-use lattice_core::cert_check::{AxiomApp, ProofCert};
-use lattice_core::{CaptureCert, Goal, Label, LinExpr, MonoidProp, ProductGoal, VarRange};
+use lattice_core::cert_check::{AxiomApp, Farkas, LiaTree, ProofCert};
+use lattice_core::{
+    CaptureCert, Fraction, Goal, Label, LinExpr, MonoidProp, ProductGoal, Summary, VarRange,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3192,6 +3194,91 @@ struct FoldSpec {
 // `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
 // that later stages (`stream` state, `chor` locality, LIR emission) consume; they
 // are recorded now so that Core never has to be re-derived from Surface.
+/// The slice of the accumulated context one obligation gets.
+#[derive(Default)]
+struct Attachment {
+    /// Facts the obligation may use, in context order.
+    facts: Vec<LinExpr>,
+    /// Derived facts with their derivations, attached one per summary.
+    summaries: Vec<Summary>,
+    /// Range facts, restricted to the variables this obligation mentions.
+    ranges: Vec<(String, VarRange)>,
+    /// Every variable the obligation mentions, including summary roots.
+    variables: BTreeSet<String>,
+}
+
+/// A telescoped definition: `x = scale*root + offset`, where `root` is the first
+/// variable of the chain that is not itself a translation.
+///
+/// The two facts `x - scale*root - offset <= 0` and its negation follow from the
+/// definition facts along the chain. Composing them once, at the definition, is
+/// what keeps an obligation from carrying the chain: the summary is one fact (with
+/// its own derivation) where the raw context had one fact per step.
+///
+/// An entry exists only when both of its facts are representable, and it names the
+/// definition it replaces, so an obligation can drop that definition by value. The
+/// same equality reaches `hyps` through paths that do not go through
+/// `add_ghost_eq`, and a copy left behind re-opens the chain.
+#[derive(Clone)]
+struct SpineEntry {
+    root: String,
+    /// Non-negative: negative multiples cannot be composed with non-negative
+    /// Farkas weights, so those definitions get no summary.
+    scale: i128,
+    offset: i128,
+    /// The definition itself, `x - b <= 0` and `b - x <= 0`. The same equality
+    /// reaches `hyps` through paths that do not go through `add_ghost_eq`, so it is
+    /// recognised by value — and only for a variable whose summary this obligation
+    /// actually attached, so nothing is dropped without being replaced.
+    definition: (LinExpr, LinExpr),
+    /// Declared facts each derivation uses, in weight order: this step's
+    /// definition, then the parent summary's premises of the same direction.
+    forward_premises: Vec<LinExpr>,
+    backward_premises: Vec<LinExpr>,
+    forward_weights: Vec<Fraction>,
+    backward_weights: Vec<Fraction>,
+}
+
+impl SpineEntry {
+    /// `x - scale*root - offset <= 0`
+    fn forward_fact(&self, var: &str) -> Option<LinExpr> {
+        let root = LinExpr::var(self.root.clone()).checked_scale(self.scale)?;
+        let expr = LinExpr::var(var).checked_sub(&root)?;
+        expr.checked_sub(&LinExpr::constant(self.offset))
+    }
+
+    /// `scale*root + offset - x <= 0`
+    fn backward_fact(&self, var: &str) -> Option<LinExpr> {
+        self.forward_fact(var)?.checked_neg()
+    }
+
+    /// Whether `hypothesis` is this definition, in either direction.
+    fn holds_definition(&self, hypothesis: &LinExpr) -> bool {
+        hypothesis == &self.definition.0 || hypothesis == &self.definition.1
+    }
+}
+
+/// `expr` is a bare variable: `x`.
+fn is_plain_variable(expr: &LinExpr) -> bool {
+    expr.coeffs.len() == 1 && expr.constant == 0 && expr.coeffs.values().next() == Some(&1)
+}
+
+/// `b` in `a = b` mentions exactly one variable, and it is not `a` itself: with
+/// `ab = a - b` in hand, that means `ab` has two variables, one of them `a`.
+fn b_is_single_variable(ab: &LinExpr, var: &str) -> bool {
+    ab.coeffs.len() == 2 && ab.coeffs.contains_key(var)
+}
+
+/// Split `ab = var - (coefficient*`source` + constant)` into its parts.
+fn affine_step(ab: &LinExpr, var: &str) -> Option<(String, i128, i128)> {
+    let (source, coefficient) = ab.coeffs.iter().find(|(name, _)| name.as_str() != var)?;
+    Some((
+        source.clone(),
+        coefficient.checked_neg()?,
+        ab.constant.checked_neg()?,
+    ))
+}
+
 #[allow(dead_code)]
 pub struct Lowerer<'a> {
     table: &'a TypeTable,
@@ -3232,6 +3319,9 @@ pub struct Lowerer<'a> {
     env: Vec<BTreeMap<String, Bind>>,
     /// Linear hypotheses in force (loop guards, branch refinements, ranges).
     hyps: Vec<LinExpr>,
+    /// Telescoped definitions in force. Cleared whenever `hyps` is restored or
+    /// captured, because a summary may only restate facts the current path has.
+    spine: HashMap<String, SpineEntry>,
     /// Entry state for each lexical scope. Nested scopes restore their outer
     /// ghost context; the function-body scope is retained for its tail
     /// postcondition.
@@ -3356,6 +3446,7 @@ impl<'a> Lowerer<'a> {
             rets: Vec::new(),
             env: vec![BTreeMap::new()],
             hyps: Vec::new(),
+            spine: HashMap::new(),
             scope_snapshots: Vec::new(),
             ranges: BTreeMap::new(),
             ctx: vec![Ctx::Fn],
@@ -4158,17 +4249,21 @@ impl<'a> Lowerer<'a> {
         statement: impl Into<String>,
     ) -> Goal {
         let statement = statement.into();
+        let attachment = self.relevant_context(std::iter::once(&conclusion).chain(extra.iter()));
         let mut g = Goal::new(statement);
-        for h in self.relevant_context(std::iter::once(&conclusion).chain(extra.iter())) {
-            g = g.assume(h, "context");
+        for h in &attachment.facts {
+            g = g.assume(h.clone(), "context");
+        }
+        for summary in attachment.summaries {
+            g = g.with_summary(summary);
+        }
+        for (variable, range) in attachment.ranges {
+            g = g.with_range(variable, range);
         }
         for h in extra {
             g = g.assume(h.clone(), "context");
         }
-        // A binding's own variable is also itself a variable of the goal; the
-        // range facts are carried by the hypotheses above.
         g = g.with_conclusion(conclusion);
-        g.ranges = self.ranges.clone();
         g
     }
 
@@ -4178,15 +4273,20 @@ impl<'a> Lowerer<'a> {
         extra: &[LinExpr],
         statement: impl Into<String>,
     ) -> Goal {
-        let context = self.relevant_context(product.factors.iter().chain(extra.iter()));
+        let attachment = self.relevant_context(product.factors.iter().chain(extra.iter()));
         let mut g = Goal::new(statement).with_product(product);
-        for h in context {
-            g = g.assume(h, "context");
+        for h in &attachment.facts {
+            g = g.assume(h.clone(), "context");
+        }
+        for summary in attachment.summaries {
+            g = g.with_summary(summary);
+        }
+        for (variable, range) in attachment.ranges {
+            g = g.with_range(variable, range);
         }
         for h in extra {
             g = g.assume(h.clone(), "context");
         }
-        g.ranges = self.ranges.clone();
         g
     }
 
@@ -4197,12 +4297,24 @@ impl<'a> Lowerer<'a> {
     /// Attachment is decided here, when the obligation is built, instead of being
     /// left to the solver to rediscover from the whole prefix. Dropping an
     /// assumption can only strengthen the obligation, so the filter cannot make a
-    /// proof unsound; what it can do is fail to prove something that a fact
-    /// outside the cone would have decided, which the TCB then rejects rather
-    /// than accepts.
-    fn relevant_context<'e>(&self, seeds: impl Iterator<Item = &'e LinExpr>) -> Vec<LinExpr> {
+    /// proof unsound; what it can do is fail to prove something a dropped fact
+    /// would have decided, which the TCB then rejects rather than accepts.
+    ///
+    /// A variable with a spine entry contributes its summary *instead of* its
+    /// definition: the definition is dropped in the same step that attaches the
+    /// summary, and the walk continues from the summary's root instead of from the
+    /// intermediate variables of the chain. Dropping and attaching are one
+    /// decision on purpose — a dropped definition without a summary is a lost fact,
+    /// and a summary next to its own definition is what makes the reduction
+    /// expensive again.
+    ///
+    /// A variable whose summary cannot be represented keeps its definitions and is
+    /// walked like any other, so the fallback is the previous behaviour rather than
+    /// a hole.
+    fn relevant_context<'e>(&self, seeds: impl Iterator<Item = &'e LinExpr>) -> Attachment {
+        let mut attachment = Attachment::default();
         if self.hyps.is_empty() {
-            return Vec::new();
+            return attachment;
         }
         // One pass to index which hypotheses mention which variable, so the walk
         // visits each hypothesis at most once instead of scanning the context per
@@ -4213,38 +4325,167 @@ impl<'a> Lowerer<'a> {
                 index.entry(name.as_str()).or_default().push(position);
             }
         }
-        let mut keep = vec![false; self.hyps.len()];
-        let mut visited: HashSet<&str> = HashSet::new();
-        let mut queue: Vec<&str> = Vec::new();
-        for seed in seeds {
-            queue.extend(seed.coeffs.keys().map(String::as_str));
+        let seeds: Vec<&str> = seeds
+            .flat_map(|seed| seed.coeffs.keys().map(String::as_str))
+            .collect();
+        // Attaching a summary makes the definitions it replaces droppable, and a
+        // dropped definition can take its other variables out of the cone — which
+        // can make a further summary the only way to reach a fact. So the walk is a
+        // fixpoint: repeat it until the set of attached summaries stops growing.
+        let (attached, keep) = self.walk_context(&index, &seeds);
+        for (position, hypothesis) in self.hyps.iter().enumerate() {
+            if hypothesis.coeffs.is_empty() && hypothesis.constant > 0 {
+                // A constant contradiction closes any goal; keep it.
+                attachment.facts.push(hypothesis.clone());
+                continue;
+            }
+            if keep[position] {
+                attachment.facts.push(hypothesis.clone());
+            }
         }
+        for variable in &attached {
+            if let Some(entry) = self.spine.get(variable) {
+                if let (Some(forward), Some(backward)) =
+                    (entry.forward_fact(variable), entry.backward_fact(variable))
+                {
+                    // The facts enter the context through `summaries` only: adding
+                    // them here as well would put every summary fact in the context
+                    // twice, which is both wasted work and, for the reduction, two
+                    // identical rows to keep straight.
+                    attachment.summaries.push(Summary {
+                        fact: forward,
+                        premises: entry.forward_premises.clone(),
+                        derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(
+                            entry.forward_weights.clone(),
+                        ))),
+                    });
+                    attachment.summaries.push(Summary {
+                        fact: backward,
+                        premises: entry.backward_premises.clone(),
+                        derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(
+                            entry.backward_weights.clone(),
+                        ))),
+                    });
+                }
+            }
+        }
+        let mut variables = attached.clone();
+        variables.extend(seeds.iter().map(|seed| seed.to_string()));
+        for (position, hypothesis) in self.hyps.iter().enumerate() {
+            if keep[position] {
+                variables.extend(hypothesis.coeffs.keys().cloned());
+            }
+        }
+        for variable in &variables {
+            attachment.variables.insert(variable.clone());
+            if let Some(range) = self.ranges.get(variable) {
+                attachment.ranges.push((variable.clone(), range.clone()));
+                continue;
+            }
+            // A summarised variable inherits the range its summary implies: the
+            // definition that used to give it one is not in the context any more,
+            // and the box fragment needs a bound per variable to decide at all.
+            if let Some(range) = self.implied_range(variable) {
+                attachment.ranges.push((variable.clone(), range));
+            }
+        }
+        attachment
+    }
+
+    /// One walk of the context. Returns the variables whose summaries this walk
+    /// attaches, and which hypotheses it keeps.
+    fn walk_context(
+        &self,
+        index: &HashMap<&str, Vec<usize>>,
+        seeds: &[&str],
+    ) -> (HashSet<String>, Vec<bool>) {
+        // A summary answers a question about one variable ("is this in range?", "can
+        // this be added?"). A goal that relates several variables needs the relation
+        // between them, which is the definitions — so such a goal keeps them and the
+        // walk stays exactly as it was before summaries existed.
+        let summarised = seeds.len() == 1;
+        let mut keep = vec![false; self.hyps.len()];
+        let mut summaries: HashSet<String> = HashSet::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: Vec<&str> = seeds.to_vec();
         while let Some(variable) = queue.pop() {
             if !visited.insert(variable) {
+                continue;
+            }
+            let entry = if summarised {
+                self.spine.get(variable)
+            } else {
+                None
+            };
+            if let Some(entry) = entry {
+                // A summarised variable stands for its summary: the root joins the
+                // walk, the intermediate variables of the chain do not.
+                summaries.insert(variable.to_string());
+                if entry.root.as_str() != variable {
+                    queue.push(entry.root.as_str());
+                }
                 continue;
             }
             let Some(positions) = index.get(variable) else {
                 continue;
             };
-            for position in positions {
-                if keep[*position] {
+            for position in positions.iter().copied() {
+                if keep[position] {
                     continue;
                 }
-                keep[*position] = true;
-                queue.extend(self.hyps[*position].coeffs.keys().map(String::as_str));
-            }
-        }
-        for (position, hypothesis) in self.hyps.iter().enumerate() {
-            if hypothesis.coeffs.is_empty() && hypothesis.constant > 0 {
+                // A definition of a summarised variable is replaced by that
+                // variable's summary, and the summary's root joins the walk. Both
+                // halves happen in this one place, so a dropped definition always
+                // has its summary attached instead.
+                let defined = if summarised {
+                    self.replaced_definition(&self.hyps[position])
+                } else {
+                    None
+                };
+                if let Some(defined) = defined {
+                    if let Some(entry) = self.spine.get(&defined) {
+                        summaries.insert(defined.clone());
+                        if entry.root.as_str() != defined {
+                            queue.push(entry.root.as_str());
+                        }
+                    }
+                    continue;
+                }
                 keep[position] = true;
+                queue.extend(self.hyps[position].coeffs.keys().map(String::as_str));
             }
         }
-        self.hyps
-            .iter()
-            .zip(keep)
-            .filter(|(_, keep)| *keep)
-            .map(|(hypothesis, _)| hypothesis.clone())
-            .collect()
+        (summaries, keep)
+    }
+
+    /// The summarised variable whose definition `hypothesis` is, if any.
+    fn replaced_definition(&self, hypothesis: &LinExpr) -> Option<String> {
+        hypothesis.coeffs.keys().find_map(|name| {
+            self.spine
+                .get(name)
+                .filter(|entry| entry.holds_definition(hypothesis))
+                .map(|_| name.clone())
+        })
+    }
+
+    /// The range `x = scale*root + offset` implies for `x`, when `x` has no range
+    /// of its own and the root has one. `scale` is non-negative by construction, so
+    /// the interval maps monotonically.
+    fn implied_range(&self, variable: &str) -> Option<VarRange> {
+        let entry = self.spine.get(variable)?;
+        let root = self.ranges.get(&entry.root)?;
+        let map = |bound: i128| bound.checked_mul(entry.scale)?.checked_add(entry.offset);
+        Some(VarRange {
+            lo: match root.lo {
+                Some(lo) => Some(map(lo)?),
+                None => None,
+            },
+            hi: match root.hi {
+                Some(hi) => Some(map(hi)?),
+                None => None,
+            },
+            integer: true,
+        })
     }
 
     /// Run a loop-step obligation with the hypotheses and ranges from the
@@ -4685,10 +4926,143 @@ impl<'a> Lowerer<'a> {
         // Keep both directions together.  If either subtraction overflows,
         // omit the equality rather than storing one wrapped direction and
         // accidentally treating an inequality as an equality.
-        if let (Some(ab), Some(ba)) = (a.clone().checked_sub(&b), b.clone().checked_sub(&a)) {
-            self.hyps.push(ab);
-            self.hyps.push(ba);
+        let Some((ab, ba)) = a.clone().checked_sub(&b).zip(b.clone().checked_sub(&a)) else {
+            return;
+        };
+        self.hyps.push(ab.clone());
+        self.hyps.push(ba.clone());
+        self.record_spine(&a, &b, &ab, &ba);
+    }
+
+    /// Record the telescoped form of a definition `a = b`, when `a` is a plain
+    /// variable and `b` is affine in a single variable.
+    ///
+    /// The summary is composed from this definition and the parent's summary, so
+    /// its derivation is a two-term Farkas combination with the parent's weights
+    /// scaled by this step's coefficient. Anything that does not fit that shape
+    /// (several variables, a negative multiple, overflow, a definition that
+    /// mentions its own variable) gets no summary: the raw facts stay and the
+    /// obligation keeps carrying them.
+    fn record_spine(&mut self, a: &LinExpr, b: &LinExpr, ab: &LinExpr, ba: &LinExpr) {
+        // The equality arrives in both argument orders from different paths;
+        // normalise to the plain-variable side so every copy lands in one entry.
+        let (var, definition) = if is_plain_variable(a) {
+            let Some(name) = a.coeffs.keys().next().cloned() else {
+                return;
+            };
+            (name, ab.clone())
+        } else if is_plain_variable(b) {
+            // The other argument order: `ba = b - a` is exactly the shape the
+            // composition wants, and this is the copy that used to escape.
+            let Some(name) = b.coeffs.keys().next().cloned() else {
+                return;
+            };
+            (name, ba.clone())
+        } else {
+            return;
+        };
+        let Some((source, coefficient, constant)) = affine_step(&definition, &var) else {
+            self.spine.remove(&var);
+            return;
+        };
+        if !b_is_single_variable(&definition, &var) || coefficient < 0 {
+            self.spine.remove(&var);
+            return;
         }
+        // `x = y` between two ghost names is an alias, not a translation: the
+        // summary would be the definition itself. Compressing it buys nothing and
+        // hides whatever the aliased variable stands for, so aliases keep their
+        // facts and stay walkable.
+        if definition.constant == 0 && definition.coeffs.len() == 2 && coefficient == 1 {
+            self.spine.remove(&var);
+            return;
+        }
+        let previous = self.spine.remove(&var);
+        // Compose with the *source's* summary, not with this variable's previous
+        // one: the chain is `x = k*y + c` over `y = k'*root + c'`.
+        let parent = self.spine.get(&source).cloned();
+        let (
+            root,
+            scale,
+            offset,
+            forward_premises,
+            backward_premises,
+            forward_weights,
+            backward_weights,
+        ) = match parent.as_ref() {
+            Some(parent) => {
+                let Some(scale) = parent.scale.checked_mul(coefficient) else {
+                    return;
+                };
+                let Some(shift) = parent.offset.checked_mul(coefficient) else {
+                    return;
+                };
+                let Some(offset) = shift.checked_add(constant) else {
+                    return;
+                };
+                let mut forward_premises = vec![definition.clone()];
+                forward_premises.extend(parent.forward_premises.iter().cloned());
+                let mut backward_premises = vec![definition.clone()];
+                backward_premises.extend(parent.backward_premises.iter().cloned());
+                let step = Fraction::from_int(coefficient);
+                let mut forward = vec![Fraction::one()];
+                forward.extend(parent.forward_weights.iter().map(|w| w.mul(step)));
+                let mut backward = vec![Fraction::one()];
+                backward.extend(parent.backward_weights.iter().map(|w| w.mul(step)));
+                (
+                    parent.root.clone(),
+                    scale,
+                    offset,
+                    forward_premises,
+                    backward_premises,
+                    forward,
+                    backward,
+                )
+            }
+            None => (
+                source,
+                coefficient,
+                constant,
+                vec![definition.clone()],
+                vec![definition
+                    .clone()
+                    .checked_neg()
+                    .unwrap_or_else(|| definition.clone())],
+                vec![Fraction::one()],
+                vec![Fraction::one()],
+            ),
+        };
+        let entry = SpineEntry {
+            root,
+            scale,
+            offset,
+            definition: (
+                definition.clone(),
+                definition
+                    .clone()
+                    .checked_neg()
+                    .unwrap_or_else(|| definition.clone()),
+            ),
+            forward_premises,
+            backward_premises,
+            forward_weights,
+            backward_weights,
+        };
+        // An unrepresentable summary must leave the definitions alone.
+        if entry.forward_fact(&var).is_none() || entry.backward_fact(&var).is_none() {
+            return;
+        }
+        if previous.is_some() {
+            if let Some(mut old) = previous {
+                if old.root == entry.root && old.scale == entry.scale && old.offset == entry.offset
+                {
+                    old.definition = entry.definition;
+                    self.spine.insert(var, old);
+                    return;
+                }
+            }
+        }
+        self.spine.insert(var, entry);
     }
 
     fn normalize_contract_expr_versioned(&self, e: &Expr) -> Option<Expr> {

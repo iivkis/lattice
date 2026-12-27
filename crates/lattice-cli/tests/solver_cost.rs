@@ -129,3 +129,35 @@ fn an_unrelated_prefix_is_not_carried_into_the_obligation() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert!(!text.contains("E2002"), "{text}");
 }
+
+/// A goal that genuinely relates two links of a chain is decided from the
+/// telescoped summary, not from the chain: `assert a{n} == a0 + n` holds because
+/// the definition `a{i} = a{i-1} + 1` contributes a summary `a{i} = a0 + i` with
+/// its own derivation, and the TCB re-derives that derivation from the
+/// definitions it was built from.
+#[test]
+fn a_summary_decides_a_relational_goal_across_a_chain() {
+    let steps = 24;
+    let mut src = String::from(
+        "pub fn f(n: u64) -> u64\n  requires n < 100\n  eff() cost(time <= 512, work <= 512, mem = 0)\n{\n  let a0 = n + 1u64;\n",
+    );
+    for i in 1..=steps {
+        src.push_str(&format!("  let a{i} = a{} + 1u64;\n", i - 1));
+    }
+    src.push_str(&format!(
+        "  assert a{steps} == a0 + {steps}u64;\n  a{steps}\n}}\n"
+    ));
+    let path = scratch("summary_chain", &src);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    // The same program with the relation broken must still be rejected: the
+    // summary proves what follows from the definitions, not what the test wants.
+    let bad = src.replace(
+        &format!("assert a{steps} == a0 + {steps}u64"),
+        &format!("assert a{steps} == a0 + {}u64", steps + 1),
+    );
+    let path = scratch("summary_chain_bad", &bad);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    assert_ne!(output.status.code(), Some(0), "{}", stdout(&output));
+}
