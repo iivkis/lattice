@@ -42,11 +42,16 @@ fn stdout(out: &Output) -> String {
 
 const AGREEING: &str = "#[test]\npub fn adds() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  1u64 + 1u64 == 2u64\n}\n\n#[test]\npub fn units() -> bool\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  true\n}\n";
 
-/// One test, two honest answers: `u64::MAX << 1` is a trap in the VM (checked
-/// arithmetic — the exact value does not fit) and a wrapped `shl` in native. That is
-/// an open divergence (D-75), which is what makes it the fixture for "which executor
-/// actually ran".
-const DIVERGING: &str = "#[test]\npub fn overflowing_shift() -> bool\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  (u64::MAX << 1u64) == 18446744073709551614u64\n}\n";
+/// `u64::MAX << 1` used to be the repository's one honest divergence: a trap in the
+/// VM and a wrapped `shl` natively. D-75 settled it the way §3.3 states the
+/// obligation — a shift owes its *amount*, not its value — so both executors now
+/// discard the bit that leaves the width and agree on `18446744073709551614`.
+const WRAPPING_SHIFT: &str = "#[test]\npub fn overflowing_shift() -> bool\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  (u64::MAX << 1u64) == 18446744073709551614u64\n}\n";
+
+/// The permanent asymmetry between the executors: the §12.2 derived-`Debug`
+/// traversal is a VM-side reflective walker with no native runtime (D-65). One
+/// executor runs this program; the other refuses it with its own diagnostic.
+const VM_ONLY: &str = "use std::fmt;\n\n#[derive(Debug)]\npub struct Outer { a: i64 }\n\n#[test]\npub fn formats_a_derived_debug() -> bool\n  eff() cost(time <= 8, work <= 8, mem <= 64)\n{\n  let text = try fmt::to_string(&Outer { a: 1 }) else |e| { return false; };\n  let ok = text.as_str() == \"Outer { a: 1 }\";\n  text.free();\n  ok\n}\n";
 
 #[test]
 fn both_executors_run_by_default() {
@@ -87,52 +92,59 @@ fn backend_native_runs_the_native_side_only() {
     );
 }
 
-/// The three modes are three different answers about the same program, and each one
-/// is the answer its executor actually produced.
+/// `u64::MAX << 1` wraps in both executors (D-75), so the modes now agree on the
+/// program that used to pin the divergence.
 #[test]
-fn each_backend_is_really_used() {
-    let p = file("diverges.lat", DIVERGING);
+fn a_shift_that_used_to_diverge_now_agrees() {
+    let p = file("wrapping.lat", WRAPPING_SHIFT);
     let path = p.to_str().unwrap();
 
-    // The VM refuses the overflowing shift, and says so.
     let vm = lat(&["test", path, "--backend", "vm"]);
     let text = stdout(&vm);
-    assert_eq!(vm.status.code(), Some(1), "{text}");
-    assert!(text.contains("FAILED  overflowing_shift"), "{text}");
-    assert!(text.contains("does not fit in u64"), "{text}");
-
-    // The native side wraps it and passes: two honest, different answers.
-    let native = lat(&["test", path, "--backend", "native"]);
-    let text = stdout(&native);
-    assert_eq!(native.status.code(), Some(0), "{text}");
-    assert!(
-        text.contains("ok      overflowing_shift (native, exit 0)"),
-        "{text}"
-    );
+    assert_eq!(vm.status.code(), Some(0), "{text}");
+    assert!(text.contains("ok      overflowing_shift (vm)"), "{text}");
 
     let both = lat(&["test", path]);
     let text = stdout(&both);
-    assert_eq!(both.status.code(), Some(1), "{text}");
-    assert!(text.contains("DIVERGED overflowing_shift"), "{text}");
+    assert_eq!(both.status.code(), Some(0), "{text}");
     assert!(
-        text.contains("VM saw trap") && text.contains("native saw exit 0"),
-        "the diagnosis must say what each executor saw: {text}"
+        text.contains("ok      overflowing_shift (vm == native)"),
+        "both executors must agree on a wrapping `<<`: {text}"
     );
+    assert!(!text.contains("DIVERGED"), "{text}");
 }
 
-/// A divergence is not a failing test: the JSON keeps them apart by code, and says
-/// which executors produced the verdicts.
+/// The three modes are three different answers about the same program, and each one
+/// is the answer its own executor produced: the derived-`Debug` traversal runs in the
+/// VM and cannot be built for a native target (D-65).
 #[test]
-fn a_divergence_is_a_diagnostic() {
-    let p = file("diverges-json.lat", DIVERGING);
-    let out = lat(&["test", p.to_str().unwrap(), "--backend", "both", "--json"]);
-    let text = stdout(&out);
-    assert_eq!(out.status.code(), Some(1), "{text}");
-    assert!(text.contains("\"code\":\"E5005\""), "{text}");
-    assert!(text.contains("\"backend\":\"both\""), "{text}");
-    assert!(text.contains("diverges"), "{text}");
-    assert!(text.contains("overflowing_shift"), "{text}");
-    assert!(text.contains("\"failed\":1"), "{text}");
+fn each_backend_is_really_used() {
+    let p = file("vm-only-runtime.lat", VM_ONLY);
+    let path = p.to_str().unwrap();
+
+    // The VM has the reflective walker, so the test runs there — and only there.
+    let vm = lat(&["test", path, "--backend", "vm"]);
+    let text = stdout(&vm);
+    assert_eq!(vm.status.code(), Some(0), "{text}");
+    assert!(text.contains("ok      formats_a_derived_debug (vm)"), "{text}");
+    assert!(!text.contains("native"), "{text}");
+
+    // Native asked for exactly what does not exist, and names the traversal.
+    let native = lat(&["test", path, "--backend", "native"]);
+    let text = stdout(&native);
+    assert_ne!(native.status.code(), Some(0), "{text}");
+    assert!(text.contains("FAILED"), "{text}");
+    assert!(text.contains("E5005"), "{text}");
+    assert!(text.contains("no runtime for this target"), "{text}");
+    assert!(text.contains("__lat_derive_debug"), "{text}");
+
+    // Both: the VM verdict stands and the comparison that did not happen is named
+    // rather than turned into a silent pass.
+    let both = lat(&["test", path]);
+    let text = stdout(&both);
+    assert!(text.contains("native: skipped: E5005"), "{text}");
+    assert!(text.contains("no runtime for this target"), "{text}");
+    assert!(text.contains("ok      formats_a_derived_debug (vm)"), "{text}");
 }
 
 /// A test that answers `false` in both executors is an ordinary failure, not a

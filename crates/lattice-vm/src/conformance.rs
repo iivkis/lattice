@@ -767,22 +767,16 @@ fn int_cmp_family(report: &mut Report, native: &mut Native, bits: u8, signed: bo
 fn int_shift_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) {
     let ty = int(bits, signed);
     let name = format!("{}{bits}", if signed { "i" } else { "u" });
-    let (min, max) = int_bounds(bits, signed);
-    let fits = |v: i128| v >= min && v <= max;
     let edges = int_edges(bits, signed);
     for &x in &edges {
         for amount in [0i128, 1, (bits - 1) as i128] {
-            let shifted = x << amount;
-            let in_range = if fits(shifted) {
-                Some(wrap(shifted, bits, signed))
-            } else {
-                None
-            };
+            // A left shift discards the bits it pushes past the width: that is
+            // what `shl` computes, what the VM computes, and the only obligation a
+            // shift carries is the amount (DEVIATIONS D-75). The exact result is
+            // therefore compared wrapped, not expected to trap.
+            let shifted = wrap(x << amount, bits, signed);
             for (op, want) in [
-                // A left shift whose exact result leaves the width is a trap in both
-                // executors, so the expectation is "no value" rather than a wrapped
-                // one.
-                ("bit:Shl", in_range),
+                ("bit:Shl", Some(shifted)),
                 // An arithmetic shift of a negative value is floor division by
                 // `2^k`, which is exactly what `i128 >>` does here.
                 ("bit:Shr", Some(wrap(x >> amount, bits, signed))),

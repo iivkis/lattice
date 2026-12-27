@@ -557,17 +557,15 @@ impl Op {
         let Op::Bin(op, LirTy::Int { bits, signed }) = self else {
             return None;
         };
+        // A left shift discards the bits it pushes past the width, in the VM and in
+        // `shl` alike (DEVIATIONS D-75), and the cells keep the amount below the
+        // width — so there is no overflow for this side to trap on.
+        if *op == "bit:Shl" {
+            return None;
+        }
         let checked = matches!(
             *op,
-            "add"
-                | "addChecked"
-                | "sub"
-                | "subChecked"
-                | "mul"
-                | "mulChecked"
-                | "div"
-                | "mod"
-                | "bit:Shl"
+            "add" | "addChecked" | "sub" | "subChecked" | "mul" | "mulChecked" | "div" | "mod"
         );
         if !checked {
             return None;
@@ -583,33 +581,6 @@ impl Op {
                 out,
                 "        uint64_t a = x & UINT{bits}_MAX, b = y & UINT{bits}_MAX;"
             );
-        }
-        // A left shift traps in the VM when its exact result leaves the width, so the
-        // native side must not execute it there: the same discipline the checked
-        // arithmetic above uses. (The emitted `shl` wraps, which is the open residual
-        // recorded in DEVIATIONS D-71.)
-        if *op == "bit:Shl" {
-            let _ = writeln!(out, "        if (b < 0 || b >= 128) {{ trap = 1; break; }}");
-            if *signed {
-                let _ = writeln!(
-                    out,
-                    "        __int128 wide = (__int128)a * ((__int128)1 << b);"
-                );
-                let _ = writeln!(
-                    out,
-                    "        if (wide < INT{bits}_MIN || wide > INT{bits}_MAX) {{ trap = 1; break; }}"
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "        unsigned __int128 wide = (unsigned __int128)a * ((unsigned __int128)1 << b);"
-                );
-                let _ = writeln!(
-                    out,
-                    "        if (wide > UINT{bits}_MAX) {{ trap = 1; break; }}"
-                );
-            }
-            return Some(out);
         }
         let condition = if *signed {
             let min = format!("INT{bits}_MIN");
