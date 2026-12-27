@@ -105,7 +105,10 @@ fn each_backend_is_really_used() {
     let native = lat(&["test", path, "--backend", "native"]);
     let text = stdout(&native);
     assert_eq!(native.status.code(), Some(0), "{text}");
-    assert!(text.contains("ok      overflowing_shift (native, exit 0)"), "{text}");
+    assert!(
+        text.contains("ok      overflowing_shift (native, exit 0)"),
+        "{text}"
+    );
 
     let both = lat(&["test", path]);
     let text = stdout(&both);

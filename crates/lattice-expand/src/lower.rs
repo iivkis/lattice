@@ -4696,9 +4696,7 @@ impl<'a> Lowerer<'a> {
                     op: UnOp::Deref | UnOp::MutRef,
                     expr: inner,
                 } => expr = inner,
-                ExprKind::Path { path, args }
-                    if args.is_empty() && path.segments.len() == 1 =>
-                {
+                ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
                     return Some(path.segments[0].name.clone())
                 }
                 _ => return None,
@@ -8822,7 +8820,8 @@ impl<'a> Lowerer<'a> {
                 // A view keeps its owner's bytes, so the owner's death is the view's
                 // death. Recorded at the binding because that is where a place gets a
                 // name to expire (D-67).
-                if let (Pattern::Bind(name), Some(owner)) = (pattern, Self::view_owner_of(value, &ty))
+                if let (Pattern::Bind(name), Some(owner)) =
+                    (pattern, Self::view_owner_of(value, &ty))
                 {
                     self.mark_view(&name.name, &owner);
                 }

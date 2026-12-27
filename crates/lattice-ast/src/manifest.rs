@@ -718,10 +718,7 @@ impl Manifest {
         }
         if let Some(v) = toml.int("solver", "local_context") {
             if v <= 0 {
-                return Err(err(
-                    0,
-                    format!("local_context must be positive, found {v}"),
-                ));
+                return Err(err(0, format!("local_context must be positive, found {v}")));
             }
             m.local_context = v as usize;
         }

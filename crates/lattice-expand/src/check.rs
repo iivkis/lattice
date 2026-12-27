@@ -283,7 +283,6 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     }
     ex.diagnostics.append(&mut lowered.diags);
 
-
     // 9. Policy.
     if config.policy {
         ex.policy = gates::run(&expanded, &tree, &types, &config.shape);

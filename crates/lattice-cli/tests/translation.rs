@@ -68,6 +68,12 @@ fn the_emitted_instructions_carry_the_operand_signedness() {
     let text = std::fs::read_to_string(&ir).unwrap();
     assert!(text.contains("icmp ult i64"), "{text}");
     assert!(text.contains("lshr i64"), "{text}");
-    assert!(!text.contains("icmp slt i64"), "a signed predicate is wrong here");
-    assert!(!text.contains("ashr i64"), "an arithmetic shift is wrong here");
+    assert!(
+        !text.contains("icmp slt i64"),
+        "a signed predicate is wrong here"
+    );
+    assert!(
+        !text.contains("ashr i64"),
+        "an arithmetic shift is wrong here"
+    );
 }

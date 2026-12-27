@@ -381,7 +381,12 @@ fn a_product_chain_telescopes_instead_of_carrying_its_length() {
         src
     };
     for terms in [8usize, 256] {
-        let path = project_local(&format!("products{terms}"), 20_000, 16, &chain(terms, "1u64"));
+        let path = project_local(
+            &format!("products{terms}"),
+            20_000,
+            16,
+            &chain(terms, "1u64"),
+        );
         let output = lat(&["check", path.to_str().unwrap()]);
         let text = stdout(&output);
         assert_eq!(output.status.code(), Some(0), "{terms} links: {text}");
