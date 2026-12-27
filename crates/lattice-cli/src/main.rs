@@ -283,6 +283,13 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
     let path = path.as_str();
     let mut opts = opts_for(&st);
     opts.facts = facts_of(args)?;
+    // §7.2: `lat check` runs the header preflight when `clang` is present, and
+    // `lat build` (hence `run`/`test`, which build) runs it unconditionally.
+    // Only those four commands answer for the FFI boundary, so only they ask:
+    // `view`/`doc`/`format`/`stats` print what is written and make no claim
+    // about C compatibility, so they neither shell out to clang nor fail on its
+    // absence (D-08).
+    opts.preflight = matches!(args.command.as_str(), "check" | "build" | "run" | "test");
     Ok(analyze_file(path, &opts).unwrap_or_else(|e| {
         // A file that cannot be read is a lexical-level rejection, not a crash.
         let d = tool_diagnostic(ErrorCode::Lex, "IO", format!("cannot read `{path}`: {e}"));
@@ -296,6 +303,41 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
             expansion: None,
         }
     }))
+}
+
+/// The §7.2 question this machine cannot answer, if a bind block asked it.
+///
+/// A bind block is certified only against its C header, and the preflight is the
+/// only thing that reads one. "No clang here" and "clang cannot find the header"
+/// are not verdicts about the program, so they are not rejections either: the
+/// command answers exit 3 (unchecked), the same way `conformance` answers when
+/// the native side is missing. The alternative — reporting the bind as
+/// unvalidated — would blame the program for the environment (D-08).
+fn unverified_ffi(a: &pipeline::Analyzed) -> Option<String> {
+    for answer in &a.expansion.as_ref()?.preflight {
+        match answer {
+            lattice_expand::bind::Preflight::Unavailable { reason } => {
+                return Some(format!(
+                    "the §7.2 header preflight cannot run here — {reason} (install a working C frontend or point LAT_CLANG at one)"
+                ))
+            }
+            lattice_expand::bind::Preflight::NoHeader { header } => {
+                return Some(format!(
+                    "`clang` cannot find `{header}`, the header this bind block declares, so the §7.2 header preflight cannot run"
+                ))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Refuse to answer for the FFI surface when `clang` never saw it: the command
+/// prints why and returns exit 3 (D-08).
+fn refuse_unverified_ffi(a: &pipeline::Analyzed, command: &str) -> Option<i32> {
+    let why = unverified_ffi(a)?;
+    eprintln!("lat {command}: {why}; bound prototypes stay unverified (D-08)");
+    Some(UNAVAILABLE)
 }
 
 /// Print diagnostics and return the exit code they imply.
@@ -348,6 +390,14 @@ fn report_one(path: &str, src: &str, d: &Diagnostic, json: bool) -> i32 {
 
 fn cmd_check(args: &Args) -> Result<i32, String> {
     let a = load(args)?;
+    // A program's own diagnostics win over the environment's inability: if the
+    // program is wrong, saying so is more useful than "cannot answer" (D-08).
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if let Some(code) = refuse_unverified_ffi(&a, "check") {
+        return Ok(code);
+    }
     Ok(report(&a, args.flag("json"), args.flag("first")))
 }
 
@@ -389,6 +439,9 @@ fn cmd_build(args: &Args) -> Result<i32, String> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if let Some(code) = refuse_unverified_ffi(&a, "build") {
+        return Ok(code);
     }
     if args.flag("freestanding") {
         if target != BuildTarget::Exe {
@@ -656,6 +709,9 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if let Some(code) = refuse_unverified_ffi(&a, "run") {
+        return Ok(code);
     }
     let entry = match args.value("entry") {
         Some(e) => e.to_string(),
@@ -1447,6 +1503,10 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             return Ok(REJECTED);
         }
         return Ok(report(&a, false, args.flag("first")));
+    }
+    // §7.2: a bind block is only executable once its header was read (D-08).
+    if let Some(code) = refuse_unverified_ffi(&a, "test") {
+        return Ok(code);
     }
     let st = match settings_for(args) {
         Ok(st) => st,

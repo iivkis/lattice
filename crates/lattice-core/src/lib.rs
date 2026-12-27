@@ -13,13 +13,13 @@ pub mod reduce;
 pub mod term;
 
 pub use cert_check::{
-    check_arr, check_capture, check_const, check_effect, check_ffi_boundary, check_predicate,
-    check_proof, check_strand, check_visibility, derive_predicate, verify_bundle, ArrCert,
-    ArrModel, ArrRule, AxiomApp, BitCert, BitFact, BitRule, BundleError, BundleItem, Capture,
-    CaptureCert, CaptureMode, CertError, CongCert, CongStep, ConstCert, EffectCert, Farkas,
-    FfiBoundaryCert, FfiSlot, FfiSlotKind, LemmaFact, LemmaTable, LiaTree, PredicateCert,
-    ProductCert, ProofCert, ProofCertBundle, SepCert, SetCert, SetFact, SetRule, StrandCert,
-    TypeDefEnv, VisKind, VisibilityCert,
+    check_arr, check_capture, check_const, check_effect, check_ffi_boundary,
+    check_ffi_boundary_with, check_predicate, check_proof, check_strand, check_visibility,
+    derive_predicate, verify_bundle, ArrCert, ArrModel, ArrRule, AxiomApp, BitCert, BitFact,
+    BitRule, BundleError, BundleItem, Capture, CaptureCert, CaptureMode, CertError, CongCert,
+    CongStep, ConstCert, EffectCert, Farkas, FfiBoundaryCert, FfiSlot, FfiSlotKind, LemmaFact,
+    LemmaTable, LiaTree, PredicateCert, ProductCert, ProofCert, ProofCertBundle, SepCert, SetCert,
+    SetFact, SetRule, StrandCert, TypeDefEnv, VisKind, VisibilityCert,
 };
 pub use cost::{body_runs, iter_count, Cost, CostCert, IterFact, Monomial, Poly, Progress};
 pub use linear_ifc::{

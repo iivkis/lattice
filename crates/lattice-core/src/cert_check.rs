@@ -1837,6 +1837,22 @@ pub enum FfiSlotKind {
 }
 
 pub fn check_ffi_boundary(cert: &FfiBoundaryCert) -> Result<(), CertError> {
+    check_ffi_boundary_with(cert, true)
+}
+
+/// `check_ffi_boundary`, with the §7.2 header gate made optional.
+///
+/// The gate — "a bind that nobody validated against its C header is not
+/// certified" — is the reason a certificate cannot stand in for evidence. The
+/// only caller allowed to turn it off is one that has already established the
+/// answer itself and reports it better: the preflight ran and said "mismatch"
+/// (`E5003` with clang's words) or "this machine cannot answer" (unchecked,
+/// exit 3). Everything the gate does *not* cover — slot order, CAbi-ness, slot
+/// count — still runs, so turning it off never hides a program defect (D-08).
+pub fn check_ffi_boundary_with(
+    cert: &FfiBoundaryCert,
+    require_header: bool,
+) -> Result<(), CertError> {
     let mut seen_out = false;
     let mut seen_pass = false;
     for (i, slot) in cert.slots.iter().enumerate() {
@@ -1866,7 +1882,7 @@ pub fn check_ffi_boundary(cert: &FfiBoundaryCert) -> Result<(), CertError> {
             }
         }
     }
-    if !cert.header_checked && cert.header_hash.is_none() {
+    if require_header && !cert.header_checked && cert.header_hash.is_none() {
         return Err(CertError::new(format!(
             "bind `{}` was never validated against its C header (E5003)",
             cert.symbol

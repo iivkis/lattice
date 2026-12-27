@@ -67,8 +67,17 @@ fn field(json: &str, key: &str) -> String {
 fn first_code(path: &Path) -> String {
     let out = Command::new(BIN)
         .args(["check", path.to_str().unwrap(), "--json"])
+        // This test measures the *frontend* verdict, so the §7.2 header
+        // preflight is deliberately left without a C frontend: `unchecked` is
+        // the deterministic answer for a bind block, and whether §14.10's
+        // prototypes match the *real* `sqlite3.h` is §16 evidence (D-02), not a
+        // parser measurement (D-08).
+        .env("LAT_CLANG", "/nonexistent/lat-frontend-only")
         .output()
         .expect("run lat check");
+    if out.status.code() == Some(3) {
+        return "unchecked".to_string();
+    }
     let text = String::from_utf8_lossy(&out.stdout).to_string();
     if !text.contains("\"code\":") {
         return if text.contains("[") {
@@ -93,12 +102,14 @@ fn normative_examples_have_current_frontend_verdicts() {
     let spec_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/LATTICE_v3.0.6_SPEC.md");
     let spec = std::fs::read_to_string(spec_path).expect("read normative specification");
-    let dir = std::env::temp_dir().join(format!("lat-normative-examples-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lat-normative-examples");
     std::fs::create_dir_all(&dir).unwrap();
 
     // `clean` means the current frontend accepted the example. `E1002` is an
     // explicit measurement of a current parser gap, not a pass or a requirement
-    // to preserve the previous syntax.
+    // to preserve the previous syntax. `unchecked` means the frontend accepted it
+    // but the run cannot answer a question the program asks (§7.2 without a C
+    // frontend) — that is not a pass either.
     let cases = [
         ("14.1", "clean"),
         ("14.2", "clean"),
@@ -113,7 +124,10 @@ fn normative_examples_have_current_frontend_verdicts() {
         // capability error it is about.
         ("14.8", "E3005:CAP_MISSING"),
         ("14.9", "clean"),
-        ("14.10", "clean"),
+        // The frontend accepts §14.10's bind block; whether it matches a real
+        // `sqlite3.h` is the §7.2 preflight's question and §16's evidence
+        // (D-02/D-08), so the verdict here is `unchecked`, not `clean`.
+        ("14.10", "unchecked"),
         ("14.11", "E1002"),
         ("14.12", "E1002"),
     ];

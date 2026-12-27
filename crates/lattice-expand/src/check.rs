@@ -176,22 +176,51 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     derive::validate_derived_items(&user_items, &types, &mut ex.diagnostics);
     copy_clone_overlap(&user_items, &types, &mut ex.diagnostics);
 
-    // 5. Binds.
+    // 5. Binds. Binds live inside modules as often as at the top of a file
+    // (`§14.10`'s `mod sql { extern "C" … }` is the canonical FFI program), so
+    // the block list is built from the flattened items — otherwise a bind inside
+    // a module is never certified and the preflight never sees it (D-08).
+    let mut flat: Vec<(Vec<String>, Item)> = Vec::new();
+    flatten_items(&expanded, &mut Vec::new(), &mut flat);
+    let flat_items: Vec<Item> = flat.iter().map(|(_, item)| item.clone()).collect();
+
+    // §7.2 makes the C header the ground truth, so the preflight runs *before*
+    // the certificates are built and the certificate is marked from its answer,
+    // not from the request to run it (D-08). A header that disagrees
+    // with the declared prototypes is `E5003/HEADER_MISMATCH` carrying clang's
+    // own words; "no clang" and "no such header here" are not rejections — they
+    // reach the caller as `Unavailable`/`NoHeader`, which `lat check|build|run|
+    // test` answer with exit 3 (unchecked), the same way `conformance` answers
+    // for a missing native side.
     let mut bind_diags = Vec::new();
-    let blocks = bind::collect_blocks(&expanded, &types, &mut bind_diags);
-    let header_hash = None;
+    let blocks = bind::collect_blocks(&flat_items, &types, &mut bind_diags);
     for block in &blocks {
-        let certs = block.certificates(
-            &types,
-            config.preflight,
-            header_hash.clone(),
-            &mut bind_diags,
-        );
+        let answer = if config.preflight && block.header.as_deref() != Some("none") {
+            let result = bind::preflight(block, &types, &config.include_dirs);
+            if let bind::Preflight::Failed { output } = &result {
+                bind_diags.push(
+                    Diagnostic::new(
+                        ErrorCode::HeaderMismatch,
+                        block.span,
+                        format!(
+                            "`clang -fsyntax-only` rejected the prototypes declared for bind block `{}`: {}",
+                            block.lib,
+                            bind::first_error_line(output)
+                        ),
+                    )
+                    .with_subcode("HEADER_MISMATCH"),
+                );
+            }
+            let status = bind::HeaderCheck::of(&result);
+            ex.preflight.push(result);
+            status
+        } else {
+            // `header = "none"` declares no ground truth to compare against, so
+            // the certificate keeps the TCB's "never validated" refusal.
+            bind::HeaderCheck::NotRequested
+        };
+        let certs = block.certificates(&types, &answer, &mut bind_diags);
         ex.bind_certs.extend(certs);
-        if config.preflight {
-            ex.preflight
-                .push(bind::preflight(block, &types, &config.include_dirs));
-        }
     }
     ex.diagnostics.append(&mut bind_diags);
     ex.binds = BindTable::collect(&expanded, &types, &mut Vec::new());
@@ -200,8 +229,6 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     let callees = effects::callee_effects(&expanded);
     let bind_effs = effects::bind_effects(&expanded);
     let mut lowered = Lowered::default();
-    let mut flat: Vec<(Vec<String>, Item)> = Vec::new();
-    flatten_items(&expanded, &mut Vec::new(), &mut flat);
     for (module, item) in &flat {
         let ItemKind::Fn(decl) = &item.kind else {
             continue;

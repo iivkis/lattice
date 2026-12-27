@@ -10,9 +10,10 @@ use crate::types::{head_name, TypeTable};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{Attr, AttrArg, ExternBlock, ExternFn, Type, TypeKind};
 use lattice_ast::Span;
-use lattice_core::{check_ffi_boundary, FfiBoundaryCert, FfiSlot, FfiSlotKind};
+use lattice_core::{check_ffi_boundary_with, FfiBoundaryCert, FfiSlot, FfiSlotKind};
 use std::collections::BTreeMap;
 use std::process::Command;
+use std::sync::OnceLock;
 
 /// C scalar widths for the supported 64-bit targets (§7.2).
 pub fn c_alias_width(name: &str) -> Option<u32> {
@@ -99,11 +100,17 @@ impl BindFn {
             kind: FfiSlotKind::CReturn,
             cabi: table.holds(&c_ret, "CAbi"),
         });
+        // Out parameters are `&mut Option[T]` by construction (§7.2), and the
+        // boundary admits exactly the nullable pointer forms `boundary_cabi`
+        // enumerates. Asking the derived predicate alone here classified
+        // `#[out] db: &mut Option[SqliteDb]` as not-CAbi while the same type on
+        // the input side passed — which is why §14.10 could not be certified
+        // once its module-level binds were collected (D-08).
         for p in self.params.iter().filter(|p| p.out) {
             slots.push(FfiSlot {
                 name: p.name.clone(),
                 kind: FfiSlotKind::Out,
-                cabi: table.holds(&p.ty, "CAbi"),
+                cabi: boundary_cabi(&p.ty, table, self.accepts_secret),
             });
         }
         // Input parameters cross the ABI boundary by value, so each must be a
@@ -137,7 +144,7 @@ impl BindFn {
                 slots.push(FfiSlot {
                     name: p.name.clone(),
                     kind: FfiSlotKind::PassThrough,
-                    cabi: table.holds(&p.ty, "CAbi"),
+                    cabi: boundary_cabi(&p.ty, table, self.accepts_secret),
                 });
             }
         }
@@ -173,6 +180,14 @@ pub fn boundary_cabi(ty: &Type, table: &TypeTable, accepts_secret: bool) -> bool
                 _ => false,
             })
             .unwrap_or(false);
+    }
+    if table.foreign.contains_key(&head) {
+        // A `#[foreign(c_type = "…")]` type *is* its C representation — that is
+        // what the attribute declares, and the §7.2 preflight is what compares
+        // it with the header. Asking the derived `CAbi` predicate alone said
+        // "not CAbi" for `own SqliteStmt`, so §14.10's pass-through slots could
+        // never be certified (D-08).
+        return true;
     }
     table.holds(ty, "CAbi")
 }
@@ -364,13 +379,27 @@ fn check_blocking_cost(f: &ExternFn, out: &mut Vec<Diagnostic>) {
 
 impl BindBlock {
     /// Check every function's boundary certificate against the TCB.
+    ///
+    /// `header` is the preflight's *answer*. Only `Validated` marks a
+    /// certificate as header-checked. `Rejected` and `Unavailable` leave it
+    /// unvalidated and stay silent about the header, because the caller has a
+    /// better diagnostic for the same fact (`E5003` with clang's output, or the
+    /// "cannot answer here" exit code) — and repeating it as a boundary error
+    /// would read like a defect in the program (D-08).
     pub fn certificates(
         &self,
         table: &TypeTable,
-        header_checked: bool,
-        header_hash: Option<String>,
+        header: &HeaderCheck,
         out: &mut Vec<Diagnostic>,
     ) -> Vec<(String, FfiBoundaryCert)> {
+        let (header_checked, header_hash) = match header {
+            HeaderCheck::Validated { unit_hash } => (true, Some(unit_hash.clone())),
+            _ => (false, None),
+        };
+        // `NotRequested` keeps the pre-D-08 rule inside the TCB: a certificate
+        // nobody validated is refused. When the preflight was asked and could
+        // not answer, the gate is the caller's job.
+        let require_header = matches!(header, HeaderCheck::NotRequested);
         let mut certs = Vec::new();
         for f in &self.funs {
             match f.slots(table) {
@@ -381,7 +410,7 @@ impl BindBlock {
                         header_checked,
                         header_hash: header_hash.clone(),
                     };
-                    if let Err(e) = check_ffi_boundary(&cert) {
+                    if let Err(e) = check_ffi_boundary_with(&cert, require_header) {
                         out.push(
                             Diagnostic::new(
                                 ErrorCode::NotPodCabi,
@@ -403,8 +432,22 @@ impl BindBlock {
 /// Result of the `clang -fsyntax-only` preflight.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Preflight {
-    /// `clang` was not found; the preflight is skipped (`lat check` only).
-    Unavailable,
+    /// No answer is possible here: `clang` is not installed, or the one that is
+    /// installed cannot produce a verdict about a one-line valid program (a
+    /// corrupted cache, a full disk, a wrapper that mishandles
+    /// `-fsyntax-only`). Its output says why. A verdict from such a toolchain
+    /// would blame the program for the environment (D-08).
+    Unavailable {
+        reason: String,
+    },
+    /// `clang` ran and could not find the header the block declares
+    /// (`fatal error: 'x.h' file not found`). That is an unanswered question,
+    /// not a mismatch: §16 items 11–13 ask for the binds to be checked against
+    /// the *real* header, so the fix is to install it, not to edit the program
+    /// (D-02, D-08).
+    NoHeader {
+        header: String,
+    },
     Passed {
         unit_hash: String,
     },
@@ -413,20 +456,120 @@ pub enum Preflight {
     },
 }
 
+/// What the §7.2 preflight *answered* for one block.
+///
+/// The boundary certificate is marked from this answer, never from the request
+/// to run the preflight: "we asked" is not evidence that anyone replied, and a
+/// flag that stands in for an answer is exactly the failure mode D-08 recorded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeaderCheck {
+    /// Nobody asked (library callers, `header = "none"`, unit tests).
+    NotRequested,
+    /// `clang` accepted the generated unit: the prototypes match the header.
+    Validated { unit_hash: String },
+    /// `clang` rejected it; the reason travels as `Preflight::Failed`.
+    Rejected,
+    /// The question has no answer here: no `clang`, or no header it can see.
+    Unavailable,
+}
+
+impl HeaderCheck {
+    /// The answer a preflight result represents.
+    pub fn of(result: &Preflight) -> HeaderCheck {
+        match result {
+            Preflight::Passed { unit_hash } => HeaderCheck::Validated {
+                unit_hash: unit_hash.clone(),
+            },
+            Preflight::Failed { .. } => HeaderCheck::Rejected,
+            Preflight::Unavailable { .. } | Preflight::NoHeader { .. } => HeaderCheck::Unavailable,
+        }
+    }
+}
+
+/// `clang`'s own way of saying "there is no such header here".
+fn header_missing(output: &str, header: &str) -> bool {
+    output.lines().any(|line| {
+        line.contains("fatal error")
+            && (line.contains("file not found")
+                || line.contains("No such file or directory")
+                || line.contains(header))
+    })
+}
+
+/// Does this toolchain produce a verdict about a one-line valid program?
+///
+/// §7.2 makes `clang -fsyntax-only` the ground truth, and a compiler that cannot
+/// even say "this trivial program is fine" (a full disk, a corrupted object
+/// cache, a `zig cc` wrapper that mishandles the flag) has said nothing about the
+/// bind block. Asked once per process and cached, since every block in a file
+/// asks the same question of the same toolchain.
+fn toolchain_cannot_answer(clang: &str) -> Option<String> {
+    static PROBE: OnceLock<Option<String>> = OnceLock::new();
+    PROBE
+        .get_or_init(|| {
+            let dir = std::env::temp_dir().join(format!("lat-bind-probe-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).ok()?;
+            let path = dir.join("lat_bind_probe.c");
+            std::fs::write(&path, "int main(void) { return 0; }\n").ok()?;
+            let out = Command::new(clang)
+                .arg("-fsyntax-only")
+                .arg(&path)
+                .output()
+                .ok()?;
+            let _ = std::fs::remove_dir_all(&dir);
+            if out.status.success() {
+                None
+            } else {
+                Some(String::from_utf8_lossy(&out.stderr).to_string())
+            }
+        })
+        .clone()
+}
+
+/// The line of compiler output worth quoting in a diagnostic: the first `error:`,
+/// otherwise the first non-empty line, cut so one CEGSS line stays readable.
+pub fn first_error_line(output: &str) -> String {
+    let line = output
+        .lines()
+        .find(|l| l.contains("error:"))
+        .or_else(|| output.lines().find(|l| !l.trim().is_empty()))
+        .unwrap_or("")
+        .trim();
+    if line.chars().count() > 200 {
+        format!("{}…", line.chars().take(200).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
 /// Generate the C unit that asserts the declared prototypes and run clang on it.
 pub fn preflight(block: &BindBlock, table: &TypeTable, include_dirs: &[String]) -> Preflight {
     let clang = std::env::var("LAT_CLANG").unwrap_or_else(|_| "clang".to_string());
     if Command::new(&clang).arg("--version").output().is_err() {
-        return Preflight::Unavailable;
+        return Preflight::Unavailable {
+            reason: format!("`{clang}` is not installed"),
+        };
+    }
+    if let Some(output) = toolchain_cannot_answer(&clang) {
+        return Preflight::Unavailable {
+            reason: format!(
+                "`{clang}` cannot check even `int main(void) {{ return 0; }}`: {}",
+                first_error_line(&output)
+            ),
+        };
     }
     let unit = generate_unit(block, table);
     let dir = std::env::temp_dir().join(format!("lat-bind-{}", std::process::id()));
     if std::fs::create_dir_all(&dir).is_err() {
-        return Preflight::Unavailable;
+        return Preflight::Unavailable {
+            reason: "the temporary directory is not writable".into(),
+        };
     }
     let path = dir.join("lat_bind_chk.c");
     if std::fs::write(&path, &unit).is_err() {
-        return Preflight::Unavailable;
+        return Preflight::Unavailable {
+            reason: "the preflight unit could not be written".into(),
+        };
     }
     let mut cmd = Command::new(&clang);
     cmd.arg("-fsyntax-only").arg(&path);
@@ -442,10 +585,18 @@ pub fn preflight(block: &BindBlock, table: &TypeTable, include_dirs: &[String]) 
         Ok(o) if o.status.success() => Preflight::Passed {
             unit_hash: lattice_ast::hash::hash_str(&unit).hex,
         },
-        Ok(o) => Preflight::Failed {
-            output: String::from_utf8_lossy(&o.stderr).to_string(),
+        Ok(o) => {
+            let output = String::from_utf8_lossy(&o.stderr).to_string();
+            match &block.header {
+                Some(h) if h != "none" && header_missing(&output, h) => {
+                    Preflight::NoHeader { header: h.clone() }
+                }
+                _ => Preflight::Failed { output },
+            }
+        }
+        Err(e) => Preflight::Unavailable {
+            reason: format!("`{clang}` could not be run: {e}"),
         },
-        Err(_) => Preflight::Unavailable,
     }
 }
 
@@ -681,8 +832,9 @@ extern "C" {
     fn preflight_reports_availability_honestly() {
         let (b, _) = block(OPEN);
         match preflight(&b, &table(), &[]) {
-            Preflight::Unavailable => {}
+            Preflight::Unavailable { reason } => assert!(!reason.is_empty()),
             Preflight::Passed { .. } => {}
+            Preflight::NoHeader { header } => assert_eq!(header, "sqlite3.h"),
             Preflight::Failed { output } => {
                 // A real clang without sqlite3 headers legitimately fails here.
                 assert!(output.contains("error") || output.contains("fatal"));
@@ -700,7 +852,10 @@ extern "C" {
 "#;
         let (b, _) = block(src);
         let mut diags = Vec::new();
-        let certs = b.certificates(&table(), true, Some("h".into()), &mut diags);
+        let validated = HeaderCheck::Validated {
+            unit_hash: "h".into(),
+        };
+        let certs = b.certificates(&table(), &validated, &mut diags);
         // No boundary certificate can be issued for a non-CAbi parameter.
         assert!(certs.is_empty());
         assert!(

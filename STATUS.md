@@ -16,8 +16,8 @@ D-72 — восемь мест, где обязательство тянуло �
 вакуумные доказательства в телах циклов, D-77 (см. ниже) — непроверяемую
 величину сдвига.
 
-Что осталось и как это читается: **46** открытых записей `DEVIATIONS.md`
-(10 «не сделано», 30 «частично», 6 «осознанно») при 44 закрытых — это покрытие
+Что осталось и как это читается: **45** открытых записей `DEVIATIONS.md`
+(9 «не сделано», 30 «частично», 6 «осознанно») при 45 закрытых — это покрытие
 функциональности, а не классы тихих ошибок. Известных расхождений исполнителей в
 дереве нет: последнее (**D-77** — величина сдвига) закрыто отказом на компиляции.
 `x << 64u64` теперь `E2002` с моделью-свидетелем, а не `DIVERGED` в рантайме;
@@ -58,12 +58,13 @@ D-72 — восемь мест, где обязательство тянуло �
 |---|---|
 | `cargo fmt --all -- --check` | **чисто, локально и в CI.** `cargo-fmt` в колесе нет, поэтому `scripts/rust-toolchain.sh` собирает rustfmt 1.10.0-stable из npm-архивов дистрибутива, а `scripts/fmt-check.sh` гоняет `cargo fmt --all -- --check` по всем **174** `.rs` файлам. По диффу rustfmt (31 хунк в 10 файлах, взят из прогона CI) дерево и приведено к норме: аргументы вызова шире 60 колонок уходят в вертикаль по одному на строку, а `vec![…]`, влезающий в 60, собирается в одну строку |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто, локально и в CI** (первый прогон, где линт вообще запустился: до этого `format` падал первым). Восемь находок, копившихся за красным fmt, исправлены: лишние `&` в `LirInstr::Update` и `standard_trait`, `return` в конце ветки, `clone` у `Copy`-типа `Label`, две одинаковые ветки в выборе `target`, `allow` с причиной у `lower_result_branch`. Локально — `scripts/clippy-check.sh` (clippy 0.1.99 из npm-тулчейна, свой `CARGO_TARGET_DIR`), ~11 с |
-| `cargo test --workspace --offline --all-targets` | **1101 passed, 0 failed, 74 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
+| `cargo test --workspace --offline --all-targets` | **1106 passed, 0 failed, 75 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **125 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 9, `--test vec` 13, `--test ownership_types` 9) |
 | D-35 targeted | **29 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 18 — рендеринг (включая таблицу float-границ и паритет двух лестниц точности), паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
+| §7.2 header preflight (D-08) | **работает и отвечает тремя разными кодами**: совпадающие прототипы — bind сертифицирован; несовпадающие — `E5003/HEADER_MISMATCH` со словами C-компилятора (exit 1); нет рабочего фронтенда или нет самого заголовка — exit 3 «unchecked» с именем заголовка. `lat check` запускает его при наличии фронтенда, `lat build`/`run`/`test` — безусловно, `view`/`doc`/`format` — никогда. Закрыто вместе с `tests/bind_preflight.rs` (4) |
 | `lat test --suite all` | **33/33 dispatcher suites passed** — 67 проверок по 38 уникальным Cargo-target'ам (`acceptance.rs`, `distinct_targets`), каждый target запускается один раз |
 | `lat conformance --op-matrix all --fp-mode strict` | **13950/13950**, native_checked=13950 (было 13266: добавлены семейства сравнений и сдвигов, D-71) |
 | `lat conformance --op-matrix all --fp-mode fast` | **14412/14412**, native_checked=14412 |
@@ -514,8 +515,10 @@ D-74. Константа теперь несёт **значение**: `pub cons
 10. Native `main -> Result` и export multi-value C ABI реализованы для host
     scalar/C-struct/array result fields (D-55/D-59). Single-array export,
     16-bit float C ABI и cross-target layouts не закрыты.
-11. CLI не запускает FFI header preflight (D-08). Реальная header валидация и
-    `E5003/HEADER_MISMATCH` не заявляются для этого path.
+11. FFI header preflight работает (D-08, §7.2): `E5003/HEADER_MISMATCH`
+    наблюдается и закреплён тестом. Не заявляются: путь поиска заголовков
+    (`-I` в §7.2/§15.2 не объявлен — такой bind получает exit 3, D-24),
+    `dlopen`-обвязка и сверка §14.10 с настоящим `sqlite3.h` (§16, D-02).
 
 Оценка поверхности — примерно **35–50%**, но точный процент по языку §3–§14
 не посчитан. Числа выше являются снимком команды проверки, а не инвариантом
