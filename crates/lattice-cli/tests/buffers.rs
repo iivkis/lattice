@@ -360,3 +360,58 @@ pub fn main(cap: &Cap[stdio]) -> i64
     assert_ne!(o.status.code(), Some(0), "{text}");
     assert!(text.contains("BUFFER_CAPACITY") && text.contains("D-01.4"), "{text}");
 }
+
+/// `StringBuf::from_str` copies the text into a fixed capacity: the accepted
+/// case reports the copied length, and a text that does not fit answers the
+/// capacity instead of truncating.
+#[test]
+fn from_str_fills_the_buffer_or_reports_the_capacity() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let fits: Result[own StringBuf[8], u64] = StringBuf::from_str("hi");
+  match fits {
+    Ok(s) => { println!("ok {}", s.len()); s.free(); }
+    Err(n) => { println!("full {}", n); }
+  }
+  let overflows: Result[own StringBuf[2], u64] = StringBuf::from_str("hello");
+  match overflows {
+    Ok(s) => { println!("ok {}", s.len()); s.free(); }
+    Err(n) => { println!("full {}", n); }
+  }
+  0
+}
+"#;
+    let p = scratch("from_str", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "ok 2\nfull 2\n0\n");
+}
+
+/// The copy and the refusal are the same in both executors.
+#[test]
+fn from_str_agrees_between_the_executors() {
+    let src = r#"#[test]
+fn from_str_agree(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let fits: Result[own StringBuf[8], u64] = StringBuf::from_str("hey");
+  let overflow: Result[own StringBuf[1], u64] = StringBuf::from_str("hey");
+  let copied = match fits {
+    Ok(s) => { let n: u64 = s.len(); println!("{}", n); s.free(); n }
+    Err(n) => { println!("full {}", n); 0u64 }
+  };
+  let refused = match overflow {
+    Ok(s) => { s.free(); 0u64 }
+    Err(n) => { n }
+  };
+  copied == 3u64 && refused == 1u64
+}
+"#;
+    let p = scratch("from_str_both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}

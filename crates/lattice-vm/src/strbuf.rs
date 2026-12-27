@@ -304,6 +304,24 @@ pub fn execute(
                 host, &bytes,
             )?)))
         }
+        // `StringBuf[cap]::from_str(&str) -> Result[own Self, cap]`: copy the
+        // source bytes into the buffer's data area (`shift` bytes past its own
+        // length header) and answer the copied length, or `-1` when the source
+        // does not fit. The buffer layout is lowering's, not the owned string's.
+        "buf_from_str" => {
+            require(args, 4, operation)?;
+            let Value::Ptr(base) = args[0] else {
+                return Err(Trap::Runtime("`from_str` destination is not a buffer".into()));
+            };
+            let shift = args[1].as_int().unwrap_or(0).max(0) as usize;
+            let capacity = args[2].as_int().unwrap_or(0).max(0) as usize;
+            let bytes = bytes_of(host, &args[3])?;
+            if bytes.len() > capacity {
+                return Ok(DerivedResult::plain(Value::Int(-1)));
+            }
+            host.arena_mut().write(base, shift, &bytes)?;
+            Ok(DerivedResult::plain(Value::Int(bytes.len() as i128)))
+        }
         "len" => {
             require(args, 1, operation)?;
             let len = match &args[0] {

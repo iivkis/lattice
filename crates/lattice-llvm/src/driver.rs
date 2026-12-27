@@ -173,6 +173,16 @@ uint64_t lat_str_len(void *s) { return lat_str_fields(s)[0]; }
 
 void *lat_str_as_str(void *s) { return lat_str_data(s); }
 
+/* `StringBuf[cap]::from_str`: the destination is a fixed-capacity block, so the
+   bytes go `shift` bytes past its own length header and the answer is the copied
+   length, or UINT64_MAX when the source does not fit. */
+uint64_t lat_buf_from_str(void *base, uint64_t shift, uint64_t cap, void *src) {
+  uint64_t len = lat_alloc_len(src);
+  if (len > cap) return UINT64_MAX;
+  if (len != 0) memcpy((char *)base + shift, src, (size_t)len);
+  return len;
+}
+
 void *lat_str_push(void *s, void *add) {
   uint64_t extra = lat_alloc_len(add);
   uint64_t *f = lat_str_fields(s);

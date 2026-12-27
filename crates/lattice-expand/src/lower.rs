@@ -12907,6 +12907,156 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// §12.2 `StringBuf[cap]::from_str(&str) -> Result[own Self, cap]`: one
+    /// allocation, then one runtime copy into the buffer's own layout.
+    ///
+    /// The copy is a runtime primitive rather than a lowering loop: the source
+    /// is a `&str`, which the VM carries as a value and the native runtime as a
+    /// pointer with its own header, and a byte-at-a-time loop would have to
+    /// agree with both. The primitive answers the copied length, or `-1` when
+    /// the text does not fit — in which case the fresh block is released and
+    /// the capacity is handed back.
+    fn lower_buffer_from_str(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        else {
+            return Ok(None);
+        };
+        let owner = if path.segments.len() >= 2 {
+            path.segments[path.segments.len() - 2].name.as_str()
+        } else {
+            return Ok(None);
+        };
+        if owner != "StringBuf"
+            || path.segments.last().map(|id| id.name.as_str()) != Some("from_str")
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{owner}::from_str` expects exactly one `&str`"),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        // The buffer type: explicit path arguments, or the `Ok` payload of the
+        // declared result.
+        let inner = if !explicit.is_empty() {
+            named_type("StringBuf", explicit.to_vec(), span)
+                .strip_mode()
+                .clone()
+        } else {
+            let declared = self
+                .expected
+                .as_ref()
+                .map(|t| t.strip_mode())
+                .filter(|t| head_name(t) == "Result");
+            declared
+                .and_then(|t| type_args(t).first().cloned())
+                .and_then(|arg| match arg {
+                    TypeArg::Type(ty) => Some(ty.strip_mode().clone()),
+                    _ => None,
+                })
+                .filter(|t| head_name(t) == "StringBuf")
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        "cannot determine the capacity of `StringBuf::from_str`: name it in the \
+                         path (`StringBuf[16]::from_str(..)`) or declare the result type",
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?
+        };
+        let capacity = buffer_capacity(&inner)
+            .and_then(|expr| lin_of(&expr))
+            .and_then(|expr| expr.as_constant())
+            .and_then(|capacity| u32::try_from(capacity).ok())
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    "`StringBuf::from_str` requires a concrete capacity before LIR erasure",
+                )
+                .with_subcode("BUFFER_CAPACITY")
+            })?;
+        let count = capacity.checked_add(8).ok_or_else(|| {
+            Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
+                .with_subcode("BUFFER_CAPACITY")
+        })?;
+        let ty = Type::new(TypeKind::Own(Box::new(inner.clone())), span);
+        let source = self.lower_expr(&args[0])?;
+        let source = self.materialise(&source);
+        let buffer = self.emit_typed(
+            Op::Alloc {
+                ty: "u8".into(),
+                count,
+            },
+            Vec::new(),
+            Vec::new(),
+            ty.clone(),
+        );
+        let header = self.const_operand(0, path_type("u64", span));
+        self.emit_void(
+            Op::Write { ty: "u64".into() },
+            vec![buffer, header],
+            Vec::new(),
+        );
+        let shift = self.const_operand(8, path_type("u64", span));
+        let cap_value = self.const_operand(capacity as i128, path_type("u64", span));
+        let copied = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_buf_from_str".into()),
+                nargs: 4,
+            },
+            vec![buffer, shift, cap_value, source],
+            vec![],
+        );
+        self.annotate_call(copied, vec![], vec![path_type("u64", span)], BTreeMap::new());
+        let refused = self.const_operand(-1, path_type("u64", span));
+        let cond = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Ne),
+            vec![copied, refused],
+            vec![],
+        );
+        let result_ty = named_type(
+            "Result",
+            vec![
+                TypeArg::Type(ty.clone()),
+                TypeArg::Type(path_type("u64", span)),
+            ],
+            span,
+        );
+        Ok(Some(self.lower_result_branch(
+            cond,
+            &result_ty,
+            span,
+            &mut move |this| {
+                let zero = this.const_operand(0, path_type("u64", span));
+                this.emit_void(
+                    Op::Write { ty: "u64".into() },
+                    vec![buffer, zero, copied],
+                    Vec::new(),
+                );
+                Ok(vec![buffer])
+            },
+            &mut move |this| {
+                // The text did not fit: the fresh block is released here, so the
+                // `Err` path leaves nothing behind.
+                this.emit_void(Op::Free, vec![buffer], vec![]);
+                Ok(vec![cap_value])
+            },
+        )?))
+    }
+
     /// Lower `Vec::new()` to the owned-vector runtime (§12.2).
     ///
     /// The object records the element size on its first push, so the constructor
@@ -14852,6 +15002,9 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Typed, Diagnostic> {
         if let Some(derived) = self.lower_derived_call(callee, args, span)? {
             return Ok(derived);
+        }
+        if let Some(buffer) = self.lower_buffer_from_str(callee, args, span)? {
+            return Ok(buffer);
         }
         if let Some(buffer) = self.lower_buffer_new(callee, args, span)? {
             return Ok(buffer);

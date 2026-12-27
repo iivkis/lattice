@@ -1088,6 +1088,21 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
     };
     let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
         "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
+        "buf_from_str" => match (arg(0), num(1), num(2), arg(3)) {
+            (Some(base), Some(shift), Some(cap), Some(src)) => (
+                e.need_intrinsic(
+                    "lat_buf_from_str",
+                    "i64",
+                    &["ptr", "i64", "i64", "ptr"],
+                ),
+                "i64",
+                vec![base, shift, cap, src],
+            ),
+            _ => {
+                e.fail("`from_str` needs a destination, a shift, a capacity and a source");
+                return;
+            }
+        },
         "from_str" => match arg(0) {
             Some(a) => (
                 e.need_intrinsic("lat_str_from_str", "ptr", &["ptr"]),
