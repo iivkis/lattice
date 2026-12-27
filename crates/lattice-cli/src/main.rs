@@ -2137,6 +2137,45 @@ mod tests {
         s.split_whitespace().map(|x| x.to_string()).collect()
     }
 
+    /// A disagreement between the executers is reported as a divergence, with both
+    /// answers named. No program in the suite is known to diverge any more — D-75's
+    /// `<<` and D-76's loop arithmetic were the last two — so the reporting is
+    /// pinned here, on the comparison itself, instead of on a fixture that would
+    /// have to be a bug to exist.
+    #[test]
+    fn a_disagreement_between_the_executors_is_a_divergence() {
+        let vm = Some(VmAnswer::Rejected(Diagnostic::new(
+            ErrorCode::Backend,
+            lattice_ast::Span::dummy(),
+            "`286` does not fit in u8 (checked arithmetic)",
+        )));
+        let native = Some(NativeRun::Observed {
+            passed: true,
+            detail: "exit 0".to_string(),
+        });
+        match both_verdict("wraps", &vm, &native) {
+            Verdict::Fail { diagnostic, line } => {
+                assert_eq!(diagnostic.subcode, Some("DIVERGENCE"));
+                assert_eq!(diagnostic.code, ErrorCode::Backend);
+                assert!(line.starts_with("DIVERGED wraps (VM saw trap"), "{line}");
+                assert!(line.contains("native saw exit 0"), "{line}");
+            }
+            Verdict::Pass { note } => panic!("a disagreement is not a pass: {note}"),
+        }
+        // The same two answers from opposite sides is the same verdict.
+        let vm = Some(VmAnswer::Pass("true".to_string()));
+        let native = Some(NativeRun::Observed {
+            passed: false,
+            detail: "exit 1".to_string(),
+        });
+        match both_verdict("misses", &vm, &native) {
+            Verdict::Fail { line, .. } => {
+                assert!(line.starts_with("DIVERGED misses (VM saw true"), "{line}")
+            }
+            Verdict::Pass { note } => panic!("a disagreement is not a pass: {note}"),
+        }
+    }
+
     #[test]
     fn version_is_a_meta_flag_not_a_command() {
         assert_eq!(run(&argv("--version")), OK);

@@ -16182,18 +16182,25 @@ impl<'a> Lowerer<'a> {
         // body: `lo <= i < hi` and the invariant are the hypotheses; `i` itself
         // is not assignable (§3.3).
         let saved = self.hyps.clone();
-        // The body guard is *strict*: `i < hi`, not `i <= hi`.
-        self.hyps.push(sub_const(
-            LinExpr::var(ghost_name(&var.name)).sub(&hi_lin),
-            -1,
-        ));
-        self.hyps
-            .push(LinExpr::var(ghost_name(&var.name)).neg().add(&lo_lin));
+        // The body guard is *strict*: `i < hi`, not `i <= hi`. As in the `while`
+        // head, these facts are stated over the ghost variables the body uses, so
+        // they are collected here and assumed after the body's entry definitions
+        // have been dropped (D-76).
+        let mut head_facts = vec![
+            sub_const(LinExpr::var(ghost_name(&var.name)).sub(&hi_lin), -1),
+            LinExpr::var(ghost_name(&var.name)).neg().add(&lo_lin),
+        ];
         if let Some(cs) = constraints_of(&full_inv, true) {
-            self.hyps.extend(cs);
+            head_facts.extend(cs);
         }
         self.cur = self.index_of(body_r);
         self.push_scope();
+        // A `for` body reasons about its own step as well; an outer binding the
+        // body assigns has no entry value any more, only the head's bounds
+        // (D-76, where the `while` head does the same).
+        for (name, _) in &carried {
+            self.invalidate_value_facts(name);
+        }
         if let Some(spec) = self.fold_specs.last_mut() {
             spec.body_depth = self.env.len();
             spec.body_region = self.regions[self.cur].id;
@@ -16220,6 +16227,8 @@ impl<'a> Lowerer<'a> {
             self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
             self.push_binding_facts(name, ty);
         }
+        // The head's guard and invariant, restated over the body's bindings.
+        self.hyps.extend(head_facts);
         // The induction hypotheses must include the actual types of the loop
         // parameters.  In particular, an unsigned accumulator cannot take a
         // negative value in a checked-arithmetic counterexample.
@@ -16590,16 +16599,32 @@ impl<'a> Lowerer<'a> {
             },
         );
         let saved = self.hyps.clone();
+        // The head's context — the guard and the declared invariant — is stated
+        // over the same ghost variables the body will use, so it is collected here
+        // and assumed *after* the body's definitions have been dropped (D-76).
+        let mut head_facts: Vec<LinExpr> = Vec::new();
         if let Some(cs) = constraints_of(cond, true) {
-            self.hyps.extend(cs);
+            head_facts.extend(cs);
         }
         if let Some(inv_expr) = inv {
             if let Some(cs) = constraints_of(inv_expr, true) {
-                self.hyps.extend(cs);
+                head_facts.extend(cs);
             }
         }
         self.cur = self.index_of(body_r);
         self.push_scope();
+        // §3.3: the body reasons about the state of *this* step, not about the
+        // state on entry to the loop. `let mut i = 0u8` before the loop defines `i`
+        // at the entry edge only; carrying that definition into the body made `i`
+        // literally zero there, so every range check inside the body was proved
+        // from a value the body never had (`i * 3u8` was `0 * 3`) — accepted
+        // vacuously, while the same code outside a loop trapped (D-76). The
+        // definitions of the bindings the body assigns are dropped here; the head's
+        // guard and invariant, which are about the same variables, come back below,
+        // so `i = i + 1u8` stays provable from `i < n`.
+        for (name, _) in &carried {
+            self.invalidate_value_facts(name);
+        }
         if let Some(spec) = self.fold_specs.last_mut() {
             spec.body_depth = self.env.len();
             spec.body_region = self.regions[self.cur].id;
@@ -16621,6 +16646,8 @@ impl<'a> Lowerer<'a> {
             self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
             self.push_binding_facts(name, ty);
         }
+        // The head's facts, restated over the bindings the body just received.
+        self.hyps.extend(head_facts);
         // Capture the incoming state after adding the slot ranges.  The step
         // obligations are proved over this context, not over facts produced by
         // assignments later in the body.

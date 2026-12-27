@@ -14,12 +14,18 @@ D-71 нашло и исправило беззнаковый `>>` (`ashr` вме
 таблицы сводок в каждую цель и телескопирование alias-цепочек (`a * 1`). Оба
 записанных остатка D-72 закрыты: работа солвера на обязательство постоянна
 (≈0.47 мс), цепочки произведений проходят 8192 звена в бюджете 16 фактов.
-Открытыми остаются D-75: переполнение `<<` VM считает ловушкой, а native
-заворачивает; это записанное расхождение, и `lat test` печатает для него
-`DIVERGED` (раньше эту роль играла программа D-67, теперь она отвергается
-компилятором). И найденный в этом pass **D-76**: в теле цикла проверки
-переполнения считаются по состоянию входа в цикл, поэтому `lat check` бывает
-чист там, где native заворачивает; записан с воспроизведением, не закрыт.
+Оба остатка, записанных в предыдущем pass, закрыты в этом же дереве.
+**D-75**: спор шёл не о реализации, а о том, что обещает §3.3 — обязательство
+сдвига там `Public(shift) ∧ shift < width`, то есть ширина, а не значение;
+`shl` отбрасывает выехавшие биты, и VM теперь делает то же (`wrap_to`), а
+матрица сравнивает эти ячейки по значению вместо «обе ловушки» (13950 strict /
+14412 fast, 0 failed). **D-76**: тело цикла больше не наследует определения
+входа — `while`- и `for`-головы сбрасывают определения присваиваемых в теле
+имён, сохраняя страж и `inv(...)`, поэтому `fill` из отчёта ставит три ловушки,
+счётчик `i = i + 1u8` остаётся без ловушки, а инвариант делает тело доказуемым
+(подробности и таблица контролей — `DEVIATIONS.md`, D-75/D-76). Известных
+расхождений исполнителей в дереве больше нет: вердикт `DIVERGED` остаётся
+честной веткой (`both_verdict`) и закреплён юнит-тестом, а не фикстурой.
 
 Направление работ и критерий отбора задач — [`docs/DIRECTION.md`](docs/DIRECTION.md):
 сначала то, что закрывает класс ошибок (дифференциальное исполнение,
@@ -39,7 +45,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Дерево собирается без предупреждений, но **это расхождение с гейтом, а не «чисто»** |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **994 passed, 0 failed, 65 harness**; exit 0 (включая обновлённый `solver_cost`: линейность на цепочках `+ 1` и `* 1`, 256 звеньев произведения в бюджете 16) |
+| `cargo test --workspace --offline --all-targets` | **1000 passed, 0 failed, 65 harness**; exit 0 (включая `ghost_soundness`: тело цикла рассуждает о шаге — D-76, и `backend`: сдвиг согласен в обоих исполнителях — D-75) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
@@ -347,7 +353,7 @@ not cross-target or full §16 evidence (D-55/D-59).
 |---|---|
 | `cargo fmt --all -- --check` | недоступен в этой среде (`cargo-fmt` не установлен) — расхождение с гейтом |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | недоступен в этой среде (`cargo-clippy` не установлен) |
-| `cargo test --workspace --offline --all-targets --no-fail-fast` | **994 passed, 0 failed, 65 harness** |
+| `cargo test --workspace --offline --all-targets --no-fail-fast` | **1000 passed, 0 failed, 65 harness** |
 | `lat test --suite all` | **33/33 semantic suites passed, 0 failed**; это dispatcher, а не полное Required evidence §16 |
 | `lat audit-repo --root . --json` | **10 проверок, passed=true**; **47/58** codes raised, **11** `NAMES_ONLY` |
 | `lat conformance --op-matrix all --fp-mode strict --json` | **13950/13950**, `native_checked=13950`, `green` (D-71 добавил сравнения и сдвиги) |
@@ -391,14 +397,18 @@ unit-тест — `void`, потому что ABI у них разный. Наб
 нативном исполнении — отказ (`E5005/NATIVE`), а не тихий переход на VM; `--backend
 --suite all` — usage error (exit 2).
 
-Проверено на настоящем расхождении: программа из D-75 (`u64::MAX << 1u64`) —
-`--backend vm` даёт `FAILED` (ловушка checked-арифметики), `--backend native` даёт
-`ok` (заворачивание), умолчание (`both`) печатает `DIVERGED overflowing_shift
-(VM saw trap …, native saw exit 0)`. Гейт: `scripts/cross-check.sh` (3/3 на
+Проверялось на настоящих расхождениях, и оба закрыты: программа D-67 (вид после
+`free`) теперь отвергается на `lat check` (`crates/lattice-cli/tests/views.rs`), а
+программа D-75 (`u64::MAX << 1u64`) теперь согласна — `ok overflowing_shift
+(vm == native)`, потому что сдвиг заворачивает в обоих исполнителях. Поэтому
+«какой исполнитель действительно работал» доказывается не расхождением, а
+постоянной асимметрией: derived `Debug` есть только у VM (D-65), и
+`each_backend_is_really_used` строит три разных ответа на `fmt::to_string` —
+VM исполняет, native отказывается (`E5005`, «no runtime for this target»),
+`both` называет несделанное сравнение. Сам вердикт `DIVERGED` закреплён
+юнит-тестом на `both_verdict`. Гейт: `scripts/cross-check.sh` (3/3 на
 `scripts/cross.lat` — арифметика, `String`, `Vec`), тесты
-`crates/lattice-cli/tests/backend.rs` (10). Прежняя фикстура (вид после `free`,
-D-67) больше не расходится: она отвергается на `lat check`
-(`crates/lattice-cli/tests/views.rs`).
+`crates/lattice-cli/tests/backend.rs` (10).
 
 ### CLI §15.2
 

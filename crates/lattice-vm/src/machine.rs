@@ -1108,7 +1108,13 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
                 if !(0..128).contains(&y) {
                     return Err(Trap::Unsupported("shift out of range".into()));
                 }
-                x << y
+                // Bits shifted past the width are discarded, not a trap. The
+                // obligation a shift carries is the *amount* (§3.3, "shifts:
+                // `shift < width`"); the value semantics are the machine's, and
+                // `shl` wraps. Trapping here gave one program two answers — a VM
+                // trap and a native wrap (DEVIATIONS D-75) — so the VM now
+                // computes exactly what the emitter writes.
+                return Ok(Value::Int(wrap_to(x.wrapping_shl(y as u32), ty)));
             }
             "Shr" => {
                 if !(0..128).contains(&y) {
