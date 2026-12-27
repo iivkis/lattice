@@ -260,7 +260,10 @@ fn the_native_executable_prints_the_same_bytes() {
     );
     let (vm_out, _) = run_vm("same_bytes_vm", &src);
     let (native_out, code) = run_native("same_bytes", &src);
-    assert_eq!(vm_out, native_out, "the two executors must write the same bytes");
+    assert_eq!(
+        vm_out, native_out,
+        "the two executors must write the same bytes"
+    );
     assert_eq!(code, 0);
     assert_eq!(vm_out.lines().count(), 8, "{}", vm_out);
 }
@@ -375,7 +378,10 @@ fn holes_outside_the_rendering_rule_say_so() {
 fn a_call_inside_a_hole_is_still_seen_by_the_surface_analyses() {
     let alive = "fn helper(x: u64) -> u64 { x + 1 }\npub fn main() -> i64 {\n  let s: own String = format!(\"{}\", helper(1u64));\n  s.free();\n  0\n}\n";
     let (code, out) = check("alive", alive);
-    assert_eq!(code, 0, "a call in a hole must keep its callee alive: {out}");
+    assert_eq!(
+        code, 0,
+        "a call in a hole must keep its callee alive: {out}"
+    );
 
     let effectful = "pub fn fetch(cap: &Cap[env]) -> u64 eff(env) cost(time <= 8, work <= 8, mem <= 64) { 1 }\npub fn show(cap: &Cap[env]) -> i64 eff() cost(time <= 8, work <= 8, mem <= 64) {\n  let s: own String = format!(\"{}\", fetch(cap));\n  s.free();\n  0\n}\npub fn main() -> i64 { 0 }\n";
     let (code, out) = check("effectful_hole", effectful);
@@ -413,7 +419,11 @@ pub fn main(cap: &Cap[stdio]) -> i64
         "-o",
         exe.to_str().unwrap(),
     ]);
-    assert_ne!(o.status.code(), Some(0), "the native target cannot walk a type");
+    assert_ne!(
+        o.status.code(),
+        Some(0),
+        "the native target cannot walk a type"
+    );
     let text = stdout(&o);
     // The refusal names the missing runtime, not a mangled symbol: the derived
     // `fmt_debug` of the type is what has no native implementation (D-65).

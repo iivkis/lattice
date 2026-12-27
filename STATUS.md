@@ -42,7 +42,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Дерево собирается без предупреждений, но **это расхождение с гейтом, а не «чисто»** |
+| `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Форматирование сверено прокси-оракулом (wasm-сборка `rustfmt`, edition 2021): он воспроизводит все 157 неизменённых `.rs` файлов дерева байт в байт, и по его выводу выправлены 7 файлов этой ветки — 0 расхождений осталось. Дерево собирается без предупреждений, но **пока CI не подтвердил гейт, это расхождение, а не «чисто»** |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
 | `cargo test --workspace --offline --all-targets` | **1029 passed, 0 failed, 69 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |

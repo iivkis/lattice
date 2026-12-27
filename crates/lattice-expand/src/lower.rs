@@ -12686,8 +12686,10 @@ impl<'a> Lowerer<'a> {
             .with_subcode("FMT_SPEC"));
         };
         let segments = builtin_fmt::segments(&literal).map_err(|why| {
-            spec(format!("malformed format string in `{form}!`: {why} (SPEC §3.4)"))
-                .with_subcode("FMT_SPEC")
+            spec(format!(
+                "malformed format string in `{form}!`: {why} (SPEC §3.4)"
+            ))
+            .with_subcode("FMT_SPEC")
         })?;
         let holes = segments
             .iter()
@@ -12747,7 +12749,11 @@ impl<'a> Lowerer<'a> {
         // check on `label` would be a branch that can never be taken. The write
         // is where such a rule belongs when labels exist (DEVIATIONS D-35).
         let _ = &label;
-        let fd = if matches!(form, "eprint" | "eprintln") { 2 } else { 1 };
+        let fd = if matches!(form, "eprint" | "eprintln") {
+            2
+        } else {
+            1
+        };
         let fd = self.const_operand(fd, path_type("i64", span));
         self.fmt_void_call("__lat_io_write", vec![acc, fd], span);
         self.fmt_void_call("__lat_str_free", vec![acc], span);

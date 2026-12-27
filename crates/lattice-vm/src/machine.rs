@@ -805,9 +805,7 @@ impl<'p> Machine<'p> {
                         Value::Str(text) => text.into_bytes(),
                         Value::Bytes(bytes) => bytes,
                         other => {
-                            return Err(Trap::Runtime(format!(
-                                "`print!` cannot write {other:?}"
-                            )))
+                            return Err(Trap::Runtime(format!("`print!` cannot write {other:?}")))
                         }
                     };
                     match fd {

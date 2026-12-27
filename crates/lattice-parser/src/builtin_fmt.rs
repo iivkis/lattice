@@ -116,10 +116,7 @@ pub fn placeholder_count(fmt: &str) -> Result<usize, String> {
 /// here means the call reached lowering in a form the checker never accepted —
 /// the caller reports it rather than guessing at an interpretation. `name` is
 /// only used to decide the newline forms.
-pub fn call_parts(
-    name: &str,
-    tokens: &[TokenTree],
-) -> Option<(String, Vec<Vec<TokenTree>>)> {
+pub fn call_parts(name: &str, tokens: &[TokenTree]) -> Option<(String, Vec<Vec<TokenTree>>)> {
     let newline_form = matches!(name, "println" | "eprintln");
     if tokens.is_empty() {
         // `println!()`/`eprintln!()` print the newline alone.

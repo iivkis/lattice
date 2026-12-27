@@ -244,7 +244,10 @@ fn walk_expr(
             // contributes, and it contributes at the call site: a function that
             // prints must declare `eff(stdio)`, and declaring it without a
             // reachable `&Cap[stdio]` is `E3005` (`check_effect` below).
-            if matches!(name.name.as_str(), "print" | "println" | "eprint" | "eprintln") {
+            if matches!(
+                name.name.as_str(),
+                "print" | "println" | "eprint" | "eprintln"
+            ) {
                 caps.insert("stdio".to_string());
             }
             // The arguments are captured token trees, not expressions, so the

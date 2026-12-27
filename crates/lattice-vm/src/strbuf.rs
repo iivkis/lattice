@@ -262,7 +262,9 @@ pub fn execute(
                 .ok()
                 .and_then(char::from_u32)
                 .ok_or_else(|| {
-                    Trap::Runtime(format!("`{{}}` on a `char` that is not a scalar value: {code}"))
+                    Trap::Runtime(format!(
+                        "`{{}}` on a `char` that is not a scalar value: {code}"
+                    ))
                 })?;
             let debug = args[2].as_int().unwrap_or(0) != 0;
             let text = if debug {

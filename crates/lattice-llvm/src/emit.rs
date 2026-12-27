@@ -1139,7 +1139,9 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                     vec![s, v, flag],
                 ),
                 _ => {
-                    e.fail(format!("`{operation}` needs the string, a value and a flag"));
+                    e.fail(format!(
+                        "`{operation}` needs the string, a value and a flag"
+                    ));
                     return;
                 }
             }
