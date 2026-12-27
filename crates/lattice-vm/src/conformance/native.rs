@@ -361,6 +361,7 @@ impl Native {
                 .map(|(i, op)| op.function(i))
                 .collect(),
             exports: Default::default(),
+            layouts: Default::default(),
         };
         let ir = emit_module(
             &program,

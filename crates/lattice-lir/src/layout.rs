@@ -65,7 +65,7 @@ impl Layout {
 }
 
 /// The struct definitions erasure needs to lay out aggregates.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LayoutEnv {
     /// `struct name -> (repr, field types in declaration order)`
     pub structs: BTreeMap<String, (Repr, Vec<Type>)>,

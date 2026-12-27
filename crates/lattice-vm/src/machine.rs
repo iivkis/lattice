@@ -1655,6 +1655,7 @@ mod tests {
         LirProgram {
             functions: vec![f],
             exports: Default::default(),
+            layouts: Default::default(),
         }
     }
 
@@ -1708,6 +1709,7 @@ mod tests {
                     calls: Vec::new(),
                 }],
                 exports: Default::default(),
+                layouts: Default::default(),
             };
             let values = [10.0, 3.0, 2.0, 1.0]
                 .into_iter()
@@ -1811,6 +1813,7 @@ mod tests {
         let prog = LirProgram {
             functions: vec![f],
             exports: Default::default(),
+            layouts: Default::default(),
         };
         let mut m = Machine::new(&prog);
         assert_eq!(
@@ -2101,6 +2104,7 @@ mod tests {
         let prog = LirProgram {
             functions: vec![f],
             exports: Default::default(),
+            layouts: Default::default(),
         };
         let mut m = Machine::new(&prog).with_budget(1000);
         let d = m.run("spin", vec![]).expect_err("budget");

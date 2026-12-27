@@ -840,6 +840,7 @@ mod tests {
                 calls: Vec::new(),
             }],
             exports: Default::default(),
+            layouts: Default::default(),
         }
     }
 
@@ -1028,6 +1029,7 @@ mod hosted_runtime_tests {
                 calls: Vec::new(),
             }],
             exports,
+            layouts: Default::default(),
         }
     }
 
@@ -1222,6 +1224,7 @@ mod static_archive_tests {
                 calls: vec![],
             }],
             exports: Default::default(),
+            layouts: Default::default(),
         }
     }
 

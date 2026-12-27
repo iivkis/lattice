@@ -2410,7 +2410,18 @@ pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, Er
         functions.push(erase_fn(f, opts, &mut report));
     }
     let exports = crate::exports::ExportTable::build(&functions, opts);
-    (LirProgram { functions, exports }, report)
+    (
+        LirProgram {
+            functions,
+            exports,
+            // The layout the erasure already computed for every aggregate, kept
+            // on the program: a `LirTy::Struct` carries only a size and an
+            // alignment, and the VM needs the field types to take an aggregate
+            // image apart (Debug, equality, hashing).
+            layouts: opts.layout.clone(),
+        },
+        report,
+    )
 }
 
 fn erasure_diagnostic(function: &str, message: impl Into<String>) -> Diagnostic {
@@ -3121,6 +3132,7 @@ mod tests {
         validate_program(&LirProgram {
             functions: vec![lir.clone()],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect("all fma and unary rounding operands are defined");
 
@@ -3135,6 +3147,7 @@ mod tests {
         let error = validate_program(&LirProgram {
             functions: vec![invalid],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect_err("an undefined fma addend must be rejected");
         assert!(
@@ -3150,6 +3163,7 @@ mod tests {
         validate_program(&LirProgram {
             functions: vec![valid.clone()],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect("a well-formed erased function");
 
@@ -3158,6 +3172,7 @@ mod tests {
         let error = validate_program(&LirProgram {
             functions: vec![invalid],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect_err("a missing value must not become ret void");
         assert_eq!(error.code, ErrorCode::Erasure);
@@ -3182,6 +3197,7 @@ mod tests {
         let error = validate_program(&LirProgram {
             functions: vec![valid.clone()],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect_err("an undefined arithmetic operand");
         assert!(
@@ -3197,6 +3213,7 @@ mod tests {
         let error = validate_program(&LirProgram {
             functions: vec![missing_edge],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect_err("an edge to a missing region");
         assert!(error.message.contains("missing region R99"), "{error:?}");

@@ -2912,6 +2912,7 @@ mod tests {
                 calls: Vec::new(),
             }],
             exports: Default::default(),
+            layouts: Default::default(),
         }
     }
 

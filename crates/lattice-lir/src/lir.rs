@@ -433,6 +433,12 @@ impl LirFn {
 pub struct LirProgram {
     pub functions: Vec<LirFn>,
     pub exports: crate::exports::ExportTable,
+    /// Aggregate layouts, keyed by the name a `LirTy::Struct` carries.
+    /// A `LirTy::Struct` names its size and alignment but not its fields, so
+    /// without this table a value known only by its address cannot be taken
+    /// apart — which is exactly what an aggregate materialised in the arena
+    /// (D-79 step 4) needs for `Debug`, equality and hashing.
+    pub layouts: crate::layout::LayoutEnv,
 }
 
 impl LirProgram {

@@ -155,6 +155,7 @@ fn unsupported_lir_is_an_error_not_a_fallback() {
             calls: vec![],
         }],
         exports: Default::default(),
+        layouts: Default::default(),
     };
     for (op, ty, ret) in [
         ("cmp:Nope", LirTy::int(64, true), LirTy::Bool),
