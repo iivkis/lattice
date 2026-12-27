@@ -223,14 +223,12 @@ enum IndexPlace {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // `Closure` is entered once closure bodies are lowered in place
 enum Ctx {
     Fn,
     Fold,
     Loop,
     Stream,
     Chor,
-    Closure,
 }
 
 /// Whether a binding can be safely unfolded in a pure contract expression.
@@ -346,7 +344,7 @@ fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
     }
     let head = head_name(ty);
     let is_int = crate::types::is_integer_name(&head);
-    let is_float = matches!(head.as_str(), "f16" | "bf16" | "f32" | "f64");
+    let is_float = lattice_ast::scalars::is_float(&head);
     let is_scalar = is_int || is_float || matches!(head.as_str(), "bool" | "char");
     if !is_scalar {
         return Ok(());
@@ -742,7 +740,7 @@ fn fixed_integer_bounds(ty: &Type) -> Option<(i128, i128)> {
 }
 
 fn is_float(ty: &Type) -> bool {
-    matches!(head_name(ty).as_str(), "f16" | "bf16" | "f32" | "f64")
+    lattice_ast::scalars::is_float(&head_name(ty))
 }
 
 /// Whether an integer-to-integer cast preserves every value of the source
@@ -1031,14 +1029,6 @@ fn lin_div_in_contexts(e: &Expr, contexts: &[Vec<LinExpr>]) -> Option<(LinExpr, 
     Some((lin_of(&rewritten)?, ax))
 }
 
-/// `constraints_of` with the division rewrite; the second component is the
-/// axioms to assume.
-pub fn constraints_of_div(e: &Expr, positive: bool) -> Option<(Vec<LinExpr>, Vec<LinExpr>)> {
-    let mut ax = Vec::new();
-    let rewritten = div_rewrite(e, &mut ax)?;
-    Some((constraints_of(&rewritten, positive)?, ax))
-}
-
 /// Flatten only multiplication whose leaves are linear ghost expressions.
 /// Addition inside a leaf is fine; a product inside a non-multiplicative
 /// context is deliberately not guessed at.
@@ -1243,6 +1233,47 @@ fn return_value_exprs(values: &[Expr], count: usize) -> Vec<Expr> {
     Vec::new()
 }
 
+/// The bounds of a slice view, when `e` is one. A view is spelled `x[a..b]`, and
+/// its borrow `&x[a..b]` is the same pointer, so both forms are the same place.
+fn slice_view_bounds(e: &Expr) -> Option<(LinExpr, LinExpr)> {
+    let view = match &e.kind {
+        ExprKind::Unary {
+            op: UnOp::Deref | UnOp::MutRef,
+            expr,
+        } => expr.as_ref(),
+        _ => e,
+    };
+    let ExprKind::Index {
+        index,
+        range_end: Some(Some(end)),
+        ..
+    } = &view.kind
+    else {
+        return None;
+    };
+    Some((lin_of(index)?, lin_of(end)?))
+}
+
+/// The exact length of a slice view, in elements.
+///
+/// `len(x[a..b]) == b - a` is an equality and not a lower bound, because a view
+/// only exists when `a <= b` — the compiler refuses a range that is known to be
+/// inverted (`slice start <= slice end`) and traps on one that is not known to be
+/// valid. A range already known to be inverted therefore carries no fact here.
+/// The caller is responsible for the other half of the soundness rule: the
+/// bounds' ghost names must still mean what they meant where the view was
+/// formed, which is why the fact is stated at the binding and at the call
+/// argument rather than read back later (DEVIATIONS D-82).
+fn slice_view_length(e: &Expr) -> Option<LinExpr> {
+    let (lo, hi) = slice_view_bounds(e)?;
+    if let (Some(a), Some(b)) = (lo.as_constant(), hi.as_constant()) {
+        if a > b {
+            return None;
+        }
+    }
+    hi.checked_sub(&lo)
+}
+
 pub fn lin_of(e: &Expr) -> Option<LinExpr> {
     match &e.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(LinExpr::constant(*value)),
@@ -1315,6 +1346,15 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
             call_args,
             ..
         } if name.name == "len" && call_args.is_empty() => {
+            // A view with *constant* bounds has a known length in every
+            // context, so the atom is not needed at all: `#len(x[0..2])` is 2.
+            // A variable bound stays symbolic here — this rewrite has no state,
+            // and the bound's ghost name may have been rebound since the view
+            // was formed. Those cases are stated where the bounds are still
+            // current: at the binding and at the call argument (D-82).
+            if let Some(len) = slice_view_length(recv).filter(|len| len.coeffs.is_empty()) {
+                return Some(len);
+            }
             Some(LinExpr::var(format!("#len({})", expr_text(recv))))
         }
         ExprKind::Index {
@@ -1772,7 +1812,7 @@ fn normalize_contract_expr(
             // particular, `let mid = mid(lo, hi)` must not expand the callee
             // `mid` through the definition of the local `mid` and recurse
             // until the normalization fuel is exhausted.
-            let _ = callee;
+            let _callee = callee;
             for arg in args {
                 *arg = normalize_contract_expr(arg, defs, bound, fuel - 1, inline)?;
             }
@@ -2491,6 +2531,11 @@ fn collect_quantifier_candidates(e: &Expr, out: &mut Vec<Expr>) {
         out.push(e.clone());
     }
     match &e.kind {
+        ExprKind::Array { elems } => {
+            for elem in elems {
+                collect_quantifier_candidates(elem, out);
+            }
+        }
         ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
             collect_quantifier_candidates_in_block(block, out);
         }
@@ -2709,10 +2754,7 @@ pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
     }
     if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
         let (a, b) = (lin_of(lhs)?, lin_of(rhs)?);
-        let (op, positive) = (op.clone(), positive);
-        let (op, flip) = if positive { (op, false) } else { (op, true) };
-        let _ = flip;
-        return constraints_from_cmp(&op, &a, &b, positive);
+        return constraints_from_cmp(op, &a, &b, positive);
     }
     None
 }
@@ -3249,6 +3291,11 @@ fn assigned_names(block: &Block, out: &mut BTreeSet<String>) {
 
 fn assigned_names_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
     match &e.kind {
+        ExprKind::Array { elems } => {
+            for elem in elems {
+                assigned_names_in_expr(elem, out);
+            }
+        }
         ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => assigned_names(block, out),
         ExprKind::If {
             cond,
@@ -3593,10 +3640,11 @@ struct FoldSpec {
     function_result: bool,
 }
 
-// `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
-// that later stages (`stream` state, `chor` locality, LIR emission) consume; they
-// are recorded now so that Core never has to be re-derived from Surface, which is
-// also why the ones nothing here reads yet are `allow(dead_code)` rather than gone.
+// `module` and `ctx` carry the lowering context that later stages (`stream`
+// state, `chor` locality, LIR emission) consume. A field nothing reads is not
+// kept "for later": it is either wired where it is needed or removed, because a
+// recorded-but-unread context is a claim the tree cannot check (D-52 owns the
+// async state slots when that stage arrives).
 /// The slice of the accumulated context one obligation gets.
 #[derive(Default)]
 struct Attachment {
@@ -4032,13 +4080,6 @@ pub struct Lowerer<'a> {
     scope_snapshots: Vec<ScopeSnapshot>,
     ranges: BTreeMap<String, VarRange>,
     ctx: Vec<Ctx>,
-    // The function's exit region and its parameters are lowering context that the
-    // later stages (stream state, `chor` locality, LIR emission) consume; this
-    // file records them and does not read them back yet.
-    #[allow(dead_code)]
-    exit: Option<RegionId>,
-    #[allow(dead_code)]
-    exit_params: Vec<ValueId>,
     loop_head: Option<RegionId>,
     loop_exit: Option<RegionId>,
     loop_state_args: Vec<ValueId>,
@@ -4058,8 +4099,6 @@ pub struct Lowerer<'a> {
     /// the result names with the expressions actually returned on that path.
     fn_ensures: Vec<Expr>,
     fn_return_names: Vec<Option<String>>,
-    #[allow(dead_code)] // recorded for later stages, like `exit` above
-    state_slots: u32,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
     /// Done paths collected while lowering a fold body, keyed by its exit.
@@ -4165,8 +4204,6 @@ impl<'a> Lowerer<'a> {
             scope_snapshots: Vec::new(),
             ranges: BTreeMap::new(),
             ctx: vec![Ctx::Fn],
-            exit: None,
-            exit_params: Vec::new(),
             loop_head: None,
             loop_exit: None,
             loop_state_args: Vec::new(),
@@ -4181,7 +4218,6 @@ impl<'a> Lowerer<'a> {
             ret_ty: Vec::new(),
             fn_ensures: Vec::new(),
             fn_return_names: Vec::new(),
-            state_slots: 0,
             fold_specs: Vec::new(),
             fold_done_paths: BTreeMap::new(),
             fold_results: BTreeMap::new(),
@@ -5744,6 +5780,25 @@ impl<'a> Lowerer<'a> {
         self.hyps.push(ab.clone());
         self.hyps.push(ba.clone());
         self.record_spine(&a, &b, &ab, &ba);
+    }
+
+    /// State what a view's length is, in one place.
+    ///
+    /// Both places that can know a slice view's length go through here — the
+    /// binding that names it and the call argument that passes it — so the fact
+    /// cannot be stated one way in one place and another way in the other. A
+    /// length is also a non-negative integer, which an indexing obligation needs
+    /// before it can compare it with an index (D-82).
+    fn state_view_length(&mut self, atom: String, len: LinExpr) {
+        self.add_ghost_eq(LinExpr::var(atom.clone()), len);
+        self.ranges.insert(
+            atom,
+            VarRange {
+                lo: Some(0),
+                hi: None,
+                integer: true,
+            },
+        );
     }
 
     /// Record the telescoped form of a definition `a = b`, when `a` is a plain
@@ -7415,6 +7470,16 @@ impl<'a> Lowerer<'a> {
         }
         map.entry("ret".to_string()).or_insert(result_expr);
 
+        // A view handed straight to a callee carries its own length: the atom a
+        // precondition talks about is the text of this very argument, so the fact
+        // is stated here — after the result is bound, where the proof context is
+        // rebuilt, and while the bounds still mean what they meant where the view
+        // was formed (D-82).
+        for arg in args {
+            if let Some(len) = slice_view_length(arg) {
+                self.state_view_length(format!("#len({})", expr_text(arg)), len);
+            }
+        }
         for req in &sig.clauses.requires {
             let instantiated = subst(req, &map);
             let statement = format!("requires of {}: {}", sig.symbol, expr_text(&instantiated));
@@ -7606,17 +7671,30 @@ impl<'a> Lowerer<'a> {
                 return;
             }
         }
-        if let ExprKind::Index {
-            index,
-            range_end: Some(Some(end)),
+        // A view of a buffer's bytes is as long as the buffer is: without this
+        // the view's length is a free atom and every index into it is
+        // unprovable (DEVIATIONS D-01.4).
+        if let ExprKind::MethodCall {
+            recv,
+            name: method,
+            call_args,
             ..
         } = &value.kind
         {
-            if let (Some(lo), Some(hi)) = (lin_of(index), lin_of(end)) {
-                if let Some(len) = hi.checked_sub(&lo) {
-                    self.add_ghost_eq(LinExpr::var(format!("#len({name})")), len);
-                }
+            if matches!(
+                method.name.as_str(),
+                "as_bytes" | "as_mut_bytes" | "as_slice" | "as_str"
+            ) && call_args.is_empty()
+            {
+                let len = LinExpr::var(format!("#len({})", expr_text(recv)));
+                self.state_view_length(format!("#len({name})"), len);
+                return;
             }
+        }
+        // A binding of a view names its length, so `let v = x[a..b]; v[i]` is
+        // proved the same way an indexing into the array is (D-82).
+        if let Some(len) = slice_view_length(value) {
+            self.state_view_length(format!("#len({name})"), len);
         }
         if let Some(lin) = lin_of(value) {
             self.add_ghost_eq(LinExpr::var(name.clone()), lin);
@@ -7685,11 +7763,12 @@ impl<'a> Lowerer<'a> {
         &self.regions[self.cur].term
     }
 
-    #[allow(dead_code)] // used by the terminator-context check when it descends
+    /// True once the current region has a terminator that leaves the function
+    /// (`return`, `stop`, `yield`): the value path can no longer fall through.
     fn diverges(&self) -> bool {
         matches!(
             self.current_term(),
-            Terminator::Ret(_) | Terminator::Stop(_) | Terminator::Yield(_)
+            Terminator::Ret(_, _) | Terminator::Stop(_) | Terminator::Yield(_)
         )
     }
 
@@ -8123,6 +8202,79 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Whether the VM has storage this type can be written through: a handle in
+    /// both executors (`Arr`, `String`, `Vec`, a buffer), or an aggregate image
+    /// in the arena, which the VM materialises for every `repr(C)` aggregate
+    /// (DEVIATIONS D-79). A scalar and an enum are values on both sides of a
+    /// call and have no address to borrow.
+    /// Why a projection borrow has no address, said as the fix rather than as a
+    /// fact: an aggregate without `repr("C")` has no layout to address, while a
+    /// scalar element has no address in LIR at all (there is no instruction that
+    /// forms a pointer to a sub-object).
+    fn projection_borrow_hint(&self, ty: &Type) -> String {
+        let name = head_name(ty);
+        if self.table.structs.contains_key(&name) {
+            return "An aggregate needs a layout to have an address: annotate it \
+                    `#[repr(\"C\")]`, take the borrow of a whole `mut` value, or write the field \
+                    inside the callee and return the value (DEVIATIONS D-79)"
+                .to_string();
+        }
+        if self.table.enums.contains_key(&name) {
+            return "An enum is carried as a value in both executors: take the borrow of a whole \
+                    `mut` value, or write the field inside the callee and return the value \
+                    (DEVIATIONS D-79)"
+                .to_string();
+        }
+        "A scalar element has no address to borrow: LIR has no instruction that forms a \
+         pointer to a sub-object, so pass the whole `mut` value or have the callee return the \
+         new element (DEVIATIONS D-82)"
+            .to_string()
+    }
+
+    fn value_has_address(&self, ty: &Type) -> bool {
+        if is_addressable_at_runtime(ty) {
+            return true;
+        }
+        let name = head_name(ty);
+        self.table
+            .structs
+            .get(&name)
+            .map(|info| info.repr_c)
+            .unwrap_or(false)
+    }
+
+    /// What the exit must carry back for `&mut` parameters the caller holds no
+    /// address for. A `&mut Arr`, `&mut String`, `&mut Vec` or buffer is a
+    /// pointer in both executors, so writing through it already reaches the
+    /// owner. A `&mut` of an *aggregate* (struct, enum, tuple) is a copy in the
+    /// VM's frame: the native side writes through the pointer, so the update has
+    /// to travel back through the exit terminator or the two executors would
+    /// disagree (DEVIATIONS D-79). The value recorded is the one the binding
+    /// holds at *this* exit, which is why the snapshot is taken here and not
+    /// once per function.
+    fn ret_writebacks(&self) -> Vec<(u32, ValueId)> {
+        let mut out = Vec::new();
+        for (index, param) in self.params.iter().enumerate() {
+            let TypeKind::Borrow {
+                mutable: true,
+                inner,
+                ..
+            } = &param.ty.kind
+            else {
+                continue;
+            };
+            if self.value_has_address(inner) {
+                continue;
+            }
+            if let Some(bind) = self.lookup(&param.name) {
+                if let Operand::Value(id) = bind.op {
+                    out.push((index as u32, id));
+                }
+            }
+        }
+        out
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
         self.reject_magic_bounds(decl);
         // A constant named in a clause reaches the solver as its value; this is
@@ -8416,20 +8568,17 @@ impl<'a> Lowerer<'a> {
                         .with_subcode("TYPE_MISMATCH"),
                     );
                 }
-                if !matches!(v.ty.kind, TypeKind::Never)
-                    && !matches!(self.current_term(), Terminator::Ret(_))
-                    && !matches!(self.current_term(), Terminator::Stop(_))
-                    && !matches!(self.current_term(), Terminator::Yield(_))
-                {
+                if !matches!(v.ty.kind, TypeKind::Never) && !self.diverges() {
                     let args = self.value_list(&v);
                     let cur = self.regions[self.cur].id;
-                    self.set_term(cur, Terminator::Ret(args));
+                    let writebacks = self.ret_writebacks();
+                    self.set_term(cur, Terminator::Ret(args, writebacks));
                 }
             }
             Err(d) => {
                 self.diags.push(d);
                 let cur = self.regions[self.cur].id;
-                self.set_term(cur, Terminator::Ret(vec![]));
+                self.set_term(cur, Terminator::Ret(vec![], Vec::new()));
             }
         }
         let eff = decl
@@ -8454,7 +8603,7 @@ impl<'a> Lowerer<'a> {
                 .map(|c| (format!("{:?}", c.dim).to_lowercase(), expr_text(&c.expr)))
                 .collect(),
         };
-        if std::env::var_os("LAT_DUMP_PRE").is_some() {
+        if lattice_ast::debug::dump("PRE") {
             for r in &f.regions {
                 eprintln!(
                     "PRE R{} params {:?}",
@@ -8478,7 +8627,7 @@ impl<'a> Lowerer<'a> {
         }
         crate::sew::thread_region_params(&mut f, &self.value_ty);
         self.finalize_metadata(&mut f);
-        if std::env::var_os("LAT_DUMP_CORE").is_some() {
+        if lattice_ast::debug::dump("CORE") {
             eprintln!(
                 "fn {} params {:?}",
                 f.name,
@@ -9191,7 +9340,8 @@ impl<'a> Lowerer<'a> {
                 self.check_return_ensures(values, *span);
                 self.check_exit_leaks();
                 let cur = self.regions[self.cur].id;
-                self.set_term(cur, Terminator::Ret(args));
+                let writebacks = self.ret_writebacks();
+                self.set_term(cur, Terminator::Ret(args, writebacks));
                 Ok(Typed::never(*span))
             }
             Stmt::Break { values, span } => {
@@ -9901,6 +10051,22 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_expr(&mut self, e: &Expr) -> Result<Typed, Diagnostic> {
+        // §7.1: an `unsafe` block was lowered as a plain block. The oracle's
+        // trust was claimed, nothing was checked differently, and the
+        // certificate did not mention it. Refuse it until §7.1 exists (D-87,
+        // DIRECTION §10.5).
+        if let ExprKind::UnsafeBlock(_) = &e.kind {
+            return Err(Diagnostic::new(
+                ErrorCode::RawEscape,
+                e.span,
+                "an `unsafe` block is §7.1 surface and this build has no semantics for it \
+                 (D-87): the block would be checked as ordinary safe code, so the guarantee it \
+                 names would be claimed and not proved. Remove the block; safe code needs no \
+                 oracle"
+                    .to_string(),
+            )
+            .with_subcode("RAW_ESCAPE"));
+        }
         // Destination patterns apply only to the top-level `par` being lowered.
         // Taking the option here also prevents a nested `par` in a call or
         // tuple from accidentally inheriting its parent's pattern.
@@ -9911,6 +10077,7 @@ impl<'a> Lowerer<'a> {
             None
         };
         match &e.kind {
+            ExprKind::Array { elems } => self.lower_array_literal(elems, e.span),
             ExprKind::Lit(l) => {
                 let mut t = self.lower_lit(l, e.span);
                 if let (
@@ -9997,7 +10164,7 @@ impl<'a> Lowerer<'a> {
                         label: Label::Public,
                     });
                 }
-                let _ = args;
+                let _args = args;
                 Err(self.unknown_name(&path.text(), e.span))
             }
             ExprKind::Block(b) => self.lower_block(b),
@@ -10820,7 +10987,7 @@ impl<'a> Lowerer<'a> {
                 // Same error type: the failing value already has the return
                 // type. Otherwise `Err(From::from(payload))` (§3.3).
                 match &convert {
-                    None => self.set_term(err_reg, Terminator::Ret(vec![base])),
+                    None => self.set_term(err_reg, Terminator::Ret(vec![base], Vec::new())),
                     Some(dst) => {
                         self.cur = self.index_of(err_reg);
                         let src_ty = result_error_name(&t.ty).unwrap_or_default();
@@ -10862,7 +11029,7 @@ impl<'a> Lowerer<'a> {
                             e.span,
                         );
                         let errv = self.materialise(&err);
-                        self.set_term(err_reg, Terminator::Ret(vec![errv]));
+                        self.set_term(err_reg, Terminator::Ret(vec![errv], Vec::new()));
                     }
                 }
                 // The payload exists only on the success path (`None` has none).
@@ -11054,6 +11221,47 @@ impl<'a> Lowerer<'a> {
                         span,
                     ),
                 };
+                // A `&mut` of a *projection* (`&mut h.inner`, `&mut xs[i]`)
+                // is only sound when the value sits at a stable address in both
+                // executors. An addressable value (`Arr`, `String`, `Vec`, a
+                // buffer) already is one, so passing the projection by value is
+                // passing the handle. Anything else is a copy in the callee
+                // while native writes through a pointer into the caller's
+                // storage: refuse it instead of letting the executors disagree
+                // (DEVIATIONS D-79).
+                if *op == UnOp::MutRef {
+                    let whole_value = matches!(
+                        &expr.kind,
+                        ExprKind::Path { path, args }
+                            if args.is_empty() && path.segments.len() == 1
+                    ) || matches!(
+                        &expr.kind,
+                        ExprKind::Unary {
+                            op: UnOp::Deref,
+                            ..
+                        }
+                    );
+                    if !whole_value {
+                        if let TypeKind::Borrow { inner, .. } = &ty.kind {
+                            if !self.value_has_address(inner) {
+                                return Err(Diagnostic::new(
+                                    ErrorCode::MutBorrow,
+                                    span,
+                                    format!(
+                                        "`&mut` of a projection has no address for `{}`: a write \
+                                         through this borrow would stay in the callee's copy \
+                                         while native writes into `{}` itself (DEVIATIONS D-79). \
+                                         {}",
+                                        inner.describe(),
+                                        expr_text(expr),
+                                        self.projection_borrow_hint(inner)
+                                    ),
+                                )
+                                .with_subcode("THROUGH_BORROW"));
+                            }
+                        }
+                    }
+                }
                 Ok(Typed {
                     op: t.op,
                     ty,
@@ -11280,6 +11488,10 @@ impl<'a> Lowerer<'a> {
     /// same widths: erasure types the instruction, the VM truncates/extends, and
     /// the backend emits `zext`/`sext`/`trunc` instead of an ill-typed `add`.
     fn unify_operands(&mut self, a: &Typed, b: &Typed, span: Span) -> (ValueId, ValueId, Type) {
+        // `x + 1` with `x: &u64` reads the value: the borrow of a `Copy` scalar
+        // is the scalar itself, so this re-labels the operand and emits no
+        // instruction (DEVIATIONS D-79).
+        let (a, b) = (&read_through(a), &read_through(b));
         // §2: an unsuffixed literal is a typing variable solved by its context.
         // `a + 1` with `a: u32` therefore runs at `u32` — taking the literal's
         // default `i64` as the common type would widen the whole expression and
@@ -11374,6 +11586,10 @@ impl<'a> Lowerer<'a> {
     }
 
     fn check_binary(&self, op: &BinOp, a: &Typed, b: &Typed, span: Span) -> Result<(), Diagnostic> {
+        // The operands are checked under the scalars their borrows stand for:
+        // `x + 1` with `x: &u64` is arithmetic on the value the borrow reads
+        // (DEVIATIONS D-79).
+        let (a, b) = (&read_through(a), &read_through(b));
         if self.unknown_type(&a.ty) || self.unknown_type(&b.ty) {
             return Ok(());
         }
@@ -11492,25 +11708,42 @@ impl<'a> Lowerer<'a> {
             )
             .with_subcode("NOT_ASSIGNABLE"));
         }
-        // A store *through a borrow* is refused rather than miscompiled: the VM
-        // holds an aggregate by value, so `self.total = …` would write into the
-        // callee's copy while the native backend writes through the pointer, and
-        // the two executors would disagree. Writing into a `mut` value and
-        // returning it is the supported form (DEVIATIONS D-79).
-        if matches!(binding.ty.kind, TypeKind::Borrow { .. }) {
-            return Err(Diagnostic::new(
-                ErrorCode::MutBorrow,
-                place.root.span,
-                format!(
-                    "assignment through the borrow `{root}` is not implemented: the VM holds an \
-                     aggregate by value, so the write would not reach the owner (DEVIATIONS D-79). \
-                     Assign into a `let mut` value and return it instead"
-                ),
-            )
-            .with_subcode("THROUGH_BORROW"));
-        }
-        // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)".
-        if !binding.mutable {
+        // A store through a borrow writes into the *owner's* storage, so it is
+        // legal exactly when both executors have such storage: `&mut Arr`,
+        // `&mut String`, `&mut Vec`, `&mut StringBuf`/`ByteBuf`, `&mut Bytes`
+        // and `&mut [T]` all erase to a handle (`LirTy::Ptr`), and the VM and the
+        // native backend then write through the same thing. A `&mut` of a
+        // *value* aggregate (a struct or an enum, carried as `Value::Agg` in the
+        // VM) still has no address on the VM side, so it stays refused rather
+        // than silently diverging (DEVIATIONS D-79).
+        let mutably_borrowed = match &binding.ty.kind {
+            TypeKind::Borrow {
+                mutable: true,
+                inner,
+                ..
+            } => Some((**inner).clone()),
+            TypeKind::Borrow { inner, .. } => {
+                return Err(Diagnostic::new(
+                    ErrorCode::MutBorrow,
+                    place.root.span,
+                    format!(
+                        "`{root}` is a shared borrow (`{}`), so it cannot be written; take the \
+                         parameter as `&mut` instead (§4.2)",
+                        inner.describe()
+                    ),
+                )
+                .with_subcode("THROUGH_BORROW"));
+            }
+            _ => None,
+        };
+        // A `&mut` of any type is writable now: a pointee with an address writes
+        // through it in both executors, and an aggregate the VM carries by value
+        // travels back through the exit terminator, which the caller applies to
+        // its own operand (DEVIATIONS D-79).
+        // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)". A `&mut`
+        // borrow *is* that permission — the owner had to be `mut` where the
+        // borrow was taken — so only a plain binding has to be declared `mut`.
+        if !binding.mutable && mutably_borrowed.is_none() {
             return Err(Diagnostic::new(
                 ErrorCode::MutBorrow,
                 place.root.span,
@@ -12222,6 +12455,34 @@ fn elem_of(ty: &Type) -> Option<Type> {
     }
 }
 
+/// The scalar a borrow of it is read as: `&u64` -> `u64`.
+///
+/// §3.1 has no dereference operator, and a borrow of a `Copy` scalar is
+/// represented by the scalar itself (`borrow_lir_ty` keeps `Int`/`Float`/`Bool`),
+/// so an `&T` used where `T` is expected is a read of the same value in both
+/// executors. A borrow of an aggregate is an address, not a value, and stays a
+/// different type (DEVIATIONS D-79).
+fn scalar_behind_borrow(ty: &Type) -> Option<Type> {
+    let TypeKind::Borrow { inner, .. } = &ty.kind else {
+        return None;
+    };
+    scalar_primitive(inner)?;
+    Some(inner.as_ref().clone())
+}
+
+/// The same value under the scalar its borrow stands for: no instruction, no new
+/// name, only the declared type a use site sees (see `scalar_behind_borrow`).
+fn read_through(t: &Typed) -> Typed {
+    match scalar_behind_borrow(&t.ty) {
+        Some(ty) => Typed {
+            op: t.op.clone(),
+            ty,
+            label: t.label,
+        },
+        None => t.clone(),
+    }
+}
+
 fn borrowed_type(inner: Type, span: Span) -> Type {
     Type::new(
         TypeKind::Borrow {
@@ -12311,7 +12572,7 @@ fn associated_constructor(
         .as_str();
     let name = path.segments.last()?.name.as_str();
     match (owner, name) {
-        ("StringBuf" | "ByteBuf", "new") => {
+        ("StringBuf" | "ByteBuf" | "DynVec", "new") => {
             let inner = expected
                 .as_ref()
                 .map(|t| t.strip_mode())
@@ -12599,7 +12860,7 @@ impl<'a> Lowerer<'a> {
         } else {
             return Ok(None);
         };
-        if !matches!(owner, "StringBuf" | "ByteBuf")
+        if !matches!(owner, "StringBuf" | "ByteBuf" | "DynVec")
             || path.segments.last().map(|id| id.name.as_str()) != Some("new")
         {
             return Ok(None);
@@ -12634,7 +12895,30 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("BUFFER_CAPACITY")
             })?;
-        let count = capacity.checked_add(8).ok_or_else(|| {
+        // A byte buffer holds bytes; a `DynVec` holds `cap` elements of a known
+        // stride, so its block is the padded header plus `cap * stride` bytes.
+        let stride = match dynvec_element(&ty) {
+            Some(element) => dynvec_stride(&element).ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    format!(
+                        "`DynVec[{}]` needs the element's byte stride, and lowering computes \
+                         one only for scalars — a struct element's layout is D-41 (DEVIATIONS \
+                         D-01.4)",
+                        element.describe()
+                    ),
+                )
+                .with_subcode("BUFFER_CAPACITY")
+            })?,
+            None => 1,
+        };
+        let data = buffer_data_offset(stride);
+        let payload = capacity.checked_mul(stride).ok_or_else(|| {
+            Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
+                .with_subcode("BUFFER_CAPACITY")
+        })?;
+        let count = data.checked_add(payload).ok_or_else(|| {
             Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
                 .with_subcode("BUFFER_CAPACITY")
         })?;
@@ -12659,6 +12943,165 @@ impl<'a> Lowerer<'a> {
             ty,
             label: Label::Public,
         }))
+    }
+
+    /// §12.2 `StringBuf[cap]::from_str(&str) -> Result[own Self, cap]`: one
+    /// allocation, then one runtime copy into the buffer's own layout.
+    ///
+    /// The copy is a runtime primitive rather than a lowering loop: the source
+    /// is a `&str`, which the VM carries as a value and the native runtime as a
+    /// pointer with its own header, and a byte-at-a-time loop would have to
+    /// agree with both. The primitive answers the copied length, or `-1` when
+    /// the text does not fit — in which case the fresh block is released and
+    /// the capacity is handed back.
+    fn lower_buffer_from_str(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        else {
+            return Ok(None);
+        };
+        let owner = if path.segments.len() >= 2 {
+            path.segments[path.segments.len() - 2].name.as_str()
+        } else {
+            return Ok(None);
+        };
+        if owner != "StringBuf"
+            || path.segments.last().map(|id| id.name.as_str()) != Some("from_str")
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{owner}::from_str` expects exactly one `&str`"),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        // The buffer type: explicit path arguments, or the `Ok` payload of the
+        // declared result.
+        let inner = if !explicit.is_empty() {
+            named_type("StringBuf", explicit.to_vec(), span)
+                .strip_mode()
+                .clone()
+        } else {
+            let declared = self
+                .expected
+                .as_ref()
+                .map(|t| t.strip_mode())
+                .filter(|t| head_name(t) == "Result");
+            declared
+                .and_then(|t| type_args(t).first().cloned())
+                .and_then(|arg| match arg {
+                    TypeArg::Type(ty) => Some(ty.strip_mode().clone()),
+                    _ => None,
+                })
+                .filter(|t| head_name(t) == "StringBuf")
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        "cannot determine the capacity of `StringBuf::from_str`: name it in the \
+                         path (`StringBuf[16]::from_str(..)`) or declare the result type",
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?
+        };
+        let capacity = buffer_capacity(&inner)
+            .and_then(|expr| lin_of(&expr))
+            .and_then(|expr| expr.as_constant())
+            .and_then(|capacity| u32::try_from(capacity).ok())
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    "`StringBuf::from_str` requires a concrete capacity before LIR erasure",
+                )
+                .with_subcode("BUFFER_CAPACITY")
+            })?;
+        let count = capacity.checked_add(8).ok_or_else(|| {
+            Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
+                .with_subcode("BUFFER_CAPACITY")
+        })?;
+        let ty = Type::new(TypeKind::Own(Box::new(inner.clone())), span);
+        let source = self.lower_expr(&args[0])?;
+        let source = self.materialise(&source);
+        let buffer = self.emit_typed(
+            Op::Alloc {
+                ty: "u8".into(),
+                count,
+            },
+            Vec::new(),
+            Vec::new(),
+            ty.clone(),
+        );
+        let header = self.const_operand(0, path_type("u64", span));
+        self.emit_void(
+            Op::Write { ty: "u64".into() },
+            vec![buffer, header],
+            Vec::new(),
+        );
+        let shift = self.const_operand(8, path_type("u64", span));
+        let cap_value = self.const_operand(capacity as i128, path_type("u64", span));
+        let copied = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_buf_from_str".into()),
+                nargs: 4,
+            },
+            vec![buffer, shift, cap_value, source],
+            vec![],
+        );
+        self.annotate_call(
+            copied,
+            vec![],
+            vec![path_type("u64", span)],
+            BTreeMap::new(),
+        );
+        let refused = self.const_operand(-1, path_type("u64", span));
+        let cond = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Ne),
+            vec![copied, refused],
+            vec![],
+        );
+        let result_ty = named_type(
+            "Result",
+            vec![
+                TypeArg::Type(ty.clone()),
+                TypeArg::Type(path_type("u64", span)),
+            ],
+            span,
+        );
+        Ok(Some(self.lower_result_branch(
+            cond,
+            &result_ty,
+            span,
+            // The copied length is whatever the runtime answered; the term is
+            // exact by construction, so the branches add no hypotheses.
+            Vec::new(),
+            Vec::new(),
+            &mut move |this| {
+                let zero = this.const_operand(0, path_type("u64", span));
+                this.emit_void(
+                    Op::Write { ty: "u64".into() },
+                    vec![buffer, zero, copied],
+                    Vec::new(),
+                );
+                Ok(vec![buffer])
+            },
+            &mut move |this| {
+                // The text did not fit: the fresh block is released here, so the
+                // `Err` path leaves nothing behind.
+                this.emit_void(Op::Free, vec![buffer], vec![]);
+                Ok(vec![cap_value])
+            },
+        )?))
     }
 
     /// Lower `Vec::new()` to the owned-vector runtime (§12.2).
@@ -12826,6 +13269,618 @@ impl<'a> Lowerer<'a> {
             ty: result_ty,
             label: Label::Public,
         })
+    }
+
+    /// `Result[ok, err]` from a runtime condition: the `Ok` payload on the
+    /// `true` edge, the `Err` payload on the `false` edge, joined as one value.
+    ///
+    /// The payloads are evaluated in their own regions, for `lower_option_branch`'s
+    /// reason: a write that the guard forbids must not happen and be discarded.
+    #[allow(clippy::too_many_arguments)] // `lower_option_branch` plus the two proof hypotheses, one per edge
+    fn lower_result_branch(
+        &mut self,
+        cond: ValueId,
+        result_ty: &Type,
+        span: Span,
+        ok_hyps: Vec<LinExpr>,
+        err_hyps: Vec<LinExpr>,
+        ok: &mut dyn FnMut(&mut Self) -> Result<Vec<ValueId>, Diagnostic>,
+        err: &mut dyn FnMut(&mut Self) -> Result<Vec<ValueId>, Diagnostic>,
+    ) -> Result<Typed, Diagnostic> {
+        let ok_region = self.new_region("res.ok");
+        let err_region = self.new_region("res.err");
+        let join = self.new_region("res.join");
+        // Ghost state is per-edge, as in `lower_if`: what the `Ok` region learns
+        // (a length that grew, say) must not be assumed in `Err`, and neither may
+        // leak past the join.
+        let saved_hyps = self.hyps.clone();
+        let saved_ranges = self.ranges.clone();
+        let saved_contract_defs = self.contract_defs.clone();
+        let saved_quantified_requires = self.quantified_requires.clone();
+        let current = self.regions[self.cur].id;
+        self.set_term(
+            current,
+            Terminator::Br {
+                cond,
+                then_args: vec![],
+                then_region: ok_region,
+                else_args: vec![],
+                else_region: err_region,
+            },
+        );
+
+        // The guard is a proof, not only a branch: what the condition states in
+        // ghost form becomes a hypothesis of the region, exactly as `lower_if`
+        // does with `constraints_of`.
+        self.hyps.extend(ok_hyps);
+        self.cur = self.index_of(ok_region);
+        self.capture_region_context(ok_region);
+        let payload = ok(self)?;
+        // The payload is where the region's facts are added (an append states the
+        // new length), so the context is captured once they are in.
+        self.capture_region_context(ok_region);
+        let value = self.construct_variant_typed(
+            "Result",
+            "Ok",
+            result_ty.clone(),
+            payload,
+            Label::Public,
+            span,
+        );
+        let value = self.materialise(&value);
+        self.set_term(
+            ok_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![value],
+            },
+        );
+
+        self.hyps.assign(saved_hyps.clone());
+        self.ranges = saved_ranges.clone();
+        self.contract_defs = saved_contract_defs.clone();
+        self.quantified_requires = saved_quantified_requires.clone();
+        self.hyps.extend(err_hyps);
+        self.cur = self.index_of(err_region);
+        self.capture_region_context(err_region);
+        let payload = err(self)?;
+        self.capture_region_context(err_region);
+        let value = self.construct_variant_typed(
+            "Result",
+            "Err",
+            result_ty.clone(),
+            payload,
+            Label::Public,
+            span,
+        );
+        let value = self.materialise(&value);
+        self.set_term(
+            err_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![value],
+            },
+        );
+
+        self.hyps.assign(saved_hyps);
+        self.ranges = saved_ranges;
+        self.contract_defs = saved_contract_defs;
+        self.quantified_requires = saved_quantified_requires;
+        let join_index = self.index_of(join);
+        self.cur = join_index;
+        self.capture_region_context(join);
+        let result = self.fresh_value();
+        self.regions[join_index]
+            .params
+            .push((result, result_ty.clone()));
+        Ok(Typed {
+            op: Operand::Value(result),
+            ty: result_ty.clone(),
+            label: Label::Public,
+        })
+    }
+
+    /// The fixed-capacity buffer methods of §12.2 (`StringBuf[cap]`,
+    /// `ByteBuf[cap]`).
+    ///
+    /// The layout is `lower_buffer_new`'s: a dynamic length in the first eight
+    /// bytes, the inline bytes after it. Everything here is therefore a header
+    /// read or a header write — no runtime symbol, and the same two
+    /// instructions in both executors.
+    ///
+    /// `try_push` appends one byte under a guard; the guard is a real branch, so
+    /// the store and the header write happen in the region the capacity admits.
+    ///
+    /// What is *not* here needs a view of the inline bytes or a bounded copy
+    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `try_from_str`), and `DynVec` is
+    /// not started at all: DEVIATIONS D-01.4 states each remainder and why it
+    /// is one.
+    fn lower_buffer_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        recv: &Expr,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        if !matches!(
+            head_name(receiver).as_str(),
+            "StringBuf" | "ByteBuf" | "DynVec"
+        ) {
+            return Ok(None);
+        }
+        let u64_ty = || path_type("u64", span);
+        let typed = match name {
+            // §12.2 `is_empty(&self) -> bool`: the stored length is zero.
+            "is_empty" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`is_empty` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let index = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], index],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let zero = self.const_operand(0, u64_ty());
+                let v = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![length, zero],
+                    vec![],
+                );
+                Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("bool", span),
+                    label: Label::Public,
+                }
+            }
+            // §12.2 `try_push(&mut self, v: own T) -> Result[(), (own T, n)]`:
+            // the byte is stored at `#len` and the header grows, or the guard
+            // fails and the value comes back with the capacity — never dropped,
+            // never silently discarded. The elements of a `ByteBuf` are bytes;
+            // `StringBuf` has no `try_push` in §12.2 (it has `try_from_str`) and
+            // its element is not pinned to `u8`, so it is refused rather than
+            // guessed.
+            "try_push" => {
+                let element = dynvec_element(receiver);
+                if element.is_none() && head_name(receiver) != "ByteBuf" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`try_push` is defined for `ByteBuf[cap]` and `DynVec[T, cap]`: a text \
+                         buffer takes `try_from_str`, and its element is not a `u8` by \
+                         definition (DEVIATIONS D-01.4)",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let stride = match &element {
+                    Some(element) => dynvec_stride(element).ok_or_else(|| {
+                        Diagnostic::new(
+                            ErrorCode::Erasure,
+                            span,
+                            format!(
+                                "`DynVec[{}]::try_push` needs the element's byte stride, and \
+                                 lowering computes one only for scalars (DEVIATIONS D-01.4)",
+                                element.describe()
+                            ),
+                        )
+                        .with_subcode("BUFFER_CAPACITY")
+                    })?,
+                    None => 1,
+                };
+                let data_offset = buffer_data_offset(stride);
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`try_push` takes exactly one argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let capacity = buffer_capacity(receiver)
+                    .and_then(|expr| lin_of(&expr))
+                    .and_then(|expr| expr.as_constant())
+                    .and_then(|capacity| u64::try_from(capacity).ok())
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            ErrorCode::Erasure,
+                            span,
+                            "`try_push` requires a concrete capacity before LIR erasure",
+                        )
+                        .with_subcode("BUFFER_CAPACITY")
+                    })?;
+                let base = ops[0];
+                let value = ops[1];
+                let index = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![base, index],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let cap_value = self.const_operand(capacity as i128, path_type("u64", span));
+                let cond = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![length, cap_value],
+                    vec![],
+                );
+                // `#len + 8` addresses the byte after the header, `#len + 1` is
+                // the new length. Both are wrapping adds on purpose: the guard
+                // above is the bound that matters, and a live length never
+                // approaches `u64::MAX`.
+                // The data area is an address, not an index bias: the first
+                // element sits `data_offset` bytes into the block, and the live
+                // length indexes the elements from there.
+                let start = self.const_operand(i128::from(data_offset), path_type("u64", span));
+                // The data area as a view of the live bytes: `SliceAt` carries
+                // both the address and the stored length, so a value declared
+                // `&[u8]` really is a slice (D-01.4).
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![base, start, length],
+                    Vec::new(),
+                    slice_view_ty(path_type("u8", span), span),
+                );
+                let offset = length;
+                let one = self.const_operand(1, path_type("u64", span));
+                let next = self.emit(
+                    Op::Arith {
+                        kind: ArithKind::Add,
+                        ty: PrimTy::U64,
+                        mode: ArithMode::Wrap,
+                    },
+                    vec![length, one],
+                    vec![],
+                );
+                // The header read *is* the length of the buffer, and a
+                // successful append makes it `#len + 1`: those two facts are what
+                // makes a view of the bytes usable inside the `Ok` region, where
+                // `i < #len(view)` becomes provable (DEVIATIONS D-01.4).
+                let len_atom = format!("#len({})", expr_text(recv));
+                self.add_ghost_eq(
+                    LinExpr::var(len_atom.clone()),
+                    LinExpr::var(format!("#v{length}")),
+                );
+                self.ranges.insert(
+                    format!("#v{length}"),
+                    VarRange {
+                        lo: Some(0),
+                        hi: None,
+                        integer: true,
+                    },
+                );
+                let element_key = element
+                    .as_ref()
+                    .map(type_key)
+                    .unwrap_or_else(|| "u8".to_string());
+                let ok_atom = len_atom.clone();
+                let ok_atom_inner = ok_atom.clone();
+                let err_atom = len_atom;
+                let unit_ty = Type::unit(span);
+                // The refused value keeps *its* type: a `DynVec[u32]` hands back a
+                // `u32`, so a `u8` slot here was not just a wrong annotation — the
+                // native backend stored an i32 through an i8 field (D-01.4).
+                let refused_ty = element.clone().unwrap_or_else(|| path_type("u8", span));
+                let err_ty = Type::new(
+                    TypeKind::Tuple(vec![refused_ty, path_type("u64", span)]),
+                    span,
+                );
+                let result_ty = named_type(
+                    "Result",
+                    vec![TypeArg::Type(unit_ty), TypeArg::Type(err_ty.clone())],
+                    span,
+                );
+                let err_ty_ok = err_ty.clone();
+                // The guard as a proof: inside `Ok` the buffer was not full, so
+                // `#len < cap` holds and a counter increment cannot pass the
+                // capacity — the same bound the owned-vector runtime relies on
+                // (`lat_str_push`/`lat_vec_push` add one under the same guard).
+                let length_atom = LinExpr::var(format!("#v{length}"));
+                let cap_atom = LinExpr::constant(i128::from(capacity));
+                let ok_hyps = vec![length_atom
+                    .clone()
+                    .sub(&cap_atom)
+                    .add(&LinExpr::constant(1))];
+                let err_hyps = vec![cap_atom.sub(&length_atom)];
+                self.lower_result_branch(
+                    cond,
+                    &result_ty,
+                    span,
+                    ok_hyps,
+                    err_hyps,
+                    &mut move |this| {
+                        this.add_ghost_eq(
+                            LinExpr::var(ok_atom_inner.clone()),
+                            LinExpr::var(format!("#v{next}")),
+                        );
+                        this.add_ghost_eq(
+                            LinExpr::var(format!("#v{next}")),
+                            LinExpr::var(format!("#v{length}")).add(&LinExpr::constant(1)),
+                        );
+                        this.emit_void(
+                            Op::Write {
+                                ty: element_key.clone(),
+                            },
+                            vec![data, offset, value],
+                            vec![],
+                        );
+                        let zero = this.const_operand(0, path_type("u64", span));
+                        this.emit_void(
+                            Op::Write { ty: "u64".into() },
+                            vec![base, zero, next],
+                            vec![],
+                        );
+                        Ok(Vec::new())
+                    },
+                    &mut move |this| {
+                        this.add_ghost_eq(
+                            LinExpr::var(err_atom.clone()),
+                            LinExpr::var(format!("#v{length}")),
+                        );
+                        let tuple = this.emit_typed(
+                            Op::Tuple(2),
+                            vec![value, cap_value],
+                            Vec::new(),
+                            err_ty_ok.clone(),
+                        );
+                        Ok(vec![tuple])
+                    },
+                )?
+            }
+            // §12.2 `as_bytes(&self) -> &[u8]` and `as_mut_bytes(&mut self) ->
+            // &mut [u8]`: the inline bytes after the header, with the stored
+            // length. The ABI carries a pointer without a length, so the view is
+            // the block pointer plus a recorded shift and a recorded length
+            // (DEVIATIONS D-01.4): `.len()` inside this function answers from
+            // the header read made here, and indexing is shifted past the
+            // header. Text (`as_str`) is refused: a native `&str` is read through
+            // the runtime header, which a buffer does not have.
+            "as_bytes" | "as_mut_bytes" => {
+                if head_name(receiver) != "ByteBuf" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{name}` is defined for `ByteBuf[cap]`: an `&str` needs the runtime \
+                             string header, and a `StringBuf` does not have one — that is the \
+                             view-with-a-length ABI decision still open (DEVIATIONS D-01.4)"
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!("`{name}` takes no arguments"),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let first = buffer_data_offset(1);
+                let first = self.const_operand(i128::from(first), u64_ty());
+                // The view is one value: the byte at `first` and the stored
+                // length. `SliceAt` puts both in it, so nothing has to remember
+                // the length on the side.
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![ops[0], first, length],
+                    Vec::new(),
+                    slice_view_ty(path_type("u8", span), span),
+                );
+                let slice_ty = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: name == "as_mut_bytes",
+                        inner: Box::new(Type::new(
+                            TypeKind::Slice(Box::new(path_type("u8", span))),
+                            span,
+                        )),
+                    },
+                    span,
+                );
+                Typed {
+                    op: Operand::Value(data),
+                    ty: slice_ty,
+                    label: Label::Public,
+                }
+            }
+            // §12.2 `as_slice(&self) -> &[T]`: the elements after the padded
+            // header, as long as the stored length. Same shape as `as_bytes` on
+            // a `ByteBuf`, with the element stride deciding the shift.
+            "as_slice" => {
+                let element = dynvec_element(receiver).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_slice` is defined for `DynVec[T, cap]`",
+                    )
+                    .with_subcode("TYPE_MISMATCH")
+                })?;
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_slice` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let stride = dynvec_stride(&element).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "`DynVec[{}]::as_slice` needs the element's byte stride, and \
+                             lowering computes one only for scalars (DEVIATIONS D-01.4)",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?;
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let first = buffer_data_offset(stride) / stride;
+                let first = self.const_operand(i128::from(first), u64_ty());
+                let data = self.emit_typed(
+                    Op::SliceAt {
+                        ty: type_key(&element),
+                    },
+                    vec![ops[0], first, length],
+                    Vec::new(),
+                    slice_view_ty(element.clone(), span),
+                );
+                let slice_ty = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: false,
+                        inner: Box::new(Type::new(
+                            TypeKind::Slice(Box::new(element.clone())),
+                            span,
+                        )),
+                    },
+                    span,
+                );
+                Typed {
+                    op: Operand::Value(data),
+                    ty: slice_ty,
+                    label: Label::Public,
+                }
+            }
+            // §12.2 `get(&self, i) -> Option[&T]`: a checked form, so the
+            // guard `i < #len` is a real branch and the read can neither trap
+            // nor need an obligation. The element is read where it lives (past
+            // the length header, `stride` apart); the borrow of a `Copy` scalar
+            // is the value itself, so the payload needs no address of its own
+            // (DEVIATIONS D-79).
+            "get" if head_name(receiver) == "DynVec" => {
+                if ops.len() != 2 {
+                    return Err(
+                        Diagnostic::new(ErrorCode::Type, span, "`get` expects an index")
+                            .with_subcode("TYPE_MISMATCH"),
+                    );
+                }
+                let element = dynvec_element(receiver).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`get` is defined for `DynVec[T, cap]`",
+                    )
+                    .with_subcode("TYPE_MISMATCH")
+                })?;
+                let stride = dynvec_stride(&element).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "`DynVec[{}]::get` needs the element's byte stride, and lowering \
+                             computes one only for scalars (DEVIATIONS D-01.4)",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?;
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let in_range = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![ops[1], length],
+                    vec![],
+                );
+                let borrowed = borrowed_type(element.clone(), span);
+                let mut read = |this: &mut Self| {
+                    let first =
+                        this.const_operand(i128::from(buffer_data_offset(stride)), u64_ty());
+                    let data =
+                        this.emit(Op::Offset { ty: "u8".into() }, vec![ops[0], first], vec![]);
+                    Ok(this.emit_typed(
+                        Op::Read {
+                            ty: type_key(&element),
+                        },
+                        vec![data, ops[1]],
+                        Vec::new(),
+                        borrowed.clone(),
+                    ))
+                };
+                return self
+                    .lower_option_branch(in_range, &borrowed, span, &mut read)
+                    .map(Some);
+            }
+            // §12.2 gives `get_mut` a `&mut T` payload. Writing through that
+            // borrow is the place discipline of §3.4 (the root of a place must
+            // be a `mut` binding, and a payload is not one), which is the case
+            // D-82 still defers for an element. Handing out a `&mut T` that
+            // cannot be written would be a value with no use, so the refusal
+            // names both readable alternatives instead (DEVIATIONS D-79).
+            "get_mut" => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`get_mut` needs a writable place through the returned `&mut T`; writing \
+                     through a borrow of an element is still deferred to the place discipline \
+                     of §3.4 (DEVIATIONS D-82). Read with `get`, or take a writable view with \
+                     `as_slice`/`as_mut_bytes`",
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            // §12.2 gives `get` to sequences. A fixed buffer's bytes or text
+            // are read as a view, not element by element: `ByteBuf` has
+            // `as_bytes`/`as_mut_bytes`, `StringBuf` has `as_str`.
+            "get" => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`get` is defined for `DynVec[T, cap]`; a buffer's contents are a view \
+                     (`as_bytes`/`as_str`), and `get` is not in §12.2 for it \
+                     (DEVIATIONS D-01.4)",
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            // §12.2 `clear(&mut self)`: reset the length, keep the allocation.
+            // The bytes are not touched — they are not live past the length, and
+            // a buffer of `Copy` bytes has nothing to release.
+            "clear" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`clear` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let index = self.const_operand(0, u64_ty());
+                let zero = self.const_operand(0, u64_ty());
+                self.emit_void(
+                    Op::Write { ty: "u64".into() },
+                    vec![ops[0], index, zero],
+                    Vec::new(),
+                );
+                Typed::unit(span)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(typed))
     }
 
     /// The `Vec[T]` methods of §12.2, executed by the owned-vector runtime.
@@ -13246,6 +14301,27 @@ impl<'a> Lowerer<'a> {
         self.fmt_void_call("__lat_str_push", vec![acc, literal], span);
     }
 
+    /// The bytes of an owned `String` as a `&str` view (§12.2 `as_str`): an
+    /// address and a length in one value, so a reader never has to know how the
+    /// producer stores its length (D-01.5).
+    fn string_view(&mut self, object: ValueId, span: Span) -> ValueId {
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_as_str".into()),
+                nargs: 1,
+            },
+            vec![object],
+            vec![],
+        );
+        self.annotate_call(
+            value,
+            vec![],
+            vec![borrowed_type(path_type("str", span), span)],
+            BTreeMap::new(),
+        );
+        value
+    }
+
     /// Append one `{}`/`{:?}` hole, rendered by its static type.
     fn fmt_push_value(
         &mut self,
@@ -13264,12 +14340,46 @@ impl<'a> Lowerer<'a> {
         match head.as_str() {
             "str" | "String" => {
                 let value = self.materialise(&argument);
+                // A `String` is an object, a `&str` is a view: printing shows the
+                // bytes, so the object is `as_str()`-ed first (D-01.5).
+                let value = if head == "String" {
+                    self.string_view(value, span)
+                } else {
+                    value
+                };
                 let target = if debug {
                     "__lat_str_push_debug"
                 } else {
                     "__lat_str_push"
                 };
                 self.fmt_void_call(target, vec![acc, value], span);
+            }
+            // §12.2: `StringBuf`/`ByteBuf` are `Display`ed as their contents. The
+            // bytes are read with the stored length, so nothing about the
+            // allocation's size can leak into the text.
+            "StringBuf" | "ByteBuf" => {
+                if debug {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{{:?}}` on a `{head}` is not implemented: quoting and escaping \
+                             the contents is text behaviour this slice does not have \
+                             (DEVIATIONS D-01.4) — use `{{}}`, which renders the contents"
+                        ),
+                    )
+                    .with_subcode("FMT_SPEC"));
+                }
+                let value = self.materialise(&argument);
+                let header = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![value, header],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let shift = self.const_operand(8, path_type("u64", span));
+                self.fmt_void_call("__lat_str_push_buf", vec![acc, value, shift, length], span);
             }
             "bool" => {
                 // A `bool` is `i1` in the LIR and the runtime formatter takes it
@@ -13469,7 +14579,6 @@ impl<'a> Lowerer<'a> {
             return Ok(None);
         }
         let str_ref = || borrowed_type(path_type("str", span), span);
-        #[allow(unused_mut)]
         let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
             let value = self.emit(
                 Op::Call {
@@ -13615,6 +14724,92 @@ impl<'a> Lowerer<'a> {
     /// nonexistent `Arr::from_static` symbol in Core. Byte stores give both
     /// backends the same concrete array representation and let the normal
     /// non-escaping promotion pass handle local temporaries.
+    /// Lower `[a, b, c]` to a fixed array. The length is the element count and
+    /// the element type is the type of the elements — an array literal that
+    /// disagrees with an expected `Arr[T, n]` is a type error rather than a
+    /// silently converted value. The elements are stored one by one into a
+    /// block, which gives both backends the same representation and lets the
+    /// promotion pass keep a non-escaping array on the frame.
+    fn lower_array_literal(&mut self, elems: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        let expected = self.expected.as_ref().and_then(|ty| {
+            (head_name(ty) == "Arr")
+                .then(|| Self::fixed_array(ty))
+                .flatten()
+        });
+        if elems.len() > 1 {
+            if let Some((_, want)) = &expected {
+                if *want as usize != elems.len() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "array literal has {} element(s), but the expected array has {} \
+                             (§3.2: the length is part of the type)",
+                            elems.len(),
+                            want
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+            }
+        }
+        let elem_expected = expected.as_ref().map(|(elem, _)| elem.clone());
+        let mut lowered = Vec::with_capacity(elems.len());
+        for elem in elems {
+            let value = match &elem_expected {
+                Some(want) => self.lower_expr_expected(elem, Some(want))?,
+                None => self.lower_expr(elem)?,
+            };
+            if let Some(want) = &elem_expected {
+                self.check_typed(want, &value, elem)?;
+            }
+            lowered.push(value);
+        }
+        let Some(first) = lowered.first() else {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "an array literal needs at least one element: the element type and the length \
+                 both come from the elements, so `[]` has no type (§3.2)",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        };
+        let elem_ty = first.ty.clone();
+        for (elem, value) in elems.iter().zip(lowered.iter()).skip(1) {
+            self.check_typed(&elem_ty, value, elem)?;
+        }
+        let len = u32::try_from(lowered.len()).map_err(|_| {
+            Diagnostic::new(ErrorCode::Type, span, "array literal is too large")
+                .with_subcode("TENSOR_SHAPE")
+        })?;
+        let out_ty = Self::array_type(&elem_ty, len, span);
+        let output = self.emit_typed(
+            Op::Alloc {
+                ty: type_key(&elem_ty),
+                count: len,
+            },
+            Vec::new(),
+            Vec::new(),
+            out_ty.clone(),
+        );
+        for (index, value) in lowered.into_iter().enumerate() {
+            let index_value = self.const_operand(index as i128, path_type("u64", span));
+            let elem_value = self.materialise(&value);
+            self.emit_void(
+                Op::Write {
+                    ty: type_key(&elem_ty),
+                },
+                vec![output, index_value, elem_value],
+                Vec::new(),
+            );
+        }
+        Ok(Typed {
+            op: Operand::Value(output),
+            ty: out_ty,
+            label: Label::Public,
+        })
+    }
+
     fn lower_arr_from_static(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
         if args.len() != 1 {
             return Err(Diagnostic::new(
@@ -14004,7 +15199,7 @@ impl<'a> Lowerer<'a> {
             })?;
             schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
         }
-        if std::env::var_os("LAT_DUMP_DERIVE_SCHEMA").is_some() {
+        if lattice_ast::debug::dump("DERIVE_SCHEMA") {
             eprintln!("derive schema {operation}: {schema_hex}");
         }
         let schema_bytes = lattice_ast::derive::hex_decode(&schema_hex).map_err(|message| {
@@ -14038,6 +15233,9 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Typed, Diagnostic> {
         if let Some(derived) = self.lower_derived_call(callee, args, span)? {
             return Ok(derived);
+        }
+        if let Some(buffer) = self.lower_buffer_from_str(callee, args, span)? {
+            return Ok(buffer);
         }
         if let Some(buffer) = self.lower_buffer_new(callee, args, span)? {
             return Ok(buffer);
@@ -14867,7 +16065,6 @@ impl<'a> Lowerer<'a> {
         }
         let mut payload = Vec::new();
         let mut label = Label::Public;
-        let mut actual = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let formal = fields.get(i).map(|f| substitute(f, &subs));
             let t = self.lower_expr_expected(a, formal.as_ref())?;
@@ -14877,11 +16074,9 @@ impl<'a> Lowerer<'a> {
             if let Some(f) = fields.get(i) {
                 infer_types(f, &t.ty, &info.generics, &mut subs);
             }
-            actual.push(t.ty.clone());
             label = label.join(t.label);
             payload.push(self.materialise(&t));
         }
-        let _ = actual;
         let mut out = self.construct_variant(en, vn, payload, label, span);
         if let Operand::Value(result) = out.op.clone() {
             for (index, arg) in args.iter().enumerate() {
@@ -14914,8 +16109,35 @@ impl<'a> Lowerer<'a> {
     /// Types are checked at their use site, not only for a hand-picked set of
     /// expression shapes. Unknown external/generic types are genuinely unknown;
     /// all other types (including references and aggregates) are comparable.
+    /// Two arms agree when their types match, or when one of them is a borrow of
+    /// a `Copy` scalar and the other is that scalar: the value is the same in
+    /// both executors, and with no `*` in the grammar the payload of
+    /// `Option[&T]` reaches the join only this way (DEVIATIONS D-79).
+    fn arm_types_agree(&self, prev: &Type, body: &Typed) -> bool {
+        let prev_read = scalar_behind_borrow(prev);
+        let body_read = scalar_behind_borrow(&body.ty);
+        self.types_match(prev, &body.ty)
+            || self.types_match(
+                prev_read.as_ref().unwrap_or(prev),
+                body_read.as_ref().unwrap_or(&body.ty),
+            )
+    }
+
     fn check_typed(&self, declared: &Type, t: &Typed, e: &Expr) -> Result<(), Diagnostic> {
-        if self.types_match(declared, &t.ty) {
+        // A borrow of a `Copy` scalar reads as the scalar at a use site: with no
+        // `*` in the grammar this is how an `Option[&T]` payload reaches a value
+        // position (DEVIATIONS D-79). The direction matters — the *expression*
+        // is read, the declared type is not — so passing an `own` value where a
+        // `&T` is declared stays a type error (that would be a borrow the
+        // program never took).
+        let read = scalar_behind_borrow(&t.ty);
+        let actual = match declared.kind {
+            // The declared type is a borrow: the borrow is what is expected, so
+            // it is passed as one (and a plain value is not a borrow).
+            TypeKind::Borrow { .. } => &t.ty,
+            _ => read.as_ref().unwrap_or(&t.ty),
+        };
+        if self.types_match(declared, actual) {
             return Ok(());
         }
         let want = scalar_primitive(declared).unwrap_or_else(|| type_key(declared));
@@ -15037,7 +16259,7 @@ impl<'a> Lowerer<'a> {
                     ..
                 },
             ) => {
-                if std::env::var_os("LAT_DUMP_DERIVE_TYPES").is_some() {
+                if lattice_ast::debug::dump("DERIVE_TYPES") {
                     eprintln!("borrow compare: {:?} {:?} mutable={x}/{y}", a, b);
                 }
                 x == y
@@ -15080,7 +16302,7 @@ impl<'a> Lowerer<'a> {
         let Some(TypeArg::Type(element)) = args.first() else {
             return false;
         };
-        if std::env::var_os("LAT_DUMP_DERIVE_TYPES").is_some() {
+        if lattice_ast::debug::dump("DERIVE_TYPES") {
             eprintln!("vec slice coercion: from={:?} to={:?}", from, to);
         }
         match &to.kind {
@@ -15473,7 +16695,26 @@ impl<'a> Lowerer<'a> {
         ) && self
             .receiver_type(recv)
             .is_some_and(|ty| head_name(&ty) == "Vec");
-        let string_borrow = string_borrow || vector_borrow;
+        // `StringBuf`/`ByteBuf`/`DynVec` are fixed-capacity objects of the same
+        // runtime family as `String`/`Vec`: `clear`/`try_push` take `&mut self`,
+        // `is_empty`/`as_str`/`as_bytes`/`as_slice` take `&self`. None of them
+        // consumes the `own` binding, which is freed once by `free`.
+        let buffer_borrow = matches!(
+            name,
+            "is_empty"
+                | "clear"
+                | "try_push"
+                | "try_from_str"
+                | "as_str"
+                | "as_bytes"
+                | "as_mut_bytes"
+                | "as_slice"
+                | "get"
+                | "get_mut"
+        ) && self.receiver_type(recv).is_some_and(|ty| {
+            matches!(head_name(&ty).as_str(), "StringBuf" | "ByteBuf" | "DynVec")
+        });
+        let string_borrow = string_borrow || vector_borrow || buffer_borrow;
         let intrinsic_borrow =
             matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
@@ -15694,11 +16935,9 @@ impl<'a> Lowerer<'a> {
                 let parameter_receiver = self.generic_bounds.contains_key(&head)
                     && sig.owner.as_ref().is_some_and(|owner| {
                         self.table.trait_methods.contains_key(owner)
-                            || self.table.standard_trait(owner, &name).is_some()
+                            || self.table.standard_trait(owner, name).is_some()
                     });
-                let target = if parameter_receiver {
-                    format!("{head}::{name}")
-                } else if sig.symbol.starts_with("core::") {
+                let target = if parameter_receiver || sig.symbol.starts_with("core::") {
                     format!("{head}::{name}")
                 } else {
                     sig.symbol.clone()
@@ -15747,6 +16986,9 @@ impl<'a> Lowerer<'a> {
         if let Some(vector) = self.lower_vec_method(name, &r.ty, &ops, span)? {
             return Ok(vector);
         }
+        if let Some(buffer) = self.lower_buffer_method(name, &r.ty, recv, &ops, span)? {
+            return Ok(buffer);
+        }
         match name {
             "len" => {
                 // §11.1 L5: `len(x)` where `x : &Arr[T, const n]` folds to the
@@ -15765,7 +17007,7 @@ impl<'a> Lowerer<'a> {
                         ty: path_type("u64", span),
                         label,
                     })
-                } else if matches!(head.as_str(), "StringBuf" | "ByteBuf") {
+                } else if matches!(head.as_str(), "StringBuf" | "ByteBuf" | "DynVec") {
                     // L5: a dynamic buffer length is the stored `u64` header,
                     // not the allocator's capacity (or its allocation length).
                     let index = self.const_operand(0, path_type("u64", span));
@@ -15781,6 +17023,9 @@ impl<'a> Lowerer<'a> {
                         label,
                     })
                 } else {
+                    // A view carries its own live count, so `Op::Len` reads the
+                    // view's value — no side table and no refusal for a view
+                    // that came from elsewhere (D-01.4).
                     let v = self.emit(Op::Len, vec![base], vec![]);
                     Ok(Typed {
                         op: Operand::Value(v),
@@ -15842,6 +17087,57 @@ impl<'a> Lowerer<'a> {
                     label,
                 })
             }
+            // The receiver *is* the string for `String`, `&str` and the path
+            // types: their bytes start at the pointer and the runtime header
+            // sits in front of them. A buffer has no such header — its length is
+            // its own eight-byte prefix — so a view of it is `SliceAt` from that
+            // prefix. Declared `&str`, so the value itself says it is text
+            // (DEVIATIONS D-01.4/D-01.5).
+            "as_str" if head.as_str() == "StringBuf" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_str` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let header = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let first =
+                    self.const_operand(i128::from(buffer_data_offset(1)), path_type("u64", span));
+                let view_ty = borrowed_type(path_type("str", span), span);
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![ops[0], first, length],
+                    Vec::new(),
+                    view_ty.clone(),
+                );
+                Ok(Typed {
+                    op: Operand::Value(data),
+                    ty: view_ty,
+                    label: Label::Public,
+                })
+            }
+            // Bytes are not text: a `ByteBuf` view says `&[u8]`, and calling
+            // it a string would be the substitution this ABI exists to
+            // prevent. A vector is not text either, and has `as_slice`.
+            "as_str" if matches!(head.as_str(), "ByteBuf" | "DynVec") => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`{head}::as_str` is not a string: the view that carries a length \
+                         exists now, and its kind is part of the type — a byte buffer is \
+                         `&[u8]` (`as_bytes`) and a vector is `&[T]` (`as_slice`) \
+                         (DEVIATIONS D-01.5)"
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH")),
             "as_str" => Ok(Typed {
                 op: Operand::Value(base),
                 ty: borrowed_type(path_type("str", span), span),
@@ -15910,43 +17206,25 @@ impl<'a> Lowerer<'a> {
                 self.emit_void(Op::Free, vec![base], vec![]);
                 Ok(Typed::unit(span))
             }
-            "expose_raw" => {
-                let v = self.emit(
-                    Op::Ghost {
-                        note: "expose_raw".into(),
-                    },
-                    vec![base],
-                    vec![],
-                );
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: path_type("Region", span),
-                    label,
-                })
-            }
-            "split" | "merge" | "rebuild" | "vec_load" | "vec_store" => {
-                let v = self.emit(
-                    Op::Ghost {
-                        note: format!("region::{name}"),
-                    },
-                    ops,
-                    vec![],
-                );
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: if name == "split" {
-                        Type::new(
-                            TypeKind::Tuple(vec![
-                                path_type("Region", span),
-                                path_type("Region", span),
-                            ]),
-                            span,
-                        )
-                    } else {
-                        path_type("Region", span)
-                    },
-                    label,
-                })
+            // §7.1 raw-memory surface. These calls move bytes through a region
+            // the checker cannot see, and the lowering has no model for that:
+            // it used to emit `Op::Ghost`, a named no-op, and type the result
+            // as `Region`. A program could then claim §7.1, get a certificate,
+            // and compute nothing it says. A surface that parses and does
+            // nothing is worse than a missing one, so it is refused until the
+            // real operations exist (D-87, DIRECTION §10.5).
+            "expose_raw" | "split" | "merge" | "rebuild" | "vec_load" | "vec_store" => {
+                Err(Diagnostic::new(
+                    ErrorCode::RawEscape,
+                    span,
+                    format!(
+                        "`{name}` is §7.1 raw-memory surface and this build has no semantics for \
+                         it (D-87): nothing is emitted for the call, so a program that used it \
+                         would claim §7.1 without touching memory. Remove the call and reach the \
+                         bytes through an `extern \"C\"` bind or a stdlib type"
+                    ),
+                )
+                .with_subcode("RAW_ESCAPE"))
             }
             _ => {
                 let result_ty = if matches!(name, "read" | "write" | "add") {
@@ -16070,7 +17348,16 @@ impl<'a> Lowerer<'a> {
                     Some(len_lin.clone()),
                 ),
             };
-            self.emit(Op::SliceView, vec![base, idx_op, hi], vec![]);
+            // The view *is* the base pointer (erasure keeps the identity), so
+            // the expression has a value: passing `&xs[lo..hi]` to a callee must
+            // hand over that pointer, not `unit` (DEVIATIONS D-82).
+            let slice_ty = Type::new(TypeKind::Slice(Box::new(elem_ty.clone())), span);
+            let view = self.emit_typed(
+                Op::SliceView,
+                vec![base, idx_op, hi],
+                vec![],
+                slice_ty.clone(),
+            );
             let lo = lin_of_expr(recv, index);
             if let Some(lo) = lo {
                 let g = self.make_goal(
@@ -16097,8 +17384,8 @@ impl<'a> Lowerer<'a> {
                 self.obligation(ObligationKind::Index, g, span, "lia", None);
             }
             return Ok(IndexPlace::Slice(Typed {
-                op: Operand::Lit(LitVal::Unit),
-                ty: Type::new(TypeKind::Slice(Box::new(elem_ty)), span),
+                op: Operand::Value(view),
+                ty: slice_ty,
                 label: r.label,
             }));
         }
@@ -16715,7 +18002,7 @@ impl<'a> Lowerer<'a> {
                             self.retype_literal(*v, &body.ty);
                         }
                         result_ty = Some(body.ty.clone());
-                    } else if !self.types_match(prev, &body.ty) {
+                    } else if !self.arm_types_agree(prev, &body) {
                         self.diags.push(
                             Diagnostic::new(
                                 ErrorCode::Type,
@@ -17299,7 +18586,7 @@ impl<'a> Lowerer<'a> {
         });
         if !matches!(
             self.current_term(),
-            Terminator::Ret(_)
+            Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
@@ -17656,7 +18943,7 @@ impl<'a> Lowerer<'a> {
         });
         if !matches!(
             self.current_term(),
-            Terminator::Ret(_)
+            Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
@@ -17884,7 +19171,7 @@ impl<'a> Lowerer<'a> {
         let implicit_back_edge = reachable
             && !matches!(
                 self.current_term(),
-                Terminator::Ret(_)
+                Terminator::Ret(_, _)
                     | Terminator::Jmp { .. }
                     | Terminator::Stop(_)
                     | Terminator::Yield(_)
@@ -18995,14 +20282,81 @@ impl<'a> Lowerer<'a> {
     }
 }
 
+/// Whether a value of `ty` is a handle at runtime in *both* executors.
+///
+/// These are the types that erase to `LirTy::Ptr`: the VM keeps them in the
+/// arena or in a byte/string payload and the native backend passes the same
+/// pointer, so a store through `&mut` reaches the owner in both. A struct or an
+/// enum is carried by value in the VM (`Value::Agg`), which is exactly why it is
+/// not here (DEVIATIONS D-79).
+fn is_addressable_at_runtime(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Slice(_) => true,
+        TypeKind::Own(inner) => is_addressable_at_runtime(inner),
+        TypeKind::Path { .. } => matches!(
+            head_name(ty).as_str(),
+            "Arr" | "Bytes" | "Str" | "str" | "String" | "Vec" | "DynVec" | "StringBuf" | "ByteBuf"
+        ),
+        _ => false,
+    }
+}
+
 /// Capacity expression of `StringBuf[cap]` or `ByteBuf[cap]`, including their
 /// `own` and borrowed forms. Unlike an array's element/capacity pair, a buffer
 /// has only the capacity type argument.
 fn buffer_capacity(ty: &Type) -> Option<lattice_ast::surface::Expr> {
-    if !matches!(head_name(ty).as_str(), "StringBuf" | "ByteBuf") {
+    match head_name(ty).as_str() {
+        "StringBuf" | "ByteBuf" => type_args(ty).first().and_then(type_arg_expr),
+        // `DynVec[T, cap]` carries the element first, the capacity second.
+        "DynVec" => type_args(ty).get(1).and_then(type_arg_expr),
+        _ => None,
+    }
+}
+
+/// Element type of `DynVec[T, cap]`, through `own` and `&`.
+fn dynvec_element(ty: &Type) -> Option<Type> {
+    if head_name(ty) != "DynVec" {
         return None;
     }
-    type_args(ty).first().and_then(type_arg_expr)
+    match type_args(ty).first()? {
+        TypeArg::Type(ty) => Some(ty.clone()),
+        _ => None,
+    }
+}
+
+/// `&[T]` — the declared type of a view value. An address has to be declared as
+/// a borrow of a slice: erasure derives the LIR type of a value from its declared
+/// type, and a pointee type would make the value an element, not a pointer.
+fn slice_view_ty(element: Type, span: Span) -> Type {
+    Type::new(
+        TypeKind::Borrow {
+            lifetime: None,
+            mutable: false,
+            inner: Box::new(Type::new(TypeKind::Slice(Box::new(element)), span)),
+        },
+        span,
+    )
+}
+
+/// Byte stride of a `DynVec` element, or `None` when the element needs a layout
+/// lowering does not compute (a struct with its padding, a nested aggregate).
+fn dynvec_stride(ty: &Type) -> Option<u32> {
+    match head_name(ty).as_str() {
+        "u8" | "i8" | "bool" => Some(1),
+        "u16" | "i16" => Some(2),
+        "u32" | "i32" | "f32" | "char" => Some(4),
+        "u64" | "i64" | "f64" | "usize" | "isize" => Some(8),
+        _ => None,
+    }
+}
+
+/// Where a fixed-capacity buffer's elements start, given the stride of one
+/// element: the eight-byte length header padded up to a whole number of
+/// elements, so `index = i + shift` addresses element `i` with the ordinary
+/// element scaling (DEVIATIONS D-01.4).
+fn buffer_data_offset(stride: u32) -> u32 {
+    let stride = stride.max(1);
+    stride * (8u32.div_ceil(stride))
 }
 
 /// `n` from `Arr[T, n]`, `&Arr[T, n]`, `Vec[T, n]` — a linear form.
@@ -19013,10 +20367,12 @@ fn bound_of(ty: &Type) -> Option<LinExpr> {
         TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) => return bound_of(inner),
         _ => return None,
     };
-    if !matches!(
-        head.as_str(),
-        "Arr" | "Tensor" | "Bytes" | "Vec" | "DynVec" | "ByteBuf"
-    ) {
+    // `ByteBuf[cap]` and `DynVec[T, cap]` are capacity-carrying types: their
+    // second argument is how much they *can* hold, not how much they do hold.
+    // Reading it as a length would assert `buf.len() == cap` about a buffer that
+    // is empty, so those two answer no bound and their length stays the atom the
+    // header read produces (D-01.4).
+    if !matches!(head.as_str(), "Arr" | "Tensor" | "Bytes" | "Vec") {
         return None;
     }
     let arg = args.get(1)?;

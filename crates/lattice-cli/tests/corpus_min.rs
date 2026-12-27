@@ -69,6 +69,8 @@ fn minimal_reproductions_pin_their_cause() {
         ("min/slice_bounds_goal.lat", "clean"),
         ("min/mid_bounds.lat", "clean"),
         ("min/unknown_callee_type.lat", "E3001:DOUBLE_CONSUME"),
+        // D-87 P0: §7.1 surface is refused instead of lowered to `Op::Ghost`.
+        ("min/raw_escape_refused.lat", "E5001:RAW_ESCAPE"),
         ("min/cap_in_stream_state.lat", "clean"),
         // Correct by §4.4: this is the rule the §14.4/§14.9 examples break.
         ("min/effect_without_cap.lat", "E3005:CAP_MISSING"),

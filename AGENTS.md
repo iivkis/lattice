@@ -69,11 +69,64 @@ export RUSTFLAGS="-C link-self-contained=no -C link-arg=-fuse-ld=bfd"
 `crt`-объекты собственной сборки). Флаги нужны и для `cargo test`, потому что
 каждый CLI-тест запускает процесс `lat`.
 
-**rustfmt и clippy в этом колесе нет.** Поэтому локальный `cargo fmt --check` и
-`cargo clippy` недоступны — это не «чисто», а «не проверено»; форматирование и
-линт проверяет CI (`.github/workflows/ci.yml`). Не утверждай, что они проходят,
-если они не запускались; правь форматирование по правилам rustfmt и смотри
-результат в CI-аннотациях.
+Временные деревья (кросс-сборка, preflight-пробы, scratch тестов) создаются в
+одном месте — `lattice_tool::scratch::base()`. По умолчанию это системный
+`/tmp`; чтобы не сорить в нём, поставь `LAT_SCRATCH=$PWD/target/scratch` перед
+`cargo test` или `scripts/gates.sh`. Debug-дампы компилятора включены только
+переменными из [`docs/DEBUGGING.md`](docs/DEBUGGING.md) и на результат не
+влияют.
+
+## rustfmt и clippy — рекомендуемое ПО
+
+Колесо `rustc-bin` даёт `rustc` и `cargo` и больше ничего: `cargo-fmt` и
+`cargo-clippy` в нём нет, `rustup` и `static.rust-lang.org` недоступны. Обе
+недостающие половины ставятся из npm одной командой (кэш в
+`$HOME/.cache/lattice-rust`, 564 МБ, ~15 с при первом запуске):
+
+```sh
+scripts/rust-toolchain.sh                        # печатает каталог bin
+eval "$(scripts/rust-toolchain.sh --export)"     # или сразу выставить PATH
+```
+
+Это официальные архивы дистрибутива (`@toolchain-bin/rustc-1.99.0-…`,
+`rust-std`, `clippy`, `rustfmt`), разложенные в обычную раскладку `bin/` +
+`lib/rustlib/`. Измерено 2026-12-27: `rustc 1.99.0`, `rustfmt 1.10.0-stable`,
+`clippy 0.1.99`; `cargo fmt --all -- --check` проходит по всему дереву (174
+файла), `cargo clippy --workspace --all-targets -- -D warnings` — без находок
+(~11 с). Ставить это стоит: без него форматирование и линт в песочнице не
+проверяются вообще, и находки копятся до первого зелёного прогона CI.
+
+Две вещи, которые легко испортить:
+
+* **одна версия на все четыре компонента.** `clippy-driver` и `rustfmt` грузят
+  `librustc_driver-<hash>.so` из `lib/` тулчейна, поэтому clippy одной версии с
+  rustc другой просто не запустится (проверено: `cannot open shared object file`
+  при попытке взять готовый clippy 1.99 к rustc 1.101). 1.99.0 — самая новая
+  публикация в npm-наборе, отсюда и пин;
+* **`clippy-driver` — отдельный компилятор**, а не флаг к `rustc`. Поэтому
+  `scripts/clippy-check.sh` держит свой `CARGO_TARGET_DIR`
+  (`$HOME/.cache/lattice-clippy-target`): смешать отпечатки сборки 1.99 и 1.101
+  в одном `target/` — значит пересобирать дерево на каждом переключении.
+
+`scripts/fmt-check.sh` и `scripts/clippy-check.sh` — те же две команды, одетые в
+«а если тулчейна нет, скажи кодом 3». `scripts/gates.sh` вызывает их, поэтому
+локальный прогон проверяет форматирование и линт по-настоящему.
+
+**Без собранного тулчейна** форматирование и линт здесь не проверяются вовсе —
+это не «чисто», а «не проверено»; ступени `gates.sh` в этом случае печатаются
+как `skipped`.
+
+Если CI всё-таки нашёл расхождение, читай его через API прогона, а не из лога
+(лог отдаётся через хранилище GitHub, из песочницы недоступное):
+
+```sh
+gh api repos/iivkis/lattice/actions/runs/<run> -q '.jobs[0].id'   # id джобы
+gh api repos/iivkis/lattice/check-runs/<job>/annotations          # находки
+```
+
+`clippy` печатает туда каждую находку; шаг `format` — только `файл:строка`, а
+весь дифф rustfmt кладёт в summary шага. Обычно до этого не доходит: тот же
+дифф печатает `scripts/fmt-check.sh`.
 
 ## clang
 
@@ -98,6 +151,26 @@ export PATH="$HOME/.local/bin:$PATH"        # clang --version -> clang 22.1.8
 `clang --version` и доступность `llvm-as`; нативные проверки выполняются через
 `scripts/native-check.sh`.
 
+### C-фронтенд для §7.2 (bind-блоки)
+
+`lat check|build|run|test` прогоняют header preflight §7.2 и отвечают тремя
+кодами: `0`/`1` — по программе (прототипы совпали или `E5003/HEADER_MISMATCH`
+со словами компилятора), `3` — «здесь ответить нечем» (нет рабочего фронтенда
+или нет самого заголовка; сообщение называет причину, D-08). Это касается
+только программ с `extern "C"`: файлы без bind-блоков от фронтенда не зависят.
+
+Важно: обёртка `zig cc` из раздела выше **не годится** для `-fsyntax-only` —
+она падает на `failed to rename … .o` (её собственный кэш), и preflight честно
+скажет «cannot answer», а не обвинит программу. Если в образе есть `gcc`/`cc`,
+укажи его явно:
+
+```sh
+LAT_CLANG=gcc lat check program.lat      # или export LAT_CLANG=cc
+```
+
+`LAT_CLANG` — единственный способ выбрать фронтенд; отдельного флага в §15.2
+нет, и добавлять его «на всякий случай» не нужно.
+
 ## Проверки и PR
 
 Проверь: `cargo --version`, `rustc --version`, `clang --version`.
@@ -119,10 +192,11 @@ export PATH="$HOME/.local/bin:$PATH"        # clang --version -> clang 22.1.8
 бессмысленно — оба занимают все ядра. Стоимость обязательств перестала быть
 доминантой после D-68 (box-фрагмент вместо полного LP по всему контексту).
 
-В песочнице без rustfmt/clippy `scripts/gates.sh` падает на шаге fmt — это
-ожидаемо; при таком окружении ориентируйся на прогон `cargo test --workspace`,
-`lat test --suite all`, `lat conformance --op-matrix all`, `lat audit-repo` и
-`scripts/native-check.sh`, а fmt/clippy оставь CI.
+Полный прогон на этой машине с собранным тулчейном: **passed=12 failed=0** за
+~80 с. Код выхода 3 у любой ступени означает «эта среда не может ответить»
+(нет тулчейна — нет fmt и clippy): такая строка печатается как `skipped` и не
+идёт ни в pass, ни в fail, чтобы зелёная строка не врала про неисполненный
+инструмент.
 Не запускай его после каждой правки: итерируй точечно, а полный прогон делай
 один раз перед коммитом.
 
@@ -134,8 +208,8 @@ export PATH="$HOME/.local/bin:$PATH"        # clang --version -> clang 22.1.8
 - `lat test --suite <1..33>` — один приёмочный сьют;
 - `lat run prog.lat` и `lat build prog.lat --target llvm -o prog.bin` — одна
   программа в двух исполнителях;
-- `bash scripts/gates.sh --quick` — дешёвое подмножество (~20 с): build, fmt,
-  clippy, unit-тесты VM, `audit-repo`, `native-check.sh`.
+- `bash scripts/gates.sh --quick` — дешёвое подмножество (~30 с): build, fmt,
+  clippy, unit-тесты VM, `audit-repo`, `native-check.sh`, `cross-check.sh`.
 
 Быстрое, что не входит в `--quick`: `lat conformance` (0.3 с на матрицу — его
 можно гонять когда угодно), `cli-inventory` (5 с).
@@ -178,8 +252,14 @@ export PATH="$HOME/.local/bin:$PATH"        # clang --version -> clang 22.1.8
 | `docs/DERIVED.md` | разбор `derived;`: что контракт даёт и чего не даёт | список работ |
 | `docs/cli-inventory.md` | строка §15.2 за строкой | поведение вне CLI |
 | `docs/constants.md` | доменные константы §2.4 | всё остальное |
+| `docs/LATTICE_v3.0.6_SPEC.md` | нормативный текст спеки — источник истины | реализация |
+| `corpus/CASES.md`, `corpus/suite*/README.md`, `stdlib/README.md` | что лежит в корпусах и библиотеке (таблицы сверяются тестами) | числа по языку |
 | `AGENTS.md` | как собрать, проверить и что ревьюер потребует | статус |
 
+- **Спеку не «приводим в порядок».** `docs/LATTICE_v3.0.6_SPEC.md` — нормативный
+  текст: его пробелы, нумерация и разметка §14 — часть документа, из которого
+  `normative_examples.rs` извлекает программы. Правки там — только по существу
+  и отдельным коммитом.
 - **Исторических журналов не держим.** Датированные «этапы», предисправительные
   отчёты и прошлые снимки — это `git log`; находка живёт одной записью `D-xx` с
   датой и воспроизведением. Два таких файла (`REVIEW.md`,

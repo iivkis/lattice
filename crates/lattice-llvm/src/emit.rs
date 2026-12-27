@@ -304,6 +304,9 @@ fn ir_ty(t: &LirTy) -> String {
         LirTy::Float { bits: 32 } => "float".into(),
         LirTy::Float { .. } => "double".into(),
         // Opaque pointers: an aggregate lives in memory and is reached by `ptr`.
+        // A slice is two words: the address and the live element count. It is a
+        // first-class value, not a pointer plus a convention (D-01.4).
+        LirTy::Slice { .. } => "{ ptr, i64 }".into(),
         LirTy::Ptr { .. } | LirTy::Arr { .. } | LirTy::Struct { .. } | LirTy::Fn { .. } => {
             "ptr".into()
         }
@@ -332,6 +335,7 @@ fn llvm_c_ty(ty: &LirTy) -> String {
         LirTy::Float { bits: 32 } => "float".into(),
         LirTy::Float { .. } => "double".into(),
         LirTy::Ptr { .. } | LirTy::Fn { .. } => "ptr".into(),
+        LirTy::Slice { .. } => "{ ptr, i64 }".into(),
         LirTy::Arr { elem, len } => format!("[{} x {}]", len, llvm_c_ty(elem)),
         LirTy::Struct { name, .. } => llvm_struct_name(name),
     }
@@ -1088,12 +1092,48 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
     };
     let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
         "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
-        "from_str" => match arg(0) {
-            Some(a) => (
-                e.need_intrinsic("lat_str_from_str", "ptr", &["ptr"]),
+        "push_buf" => match (arg(0), arg(1), num(2), num(3)) {
+            (Some(acc), Some(base), Some(shift), Some(len)) => (
+                e.need_intrinsic("lat_str_push_buf", "ptr", &["ptr", "ptr", "i64", "i64"]),
                 "ptr",
-                vec![a],
+                vec![acc, base, shift, len],
             ),
+            _ => {
+                e.fail("`Display` of a buffer needs the accumulator, the buffer and its extent");
+                return;
+            }
+        },
+        "buf_from_str" => match (arg(0), num(1), num(2), args.get(3)) {
+            (Some(base), Some(shift), Some(cap), Some((value, ty))) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic(
+                        "lat_buf_from_str",
+                        "i64",
+                        &["ptr", "i64", "i64", "ptr", "i64"],
+                    ),
+                    "i64",
+                    vec![base, shift, cap, p, n],
+                )
+            }
+            _ => {
+                e.fail("`from_str` needs a destination, a shift, a capacity and a source");
+                return;
+            }
+        },
+        "from_str" => match args.first() {
+            Some((value, ty)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_from_str", "ptr", &["ptr", "i64"]),
+                    "ptr",
+                    vec![p, n],
+                )
+            }
             None => {
                 e.fail("`String::from_str` needs a `&str` operand");
                 return;
@@ -1112,8 +1152,8 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
         },
         "as_str" => match arg(0) {
             Some(a) => (
-                e.need_intrinsic("lat_str_as_str", "ptr", &["ptr"]),
-                "ptr",
+                e.need_intrinsic("lat_str_as_str", "{ ptr, i64 }", &["ptr"]),
+                "{ ptr, i64 }",
                 vec![a],
             ),
             None => {
@@ -1121,12 +1161,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
-        "push" => match (arg(0), arg(1)) {
-            (Some(a), Some(b)) => (
-                e.need_intrinsic("lat_str_push", "void", &["ptr", "ptr"]),
-                "void",
-                vec![a, b],
-            ),
+        "push" => match (arg(0), args.get(1)) {
+            (Some(a), Some((value, ty))) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_push", "void", &["ptr", "ptr", "i64"]),
+                    "void",
+                    vec![a, p, n],
+                )
+            }
             _ => {
                 e.fail("`String::push_str` needs the string and a `&str`");
                 return;
@@ -1202,12 +1247,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 }
             }
         }
-        "push_debug" => match arg(1) {
-            Some(b) => (
-                e.need_intrinsic("lat_str_push_debug", "void", &["ptr", "ptr"]),
-                "void",
-                vec![arg(0).unwrap_or_default(), b],
-            ),
+        "push_debug" => match args.get(1) {
+            Some((value, ty)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_push_debug", "void", &["ptr", "ptr", "i64"]),
+                    "void",
+                    vec![arg(0).unwrap_or_default(), p, n],
+                )
+            }
             None => {
                 e.fail("`push_debug` needs the string and a `&str`");
                 return;
@@ -1252,6 +1302,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
         (Some(dst), "i64") => {
             let _ = writeln!(e.out, "  %v{dst} = call i64 {call}");
             e.types.insert(dst, LirTy::u64());
+        }
+        (Some(dst), "{ ptr, i64 }") => {
+            let _ = writeln!(e.out, "  %v{dst} = call {{ ptr, i64 }} {call}");
+            e.types.insert(
+                dst,
+                LirTy::Slice {
+                    elem: Box::new(LirTy::int(8, false)),
+                    mutable: false,
+                    text: true,
+                },
+            );
         }
         (Some(dst), _) => {
             let _ = writeln!(e.out, "  %v{dst} = call ptr {call}");
@@ -1300,6 +1361,43 @@ fn emit_io_write(e: &mut Emitter, args: &[(u32, LirTy)], dst: Option<u32>) {
     }
 }
 
+/// The address an operand denotes. A slice is a `{ ptr, i64 }` value whose
+/// first field is the address, so every consumer of the address extracts it —
+/// the length rides in the value instead of beside it (DEVIATIONS D-01.4).
+fn operand_ptr(e: &mut Emitter, value: u32, tag: u32) -> String {
+    if matches!(e.types.get(&value), Some(LirTy::Slice { .. })) {
+        let _ = writeln!(
+            e.out,
+            "  %slice_ptr{tag} = extractvalue {{ ptr, i64 }} %v{value}, 0"
+        );
+        format!("%slice_ptr{tag}")
+    } else {
+        format!("%v{value}")
+    }
+}
+
+/// `(address, length)` of a `&str` operand as two C arguments. A text view is a
+/// slice value, so the runtime reads the bytes it is told about and never a
+/// header the producer happens not to have (DEVIATIONS D-01.5).
+fn text_parts(e: &mut Emitter, value: u32, ty: &LirTy) -> Option<(String, String)> {
+    if !matches!(ty, LirTy::Slice { .. }) {
+        e.fail(format!(
+            "a `&str` operand is not a view ({ty:?}): its length has no representation"
+        ));
+        return None;
+    }
+    let tag = e.fresh_temp()?;
+    let _ = writeln!(
+        e.out,
+        "  %txt_ptr{tag} = extractvalue {{ ptr, i64 }} %v{value}, 0"
+    );
+    let _ = writeln!(
+        e.out,
+        "  %txt_len{tag} = extractvalue {{ ptr, i64 }} %v{value}, 1"
+    );
+    Some((format!("ptr %txt_ptr{tag}"), format!("i64 %txt_len{tag}")))
+}
+
 fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
     // A void instruction still needs distinct temporary names. In particular,
     // `par_map` emits one store per element and all of those stores have no LIR
@@ -1345,10 +1443,29 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             };
             if let Some(bytes) = literal_bytes {
                 let global = e.string_pointer(&bytes);
+                let data = format!("%litdata{tag}");
                 let _ = writeln!(
                     e.out,
-                    "  {v} = getelementptr inbounds i8, ptr {global}, i64 {LIT_HEADER_BYTES}"
+                    "  {data} = getelementptr inbounds i8, ptr {global}, i64 {LIT_HEADER_BYTES}"
                 );
+                if matches!(ty, LirTy::Slice { .. }) {
+                    // Text and bytes are views: the literal's data and how many
+                    // bytes it has, as one value (D-01.4/D-01.5).
+                    let n = bytes.len();
+                    let _ = writeln!(
+                        e.out,
+                        "  %litpair{tag} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = insertvalue {{ ptr, i64 }} %litpair{tag}, i64 {n}, 1"
+                    );
+                } else {
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = getelementptr inbounds i8, ptr {data}, i64 0"
+                    );
+                }
                 return;
             }
             let text = match (lit, ty) {
@@ -1417,6 +1534,39 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     ty.clone()
                 };
                 e.types.insert(dst, result);
+            }
+            // Two views compare by their bytes (D-01.5): `icmp` has no ordering
+            // on a pair, so the runtime compares and the answer is a predicate
+            // against its result.
+            if op.starts_with("cmp:") && matches!(e.ty_of(lhs), LirTy::Slice { .. }) {
+                let lhs_ty = e.ty_of(lhs);
+                let rhs_ty = e.ty_of(rhs);
+                // `text_parts` reports a non-view operand itself; a failed
+                // comparison emits nothing rather than a malformed call.
+                let (Some((lp, ln)), Some((rp, rn))) =
+                    (text_parts(e, *lhs, &lhs_ty), text_parts(e, *rhs, &rhs_ty))
+                else {
+                    return;
+                };
+                let cmp = e.need_intrinsic("lat_view_cmp", "i64", &["ptr", "i64", "ptr", "i64"]);
+                let _ = writeln!(
+                    e.out,
+                    "  %viewcmp{tag} = call i64 @{cmp}({lp}, {ln}, {rp}, {rn})"
+                );
+                let pred = match op.trim_start_matches("cmp:") {
+                    "Eq" => "eq",
+                    "Ne" => "ne",
+                    "Lt" => "slt",
+                    "Le" => "sle",
+                    "Gt" => "sgt",
+                    "Ge" => "sge",
+                    other => {
+                        e.fail(format!("unknown comparison `cmp:{other}` on a view"));
+                        return;
+                    }
+                };
+                let _ = writeln!(e.out, "  {v} = icmp {pred} i64 %viewcmp{tag}, 0");
+                return;
             }
             // A comparison yields `bool`, so its operands' type is the operand's
             // own, not the result's.
@@ -1760,6 +1910,16 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         let _ = writeln!(e.out, "  {v} = call {} @{f}({it} %v{operand})", it);
                     }
                 }
+                // A slice view is its base pointer: erasure keeps the value
+                // identity (`SliceView | CopySlice`), so both backends return
+                // the operand itself (DEVIATIONS D-82).
+                "slice_view" => {
+                    let v = d("slice_view");
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = getelementptr inbounds i8, ptr %v{operand}, i64 0"
+                    );
+                }
                 other => {
                     e.fail(format!("unsupported un op `{other}`"));
                 }
@@ -1887,6 +2047,13 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
         }
         LirInstr::Free(v0) => {
+            // A view borrows the bytes it points into; releasing it would free
+            // a block the view does not own (the VM's `free_value` says the
+            // same).  Only an owning pointer reaches `lat_free`.
+            if matches!(e.types.get(v0), Some(LirTy::Slice { .. })) {
+                let _ = writeln!(e.out, "  ; free of a view: nothing to release");
+                return;
+            }
             let f = e.need_intrinsic("lat_free", "void", &["ptr"]);
             let _ = writeln!(e.out, "  call void @{f}(ptr %v{v0})");
         }
@@ -1896,10 +2063,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, ty.clone());
             }
             let size = ty.size().unwrap_or(1).max(1);
+            let base = operand_ptr(e, *ptr, tag);
             let _ = writeln!(e.out, "  %off{d} = mul i64 %v{index}, {size}", d = tag);
             let _ = writeln!(
                 e.out,
-                "  %addr{d} = getelementptr inbounds i8, ptr %v{ptr}, i64 %off{d}",
+                "  %addr{d} = getelementptr inbounds i8, ptr {base}, i64 %off{d}",
                 d = tag
             );
             let _ = writeln!(
@@ -1916,10 +2084,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             ty,
         } => {
             let size = ty.size().unwrap_or(1).max(1);
+            let base = operand_ptr(e, *ptr, tag);
             let _ = writeln!(e.out, "  %soff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,
-                "  %saddr{tag} = getelementptr inbounds i8, ptr %v{ptr}, i64 %soff{tag}"
+                "  %saddr{tag} = getelementptr inbounds i8, ptr {base}, i64 %soff{tag}"
             );
             let _ = writeln!(
                 e.out,
@@ -1932,8 +2101,14 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             if let Some(dst) = dst {
                 e.types.insert(dst, LirTy::u64());
             }
-            let f = e.need_intrinsic("lat_alloc_len", "i64", &["ptr"]);
-            let _ = writeln!(e.out, "  {v} = call i64 @{f}(ptr %v{v0})");
+            if matches!(e.types.get(v0), Some(LirTy::Slice { .. })) {
+                // The slice carries its own live count; the allocation behind it
+                // may be longer (D-01.4).
+                let _ = writeln!(e.out, "  {v} = extractvalue {{ ptr, i64 }} %v{v0}, 1");
+            } else {
+                let f = e.need_intrinsic("lat_alloc_len", "i64", &["ptr"]);
+                let _ = writeln!(e.out, "  {v} = call i64 @{f}(ptr %v{v0})");
+            }
         }
         LirInstr::Construct {
             ty,
@@ -1968,6 +2143,75 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     field_ty.align().unwrap_or(1).max(1)
                 );
             }
+        }
+        LirInstr::MakeSlice {
+            base,
+            begin,
+            end,
+            elem,
+            text,
+        }
+        | LirInstr::SliceAt {
+            base,
+            begin,
+            length: end,
+            elem,
+            text,
+        } => {
+            // A slice value is `{ ptr, i64 }`: the address of the first live
+            // element and the count. `MakeSlice` counts `end - begin`;
+            // `SliceAt` is handed the count directly.
+            let v = d("slice");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Slice {
+                        elem: Box::new(elem.clone()),
+                        mutable: true,
+                        text: *text,
+                    },
+                );
+            }
+            let size = elem.size().unwrap_or(1).max(1);
+            let from = operand_ptr(e, *base, tag);
+            let _ = writeln!(e.out, "  %sbeg{tag} = mul i64 %v{begin}, {size}");
+            let _ = writeln!(
+                e.out,
+                "  %saddr{tag} = getelementptr inbounds i8, ptr {from}, i64 %sbeg{tag}"
+            );
+            let _ = writeln!(e.out, "  %slen{tag} = sub i64 %v{end}, %v{begin} ; count");
+            let count = match ins {
+                LirInstr::MakeSlice { .. } => format!("%slen{tag}"),
+                _ => format!("%v{end}"),
+            };
+            let _ = writeln!(
+                e.out,
+                "  %spair{tag} = insertvalue {{ ptr, i64 }} undef, ptr %saddr{tag}, 0"
+            );
+            let _ = writeln!(
+                e.out,
+                "  {v} = insertvalue {{ ptr, i64 }} %spair{tag}, i64 {count}, 1"
+            );
+        }
+        LirInstr::Offset { base, index, ty } => {
+            let v = d("offset");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Ptr {
+                        to: Box::new(ty.clone()),
+                        mutable: false,
+                    },
+                );
+            }
+            // A typed `gep` scales the index by the element size exactly as the
+            // VM's `Offset` does.
+            let from = operand_ptr(e, *base, tag);
+            let _ = writeln!(
+                e.out,
+                "  {v} = getelementptr inbounds {}, ptr {from}, i64 %v{index}",
+                ir_ty(ty)
+            );
         }
         LirInstr::Field {
             base,
@@ -2039,10 +2283,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, result.clone());
             }
             let size = ty.size().unwrap_or(1).max(1);
+            let from = operand_ptr(e, *ptr, tag);
             let _ = writeln!(e.out, "  %usoff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,
-                "  %uaddr{tag} = getelementptr inbounds i8, ptr %v{ptr}, i64 %usoff{tag}"
+                "  %uaddr{tag} = getelementptr inbounds i8, ptr {from}, i64 %usoff{tag}"
             );
             let _ = writeln!(
                 e.out,
@@ -2050,7 +2295,18 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 ir_ty(ty),
                 ty.align().unwrap_or(1).max(1)
             );
-            if ir_ty(result) == "ptr" {
+            if matches!(e.types.get(ptr), Some(LirTy::Slice { .. })) {
+                // Writing through a view leaves the view itself unchanged, count
+                // and address alike (D-01.4).
+                let _ = writeln!(
+                    e.out,
+                    "  %uaddr0{tag} = extractvalue {{ ptr, i64 }} %v{ptr}, 0"
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = insertvalue {{ ptr, i64 }} %v{ptr}, ptr %uaddr0{tag}, 0"
+                );
+            } else if ir_ty(result) == "ptr" {
                 let _ = writeln!(
                     e.out,
                     "  {v} = getelementptr inbounds i8, ptr %v{ptr}, i64 0"
@@ -2384,7 +2640,7 @@ fn emit_term(
 ) {
     let _ = Decay::Half;
     match t {
-        LirTerm::Ret(vs) => match (vs.len(), rets.first(), result_slots) {
+        LirTerm::Ret(vs, _) => match (vs.len(), rets.first(), result_slots) {
             (0, _, _) => {
                 let _ = writeln!(e.out, "  ret void");
             }
@@ -2912,6 +3168,7 @@ mod tests {
                 calls: Vec::new(),
             }],
             exports: Default::default(),
+            layouts: Default::default(),
         }
     }
 
@@ -2920,7 +3177,7 @@ mod tests {
         let p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty())],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("define i64 @lat_main(i64 %v0)"));
@@ -2939,7 +3196,7 @@ mod tests {
                 ty: ty(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("add i64 %v0, %v0"));
@@ -2957,7 +3214,7 @@ mod tests {
                 ty: LirTy::u64(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("call i64 @lat_trap_add_64_u"), "{ir}");
@@ -2988,7 +3245,7 @@ mod tests {
                     ty: LirTy::u64(),
                 }],
                 vec![Some(1)],
-                LirTerm::Ret(vec![1]),
+                LirTerm::Ret(vec![1], Vec::new()),
             );
             let ir = emit_for_test(&p, &EmitOptions::default());
             assert!(ir.contains(helper), "{ir}");
@@ -3006,7 +3263,7 @@ mod tests {
                 ty: ty(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(
@@ -3027,7 +3284,7 @@ mod tests {
                 align: 64,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("alloca i8, i64 16, align 64"));
@@ -3053,7 +3310,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2), None, None],
-            LirTerm::Ret(Vec::new()),
+            LirTerm::Ret(Vec::new(), Vec::new()),
         );
         p.functions[0].params[0].1 = LirTy::Ptr {
             to: Box::new(ty()),
@@ -3093,7 +3350,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2)],
-            LirTerm::Ret(vec![2]),
+            LirTerm::Ret(vec![2], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(
@@ -3133,7 +3390,7 @@ mod tests {
                 },
             ],
             vec![Some(3), Some(4), Some(5), Some(6)],
-            LirTerm::Ret(vec![6]),
+            LirTerm::Ret(vec![6], Vec::new()),
         );
         p.functions[0].params = vec![(0, ft.clone()), (1, ft.clone()), (2, ft.clone())];
         p.functions[0].rets = vec![ft];
@@ -3159,7 +3416,7 @@ mod tests {
             ty: LirTy::Float { bits: 64 },
         }];
         invalid.functions[0].regions[0].results = vec![Some(3)];
-        invalid.functions[0].regions[0].term = LirTerm::Ret(vec![3]);
+        invalid.functions[0].regions[0].term = LirTerm::Ret(vec![3], Vec::new());
         let error = emit_module(&invalid, &EmitOptions::default())
             .expect_err("a unary rounding operation must not use Bin with a fictitious RHS");
         assert!(
@@ -3178,7 +3435,7 @@ mod tests {
                 ty: ft.clone(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         p.functions[0].params[0].1 = ft.clone();
         p.functions[0].rets = vec![ft];
@@ -3224,7 +3481,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2), Some(3), Some(4)],
-            LirTerm::Ret(vec![4]),
+            LirTerm::Ret(vec![4], Vec::new()),
         );
         let mut p = p;
         p.functions[0].params[0].1 = unsigned.clone();
@@ -3247,7 +3504,7 @@ mod tests {
                 ty: ty(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("srem i64 %v0, %v1_den"));
@@ -3264,7 +3521,7 @@ mod tests {
                 LirInstr::Const(lattice_ast::core::LitVal::Int(-1), LirTy::int(8, true)),
             ],
             vec![Some(1), Some(2)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let mut p = p;
         p.functions[0].rets = vec![ft];
@@ -3283,7 +3540,7 @@ mod tests {
                 value: 0,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.fptosi.sat.i32.f64"));
@@ -3291,7 +3548,11 @@ mod tests {
 
     #[test]
     fn zeroize_is_a_real_memset() {
-        let p = program(vec![LirInstr::Zeroize(0)], vec![None], LirTerm::Ret(vec![]));
+        let p = program(
+            vec![LirInstr::Zeroize(0)],
+            vec![None],
+            LirTerm::Ret(vec![], Vec::new()),
+        );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.memset.p0.i64"));
         assert!(ir.contains(", i8 0,"));
@@ -3299,7 +3560,7 @@ mod tests {
 
     #[test]
     fn fast_fp_mode_annotates_the_function() {
-        let p = program(vec![], vec![], LirTerm::Ret(vec![0]));
+        let p = program(vec![], vec![], LirTerm::Ret(vec![0], Vec::new()));
         let strict = emit_for_test(&p, &EmitOptions::default());
         let fast = emit_for_test(
             &p,
@@ -3324,7 +3585,7 @@ mod tests {
                 ty: ty(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         assert_eq!(
             emit_for_test(&p, &EmitOptions::default()),
@@ -3336,7 +3597,7 @@ mod tests {
         let p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty())],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let opts = EmitOptions {
             emit_main: true,
@@ -3362,7 +3623,7 @@ mod tests {
 
     #[test]
     fn native_main_rejects_an_unsupported_parameter_type() {
-        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new(), Vec::new()));
         p.functions[0].params = vec![(
             0,
             LirTy::Ptr {
@@ -3387,7 +3648,7 @@ mod tests {
         let mut p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(42), ty())],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         p.functions[0].params.clear();
         let opts = EmitOptions {
@@ -3403,7 +3664,7 @@ mod tests {
 
     #[test]
     fn a_void_entry_is_still_called_as_void() {
-        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new(), Vec::new()));
         p.functions[0].rets.clear();
         p.functions[0].params.clear();
         let opts = EmitOptions {
@@ -3426,7 +3687,7 @@ mod tests {
                 ty: signed.clone(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("ashr i8"), "{ir}");
@@ -3442,7 +3703,7 @@ mod tests {
                 ty: unsigned,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         p.functions[0].params[0].1 = LirTy::int(8, false);
         p.functions[0].rets = vec![LirTy::int(8, false)];
@@ -3456,7 +3717,7 @@ mod tests {
         let mut p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(42), ty())],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         p.exports.entries.push(lattice_lir::exports::ExportEntry {
             name: "main".into(),

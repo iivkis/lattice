@@ -65,7 +65,7 @@ impl Layout {
 }
 
 /// The struct definitions erasure needs to lay out aggregates.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LayoutEnv {
     /// `struct name -> (repr, field types in declaration order)`
     pub structs: BTreeMap<String, (Repr, Vec<Type>)>,
@@ -114,10 +114,6 @@ impl LayoutEnv {
         );
         self.structs
             .insert(name, (repr, fields.into_iter().map(|(_, ty)| ty).collect()));
-    }
-
-    pub fn add_aggregate(&mut self, name: impl Into<String>) {
-        self.aggregates.insert(name.into());
     }
 
     /// Record the source-level payload of every variant of an enum. The

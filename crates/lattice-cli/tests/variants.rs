@@ -10,7 +10,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn run(name: &str, src: &str) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("lat-variants-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-variants-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -25,7 +25,7 @@ fn run(name: &str, src: &str) -> (i32, String) {
 }
 
 fn native_run(name: &str, src: &str) -> i32 {
-    let dir = std::env::temp_dir().join(format!("lat-variants-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-variants-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.lat"));
     let out = dir.join(format!("{name}.bin"));
@@ -60,7 +60,7 @@ fn output_text(output: &Output) -> String {
 }
 
 fn build_llvm_ir(name: &str, src: &str) -> (Output, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("lat-variants-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-variants-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.lat"));
     let out = dir.join(format!("{name}.ll"));
@@ -293,7 +293,7 @@ pub fn main() -> i64 { 0 }
 "#;
     // `check` stops before LIR erasure; the missing monomorphisation is a
     // backend invariant violation, not a surface type error.
-    let dir = std::env::temp_dir().join(format!("lat-variants-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-variants-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("unresolved_payload_check.lat");
     std::fs::write(&path, src).unwrap();

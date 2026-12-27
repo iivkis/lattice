@@ -66,10 +66,21 @@ jobs:
       - name: format
         run: |
           # Print each mismatch as an annotation (file:line) so the check-run
-          # API shows where rustfmt differs, not just the exit code.
+          # API shows where rustfmt differs, not just the exit code. A line
+          # number is not a repair, so the diff itself also goes to the step
+          # summary: `scripts/fmt-check.sh` checks formatting in the container
+          # this repository is developed in, but the text rustfmt would have
+          # written is only computed where rustfmt runs.
           if ! cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1; then
             grep -E '^Diff in ' "$RUNNER_TEMP/fmt.txt" | head -20 \
               | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+            {
+              echo '### `cargo fmt --all -- --check`'
+              echo
+              echo '```diff'
+              head -c 400000 "$RUNNER_TEMP/fmt.txt"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 

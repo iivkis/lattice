@@ -8,7 +8,8 @@
 use super::fetch::{self, Ctx, Remote};
 use super::resolve::{self, Graph};
 use super::{cache_dir, offline_requested, PkgError, PkgResult};
-use crate::args::{usage_error, Args};
+use crate::args::Args;
+use crate::error::{usage_error, CliError};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::manifest::{package_files, valid_module_path, Lock, Manifest};
 use lattice_tool::json::Json;
@@ -459,7 +460,7 @@ fn module_lines(rows: &[(String, String, String, String)]) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 /// `lat init <dir> [--lib|--bin] [--module <path>]` (§15.2, §1.3.10).
-pub fn run_init(args: &Args) -> Result<i32, String> {
+pub fn run_init(args: &Args) -> Result<i32, CliError> {
     if args.flag("lib") && args.flag("bin") {
         return Err(usage_error("`init` takes one of --lib or --bin"));
     }
@@ -523,7 +524,7 @@ pub fn run_init(args: &Args) -> Result<i32, String> {
 }
 
 /// `lat mod <subcommand> …`.
-pub fn run_mod(args: &Args) -> Result<i32, String> {
+pub fn run_mod(args: &Args) -> Result<i32, CliError> {
     let Some(sub) = args.positional.first().cloned() else {
         return Err(usage_error("`lat mod` needs a subcommand (§1.3.10)"));
     };

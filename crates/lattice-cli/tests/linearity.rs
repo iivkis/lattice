@@ -19,7 +19,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-linear-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-linear-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();

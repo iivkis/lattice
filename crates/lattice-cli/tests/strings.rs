@@ -21,7 +21,7 @@ fn stdout(o: &Output) -> String {
 }
 
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-string-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-string-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -172,6 +172,72 @@ pub fn main() -> i64 {
     let o = lat(&["check", p.to_str().unwrap()]);
     let out = stdout(&o);
     assert!(out.contains("E3003/LEAK"), "{out}");
+}
+
+/// `as_str` is a view with a length (D-01.5), so its `len` is the live byte
+/// count — not the size of the allocation it points into. Before the view, an
+/// empty `StringBuf[8]` answered 16 (its header plus capacity) for `len`.
+#[test]
+fn as_str_reports_the_live_length() {
+    let src = r#"
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let s: own String = String::new();
+  let empty = s.as_str().len() as i64;
+  s.push_str("ab");
+  let full = s.as_str().len() as i64;
+  let b: own StringBuf[8] = StringBuf::new();
+  let buffer = b.as_str().len() as i64;
+  println!("{} {} {}", empty, full, buffer);
+  s.free();
+  b.free();
+  empty * 100 + full * 10 + buffer
+}
+"#;
+    assert_eq!(run("as_str_len", src), "0 2 0\n20");
+}
+
+/// The same bytes are text through `&str` and bytes through `&[u8]`: the kind is
+/// part of the type, so printing a byte view as text is not something the
+/// program can say. The slice is refused for display instead of being rendered
+/// as a string (D-01.5).
+#[test]
+fn a_text_view_prints_and_a_byte_view_is_refused() {
+    let text = run(
+        "text_view",
+        r#"
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let s: own String = String::from_str("abc");
+  println!("[{}]", s.as_str());
+  s.free();
+  0
+}
+"#,
+    );
+    assert_eq!(text, "[abc]\n0");
+
+    let bytes = r#"
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[4] = ByteBuf::new();
+  let r = b.try_push(97u8);
+  println!("[{}]", b.as_bytes());
+  b.free();
+  0
+}
+"#;
+    let p = scratch("bytes_view", bytes);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    let out = stdout(&o);
+    assert_ne!(o.status.code(), Some(0), "{out}");
+    assert!(
+        out.contains("E2001/FMT_DISPLAY") && out.contains("`[T]`"),
+        "a byte view is not displayed as text: {out}"
+    );
 }
 
 /// The methods are per-head, not global: a user type with its own `clear` is

@@ -141,7 +141,8 @@ fn an_unconsumed_own_binding_is_diagnosed() {
 fn the_swap_emits_no_bounds_guard_and_its_indices_are_parameters() {
     let dir = corpus().join("suite1_4");
     let p = dir.join("swap.lat");
-    let out = std::env::temp_dir().join(format!("lat-suite14-swap-{}.ll", std::process::id()));
+    let out =
+        lattice_tool::scratch::base().join(format!("lat-suite14-swap-{}.ll", std::process::id()));
     let o = lat(&[
         "build",
         p.to_str().unwrap(),
@@ -202,7 +203,8 @@ fn the_swap_emits_no_bounds_guard_and_its_indices_are_parameters() {
         !body.contains("@lat_Arr__set"),
         "typed update regressed:\n{body}"
     );
-    let native = std::env::temp_dir().join(format!("lat-suite14-swap-{}.so", std::process::id()));
+    let native =
+        lattice_tool::scratch::base().join(format!("lat-suite14-swap-{}.so", std::process::id()));
     let o = lat(&[
         "build",
         p.to_str().unwrap(),

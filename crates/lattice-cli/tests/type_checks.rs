@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn check(name: &str, src: &str) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("lat-typecheck-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-typecheck-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -27,7 +27,7 @@ fn check(name: &str, src: &str) -> (i32, String) {
 }
 
 fn run(name: &str, src: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("lat-typerun-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-typerun-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();

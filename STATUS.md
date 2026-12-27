@@ -2,8 +2,8 @@
 
 ## Снимок — 2026-12-27 UTC
 
-Ветка: `arena/1e021881-lattice`; всё описанное ниже уже в `main` (merge
-`47bca2e`, PR #37).
+Ветка: `arena/1e021881-lattice` (PR #45); снимок снят на её рабочем дереве —
+в `main` этого ещё нет.
 
 Фокус этапа — **закрытие классов ошибок, а не функциональность**, и он выполнен:
 D-70 (дифференциальное исполнение, `--backend vm|native|both`, по умолчанию оба),
@@ -16,10 +16,17 @@ D-72 — восемь мест, где обязательство тянуло �
 вакуумные доказательства в телах циклов, D-77 (см. ниже) — непроверяемую
 величину сдвига.
 
-Что осталось и как это читается: **39** открытых записей `DEVIATIONS.md`
-(11 «не сделано», 28 «частично») плюс 6 осознанных решений — это покрытие
+Что осталось и как это читается: **47** открытых записей `DEVIATIONS.md`
+(10 «не сделано», 31 «частично», 6 «осознанно») при 46 закрытых — это покрытие
 функциональности, а не классы тихих ошибок. Известных расхождений исполнителей в
 дереве нет: последнее (**D-77** — величина сдвига) закрыто отказом на компиляции.
+
+Класс «парсится и молчит» на поверхности §7.1 закрыт **отказом** (D-87):
+`unsafe`-форма, `unsafe fn` и `expose_raw`/`split`/`merge`/`rebuild`/`vec_load`/
+`vec_store` дают `E5001/RAW_ESCAPE` и exit 1, ghost-ветка удалена, §14.7
+закреплён как `E5001/RAW_ESCAPE` в `tests/normative_examples.rs`. Реализация
+слоя — D-88, и до неё `lat mask` честно перечисляет `raw`/`mem`/`atomic` в
+`absent`.
 `x << 64u64` теперь `E2002` с моделью-свидетелем, а не `DIVERGED` в рантайме;
 законная граница `x << 63u64` остаётся чистой. Вердикт `DIVERGED` по-прежнему
 существует и закреплён юнит-тестом на самом сравнении (`both_verdict`).
@@ -45,32 +52,34 @@ D-72 — восемь мест, где обязательство тянуло �
 неинстанцированный шаблон — объявленной подписью).
 
 Свежие измерения выполнены на рабочем дереве этой ветки.
-ABI design подтверждён пользователем: export multi-value uses
-`void f(..., f_result *out)`; native `main -> Result` uses `Ok=0` и typed `Err`
-status conversion. No-legacy cleanup удалил старый `corpus/spec` matrix и его
-harness; текущие §14-блоки извлекаются из спецификации через
-`normative_examples.rs` (с policy-root `pub` в памяти), а `corpus/min` остаётся
-isolated regression corpus. Нормативный §15.2 и parser inventory синхронизированы:
-три inert флага больше не перечисляются как supported surface.
+Устройство ABI согласовано с пользователем: экспорт нескольких значений идёт
+через `void f(..., f_result *out)`, а native `main -> Result` — через `Ok = 0` и
+типизированное приведение статуса `Err`. Чистка no-legacy убрала старую матрицу
+`corpus/spec` вместе с её harness; текущие §14-блоки извлекаются из спецификации
+через `normative_examples.rs` (с policy-root `pub` в памяти), а `corpus/min`
+остаётся изолированным регрессионным корпусом. Нормативный §15.2 и инвентарь
+парсера синхронизированы: три инертных флага больше не числятся поддержанной
+поверхностью.
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Форматирование сверено прокси-оракулом (wasm-сборка `rustfmt`, edition 2021): он воспроизводит все 157 неизменённых `.rs` файлов дерева байт в байт, и по его выводу выправлены 7 файлов этой ветки — 0 расхождений осталось. Дерево собирается без предупреждений, но **пока CI не подтвердил гейт, это расхождение, а не «чисто»** |
-| `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **1055 passed, 0 failed, 73 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
-| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
+| `cargo fmt --all -- --check` | **чисто, локально и в CI.** `cargo-fmt` в колесе нет, поэтому `scripts/rust-toolchain.sh` собирает rustfmt 1.10.0-stable из npm-архивов дистрибутива, а `scripts/fmt-check.sh` гоняет `cargo fmt --all -- --check` по всем **174** `.rs` файлам. По диффу rustfmt (31 хунк в 10 файлах, взят из прогона CI) дерево и приведено к норме: аргументы вызова шире 60 колонок уходят в вертикаль по одному на строку, а `vec![…]`, влезающий в 60, собирается в одну строку |
+| `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто, локально и в CI** (первый прогон, где линт вообще запустился: до этого `format` падал первым). Восемь находок, копившихся за красным fmt, исправлены: лишние `&` в `LirInstr::Update` и `standard_trait`, `return` в конце ветки, `clone` у `Copy`-типа `Label`, две одинаковые ветки в выборе `target`, `allow` с причиной у `lower_result_branch`. Локально — `scripts/clippy-check.sh` (clippy 0.1.99 из npm-тулчейна, свой `CARGO_TARGET_DIR`), ~11 с |
+| `cargo test --workspace --offline --all-targets` | **1112 passed, 0 failed, 75 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
+| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **125 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 9, `--test vec` 13, `--test ownership_types` 9) |
 | D-35 targeted | **29 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 18 — рендеринг (включая таблицу float-границ и паритет двух лестниц точности), паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
-| `lat test --suite all` | **33/33 dispatcher suites passed** — 68 проверок по 39 уникальным target'ам, каждый target запускается один раз (было 67 запусков) |
+| §7.2 header preflight (D-08) | **работает и отвечает тремя разными кодами**: совпадающие прототипы — bind сертифицирован; несовпадающие — `E5003/HEADER_MISMATCH` со словами C-компилятора (exit 1); нет рабочего фронтенда или нет самого заголовка — exit 3 «unchecked» с именем заголовка. `lat check` запускает его при наличии фронтенда, `lat build`/`run`/`test` — безусловно, `view`/`doc`/`format` — никогда. Закрыто вместе с `tests/bind_preflight.rs` (4) |
+| `lat test --suite all` | **33/33 dispatcher suites passed** — 67 проверок по 38 уникальным Cargo-target'ам (`acceptance.rs`, `distinct_targets`), каждый target запускается один раз |
 | `lat conformance --op-matrix all --fp-mode strict` | **13950/13950**, native_checked=13950 (было 13266: добавлены семейства сравнений и сдвигов, D-71) |
 | `lat conformance --op-matrix all --fp-mode fast` | **14412/14412**, native_checked=14412 |
 | `lat audit-repo` | **passed=true, 10/10 checks** (48/58 кодов видны статическому аудиту: E3004 намеренно не выдаётся — см. D-35) |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat` и `vm == llvm (format!)` — 7 на `scripts/fmt.lat` (сравниваются печатные байты, включая float, не только код возврата); `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --backend both` — **3/3 tests agree (vm == native)**; `tests/backend.rs` **10/10** |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
-| targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
+| `scripts/gates.sh` (полный прогон) | **passed=12 failed=0** за 80 с — впервые без `skipped`: fmt и clippy идут по собранному из npm тулчейну (`scripts/rust-toolchain.sh`) |
 
 ### Тело из контракта: `derived;`
 
@@ -163,8 +172,8 @@ D-64 — **исправлена здесь**. Присваивание лока�
 стабильному адресу `{len, cap, data}`, байты лежат в отдельной аллокации, чей
 заголовочный `len` держится равным текущей длине. Поэтому `push_str(&mut self,
 s: &str)` растёт без перепривязки владельца, `&mut String`-параметр меняет строку
-вызывающего, а `as_str` отдаёт `&str`, который `lat_alloc_len` читает как
-литерал. Работают `String::new`/`from_str` (`-> own Self`), `len`, `is_empty`,
+вызывающего, а `as_str` отдаёт `&str` как вид с длиной (`{ ptr, i64 }`, D-01.5):
+его `len` — собственный счётчик вида, а не заголовок чужой аллокации. Работают `String::new`/`from_str` (`-> own Self`), `len`, `is_empty`,
 `as_str`, `push_str`, `clear`, `free`; забытый `free` — `E3003/LEAK`. VM и native
 считают одинаково: 37 добавлений через несколько реаллокаций, копия через
 `from_str`, `clear`+`is_empty`, два `free` (`tests/strings.rs` 7 тестов,
@@ -189,9 +198,12 @@ elem_size}`, `Vec::new`, `push(&mut self, v: own T)`, `len`, `is_empty`, `clear`
 `remove` первого/среднего/последнего индекса и за границей, агрегатный элемент
 через `get`/`remove`, `&Vec`/`&mut Vec`-получатель без расхода владения
 (`tests/vec.rs` 13, 10 модульных в `lattice-vm/src/vecbuf.rs`,
-`scripts/vecbuf.lat`, строка `vm == llvm (vector)` — 26 из обоих). Осталось:
-`get`/`pop`/`remove` отдают копию, а не `Option[&T]`/вью, `get_mut`, `iter`,
-`try_push`, drop glue; затем пункты D-01.3–D-01.7 (HashMap/BTreeMap/sets/VecDeque/
+`scripts/vecbuf.lat`, строка `vm == llvm (vector)` — 26 из обоих). У `DynVec[T,cap]`
+сделан `get(&self, i) -> Option[&T]` (страж — настоящая ветка, payload читается
+правилом D-83: заимствование `Copy`-скаляра есть само значение), поэтому в
+`tests/buffers.rs` он проверен в обоих исполнителях. Осталось: `get`/`pop`/`remove`
+у `Vec` отдают копию, а не `Option[&T]`/вью, `DynVec::get_mut` (ждёт записи через
+заимствование, D-82), `iter`, `try_push`, drop glue; затем пункты D-01.3–D-01.7 (HashMap/BTreeMap/sets/VecDeque/
 Box, буферы, итераторы, OS-сервисы, stdx, `#[example]`, `cost`/`eff`).
 
 Третья находка этого pass — производительность, не корректность: решатель
@@ -314,7 +326,7 @@ Cargo-target'ам, и каждый target перезапускался стол�
 Остающийся рычаг — сборка инструмента с `opt-level = 1`: одно `lat`-обращение
 ускоряется втрое (40 мс → 14 мс на `scripts/vecbuf.lat`), но это отдельный
 профиль и отдельный target-каталог, поэтому по умолчанию не включено.
-Планировщик закреплён двумя модульными тестами в `acceptance.rs`. 
+Планировщик закреплён двумя модульными тестами в `acceptance.rs`.
 
 Вторая находка этого pass (тоже предсуществующая, `f8c486b`) — D-65 — закрыта
 наполовину. **(1) Строковый литерал теперь кодогенерируется:** литерал — это
@@ -337,16 +349,18 @@ Cargo-target'ам, и каждый target перезапускался стол�
 компилятора, а не вердикт C-компилятора о мангл-имени; план настоящего закрытия —
 в D-65.
 
-Host ABI probes: exported `(P, u64)` result copied into C caller storage gives
-`20 21 22`; shared-library `(Arr[u8,3], u64)` probe gives `abc 7`. Native
-`main -> Result[f64,u32]`: `Ok` → `0`, `Err(7)` → `7`; boolean and non-integer
-errors use the documented fallback/conversion rules. These are host measurements,
-not cross-target or full §16 evidence (D-55/D-59).
+Проверки host ABI: экспортированный результат `(P, u64)` копируется в хранилище
+вызывающего C-кода как `20 21 22`, а проба разделяемой библиотеки
+`(Arr[u8,3], u64)` даёт `abc 7`. Native `main -> Result[f64,u32]` возвращает
+`Ok` → `0` и `Err(7)` → `7`; для boolean и нецелых ошибок работают описанные
+правила приведения. Это измерения на host, а не cross-target и не полное
+свидетельство §16 (D-55/D-59).
 
 ## Доказательства по областям
 
 Числа — в таблице выше; здесь то, что не сводится к одной строке: чем измерено
-и что из этого не следует.
+и что из этого не следует. Датированные числа в разделах ниже — снимки на том
+дереве, где их снимали (D-14); текущие — только в таблице «Снимок».
 
 - Нативный драйвер в этом снимке — clang-совместимый `zig cc` (`clang 22.1.8`).
   `llvm-as` отсутствует, это optional-проверка: текстовый IR проверяется
@@ -354,13 +368,14 @@ not cross-target or full §16 evidence (D-55/D-59).
   stress и весь обязательный корпус §16 (D-02, D-49).
 - CI — `.github/workflows/ci.yml`: `fmt --check` → clippy (`-D warnings`) →
   `cargo test --workspace` → `lat audit-repo` → `scripts/native-check.sh`. На
-  коммите `4a64a3e` (PR #37) job зелёный, то есть форматирование и clippy в этом
-  окружении проверяет CI, а не локальный прогон.
+  коммите `e40aa4a` job зелёный целиком, включая fmt и clippy: с
+  `scripts/rust-toolchain.sh` (npm-архивы дистрибутива) обе ступени есть и в
+  этой среде, поэтому «проверено» здесь означает локальный прогон, а CI
+  подтверждает его на другой машине и другом компиляторе.
 - Старый `corpus/spec/` fixture matrix удалён в рамках no-legacy. Текущий
   [`corpus/CASES.md`](corpus/CASES.md) описывает `corpus/min/` и другие
   регрессионные сьюты; нормативные §14-программы остаются в спецификации и
   извлекаются `normative_examples.rs`; residual FFI bracket forms — D-62.
-
 
 ### Дифференциальный запуск: `lat test --backend vm|native|both`
 
@@ -401,13 +416,14 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 | Что | Текущее состояние | Где проверяется |
 |---|---|---|
 | Команды | **3 полностью** (`check`, `view`, `hash`), **13 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/cli-inventory.md`](docs/cli-inventory.md) |
-| Измеренные пары команда+флаг | **31 present / 0 stub / 3 absent** из 34 | тот же тест; три absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` (usage error, exit 2) |
+| Измеренные пары команда+флаг | **30 present / 0 stub / 4 absent** из 34 | тот же тест; четыре absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` и `build --fp-mode` (retired: настройка переехала в `[quality] fp`, D-84; usage error, exit 2) |
 | Мета-флаги | `--help [--json]` и `--version`; это не команды §15.2 | unit-тесты CLI |
 | Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/cli-inventory.md`](docs/cli-inventory.md) |
 
 `lat --version` печатает `lat 3.0.6`; старые команды `lat version` и `lat help`
 больше не являются поддерживаемой поверхностью. `lat mod replace`,
-`dropreplace` и `release-check` по-прежнему возвращают exit 3.
+`dropreplace` и `release-check` реализованы и отвечают 0 (измерено 2026-12-26;
+прежняя редакция этой строки называла их заглушками с exit 3 — D-86).
 
 ### Диагностики и аудит
 
@@ -474,9 +490,9 @@ D-74. Константа теперь несёт **значение**: `pub cons
 2. Полные semantic suites §16 не покрыты; 33/33 dispatcher не заменяет их
    Required evidence. Открыты TSan/ASan stress, byte-identical replay для
    suites 23–24 и source-level tensor/`par_map`/`par_reduce` lowering.
-3. `mod replace`, `dropreplace`, `release-check`, загрузка импортов из
-   `vendor/`, полная MVS/git/lock/vendor semantika и сьюта 33 остаются
-   неполными (D-39).
+3. Загрузка импортов из `vendor/`, полная MVS/git/lock/vendor semantika и
+   сьюта 33 остаются неполными (D-39); подкоманды `mod` — все 13 — рабочий путь
+   имеют, включая `replace`, `dropreplace`, `release-check` (D-86).
 4. `verify-bundle` проверяет доверие по ключу, но не выполняет полный шаг
    «caps ⊆ манифест» и TCB-verifier (D-38).
 5. `replay` остаётся частичным: implementation-local `run --trace` пишет
@@ -490,14 +506,16 @@ D-74. Константа теперь несёт **значение**: `pub cons
    hover/completion и остальные LSP-возможности не анонсируются.
 8. `build --target lbc` не эмитится; `run --fp-mode`,
    `run --trusted-pubkey` и `build --sign-key` отвергаются с usage error
-   (exit 2), а не принимаются без эффекта. `lat --version` печатает версию
+   (exit 2), а не принимаются без эффекта; `build --fp-mode` удалён, настройка
+   объявляется в манифесте — `[quality] fp = "strict"|"fast"` (D-84). `lat --version` печатает версию
    workspace, но ещё не заявляет обязательный уровень conformance L1/L2/L3.
 9. Языковые разделы v3.0.6 не сверены полностью: bounded quantified/implication
    contract support (D-60; normative §14.2 имеет positive/negative regression)
    и исполнимость производных impl'ов вне VM (D-34/D-65) остаются
    ограничениями. `format!`/`print!` раскрываются (D-35), но float-дырки,
-   `Display` пользовательских типов и синтез стоимости — нет. D-62 current bracket audit закрыт для текущих examples;
-   parser rejects the old angle-bracket FFI form. `scope`, `for-in`,
+   `Display` пользовательских типов и синтез стоимости — нет. Аудит скобок
+   D-62 закрыт для текущих примеров: парсер отвергает старую угловую форму FFI.
+   `scope`, `for-in`,
    §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются открытыми.
    `TRAP_OP` реализован для undischarged checked
    `Add`/`Sub`/`Mul`/`Neg`; `DivZero`, `Cast`, `Index` и `Alloc` остаются вне
@@ -506,9 +524,42 @@ D-74. Константа теперь несёт **значение**: `pub cons
 10. Native `main -> Result` и export multi-value C ABI реализованы для host
     scalar/C-struct/array result fields (D-55/D-59). Single-array export,
     16-bit float C ABI и cross-target layouts не закрыты.
-11. CLI не запускает FFI header preflight (D-08). Реальная header валидация и
-    `E5003/HEADER_MISMATCH` не заявляются для этого path.
+11. FFI header preflight работает (D-08, §7.2): `E5003/HEADER_MISMATCH`
+    наблюдается и закреплён тестом. Не заявляются: путь поиска заголовков
+    (`-I` в §7.2/§15.2 не объявлен — такой bind получает exit 3, D-24),
+    `dlopen`-обвязка и сверка §14.10 с настоящим `sqlite3.h` (§16, D-02).
+12. §7.1 (низкий уровень) не реализован, но больше **не принимается молча**
+    (D-87 закрыт, D-88 открыт): `unsafe`-форма, `unsafe fn` и `expose_raw()`/
+    `split`/`merge`/`rebuild`/`vec_load`/`vec_store` дают
+    `E5001/RAW_ESCAPE`. Замер: тот же `xs.expose_raw()` → exit 1, диагностика
+    на месте вызова; ghost-ветка удалена. `Ptr`/`Region`/`Mmio` остаются
+    именами типов (`stdlib/core/fmt.lat` объявляет `buffer: Ptr`), а `lat mask`
+    перечисляет `raw`/`mem`/`atomic` в `absent` — это правда, пока D-88 не
+    закрыт работой, а не заглушкой.
 
 Оценка поверхности — примерно **35–50%**, но точный процент по языку §3–§14
 не посчитан. Числа выше являются снимком команды проверки, а не инвариантом
 спецификации (D-14).
+
+### Гигиена кода и интерфейса (снимок 2026-12-26)
+
+Требования — [`docs/DIRECTION.md`](docs/DIRECTION.md) §10.1–§10.3. Замер по
+текущему дереву:
+
+| Признак | Значение | Где |
+|---|---|---|
+| один факт — одно место | типы-float'ы классифицируются **в одном месте** (`lattice_ast::scalars::FLOATS`); матчи, которые действительно ведут себя по-разному для ширины (`f32`/`f64` в выборе опкода), остались и названы в doc-комментарии модуля; `SCALARS` в TCB — **осознанно** отдельный (§13: TCB не зависит от фронтенда) | `ast/src/scalars.rs` |
+| один факт — одно место | hex-кодирование **одно** (`lattice_ast::hex`), `derive` держит только границу размера схемы | `ast/src/hex.rs` |
+| мёртвое публичное API | **0** `pub fn` без вызовов (в ревью было 54, детектор по всему дереву нашёл 65): удалены, `check::explain` заменён публикацией знания — `docs/DIAGNOSTICS.md` + MCP `EXPLAIN` | `ast/`, `core/`, `expand/`, `tool/`, `vm/` |
+| одно знание — один файл | подкоды §15 — реестр `lattice_ast::subcodes::ALL` (146 имён), `with_subcode` проверяет членство, `tests/subcodes.rs` сверяет дерево в обе стороны | `ast/src/subcodes.rs` |
+| файл за один контекст | **20 435** строк в одном файле при ~90 800 строках `src/` — по-прежнему вне §10.1; распиловка не входила в этот патч | `expand/src/lower.rs` |
+| дубли поверхности | `format --ssmf` ≡ `view --core` побайтово — **осознанный** устаревший алиас по §15.2, новых таких не заводим | `lat format/…`, `lat view/…` |
+| знание о кодах | 58 кодов §15.1 «что обязывает / что делать» — одна таблица, документ генерируется из неё и сверяется тестом | `tool/src/explain.rs`, `docs/DIAGNOSTICS.md` |
+| временное дерево | один ответ на «где scratch» (`lattice_tool::scratch::base`, `LAT_SCRATCH` переопределяет); в `lattice-cli/tests` было 72 вызова `std::env::temp_dir()` — не осталось ни одного | `tool/src/scratch.rs` |
+| отладка | 8 переключателей `LAT_DUMP_*`/`LAT_TRACE_VM` — один модуль + [`docs/DEBUGGING.md`](docs/DEBUGGING.md) | `ast/src/debug.rs` |
+| хвосты гигиены | `_ => {}` — **86**, `unwrap_or_default()` — **106** в `crates/*/src`; подсказка-глагол в окне сообщения — у **55 из 277** мест `Diagnostic::new` (эвристика по тексту, не по смыслу). D-89 | D-89 |
+
+Скорость (debug, худший случай; критерий — §10.4): `lat check` 73 мс на 349
+строках и 372 мс на 2799 (линейно), `lat test` 16 мс на процесс, `lat build
+--target llvm-ir` 577 мс на 2799 строках, `lat conformance --op-matrix all`
+686 мс на 13 950 кейсах, `lat audit-repo` 1.4 с.

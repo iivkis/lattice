@@ -165,7 +165,19 @@ fn lit_ty(l: &LitVal) -> LirTy {
         LitVal::Bool(_) => LirTy::Bool,
         LitVal::Char(_) => LirTy::int(32, false),
         LitVal::Unit => LirTy::Unit,
-        LitVal::Str(_) | LitVal::Bytes(_) | LitVal::Hash(_) | LitVal::Sym(_) => LirTy::Ptr {
+        LitVal::Str(_) => LirTy::Slice {
+            elem: Box::new(LirTy::int(8, false)),
+            mutable: false,
+            text: true,
+        },
+        LitVal::Bytes(_) => LirTy::Slice {
+            elem: Box::new(LirTy::int(8, false)),
+            mutable: false,
+            text: false,
+        },
+        // A symbol and a hash literal are also enum tags, where the value is the
+        // tag slot and not a view on text (D-01.5).
+        LitVal::Hash(_) | LitVal::Sym(_) => LirTy::Ptr {
             to: Box::new(LirTy::int(8, false)),
             mutable: false,
         },
@@ -362,7 +374,14 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 "i128" => LirTy::int(128, true),
                 "f32" => LirTy::Float { bits: 32 },
                 "f64" => LirTy::Float { bits: 64 },
-                "CStr" | "Str" | "str" | "String" | "Vec" | "DynVec" | "Ptr" => LirTy::Ptr {
+                // `&str` is a view of bytes, with the one bit that says the
+                // bytes are text (D-01.4/D-01.5).
+                "Str" | "str" => LirTy::Slice {
+                    elem: Box::new(LirTy::int(8, false)),
+                    mutable: false,
+                    text: true,
+                },
+                "CStr" | "String" | "Vec" | "DynVec" | "Ptr" => LirTy::Ptr {
                     to: Box::new(LirTy::int(8, false)),
                     mutable: false,
                 },
@@ -379,9 +398,12 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
             })
         }
         TypeKind::Borrow { mutable, inner, .. } => borrow_lir_ty(inner, *mutable, env),
-        TypeKind::Slice(_) => Some(LirTy::Ptr {
-            to: Box::new(LirTy::int(8, false)),
+        // A slice is its own representation: an address *and* a live length.
+        // A borrow of a slice adds nothing, so `&[T]` and `[T]` erase the same.
+        TypeKind::Slice(element) => Some(LirTy::Slice {
+            elem: Box::new(stored_lir_ty(element, env)?),
             mutable: false,
+            text: false,
         }),
         TypeKind::Tuple(ts) => {
             let mut layouts = Vec::new();
@@ -414,10 +436,39 @@ fn borrow_lir_ty(inner: &Type, mutable: bool, env: &LayoutEnv) -> Option<LirTy> 
     let to = stored_lir_ty(inner, env)?;
     match to {
         LirTy::Int { .. } | LirTy::Float { .. } | LirTy::Bool => Some(to),
+        // `&[T]` is a slice value: the borrow of a slice carries no second
+        // indirection, only mutability.
+        LirTy::Slice { elem, text, .. } => Some(LirTy::Slice {
+            elem,
+            mutable,
+            text,
+        }),
         _ => Some(LirTy::Ptr {
             to: Box::new(to),
             mutable,
         }),
+    }
+}
+
+/// Whether a view is text. The answer comes from the declared type of the
+/// result — `&str` says text, `&[T]` says bytes — and never from the bytes
+/// themselves (D-01.5).
+fn view_is_text(ins: &CoreInstr, env: &LayoutEnv) -> bool {
+    ins.result_ty
+        .as_ref()
+        .and_then(|t| stored_lir_ty(t, env))
+        .is_some_and(|t| matches!(t, LirTy::Slice { text: true, .. }))
+}
+
+/// The element type of a slice view: the `T` of the result's `&[T]`.
+fn view_element_ty(ins: &CoreInstr, env: &LayoutEnv) -> Option<LirTy> {
+    let mut ty = ins.result_ty.as_ref()?;
+    loop {
+        match &ty.kind {
+            TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) => ty = inner.as_ref(),
+            TypeKind::Slice(element) => return stored_lir_ty(element, env),
+            _ => return None,
+        }
     }
 }
 
@@ -488,7 +539,7 @@ fn parameter_candidates(core: &CoreFn) -> Vec<ValueId> {
                 used.extend(else_args.iter().copied());
             }
             Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
-            Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
                 used.extend(vs.iter().copied());
             }
             _ => {}
@@ -1146,7 +1197,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         // here (§11.1). The VM's arena honours this instruction.
         if opts.zeroize_secrets {
             for v in secrets.iter().copied() {
-                let returned = matches!(&term, LirTerm::Ret(vs) if vs.contains(&v));
+                let returned = matches!(&term, LirTerm::Ret(vs, _) if vs.contains(&v));
                 if returned {
                     continue;
                 }
@@ -1155,7 +1206,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
                 ctx.zeroized += 1;
             }
         }
-        if std::env::var("LAT_DUMP_ERASE").is_ok() {
+        if lattice_ast::debug::dump("ERASE") {
             eprintln!(
                 "erase {}.R{} core_params={} lir_params={:?} term={:?}",
                 core.name,
@@ -1285,7 +1336,7 @@ fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut 
                 used.extend(else_args.iter().copied());
             }
             Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
-            Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
                 used.extend(vs.iter().copied());
             }
             _ => {}
@@ -1753,20 +1804,69 @@ fn translate(
             // pointer). `Ghost` cannot express it — erasure drops that result.
             (LirInstr::Copy(a(ctx, 0)?), true)
         }
-        SliceView | CopySlice => {
-            // A slice view is a pointer value; erasure keeps the value identity.
+        Offset { ty } => {
+            // `base + index * size_of(ty)`: the address is the value. Every
+            // consumer then sees a pointer whose bytes start where they say they
+            // start — no side table decides what an index means.
+            let element = elem_lir_ty(ty);
             (
-                LirInstr::Un {
-                    op: "slice_view".into(),
-                    operand: a(ctx, 0)?,
-                    ty: LirTy::Ptr {
-                        to: Box::new(LirTy::int(8, false)),
-                        mutable: false,
-                    },
+                LirInstr::Offset {
+                    base: a(ctx, 0)?,
+                    index: a(ctx, 1)?,
+                    ty: element,
                 },
                 true,
             )
         }
+        SliceView | CopySlice => {
+            // A view is a slice value: address and live count together. The
+            // count is `end - begin`, so a view answers `.len()` on its own
+            // instead of consulting the allocation it points into.
+            let element = view_element_ty(ins, &opts.layout);
+            match element {
+                Some(elem) if ins.operands.len() > 1 => (
+                    LirInstr::MakeSlice {
+                        base: a(ctx, 0)?,
+                        begin: a(ctx, 1)?,
+                        end: a(ctx, 2)?,
+                        elem,
+                        text: view_is_text(ins, &opts.layout),
+                    },
+                    true,
+                ),
+                _ => (
+                    LirInstr::Un {
+                        op: "slice_view".into(),
+                        operand: a(ctx, 0)?,
+                        ty: LirTy::Ptr {
+                            to: Box::new(LirTy::int(8, false)),
+                            mutable: false,
+                        },
+                    },
+                    true,
+                ),
+            }
+        }
+        Slice { ty } => (
+            LirInstr::MakeSlice {
+                base: a(ctx, 0)?,
+                begin: a(ctx, 1)?,
+                end: a(ctx, 2)?,
+                elem: elem_lir_ty(ty),
+                text: view_is_text(ins, &opts.layout),
+            },
+            true,
+        ),
+        SliceAt { ty } => (
+            LirInstr::SliceAt {
+                base: a(ctx, 0)?,
+                begin: a(ctx, 1)?,
+                length: a(ctx, 2)?,
+                elem: elem_lir_ty(ty),
+                text: view_is_text(ins, &opts.layout),
+            },
+            true,
+        ),
         Construct {
             ty,
             variant,
@@ -2320,7 +2420,7 @@ fn translate_term(
             target: *target,
             args: args_to(*target, args),
         },
-        Terminator::Ret(vs) => {
+        Terminator::Ret(vs, writebacks) => {
             // Core returns are positional. Filter both sides by the declared
             // return types: an erased field must not leave a hole or shift a
             // later scalar into the wrong C/LIR return slot. If the lists have
@@ -2335,7 +2435,13 @@ fn translate_term(
             } else {
                 ctx.values(vs)
             };
-            LirTerm::Ret(values)
+            LirTerm::Ret(
+                values,
+                writebacks
+                    .iter()
+                    .filter_map(|(index, v)| ctx.value(*v).map(|v| (*index, v)))
+                    .collect(),
+            )
         }
         Terminator::Unreachable => LirTerm::Unreachable,
         Terminator::Suspend(target) => LirTerm::Jmp {
@@ -2404,7 +2510,18 @@ pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, Er
         functions.push(erase_fn(f, opts, &mut report));
     }
     let exports = crate::exports::ExportTable::build(&functions, opts);
-    (LirProgram { functions, exports }, report)
+    (
+        LirProgram {
+            functions,
+            exports,
+            // The layout the erasure already computed for every aggregate, kept
+            // on the program: a `LirTy::Struct` carries only a size and an
+            // alignment, and the VM needs the field types to take an aggregate
+            // image apart (Debug, equality, hashing).
+            layouts: opts.layout.clone(),
+        },
+        report,
+    )
 }
 
 fn erasure_diagnostic(function: &str, message: impl Into<String>) -> Diagnostic {
@@ -2588,6 +2705,22 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                     | LirInstr::Zeroize(value) => {
                         check_lir_value(defined, &f.name, r.id, *value, &site)?;
                     }
+                    LirInstr::Offset { base, index, .. } => {
+                        check_lir_values(defined, &f.name, r.id, [*base, *index], &site)?;
+                    }
+                    LirInstr::MakeSlice {
+                        base, begin, end, ..
+                    } => {
+                        check_lir_values(defined, &f.name, r.id, [*base, *begin, *end], &site)?;
+                    }
+                    LirInstr::SliceAt {
+                        base,
+                        begin,
+                        length,
+                        ..
+                    } => {
+                        check_lir_values(defined, &f.name, r.id, [*base, *begin, *length], &site)?;
+                    }
                     LirInstr::Bin { lhs, rhs, .. } => {
                         check_lir_values(defined, &f.name, r.id, [*lhs, *rhs], &site)?;
                     }
@@ -2649,7 +2782,7 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 LirTerm::Jmp { target, args } => {
                     check_edge(*target, args, "jump")?;
                 }
-                LirTerm::Ret(values) => {
+                LirTerm::Ret(values, _) => {
                     check_lir_values(defined, &f.name, r.id, values.iter().copied(), "return")?;
                     // Generated poll functions retain the original region bodies
                     // but expose an encoded-state return ABI, so their original
@@ -2744,7 +2877,7 @@ mod tests {
                 ),
                 instr(Some(3), Op::CapCheck { cap: "sql".into() }, vec![], vec![]),
             ],
-            Terminator::Ret(vec![2]),
+            Terminator::Ret(vec![2], Vec::new()),
         );
         CoreFn {
             hash: Hash::zero(),
@@ -2777,7 +2910,7 @@ mod tests {
             result_ty: Some(crate::test_type("f64")),
             signature: None,
         }];
-        f.regions[0].term = Terminator::Ret(vec![2]);
+        f.regions[0].term = Terminator::Ret(vec![2], Vec::new());
         let mut report = EraseReport::default();
         let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
         assert_eq!(report.runtime_primitives, 0);
@@ -2811,7 +2944,7 @@ mod tests {
             }
             other => panic!("expected the add, got {other:?}"),
         }
-        assert_eq!(lir.regions[0].term, LirTerm::Ret(vec![2]));
+        assert_eq!(lir.regions[0].term, LirTerm::Ret(vec![2], Vec::new()));
     }
 
     #[test]
@@ -2832,7 +2965,7 @@ mod tests {
                     vec![],
                     vec![LitVal::Int(42)],
                 )],
-                Terminator::Ret(vec![1]),
+                Terminator::Ret(vec![1], Vec::new()),
             )],
             kind: FnKind::Sync,
             eff: vec![],
@@ -2853,7 +2986,7 @@ mod tests {
         // Values shift: the parameters are now 0=cap, 1=a, 2=b, 3=sum.
         f.regions[0].instrs[1].operands = vec![1, 2];
         f.regions[0].instrs[1].result = Some(3);
-        f.regions[0].term = Terminator::Ret(vec![3]);
+        f.regions[0].term = Terminator::Ret(vec![3], Vec::new());
         let mut report = EraseReport::default();
         let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
         assert_eq!(report.dropped_token_params, 1);
@@ -2925,7 +3058,7 @@ mod tests {
                     instr(None, Op::FoldNext { state_slots: 2 }, vec![], vec![]),
                     instr(None, Op::ParJoin { lanes: 3 }, vec![], vec![]),
                 ],
-                Terminator::Ret(vec![]),
+                Terminator::Ret(vec![], Vec::new()),
             )],
             kind: FnKind::Sync,
             eff: vec![],
@@ -2957,7 +3090,7 @@ mod tests {
             regions: vec![region(
                 0,
                 vec![instr(Some(2), Op::ChanSend, vec![0, 1], vec![])],
-                Terminator::Ret(vec![]),
+                Terminator::Ret(vec![], Vec::new()),
             )],
             kind: FnKind::Sync,
             eff: vec![],
@@ -3002,7 +3135,7 @@ mod tests {
                     label: "resume".into(),
                     params: vec![(5, crate::test_type("u32"))],
                     instrs: vec![],
-                    term: Terminator::Ret(vec![5]),
+                    term: Terminator::Ret(vec![5], Vec::new()),
                 },
             ],
             kind: FnKind::Async,
@@ -3046,7 +3179,7 @@ mod tests {
                     vec![],
                     vec![],
                 )],
-                Terminator::Ret(vec![]),
+                Terminator::Ret(vec![], Vec::new()),
             )],
             kind: FnKind::Sync,
             eff: vec![],
@@ -3089,7 +3222,7 @@ mod tests {
                     instr(Some(5), Op::FCeil(FloatTy::F64), vec![3], vec![]),
                     instr(Some(6), Op::FTrunc(FloatTy::F64), vec![3], vec![]),
                 ],
-                term: Terminator::Ret(vec![6]),
+                term: Terminator::Ret(vec![6], Vec::new()),
             }],
             kind: FnKind::Sync,
             eff: vec![],
@@ -3115,6 +3248,7 @@ mod tests {
         validate_program(&LirProgram {
             functions: vec![lir.clone()],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect("all fma and unary rounding operands are defined");
 
@@ -3129,6 +3263,7 @@ mod tests {
         let error = validate_program(&LirProgram {
             functions: vec![invalid],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect_err("an undefined fma addend must be rejected");
         assert!(
@@ -3144,14 +3279,16 @@ mod tests {
         validate_program(&LirProgram {
             functions: vec![valid.clone()],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect("a well-formed erased function");
 
         let mut invalid = valid;
-        invalid.regions[0].term = LirTerm::Ret(Vec::new());
+        invalid.regions[0].term = LirTerm::Ret(Vec::new(), Vec::new());
         let error = validate_program(&LirProgram {
             functions: vec![invalid],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect_err("a missing value must not become ret void");
         assert_eq!(error.code, ErrorCode::Erasure);
@@ -3176,6 +3313,7 @@ mod tests {
         let error = validate_program(&LirProgram {
             functions: vec![valid.clone()],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect_err("an undefined arithmetic operand");
         assert!(
@@ -3191,6 +3329,7 @@ mod tests {
         let error = validate_program(&LirProgram {
             functions: vec![missing_edge],
             exports: Default::default(),
+            layouts: Default::default(),
         })
         .expect_err("an edge to a missing region");
         assert!(error.message.contains("missing region R99"), "{error:?}");

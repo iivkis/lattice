@@ -326,9 +326,36 @@ fn code_lines(text: &str) -> Vec<(usize, &str)> {
 /// The auditor necessarily contains the patterns it searches for, so its own
 /// pattern tables are exempt. The exemption is named in the check detail rather
 /// than hidden, and it covers exactly one file.
+/// Does `code` contain `needle` where it starts a word rather than the tail of
+/// an identifier (`is_unsafe {` is not an `unsafe` block)?
+fn mentions_keyword(code: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = code[from..].find(needle) {
+        let start = from + at;
+        let preceded_by_ident = code[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if !preceded_by_ident {
+            return true;
+        }
+        from = start + needle.len();
+    }
+    false
+}
+
 fn is_auditor(path: &Path) -> bool {
     let text = path.to_string_lossy().replace('\\', "/");
     text.ends_with("lattice-tool/src/audit.rs")
+}
+
+/// Files that *name* codes without raising them: the auditor's own tables and
+/// the published catalog (`lattice-tool/src/explain.rs`, which has one row per
+/// code by construction). Counting them as raise sites would make the
+/// reachability check trivially green, which is the same as deleting it.
+fn names_codes_only(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('\\', "/");
+    is_auditor(path) || text.ends_with("lattice-tool/src/explain.rs")
 }
 
 /// The §15 taxonomy as `(variant, code)` pairs, parsed from the taxonomy itself
@@ -371,7 +398,7 @@ fn raised_codes(root: &Path, crates: &[String], names: &[(String, String)]) -> V
         rs_files(&root.join("crates").join(krate).join("src"), &mut files);
         for f in files {
             // The taxonomy and the auditor's own declared list are not raise sites.
-            if f.ends_with("lattice-ast/src/diag.rs") || is_auditor(&f) {
+            if f.ends_with("lattice-ast/src/diag.rs") || names_codes_only(&f) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&f) else {
@@ -457,7 +484,9 @@ pub fn audit_repo(root: &Path) -> AuditReport {
             }
             for (line_no, line) in code_lines(&text) {
                 let code = line.trim_start();
-                if needles.iter().any(|n| code.contains(n)) {
+                // The needle has to be the *keyword*: `is_unsafe {` and
+                // `NotUnsafe{}` contain the text without containing the item.
+                if needles.iter().any(|n| mentions_keyword(code, n)) {
                     report
                         .unsafe_sites
                         .push(format!("{}:{line_no}", f.display()));

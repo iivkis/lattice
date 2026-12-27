@@ -11,7 +11,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn run(cmd: &str, name: &str, src: &str) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("lat-neglit-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-neglit-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -26,7 +26,7 @@ fn run(cmd: &str, name: &str, src: &str) -> (i32, String) {
 }
 
 fn value(name: &str, src: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("lat-neglit-run-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-neglit-run-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();

@@ -25,7 +25,8 @@ fn lat_with_path(args: &[&str], path: &str) -> Output {
 }
 
 fn file(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-backend-test-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-backend-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, src).unwrap();
@@ -193,7 +194,8 @@ fn backend_outside_a_test_source_is_a_usage_error() {
 #[test]
 fn no_c_compiler_is_not_a_failure() {
     let p = file("no-clang.lat", AGREEING);
-    let dir = std::env::temp_dir().join(format!("lat-backend-empty-path-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base()
+        .join(format!("lat-backend-empty-path-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = lat_with_path(&["test", p.to_str().unwrap()], dir.to_str().unwrap());
     let text = stdout(&out);
@@ -210,7 +212,8 @@ fn no_c_compiler_is_not_a_failure() {
 #[test]
 fn native_without_a_compiler_is_a_rejection() {
     let p = file("no-clang-native.lat", AGREEING);
-    let dir = std::env::temp_dir().join(format!("lat-backend-empty-path2-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base()
+        .join(format!("lat-backend-empty-path2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let out = lat_with_path(
         &["test", p.to_str().unwrap(), "--backend", "native"],

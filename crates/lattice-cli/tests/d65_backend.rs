@@ -29,7 +29,7 @@ fn stdout(o: &Output) -> String {
 }
 
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-d65-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-d65-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -87,7 +87,21 @@ pub fn main() -> i64 {
         ir.contains("getelementptr inbounds i8, ptr @lat_str_0, i64 64"),
         "{ir}"
     );
-    assert!(ir.contains("call i64 @lat_alloc_len(ptr %v0)"), "{ir}");
+    // `str` is a length-carrying view (D-01.5): the literal's byte count rides
+    // with the pointer, so `len` reads the pair instead of the object header.
+    assert!(
+        ir.contains("%litpair0 = insertvalue { ptr, i64 } undef, ptr %litdata0, 0"),
+        "{ir}"
+    );
+    assert!(
+        ir.contains("%v0 = insertvalue { ptr, i64 } %litpair0, i64 3, 1"),
+        "the literal's own length is part of the value: {ir}"
+    );
+    assert!(
+        ir.contains("%v1 = extractvalue { ptr, i64 } %v0, 1"),
+        "the length comes from the view, not from a header lookup: {ir}"
+    );
+    assert!(!ir.contains("call i64 @lat_alloc_len"), "{ir}");
     // The old failure mode was a pointer-shaped constant with no object.
     assert!(!ir.contains("add ptr"), "{ir}");
 }
@@ -130,8 +144,13 @@ pub fn main() -> i64 {
   n as i64
 }
 "#;
+    // An owned literal is a view over the module's static bytes, so `free` has
+    // nothing to release (D-01.5).  The IR states that instead of handing a
+    // `{ ptr, i64 }` view to the allocator's `free`.
     let ir = llvm_ir("owned_literal", src).expect("an owned literal must build");
-    assert!(ir.contains("call void @lat_free(ptr"), "{ir}");
+    assert!(ir.contains("; free of a view: nothing to release"), "{ir}");
+    assert!(!ir.contains("call void @lat_free"), "{ir}");
+    // The view still knows its own length after the no-op `free`.
     assert_eq!(run("owned_literal", src), "3");
 }
 

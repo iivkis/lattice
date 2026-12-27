@@ -26,6 +26,19 @@ pub enum LirTy {
         to: Box<LirTy>,
         mutable: bool,
     },
+    /// A borrowed slice: the address of the first element **and** how many
+    /// elements are live. The length is part of the value, so `.len()` is a
+    /// field read rather than a proof obligation, an address computation, or a
+    /// guess about the allocation behind it (DEVIATIONS D-01.4).
+    Slice {
+        elem: Box<LirTy>,
+        mutable: bool,
+        /// The bytes are text (`&str`) rather than raw bytes (`&[u8]`). One bit,
+        /// because the two have the same layout and *different* types: a printer
+        /// or a serializer must read the type, never sniff the bytes
+        /// (DEVIATIONS D-01.5).
+        text: bool,
+    },
     /// `Arr[T, n]` — length is part of the type, as in Core.
     Arr {
         elem: Box<LirTy>,
@@ -58,9 +71,7 @@ impl LirTy {
     pub fn bool() -> LirTy {
         LirTy::Bool
     }
-    pub fn is_erased(&self) -> bool {
-        matches!(self, LirTy::Erased)
-    }
+
     /// The size in bytes when the type is stored (`None` for erased types).
     pub fn size(&self) -> Option<u32> {
         Some(match self {
@@ -69,6 +80,8 @@ impl LirTy {
             LirTy::Int { bits, .. } => (*bits as u32) / 8,
             LirTy::Float { bits } => (*bits as u32) / 8,
             LirTy::Ptr { .. } => 8,
+            // A slice value is a pointer and a `u64` length.
+            LirTy::Slice { .. } => 16,
             LirTy::Arr { elem, len } => elem.size()? * *len,
             LirTy::Struct { size, .. } => *size,
             LirTy::Fn { .. } => 8,
@@ -82,6 +95,7 @@ impl LirTy {
             LirTy::Int { bits, .. } => std::cmp::max(1, (*bits as u32) / 8),
             LirTy::Float { bits } => (*bits as u32) / 8,
             LirTy::Ptr { .. } | LirTy::Fn { .. } => 8,
+            LirTy::Slice { .. } => 8,
             LirTy::Arr { elem, .. } => elem.align()?,
             LirTy::Struct { align, .. } => *align,
             LirTy::Erased => return None,
@@ -118,6 +132,8 @@ impl LirTy {
             LirTy::Float { bits: 32 } => "float".into(),
             LirTy::Float { .. } => "double".into(),
             LirTy::Ptr { to, .. } => format!("{}*", to.c_name()),
+            // A slice crosses the C boundary as its two words.
+            LirTy::Slice { .. } => "lat_slice".into(),
             LirTy::Arr { elem, .. } => format!("{}*", elem.c_name()),
             LirTy::Struct { name, .. } => name.clone(),
             LirTy::Fn { .. } => "void*".into(),
@@ -206,6 +222,38 @@ pub enum LirInstr {
         count: u32,
     },
     Free(LirValue),
+    /// `base + index * sizeof(elem)`: the pointer a slice view starts at.
+    ///
+    /// A view with a non-zero start is *not* the base's identity: dropping the
+    /// start made every read through `&xs[1..3]` land on `xs[0]`, in both
+    /// executors and therefore invisibly to a differential test (DEVIATIONS
+    /// D-82). Keeping the offset as its own instruction is what makes the two
+    /// backends agree on the address of the first element.
+    Offset {
+        base: LirValue,
+        index: LirValue,
+        ty: LirTy,
+    },
+    /// A slice over `[begin, end)` of `base`, in elements of `elem`: the address
+    /// is `base + begin * size(elem)` and the live count is `end - begin`. This
+    /// is where a view becomes a value that carries its own length.
+    MakeSlice {
+        base: LirValue,
+        begin: LirValue,
+        end: LirValue,
+        elem: LirTy,
+        text: bool,
+    },
+    /// A slice with a length that is already a value: `base + begin *
+    /// size(elem)`, `length` elements. A buffer's inline bytes and a `DynVec`'s
+    /// elements are addressed this way (their length is a header field).
+    SliceAt {
+        base: LirValue,
+        begin: LirValue,
+        length: LirValue,
+        elem: LirTy,
+        text: bool,
+    },
     /// `*p[i]` with an explicit element type.
     Load {
         ptr: LirValue,
@@ -318,7 +366,12 @@ impl LirInstr {
             LirInstr::Bin { .. } | LirInstr::Tern { .. } | LirInstr::Un { .. } => "arith",
             LirInstr::Cast { .. } => "cast",
             LirInstr::Alloca { .. } | LirInstr::Alloc { .. } | LirInstr::Free(_) => "alloc",
-            LirInstr::Load { .. } | LirInstr::Store { .. } | LirInstr::Update { .. } => "mem",
+            LirInstr::Load { .. }
+            | LirInstr::Store { .. }
+            | LirInstr::Update { .. }
+            | LirInstr::Offset { .. }
+            | LirInstr::MakeSlice { .. }
+            | LirInstr::SliceAt { .. } => "mem",
             LirInstr::Len(_) => "len",
             LirInstr::Construct { .. } | LirInstr::Field { .. } | LirInstr::FieldStore { .. } => {
                 "aggregate"
@@ -347,7 +400,9 @@ pub enum LirTerm {
         target: RegionId,
         args: Vec<LirValue>,
     },
-    Ret(Vec<LirValue>),
+    /// Return, with the final values of `&mut` parameters the caller holds no
+    /// address for (see `lattice_ast::core::Terminator::Ret`).
+    Ret(Vec<LirValue>, Vec<(u32, LirValue)>),
     /// Return a suspended future's state id (§11.1 async lowering).
     PollPending(u32),
     Unreachable,
@@ -431,6 +486,12 @@ impl LirFn {
 pub struct LirProgram {
     pub functions: Vec<LirFn>,
     pub exports: crate::exports::ExportTable,
+    /// Aggregate layouts, keyed by the name a `LirTy::Struct` carries.
+    /// A `LirTy::Struct` names its size and alignment but not its fields, so
+    /// without this table a value known only by its address cannot be taken
+    /// apart — which is exactly what an aggregate materialised in the arena
+    /// (D-79 step 4) needs for `Debug`, equality and hashing.
+    pub layouts: crate::layout::LayoutEnv,
 }
 
 impl LirProgram {

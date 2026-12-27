@@ -58,6 +58,14 @@ pub fn sum_to(n: u32) -> u64
 /// The measure is `a + b`: each step replaces the larger of the two by its
 /// difference, so the sum strictly decreases while both stay below the
 /// invariant's floor of 1.
+#[example(r#"use std::numeric::gcd;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 16)
+{
+  if gcd(12u64, 18u64) == 6u64 { 0 } else { 1 }
+}
+"#)]
 pub fn gcd(x: u64, y: u64) -> u64
   requires x >= 1
   requires y >= 1

@@ -6,7 +6,8 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn run(command: &str, name: &str, src: &str) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("lat-ownership-types-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-ownership-types-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -193,6 +194,22 @@ impl S { fn value(&self) -> u64 { self.x } }
 pub fn main() -> bool { let s = S { x: 3 }; s.value() }
 "#,
         "E2001/TYPE_MISMATCH",
+    );
+}
+
+/// A borrow of a `Copy` scalar is read as the scalar at a use site: §3.1 has no
+/// `*` operator, and `&u64` is represented by the value itself, so the read
+/// emits no instruction and both executors see the same number (DEVIATIONS
+/// D-79). The direction is one-way — the `borrow` case below still rejects a
+/// value where a borrow is declared, because that borrow was never taken.
+#[test]
+fn a_borrow_of_a_scalar_is_read_as_its_value() {
+    clean(
+        "read_through",
+        r#"
+fn plus_one(x: &u64) -> u64 { x + 1u64 }
+pub fn main() -> u64 { let n = 41u64; let y = plus_one(&n); y * 2u64 }
+"#,
     );
 }
 

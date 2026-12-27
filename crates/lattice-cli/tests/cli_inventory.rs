@@ -20,7 +20,7 @@ fn lat(args: &[&str]) -> Output {
 }
 
 fn file(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-inventory-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-inventory-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(name);
     std::fs::write(&p, src).unwrap();
@@ -82,8 +82,10 @@ const COMMANDS: &[(&str, Cmd)] = &[
 
 /// The 34 measured command+flag pairs (not the full current CLI whitelist).
 /// `--target lbc` is a missing *value* of a present flag, not a 35th flag;
-/// `doc -o` is present but optional. The three `Absent` entries are rejected as
-/// usage errors rather than retained as inert options; `--surface` is the default mode.
+/// `doc -o` is present but optional. The four `Absent` entries are rejected as
+/// usage errors rather than retained as inert options; `build --fp-mode` is
+/// retired because the setting moved into the manifest (D-84); `--surface` is
+/// the default mode.
 const FLAGS: &[(&str, &str, Flag)] = &[
     ("init", "--lib", Flag::Present),
     ("init", "--bin", Flag::Present),
@@ -100,7 +102,7 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("build", "--triple", Flag::Present),
     ("build", "--freestanding", Flag::Present),
     ("build", "--emit-header", Flag::Present),
-    ("build", "--fp-mode", Flag::Present),
+    ("build", "--fp-mode", Flag::Absent),
     ("build", "--sign-key", Flag::Absent),
     ("build", "-o", Flag::Present),
     ("test", "--suite", Flag::Present),
@@ -146,7 +148,7 @@ fn the_categories_are_a_partition() {
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (31, 0, 3), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (30, 0, 4), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -207,7 +209,8 @@ fn flags_outside_the_command_whitelist_are_usage_errors() {
 fn unimplemented_flags_are_usage_errors() {
     let p = file("rejected-flags.lat", PROGRAM);
     let p = p.to_str().unwrap();
-    let dir = std::env::temp_dir().join(format!("lat-inventory-flags-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-inventory-flags-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let output = dir.join("flags.ll");
     for args in [
@@ -253,7 +256,8 @@ fn unimplemented_flags_are_usage_errors() {
 
 #[test]
 fn implemented_flags_have_observable_effects() {
-    let dir = std::env::temp_dir().join(format!("lat-inventory-effects-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-inventory-effects-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("program.lat");
     std::fs::write(&p, PROGRAM).unwrap();
@@ -307,7 +311,8 @@ fn implemented_flags_have_observable_effects() {
 fn present_flags_reach_their_command() {
     let p = file("present.lat", PROGRAM);
     let p = p.to_str().unwrap();
-    let dir = std::env::temp_dir().join(format!("lat-inventory-doc-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-inventory-doc-{}", std::process::id()));
     let doc = lat(&["doc", p, "-o", dir.to_str().unwrap()]);
     assert_eq!(doc.status.code(), Some(0), "doc -o: {doc:?}");
 
@@ -345,7 +350,7 @@ fn present_flags_reach_their_command() {
         assert_eq!(o.status.code(), Some(0), "{line:?}: {o:?}");
     }
 
-    let out = std::env::temp_dir().join("lat-inventory-present.ll");
+    let out = lattice_tool::scratch::base().join("lat-inventory-present.ll");
     let out = out.to_str().unwrap();
     let build = lat(&[
         "build",
@@ -354,12 +359,35 @@ fn present_flags_reach_their_command() {
         "llvm-ir",
         "--triple",
         "x86_64-unknown-linux-gnu",
-        "--fp-mode",
-        "strict",
         "-o",
         out,
     ]);
     assert_eq!(build.status.code(), Some(0), "build: {build:?}");
+}
+
+/// D-84: the FP contract moved into the manifest, so `build --fp-mode` is a
+/// retired flag. It must refuse with its §15 code and name the key that
+/// replaced it — a removed flag that only says "unknown flag" leaves a working
+/// build script with no way forward.
+#[test]
+fn a_retired_flag_refuses_and_names_its_replacement() {
+    let p = file("retired.lat", PROGRAM);
+    let out = lattice_tool::scratch::base().join("lat-inventory-retired.ll");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "--fp-mode",
+        "fast",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(2), "build --fp-mode: {o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("E1002/RETIRED_FLAG"), "{err}");
+    assert!(err.contains("[quality]"), "{err}");
+    assert!(!out.exists(), "--fp-mode must not build anything");
 }
 
 /// `test --suite` selects explicit semantic assignments, never test positions.

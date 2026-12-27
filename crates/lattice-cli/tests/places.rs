@@ -14,13 +14,16 @@
 //! not a textual copy of `p = p op e`: the index is evaluated by the place walk
 //! and the same operand is handed to the arithmetic and to the store.
 //!
-//! A store through a *borrow* is refused (`E2007/THROUGH_BORROW`) rather than
-//! miscompiled: the VM holds an aggregate by value, so the write would land in
-//! the callee's copy while the native backend writes through the pointer. That
-//! boundary is asserted here so it cannot drift silently — closing it is the
-//! remainder of D-79.
+//! A store through a *borrow* is legal exactly when both executors have the
+//! owner's storage to write into: `&mut Arr`, `&mut String`, `&mut Vec`,
+//! `&mut StringBuf`/`ByteBuf`, `&mut Bytes` and `&mut [T]` erase to a handle
+//! (`LirTy::Ptr`), so the VM and the native backend write through the same
+//! thing and the update reaches the owner. A `&mut` of a *value* aggregate (a
+//! struct or an enum, carried as `Value::Agg` in the VM) still has no address on
+//! the VM side, so it stays `E2007/THROUGH_BORROW` — the remainder of D-79,
+//! pinned here so it cannot drift silently.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
@@ -37,8 +40,12 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).to_string()
 }
 
+/// Scratch under `target/tmp` rather than `/tmp`: these tests build native
+/// binaries (tens of megabytes per run), and a `cargo test` loop that leaves them
+/// in `/tmp` filled a 21 GB sandbox with 126 directories and 7 GB of artifacts.
+/// `CARGO_TARGET_TMPDIR` is per test binary and disappears with `cargo clean`.
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-places-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lat-places");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -81,6 +88,240 @@ fn run_native(name: &str, src: &str) -> (String, i64) {
         String::from_utf8_lossy(&out.stdout).to_string(),
         out.status.code().unwrap_or(-1) as i64,
     )
+}
+
+/// A view is the pointer it views, so it can be handed to a callee — and the
+/// callee's `requires` on the view's length is provable, because a cut with
+/// constant bounds has a length both executors agree on (D-82).
+#[test]
+fn a_slice_view_can_be_passed_where_a_slice_is_required() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn total(xs: &[Cell]) -> u64
+  requires xs.len() >= 2u64
+  eff() cost(time <= 32, work <= 32, mem <= 32)
+{
+  xs[0].n + xs[1].n
+}
+
+/// The empty view is the boundary of the same rule: `lo == hi` is a length of
+/// zero, which is a fact and not a trap.
+pub fn empty(xs: &[Cell]) -> u64
+  requires xs.len() >= 0u64
+  eff() cost(time <= 8, work <= 8, mem <= 8)
+{
+  0u64
+}
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let xs: Arr[Cell, 2] = [Cell { n: 4u64 }, Cell { n: 5u64 }];
+  let t = total(&xs[0u64..2u64]);
+  let e = empty(&xs[1u64..1u64]);
+  println!("{} {}", t, e);
+  0
+}
+"#;
+    vm_and_native("slice_view_call", src, "9 0\n");
+}
+
+/// A view bound to a name knows its own length, so indexing into it is proved
+/// the same way indexing into the array it views is (D-82).
+#[test]
+fn a_bound_slice_view_knows_its_length() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let xs: Arr[Cell, 2] = [Cell { n: 4u64 }, Cell { n: 5u64 }];
+  let sub = &xs[0u64..1u64];
+  let t = sub[0u64].n;
+  println!("{}", t);
+  0
+}
+"#;
+    vm_and_native("slice_view_binding", src, "4\n");
+}
+
+/// A view whose upper bound is a parameter has that bound as its length, so the
+/// callee's `requires` is provable exactly when the caller's own contract says
+/// the range fits — and refused when it does not (D-82).
+#[test]
+fn a_slice_view_with_a_variable_bound_needs_its_range_required() {
+    let guarded = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn total(xs: &[Cell]) -> u64
+  requires xs.len() >= 2u64
+  eff() cost(time <= 32, work <= 32, mem <= 32)
+{
+  xs[0].n + xs[1].n
+}
+
+pub fn take(xs: &[Cell], n: u64) -> u64
+  requires n >= 2u64 && n <= xs.len()
+  eff() cost(time <= 32, work <= 32, mem <= 32)
+{
+  total(&xs[0u64..n])
+}
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let xs: Arr[Cell, 2] = [Cell { n: 4u64 }, Cell { n: 5u64 }];
+  let t = take(&xs[0u64..2u64], 2u64);
+  println!("{}", t);
+  0
+}
+"#;
+    vm_and_native("slice_view_bound", guarded, "9\n");
+    // The same program without the range in the contract must be refused: a
+    // length that was never required is not a length that is known.
+    let unguarded = guarded.replace(
+        "  requires n >= 2u64 && n <= xs.len()\n",
+        "  requires n >= 2u64\n",
+    );
+    let (code, text) = check("slice_view_bound_bad", &unguarded);
+    assert_ne!(code, 0, "an unrequired range must be refused: {text}");
+    assert!(
+        text.contains("E2002") && text.contains("slice bounds within the array"),
+        "{text}"
+    );
+}
+
+/// A view's runtime length is the range it was built from, not the allocation
+/// behind it: `&xs[0..2].len()` is 2 even though the array holds four bytes.
+/// Before this, `len` read the whole block and answered 4 — the ghost said 2, so
+/// the two disagreed without either executor noticing (D-01.4, D-82).
+#[test]
+fn a_view_length_is_the_range_it_was_built_from() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  let v = &xs[0u64..2u64];
+  println!("{} {}", v.len(), xs.len());
+  0
+}
+"#;
+    vm_and_native("slice_view_len", src, "2 4\n");
+}
+
+/// A view whose range is not in the function that reads its length has no
+/// length to read: the ABI carries a pointer, not a pointer and a length. That
+/// is refused rather than answered with the allocation's size.
+/// A view is a value with an address *and* a live count, so a callee can ask
+/// it how long it is. A bare address could not answer: it would read the
+/// allocation behind the view, which is longer than the view (D-01.4).
+#[test]
+fn a_view_carries_its_length_across_a_call() {
+    let src = r#"fn take(xs: &[u8]) -> u64 { xs.len() }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 64)
+{
+  let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  println!("{} {}", take(&xs[0u64..2u64]), take(&xs[1u64..4u64]));
+  0
+}
+"#;
+    vm_and_native("slice_view_len_call", src, "2 3\n");
+}
+
+/// A view of a view is the same rule applied twice: the inner view is the base,
+/// so the outer one starts where *it* starts and counts its own elements. A
+/// representation that kept a length beside the address could not say this.
+#[test]
+fn a_view_of_a_view_keeps_its_own_count() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 64)
+{
+  let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  let v = &xs[1u64..4u64];
+  let w = &v[1u64..3u64];
+  println!("{} {} {}", v.len(), w.len(), w[0u64]);
+  0
+}
+"#;
+    vm_and_native("slice_view_of_view", src, "3 2 3\n");
+}
+
+/// A view's length is `hi - lo` **because** the range has to be valid, so an
+/// inverted range must not reach either executor — that refusal is what makes
+/// the equality sound instead of merely convenient (D-82).
+#[test]
+fn an_inverted_slice_range_is_rejected() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let xs: Arr[Cell, 2] = [Cell { n: 4u64 }, Cell { n: 5u64 }];
+  let v = &xs[2u64..1u64];
+  0
+}
+"#;
+    let (code, text) = check("inverted_slice", src);
+    assert_ne!(code, 0, "an inverted range must be refused: {text}");
+    assert!(
+        text.contains("E2002") && text.contains("slice start <= slice end"),
+        "{text}"
+    );
+}
+
+/// A view starts where its range starts. Dropping the start made every read
+/// through `&xs[1..3]` land on `xs[0]` — in both executors at once, which is why
+/// only a fixture with a non-zero start can see it (D-82).
+#[test]
+fn a_slice_view_starts_where_its_range_starts() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  let v = &xs[1u64..3u64];
+  println!("{} {}", v[0u64], v[1u64]);
+  0
+}
+"#;
+    vm_and_native("slice_start", src, "2 3\n");
+}
+
+/// The address step is the element size, not one byte: a `u16` view must land on
+/// the second half of the array, and the last element must still be readable.
+#[test]
+fn a_slice_view_scales_by_the_element_size() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let xs: Arr[u16, 4] = [10u16, 20u16, 30u16, 40u16];
+  let v = &xs[2u64..4u64];
+  println!("{} {}", v[0u64], v[1u64]);
+  0
+}
+"#;
+    vm_and_native("slice_stride", src, "30 40\n");
+}
+
+/// A shifted view is a real place: a store through it lands on the element the
+/// range names, and the neighbours are untouched.
+#[test]
+fn a_store_through_a_shifted_view_lands_on_its_first_element() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let mut xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  let v = &mut xs[1u64..3u64];
+  v[0u64] = 9u8;
+  println!("{} {} {} {}", xs[0u64], xs[1u64], xs[2u64], xs[3u64]);
+  0
+}
+"#;
+    vm_and_native("slice_store", src, "1 9 3 4\n");
 }
 
 /// Both executors must print the same bytes, and the refusal rule for the same
@@ -275,15 +516,15 @@ pub fn main(cap: &Cap[stdio]) -> i64
     assert!(out.contains("h.text"), "{out}");
 }
 
-/// A store whose root is a borrow is refused instead of being handed to one
-/// executor that writes through the pointer and another that does not.
-/// Closing this is the remainder of D-79, so the refusal is pinned with the
-/// reason it gives.
+/// A `&mut` of a *value* aggregate reaches the owner too: the VM carries the
+/// struct in the callee's frame, so the exit terminator names the final value
+/// and the caller writes it back into its operand. Native writes through the
+/// pointer, so `--backend both` is what makes the claim testable.
 #[test]
-fn a_store_through_a_borrow_is_refused() {
-    let receiver = r#"pub struct Counter { total: u64 }
+fn a_store_through_a_value_aggregate_borrow_reaches_the_owner() {
+    let src = r#"pub struct Sink { total: u64 }
 
-impl Counter {
+impl Sink {
   fn bump(&mut self) -> u64
     eff() cost(time <= 16, work <= 16, mem <= 16)
   {
@@ -292,32 +533,255 @@ impl Counter {
   }
 }
 
-pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
-{
-  let mut c = Counter { total: 0u64 };
-  let n = c.bump();
-  println!("{}", n);
-  0
-}
-"#;
-    let (code, out) = check("borrow_receiver_store", receiver);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("E2007/THROUGH_BORROW"), "{out}");
-
-    let parameter = r#"pub fn store(a: &mut Arr[u8, 4], i: u64) -> u64
-  requires i < 4
+pub fn add(s: &mut Sink, by: u64) -> u64
   eff() cost(time <= 16, work <= 16, mem <= 16)
 {
-  a[i] = 1u8;
-  a[i] as u64
+  s.total += by;
+  s.total
+}
+
+#[test]
+fn writes_are_visible(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut s = Sink { total: 0u64 };
+  s.bump();
+  s.bump();
+  add(&mut s, 5u64);
+  println!("{}", s.total);
+  s.total == 7u64
+}
+"#;
+    let p = scratch("aggregate_borrow", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// A shared borrow has no permission to write at all: the diagnostic says to
+/// take the parameter as `&mut`, not to restructure the program.
+#[test]
+fn a_store_through_a_shared_borrow_is_refused() {
+    // take the parameter as `&mut`, not to restructure the program.
+    let shared = r#"pub struct Sink { total: u64 }
+pub fn read(s: &Sink) -> u64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  s.total = 1u64;
+  s.total
+}
+pub fn main() -> i64 { 0 }
+"#;
+    let (code, out) = check("shared_borrow_store", shared);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("E2007/THROUGH_BORROW"), "{out}");
+    assert!(out.contains("is a shared borrow"), "{out}");
+}
+
+/// A `&mut` of a *projection* (`&mut h.inner`) is refused rather than
+/// silently diverging: the field is a copy in the callee's frame, while native
+/// writes through a pointer into the caller's struct. Measured before the
+/// refusal existed: VM printed `0`, native printed `1`. The diagnostic names
+/// the type and the two ways out, so the refusal is pinned here.
+#[test]
+fn a_store_through_a_field_borrow_is_refused() {
+    let src = r#"pub struct Inner { n: u64 }
+pub struct Holder { inner: Inner, tag: u64 }
+
+pub fn bump(i: &mut Inner) -> u64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  i.n += 1u64;
+  i.n
+}
+
+#[test]
+fn a_projection_borrow(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut h = Holder { inner: Inner { n: 0u64 }, tag: 7u64 };
+  bump(&mut h.inner);
+  h.inner.n == 1u64
+}
+"#;
+    let p = scratch("projection_borrow", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("E2007/THROUGH_BORROW"), "{text}");
+    assert!(text.contains("no address for `Inner`"), "{text}");
+    assert!(text.contains("h.inner"), "{text}");
+    // The refusal names the fix: a layout is what an aggregate needs to have an
+    // address, and `repr("C")` is how it asks for one.
+    assert!(text.contains("#[repr(\"C\")]"), "{text}");
+}
+
+/// A scalar element of an array has no address to borrow, and the refusal says
+/// so: LIR has no instruction that forms a pointer to a sub-object, so the write
+/// would stay in the callee's copy while native writes into the array. Pinned so
+/// the boundary stays visible (DEVIATIONS D-79).
+#[test]
+fn a_scalar_element_borrow_is_refused() {
+    let src = r#"pub fn poke(b: &mut u8) -> u8
+  eff() cost(time <= 8, work <= 8, mem <= 8)
+{
+  b
+}
+
+#[test]
+fn an_element_borrow(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut xs = Arr::from_static("abcd");
+  poke(&mut xs[1]);
+  xs[1] == 98u8
+}
+"#;
+    let p = scratch("element_borrow", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("E2007/THROUGH_BORROW"), "{text}");
+    assert!(text.contains("no address for `u8`"), "{text}");
+    assert!(text.contains("A scalar element has no address"), "{text}");
+}
+
+/// An array literal makes an `Arr[T, n]` of aggregates constructible, and with
+/// aggregate images (D-79) a `&mut` of an element is an address in both
+/// executors: the element slot holds the image's address, so the callee writes
+/// into the element itself and the caller sees it.
+#[test]
+fn a_store_through_an_element_borrow_reaches_the_owner() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn bump(c: &mut Cell, by: u64) -> u64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  c.n += by;
+  c.n
+}
+
+#[test]
+fn elements_are_addressable(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut xs: Arr[Cell, 3] = [Cell { n: 1u64 }, Cell { n: 2u64 }, Cell { n: 3u64 }];
+  bump(&mut xs[1], 4u64);
+  xs[0].n += 10u64;
+  println!("{} {} {}", xs[0].n, xs[1].n, xs[2].n);
+  xs[0].n == 11u64 && xs[1].n == 6u64 && xs[2].n == 3u64
+}
+"#;
+    let p = scratch("element_borrow_reaches", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// D-82 is a decision, not a queue: a borrow of a sub-object has no consumer
+/// because the language has no dereference, so an "address of a sub-object"
+/// instruction would produce a value nobody can use. This test is the trigger
+/// for reopening the entry — the day `*b` parses, it fails and the entry must be
+/// revisited.
+#[test]
+fn a_subobject_borrow_has_no_way_to_be_used() {
+    let src = r#"pub fn poke(b: &mut u8) -> u8
+  eff() cost(time <= 8, work <= 8, mem <= 8)
+{
+  *b = 5u8;
+  *b
 }
 
 pub fn main() -> i64 { 0 }
 "#;
-    let (code, out) = check("borrow_param_store", parameter);
+    let (code, out) = check("deref", src);
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("E2007/THROUGH_BORROW"), "{out}");
+    assert!(out.contains("E1002"), "{out}");
+    assert!(out.contains("found `*`"), "{out}");
+}
+
+/// A `&mut` of a field of a *layout-bearing* aggregate reaches the owner in
+/// both executors: the VM materialises a `#[repr("C")]` aggregate as an image in
+/// its arena, so `h.inner` is an address there just as it is in native code
+/// (DEVIATIONS D-79, step 4).
+#[test]
+fn a_store_through_a_field_borrow_reaches_the_owner() {
+    let src = r#"#[repr("C")]
+pub struct Inner { n: u64 }
+#[repr("C")]
+pub struct Holder { inner: Inner, tag: u64 }
+
+pub fn bump(i: &mut Inner) -> u64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  i.n += 1u64;
+  i.n
+}
+
+#[test]
+fn nested_writes_are_visible(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut h = Holder { inner: Inner { n: 0u64 }, tag: 7u64 };
+  bump(&mut h.inner);
+  bump(&mut h.inner);
+  println!("{} {}", h.inner.n, h.tag);
+  h.inner.n == 2u64 && h.tag == 7u64
+}
+"#;
+    let p = scratch("field_borrow", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// §3.4 through a *borrow of an addressable type*: `&mut Arr`, `&mut Vec` and
+/// `&mut ByteBuf` all erase to a handle, so the VM and the native backend write
+/// through the same storage and the update reaches the owner. The programs are
+/// run in both executors — `--backend both` is what makes the claim testable
+/// rather than asserted.
+#[test]
+fn a_store_through_a_borrow_of_an_addressable_type_reaches_the_owner() {
+    let src = r#"pub fn put(a: &mut Arr[u8, 4]) -> u8
+  eff() cost(time <= 8, work <= 8, mem <= 8)
+{
+  a[0] = 9u8;
+  a[3] += 1u8;
+  a[0]
+}
+
+#[test]
+fn a_store_reaches_the_owner(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut xs = Arr::from_static("abcd");
+  put(&mut xs);
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(7u64);
+  let mut b: own ByteBuf[8] = ByteBuf::new();
+  b.clear();
+  let n = v.len();
+  let empty = b.is_empty();
+  let ok = xs[0] == 9u8 && xs[3] == 101u8 && xs[1] == 98u8 && n == 1u64 && empty;
+  v.free();
+  b.free();
+  println!("{} {} {}", xs[0], xs[3], n);
+  ok
+}
+"#;
+    let p = scratch("borrow_owner", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
 }
 
 /// §3.4: `p op= e` evaluates the place's own subexpressions **once**. The index

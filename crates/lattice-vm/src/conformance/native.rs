@@ -141,7 +141,7 @@ impl Op {
                 params: Vec::new(),
                 instrs: self.instructions(),
                 results: vec![Some(result)],
-                term: LirTerm::Ret(vec![result]),
+                term: LirTerm::Ret(vec![result], Vec::new()),
             }],
             is_poll: false,
             state_slots: Vec::new(),
@@ -361,6 +361,7 @@ impl Native {
                 .map(|(i, op)| op.function(i))
                 .collect(),
             exports: Default::default(),
+            layouts: Default::default(),
         };
         let ir = emit_module(
             &program,

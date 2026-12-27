@@ -26,7 +26,7 @@
 
 use crate::ed25519::{self, PublicKey, SecretKey, Signature};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::hash::hex;
+use lattice_ast::hex::encode as hex;
 use lattice_ast::manifest::Manifest;
 use lattice_ast::Span;
 use lattice_lir::lir::LirProgram;

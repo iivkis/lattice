@@ -6,7 +6,7 @@
 //! overlapping impls and duplicate definitions are `E1004`.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{ImplDecl, Item, ItemKind, Path, UseDecl, Vis};
+use lattice_ast::surface::{Item, ItemKind, Path, UseDecl, Vis};
 use lattice_ast::Span;
 use lattice_core::{VisKind, VisibilityCert};
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,23 +121,8 @@ impl ModuleTree {
             .find(|i| i.module == module && i.name == name)
     }
 
-    pub fn find_qualified(&self, path: &[String]) -> Option<&ItemEntry> {
-        if path.is_empty() {
-            return None;
-        }
-        let (name, module) = path.split_last()?;
-        self.find(module, name)
-    }
-
     pub fn functions(&self) -> impl Iterator<Item = &ItemEntry> {
         self.items.iter().filter(|i| i.class == ItemClass::Fn)
-    }
-
-    pub fn module_children(&self, module: &[String]) -> Vec<&ModulePath> {
-        self.modules
-            .iter()
-            .filter(|m| m.len() == module.len() + 1 && m.starts_with(module))
-            .collect()
     }
 }
 
@@ -262,12 +247,14 @@ fn collect_into(
                 let entry = ImplEntry {
                     module: module.to_vec(),
                     trait_path: i.trait_ref.as_ref().map(|(p, _, _)| p.clone()),
-                    self_ty_name: Some(type_head_name(&i.self_ty)),
+                    self_ty_name: Some(crate::types::head_name(&i.self_ty)),
                     span: i.span,
                     is_inherent: i.trait_ref.is_none(),
                     trait_arg: i.trait_ref.as_ref().and_then(|(_, args, _)| {
                         args.first().and_then(|a| match a {
-                            lattice_ast::surface::TypeArg::Type(t) => Some(type_head_name(t)),
+                            lattice_ast::surface::TypeArg::Type(t) => {
+                                Some(crate::types::head_name(t))
+                            }
                             _ => None,
                         })
                     }),
@@ -420,23 +407,6 @@ fn use_entry(module: &[String], u: &UseDecl) -> UseEntry {
     }
 }
 
-fn type_head_name(t: &lattice_ast::surface::Type) -> String {
-    match &t.kind {
-        lattice_ast::surface::TypeKind::Path { path, .. } => path
-            .segments
-            .last()
-            .map(|i| i.name.clone())
-            .unwrap_or_default(),
-        lattice_ast::surface::TypeKind::Own(inner) => type_head_name(inner),
-        lattice_ast::surface::TypeKind::Borrow { inner, .. } => type_head_name(inner),
-        lattice_ast::surface::TypeKind::Slice(_) => "[T]".into(),
-        lattice_ast::surface::TypeKind::Tuple(_) => "(tuple)".into(),
-        lattice_ast::surface::TypeKind::Unit => "()".into(),
-        lattice_ast::surface::TypeKind::Never => "!".into(),
-        _ => "?".into(),
-    }
-}
-
 /// The visibility certificate for a use of `entry` from `use_site`.
 pub fn visibility_cert(entry: &ItemEntry, use_site: &[String]) -> VisibilityCert {
     VisibilityCert {
@@ -580,12 +550,6 @@ pub fn check_glob_imports(tree: &ModuleTree, out: &mut Vec<Diagnostic>) {
             );
         }
     }
-}
-
-/// `impl` blocks of `impl Trait for Type` with the head name used to key
-/// method resolution.
-pub fn impl_head(imp: &ImplDecl) -> Option<String> {
-    Some(type_head_name(&imp.self_ty))
 }
 
 #[cfg(test)]

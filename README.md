@@ -4,10 +4,13 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 39 записей `DEVIATIONS.md` (11 «не сделано», 28 «частично») плюс 6 осознанных
-> решений, и ни одной из них в классах тихих ошибок: дифференциальное
-> исполнение, валидация бэкенда, бюджет обязательств и обе половины сдвига
-> (значение — D-75, величина — D-77) закрыты. Известных расхождений
+> 47 записей `DEVIATIONS.md` (10 «не сделано», 31 «частично», 6 «осознанно»)
+> при 46 закрытых. Классы тихих ошибок **executor'ов** закрыты:
+> дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
+> половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
+> не принимается молча: `unsafe`-форма, `unsafe fn` и региональные методы дают
+> `E5001/RAW_ESCAPE` (D-87 закрыт отказом, `docs/DIRECTION.md` §10.5), сама
+> реализация слоя — D-88. Известных расхождений
 > исполнителей в дереве нет, и это утверждение проверено, а не предположено:
 > `format!`/`print!` расширяются в `own String` и одну запись (D-35), а
 > печатные байты VM и native сравниваются и в `lat test --backend both`, и
@@ -73,8 +76,15 @@ lat conformance --op-matrix all    # VM vs LLVM; clang required
 
 Exit codes: `0` clean, `1` the program was rejected (or a test failed), `2` the
 command line itself was wrong, `3` a command or required conformance side is
-unavailable. There are no relaxation flags: the profile is manifest-declared
-(§15.2), never a command-line mood.
+unavailable. The code follows the *kind* of failure, never the text of a
+message: `crates/lattice-cli/src/error.rs` carries it in the type, so a missing
+input file is `E1001/IO`, exit 1, in every command (D-85).
+
+There are no relaxation flags: the profile is manifest-declared (§15.2), never a
+command-line mood — and so is the floating-point contract, `[quality] fp =
+"strict" | "fast"` (§11.3, D-84). `lat build --fp-mode` is retired and answers
+`E1002/RETIRED_FLAG` naming that key; only `lat conformance` still takes
+`--fp-mode`, because its job is to run both modes and compare them.
 
 ## CI
 
@@ -83,6 +93,17 @@ GitHub's runner, `fmt --check` → `cargo clippy --workspace --all-targets` →
 `cargo test --workspace --all-targets` → `lat audit-repo` →
 `scripts/native-check.sh`. The workflow enforces `RUSTFLAGS=-D warnings`; the
 native script checks what the host toolchain can actually do.
+
+`fmt --check` and `clippy` also run in the development container, which has a
+`rustc`/`cargo` wheel and no rustup:
+[`scripts/rust-toolchain.sh`](scripts/rust-toolchain.sh) assembles the same
+components from their npm distribution archives (`rustc`, `rust-std`, `clippy`,
+`rustfmt`, pinned to one release — `clippy-driver` and `rustfmt` load
+`librustc_driver-<hash>.so` from the toolchain, so versions cannot be mixed), and
+`scripts/fmt-check.sh` / `scripts/clippy-check.sh` run them exactly as Cargo
+would. When CI does report a formatting failure, the step lists each hunk as an
+annotation and puts the whole diff in the step summary, so the expected text is
+readable without downloading the log.
 
 What made it fast, measured rather than assumed:
 
@@ -174,6 +195,11 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   derived (D-73).
 - [`docs/constants.md`](docs/constants.md) — the §2.4 domain constants; the
   binary values are cross-checked by `lat audit-repo`.
+- [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
+  enforces and the move that satisfies it (generated from
+  `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
+- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the eight `LAT_DUMP_*`/`LAT_TRACE_VM`
+  switches and exactly what each prints.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the

@@ -6,6 +6,14 @@
 //! is decided at lowering, so no runtime check remains (§5).
 
 /// Whether `n` is even.
+#[example(r#"use core::numeric::is_even;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if is_even(4u64) { 0 } else { 1 }
+}
+"#)]
 pub fn is_even(n: u64) -> bool
   eff() cost(time <= 2, work <= 2, mem = 0)
 {

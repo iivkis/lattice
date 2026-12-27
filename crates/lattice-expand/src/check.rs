@@ -17,7 +17,6 @@
 //! certificate that `lattice-core` re-checks, or it emits a diagnostic.
 
 use crate::bind::{self, BindTable, Preflight};
-use crate::capture;
 use crate::cfg::{self, TargetFacts};
 use crate::derive;
 use crate::effects;
@@ -27,9 +26,7 @@ use crate::macros::MacroTable;
 use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::manifest::PackageKind;
-use lattice_ast::surface::{FnDecl, Item, ItemKind, Pattern};
-use lattice_ast::Span;
+use lattice_ast::surface::{FnDecl, Item, ItemKind};
 use lattice_core::{EffectCert, FfiBoundaryCert};
 use std::collections::BTreeMap;
 
@@ -86,10 +83,6 @@ pub struct Expansion {
 }
 
 impl Expansion {
-    pub fn has_errors(&self) -> bool {
-        !self.diagnostics.is_empty()
-    }
-
     /// All diagnostics, soundness errors first (§15.1.1 precedence).
     pub fn all_diagnostics(&mut self) -> Vec<Diagnostic> {
         let mut all = self.diagnostics.clone();
@@ -176,22 +169,74 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     derive::validate_derived_items(&user_items, &types, &mut ex.diagnostics);
     copy_clone_overlap(&user_items, &types, &mut ex.diagnostics);
 
-    // 5. Binds.
-    let mut bind_diags = Vec::new();
-    let blocks = bind::collect_blocks(&expanded, &types, &mut bind_diags);
-    let header_hash = None;
-    for block in &blocks {
-        let certs = block.certificates(
-            &types,
-            config.preflight,
-            header_hash.clone(),
-            &mut bind_diags,
-        );
-        ex.bind_certs.extend(certs);
-        if config.preflight {
-            ex.preflight
-                .push(bind::preflight(block, &types, &config.include_dirs));
+    // 5. Binds. Binds live inside modules as often as at the top of a file
+    // (`§14.10`'s `mod sql { extern "C" … }` is the canonical FFI program), so
+    // the block list is built from the flattened items — otherwise a bind inside
+    // a module is never certified and the preflight never sees it (D-08).
+    let mut flat: Vec<(Vec<String>, Item)> = Vec::new();
+    flatten_items(&expanded, &mut Vec::new(), &mut flat);
+    let flat_items: Vec<Item> = flat.iter().map(|(_, item)| item.clone()).collect();
+
+    // §7.1: `unsafe` on a function. The parser accepts the keyword and the
+    // checker used to ignore it, so the function was checked exactly like a
+    // safe one while claiming the oracle's trust. Refuse until §7.1 has
+    // semantics (D-87, DIRECTION §10.5). `is_unsafe` was previously unread.
+    for item in &flat_items {
+        if let ItemKind::Fn(f) = &item.kind {
+            let is_unsafe = f.is_unsafe;
+            if is_unsafe {
+                ex.diagnostics.push(
+                    Diagnostic::new(
+                        ErrorCode::RawEscape,
+                        f.span,
+                        "`unsafe` on a function is §7.1 surface and this build has no \
+                         semantics for it (D-87): the body would be checked as ordinary safe \
+                         code, so the guarantee the keyword names would be claimed and not \
+                         proved. Remove the keyword; safe code needs no oracle",
+                    )
+                    .with_subcode("RAW_ESCAPE"),
+                );
+            }
         }
+    }
+
+    // §7.2 makes the C header the ground truth, so the preflight runs *before*
+    // the certificates are built and the certificate is marked from its answer,
+    // not from the request to run it (D-08). A header that disagrees
+    // with the declared prototypes is `E5003/HEADER_MISMATCH` carrying clang's
+    // own words; "no clang" and "no such header here" are not rejections — they
+    // reach the caller as `Unavailable`/`NoHeader`, which `lat check|build|run|
+    // test` answer with exit 3 (unchecked), the same way `conformance` answers
+    // for a missing native side.
+    let mut bind_diags = Vec::new();
+    let blocks = bind::collect_blocks(&flat_items, &types, &mut bind_diags);
+    for block in &blocks {
+        let answer = if config.preflight && block.header.as_deref() != Some("none") {
+            let result = bind::preflight(block, &types, &config.include_dirs);
+            if let bind::Preflight::Failed { output } = &result {
+                bind_diags.push(
+                    Diagnostic::new(
+                        ErrorCode::HeaderMismatch,
+                        block.span,
+                        format!(
+                            "`clang -fsyntax-only` rejected the prototypes declared for bind block `{}`: {}",
+                            block.lib,
+                            bind::first_error_line(output)
+                        ),
+                    )
+                    .with_subcode("HEADER_MISMATCH"),
+                );
+            }
+            let status = bind::HeaderCheck::of(&result);
+            ex.preflight.push(result);
+            status
+        } else {
+            // `header = "none"` declares no ground truth to compare against, so
+            // the certificate keeps the TCB's "never validated" refusal.
+            bind::HeaderCheck::NotRequested
+        };
+        let certs = block.certificates(&types, &answer, &mut bind_diags);
+        ex.bind_certs.extend(certs);
     }
     ex.diagnostics.append(&mut bind_diags);
     ex.binds = BindTable::collect(&expanded, &types, &mut Vec::new());
@@ -200,8 +245,6 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     let callees = effects::callee_effects(&expanded);
     let bind_effs = effects::bind_effects(&expanded);
     let mut lowered = Lowered::default();
-    let mut flat: Vec<(Vec<String>, Item)> = Vec::new();
-    flatten_items(&expanded, &mut Vec::new(), &mut flat);
     for (module, item) in &flat {
         let ItemKind::Fn(decl) = &item.kind else {
             continue;
@@ -413,56 +456,6 @@ fn lower_one(
     out.captures.extend(lowerer.take_captures());
     out.contract_skips.extend(lowerer.take_contract_skips());
     out.par_discards.extend(lowerer.take_par_discards());
-}
-
-/// Capture analysis entry point used by the tests and by `lat check`'s
-/// `--show-captures` mode: analyse one closure body.
-pub fn captures_of(patterns: &[Pattern], body: &lattice_ast::surface::Block) -> Vec<String> {
-    let outer: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let body_expr = lattice_ast::surface::Expr::new(
-        lattice_ast::surface::ExprKind::Block(body.clone()),
-        body.span,
-    );
-    capture::analyse(patterns, &body_expr, &outer, false).free
-}
-
-/// Friendly accessor used by the CLI to report a `Span` in context.
-pub fn explain(d: &Diagnostic) -> String {
-    let mut s = format!("[{}]: {}", d.label(), d.message);
-    if let Some(g) = &d.goal {
-        s.push_str(&format!("\n  goal: {g}"));
-    }
-    if let Some(ce) = &d.counterexample {
-        s.push_str(&format!("\n  CE: {ce}"));
-    }
-    s
-}
-
-/// Crate shape from a manifest, with `core`/`std` layering flags derived from
-/// the package name (`§1.2`, `§8`).
-pub fn shape_for(manifest: &lattice_ast::manifest::Manifest) -> CrateShape {
-    let core_like = matches!(
-        manifest.name.as_str(),
-        "lattice-core" | "lattice-ast" | "lattice-hash"
-    );
-    let std_facade = manifest.name == "lattice-std";
-    CrateShape {
-        kind: manifest.kind,
-        role: manifest.role,
-        profile: manifest.profile,
-        layer_is_core: core_like,
-        layer_is_std_facade: std_facade,
-    }
-}
-
-/// True when the crate is a binary (whose `main` is a policy root).
-pub fn is_bin(shape: &CrateShape) -> bool {
-    shape.kind == PackageKind::Bin
-}
-
-/// Span of the first error, if any (the CLI reports one CEGSS line per error).
-pub fn first_error_span(diags: &[Diagnostic]) -> Option<Span> {
-    diags.first().map(|d| d.span)
 }
 
 #[cfg(test)]

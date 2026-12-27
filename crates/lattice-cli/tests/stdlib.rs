@@ -169,7 +169,7 @@ fn the_library_has_no_warnings_from_the_verifier() {
 
 #[test]
 fn fixed_buffers_initialize_and_read_their_runtime_length_header() {
-    let dir = std::env::temp_dir().join(format!("lat-buffers-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-buffers-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("new_len.lat");
     let ir = dir.join("new_len.ll");
@@ -210,7 +210,7 @@ fn fixed_buffers_initialize_and_read_their_runtime_length_header() {
 
 #[test]
 fn buffer_construction_rejects_an_unresolved_capacity() {
-    let dir = std::env::temp_dir().join(format!("lat-buffers-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-buffers-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("symbolic_capacity.lat");
     std::fs::write(
@@ -234,7 +234,7 @@ pub fn main() -> u64 { 0 }
 
 #[test]
 fn a_zero_divisor_is_rejected_and_a_literal_one_is_free() {
-    let dir = std::env::temp_dir().join(format!("lat-stdlib-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-stdlib-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let ok = dir.join("ok.lat");
     std::fs::write(

@@ -59,25 +59,42 @@ pass=0
 fail=0
 rows=()
 
+skip=0
+
+# Exit status 3 means "this environment cannot answer": the gate is reported as
+# `skipped`, not as a pass and not as a failure. A green row for a tool that never
+# executed would be a lie, and a red row for a tool that is simply not installed
+# hides the rows that do mean something.
 run() {
     local name=$1
     shift
     local log
     log=$(mktemp)
-    local start end status
+    local start end status rc
     start=$(date +%s)
     if "$@" >"$log" 2>&1; then
         status=ok
         pass=$((pass + 1))
     else
-        status=FAILED
-        fail=$((fail + 1))
+        rc=$?
+        if [ "$rc" -eq 3 ]; then
+            status=skipped
+            skip=$((skip + 1))
+        else
+            status=FAILED
+            fail=$((fail + 1))
+        fi
     fi
     end=$(date +%s)
     rows+=("$(printf '%-34s %-7s %4ss' "$name" "$status" "$((end - start))")")
     if [ "$status" = FAILED ]; then
         echo "--- $name failed; tail of $log ---" >&2
         tail -25 "$log" >&2
+        # A missing linker flag looks like a code failure in every step at once,
+        # so say which one it is instead of leaving five red rows to explain.
+        if grep -q "self-contained linker" "$log"; then
+            linker_hint=1
+        fi
     else
         rm -f "$log"
     fi
@@ -86,8 +103,11 @@ run() {
 # The CLI binary is shared by every step below, so build it once.
 run "build (workspace)" cargo build --offline --workspace
 
-run "fmt" cargo fmt --all -- --check
-run "clippy -D warnings" cargo clippy --workspace --offline --all-targets -- -D warnings
+# `cargo fmt` and `cargo clippy` are not in the PyPI wheel; these two scripts
+# assemble the same components from npm (`scripts/rust-toolchain.sh`) and run
+# them exactly as Cargo would, or say so with exit 3 when that is impossible.
+run "fmt" bash scripts/fmt-check.sh
+run "clippy -D warnings" bash scripts/clippy-check.sh
 run "vm unit tests" cargo test --offline -p lattice-vm --lib
 
 if [ "$quick" -eq 0 ]; then
@@ -108,9 +128,21 @@ if [ "$quick" -eq 0 ]; then
     run "conformance fast" "$lat" conformance --op-matrix all --fp-mode fast
 fi
 
+if [ "${linker_hint:-0}" = 1 ]; then
+    cat >&2 <<'HINT'
+hint: rustc could not find its self-contained linker (the npm toolchain has
+none), so every `cargo` step fails for a reason that is not in the code. Export
+the flags AGENTS.md documents and re-run:
+  export RUSTFLAGS="-C link-self-contained=no -C link-arg=-fuse-ld=bfd"
+HINT
+fi
+
 echo
 echo "gate profile ($([ "$quick" -eq 1 ] && echo "quick" || echo "full")):"
 printf '%s\n' "${rows[@]}"
 echo
+if [ "$skip" -gt 0 ]; then
+    echo "skipped=$skip (this toolchain has no clippy: CI is the only place it runs)"
+fi
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ] || exit 1

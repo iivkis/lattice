@@ -37,6 +37,16 @@ pub enum Value {
     Float(u64),
     /// A pointer into the arena.
     Ptr(u32),
+    /// A borrowed slice: where it starts and how many elements are live. The
+    /// length travels with the value, so a view answers `.len()` itself instead
+    /// of inheriting whatever the allocation happens to be (D-01.4).
+    Slice {
+        ptr: u32,
+        len: u64,
+        /// The bytes are text (`&str`) rather than raw bytes (`&[u8]`): the same
+        /// layout, a different type (DEVIATIONS D-01.5).
+        text: bool,
+    },
     /// An aggregate.
     Agg(Vec<Value>),
     /// An owned or borrowed UTF-8 string. Keeping the bytes in the value is

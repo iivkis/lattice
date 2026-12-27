@@ -4,11 +4,15 @@
 #![forbid(unsafe_code)]
 
 pub mod core;
+pub mod debug;
 pub mod derive;
 pub mod diag;
 pub mod hash;
+pub mod hex;
 pub mod manifest;
+pub mod scalars;
 pub mod span;
+pub mod subcodes;
 pub mod surface;
 pub mod tok;
 

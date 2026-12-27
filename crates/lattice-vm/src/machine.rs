@@ -127,10 +127,6 @@ impl Arena {
         }
     }
 
-    pub fn allocated(&self) -> usize {
-        self.bump
-    }
-
     pub fn live_blocks(&self) -> usize {
         self.blocks.values().filter(|b| b.live).count()
     }
@@ -171,39 +167,67 @@ impl Arena {
         }
     }
 
-    fn block(&self, ptr: u32) -> Result<&Block, Trap> {
-        match self.blocks.get(&ptr) {
-            Some(b) if b.live => Ok(b),
-            _ => Err(Trap::BadPointer(ptr)),
+    /// The live block that contains `ptr`, with the block's start.
+    ///
+    /// A pointer may point *inside* a block: a slice view with a non-zero start
+    /// is such a pointer, and so is a borrow of a field. Resolving by
+    /// containment is what makes an interior address a real address, the way it
+    /// is in the native model; `free` deliberately keeps requiring the exact
+    /// start, so releasing an interior pointer stays an error (DEVIATIONS D-82).
+    fn block_at(&self, ptr: u32) -> Result<(u32, &Block), Trap> {
+        if let Some(b) = self.blocks.get(&ptr) {
+            if b.live {
+                return Ok((ptr, b));
+            }
+        }
+        let (&start, b) = self
+            .blocks
+            .range(..=ptr)
+            .next_back()
+            .ok_or(Trap::BadPointer(ptr))?;
+        if b.live && (ptr as usize) < (start as usize).saturating_add(b.len) {
+            Ok((start, b))
+        } else {
+            Err(Trap::BadPointer(ptr))
         }
     }
 
+    /// Bytes from `ptr` to the end of its block: the length a view has.
     pub fn len_at(&self, ptr: u32) -> Result<usize, Trap> {
-        Ok(self.block(ptr)?.len)
+        let (start, b) = self.block_at(ptr)?;
+        Ok(b.len - (ptr as usize - start as usize))
     }
 
     pub fn read(&self, ptr: u32, offset: usize, len: usize) -> Result<&[u8], Trap> {
-        let b = self.block(ptr)?;
-        if offset + len > b.len {
-            return Err(Trap::OutOfBounds { offset, len: b.len });
+        let (start, b) = self.block_at(ptr)?;
+        let rel = (ptr - start) as usize;
+        if rel + offset + len > b.len {
+            return Err(Trap::OutOfBounds {
+                offset: rel + offset,
+                len: b.len,
+            });
         }
         let start = ptr as usize + offset;
         Ok(&self.data[start..start + len])
     }
 
     pub fn write(&mut self, ptr: u32, offset: usize, bytes: &[u8]) -> Result<(), Trap> {
-        let blen = self.block(ptr)?.len;
-        if offset + bytes.len() > blen {
-            return Err(Trap::OutOfBounds { offset, len: blen });
+        let (start, b) = self.block_at(ptr)?;
+        let rel = (ptr - start) as usize;
+        if rel + offset + bytes.len() > b.len {
+            return Err(Trap::OutOfBounds {
+                offset: rel + offset,
+                len: b.len,
+            });
         }
         let start = ptr as usize + offset;
         self.data[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
 
-    /// `ExplicitZeroize`: overwrite the whole block with zeros.
+    /// `ExplicitZeroize`: overwrite the rest of the block with zeros.
     pub fn zeroize(&mut self, ptr: u32) -> Result<(), Trap> {
-        let len = self.block(ptr)?.len;
+        let len = self.len_at(ptr)?;
         let start = ptr as usize;
         for b in &mut self.data[start..start + len] {
             *b = 0;
@@ -281,6 +305,11 @@ pub struct Machine<'p> {
     /// runner) decides when they reach a terminal.
     out: Vec<u8>,
     err: Vec<u8>,
+    /// Addresses of literal text and bytes, one block per distinct literal. A
+    /// literal is a view on its own bytes (`Value::Slice`), so the bytes need an
+    /// address; one block per literal means a literal in a loop does not leak a
+    /// block per iteration (D-01.5).
+    text: std::collections::BTreeMap<Vec<u8>, u32>,
 }
 
 impl crate::derive::DerivedHost for Machine<'_> {
@@ -349,7 +378,61 @@ impl<'p> Machine<'p> {
             vectors: std::collections::BTreeMap::new(),
             out: Vec::new(),
             err: Vec::new(),
+            text: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// The bytes of a slice value, borrowed from the arena.
+    fn slice_bytes(&self, value: &Value) -> Result<Vec<u8>, Trap> {
+        match value {
+            Value::Slice { ptr, len, .. } => {
+                if *len == 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(self.arena.read(*ptr, 0, *len as usize)?.to_vec())
+            }
+            other => Err(Trap::Unsupported(format!(
+                "`{other:?}` is not a view of bytes"
+            ))),
+        }
+    }
+
+    /// Compare two views byte by byte, the way the native runtime's `memcmp`
+    /// does, and answer the LIR predicate.
+    fn slice_cmp(&self, pred: &str, a: &Value, b: &Value) -> Result<bool, Trap> {
+        let x = self.slice_bytes(a)?;
+        let y = self.slice_bytes(b)?;
+        let order = x.cmp(&y);
+        Ok(match pred {
+            "Eq" => order.is_eq(),
+            "Ne" => order.is_ne(),
+            "Lt" => order.is_lt(),
+            "Le" => order.is_le(),
+            "Gt" => order.is_gt(),
+            "Ge" => order.is_ge(),
+            other => return Err(Trap::Unsupported(format!("cmp:{other}"))),
+        })
+    }
+
+    /// A view on a literal's bytes, allocating the block once per distinct
+    /// literal. The bytes outlive every use: a literal has no owner to free it.
+    fn text_value(&mut self, bytes: &[u8], text: bool) -> Result<Value, Trap> {
+        let len = bytes.len() as u64;
+        if let Some(addr) = self.text.get(bytes) {
+            return Ok(Value::Slice {
+                ptr: *addr,
+                len,
+                text,
+            });
+        }
+        let addr = self.arena.alloc(bytes.len().max(1))?;
+        self.arena.write(addr, 0, bytes)?;
+        self.text.insert(bytes.to_vec(), addr);
+        Ok(Value::Slice {
+            ptr: addr,
+            len,
+            text,
+        })
     }
 
     /// Program output on stdout, in the order it was written (§12.2 `print!`).
@@ -430,7 +513,7 @@ impl<'p> Machine<'p> {
             let Some(r) = f.region(region_id) else {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
-            if std::env::var("LAT_TRACE_VM").is_ok() {
+            if lattice_ast::debug::trace_vm() {
                 let bound: Vec<String> = r
                     .params
                     .iter()
@@ -473,14 +556,24 @@ impl<'p> Machine<'p> {
                 break Err(e);
             }
             match &r.term {
-                LirTerm::Ret(vs) => {
+                LirTerm::Ret(vs, writebacks) => {
                     let mut rets = Vec::new();
                     for v in vs {
                         rets.push(self.value(&env, *v)?);
                     }
                     let mut updates = Vec::new();
                     for (index, (param, _)) in f.params.iter().enumerate() {
-                        updates.push((index, self.value(&env, *param)?));
+                        // A `&mut` aggregate parameter is a copy in this frame,
+                        // and a store rebinds the binding to a new value id, so
+                        // the parameter's own id still holds the *incoming*
+                        // value. The exit names the final one, and the caller
+                        // writes it back into its operand (DEVIATIONS D-79).
+                        let final_value =
+                            match writebacks.iter().find(|(slot, _)| *slot as usize == index) {
+                                Some((_, id)) => self.value(&env, *id)?,
+                                None => self.value(&env, *param)?,
+                            };
+                        updates.push((index, final_value));
                     }
                     break Ok(RunOutcome {
                         rets,
@@ -550,7 +643,8 @@ impl<'p> Machine<'p> {
     fn free_value(&mut self, value: Value) -> Result<(), Trap> {
         match value {
             Value::Ptr(pointer) => self.arena.free(pointer),
-            Value::Str(_) | Value::Bytes(_) => Ok(()),
+            // A slice borrows; it does not own the block it points into.
+            Value::Str(_) | Value::Bytes(_) | Value::Slice { .. } => Ok(()),
             Value::Agg(values) => {
                 for value in values {
                     self.free_value(value)?;
@@ -559,6 +653,60 @@ impl<'p> Machine<'p> {
             }
             _ => Err(Trap::Unsupported("free of a non-pointer".into())),
         }
+    }
+
+    /// Whether this aggregate is materialised as an image in the arena rather
+    /// than carried as a value. Only a `repr(C)` aggregate has an L4 layout to
+    /// materialise at; an enum or a non-`repr(C)` aggregate is a value
+    /// (DEVIATIONS D-79).
+    fn has_image(&self, ty: &LirTy) -> bool {
+        let LirTy::Struct { name, size, .. } = ty else {
+            return false;
+        };
+        if *size == 0 {
+            return false;
+        }
+        self.program
+            .layouts
+            .structs
+            .get(name)
+            .map(|(repr, _)| *repr == lattice_lir::layout::Repr::C)
+            .unwrap_or(false)
+    }
+
+    /// Take an aggregate image apart into the value shape `Construct` would have
+    /// produced, reading declared fields in order. A nested aggregate comes back
+    /// as the handle the slot holds, not as a nested value: its own image is what
+    /// `Field` addresses.
+    fn image_values(&self, addr: u32, name: &str) -> Result<Vec<Value>, Trap> {
+        let layouts = &self.program.layouts;
+        let Some((_, fields)) = layouts.structs.get(name) else {
+            return Ok(Vec::new());
+        };
+        let mut sizes = Vec::with_capacity(fields.len());
+        for field in fields {
+            match layouts.layout(field) {
+                Some(l) => sizes.push(l),
+                None => return Ok(Vec::new()),
+            }
+        }
+        let mut out = Vec::with_capacity(fields.len());
+        for (index, field) in fields.iter().enumerate() {
+            let Some(offset) = lattice_lir::layout::Layout::field_offset(&sizes, index) else {
+                break;
+            };
+            let Some(ty) = lattice_lir::erase::stored_lir_ty(field, layouts) else {
+                continue;
+            };
+            if handle_slot(&ty) {
+                let bytes = self.arena.read(addr, offset as usize, 4)?;
+                out.push(get_handle(bytes)?);
+            } else if let Some(size) = ty.size().filter(|s| *s > 0) {
+                let bytes = self.arena.read(addr, offset as usize, size as usize)?;
+                out.push(read_scalar(bytes, &ty)?);
+            }
+        }
+        Ok(out)
     }
 
     fn value(&self, env: &BTreeMap<LirValue, Value>, v: LirValue) -> Result<Value, Trap> {
@@ -574,11 +722,31 @@ impl<'p> Machine<'p> {
         env: &mut BTreeMap<LirValue, Value>,
     ) -> Result<Option<Value>, Trap> {
         Ok(match ins {
-            LirInstr::Const(lit, ty) => Some(round_to_width(lit_value(lit), ty)),
+            LirInstr::Const(lit, ty) => {
+                // Text and bytes are views on their literal bytes, and the type
+                // says which of the two they are (D-01.5).
+                if let LirTy::Slice { text, .. } = ty {
+                    match lit {
+                        LitVal::Str(value) => Some(self.text_value(value.as_bytes(), *text)?),
+                        LitVal::Bytes(value) => Some(self.text_value(value, *text)?),
+                        _ => Some(round_to_width(lit_value(lit), ty)),
+                    }
+                } else {
+                    Some(round_to_width(lit_value(lit), ty))
+                }
+            }
             LirInstr::Copy(v) => Some(self.value(env, *v)?),
             LirInstr::Bin { op, lhs, rhs, ty } => {
                 let a = self.value(env, *lhs)?;
                 let b = self.value(env, *rhs)?;
+                // Two views compare by their bytes: `s.as_str() == "abc"` is a
+                // question about the text, not about where the text starts
+                // (D-01.5).
+                if let (Value::Slice { .. }, Value::Slice { .. }) = (&a, &b) {
+                    if let Some(pred) = op.strip_prefix("cmp:") {
+                        return Ok(Some(Value::Bool(self.slice_cmp(pred, &a, &b)?)));
+                    }
+                }
                 Some(bin(op, ty, &a, &b)?)
             }
             LirInstr::Tern {
@@ -614,13 +782,85 @@ impl<'p> Machine<'p> {
                 self.free_value(value)?;
                 None
             }
+            LirInstr::Offset { base, index, ty } => {
+                // `base + index * sizeof(elem)`: the address a slice view starts
+                // at. The element type is explicit, so the VM and LLVM scale the
+                // index by the same number (DEVIATIONS D-82).
+                let p = self.value(env, *base)?;
+                let i = self.value(env, *index)?.as_int().unwrap_or(0);
+                let size = i128::from(ty.size().unwrap_or(1));
+                let p = match p {
+                    Value::Ptr(p) | Value::Slice { ptr: p, .. } => Value::Ptr(p),
+                    other => other,
+                };
+                let Value::Ptr(p) = p else {
+                    return Err(Trap::Unsupported("offset of a non-pointer".into()));
+                };
+                let moved = i128::from(p).checked_add(
+                    i.checked_mul(size)
+                        .ok_or_else(|| Trap::Unsupported("pointer offset overflow".into()))?,
+                );
+                let moved = moved
+                    .filter(|v| (0..=u32::MAX as i128).contains(v))
+                    .ok_or_else(|| Trap::Unsupported("pointer offset out of the arena".into()))?;
+                Some(Value::Ptr(moved as u32))
+            }
+            LirInstr::MakeSlice {
+                base,
+                begin,
+                end,
+                elem,
+                text,
+            }
+            | LirInstr::SliceAt {
+                base,
+                begin,
+                length: end,
+                elem,
+                text,
+            } => {
+                // `MakeSlice` counts `end - begin` elements; `SliceAt` is handed
+                // the count directly. Both put the address and the count into one
+                // value.
+                let p = self.value(env, *base)?;
+                let ptr = match p {
+                    Value::Ptr(p) => p,
+                    Value::Slice { ptr, .. } => ptr,
+                    _ => return Err(Trap::Unsupported("slice of a non-pointer".into())),
+                };
+                let begin = self.value(env, *begin)?.as_int().unwrap_or(0);
+                let size = i128::from(elem.size().unwrap_or(1));
+                let moved = i128::from(ptr).checked_add(
+                    begin
+                        .checked_mul(size)
+                        .ok_or_else(|| Trap::Unsupported("slice address overflow".into()))?,
+                );
+                let moved = moved
+                    .filter(|v| (0..=u32::MAX as i128).contains(v))
+                    .ok_or_else(|| Trap::Unsupported("slice address out of the arena".into()))?;
+                let other = self.value(env, *end)?.as_int().unwrap_or(0);
+                let len = match ins {
+                    LirInstr::MakeSlice { .. } => other.saturating_sub(begin),
+                    _ => other,
+                };
+                let len = u64::try_from(len.max(0)).unwrap_or(0);
+                Some(Value::Slice {
+                    ptr: moved as u32,
+                    len,
+                    text: *text,
+                })
+            }
             LirInstr::Load { ptr, index, ty } => {
                 let p = self.value(env, *ptr)?;
                 let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
                 match p {
-                    Value::Ptr(p) => {
+                    Value::Ptr(p) | Value::Slice { ptr: p, .. } => {
+                        if handle_slot(ty) {
+                            let bytes = self.arena.read(p, off, 4)?;
+                            return Ok(Some(get_handle(bytes)?));
+                        }
                         let bytes = self.arena.read(p, off, size)?;
                         Some(read_scalar(bytes, ty)?)
                     }
@@ -653,12 +893,17 @@ impl<'p> Machine<'p> {
                 let p = self.value(env, *ptr)?;
                 let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
                 let v = self.value(env, *value)?;
-                let Value::Ptr(p) = p else {
-                    return Err(Trap::Unsupported("store through a non-pointer".into()));
+                let p = match p {
+                    Value::Ptr(p) | Value::Slice { ptr: p, .. } => p,
+                    _ => return Err(Trap::Unsupported("store through a non-pointer".into())),
                 };
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
-                let bytes = write_scalar(&v, ty, size)?;
+                let bytes = if handle_slot(ty) {
+                    put_handle(&v)?
+                } else {
+                    write_scalar(&v, ty, size)?
+                };
                 self.arena.write(p, off, &bytes)?;
                 None
             }
@@ -666,18 +911,44 @@ impl<'p> Machine<'p> {
                 let p = self.value(env, *v)?;
                 match p {
                     Value::Ptr(p) => Some(Value::Int(self.arena.len_at(p)? as i128)),
+                    Value::Slice { len, .. } => Some(Value::Int(len as i128)),
                     Value::Str(s) => Some(Value::Int(s.len() as i128)),
                     Value::Bytes(b) => Some(Value::Int(b.len() as i128)),
                     Value::Agg(values) => Some(Value::Int(values.len() as i128)),
                     _ => Some(Value::Int(0)),
                 }
             }
-            LirInstr::Construct { nargs, args, .. } => {
+            LirInstr::Construct {
+                ty,
+                fields,
+                nargs,
+                args,
+                ..
+            } => {
                 let mut vals = Vec::with_capacity(*nargs as usize);
                 for a in args.iter().take(*nargs as usize) {
                     vals.push(self.value(env, *a)?);
                 }
-                Some(Value::Agg(vals))
+                // A `repr(C)` aggregate is materialised at its L4 layout in the
+                // arena, so it has an address — which is what `&mut` into a
+                // field needs (DEVIATIONS D-79). A nested aggregate occupies a
+                // four-byte handle on its own image. Anything without a layout
+                // (enums, non-`repr(C)` aggregates, engine tuples) stays a value.
+                if self.has_image(ty) && !vals.is_empty() {
+                    let size = ty.size().unwrap_or(0) as usize;
+                    let addr = self.arena.alloc(size)?;
+                    for (field, value) in fields.iter().zip(vals.iter()) {
+                        if handle_slot(&field.ty) {
+                            let bytes = put_handle(value)?;
+                            self.arena.write(addr, field.offset as usize, &bytes)?;
+                        } else if let Some(bytes) = write_scalar_opt(value, &field.ty)? {
+                            self.arena.write(addr, field.offset as usize, &bytes)?;
+                        }
+                    }
+                    Some(Value::Ptr(addr))
+                } else {
+                    Some(Value::Agg(vals))
+                }
             }
             LirInstr::Field {
                 base,
@@ -693,6 +964,10 @@ impl<'p> Machine<'p> {
                         .ok_or(Trap::Unsupported("field index out of range".into()))
                         .map(Some)?,
                     Value::Ptr(p) => {
+                        if handle_slot(ty) {
+                            let bytes = self.arena.read(p, *offset as usize, 4)?;
+                            return Ok(Some(get_handle(bytes)?));
+                        }
                         let size = ty.size().unwrap_or(1) as usize;
                         let bytes = self.arena.read(p, *offset as usize, size)?;
                         Some(read_scalar(bytes, ty)?)
@@ -724,6 +999,11 @@ impl<'p> Machine<'p> {
                         Some(Value::Agg(values))
                     }
                     Value::Ptr(p) => {
+                        if handle_slot(ty) {
+                            let bytes = put_handle(&v)?;
+                            self.arena.write(p, *offset as usize, &bytes)?;
+                            return Ok(Some(Value::Ptr(p)));
+                        }
                         let size = ty.size().unwrap_or(1) as usize;
                         let bytes = write_scalar(&v, ty, size)?;
                         self.arena.write(p, *offset as usize, &bytes)?;
@@ -745,9 +1025,25 @@ impl<'p> Machine<'p> {
                 match base {
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
-                        let bytes = write_scalar(&v, ty, size)?;
+                        let bytes = if handle_slot(ty) {
+                            put_handle(&v)?
+                        } else {
+                            write_scalar(&v, ty, size)?
+                        };
                         self.arena.write(p, i.saturating_mul(size), &bytes)?;
                         Some(Value::Ptr(p))
+                    }
+                    // A write through a view returns the view, count included:
+                    // the write moves no address (D-01.4).
+                    Value::Slice { ptr: p, len, text } => {
+                        let size = ty.size().unwrap_or(1) as usize;
+                        let bytes = if handle_slot(ty) {
+                            put_handle(&v)?
+                        } else {
+                            write_scalar(&v, ty, size)?
+                        };
+                        self.arena.write(p, i.saturating_mul(size), &bytes)?;
+                        Some(Value::Slice { ptr: p, len, text })
                     }
                     Value::Agg(mut values) => {
                         let len = values.len();
@@ -836,6 +1132,21 @@ impl<'p> Machine<'p> {
                     let text = match rendered.value {
                         Value::Str(text) => text.into_bytes(),
                         Value::Bytes(bytes) => bytes,
+                        // A view of the assembled text: its own bytes are what
+                        // the program asked for. A byte view is refused rather
+                        // than written out as text (D-01.5).
+                        Value::Slice { ptr, len, text } => {
+                            if !text {
+                                return Err(Trap::Runtime(
+                                    "`print!` would write bytes as text".into(),
+                                ));
+                            }
+                            if len == 0 {
+                                Vec::new()
+                            } else {
+                                self.arena.read(ptr, 0, len as usize)?.to_vec()
+                            }
+                        }
                         other => {
                             return Err(Trap::Runtime(format!("`print!` cannot write {other:?}")))
                         }
@@ -864,8 +1175,24 @@ impl<'p> Machine<'p> {
                     return Ok(Some(executed.value));
                 }
                 if target.starts_with("__lat_derive_") {
+                    // A derived operation reads an aggregate by its fields, so the
+                    // root image is taken apart here: the schema-driven
+                    // materialiser inside `derive` then sees the same value shape
+                    // it saw when aggregates were carried by value.
+                    let mut decoded = Vec::with_capacity(args.len());
+                    for (operand, ty) in args {
+                        let value = self.value(env, *operand)?;
+                        let value = match (&value, ty) {
+                            (Value::Ptr(p), LirTy::Struct { name, .. }) if self.has_image(ty) => {
+                                Value::Agg(self.image_values(*p, name)?)
+                            }
+                            _ => value,
+                        };
+                        decoded.push(value);
+                    }
+                    let vals = decoded;
                     let derived = crate::derive::execute(target, &vals, self)?;
-                    if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                    if lattice_ast::debug::dump("DERIVE_VALUES") {
                         eprintln!("derived {target} returned {value:?}", value = derived.value);
                     }
                     for (index, value) in derived.updates {
@@ -887,12 +1214,17 @@ impl<'p> Machine<'p> {
                     let Some((operand, ty)) = args.get(*index) else {
                         continue;
                     };
-                    if matches!(ty, LirTy::Ptr { mutable: true, .. }) {
-                        env.insert(*operand, value.clone());
-                    }
+                    // The exit names the final value of a `&mut` parameter; when
+                    // the callee changed nothing this is the value it was given,
+                    // so applying it unconditionally is safe. Filtering by the
+                    // argument's LIR type would miss a receiver passed as a bare
+                    // aggregate (`&mut self`), whose type carries no pointer
+                    // (DEVIATIONS D-79).
+                    let _ = ty;
+                    env.insert(*operand, value.clone());
                 }
                 let return_count = out.rets.len();
-                if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                if lattice_ast::debug::dump("DERIVE_VALUES") {
                     eprintln!("call {target} returned {:?}", out.rets);
                 }
                 let value = match return_count {
@@ -1384,6 +1716,10 @@ fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
             }
             _ => Ok(Value::Int(fit(-a.as_int().unwrap_or(0), ty)?)),
         },
+        // A slice view is the value it views: erasure keeps the identity of the
+        // base pointer (`SliceView | CopySlice` in `erase`), so the VM must
+        // agree with LLVM instead of refusing the instruction (DEVIATIONS D-82).
+        "slice_view" => Ok(a.clone()),
         "not" => match a {
             Value::Bool(b) => Ok(Value::Bool(!b)),
             _ => Ok(Value::Int(!a.as_int().unwrap_or(0))),
@@ -1494,6 +1830,38 @@ fn scalar_array<const N: usize>(bytes: &[u8], ty: &LirTy) -> Result<[u8; N], Tra
         .get(..N)
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| Trap::Unsupported(format!("short memory read for {ty:?}")))
+}
+
+/// An aggregate nested in another aggregate occupies a four-byte handle to its
+/// own image, not inline bytes: the VM addresses every `repr(C)` aggregate,
+/// which is what `&mut` into a field needs (DEVIATIONS D-79).
+pub(crate) fn handle_slot(ty: &LirTy) -> bool {
+    matches!(
+        ty,
+        LirTy::Struct { .. } | LirTy::Arr { .. } | LirTy::Fn { .. } | LirTy::Ptr { .. }
+    )
+}
+
+fn put_handle(v: &Value) -> Result<Vec<u8>, Trap> {
+    match v {
+        Value::Ptr(p) => Ok(p.to_le_bytes().to_vec()),
+        other => Err(Trap::Unsupported(format!(
+            "an aggregate field holds an image address, not {other:?}"
+        ))),
+    }
+}
+
+fn get_handle(bytes: &[u8]) -> Result<Value, Trap> {
+    let four = scalar_array::<4>(bytes, &LirTy::u64())?;
+    Ok(Value::Ptr(u32::from_le_bytes(four)))
+}
+
+/// `write_scalar`, but a zero-sized field writes nothing instead of trapping.
+fn write_scalar_opt(v: &Value, ty: &LirTy) -> Result<Option<Vec<u8>>, Trap> {
+    match ty.size().unwrap_or(0) {
+        0 => Ok(None),
+        size => write_scalar(v, ty, size as usize).map(Some),
+    }
 }
 
 fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {
@@ -1638,6 +2006,7 @@ mod tests {
         LirProgram {
             functions: vec![f],
             exports: Default::default(),
+            layouts: Default::default(),
         }
     }
 
@@ -1654,7 +2023,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2)],
-            LirTerm::Ret(vec![2]),
+            LirTerm::Ret(vec![2], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         let out = m.run("main", vec![Value::Int(40)]).expect("run");
@@ -1684,13 +2053,14 @@ mod tests {
                             ty: float.clone(),
                         }],
                         results: vec![Some(4)],
-                        term: LirTerm::Ret(vec![4]),
+                        term: LirTerm::Ret(vec![4], Vec::new()),
                     }],
                     is_poll: false,
                     state_slots: Vec::new(),
                     calls: Vec::new(),
                 }],
                 exports: Default::default(),
+                layouts: Default::default(),
             };
             let values = [10.0, 3.0, 2.0, 1.0]
                 .into_iter()
@@ -1738,7 +2108,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2)],
-            LirTerm::Ret(vec![2]),
+            LirTerm::Ret(vec![2], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         let d = m.run("main", vec![Value::Int(1)]).expect_err("trap");
@@ -1776,7 +2146,7 @@ mod tests {
                     params: vec![(2, ty())],
                     instrs: Vec::new(),
                     results: Vec::new(),
-                    term: LirTerm::Ret(vec![2]),
+                    term: LirTerm::Ret(vec![2], Vec::new()),
                 },
                 LirRegion {
                     id: 2,
@@ -1784,7 +2154,7 @@ mod tests {
                     params: vec![],
                     instrs: vec![LirInstr::Const(LitVal::Int(0), ty())],
                     results: vec![Some(3)],
-                    term: LirTerm::Ret(vec![3]),
+                    term: LirTerm::Ret(vec![3], Vec::new()),
                 },
             ],
             is_poll: false,
@@ -1794,6 +2164,7 @@ mod tests {
         let prog = LirProgram {
             functions: vec![f],
             exports: Default::default(),
+            layouts: Default::default(),
         };
         let mut m = Machine::new(&prog);
         assert_eq!(
@@ -1861,7 +2232,7 @@ mod tests {
                     },
                 ],
                 results: vec![Some(1), Some(2)],
-                term: LirTerm::Ret(vec![2]),
+                term: LirTerm::Ret(vec![2], Vec::new()),
             }],
             is_poll: false,
             state_slots: Vec::new(),
@@ -1875,7 +2246,7 @@ mod tests {
                 aggregate: false,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         main.functions.push(callee);
         let mut m = Machine::new(&main);
@@ -1887,7 +2258,7 @@ mod tests {
 
     #[test]
     fn an_unknown_function_is_a_diagnostic() {
-        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![]));
+        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![], Vec::new()));
         let mut m = Machine::new(&prog);
         let d = m.run("nope", vec![]).expect_err("missing");
         assert!(d.message.contains("no such function"));
@@ -1901,7 +2272,7 @@ mod tests {
                 args: vec![0],
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let mut m = Machine::new(&prog).with_runtime(Box::new(RecordingRuntime::default()));
         let out = m.run("main", vec![Value::Int(0)]).expect("run");
@@ -1921,7 +2292,7 @@ mod tests {
                 aggregate: false,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![]),
+            LirTerm::Ret(vec![], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         let d = m.run("main", vec![Value::Int(0)]).expect_err("denied");
@@ -1989,7 +2360,7 @@ mod tests {
                 aggregate: false,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![]),
+            LirTerm::Ret(vec![], Vec::new()),
         );
         let rec = Arc::new(Recorder::new(9));
         let mut m = Machine::new(&prog)
@@ -2036,7 +2407,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2), Some(3)],
-            LirTerm::Ret(vec![3]),
+            LirTerm::Ret(vec![3], Vec::new()),
         );
         prog.functions[0].rets = vec![aggregate];
         let rec = Arc::new(Recorder::new(7));
@@ -2084,6 +2455,7 @@ mod tests {
         let prog = LirProgram {
             functions: vec![f],
             exports: Default::default(),
+            layouts: Default::default(),
         };
         let mut m = Machine::new(&prog).with_budget(1000);
         let d = m.run("spin", vec![]).expect_err("budget");
@@ -2104,7 +2476,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2), Some(3)],
-            LirTerm::Ret(vec![2, 3]),
+            LirTerm::Ret(vec![2, 3], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         let out = m.run("main", vec![Value::Int(0)]).expect("run");
@@ -2119,7 +2491,7 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert(0u32, Value::Int(100));
         env.insert(1u32, Value::Int(100));
-        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![]));
+        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![], Vec::new()));
         let mut m = Machine::new(&prog);
         let err = m
             .exec(
@@ -2152,7 +2524,7 @@ mod tests {
         let prog = fn_with(
             vec![LirInstr::Copy(0)],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         assert!(m.run("main", Vec::new()).is_err());
@@ -2164,7 +2536,7 @@ mod tests {
     fn f32_memory_uses_f32_bytes_and_reads_f32_values() {
         let f32ty = LirTy::Float { bits: 32 };
         let i32ty = LirTy::int(32, false);
-        let mut prog = fn_with(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        let mut prog = fn_with(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new(), Vec::new()));
         {
             let f = &mut prog.functions[0];
             f.params.clear();
@@ -2190,7 +2562,7 @@ mod tests {
                 },
             ];
             f.regions[0].results = vec![Some(0), Some(1), Some(2), None, Some(3)];
-            f.regions[0].term = LirTerm::Ret(vec![3]);
+            f.regions[0].term = LirTerm::Ret(vec![3], Vec::new());
         }
         let mut m = Machine::new(&prog);
         let out = m.run("main", Vec::new()).expect("memory round trip");

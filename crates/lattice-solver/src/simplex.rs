@@ -23,9 +23,7 @@ impl Budget {
     pub fn new(limit: u64) -> Budget {
         Budget { limit, used: 0 }
     }
-    pub fn default_budget() -> Budget {
-        Budget::new(20_000)
-    }
+
     pub fn step(&mut self) -> Result<(), BudgetExceeded> {
         if self.used >= self.limit {
             Err(BudgetExceeded)

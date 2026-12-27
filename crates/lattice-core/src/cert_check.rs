@@ -9,12 +9,11 @@
 //!   * `ProofCertBundle` + PCC verification (§11.4).
 
 use crate::cost::CostCert;
-use crate::linear_ifc::{EffectSet, Label};
+use crate::linear_ifc::EffectSet;
 use crate::nbe::{Fuel, Ghost, NbeEnv, Value};
 use crate::term::{
     Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, ProductGoal, RLinExpr,
 };
-use lattice_ast::core::PREDICATES;
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -1377,7 +1376,13 @@ pub struct EnumDef {
     pub repr_c: bool,
 }
 
-fn type_head(ty: &lattice_ast::surface::Type) -> String {
+/// A type as a certificate writes it. This is display, not classification:
+/// `&T` renders as `&T` rather than as its head, because the certificate's job
+/// is to name the type the goal is about. Classification by head name is the
+/// expander's `types::head_name`, which is a different question and lives with
+/// the type table; the TCB keeps its own renderer so that a certificate can be
+/// re-checked without the expander (D-87's independence rule, §13).
+fn render_type(ty: &lattice_ast::surface::Type) -> String {
     match &ty.kind {
         lattice_ast::surface::TypeKind::Path { path, .. } => {
             path.last().map(|i| i.name.clone()).unwrap_or_default()
@@ -1387,7 +1392,7 @@ fn type_head(ty: &lattice_ast::surface::Type) -> String {
         lattice_ast::surface::TypeKind::Unit => "()".into(),
         lattice_ast::surface::TypeKind::Never => "!".into(),
         lattice_ast::surface::TypeKind::Borrow { .. } => "&T".into(),
-        lattice_ast::surface::TypeKind::Own(inner) => type_head(inner),
+        lattice_ast::surface::TypeKind::Own(inner) => render_type(inner),
         _ => "?".into(),
     }
 }
@@ -1428,7 +1433,7 @@ pub fn derive_predicate(
     pred: &str,
 ) -> Option<PredicateCert> {
     use lattice_ast::surface::TypeKind;
-    let head = type_head(ty);
+    let head = render_type(ty);
     let is_scalar = SCALARS.contains(&head.as_str());
     if pred == "Copy" && matches!(&ty.kind, TypeKind::Borrow { mutable: true, .. }) {
         // §4.1/3.0.4: a unique mutable borrow is moved or implicitly
@@ -1589,7 +1594,7 @@ fn type_contains(head: &str, env: &TypeDefEnv, needle: &str, depth: usize) -> bo
     }
     if let Some(s) = env.structs.get(head) {
         for (_, f) in &s.fields {
-            if type_contains(&type_head(f), env, needle, depth + 1) {
+            if type_contains(&render_type(f), env, needle, depth + 1) {
                 return true;
             }
         }
@@ -1624,13 +1629,13 @@ pub fn check_predicate(
             } else {
                 Err(CertError::new(format!(
                     "forged {pred} certificate for `{}`",
-                    type_head(ty)
+                    render_type(ty)
                 )))
             }
         }
         None => Err(CertError::new(format!(
             "{pred} does not hold for `{}`",
-            type_head(ty)
+            render_type(ty)
         ))),
     }
 }
@@ -1837,6 +1842,22 @@ pub enum FfiSlotKind {
 }
 
 pub fn check_ffi_boundary(cert: &FfiBoundaryCert) -> Result<(), CertError> {
+    check_ffi_boundary_with(cert, true)
+}
+
+/// `check_ffi_boundary`, with the §7.2 header gate made optional.
+///
+/// The gate — "a bind that nobody validated against its C header is not
+/// certified" — is the reason a certificate cannot stand in for evidence. The
+/// only caller allowed to turn it off is one that has already established the
+/// answer itself and reports it better: the preflight ran and said "mismatch"
+/// (`E5003` with clang's words) or "this machine cannot answer" (unchecked,
+/// exit 3). Everything the gate does *not* cover — slot order, CAbi-ness, slot
+/// count — still runs, so turning it off never hides a program defect (D-08).
+pub fn check_ffi_boundary_with(
+    cert: &FfiBoundaryCert,
+    require_header: bool,
+) -> Result<(), CertError> {
     let mut seen_out = false;
     let mut seen_pass = false;
     for (i, slot) in cert.slots.iter().enumerate() {
@@ -1866,7 +1887,7 @@ pub fn check_ffi_boundary(cert: &FfiBoundaryCert) -> Result<(), CertError> {
             }
         }
     }
-    if !cert.header_checked && cert.header_hash.is_none() {
+    if require_header && !cert.header_checked && cert.header_hash.is_none() {
         return Err(CertError::new(format!(
             "bind `{}` was never validated against its C header (E5003)",
             cert.symbol
@@ -1884,11 +1905,6 @@ pub fn check_ffi_boundary(cert: &FfiBoundaryCert) -> Result<(), CertError> {
         }
     }
     Ok(())
-}
-
-/// Predicate names of §4.1 exposed for tooling self-consistency checks.
-pub fn predicate_names() -> &'static [&'static str] {
-    PREDICATES
 }
 
 // ---------------------------------------------------------------------------
@@ -1981,11 +1997,6 @@ where
     } else {
         Err(errors)
     }
-}
-
-/// Label helper for tooling.
-pub fn label_name(l: Label) -> &'static str {
-    l.name()
 }
 
 #[cfg(test)]

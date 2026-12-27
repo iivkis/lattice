@@ -1524,17 +1524,6 @@ impl TypeTable {
         env
     }
 
-    pub fn opaque_facts_of(&self, name: &str) -> Vec<String> {
-        let mut facts = vec!["Pod".to_string(), "Copy".to_string()];
-        if let Some(f) = self.foreign.get(name) {
-            if f.thread_safe {
-                facts.push("Send".into());
-                facts.push("Sync".into());
-            }
-        }
-        facts
-    }
-
     /// Derive and re-check a predicate, returning the certificate.
     pub fn predicate(
         &self,
@@ -1693,28 +1682,6 @@ impl TypeTable {
             }
             _ => None,
         }
-    }
-
-    pub fn shape_env(&self) -> BTreeMap<String, Shape> {
-        let mut env = BTreeMap::new();
-        for (name, s) in &self.structs {
-            let fields = s
-                .fields
-                .iter()
-                .map(|(n, t)| Some((n.clone(), self.shape(t)?)))
-                .collect::<Option<Vec<_>>>();
-            if let Some(fields) = fields {
-                env.insert(
-                    name.clone(),
-                    Shape::Struct {
-                        name: name.clone(),
-                        fields,
-                        repr_c: s.repr_c,
-                    },
-                );
-            }
-        }
-        env
     }
 }
 
