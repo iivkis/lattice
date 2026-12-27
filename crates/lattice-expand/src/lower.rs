@@ -12847,17 +12847,34 @@ impl<'a> Lowerer<'a> {
                 let flag = mode(self, debug);
                 self.fmt_void_call("__lat_str_push_i64", vec![acc, wide, flag], span);
             }
-            "f16" | "bf16" | "f32" | "f64" => {
-                // §12.2 requires shortest-round-trip float rendering, which is a
-                // rendering rule of its own and not a variant of the integer one;
-                // saying so is better than printing a float through the integer
-                // path or refusing it as a missing `Display` impl.
+            "f32" | "f64" => {
+                // §12.2 fixes the text, not only the digits: the shortest decimal
+                // that round-trips, exponent form iff `|x| >= 1e16` or
+                // `0 < |x| < 1e-4`, and in `Debug` a `.` or an exponent always
+                // present. The runtime finds the digits by the same precision
+                // ladder in both executors, so a difference here would be a
+                // backend bug rather than a rounding style.
+                let value = self.materialise(&argument);
+                let flag = mode(self, debug);
+                let target = if head == "f32" {
+                    "__lat_str_push_f32"
+                } else {
+                    "__lat_str_push_f64"
+                };
+                self.fmt_void_call(target, vec![acc, value, flag], span);
+            }
+            "f16" | "bf16" => {
+                // §12.2 names `f32`/`f64` as the float types with a `Display`
+                // impl; the narrower widths have no defined rendering, and
+                // inventing one here would be a rule the specification does not
+                // have (DEVIATIONS D-35).
                 return Err(Diagnostic::new(
                     ErrorCode::Type,
                     span,
                     format!(
-                        "formatting a `{head}` is not implemented: §12.2 requires shortest-round-trip \
-                         float rendering and the expansion has no rule for it yet (DEVIATIONS D-35)"
+                        "formatting a `{head}` is not implemented: §12.2 defines float rendering \
+                         for `f32`/`f64`, and there is no rule for the narrower widths \
+                         (DEVIATIONS D-35)"
                     ),
                 )
                 .with_subcode("FMT_FLOAT"));

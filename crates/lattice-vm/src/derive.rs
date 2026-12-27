@@ -534,11 +534,11 @@ fn debug_value(
             .as_int()
             .map(|value| value.to_string())
             .ok_or_else(|| Trap::Runtime("integer Debug value is not scalar".into())),
-        schema::DeriveType::Float { .. } => {
+        schema::DeriveType::Float { bits } => {
             let value = value
                 .as_float()
                 .ok_or_else(|| Trap::Runtime("float Debug value is not scalar".into()))?;
-            Ok(debug_float(value))
+            Ok(debug_float(value, *bits == 32))
         }
         schema::DeriveType::Str | schema::DeriveType::String => match value {
             Value::Str(text) => Ok(format!("{text:?}")),
@@ -736,21 +736,15 @@ fn sequence_values(value: &Value) -> Result<Vec<Value>, Trap> {
     }
 }
 
-fn debug_float(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".into();
-    }
-    if value == f64::INFINITY {
-        return "inf".into();
-    }
-    if value == f64::NEG_INFINITY {
-        return "-inf".into();
-    }
-    let mut text = format!("{value}");
-    if !text.contains(['.', 'e', 'E']) {
-        text.push_str(".0");
-    }
-    text
+/// `Debug` of a float, rendered exactly as a `{:?}` hole is (§12.2).
+///
+/// The derived traversal and the formatting forms have to agree: a struct field
+/// printed through `format!("{:?}", point)` and the same value printed through
+/// `format!("{:?}", point.x)` are the same float, and two renderings of it would
+/// be two rules where the specification has one. `single` keeps a `f32` field on
+/// the `f32` precision ladder, so `0.1f32` is `0.1` inside a struct too.
+fn debug_float(value: f64, single: bool) -> String {
+    String::from_utf8_lossy(&crate::strbuf::render_float(value, single, true)).into_owned()
 }
 
 #[derive(Clone, Copy)]

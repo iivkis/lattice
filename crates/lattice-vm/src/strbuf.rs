@@ -143,6 +143,101 @@ fn escape_debug(bytes: &[u8], quote: u8) -> Vec<u8> {
     out
 }
 
+/// The shortest decimal digits that parse back to `value` (§12.2).
+///
+/// The loop is the C runtime's (`lat_str_push_float`): widen the precision until
+/// the correctly-rounded decimal parses back to the identical value, which is
+/// the shortest such decimal by construction — a shorter one would have matched
+/// earlier. Both executors therefore agree about a digit, which is what makes a
+/// formatting divergence a backend bug rather than a rounding style.
+fn shortest_digits(value: f64, single: bool) -> (Vec<u8>, i32) {
+    let max = if single { 9 } else { 17 };
+    for precision in 1..=max {
+        let text = format!("{:.*e}", precision - 1, value);
+        let round_trips = if single {
+            text.parse::<f32>()
+                .map(|back| back == value as f32)
+                .unwrap_or(false)
+        } else {
+            text.parse::<f64>()
+                .map(|back| back == value)
+                .unwrap_or(false)
+        };
+        if !round_trips {
+            continue;
+        }
+        let (mantissa, exponent) = text.split_once('e').unwrap_or((text.as_str(), "0"));
+        let mut digits: Vec<u8> = mantissa
+            .bytes()
+            .filter(|byte| byte.is_ascii_digit())
+            .collect();
+        // A trailing zero would mean a shorter precision already matched.
+        while digits.len() > 1 && digits.last() == Some(&b'0') {
+            digits.pop();
+        }
+        return (digits, exponent.parse::<i32>().unwrap_or(0));
+    }
+    // 17 digits (`9` for `f32`) always round-trip; this is unreachable for a
+    // finite value, and the caller has already excluded the non-finite ones.
+    (b"NaN".to_vec(), 0)
+}
+
+/// Render `{}`/`{:?}` of a float (§12.2).
+///
+/// §12.2 fixes the shape of the text, not only its digits: exponent form iff
+/// `|x| >= 1e16` or `0 < |x| < 1e-4`, no trailing `.0` for an integral value in
+/// `Display`, and in `Debug` a `.` or an exponent always present.
+pub fn render_float(value: f64, single: bool, debug: bool) -> Vec<u8> {
+    if value.is_nan() {
+        return b"NaN".to_vec();
+    }
+    // The sign of a zero is not `value < 0`, so read it from the sign bit.
+    let negative = value.is_sign_negative();
+    let magnitude = if negative { -value } else { value };
+    if magnitude.is_infinite() {
+        return if negative {
+            b"-inf".to_vec()
+        } else {
+            b"inf".to_vec()
+        };
+    }
+    let (digits, exponent) = shortest_digits(magnitude, single);
+    let mut out = Vec::with_capacity(32);
+    if negative {
+        out.push(b'-');
+    }
+    let exponent_form = exponent >= 16 || exponent <= -5;
+    if exponent_form {
+        out.push(digits[0]);
+        if digits.len() > 1 {
+            out.push(b'.');
+            out.extend_from_slice(&digits[1..]);
+        }
+        out.push(b'e');
+        out.extend_from_slice(exponent.to_string().as_bytes());
+    } else if exponent >= 0 {
+        let whole = exponent as usize + 1;
+        if digits.len() > whole {
+            out.extend_from_slice(&digits[..whole]);
+            out.push(b'.');
+            out.extend_from_slice(&digits[whole..]);
+        } else {
+            out.extend_from_slice(&digits);
+            out.extend(std::iter::repeat(b'0').take(whole - digits.len()));
+        }
+    } else {
+        out.push(b'0');
+        out.push(b'.');
+        out.extend(std::iter::repeat(b'0').take(-exponent as usize - 1));
+        out.extend_from_slice(&digits);
+    }
+    // `Debug` keeps a `.` or an exponent: `1.0` and `1e16`, but never `1e16.0`.
+    if debug && !exponent_form && !out.contains(&b'.') {
+        out.extend_from_slice(b".0");
+    }
+    out
+}
+
 /// Append bytes to a string value, growing the object's byte block in place.
 ///
 /// A `String` is a heap object at a stable address, so the caller's operand
@@ -287,6 +382,16 @@ pub fn execute(
             quoted.extend_from_slice(&escape_debug(&bytes, b'"'));
             quoted.push(b'"');
             append_bytes(host, &args[0], &quoted)
+        }
+        // §12.2 float rendering: shortest round-trip digits, `Debug` keeping a
+        // `.` or an exponent. `f32` and `f64` are the widths §12.2 names; the
+        // narrower types are refused at lowering, not rendered here.
+        "push_f64" | "push_f32" => {
+            require(args, 3, operation)?;
+            let value = args[1].as_float().unwrap_or(0.0);
+            let debug = args[2].as_int().unwrap_or(0) != 0;
+            let text = render_float(value, operation == "push_f32", debug);
+            append_bytes(host, &args[0], &text)
         }
         "clear" => {
             require(args, 1, operation)?;

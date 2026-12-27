@@ -19,6 +19,16 @@ pub fn main(cap: &Cap[stdio]) -> i64
     println!("{:?}", '\'');
     println!("{:?}", '\n');
     println!();
+    // §12.2 float text: shortest round-trip digits, exponent form iff
+    // |x| >= 1e16 or 0 < |x| < 1e-4, no trailing `.0` in `Display`, and in
+    // `Debug` a `.` or an exponent always present. Both runtimes find the
+    // digits by the same precision ladder, so this line is a differential test
+    // of the two ladders, not only of two printers.
+    println!("{} {} {} {}", 0.0f64, -0.0f64, 1.0f64, 0.1f64);
+    println!("{} {} {}", 1e15f64, 1e16f64, 1e-5f64);
+    println!("{} {}", 3.14159265358979f64, 0.0001f64);
+    println!("{:?} {:?} {:?}", 1e16f64, 2.5f64, 0.0f64);
+    println!("{} {} {:?}", 0.1f32, 3.4028235e38f32, 1.0f32);
     print!("no newline at the end");
     eprintln!("stderr {}", 4u8);
     let text: own String = format!("{} {:?}", 12u32, "ab");

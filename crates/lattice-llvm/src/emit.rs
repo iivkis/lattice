@@ -1077,6 +1077,15 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
             _ => format!("i64 %v{value}"),
         })
     };
+    // A float operand keeps its IR width too (`float` for `f32`, `double` for
+    // the wider ones): the runtime's declaration says which, and the number
+    // being printed decides the digits.
+    let float = |index: usize| -> Option<String> {
+        args.get(index).map(|(value, ty)| match ty {
+            LirTy::Float { bits: 32 } => format!("float %v{value}"),
+            _ => format!("double %v{value}"),
+        })
+    };
     let (symbol, ret, arguments): (String, &str, Vec<String>) = match operation {
         "new" => (e.need_intrinsic("lat_str_new", "ptr", &[]), "ptr", vec![]),
         "from_str" => match arg(0) {
@@ -1170,6 +1179,29 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
+        // §12.2 float rendering: the digits of the shortest round-tripping
+        // decimal are found by the runtime, which follows the same precision
+        // ladder the VM follows (`strbuf.rs`), so both executors agree.
+        "push_f64" | "push_f32" => {
+            let (symbol, ty) = if operation == "push_f32" {
+                ("lat_str_push_f32", "float")
+            } else {
+                ("lat_str_push_f64", "double")
+            };
+            match (arg(0), float(1), num(2)) {
+                (Some(s), Some(v), Some(flag)) => (
+                    e.need_intrinsic(symbol, "void", &["ptr", ty, "i64"]),
+                    "void",
+                    vec![s, v, flag],
+                ),
+                _ => {
+                    e.fail(format!(
+                        "`{operation}` needs the string, a float and a flag"
+                    ));
+                    return;
+                }
+            }
+        }
         "push_debug" => match arg(1) {
             Some(b) => (
                 e.need_intrinsic("lat_str_push_debug", "void", &["ptr", "ptr"]),
