@@ -375,6 +375,39 @@ fn a_projection_borrow(cap: &Cap[stdio]) -> bool
     assert!(text.contains("E2007/THROUGH_BORROW"), "{text}");
     assert!(text.contains("no address for `Inner`"), "{text}");
     assert!(text.contains("h.inner"), "{text}");
+    // The refusal names the fix: a layout is what an aggregate needs to have an
+    // address, and `repr("C")` is how it asks for one.
+    assert!(text.contains("#[repr(\"C\")]"), "{text}");
+}
+
+/// A scalar element of an array has no address to borrow, and the refusal says
+/// so: LIR has no instruction that forms a pointer to a sub-object, so the write
+/// would stay in the callee's copy while native writes into the array. Pinned so
+/// the boundary stays visible (DEVIATIONS D-79).
+#[test]
+fn a_scalar_element_borrow_is_refused() {
+    let src = r#"pub fn poke(b: &mut u8) -> u8
+  eff() cost(time <= 8, work <= 8, mem <= 8)
+{
+  b
+}
+
+#[test]
+fn an_element_borrow(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut xs = Arr::from_static("abcd");
+  poke(&mut xs[1]);
+  xs[1] == 98u8
+}
+"#;
+    let p = scratch("element_borrow", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("E2007/THROUGH_BORROW"), "{text}");
+    assert!(text.contains("no address for `u8`"), "{text}");
+    assert!(text.contains("A scalar element has no address"), "{text}");
 }
 
 /// A `&mut` of a field of a *layout-bearing* aggregate reaches the owner in

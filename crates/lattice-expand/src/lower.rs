@@ -8128,6 +8128,30 @@ impl<'a> Lowerer<'a> {
     /// in the arena, which the VM materialises for every `repr(C)` aggregate
     /// (DEVIATIONS D-79). A scalar and an enum are values on both sides of a
     /// call and have no address to borrow.
+    /// Why a projection borrow has no address, said as the fix rather than as a
+    /// fact: an aggregate without `repr("C")` has no layout to address, while a
+    /// scalar element has no address in LIR at all (there is no instruction that
+    /// forms a pointer to a sub-object).
+    fn projection_borrow_hint(&self, ty: &Type) -> String {
+        let name = head_name(ty);
+        if self.table.structs.contains_key(&name) {
+            return "An aggregate needs a layout to have an address: annotate it \
+                    `#[repr(\"C\")]`, take the borrow of a whole `mut` value, or write the field \
+                    inside the callee and return the value (DEVIATIONS D-79)"
+                .to_string();
+        }
+        if self.table.enums.contains_key(&name) {
+            return "An enum is carried as a value in both executors: take the borrow of a whole \
+                    `mut` value, or write the field inside the callee and return the value \
+                    (DEVIATIONS D-79)"
+                .to_string();
+        }
+        "A scalar element has no address to borrow: LIR has no instruction that forms a \
+         pointer to a sub-object, so pass the whole `mut` value or have the callee return the \
+         new element (DEVIATIONS D-82)"
+            .to_string()
+    }
+
     fn value_has_address(&self, ty: &Type) -> bool {
         if is_addressable_at_runtime(ty) {
             return true;
@@ -11129,12 +11153,10 @@ impl<'a> Lowerer<'a> {
                                         "`&mut` of a projection has no address for `{}`: a write \
                                          through this borrow would stay in the callee's copy \
                                          while native writes into `{}` itself (DEVIATIONS D-79). \
-                                         An aggregate needs a layout to have an address — \
-                                         annotate it `#[repr(\"C\")]` — or take the borrow of a \
-                                         whole `mut` value, or write the field inside the callee \
-                                         and return the value",
+                                         {}",
                                         inner.describe(),
-                                        expr_text(expr)
+                                        expr_text(expr),
+                                        self.projection_borrow_hint(inner)
                                     ),
                                 )
                                 .with_subcode("THROUGH_BORROW"));
