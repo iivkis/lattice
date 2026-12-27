@@ -126,7 +126,10 @@ fn each_backend_is_really_used() {
     let vm = lat(&["test", path, "--backend", "vm"]);
     let text = stdout(&vm);
     assert_eq!(vm.status.code(), Some(0), "{text}");
-    assert!(text.contains("ok      formats_a_derived_debug (vm)"), "{text}");
+    assert!(
+        text.contains("ok      formats_a_derived_debug (vm)"),
+        "{text}"
+    );
     assert!(!text.contains("native"), "{text}");
 
     // Native asked for exactly what does not exist, and names the traversal.
@@ -144,7 +147,10 @@ fn each_backend_is_really_used() {
     let text = stdout(&both);
     assert!(text.contains("native: skipped: E5005"), "{text}");
     assert!(text.contains("no runtime for this target"), "{text}");
-    assert!(text.contains("ok      formats_a_derived_debug (vm)"), "{text}");
+    assert!(
+        text.contains("ok      formats_a_derived_debug (vm)"),
+        "{text}"
+    );
 }
 
 /// A test that answers `false` in both executors is an ordinary failure, not a

@@ -131,6 +131,9 @@ pub fn integer_binop(op: &str, signed: bool) -> Option<Expected> {
         "bit:And" => "and",
         "bit:Or" => "or",
         "bit:Xor" => "xor",
+        // `shl` discards the bits it pushes past the width. The VM computes the
+        // same thing and the only obligation a shift carries is the amount
+        // (§3.3, DEVIATIONS D-75), so this cell is not a checked operation.
         "bit:Shl" => "shl",
         // A logical shift right only exists for an unsigned value: shifting in a
         // sign bit changes the magnitude of a number whose top bit is a magnitude

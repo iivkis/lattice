@@ -29,6 +29,30 @@ fn clean(name: &str, src: &str) {
     assert_eq!(code, 0, "{out}");
 }
 
+/// How many operational checks the emitted IR guards with a runtime trap
+/// (`lat build --target llvm-ir`, counting `call …@lat_trap_…`).
+fn trap_sites(name: &str, src: &str) -> usize {
+    let dir = std::env::temp_dir().join(format!("lat-ghost-soundness-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.lat"));
+    let ir = path.with_extension("ll");
+    std::fs::write(&path, src).unwrap();
+    let out = lat(&[
+        "build",
+        path.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        ir.to_str().unwrap(),
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    std::fs::read_to_string(&ir)
+        .expect("read IR")
+        .lines()
+        .filter(|line| line.contains("= call ") && line.contains("@lat_trap_"))
+        .count()
+}
+
 fn rejected(name: &str, src: &str, diagnostic: &str) {
     let (code, out) = check(name, src);
     assert_eq!(code, 1, "{out}");
@@ -1354,4 +1378,125 @@ pub fn f() -> ret: i64
         &assigned.replace("ret == 30", "ret == 9"),
         "E2002",
     );
+}
+
+/// D-76: a loop body reasons about the state of *this* step. Before the fix the
+/// body inherited the entry definition of `i` (`let mut i = 0u8`), so `i * 3u8`
+/// was a multiplication of zero, `lat check` was silent, and the IR carried no
+/// trap — while the same expression outside a loop trapped.
+#[test]
+fn loop_body_arithmetic_is_checked_against_the_step_not_the_entry() {
+    let source = r#"
+pub fn fill(n: u8) -> u8 {
+  let mut i = 0u8;
+  let mut s = 0u8;
+  while i < n {
+    s = s + i * 3u8 + 1u8;
+    i = i + 1u8;
+  }
+  s
+}
+"#;
+    clean("loop-body-fill", source);
+    let ir = {
+        let dir = std::env::temp_dir().join(format!("lat-ghost-soundness-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("loop-body-fill.lat");
+        let ir = path.with_extension("ll");
+        std::fs::write(&path, source).unwrap();
+        let out = lat(&[
+            "build",
+            path.to_str().unwrap(),
+            "--target",
+            "llvm-ir",
+            "-o",
+            ir.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+        std::fs::read_to_string(&ir).expect("read IR")
+    };
+    // The multiplication and both additions in the body are guarded; the counter
+    // `i = i + 1u8` is not, because `i < n` and `n: u8` really do bound it.
+    assert!(ir.contains("@lat_trap_mul_8_u"), "{ir}");
+    assert_eq!(ir.matches("= call i8 @lat_trap_add_8_u").count(), 2, "{ir}");
+    assert!(
+        ir.contains("declare { i8, i1 } @llvm.umul.with.overflow.i8"),
+        "{ir}"
+    );
+    assert_eq!(
+        trap_sites("loop-body-fill-count", source),
+        3,
+        "one trap per undischarged check in the body"
+    );
+}
+
+/// The positive control for the same change: a counter whose bound comes from the
+/// head's guard stays provable, so a correct loop gains no trap. If the havoc had
+/// dropped the guard, this would trap `i + 1u8` and every correct loop would start
+/// failing.
+#[test]
+fn a_counter_bounded_by_the_loop_guard_needs_no_trap() {
+    let source = r#"
+pub fn count(n: u8) -> u8 {
+  let mut i = 0u8;
+  while i < n {
+    i = i + 1u8;
+  }
+  i
+}
+"#;
+    clean("loop-guard-counter", source);
+    assert_eq!(trap_sites("loop-guard-counter-ir", source), 0);
+}
+
+/// … and a declared invariant is assumed over the same variables, which is the
+/// other half of the closure: `s <= i` makes both body assignments provable even
+/// though `s` itself has no entry value any more.
+#[test]
+fn a_declared_invariant_keeps_the_body_provable_after_the_havoc() {
+    let source = r#"
+pub fn bounded(n: u8) -> u8 {
+  let r = while (i < n) with (i = 0u8, s = 0u8, n0 = n) meas(n0 - i, LINEAR) inv(s <= i) {
+    s = s + 1u8;
+    i = i + 1u8;
+  };
+  i
+}
+"#;
+    clean("loop-invariant-body", source);
+    assert_eq!(trap_sites("loop-invariant-body-ir", source), 0);
+}
+
+/// The `for` head has the same rule as `while`: an outer binding the body assigns
+/// is not the value it had before the loop. `s = s * 3u64` used to be proved from
+/// the entry definition `s = 2u64` (`2 * 3` is a constant, so it stayed linear and
+/// silent) while natively the value grows by a factor of three per iteration.
+#[test]
+fn a_for_body_does_not_inherit_the_entry_value_of_an_outer_binding() {
+    let source = r#"
+pub fn triple_into(n: u64) -> u64 {
+  let mut s = 2u64;
+  let (_, _) = for i in 0..n {
+    s = s * 3u64;
+  };
+  s
+}
+"#;
+    clean("for-body-triple", source);
+    assert_eq!(trap_sites("for-body-triple-ir", source), 1);
+}
+
+/// The same expression outside a loop keeps the two traps it always had: the
+/// closure above changed the loop body, not the checked arithmetic.
+#[test]
+fn the_same_expression_outside_a_loop_still_traps() {
+    let source = r#"
+pub fn tripled(i: u8) -> u8 {
+  i * 3u8
+}
+"#;
+    clean("outside-loop-tripled", source);
+    // Two endpoint obligations, one trap: `3*i >= -1` is discharged for an
+    // unsigned value, `3*i <= 255` is not.
+    assert_eq!(trap_sites("outside-loop-tripled-ir", source), 1);
 }
