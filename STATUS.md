@@ -55,9 +55,9 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Форматирование сверено прокси-оракулом (wasm-сборка `rustfmt`, edition 2021): он воспроизводит все 157 неизменённых `.rs` файлов дерева байт в байт, и по его выводу выправлены 7 файлов этой ветки — 0 расхождений осталось. Дерево собирается без предупреждений, но **пока CI не подтвердил гейт, это расхождение, а не «чисто»** |
-| `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **1094 passed, 0 failed, 74 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
+| `cargo fmt --all -- --check` | **чисто, и подтверждено с двух сторон.** В CI гейт проходит; локально `cargo-fmt` нет, поэтому его заменяет `scripts/fmt-check.sh` — rustfmt-on-wasm из npm (`@scalar/rust-fmt`), который воспроизводит все **174** `.rs` файла в `crates/` байт в байт. По его диффу (взят из прогона CI, 31 хунк в 10 файлах) дерево и приведено к норме: правила простые — аргументы вызова шире 60 колонок уходят в вертикаль по одному на строку, а `vec![…]`, влезающий в 60, собирается в одну строку |
+| `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто в CI** (первый прогон, где линт вообще запустился: до этого `format` падал первым). Восемь находок, копившихся за красным fmt, исправлены: лишние `&` в `LirInstr::Update` и `standard_trait`, `return` в конце ветки, `clone` у `Copy`-типа `Label`, две одинаковые ветки в выборе `target`, `allow` с причиной у `lower_result_branch`. Локально `cargo-clippy` нет, шаг печатается как `skipped` |
+| `cargo test --workspace --offline --all-targets` | **1101 passed, 0 failed, 74 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | D-35 targeted | **29 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 18 — рендеринг (включая таблицу float-границ и паритет двух лестниц точности), паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
@@ -70,7 +70,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat` и `vm == llvm (format!)` — 7 на `scripts/fmt.lat` (сравниваются печатные байты, включая float, не только код возврата); `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --backend both` — **3/3 tests agree (vm == native)**; `tests/backend.rs` **10/10** |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
-| targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |
+| `scripts/gates.sh` (полный прогон) | **passed=11 failed=0 skipped=1** за 94 с; `skipped` — только `clippy` (его в этом тулчейне нет, его проверяет CI) |
 
 ### Тело из контракта: `derived;`
 

@@ -69,11 +69,29 @@ export RUSTFLAGS="-C link-self-contained=no -C link-arg=-fuse-ld=bfd"
 `crt`-объекты собственной сборки). Флаги нужны и для `cargo test`, потому что
 каждый CLI-тест запускает процесс `lat`.
 
-**rustfmt и clippy в этом колесе нет.** Поэтому локальный `cargo fmt --check` и
-`cargo clippy` недоступны — это не «чисто», а «не проверено»; форматирование и
-линт проверяет CI (`.github/workflows/ci.yml`). Не утверждай, что они проходят,
-если они не запускались; правь форматирование по правилам rustfmt и смотри
-результат в CI-аннотациях.
+**rustfmt и clippy колесо не ставит** (`rustc-bin` даёт только `rustc` и
+`cargo`, `rustup` и `static.rust-lang.org` недоступны). Форматирование всё равно
+проверяется здесь, а не на глаз: `scripts/fmt-check.sh` гоняет rustfmt-on-wasm
+(`@scalar/rust-fmt` из npm, plain Node, без тулчейна; кэш в
+`$HOME/.cache/lattice-fmt`) и печатает дифф, ~3 с на дерево. Измерено
+2026-12-27: через этот пакет rustfmt воспроизводит все 174 `.rs` файла в
+`crates/` байт в байт, и то же дерево проходит `cargo fmt --all -- --check` в CI
+— то есть проверка настоящая. Настоящий `cargo fmt`, если он рядом есть,
+запускается вместо wasm-сборки. С `clippy` такого запасного пути нет: линт
+проверяет только CI. Не утверждай, что форматирование или линт проверены, если
+не запускались `scripts/fmt-check.sh` и CI соответственно.
+
+Находки CI читаются через API прогона, а не из лога (лог отдаётся через
+хранилище GitHub, из песочницы недоступное):
+
+```sh
+gh api repos/iivkis/lattice/actions/runs/<run> -q '.jobs[0].id'   # id джобы
+gh api repos/iivkis/lattice/check-runs/<job>/annotations          # находки
+```
+
+`clippy` печатает туда каждую находку; шаг `format` — только `файл:строка`, а
+весь дифф rustfmt кладёт в summary шага. Прежде чем гонять CI ради диффа,
+попробуй `scripts/fmt-check.sh`: он отвечает на тот же вопрос локально.
 
 ## clang
 
@@ -119,10 +137,12 @@ export PATH="$HOME/.local/bin:$PATH"        # clang --version -> clang 22.1.8
 бессмысленно — оба занимают все ядра. Стоимость обязательств перестала быть
 доминантой после D-68 (box-фрагмент вместо полного LP по всему контексту).
 
-В песочнице без rustfmt/clippy `scripts/gates.sh` падает на шаге fmt — это
-ожидаемо; при таком окружении ориентируйся на прогон `cargo test --workspace`,
-`lat test --suite all`, `lat conformance --op-matrix all`, `lat audit-repo` и
-`scripts/native-check.sh`, а fmt/clippy оставь CI.
+В песочнице без clippy `scripts/gates.sh` не падает и не врёт: ступень линта
+печатается как `skipped` и в сумму не идёт (`passed=11 failed=0 skipped=1` на
+полном прогоне), а последняя строка говорит, кем она проверяется: CI. Код
+выхода 3 у любой ступени означает «эта среда не может ответить», и это
+отличается от «провалено». Форматирование при этом проверяется по-настоящему —
+через `scripts/fmt-check.sh`.
 Не запускай его после каждой правки: итерируй точечно, а полный прогон делай
 один раз перед коммитом.
 
@@ -134,8 +154,8 @@ export PATH="$HOME/.local/bin:$PATH"        # clang --version -> clang 22.1.8
 - `lat test --suite <1..33>` — один приёмочный сьют;
 - `lat run prog.lat` и `lat build prog.lat --target llvm -o prog.bin` — одна
   программа в двух исполнителях;
-- `bash scripts/gates.sh --quick` — дешёвое подмножество (~20 с): build, fmt,
-  clippy, unit-тесты VM, `audit-repo`, `native-check.sh`.
+- `bash scripts/gates.sh --quick` — дешёвое подмножество (~10 с): build, fmt,
+  clippy, unit-тесты VM, `audit-repo`, `native-check.sh`, `cross-check.sh`.
 
 Быстрое, что не входит в `--quick`: `lat conformance` (0.3 с на матрицу — его
 можно гонять когда угодно), `cli-inventory` (5 с).

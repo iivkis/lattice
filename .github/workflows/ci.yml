@@ -65,13 +65,15 @@ jobs:
       # ~1 s: a formatting failure should not wait for a build.
       - name: format
         run: |
-          # The diff itself goes out as annotations: the check-run API is
-          # readable where the log is not, and a `file:line` without the text is
-          # not a repair. Each hunk starts with its own `Diff in …` line, so the
-          # annotations name the hunks and carry them. Why the text has to
-          # travel this way, and why in pieces: scripts/fmt-report.sh.
+          # Print each mismatch as an annotation (file:line) so the check-run
+          # API shows where rustfmt differs, not just the exit code. A line
+          # number is not a repair, so the diff itself also goes to the step
+          # summary: `scripts/fmt-check.sh` checks formatting in the container
+          # this repository is developed in, but the text rustfmt would have
+          # written is only computed where rustfmt runs.
           if ! cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1; then
-            bash scripts/fmt-report.sh "$RUNNER_TEMP/fmt.txt"
+            grep -E '^Diff in ' "$RUNNER_TEMP/fmt.txt" | head -20 \
+              | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
             {
               echo '### `cargo fmt --all -- --check`'
               echo

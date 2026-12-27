@@ -59,19 +59,31 @@ pass=0
 fail=0
 rows=()
 
+skip=0
+
+# Exit status 3 means "this environment cannot answer": the gate is reported as
+# `skipped`, not as a pass and not as a failure. A green row for a tool that never
+# executed would be a lie, and a red row for a tool that is simply not installed
+# hides the rows that do mean something.
 run() {
     local name=$1
     shift
     local log
     log=$(mktemp)
-    local start end status
+    local start end status rc
     start=$(date +%s)
     if "$@" >"$log" 2>&1; then
         status=ok
         pass=$((pass + 1))
     else
-        status=FAILED
-        fail=$((fail + 1))
+        rc=$?
+        if [ "$rc" -eq 3 ]; then
+            status=skipped
+            skip=$((skip + 1))
+        else
+            status=FAILED
+            fail=$((fail + 1))
+        fi
     fi
     end=$(date +%s)
     rows+=("$(printf '%-34s %-7s %4ss' "$name" "$status" "$((end - start))")")
@@ -83,11 +95,21 @@ run() {
     fi
 }
 
+# `cargo fmt` and `cargo clippy` come with rustup, which the PyPI toolchain in
+# this container does not have. Formatting is still checked for real: the wasm
+# rustfmt behind `scripts/fmt-check.sh` reproduces the tree byte for byte, so the
+# fmt row is a check here, not a promise. Clippy has no such fallback and says so
+# (exit 3 → `skipped`); CI is where it runs.
+clippy_gate() {
+    cargo clippy --version >/dev/null 2>&1 || return 3
+    cargo clippy --workspace --offline --all-targets -- -D warnings
+}
+
 # The CLI binary is shared by every step below, so build it once.
 run "build (workspace)" cargo build --offline --workspace
 
-run "fmt" cargo fmt --all -- --check
-run "clippy -D warnings" cargo clippy --workspace --offline --all-targets -- -D warnings
+run "fmt" bash scripts/fmt-check.sh
+run "clippy -D warnings" clippy_gate
 run "vm unit tests" cargo test --offline -p lattice-vm --lib
 
 if [ "$quick" -eq 0 ]; then
@@ -112,5 +134,8 @@ echo
 echo "gate profile ($([ "$quick" -eq 1 ] && echo "quick" || echo "full")):"
 printf '%s\n' "${rows[@]}"
 echo
+if [ "$skip" -gt 0 ]; then
+    echo "skipped=$skip (this toolchain has no clippy: CI is the only place it runs)"
+fi
 echo "passed=$pass failed=$fail"
 [ "$fail" -eq 0 ] || exit 1

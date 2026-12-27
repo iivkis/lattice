@@ -84,6 +84,14 @@ GitHub's runner, `fmt --check` → `cargo clippy --workspace --all-targets` →
 `scripts/native-check.sh`. The workflow enforces `RUSTFLAGS=-D warnings`; the
 native script checks what the host toolchain can actually do.
 
+Formatting is checked in the development container too, which has `rustc` and
+`cargo` but no `cargo-fmt`: [`scripts/fmt-check.sh`](scripts/fmt-check.sh) runs
+rustfmt-on-wasm (one npm package, plain Node) over `crates/` and prints a diff —
+measured byte-for-byte identical to `cargo fmt --check` on the whole tree. When CI
+reports a formatting failure anyway, the step lists each hunk as an annotation
+and puts the whole diff in the step summary, so the expected text is readable
+without downloading the log.
+
 What made it fast, measured rather than assumed:
 
 | Choice | Effect |
