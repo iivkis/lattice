@@ -165,7 +165,19 @@ fn lit_ty(l: &LitVal) -> LirTy {
         LitVal::Bool(_) => LirTy::Bool,
         LitVal::Char(_) => LirTy::int(32, false),
         LitVal::Unit => LirTy::Unit,
-        LitVal::Str(_) | LitVal::Bytes(_) | LitVal::Hash(_) | LitVal::Sym(_) => LirTy::Ptr {
+        LitVal::Str(_) => LirTy::Slice {
+            elem: Box::new(LirTy::int(8, false)),
+            mutable: false,
+            text: true,
+        },
+        LitVal::Bytes(_) => LirTy::Slice {
+            elem: Box::new(LirTy::int(8, false)),
+            mutable: false,
+            text: false,
+        },
+        // A symbol and a hash literal are also enum tags, where the value is the
+        // tag slot and not a view on text (D-01.5).
+        LitVal::Hash(_) | LitVal::Sym(_) => LirTy::Ptr {
             to: Box::new(LirTy::int(8, false)),
             mutable: false,
         },
@@ -362,7 +374,14 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 "i128" => LirTy::int(128, true),
                 "f32" => LirTy::Float { bits: 32 },
                 "f64" => LirTy::Float { bits: 64 },
-                "CStr" | "Str" | "str" | "String" | "Vec" | "DynVec" | "Ptr" => LirTy::Ptr {
+                // `&str` is a view of bytes, with the one bit that says the
+                // bytes are text (D-01.4/D-01.5).
+                "Str" | "str" => LirTy::Slice {
+                    elem: Box::new(LirTy::int(8, false)),
+                    mutable: false,
+                    text: true,
+                },
+                "CStr" | "String" | "Vec" | "DynVec" | "Ptr" => LirTy::Ptr {
                     to: Box::new(LirTy::int(8, false)),
                     mutable: false,
                 },
@@ -384,6 +403,7 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
         TypeKind::Slice(element) => Some(LirTy::Slice {
             elem: Box::new(stored_lir_ty(element, env)?),
             mutable: false,
+            text: false,
         }),
         TypeKind::Tuple(ts) => {
             let mut layouts = Vec::new();
@@ -418,12 +438,26 @@ fn borrow_lir_ty(inner: &Type, mutable: bool, env: &LayoutEnv) -> Option<LirTy> 
         LirTy::Int { .. } | LirTy::Float { .. } | LirTy::Bool => Some(to),
         // `&[T]` is a slice value: the borrow of a slice carries no second
         // indirection, only mutability.
-        LirTy::Slice { elem, .. } => Some(LirTy::Slice { elem, mutable }),
+        LirTy::Slice { elem, text, .. } => Some(LirTy::Slice {
+            elem,
+            mutable,
+            text,
+        }),
         _ => Some(LirTy::Ptr {
             to: Box::new(to),
             mutable,
         }),
     }
+}
+
+/// Whether a view is text. The answer comes from the declared type of the
+/// result — `&str` says text, `&[T]` says bytes — and never from the bytes
+/// themselves (D-01.5).
+fn view_is_text(ins: &CoreInstr, env: &LayoutEnv) -> bool {
+    ins.result_ty
+        .as_ref()
+        .and_then(|t| stored_lir_ty(t, env))
+        .is_some_and(|t| matches!(t, LirTy::Slice { text: true, .. }))
 }
 
 /// The element type of a slice view: the `T` of the result's `&[T]`.
@@ -1796,6 +1830,7 @@ fn translate(
                         begin: a(ctx, 1)?,
                         end: a(ctx, 2)?,
                         elem,
+                        text: view_is_text(ins, &opts.layout),
                     },
                     true,
                 ),
@@ -1818,6 +1853,7 @@ fn translate(
                 begin: a(ctx, 1)?,
                 end: a(ctx, 2)?,
                 elem: elem_lir_ty(ty),
+                text: view_is_text(ins, &opts.layout),
             },
             true,
         ),
@@ -1827,6 +1863,7 @@ fn translate(
                 begin: a(ctx, 1)?,
                 length: a(ctx, 2)?,
                 elem: elem_lir_ty(ty),
+                text: view_is_text(ins, &opts.layout),
             },
             true,
         ),

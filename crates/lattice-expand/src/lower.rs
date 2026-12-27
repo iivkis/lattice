@@ -7691,7 +7691,7 @@ impl<'a> Lowerer<'a> {
         {
             if matches!(
                 method.name.as_str(),
-                "as_bytes" | "as_mut_bytes" | "as_slice"
+                "as_bytes" | "as_mut_bytes" | "as_slice" | "as_str"
             ) && call_args.is_empty()
             {
                 let len = LinExpr::var(format!("#len({})", expr_text(recv)));
@@ -14150,6 +14150,27 @@ impl<'a> Lowerer<'a> {
         self.fmt_void_call("__lat_str_push", vec![acc, literal], span);
     }
 
+    /// The bytes of an owned `String` as a `&str` view (§12.2 `as_str`): an
+    /// address and a length in one value, so a reader never has to know how the
+    /// producer stores its length (D-01.5).
+    fn string_view(&mut self, object: ValueId, span: Span) -> ValueId {
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_as_str".into()),
+                nargs: 1,
+            },
+            vec![object],
+            vec![],
+        );
+        self.annotate_call(
+            value,
+            vec![],
+            vec![borrowed_type(path_type("str", span), span)],
+            BTreeMap::new(),
+        );
+        value
+    }
+
     /// Append one `{}`/`{:?}` hole, rendered by its static type.
     fn fmt_push_value(
         &mut self,
@@ -14168,6 +14189,13 @@ impl<'a> Lowerer<'a> {
         match head.as_str() {
             "str" | "String" => {
                 let value = self.materialise(&argument);
+                // A `String` is an object, a `&str` is a view: printing shows the
+                // bytes, so the object is `as_str()`-ed first (D-01.5).
+                let value = if head == "String" {
+                    self.string_view(value, span)
+                } else {
+                    value
+                };
                 let target = if debug {
                     "__lat_str_push_debug"
                 } else {
@@ -16891,21 +16919,54 @@ impl<'a> Lowerer<'a> {
                 })
             }
             // The receiver *is* the string for `String`, `&str` and the path
-            // types: their bytes start at the pointer and the runtime header sits
-            // in front of them. A buffer has no such header — its length is its
-            // own eight-byte prefix — so handing it over as a `&str` read the
-            // allocation as the length (`s.as_str().len()` answered 16 for an
-            // empty `StringBuf[8]`). That is refused rather than answered
-            // (DEVIATIONS D-01.4).
-            "as_str" if matches!(head.as_str(), "StringBuf" | "ByteBuf" | "DynVec") => {
+            // types: their bytes start at the pointer and the runtime header
+            // sits in front of them. A buffer has no such header — its length is
+            // its own eight-byte prefix — so a view of it is `SliceAt` from that
+            // prefix. Declared `&str`, so the value itself says it is text
+            // (DEVIATIONS D-01.4/D-01.5).
+            "as_str" if head.as_str() == "StringBuf" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_str` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let header = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let first =
+                    self.const_operand(i128::from(buffer_data_offset(1)), path_type("u64", span));
+                let view_ty = borrowed_type(path_type("str", span), span);
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![ops[0], first, length],
+                    Vec::new(),
+                    view_ty.clone(),
+                );
+                Ok(Typed {
+                    op: Operand::Value(data),
+                    ty: view_ty,
+                    label: Label::Public,
+                })
+            }
+            // Bytes are not text: a `ByteBuf` view says `&[u8]`, and calling
+            // it a string would be the substitution this ABI exists to
+            // prevent. A vector is not text either, and has `as_slice`.
+            "as_str" if matches!(head.as_str(), "ByteBuf" | "DynVec") => {
                 Err(Diagnostic::new(
                     ErrorCode::Type,
                     span,
                     format!(
-                        "`{head}::as_str` needs a string view: a native `&str` is read through \
-                         the runtime header that sits before its bytes, and a buffer's own \
-                         prefix is its dynamic length instead — the view that carries a length \
-                         is not in the ABI yet (DEVIATIONS D-01.4)"
+                        "`{head}::as_str` is not a string: the view that carries a length \
+                         exists now, and its kind is part of the type — a byte buffer is \
+                         `&[u8]` (`as_bytes`) and a vector is `&[T]` (`as_slice`) \
+                         (DEVIATIONS D-01.5)"
                     ),
                 )
                 .with_subcode("TYPE_MISMATCH"))

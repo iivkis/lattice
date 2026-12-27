@@ -81,6 +81,14 @@ fn bytes_of(host: &dyn DerivedHost, value: &Value) -> Result<Vec<u8>, Trap> {
             }
             Ok(host.arena().read(data, 0, len)?.to_vec())
         }
+        // A `&str`/`&[u8]` view: its own bytes and count, so a view of a buffer's
+        // inline bytes reads exactly those (D-01.4/D-01.5).
+        Value::Slice { ptr, len, .. } => {
+            if *len == 0 {
+                return Ok(Vec::new());
+            }
+            Ok(host.arena().read(*ptr, 0, *len as usize)?.to_vec())
+        }
         other => Err(Trap::Unsupported(format!(
             "`{other:?}` is not a string value"
         ))),
@@ -351,17 +359,32 @@ pub fn execute(
             };
             Ok(DerivedResult::plain(Value::Int(i128::from(len))))
         }
+        // `String::as_str()` (§12.2) is a view on the object's bytes: the address
+        // of the payload and its count, with no copy (D-01.5).
         "as_str" => {
             require(args, 1, operation)?;
             match &args[0] {
-                // Already a copy-valued string: the identity is the same bytes.
-                Value::Str(text) => Ok(DerivedResult::plain(Value::Str(text.clone()))),
+                Value::Ptr(ptr) => {
+                    let len = read_u64(host, *ptr, LEN_OFFSET)?;
+                    let data = read_u64(host, *ptr, DATA_OFFSET)? as u32;
+                    Ok(DerivedResult::plain(Value::Slice {
+                        ptr: data,
+                        len,
+                        text: true,
+                    }))
+                }
+                // A copy-valued string has no address of its own, so the view
+                // materialises its bytes once.
                 value => {
                     let bytes = bytes_of(host, value)?;
-                    let text = String::from_utf8(bytes).map_err(|_| {
-                        Trap::Runtime("string bytes are not valid UTF-8".to_string())
-                    })?;
-                    Ok(DerivedResult::plain(Value::Str(text)))
+                    let len = bytes.len() as u64;
+                    let ptr = host.arena_mut().alloc(bytes.len().max(1))?;
+                    host.arena_mut().write(ptr, 0, &bytes)?;
+                    Ok(DerivedResult::plain(Value::Slice {
+                        ptr,
+                        len,
+                        text: true,
+                    }))
                 }
             }
         }
@@ -516,7 +539,17 @@ mod tests {
         let len = execute("__lat_str_len", &[Value::Ptr(object)], &mut h).unwrap();
         assert_eq!(len.value, Value::Int(6));
         let text = execute("__lat_str_as_str", &[Value::Ptr(object)], &mut h).unwrap();
-        assert_eq!(text.value, Value::Str("abcdef".to_string()));
+        // `as_str` is a view on the object's bytes, not a copy of them.
+        let data = read_u64(&h, object, DATA_OFFSET).unwrap() as u32;
+        assert_eq!(
+            text.value,
+            Value::Slice {
+                ptr: data,
+                len: 6,
+                text: true
+            }
+        );
+        assert_eq!(h.arena.read(data, 0, 6).unwrap(), b"abcdef");
     }
 
     /// Crossing the capacity boundary reallocates the bytes, not the object.
@@ -538,11 +571,15 @@ mod tests {
         let after = read_u64(&h, object, DATA_OFFSET).unwrap();
         assert_ne!(before, after, "the byte block moved");
         let text = execute("__lat_str_as_str", &[Value::Ptr(object)], &mut h).unwrap();
-        let Value::Str(text) = text.value else {
-            panic!("a string");
+        let Value::Slice { ptr, len, text } = text.value else {
+            panic!("a string view");
         };
-        assert_eq!(text.len(), 128);
-        assert!(text.starts_with(&"x".repeat(64)) && text.ends_with(&"y".repeat(64)));
+        assert!(text, "`as_str` yields text, not bytes");
+        assert_eq!(ptr, after as u32, "the view follows the bytes, not the object");
+        assert_eq!(len, 128);
+        let bytes = h.arena.read(ptr, 0, len as usize).unwrap();
+        assert!(bytes.starts_with("x".repeat(64).as_bytes()));
+        assert!(bytes.ends_with("y".repeat(64).as_bytes()));
     }
 
     /// `clear` keeps the allocation and reports an empty string.

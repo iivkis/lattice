@@ -1107,27 +1107,37 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
-        "buf_from_str" => match (arg(0), num(1), num(2), arg(3)) {
-            (Some(base), Some(shift), Some(cap), Some(src)) => (
-                e.need_intrinsic(
-                    "lat_buf_from_str",
+        "buf_from_str" => match (arg(0), num(1), num(2), args.get(3)) {
+            (Some(base), Some(shift), Some(cap), Some((value, ty))) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic(
+                        "lat_buf_from_str",
+                        "i64",
+                        &["ptr", "i64", "i64", "ptr", "i64"],
+                    ),
                     "i64",
-                    &["ptr", "i64", "i64", "ptr"],
-                ),
-                "i64",
-                vec![base, shift, cap, src],
-            ),
+                    vec![base, shift, cap, p, n],
+                )
+            }
             _ => {
                 e.fail("`from_str` needs a destination, a shift, a capacity and a source");
                 return;
             }
         },
-        "from_str" => match arg(0) {
-            Some(a) => (
-                e.need_intrinsic("lat_str_from_str", "ptr", &["ptr"]),
-                "ptr",
-                vec![a],
-            ),
+        "from_str" => match args.first() {
+            Some((value, ty)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_from_str", "ptr", &["ptr", "i64"]),
+                    "ptr",
+                    vec![p, n],
+                )
+            }
             None => {
                 e.fail("`String::from_str` needs a `&str` operand");
                 return;
@@ -1146,8 +1156,8 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
         },
         "as_str" => match arg(0) {
             Some(a) => (
-                e.need_intrinsic("lat_str_as_str", "ptr", &["ptr"]),
-                "ptr",
+                e.need_intrinsic("lat_str_as_str", "{ ptr, i64 }", &["ptr"]),
+                "{ ptr, i64 }",
                 vec![a],
             ),
             None => {
@@ -1155,12 +1165,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
-        "push" => match (arg(0), arg(1)) {
-            (Some(a), Some(b)) => (
-                e.need_intrinsic("lat_str_push", "void", &["ptr", "ptr"]),
-                "void",
-                vec![a, b],
-            ),
+        "push" => match (arg(0), args.get(1)) {
+            (Some(a), Some((value, ty))) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_push", "void", &["ptr", "ptr", "i64"]),
+                    "void",
+                    vec![a, p, n],
+                )
+            }
             _ => {
                 e.fail("`String::push_str` needs the string and a `&str`");
                 return;
@@ -1236,12 +1251,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 }
             }
         }
-        "push_debug" => match arg(1) {
-            Some(b) => (
-                e.need_intrinsic("lat_str_push_debug", "void", &["ptr", "ptr"]),
-                "void",
-                vec![arg(0).unwrap_or_default(), b],
-            ),
+        "push_debug" => match args.get(1) {
+            Some((value, ty)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_push_debug", "void", &["ptr", "ptr", "i64"]),
+                    "void",
+                    vec![arg(0).unwrap_or_default(), p, n],
+                )
+            }
             None => {
                 e.fail("`push_debug` needs the string and a `&str`");
                 return;
@@ -1286,6 +1306,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
         (Some(dst), "i64") => {
             let _ = writeln!(e.out, "  %v{dst} = call i64 {call}");
             e.types.insert(dst, LirTy::u64());
+        }
+        (Some(dst), "{ ptr, i64 }") => {
+            let _ = writeln!(e.out, "  %v{dst} = call {{ ptr, i64 }} {call}");
+            e.types.insert(
+                dst,
+                LirTy::Slice {
+                    elem: Box::new(LirTy::int(8, false)),
+                    mutable: false,
+                    text: true,
+                },
+            );
         }
         (Some(dst), _) => {
             let _ = writeln!(e.out, "  %v{dst} = call ptr {call}");
@@ -1349,6 +1380,28 @@ fn operand_ptr(e: &mut Emitter, value: u32, tag: u32) -> String {
     }
 }
 
+/// `(address, length)` of a `&str` operand as two C arguments. A text view is a
+/// slice value, so the runtime reads the bytes it is told about and never a
+/// header the producer happens not to have (DEVIATIONS D-01.5).
+fn text_parts(e: &mut Emitter, value: u32, ty: &LirTy) -> Option<(String, String)> {
+    if !matches!(ty, LirTy::Slice { .. }) {
+        e.fail(format!(
+            "a `&str` operand is not a view ({ty:?}): its length has no representation"
+        ));
+        return None;
+    }
+    let tag = e.fresh_temp()?;
+    let _ = writeln!(
+        e.out,
+        "  %txt_ptr{tag} = extractvalue {{ ptr, i64 }} %v{value}, 0"
+    );
+    let _ = writeln!(
+        e.out,
+        "  %txt_len{tag} = extractvalue {{ ptr, i64 }} %v{value}, 1"
+    );
+    Some((format!("ptr %txt_ptr{tag}"), format!("i64 %txt_len{tag}")))
+}
+
 fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
     // A void instruction still needs distinct temporary names. In particular,
     // `par_map` emits one store per element and all of those stores have no LIR
@@ -1394,10 +1447,26 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             };
             if let Some(bytes) = literal_bytes {
                 let global = e.string_pointer(&bytes);
+                let data = format!("%litdata{tag}");
                 let _ = writeln!(
                     e.out,
-                    "  {v} = getelementptr inbounds i8, ptr {global}, i64 {LIT_HEADER_BYTES}"
+                    "  {data} = getelementptr inbounds i8, ptr {global}, i64 {LIT_HEADER_BYTES}"
                 );
+                if matches!(ty, LirTy::Slice { .. }) {
+                    // Text and bytes are views: the literal's data and how many
+                    // bytes it has, as one value (D-01.4/D-01.5).
+                    let n = bytes.len();
+                    let _ = writeln!(
+                        e.out,
+                        "  %litpair{tag} = insertvalue {{ ptr, i64 }} undef, ptr {data}, 0"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = insertvalue {{ ptr, i64 }} %litpair{tag}, i64 {n}, 1"
+                    );
+                } else {
+                    let _ = writeln!(e.out, "  {v} = getelementptr inbounds i8, ptr {data}, i64 0");
+                }
                 return;
             }
             let text = match (lit, ty) {
@@ -1466,6 +1535,40 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     ty.clone()
                 };
                 e.types.insert(dst, result);
+            }
+            // Two views compare by their bytes (D-01.5): `icmp` has no ordering
+            // on a pair, so the runtime compares and the answer is a predicate
+            // against its result.
+            if op.starts_with("cmp:") && matches!(e.ty_of(lhs), LirTy::Slice { .. }) {
+                let lhs_ty = e.ty_of(lhs);
+                let rhs_ty = e.ty_of(rhs);
+                // `text_parts` reports a non-view operand itself; a failed
+                // comparison emits nothing rather than a malformed call.
+                let (Some((lp, ln)), Some((rp, rn))) = (
+                    text_parts(e, *lhs, &lhs_ty),
+                    text_parts(e, *rhs, &rhs_ty),
+                ) else {
+                    return;
+                };
+                let cmp = e.need_intrinsic("lat_view_cmp", "i64", &["ptr", "i64", "ptr", "i64"]);
+                let _ = writeln!(
+                    e.out,
+                    "  %viewcmp{tag} = call i64 @{cmp}({lp}, {ln}, {rp}, {rn})"
+                );
+                let pred = match op.trim_start_matches("cmp:") {
+                    "Eq" => "eq",
+                    "Ne" => "ne",
+                    "Lt" => "slt",
+                    "Le" => "sle",
+                    "Gt" => "sgt",
+                    "Ge" => "sge",
+                    other => {
+                        e.fail(format!("unknown comparison `cmp:{other}` on a view"));
+                        return;
+                    }
+                };
+                let _ = writeln!(e.out, "  {v} = icmp {pred} i64 %viewcmp{tag}, 0");
+                return;
             }
             // A comparison yields `bool`, so its operands' type is the operand's
             // own, not the result's.
@@ -1946,6 +2049,13 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             let _ = writeln!(e.out, "  {v} = call ptr @{f}(i64 {size})");
         }
         LirInstr::Free(v0) => {
+            // A view borrows the bytes it points into; releasing it would free
+            // a block the view does not own (the VM's `free_value` says the
+            // same).  Only an owning pointer reaches `lat_free`.
+            if matches!(e.types.get(v0), Some(LirTy::Slice { .. })) {
+                let _ = writeln!(e.out, "  ; free of a view: nothing to release");
+                return;
+            }
             let f = e.need_intrinsic("lat_free", "void", &["ptr"]);
             let _ = writeln!(e.out, "  call void @{f}(ptr %v{v0})");
         }
@@ -2044,12 +2154,14 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             begin,
             end,
             elem,
+            text,
         }
         | LirInstr::SliceAt {
             base,
             begin,
             length: end,
             elem,
+            text,
         } => {
             // A slice value is `{ ptr, i64 }`: the address of the first live
             // element and the count. `MakeSlice` counts `end - begin`;
@@ -2061,6 +2173,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     LirTy::Slice {
                         elem: Box::new(elem.clone()),
                         mutable: true,
+                        text: *text,
                     },
                 );
             }

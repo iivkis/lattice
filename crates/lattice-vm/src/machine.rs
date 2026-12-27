@@ -309,6 +309,11 @@ pub struct Machine<'p> {
     /// runner) decides when they reach a terminal.
     out: Vec<u8>,
     err: Vec<u8>,
+    /// Addresses of literal text and bytes, one block per distinct literal. A
+    /// literal is a view on its own bytes (`Value::Slice`), so the bytes need an
+    /// address; one block per literal means a literal in a loop does not leak a
+    /// block per iteration (D-01.5).
+    text: std::collections::BTreeMap<Vec<u8>, u32>,
 }
 
 impl crate::derive::DerivedHost for Machine<'_> {
@@ -377,7 +382,61 @@ impl<'p> Machine<'p> {
             vectors: std::collections::BTreeMap::new(),
             out: Vec::new(),
             err: Vec::new(),
+            text: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// The bytes of a slice value, borrowed from the arena.
+    fn slice_bytes(&self, value: &Value) -> Result<Vec<u8>, Trap> {
+        match value {
+            Value::Slice { ptr, len, .. } => {
+                if *len == 0 {
+                    return Ok(Vec::new());
+                }
+                Ok(self.arena.read(*ptr, 0, *len as usize)?.to_vec())
+            }
+            other => Err(Trap::Unsupported(format!(
+                "`{other:?}` is not a view of bytes"
+            ))),
+        }
+    }
+
+    /// Compare two views byte by byte, the way the native runtime's `memcmp`
+    /// does, and answer the LIR predicate.
+    fn slice_cmp(&self, pred: &str, a: &Value, b: &Value) -> Result<bool, Trap> {
+        let x = self.slice_bytes(a)?;
+        let y = self.slice_bytes(b)?;
+        let order = x.cmp(&y);
+        Ok(match pred {
+            "Eq" => order.is_eq(),
+            "Ne" => order.is_ne(),
+            "Lt" => order.is_lt(),
+            "Le" => order.is_le(),
+            "Gt" => order.is_gt(),
+            "Ge" => order.is_ge(),
+            other => return Err(Trap::Unsupported(format!("cmp:{other}"))),
+        })
+    }
+
+    /// A view on a literal's bytes, allocating the block once per distinct
+    /// literal. The bytes outlive every use: a literal has no owner to free it.
+    fn text_value(&mut self, bytes: &[u8], text: bool) -> Result<Value, Trap> {
+        let len = bytes.len() as u64;
+        if let Some(addr) = self.text.get(bytes) {
+            return Ok(Value::Slice {
+                ptr: *addr,
+                len,
+                text,
+            });
+        }
+        let addr = self.arena.alloc(bytes.len().max(1))?;
+        self.arena.write(addr, 0, bytes)?;
+        self.text.insert(bytes.to_vec(), addr);
+        Ok(Value::Slice {
+            ptr: addr,
+            len,
+            text,
+        })
     }
 
     /// Program output on stdout, in the order it was written (§12.2 `print!`).
@@ -669,11 +728,31 @@ impl<'p> Machine<'p> {
         env: &mut BTreeMap<LirValue, Value>,
     ) -> Result<Option<Value>, Trap> {
         Ok(match ins {
-            LirInstr::Const(lit, ty) => Some(round_to_width(lit_value(lit), ty)),
+            LirInstr::Const(lit, ty) => {
+                // Text and bytes are views on their literal bytes, and the type
+                // says which of the two they are (D-01.5).
+                if let LirTy::Slice { text, .. } = ty {
+                    match lit {
+                        LitVal::Str(value) => Some(self.text_value(value.as_bytes(), *text)?),
+                        LitVal::Bytes(value) => Some(self.text_value(value, *text)?),
+                        _ => Some(round_to_width(lit_value(lit), ty)),
+                    }
+                } else {
+                    Some(round_to_width(lit_value(lit), ty))
+                }
+            }
             LirInstr::Copy(v) => Some(self.value(env, *v)?),
             LirInstr::Bin { op, lhs, rhs, ty } => {
                 let a = self.value(env, *lhs)?;
                 let b = self.value(env, *rhs)?;
+                // Two views compare by their bytes: `s.as_str() == "abc"` is a
+                // question about the text, not about where the text starts
+                // (D-01.5).
+                if let (Value::Slice { .. }, Value::Slice { .. }) = (&a, &b) {
+                    if let Some(pred) = op.strip_prefix("cmp:") {
+                        return Ok(Some(Value::Bool(self.slice_cmp(pred, &a, &b)?)));
+                    }
+                }
                 Some(bin(op, ty, &a, &b)?)
             }
             LirInstr::Tern {
@@ -736,12 +815,14 @@ impl<'p> Machine<'p> {
                 begin,
                 end,
                 elem,
+                text,
             }
             | LirInstr::SliceAt {
                 base,
                 begin,
                 length: end,
                 elem,
+                text,
             } => {
                 // `MakeSlice` counts `end - begin` elements; `SliceAt` is handed
                 // the count directly. Both put the address and the count into one
@@ -769,6 +850,7 @@ impl<'p> Machine<'p> {
                 Some(Value::Slice {
                     ptr: moved as u32,
                     len,
+                    text: *text,
                 })
             }
             LirInstr::Load { ptr, index, ty } => {
@@ -956,7 +1038,7 @@ impl<'p> Machine<'p> {
                     }
                     // A write through a view returns the view, count included:
                     // the write moves no address (D-01.4).
-                    Value::Slice { ptr: p, len } => {
+                    Value::Slice { ptr: p, len, text } => {
                         let size = ty.size().unwrap_or(1) as usize;
                         let bytes = if handle_slot(&ty) {
                             put_handle(&v)?
@@ -964,7 +1046,7 @@ impl<'p> Machine<'p> {
                             write_scalar(&v, &ty, size)?
                         };
                         self.arena.write(p, i.saturating_mul(size), &bytes)?;
-                        Some(Value::Slice { ptr: p, len })
+                        Some(Value::Slice { ptr: p, len, text })
                     }
                     Value::Agg(mut values) => {
                         let len = values.len();
@@ -1053,6 +1135,21 @@ impl<'p> Machine<'p> {
                     let text = match rendered.value {
                         Value::Str(text) => text.into_bytes(),
                         Value::Bytes(bytes) => bytes,
+                        // A view of the assembled text: its own bytes are what
+                        // the program asked for. A byte view is refused rather
+                        // than written out as text (D-01.5).
+                        Value::Slice { ptr, len, text } => {
+                            if !text {
+                                return Err(Trap::Runtime(
+                                    "`print!` would write bytes as text".into(),
+                                ));
+                            }
+                            if len == 0 {
+                                Vec::new()
+                            } else {
+                                self.arena.read(ptr, 0, len as usize)?.to_vec()
+                            }
+                        }
                         other => {
                             return Err(Trap::Runtime(format!("`print!` cannot write {other:?}")))
                         }

@@ -16,9 +16,10 @@
 //! new length into the header, or returns `Err((value, capacity))` without
 //! touching either. A view is a value with an address *and* a live count, so
 //! `as_bytes`/`as_mut_bytes`/`as_slice` answer `.len()` themselves and an index
-//! into a view is an index into the data. What is still missing — `as_str`
-//! (waiting for a length-carrying `&str`, D-01.5) and `DynVec::get`/`get_mut`
-//! (waiting for `*x`, D-79) — is stated with its reason in DEVIATIONS D-01.4.
+//! into a view is an index into the data. A byte buffer's view is `&[u8]` and
+//! not text — the kind rides in the type since D-01.5 — and what is still
+//! missing, `DynVec::get`/`get_mut` (waiting for `*x`, D-79), is stated with its
+//! reason in DEVIATIONS D-01.4.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -211,16 +212,17 @@ fn as_bytes_agrees(cap: &Cap[stdio]) -> bool
     assert!(!text.contains("DIVERGED"), "{text}");
 }
 
-/// `as_str` is refused with the reason, not answered with a view that would be
-/// read as a native string through a header a buffer does not have.
+/// A byte buffer is not text: `as_str` on it is refused with the reason, rather
+/// than answered with a view whose kind would be a lie. The length-carrying
+/// view exists now (D-01.5); what is refused is calling bytes a string.
 #[test]
-fn as_str_is_refused_with_its_reason() {
+fn a_byte_buffer_is_not_text() {
     let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
 {
-  let s: own StringBuf[8] = StringBuf::new();
-  let v = s.as_str();
-  s.free();
+  let b: own ByteBuf[8] = ByteBuf::new();
+  let v = b.as_str();
+  b.free();
   0
 }
 "#;
@@ -228,7 +230,7 @@ fn as_str_is_refused_with_its_reason() {
     let o = lat(&["check", p.to_str().unwrap()]);
     let text = format!("{}{}", stdout(&o), stderr(&o));
     assert_ne!(o.status.code(), Some(0), "{text}");
-    assert!(text.contains("E2001") && text.contains("D-01.4"), "{text}");
+    assert!(text.contains("E2001") && text.contains("D-01.5"), "{text}");
 }
 
 /// Reading through a view: the index is proved against the length the buffer

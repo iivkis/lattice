@@ -189,6 +189,45 @@ pub fn execute(
     }
 }
 
+/// Follow the ownership/borrow wrappers of a schema node to the payload it
+/// describes.  `Ref` adds no runtime field, so a view of `&str` is a view of
+/// `str` and the reflector must classify it that way.
+fn resolve_ref(
+    schema: &schema::DeriveSchema,
+    id: u32,
+    depth: usize,
+) -> Result<schema::DeriveType, Trap> {
+    if depth > 128 {
+        return Err(Trap::Runtime("derived type depth limit exceeded".into()));
+    }
+    match ty(schema, id)? {
+        schema::DeriveType::Ref(inner) => resolve_ref(schema, *inner, depth + 1),
+        other => Ok(other.clone()),
+    }
+}
+
+/// A text view is text only if its bytes are valid UTF-8; a reflector that
+/// replaced bad bytes with a substitute character would report a value the
+/// program never had.
+fn view_text(bytes: &[u8], text: bool) -> Result<String, Trap> {
+    if !text {
+        return Err(Trap::Runtime(
+            "a byte view reached derive where `str` is declared".into(),
+        ));
+    }
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| Trap::Runtime("a text view is not valid UTF-8".into()))
+}
+
+/// An 8-bit element is the only kind a byte view can be a view of.
+fn is_byte_elem(schema: &schema::DeriveSchema, id: u32) -> Result<bool, Trap> {
+    Ok(matches!(
+        resolve_ref(schema, id, 0)?,
+        schema::DeriveType::Int { bits: 8, .. }
+    ))
+}
+
 /// Materialize arena-backed values at a derived-call boundary.  Ordinary VM
 /// instructions deliberately keep pointers for `Load`/`Store`; traversal needs
 /// the actual data-model value.  Only storage described by the schema is read.
@@ -204,6 +243,37 @@ fn materialize_derived_value(
     }
     let node = ty(schema, id)?;
     match value {
+        // A view is already an `(address, length)` pair, so the boundary does
+        // not have to guess where the data ends (D-01.5).  `text` is the marker
+        // the type put on the value: a reflector reads it instead of sniffing
+        // the bytes, so `&str` and `&[u8]` cannot be confused for each other.
+        Value::Slice { ptr, len, text } => {
+            let bytes = arena.read(*ptr, 0, *len as usize)?;
+            match resolve_ref(schema, id, 0)? {
+                // A view of wider elements is a run of values, not a byte
+                // sequence; decoding it as bytes would invent a shape.
+                schema::DeriveType::Vec(inner) if !is_byte_elem(schema, inner)? => {
+                    Err(Trap::Runtime(
+                        "a view of non-byte elements reached derive as bytes".into(),
+                    ))
+                }
+                // Where the schema names the kind too, the two must agree.
+                schema::DeriveType::Str => Ok(Value::Str(view_text(bytes, *text)?)),
+                schema::DeriveType::Bytes => {
+                    if *text {
+                        return Err(Trap::Runtime(
+                            "a text view reached derive where `[u8]` is declared".into(),
+                        ));
+                    }
+                    Ok(Value::Bytes(bytes.to_vec()))
+                }
+                // Otherwise the schema names the other side of the call (a
+                // deserialize target, say) and only the marker speaks for the
+                // value itself.
+                _ if *text => Ok(Value::Str(view_text(bytes, *text)?)),
+                _ => Ok(Value::Bytes(bytes.to_vec())),
+            }
+        }
         Value::Ptr(pointer) => {
             let pointer = *pointer;
             match node {

@@ -121,10 +121,18 @@ void lat_free(void *p) {
      offset 16: u64 data     an ordinary allocation holding the bytes
 
    Growth reallocates the bytes and leaves the object where it is. The byte
-   block's header length is kept equal to `len`, so `as_str` hands out a `&str`
-   that `lat_alloc_len` reads exactly like a literal's. */
-/* `lat_str_from_str`/`lat_str_push` measure their `&str` argument with the
-   allocator's own length reader, which is defined further down. */
+   block's header length is kept equal to `len`, and `as_str` hands out that
+   payload as a view, so the caller reads the count from the value instead of
+   from an allocator header. */
+/* A `&str`/`&[u8]` argument is a *view*: an address and a length, passed as two
+   arguments. Nothing here reads a length header from borrowed bytes, because the
+   producer of those bytes (a literal block, a `String` payload, or the inline
+   bytes of a fixed-capacity buffer) keeps its length in a different place. */
+typedef struct {
+  const char *ptr;
+  uint64_t len;
+} LatView;
+
 uint64_t lat_alloc_len(const void *p);
 
 #define LAT_STRING_OBJECT 64u
@@ -155,8 +163,7 @@ void *lat_str_new(void) {
   return s;
 }
 
-void *lat_str_from_str(void *src) {
-  uint64_t len = lat_alloc_len(src);
+void *lat_str_from_str(const char *src, uint64_t len) {
   void *s = lat_alloc(LAT_STRING_OBJECT);
   uint64_t *f = lat_str_fields(s);
   uint64_t capacity = len < LAT_STRING_MIN_CAPACITY ? LAT_STRING_MIN_CAPACITY : len;
@@ -171,13 +178,20 @@ void *lat_str_from_str(void *src) {
 
 uint64_t lat_str_len(void *s) { return lat_str_fields(s)[0]; }
 
-void *lat_str_as_str(void *s) { return lat_str_data(s); }
+/* `String::as_str()` (§12.2): the object's bytes as a view, so a caller reads
+   the length from the value rather than from an allocator header. */
+LatView lat_str_as_str(void *s) {
+  LatView view;
+  view.ptr = (const char *)lat_str_data(s);
+  view.len = lat_str_fields(s)[0];
+  return view;
+}
 
 /* `StringBuf[cap]::from_str`: the destination is a fixed-capacity block, so the
    bytes go `shift` bytes past its own length header and the answer is the copied
    length, or UINT64_MAX when the source does not fit. */
-uint64_t lat_buf_from_str(void *base, uint64_t shift, uint64_t cap, void *src) {
-  uint64_t len = lat_alloc_len(src);
+uint64_t lat_buf_from_str(void *base, uint64_t shift, uint64_t cap,
+                          const char *src, uint64_t len) {
   if (len > cap) return UINT64_MAX;
   if (len != 0) memcpy((char *)base + shift, src, (size_t)len);
   return len;
@@ -208,8 +222,7 @@ void *lat_str_push_buf(void *s, void *base, uint64_t shift, uint64_t len) {
   return s;
 }
 
-void *lat_str_push(void *s, void *add) {
-  uint64_t extra = lat_alloc_len(add);
+void *lat_str_push(void *s, const char *add, uint64_t extra) {
   uint64_t *f = lat_str_fields(s);
   uint64_t len = f[0];
   uint64_t capacity = f[1];
@@ -355,8 +368,7 @@ void lat_str_push_char(void *s, uint32_t code, int64_t debug) {
   lat_str_append(s, "'", 1);
 }
 
-void lat_str_push_debug(void *s, void *src) {
-  uint64_t len = lat_alloc_len(src);
+void lat_str_push_debug(void *s, const char *src, uint64_t len) {
   const unsigned char *bytes = (const unsigned char *)src;
   lat_str_append(s, "\"", 1);
   for (uint64_t i = 0; i < len; i++) lat_str_append_escaped_byte(s, bytes[i], '"');
@@ -580,6 +592,18 @@ void lat_vec_free(void *v) {
   void *data = (void *)(uintptr_t)lat_vec_fields(v)[2];
   if (data != NULL) lat_free(data);
   lat_free(v);
+}
+
+/* Two views compare by their bytes, the same rule the VM's `slice_cmp` follows:
+   a shorter view that is a prefix of the longer one is smaller. */
+int64_t lat_view_cmp(const char *a, uint64_t an, const char *b, uint64_t bn) {
+  uint64_t shared = an < bn ? an : bn;
+  if (shared != 0) {
+    int order = memcmp(a, b, (size_t)shared);
+    if (order != 0) return (int64_t)order;
+  }
+  if (an == bn) return 0;
+  return an < bn ? -1 : 1;
 }
 
 uint64_t lat_alloc_len(const void *p) {

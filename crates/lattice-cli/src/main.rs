@@ -938,7 +938,9 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Float(b) => format!("{}", f64::from_bits(*b)),
         Value::Ptr(p) => format!("@{p}"),
-        Value::Slice { ptr, len } => format!("[{}@{}]", len, ptr),
+        Value::Slice { ptr, len, text } => {
+            format!("[{}@{}:{}]", len, ptr, if *text { "text" } else { "bytes" })
+        }
         Value::Agg(items) => {
             let inner = items.iter().map(value_text).collect::<Vec<_>>().join(", ");
             format!("({inner})")

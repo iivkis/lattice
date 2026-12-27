@@ -33,6 +33,11 @@ pub enum LirTy {
     Slice {
         elem: Box<LirTy>,
         mutable: bool,
+        /// The bytes are text (`&str`) rather than raw bytes (`&[u8]`). One bit,
+        /// because the two have the same layout and *different* types: a printer
+        /// or a serializer must read the type, never sniff the bytes
+        /// (DEVIATIONS D-01.5).
+        text: bool,
     },
     /// `Arr[T, n]` — length is part of the type, as in Core.
     Arr {
@@ -239,6 +244,7 @@ pub enum LirInstr {
         begin: LirValue,
         end: LirValue,
         elem: LirTy,
+        text: bool,
     },
     /// A slice with a length that is already a value: `base + begin *
     /// size(elem)`, `length` elements. A buffer's inline bytes and a `DynVec`'s
@@ -248,6 +254,7 @@ pub enum LirInstr {
         begin: LirValue,
         length: LirValue,
         elem: LirTy,
+        text: bool,
     },
     /// `*p[i]` with an explicit element type.
     Load {

@@ -107,12 +107,11 @@ fn normative_examples_have_current_frontend_verdicts() {
         ("14.5", "E1004:UNKNOWN_NAME"),
         ("14.6", "clean"),
         ("14.7", "E3001:DOUBLE_CONSUME"),
-        // §14.8 passes `dto.email.as_str()` to a trait method, and the frontend
-        // now refuses `StringBuf::as_str`: a native `&str` is read through the
-        // runtime header, which a buffer's own length prefix is not
-        // (DEVIATIONS D-01.4). The capability error this section used to reach
-        // is covered by `corpus/min/effect_without_cap.lat`.
-        ("14.8", "E2001:TYPE_MISMATCH"),
+        // §14.8 passes `dto.email.as_str()` to a trait method without reaching
+        // a capability: the view carries its own length now (D-01.5), so the
+        // refusal it used to hit is gone and the section reaches the
+        // capability error it is about.
+        ("14.8", "E3005:CAP_MISSING"),
         ("14.9", "clean"),
         ("14.10", "clean"),
         ("14.11", "E1002"),
