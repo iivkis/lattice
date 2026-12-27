@@ -269,3 +269,152 @@ fn raw_strings_are_accepted_verbatim() {
     let o = lat(&["check", p.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
 }
+
+// ---------------------------------------------------------------------------
+// D-64: an assignment to a local inside a branch or a loop body is state.
+//
+// The value the body wrote has to reach the join (`if`) or the next iteration
+// (`while`/`for`). These tests never assert a wrong answer: each program's
+// result is the one the source arithmetic gives, so a regression in the join or
+// in the loop's carried parameters shows up as a wrong number, not as a pass.
+// ---------------------------------------------------------------------------
+
+/// The join of an `if` takes both arms' value for a local the branch assigns.
+#[test]
+fn an_assignment_inside_a_branch_reaches_the_join() {
+    let src = r#"
+pub fn f(x: u64) -> u64
+  eff() cost(time <= 32, work <= 32, mem = 0)
+{
+  let mut n: u64 = 0;
+  if x > 1 { n = n + 1; }
+  let mut m: u64 = 0;
+  if x > 2 { m = m + 10; } else { m = m + 1; }
+  n * 10 + m
+}
+"#;
+    assert_eq!(run("d64_if", src, "f", &["5"]), "20");
+    assert_eq!(run("d64_if", src, "f", &["1"]), "1");
+}
+
+/// A `while` body's assignment is the next iteration's value: the head carries
+/// it as a region parameter, so the guard and the code after the loop both see
+/// what the body wrote.
+#[test]
+fn a_while_body_assignment_reaches_the_next_iteration() {
+    let src = r#"
+pub fn f(k: u64) -> u64
+  eff() cost(time <= 16 * (k + 1), work <= 16 * (k + 1), mem = 0)
+{
+  let mut n: u64 = 0;
+  while n < k {
+    n = n + 1;
+  }
+  n
+}
+"#;
+    assert_eq!(run("d64_while", src, "f", &["0"]), "0");
+    assert_eq!(run("d64_while", src, "f", &["3"]), "3");
+}
+
+/// The same for `for`, including the loop's own `with (…)` slots: the carried
+/// local and the declared slot advance together.
+#[test]
+fn a_for_body_assignment_is_loop_state() {
+    let src = r#"
+pub fn f(k: u64) -> u64
+  eff() cost(time <= 16 * (k + 1), work <= 16 * (k + 1), mem = 0)
+{
+  let mut acc: u64 = 0;
+  let c = for i in 0..k with (c = 0) {
+    acc = acc + i;
+    c = c + 1;
+  };
+  acc * 10 + c
+}
+"#;
+    assert_eq!(run("d64_for", src, "f", &["4"]), "64");
+}
+
+/// A local assigned from *inside* an inner loop is still outer loop state: the
+/// inner loop's exit parameter is what the outer back edge passes.
+#[test]
+fn an_inner_loop_writes_an_outer_accumulator() {
+    let src = r#"
+pub fn f(k: u64) -> u64
+  eff() cost(time <= 64 * (k + 1), work <= 64 * (k + 1), mem = 0)
+{
+  let mut total: u64 = 0;
+  for i in 0..k {
+    let mut j: u64 = 0;
+    while j < 2 {
+      j = j + 1;
+      total = total + 1;
+    }
+  }
+  total
+}
+"#;
+    assert_eq!(run("d64_nested", src, "f", &["3"]), "6");
+}
+
+/// The carried value is not always a scalar: a struct-valued local is copied
+/// through the head parameter and the back edge.
+#[test]
+fn a_carried_local_may_be_an_aggregate() {
+    let src = r#"
+pub struct P { x: u64, y: u64 }
+
+pub fn f(k: u64) -> u64
+  eff() cost(time <= 32 * (k + 1), work <= 32 * (k + 1), mem = 0)
+{
+  let mut p = P { x: 0, y: 0 };
+  let mut i: u64 = 0;
+  while i < k {
+    p = P { x: p.x + 1, y: p.y + 2 };
+    i = i + 1;
+  }
+  p.x * 10 + p.y
+}
+"#;
+    assert_eq!(run("d64_struct", src, "f", &["3"]), "36");
+}
+
+/// A body that re-declares the name with `let` is iteration-local, not state.
+#[test]
+fn a_shadowing_let_is_not_carried() {
+    let src = r#"
+pub fn f(k: u64) -> u64
+  eff() cost(time <= 16 * (k + 1), work <= 16 * (k + 1), mem = 0)
+{
+  let mut n: u64 = 0;
+  for i in 0..k {
+    let n2: u64 = 5;
+    n = n + n2;
+  }
+  n
+}
+"#;
+    assert_eq!(run("d64_shadow", src, "f", &["3"]), "15");
+}
+
+/// `break`/`continue` are not supported in a `while`/`for` body at all (they
+/// belong to `fold`'s `next` today), and that stays a rejection rather than a
+/// silently mis-lowered loop: the exit edge would otherwise carry no state.
+#[test]
+fn loop_control_in_a_while_or_for_body_is_rejected() {
+    let src = r#"
+pub fn f(k: u64) -> u64
+  eff() cost(time <= 16 * (k + 1), work <= 16 * (k + 1), mem = 0)
+{
+  let mut n: u64 = 0;
+  for i in 0..k {
+    if i == 1 { break; }
+    n = n + 1;
+  }
+  n
+}
+"#;
+    let (_, out) = check("d64_break", src);
+    assert!(out.contains("outside a loop"), "{out}");
+}

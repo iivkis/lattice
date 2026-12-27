@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod bmc;
+pub mod boxsolve;
+pub mod context;
 pub mod counterexample;
 pub mod interval;
 pub mod linarith;

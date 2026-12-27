@@ -559,7 +559,15 @@ fn error_code(code: &str) -> ErrorCode {
 /// `ErrorCode::precedence` already encodes the class order; E5 is split here
 /// because a header mismatch (`E5003`) is a bind-preflight finding while a
 /// missing toolchain (`E5005`) is a backend one, and the spec orders them apart.
-pub fn order(diags: &mut [Diagnostic]) {
+/// Order diagnostics by precedence class, code, position and message, and
+/// collapse exact repeats.
+///
+/// Two stages can legitimately discover the same fact (a declaration-site
+/// check and the instantiated body of the item it generated). Reporting it
+/// twice is noise, and a caller counting diagnostics would double-count a
+/// single defect. Only an identical code, subcode, file, span and message is
+/// dropped — two different findings at one position are both kept.
+pub fn order(diags: &mut Vec<Diagnostic>) {
     diags.sort_by(|a, b| {
         let ka = class(a.code);
         let kb = class(b.code);
@@ -567,6 +575,14 @@ pub fn order(diags: &mut [Diagnostic]) {
             .then(a.code.code().cmp(b.code.code()))
             .then(a.span.start.cmp(&b.span.start))
             .then(a.message.cmp(&b.message))
+            .then(a.subcode.cmp(&b.subcode))
+    });
+    diags.dedup_by(|a, b| {
+        a.code == b.code
+            && a.subcode == b.subcode
+            && a.file == b.file
+            && a.span == b.span
+            && a.message == b.message
     });
 }
 
@@ -696,9 +712,13 @@ mod tests {
             budget_steps: 0,
             ..Options::default()
         };
+        // A relational fact is outside the box fragment, so this goal really does
+        // need the search: exhausting the budget is then a diagnostic, never a
+        // silent trap. (`a + 1` alone is decided by the box fragment, which needs
+        // no budget at all — see the test below.)
         let analyzed = analyze(
             "t.lat",
-            "pub fn f(a: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            "pub fn f(a: u64, b: u64) -> u64\n  requires b >= a\n  requires b < 10\n  eff() cost(time <= 4, work <= 4, mem = 0) { a + 1 }",
             &opts,
         );
         assert!(analyzed.failed());
@@ -709,6 +729,30 @@ mod tests {
             "{:?}",
             messages(&analyzed)
         );
+    }
+
+    #[test]
+    fn a_box_goal_is_decided_without_a_search_budget() {
+        // The bound fragment is a decision procedure with a certificate, not a
+        // search: it must not be reported as a budget exhaustion, and it must not
+        // turn a provable operation into a trap.
+        let opts = Options {
+            budget_steps: 0,
+            ..Options::default()
+        };
+        let analyzed = analyze(
+            "t.lat",
+            "pub fn f(a: u64) -> u64 requires a < 10 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            &opts,
+        );
+        assert!(analyzed.diagnostics.is_empty(), "{:?}", messages(&analyzed));
+        let instruction = analyzed.core.functions[0].regions[0]
+            .instrs
+            .iter()
+            .find(|instruction| matches!(instruction.op, Op::Arith { .. }))
+            .expect("arithmetic instruction");
+        assert!(!instruction.trap);
+        assert!(instruction.cert.is_some());
     }
 
     #[test]

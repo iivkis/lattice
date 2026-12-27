@@ -1,0 +1,351 @@
+//! The owned-string runtime (§12.2 `String`).
+//!
+//! A `String` is a heap *object* at a stable address:
+//!
+//! ```text
+//! offset 0  : u64 len      current byte length
+//! offset 8  : u64 cap      capacity of the byte block
+//! offset 16 : u64 data     payload pointer of a normal allocation
+//! ```
+//!
+//! Growth reallocates the bytes, never the object, so `push_str(&mut self, …)`
+//! needs no rebinding of the owner and a `&mut String` parameterized function
+//! mutates the caller's string. The byte block is an ordinary allocation, so
+//! its header length is kept equal to `len` and `as_str` yields a `&str` that
+//! `lat_alloc_len` reads exactly like a literal.
+//!
+//! This module executes the same layout the hosted C runtime (`lat_str_*`)
+//! implements, so a program that appends in a loop produces the same bytes in
+//! both executors. Values that came from a compiler-generated traversal are
+//! still copy-valued `Value::Str`s (the VM's reflective walker carries bytes in
+//! the value), so every operation accepts both shapes and reports the same
+//! result for each.
+
+use crate::derive::{DerivedHost, DerivedResult};
+use crate::machine::Trap;
+use crate::value::Value;
+
+/// Bytes of the `String` object itself.
+pub const STRING_OBJECT_BYTES: usize = 64;
+const LEN_OFFSET: usize = 0;
+const CAP_OFFSET: usize = 8;
+const DATA_OFFSET: usize = 16;
+/// Smallest byte block a growing string allocates.
+const MIN_CAPACITY: usize = 8;
+
+/// Whether `target` is one of the string runtime's builtins.
+pub fn is_builtin(target: &str) -> bool {
+    target.starts_with("__lat_str_")
+}
+
+fn require(args: &[Value], count: usize, operation: &str) -> Result<(), Trap> {
+    if args.len() != count {
+        return Err(Trap::Runtime(format!(
+            "`{operation}` expects {count} argument(s), got {}",
+            args.len()
+        )));
+    }
+    Ok(())
+}
+
+fn read_u64(host: &dyn DerivedHost, ptr: u32, offset: usize) -> Result<u64, Trap> {
+    let bytes = host.arena().read(ptr, offset, 8)?;
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes);
+    Ok(u64::from_le_bytes(word))
+}
+
+fn write_u64(host: &mut dyn DerivedHost, ptr: u32, offset: usize, value: u64) -> Result<(), Trap> {
+    host.arena_mut().write(ptr, offset, &value.to_le_bytes())
+}
+
+fn write_bytes(
+    host: &mut dyn DerivedHost,
+    ptr: u32,
+    offset: usize,
+    bytes: &[u8],
+) -> Result<(), Trap> {
+    host.arena_mut().write(ptr, offset, bytes)
+}
+
+/// The bytes of a string value, in either representation.
+fn bytes_of(host: &dyn DerivedHost, value: &Value) -> Result<Vec<u8>, Trap> {
+    match value {
+        Value::Str(text) => Ok(text.as_bytes().to_vec()),
+        Value::Bytes(bytes) => Ok(bytes.clone()),
+        Value::Ptr(ptr) => {
+            let len = read_u64(host, *ptr, LEN_OFFSET)? as usize;
+            let data = read_u64(host, *ptr, DATA_OFFSET)? as u32;
+            if len == 0 {
+                return Ok(Vec::new());
+            }
+            Ok(host.arena().read(data, 0, len)?.to_vec())
+        }
+        other => Err(Trap::Unsupported(format!(
+            "`{other:?}` is not a string value"
+        ))),
+    }
+}
+
+/// A fresh object with an empty byte block.
+fn new_object(host: &mut dyn DerivedHost) -> Result<u32, Trap> {
+    let object = host.arena_mut().alloc(STRING_OBJECT_BYTES)?;
+    let data = host.arena_mut().alloc(MIN_CAPACITY)?;
+    write_u64(host, object, LEN_OFFSET, 0)?;
+    write_u64(host, object, CAP_OFFSET, MIN_CAPACITY as u64)?;
+    write_u64(host, object, DATA_OFFSET, u64::from(data))?;
+    Ok(object)
+}
+
+/// An object holding a copy of `bytes`.
+fn object_from_bytes(host: &mut dyn DerivedHost, bytes: &[u8]) -> Result<u32, Trap> {
+    let object = host.arena_mut().alloc(STRING_OBJECT_BYTES)?;
+    let capacity = bytes.len().max(MIN_CAPACITY);
+    let data = host.arena_mut().alloc(capacity)?;
+    write_bytes(host, data, 0, bytes)?;
+    write_u64(host, object, LEN_OFFSET, bytes.len() as u64)?;
+    write_u64(host, object, CAP_OFFSET, capacity as u64)?;
+    write_u64(host, object, DATA_OFFSET, u64::from(data))?;
+    Ok(object)
+}
+
+/// Execute one `__lat_str_*` builtin.
+pub fn execute(
+    target: &str,
+    args: &[Value],
+    host: &mut dyn DerivedHost,
+) -> Result<DerivedResult, Trap> {
+    let operation = target
+        .strip_prefix("__lat_str_")
+        .ok_or_else(|| Trap::Runtime(format!("malformed string call `{target}`")))?;
+    match operation {
+        "new" => {
+            require(args, 0, operation)?;
+            Ok(DerivedResult::plain(Value::Ptr(new_object(host)?)))
+        }
+        "from_str" => {
+            require(args, 1, operation)?;
+            let bytes = bytes_of(host, &args[0])?;
+            Ok(DerivedResult::plain(Value::Ptr(object_from_bytes(
+                host, &bytes,
+            )?)))
+        }
+        "len" => {
+            require(args, 1, operation)?;
+            let len = match &args[0] {
+                Value::Ptr(ptr) => read_u64(host, *ptr, LEN_OFFSET)?,
+                value => bytes_of(host, value)?.len() as u64,
+            };
+            Ok(DerivedResult::plain(Value::Int(i128::from(len))))
+        }
+        "as_str" => {
+            require(args, 1, operation)?;
+            match &args[0] {
+                // Already a copy-valued string: the identity is the same bytes.
+                Value::Str(text) => Ok(DerivedResult::plain(Value::Str(text.clone()))),
+                value => {
+                    let bytes = bytes_of(host, value)?;
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        Trap::Runtime("string bytes are not valid UTF-8".to_string())
+                    })?;
+                    Ok(DerivedResult::plain(Value::Str(text)))
+                }
+            }
+        }
+        "push" => {
+            require(args, 2, operation)?;
+            let extra = bytes_of(host, &args[1])?;
+            match &args[0] {
+                Value::Ptr(ptr) => {
+                    let object = *ptr;
+                    let len = read_u64(host, object, LEN_OFFSET)? as usize;
+                    let capacity = read_u64(host, object, CAP_OFFSET)? as usize;
+                    let data = read_u64(host, object, DATA_OFFSET)? as u32;
+                    let needed = len + extra.len();
+                    let data = if needed > capacity {
+                        let grown = needed.max(capacity.saturating_mul(2)).max(MIN_CAPACITY);
+                        let next = host.arena_mut().alloc(grown)?;
+                        if len != 0 {
+                            let old = host.arena().read(data, 0, len)?.to_vec();
+                            write_bytes(host, next, 0, &old)?;
+                        }
+                        host.arena_mut().free(data)?;
+                        write_u64(host, object, CAP_OFFSET, grown as u64)?;
+                        write_u64(host, object, DATA_OFFSET, u64::from(next))?;
+                        next
+                    } else {
+                        data
+                    };
+                    write_bytes(host, data, len, &extra)?;
+                    write_u64(host, object, LEN_OFFSET, needed as u64)?;
+                    Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
+                }
+                value => {
+                    let mut bytes = bytes_of(host, value)?;
+                    bytes.extend_from_slice(&extra);
+                    let text = String::from_utf8(bytes).map_err(|_| {
+                        Trap::Runtime("string bytes are not valid UTF-8".to_string())
+                    })?;
+                    Ok(DerivedResult::updated(0, Value::Str(text), Value::Unit))
+                }
+            }
+        }
+        "clear" => {
+            require(args, 1, operation)?;
+            match &args[0] {
+                Value::Ptr(ptr) => {
+                    write_u64(host, *ptr, LEN_OFFSET, 0)?;
+                    Ok(DerivedResult::updated(0, Value::Ptr(*ptr), Value::Unit))
+                }
+                _ => Ok(DerivedResult::updated(
+                    0,
+                    Value::Str(String::new()),
+                    Value::Unit,
+                )),
+            }
+        }
+        "free" => {
+            require(args, 1, operation)?;
+            if let Value::Ptr(ptr) = &args[0] {
+                let data = read_u64(host, *ptr, DATA_OFFSET)? as u32;
+                if data != 0 {
+                    host.arena_mut().free(data)?;
+                    write_u64(host, *ptr, DATA_OFFSET, 0)?;
+                }
+                host.arena_mut().free(*ptr)?;
+            }
+            Ok(DerivedResult::plain(Value::Unit))
+        }
+        other => Err(Trap::Runtime(format!(
+            "unknown string runtime operation `{other}`"
+        ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::derive::DerivedHost;
+    use crate::machine::Arena;
+
+    struct Host {
+        arena: Arena,
+    }
+
+    impl DerivedHost for Host {
+        fn arena(&self) -> &Arena {
+            &self.arena
+        }
+        fn arena_mut(&mut self) -> &mut Arena {
+            &mut self.arena
+        }
+        fn call_default(&mut self, type_name: &str) -> Result<Value, Trap> {
+            Err(Trap::NoSuchFunction(type_name.to_string()))
+        }
+        fn vector_elements(&mut self, _object: u32) -> &mut Vec<Value> {
+            unreachable!("the string runtime never touches vector elements")
+        }
+        fn drop_vector(&mut self, _object: u32) {}
+    }
+
+    fn host() -> Host {
+        Host {
+            arena: Arena::new(1 << 16),
+        }
+    }
+
+    /// Build `own String` and read it back: the object is the same address
+    /// after growth, and the bytes are the concatenation in order.
+    #[test]
+    fn push_grows_in_place_and_keeps_order() {
+        let mut h = host();
+        let DerivedResult { value, .. } = execute("__lat_str_new", &[], &mut h).unwrap();
+        let Value::Ptr(object) = value else {
+            panic!("`String::new` is an object");
+        };
+        for part in ["ab", "cd", "ef"] {
+            execute(
+                "__lat_str_push",
+                &[Value::Ptr(object), Value::Str(part.to_string())],
+                &mut h,
+            )
+            .unwrap();
+        }
+        let len = execute("__lat_str_len", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(len.value, Value::Int(6));
+        let text = execute("__lat_str_as_str", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(text.value, Value::Str("abcdef".to_string()));
+    }
+
+    /// Crossing the capacity boundary reallocates the bytes, not the object.
+    #[test]
+    fn growth_reallocates_bytes_only() {
+        let mut h = host();
+        let DerivedResult { value, .. } =
+            execute("__lat_str_from_str", &[Value::Str("x".repeat(64))], &mut h).unwrap();
+        let Value::Ptr(object) = value else {
+            panic!("`String::from_str` is an object");
+        };
+        let before = read_u64(&h, object, DATA_OFFSET).unwrap();
+        execute(
+            "__lat_str_push",
+            &[Value::Ptr(object), Value::Str("y".repeat(64))],
+            &mut h,
+        )
+        .unwrap();
+        let after = read_u64(&h, object, DATA_OFFSET).unwrap();
+        assert_ne!(before, after, "the byte block moved");
+        let text = execute("__lat_str_as_str", &[Value::Ptr(object)], &mut h).unwrap();
+        let Value::Str(text) = text.value else {
+            panic!("a string");
+        };
+        assert_eq!(text.len(), 128);
+        assert!(text.starts_with(&"x".repeat(64)) && text.ends_with(&"y".repeat(64)));
+    }
+
+    /// `clear` keeps the allocation and reports an empty string.
+    #[test]
+    fn clear_empties_without_growing() {
+        let mut h = host();
+        let DerivedResult { value, .. } =
+            execute("__lat_str_from_str", &[Value::Str("abc".into())], &mut h).unwrap();
+        let Value::Ptr(object) = value else {
+            panic!("an object");
+        };
+        execute("__lat_str_clear", &[Value::Ptr(object)], &mut h).unwrap();
+        let len = execute("__lat_str_len", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(len.value, Value::Int(0));
+        let cap = read_u64(&h, object, CAP_OFFSET).unwrap();
+        assert!(cap >= 3, "the allocation survives `clear`");
+    }
+
+    /// `free` releases both blocks: a second free traps instead of silently
+    /// succeeding on a stale pointer.
+    #[test]
+    fn free_releases_both_blocks() {
+        let mut h = host();
+        let DerivedResult { value, .. } =
+            execute("__lat_str_from_str", &[Value::Str("abc".into())], &mut h).unwrap();
+        let Value::Ptr(object) = value else {
+            panic!("an object");
+        };
+        execute("__lat_str_free", &[Value::Ptr(object)], &mut h).unwrap();
+        assert!(execute("__lat_str_free", &[Value::Ptr(object)], &mut h).is_err());
+    }
+
+    /// A copy-valued string (the shape a compiler-generated traversal returns)
+    /// is accepted by every operation and gives the same answers.
+    #[test]
+    fn copy_valued_strings_agree() {
+        let mut h = host();
+        let len = execute("__lat_str_len", &[Value::Str("héllo".into())], &mut h).unwrap();
+        assert_eq!(len.value, Value::Int(6), "byte length, not characters");
+        let pushed = execute(
+            "__lat_str_push",
+            &[Value::Str("ab".into()), Value::Str("cd".into())],
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(pushed.updates, vec![(0, Value::Str("abcd".into()))]);
+    }
+}

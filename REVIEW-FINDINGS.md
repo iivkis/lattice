@@ -1,6 +1,6 @@
 # Lattice: confirmed defects and validation boundaries (2026-12-25 UTC)
 
-Historical read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. Probe artifacts were under `/tmp`. This report is retained as pre-fix evidence, not as the current status. The current branch is `arena/5f420625-lattice`; see `STATUS.md` for freshly measured results. These were targeted negative findings, not a full-suite result. References to the removed `corpus/spec/` fixtures are historical; the current no-legacy regression corpus is `corpus/min/`, with current §14 blocks extracted from the specification (including the policy-root convention) by `normative_examples.rs`.
+Historical read-only review of branch `arena/96a33477-lattice`; pre-existing uncommitted source changes were not edited. Probe artifacts were under `/tmp`. This report is retained as pre-fix evidence, not as the current status. The branch this was measured on is not fixed here; see `STATUS.md` for the current branch and freshly measured results. These were targeted negative findings, not a full-suite result. References to the removed `corpus/spec/` fixtures are historical; the current no-legacy regression corpus is `corpus/min/`, with current §14 blocks extracted from the specification (including the policy-root convention) by `normative_examples.rs`.
 
 ## Resolution pass (historical snapshot, 2026-12-25 UTC)
 
@@ -25,7 +25,7 @@ Historical validation after that cleanup (not the current snapshot):
 `cargo fmt --all -- --check` and `git diff --check`
 exited 0; and `LAT=target/debug/lat scripts/native-check.sh` exited 0 with the
 native ABI and archive checks above. These were targeted validation results, not
-a full specification or acceptance-suite proof. For the current `3438000`
+a full specification or acceptance-suite proof. For the historical `3438000`
 snapshot, the full workspace run is **781 passed / 0 failed / 53 harness**; see
 [`STATUS.md`](STATUS.md) for the current measurements and later trap work.
 

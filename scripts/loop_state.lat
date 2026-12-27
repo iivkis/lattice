@@ -1,0 +1,19 @@
+// Loop and branch state that has to reach the join or the next iteration
+// (DEVIATIONS D-64): an `if` that assigns a local, a `while` accumulator, and a
+// `for` accumulator over both. `scripts/native-check.sh` runs this in the VM and
+// as a native executable and compares the answers; in either backend an
+// accumulator that stays at its pre-loop value shows up as a mismatch (or as a
+// wrong exit status), not as a claim.
+pub fn main() -> i64
+  eff() cost(time <= 256, work <= 256, mem = 0)
+{
+  let mut n: u64 = 0;
+  if 1 < 2 { n = n + 1; }
+  let mut w: u64 = 0;
+  while w < n + 2 { w = w + 1; }
+  for i in 0..w { n = n + i; }
+  // Not `(n * 4) as i64`: a statement starting with `(` after a block-like
+  // statement parses as a call, as it does in Rust.
+  let m: u64 = n * 4;
+  m as i64
+}

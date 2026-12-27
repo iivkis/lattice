@@ -72,6 +72,63 @@ struct Parser {
     depth: usize,
 }
 
+/// Validate that a captured token-tree sequence is exactly one expression.
+/// Builtin format arguments are ordinary expressions, so using the real
+/// expression grammar here avoids treating valid constructs such as `x as
+/// u64` or `try x` as missing commas. The returned span identifies the first
+/// diagnostic or the first unconsumed token.
+pub(crate) fn validate_expr_tokens(
+    tokens: &[TokenTree],
+    in_contract: bool,
+    no_struct_lit: bool,
+) -> Option<Span> {
+    fn flatten(tt: &TokenTree, out: &mut Vec<Token>) {
+        match tt {
+            TokenTree::Leaf(token) => out.push(token.clone()),
+            TokenTree::Delimited { delim, inner, span } => {
+                out.push(Token::new(TokenKind::P(*delim), *span));
+                for child in inner {
+                    flatten(child, out);
+                }
+                out.push(Token::new(
+                    TokenKind::P(lattice_ast::core::delimiter_close(*delim)),
+                    *span,
+                ));
+            }
+        }
+    }
+
+    let mut toks = Vec::new();
+    for tt in tokens {
+        flatten(tt, &mut toks);
+    }
+    let eof_span = tokens.last().map_or_else(Span::dummy, TokenTree::span);
+    toks.push(Token::eof(eof_span));
+    let mut parser = Parser {
+        toks,
+        pos: 0,
+        diags: Vec::new(),
+        in_contract,
+        no_struct_lit,
+        depth: 0,
+    };
+    if in_contract {
+        parser.parse_expr_contract();
+    } else {
+        parser.parse_expr();
+    }
+    if parser.diags.is_empty() && parser.at_eof() {
+        None
+    } else {
+        Some(
+            parser
+                .diags
+                .first()
+                .map_or_else(|| parser.cur().span, |d| d.span),
+        )
+    }
+}
+
 const MAX_DEPTH: usize = 512;
 
 impl Parser {
@@ -326,6 +383,35 @@ impl Parser {
             self.expect(Punct::RBracket);
         }
         attrs
+    }
+
+    /// Trait and impl item declarations do not retain attributes in their AST.
+    /// Consume them only to give the closed derive family its required
+    /// `E2008/DERIVE_PLACEMENT`; other unsupported attributes remain fatal
+    /// parse diagnostics instead of being silently discarded.
+    fn parse_rejected_nested_item_attrs(&mut self) {
+        if !self.at(Punct::Hash) || !self.nth(1).is_punct(Punct::LBracket) {
+            return;
+        }
+        for attr in self.parse_attrs() {
+            if let Attr::Plain { name, span, .. } = &attr {
+                if DERIVE_FAMILY.contains(&name.name.as_str()) {
+                    self.diags.push(
+                        Diagnostic::new(
+                            ErrorCode::Derive,
+                            *span,
+                            format!("`#[{}]` is not legal on this item (SPEC §12.2)", name.name),
+                        )
+                        .with_subcode("DERIVE_PLACEMENT"),
+                    );
+                    continue;
+                }
+            }
+            self.error(
+                attr.span(),
+                format!("attribute `{}` is not legal on this item", attr.name()),
+            );
+        }
     }
 
     fn parse_attr_arg(&mut self) -> AttrArg {
@@ -2190,7 +2276,13 @@ impl Parser {
                     if let Some((delim, tokens)) = self.parse_token_tree_delimited() {
                         let span = start.join(self.cur().span);
                         if builtin_fmt::is_builtin(&name.name) {
-                            let d = builtin_fmt::check_call(&name.name, &tokens, span);
+                            let d = builtin_fmt::check_call_with_context(
+                                &name.name,
+                                &tokens,
+                                span,
+                                self.in_contract,
+                                self.no_struct_lit,
+                            );
                             self.diags.extend(d);
                         }
                         return Expr::new(
@@ -2483,7 +2575,13 @@ impl Parser {
         }
         let lo = self.parse_expr();
         self.expect(Punct::DotDot);
+        // The range end is a block-head position like `if`/`while`'s condition:
+        // the body's `{` starts the body, not a struct literal, so
+        // `for i in 0..n { … }` must parse as a `for` and not as `n { … }`.
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = true;
         let hi = self.parse_expr();
+        self.no_struct_lit = saved;
         let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
             self.bump();
             self.parse_state_inits()
@@ -3361,6 +3459,7 @@ impl Parser {
         let mut items = Vec::new();
         while !self.at(Punct::RBrace) && !self.at_eof() {
             let istart = self.cur().span;
+            self.parse_rejected_nested_item_attrs();
             if self.at_kw("type") {
                 self.bump();
                 let tname = match self.ident() {
@@ -3481,6 +3580,7 @@ impl Parser {
         let mut items = Vec::new();
         while !self.at(Punct::RBrace) && !self.at_eof() {
             let istart = self.cur().span;
+            self.parse_rejected_nested_item_attrs();
             if self.at_kw("type") {
                 self.bump();
                 let name = match self.ident() {

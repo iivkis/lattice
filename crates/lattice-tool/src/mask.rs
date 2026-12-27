@@ -118,7 +118,7 @@ impl OpcodeFamily {
             | "float" => OpcodeFamily::Float,
             "cast" => OpcodeFamily::Cast,
             "alloc" | "try_alloc" | "alloc_fill" | "free" => OpcodeFamily::Alloc,
-            "len" | "read" | "write" | "slice_view" | "copy_slice" | "arr_len_set"
+            "len" | "read" | "write" | "copy" | "slice_view" | "copy_slice" | "arr_len_set"
             | "crisp_arr" => OpcodeFamily::Mem,
             "matmul" | "reduce" | "scan" | "tensor_shape" | "reshape" | "slice_tensor"
             | "vec_splat" | "vec_load" | "vec_store" | "vec_extract" | "vec_insert"

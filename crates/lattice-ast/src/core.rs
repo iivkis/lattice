@@ -379,6 +379,16 @@ pub enum Op {
     Write {
         ty: String,
     },
+    /// Value copy: the result is the operand's value under a fresh SSA name.
+    ///
+    /// Semantically a no-op, but a *typed* one: a derived `Clone` for a generic
+    /// field instantiated at a scalar has no `T::clone` runtime symbol (the
+    /// scalar impls are intrinsics), so the closed body needs a real operation
+    /// that both backends can execute. `Ghost` is not it — erasure drops its
+    /// result.
+    Copy {
+        ty: String,
+    },
     SliceView,
     CopySlice,
     ArrLenSet,
@@ -556,6 +566,7 @@ impl Op {
             Len => "len",
             Read { .. } => "read",
             Write { .. } => "write",
+            Copy { .. } => "copy",
             SliceView => "slice_view",
             CopySlice => "copy_slice",
             ArrLenSet => "arr_len_set",

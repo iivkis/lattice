@@ -63,6 +63,43 @@ fn argument_count_mismatch_is_fmt_arity() {
 }
 
 #[test]
+fn missing_argument_separator_and_semicolon_are_fmt_spec() {
+    for (name, statement) in [
+        ("missing-comma", r#"let s = format!("{}", 1 2);"#),
+        ("argument-semicolon", r#"let s = format!("{}", 1;);"#),
+    ] {
+        let (code, out) = check(name, &main_with(statement));
+        assert_ne!(code, 0, "{out}");
+        assert!(out.contains("E1002/FMT_SPEC"), "{out}");
+        assert!(!out.contains("BUILTIN_UNLOWERED"), "{out}");
+    }
+}
+
+#[test]
+fn expression_arguments_are_not_mistaken_for_missing_separators() {
+    for (name, expression) in [
+        ("cast", "x as u64"),
+        ("try", "try x"),
+        ("in", "x in y"),
+        ("call", "f(x)"),
+        ("closure", "move |z| z"),
+        ("block", "{ let z = x; z }"),
+    ] {
+        let source = format!(
+            r#"pub fn f(x: i64, y: i64) -> i64 {{
+  let s = format!("{{}}", {expression});
+  0
+}}
+pub fn main() -> i64 {{ 0 }}
+"#
+        );
+        let (_, out) = check(name, &source);
+        assert!(out.contains("BUILTIN_UNLOWERED"), "{name}: {out}");
+        assert!(!out.contains("FMT_"), "{name}: {out}");
+    }
+}
+
+#[test]
 fn non_literal_first_argument_is_fmt_spec() {
     let (code, out) = check("nolit", &main_with("let s = format!(1, 2);"));
     assert_ne!(code, 0);

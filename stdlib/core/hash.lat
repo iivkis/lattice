@@ -1,0 +1,13 @@
+//! `core::hash` — deterministic structural hashing contracts (§12.1).
+
+pub trait Hasher {
+    fn write_u64(self: &mut Self, v: u64) eff() cost(time <= 1, work <= 1, mem = 0);
+    fn write_i64(self: &mut Self, v: i64) eff() cost(time <= 1, work <= 1, mem = 0);
+    fn write_bytes(self: &mut Self, b: &[u8]) eff() cost(time <= 1, work <= 1, mem = 0);
+    fn finish(&self) -> u64 eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+pub trait Hash {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 1, work <= 1, mem = 0);
+}

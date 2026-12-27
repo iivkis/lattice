@@ -71,6 +71,10 @@ const HOSTED_RUNTIME_C: &str = r#"#include <stdint.h>
 #define LAT_ALIGN 64u
 #define LAT_HEADER_BYTES 64u
 #define LAT_MAGIC UINT64_C(0x4c415454)
+/* A string/bytes literal gets the same header in read-only storage; the magic
+   says the object is not owned, so `lat_alloc_len` reads it and `lat_free`
+   refuses to hand it to the allocator. */
+#define LAT_MAGIC_STATIC UINT64_C(0x4c415453)
 
 typedef struct {
   uint64_t len;
@@ -97,15 +101,204 @@ void *lat_alloc(uint64_t n) {
 void lat_free(void *p) {
   if (p == NULL) return;
   LatHeader *h = (LatHeader *)((char *)p - LAT_HEADER_BYTES);
+  /* A literal lives in read-only storage for the whole run, and it is shared by
+     every use of the same payload, so freeing an `own` value initialized from
+     one has nothing to release: the VM's copy-valued strings make it a no-op
+     too. The object is never handed to the allocator. */
+  if (h->magic == LAT_MAGIC_STATIC) return;
   if (h->magic != LAT_MAGIC) abort();
   h->magic = 0;
   free(h);
 }
 
+/* --- owned strings (§12.2 `String`) ------------------------------------
+   A `String` is a 64-byte object at a stable address, so `push_str(&mut self)`
+   never has to rebind its owner:
+
+     offset 0 : u64 len      the current byte length
+     offset 8 : u64 cap      the capacity of the byte block
+     offset 16: u64 data     an ordinary allocation holding the bytes
+
+   Growth reallocates the bytes and leaves the object where it is. The byte
+   block's header length is kept equal to `len`, so `as_str` hands out a `&str`
+   that `lat_alloc_len` reads exactly like a literal's. */
+/* `lat_str_from_str`/`lat_str_push` measure their `&str` argument with the
+   allocator's own length reader, which is defined further down. */
+uint64_t lat_alloc_len(const void *p);
+
+#define LAT_STRING_OBJECT 64u
+#define LAT_STRING_MIN_CAPACITY 8u
+
+static uint64_t *lat_str_fields(void *s) { return (uint64_t *)s; }
+static void *lat_str_data(void *s) { return (void *)(uintptr_t)lat_str_fields(s)[2]; }
+
+static void lat_str_len_set(void *data, uint64_t len) {
+  if (data == NULL) return;
+  LatHeader *h = (LatHeader *)((char *)data - LAT_HEADER_BYTES);
+  if (h->magic != LAT_MAGIC) abort();
+  h->len = len;
+}
+
+static void *lat_str_bytes(uint64_t capacity) {
+  void *data = lat_alloc(capacity);
+  lat_str_len_set(data, 0);
+  return data;
+}
+
+void *lat_str_new(void) {
+  void *s = lat_alloc(LAT_STRING_OBJECT);
+  uint64_t *f = lat_str_fields(s);
+  f[0] = 0;
+  f[1] = LAT_STRING_MIN_CAPACITY;
+  f[2] = (uint64_t)(uintptr_t)lat_str_bytes(LAT_STRING_MIN_CAPACITY);
+  return s;
+}
+
+void *lat_str_from_str(void *src) {
+  uint64_t len = lat_alloc_len(src);
+  void *s = lat_alloc(LAT_STRING_OBJECT);
+  uint64_t *f = lat_str_fields(s);
+  uint64_t capacity = len < LAT_STRING_MIN_CAPACITY ? LAT_STRING_MIN_CAPACITY : len;
+  void *data = lat_str_bytes(capacity);
+  if (len != 0) memcpy(data, src, (size_t)len);
+  lat_str_len_set(data, len);
+  f[0] = len;
+  f[1] = capacity;
+  f[2] = (uint64_t)(uintptr_t)data;
+  return s;
+}
+
+uint64_t lat_str_len(void *s) { return lat_str_fields(s)[0]; }
+
+void *lat_str_as_str(void *s) { return lat_str_data(s); }
+
+void *lat_str_push(void *s, void *add) {
+  uint64_t extra = lat_alloc_len(add);
+  uint64_t *f = lat_str_fields(s);
+  uint64_t len = f[0];
+  uint64_t capacity = f[1];
+  void *data = lat_str_data(s);
+  if (len + extra > capacity) {
+    uint64_t needed = len + extra;
+    uint64_t grown = capacity * 2 > needed ? capacity * 2 : needed;
+    if (grown < LAT_STRING_MIN_CAPACITY) grown = LAT_STRING_MIN_CAPACITY;
+    void *next = lat_str_bytes(grown);
+    if (len != 0) memcpy(next, data, (size_t)len);
+    lat_free(data);
+    data = next;
+    f[1] = grown;
+    f[2] = (uint64_t)(uintptr_t)data;
+  }
+  if (extra != 0) memcpy((char *)data + len, add, (size_t)extra);
+  len += extra;
+  f[0] = len;
+  lat_str_len_set(data, len);
+  return s;
+}
+
+void lat_str_clear(void *s) {
+  lat_str_fields(s)[0] = 0;
+  lat_str_len_set(lat_str_data(s), 0);
+}
+
+void lat_str_free(void *s) {
+  if (s == NULL) return;
+  void *data = lat_str_data(s);
+  if (data != NULL) lat_free(data);
+  lat_free(s);
+}
+
+/* --- owned vectors (§12.2 `Vec[T]`) -------------------------------------
+   The same shape as `String`, with the element size in the object:
+
+     offset 0 : u64 len        number of live elements
+     offset 8 : u64 cap        element capacity
+     offset 16: u64 data       an ordinary allocation of `cap * elem_size` bytes
+     offset 24: u64 elem_size  bytes per element, fixed by the first push
+
+   `Vec::new` has no element to look at, so the size is recorded by the first
+   `push` — the type is static, every push of one vector carries the same size,
+   and the runtime checks that they agree instead of trusting them. A vector
+   holds `Copy` elements in this slice (the front end refuses the rest): there is
+   no element drop glue yet. */
+#define LAT_VECTOR_OBJECT 64u
+#define LAT_VECTOR_MIN_CAPACITY 8u
+
+static uint64_t *lat_vec_fields(void *v) { return (uint64_t *)v; }
+
+void *lat_vec_new(void) {
+  void *v = lat_alloc(LAT_VECTOR_OBJECT);
+  uint64_t *f = lat_vec_fields(v);
+  f[0] = 0;
+  f[1] = 0;
+  f[2] = 0;
+  f[3] = 0;
+  return v;
+}
+
+void lat_vec_push(void *v, const void *element, uint64_t elem_size) {
+  uint64_t *f = lat_vec_fields(v);
+  if (elem_size == 0) abort();
+  if (f[3] == 0) {
+    f[3] = elem_size;
+    f[1] = LAT_VECTOR_MIN_CAPACITY;
+    f[2] = (uint64_t)(uintptr_t)lat_alloc(f[1] * elem_size);
+  } else if (f[3] != elem_size) {
+    abort(); /* one vector, one element type */
+  }
+  if (f[0] == f[1]) {
+    uint64_t grown = f[1] * 2;
+    void *next = lat_alloc(grown * elem_size);
+    memcpy(next, (void *)(uintptr_t)f[2], (size_t)(f[0] * elem_size));
+    lat_free((void *)(uintptr_t)f[2]);
+    f[2] = (uint64_t)(uintptr_t)next;
+    f[1] = grown;
+  }
+  memcpy((char *)(uintptr_t)f[2] + (size_t)(f[0] * elem_size), element,
+         (size_t)elem_size);
+  f[0] += 1;
+}
+
+uint64_t lat_vec_len(void *v) { return lat_vec_fields(v)[0]; }
+
+/* Order-preserving removal: the element is copied out before the tail moves, so
+   the caller's `out` slot never aliases the block it is about to overwrite. The
+   front end only reaches here with `index < len`; the check is the fail-stop for
+   a hand-written LIR, the same way `lat_vec_shrink` refuses to go below zero. */
+void lat_vec_remove(void *v, uint64_t index, void *out) {
+  uint64_t *f = lat_vec_fields(v);
+  uint64_t size = f[3];
+  if (size == 0 || index >= f[0]) abort();
+  char *data = (char *)(uintptr_t)f[2];
+  memcpy(out, data + (size_t)(index * size), (size_t)size);
+  memmove(data + (size_t)(index * size), data + (size_t)((index + 1) * size),
+          (size_t)((f[0] - index - 1) * size));
+  f[0] -= 1;
+}
+
+/* `pop` reads the last element through `lat_vec_at` and then drops it: a `Copy`
+   element is already spent once it is in the length-independent copy, so the
+   block keeps the bytes and only the length moves. */
+void lat_vec_shrink(void *v) {
+  uint64_t *f = lat_vec_fields(v);
+  if (f[0] == 0) abort();
+  f[0] -= 1;
+}
+
+void lat_vec_clear(void *v) { lat_vec_fields(v)[0] = 0; }
+
+void lat_vec_free(void *v) {
+  if (v == NULL) return;
+  void *data = (void *)(uintptr_t)lat_vec_fields(v)[2];
+  if (data != NULL) lat_free(data);
+  lat_free(v);
+}
+
 uint64_t lat_alloc_len(const void *p) {
   if (p == NULL) abort();
   const LatHeader *h = (const LatHeader *)((const char *)p - LAT_HEADER_BYTES);
-  if (h->magic != LAT_MAGIC) abort();
+  /* Both an allocation and a literal carry a length, so `len` is one read. */
+  if (h->magic != LAT_MAGIC && h->magic != LAT_MAGIC_STATIC) abort();
   return h->len;
 }
 "#;
@@ -122,13 +315,26 @@ impl Drop for RuntimeSource {
     }
 }
 
+/// Whether the module calls into the hosted runtime.
+///
+/// The allocator declarations were the only ones that mattered while `String`
+/// was a borrowed view; the owned-string runtime (§12.2) allocates and frees
+/// byte blocks of its own, so a module that only appends (and never asks for a
+/// `&str` length) still needs the same translation unit linked in.
 fn needs_hosted_runtime(ir: &str) -> bool {
     const DECLARATIONS: [&str; 3] = [
         "declare ptr @lat_alloc(i64)",
         "declare void @lat_free(ptr)",
         "declare i64 @lat_alloc_len(ptr)",
     ];
-    ir.lines().any(|line| DECLARATIONS.contains(&line))
+    // The owned-string and owned-vector runtimes of §12.2 are self-contained
+    // but live in the same translation unit as the allocator they use.
+    const RUNTIME_FAMILIES: [&str; 2] = ["@lat_str_", "@lat_vec_"];
+    ir.lines().any(|line| {
+        DECLARATIONS.contains(&line)
+            || line.starts_with("declare ")
+                && RUNTIME_FAMILIES.iter().any(|family| line.contains(family))
+    })
 }
 
 fn write_hosted_runtime() -> Result<RuntimeSource, Diagnostic> {

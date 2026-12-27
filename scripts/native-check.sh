@@ -147,6 +147,125 @@ C
     fi
 fi
 
+# 4b. Derived `Clone`/`Eq`/`Ord` at a closed scalar instance (§12.2): the
+#     instance carries the operation itself (a value copy, a comparison and the
+#     `Ordering` diamond) instead of a `u64::clone` symbol that does not exist.
+#     A VM-only answer would hide a broken instruction here, so both backends
+#     are run and compared.
+derive_vm=$("$LAT" run "$root/scripts/derive_generic.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (derive)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/derive_generic.lat" --target llvm -o "$tmp/derive" >"$tmp/derive.log" 2>&1; then
+    say "vm == llvm (derive)" "FAILED — see $tmp/derive.log"
+    fail=1
+else
+    "$tmp/derive" >/dev/null 2>&1
+    derive_native=$?
+    if [ -z "$derive_vm" ]; then
+        say "vm == llvm (derive)" "FAILED — the VM rejected the instance"
+        fail=1
+    elif [ "$derive_native" -eq "$derive_vm" ]; then
+        say "vm == llvm (derive)" "ok ($derive_vm)"
+    else
+        say "vm == llvm (derive)" "MISMATCH — vm=$derive_vm native=$derive_native"
+        fail=1
+    fi
+fi
+
+# 4c. Loop and branch state (D-64): an `if` that assigns a local, a `while`
+#     accumulator and a `for` accumulator over both. Both backends must agree,
+#     because a carried value that never reaches the join or the back edge shows
+#     up as a stale accumulator *and* as a different exit status.
+loop_vm=$("$LAT" run "$root/scripts/loop_state.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (loop state)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/loop_state.lat" --target llvm -o "$tmp/loop_state" >"$tmp/loop_state.log" 2>&1; then
+    say "vm == llvm (loop state)" "FAILED — see $tmp/loop_state.log"
+    fail=1
+else
+    "$tmp/loop_state" >/dev/null 2>&1
+    loop_native=$?
+    if [ -z "$loop_vm" ]; then
+        say "vm == llvm (loop state)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$loop_native" -eq "$loop_vm" ]; then
+        say "vm == llvm (loop state)" "ok ($loop_vm from both)"
+    else
+        say "vm == llvm (loop state)" "MISMATCH — vm=$loop_vm native=$loop_native"
+        fail=1
+    fi
+fi
+
+# 4d. String literals (D-65): a literal is a module-level object with the
+#     allocation header `len` reads, so byte lengths must agree across backends.
+#     Before this the emitter wrote `add ptr 0, 0` and clang refused the module.
+string_vm=$("$LAT" run "$root/scripts/strings.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (string)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/strings.lat" --target llvm -o "$tmp/strings" >"$tmp/strings.log" 2>&1; then
+    say "vm == llvm (string)" "FAILED — see $tmp/strings.log"
+    fail=1
+else
+    "$tmp/strings" >/dev/null 2>&1
+    string_native=$?
+    if [ -z "$string_vm" ]; then
+        say "vm == llvm (string)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$string_native" -eq "$string_vm" ]; then
+        say "vm == llvm (string)" "ok ($string_vm from both)"
+    else
+        say "vm == llvm (string)" "MISMATCH — vm=$string_vm native=$string_native"
+        fail=1
+    fi
+fi
+
+# 4e. Owned `String` (§12.2): the object has a stable address, the bytes are a
+#     separate allocation that growth replaces. Appending in a loop, copying
+#     through `as_str`, `&mut String` parameters, `clear`, `is_empty` and `free`
+#     must agree across the two executors.
+strbuf_vm=$("$LAT" run "$root/scripts/strbuf.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (string buffer)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/strbuf.lat" --target llvm -o "$tmp/strbuf" >"$tmp/strbuf.log" 2>&1; then
+    say "vm == llvm (string buffer)" "FAILED — see $tmp/strbuf.log"
+    fail=1
+else
+    "$tmp/strbuf" >/dev/null 2>&1
+    strbuf_native=$?
+    if [ -z "$strbuf_vm" ]; then
+        say "vm == llvm (string buffer)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$strbuf_native" -eq "$strbuf_vm" ]; then
+        say "vm == llvm (string buffer)" "ok ($strbuf_vm from both)"
+    else
+        say "vm == llvm (string buffer)" "MISMATCH — vm=$strbuf_vm native=$strbuf_native"
+        fail=1
+    fi
+fi
+
+# 4f. Owned `Vec[T]` (§12.2): the object has a stable address, the element block
+#     is reallocated on growth, and appends through a `&mut Vec[u64]` parameter
+#     must add to the caller's vector. Both executors must agree.
+vecbuf_vm=$("$LAT" run "$root/scripts/vecbuf.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (vector)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/vecbuf.lat" --target llvm -o "$tmp/vecbuf" >"$tmp/vecbuf.log" 2>&1; then
+    say "vm == llvm (vector)" "FAILED — see $tmp/vecbuf.log"
+    fail=1
+else
+    "$tmp/vecbuf" >/dev/null 2>&1
+    vecbuf_native=$?
+    if [ -z "$vecbuf_vm" ]; then
+        say "vm == llvm (vector)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$vecbuf_native" -eq "$vecbuf_vm" ]; then
+        say "vm == llvm (vector)" "ok ($vecbuf_vm from both)"
+    else
+        say "vm == llvm (vector)" "MISMATCH — vm=$vecbuf_vm native=$vecbuf_native"
+        fail=1
+    fi
+fi
+
 # 5. The VM is the executor that works: prove it once per run.
 if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
     say "vm run pow10(3)" "ok (1000)"

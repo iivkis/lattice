@@ -1268,10 +1268,12 @@ mod tests {
         .expect("fma")
         .as_float();
         assert_eq!(got, Some(10.0));
-        let got = un_op("ffloor", &F64, &Value::float(2.75))
-            .expect("floor")
-            .as_float();
-        assert_eq!(got, Some(2.0));
+        for (name, expected) in [("ffloor", 2.0), ("fceil", 3.0), ("ftrunc", 2.0)] {
+            let got = un_op(name, &F64, &Value::float(2.75))
+                .expect("unary rounding operation")
+                .as_float();
+            assert_eq!(got, Some(expected), "{name}");
+        }
     }
 
     #[test]

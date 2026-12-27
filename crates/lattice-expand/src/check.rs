@@ -26,7 +26,7 @@ use crate::lower::{self, Lowered};
 use crate::macros::MacroTable;
 use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
-use lattice_ast::diag::Diagnostic;
+use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::manifest::PackageKind;
 use lattice_ast::surface::{FnDecl, Item, ItemKind, Pattern};
 use lattice_ast::Span;
@@ -101,6 +101,28 @@ impl Expansion {
                 .then(a.span.start.cmp(&b.span.start))
                 .then(a.message.cmp(&b.message))
         });
+        // Wrapper and call-site lowering can both validate the same derived
+        // operation.  Keep one diagnostic for an identical derive failure,
+        // while retaining distinct fields, spans, and subcodes.
+        let mut seen = Vec::new();
+        all.retain(|diagnostic| {
+            if diagnostic.code != ErrorCode::Derive {
+                return true;
+            }
+            let key = (
+                diagnostic.subcode,
+                diagnostic.file,
+                diagnostic.span.start,
+                diagnostic.span.end,
+                diagnostic.message.clone(),
+            );
+            if seen.contains(&key) {
+                false
+            } else {
+                seen.push(key);
+                true
+            }
+        });
         all
     }
 }
@@ -151,6 +173,7 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
 
     // 4. Types, predicates and layout.
     let types = TypeTable::build(&expanded);
+    derive::validate_derived_items(&user_items, &types, &mut ex.diagnostics);
     copy_clone_overlap(&user_items, &types, &mut ex.diagnostics);
 
     // 5. Binds.

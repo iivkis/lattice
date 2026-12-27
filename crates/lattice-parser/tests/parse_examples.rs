@@ -248,6 +248,29 @@ mod sql {
 }
 
 #[test]
+fn angle_bracket_generic_ffi_form_is_rejected() {
+    // D-62: the normative FFI spelling is `Option[...]`; the old angle
+    // form must not remain a second accepted syntax.
+    let out = parse_program(
+        0,
+        r#"
+#[bind(lib = "sqlite3", header = "none", cap = "sql")]
+extern "C" {
+  fn open(filename: &CStr, vfs: Option<&CStr>) -> c_int;
+}
+fn main() -> i64 { 0 }
+"#,
+    );
+    assert!(
+        out.diagnostics
+            .iter()
+            .any(|d| d.message.contains("found `<`")),
+        "angle-bracket generic was not rejected at `<`: {:?}",
+        out.diagnostics
+    );
+}
+
+#[test]
 fn trait_service_14_8() {
     parse_ok(
         "users",
@@ -432,6 +455,56 @@ pub fn load(ptr: own Ptr, i: u32) -> u32
   eff() cost(time <= 2, work <= 4, mem = 0)
 {
   ptr.vec_load[64](&i, 0)
+}
+"#,
+    );
+}
+
+/// §3.3 ForExpr: the range end is a block-head position, exactly like `if`'s
+/// and `while`'s condition. The body's `{` therefore starts the body, and
+/// `for i in 0..n { … }` is not read as the struct literal `n { … }` (which
+/// used to make the most ordinary counting loop a parse error).
+#[test]
+fn a_for_range_end_is_not_a_struct_literal() {
+    parse_ok(
+        "for_range_end",
+        r#"
+struct P { x: u64 }
+
+fn total(n: u64) -> u64 {
+  let mut t: u64 = 0;
+  for i in 0..n {
+    t = t + i;
+  }
+  t
+}
+"#,
+    );
+}
+
+/// One rule, every head: the `{` that follows a head ends the head, so a path
+/// there is a path and not the start of a struct literal (D-66). `if`, `while`
+/// and `match` already kept it; the range end of a `for` did not. Keeping the
+/// four in one program means the rule cannot drift away in a single position
+/// without this test noticing.
+#[test]
+fn block_head_positions_end_at_the_body_brace() {
+    parse_ok(
+        "block_heads",
+        r#"
+enum E { A, B }
+
+fn heads(c: bool, e: E, n: u64) -> u64 {
+  let mut t: u64 = 0;
+  if c { t = t + 1; }
+  while t < n {
+    t = t + 1;
+  }
+  for i in 0..n {
+    t = t + i;
+  }
+  match e { E::A => { t = t + 1; } E::B => { t = t + 2; } }
+  t
 }
 "#,
     );

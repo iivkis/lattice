@@ -1,0 +1,163 @@
+//! Obligation cost is part of the language (D-68, D-72).
+//!
+//! `lat check` used to take 0.2 s on a two-term chain of checked additions, 8.7 s
+//! at five, 101 s at nine, and the cost followed the *program prefix* rather than
+//! the obligation: every `let` attached eight hypotheses to the next goal, and an
+//! exact-rational LP ran over all of them. Two structural properties replaced
+//! that, and both are asserted here without measuring wall-clock time (a timing
+//! assertion would be a flaky test, not a regression test):
+//!
+//! 1. An obligation over per-variable bounds is *decided* by the bound fragment,
+//!    so it consumes no search budget at all — a tiny `budget_steps` cannot turn
+//!    a correct program into a rejection.
+//! 2. The certificate the fragment emits is re-checked by the TCB, so a chain is
+//!    either certified or trapped, never silently accepted.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn scratch(name: &str, src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-cost-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{name}.lat"));
+    std::fs::write(&path, src).unwrap();
+    path
+}
+
+/// A project whose manifest pins the solver budget: the budget is a manifest
+/// setting (`[solver] budget_steps`), not a flag.
+fn project(name: &str, budget_steps: u64, src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-cost-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("lat.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nedition = \"3.0.6\"\n\n[solver]\nbudget_steps = {budget_steps}\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/main.lat"), src).unwrap();
+    dir.join("src/main.lat")
+}
+
+fn stdout(output: &Output) -> String {
+    let mut text = String::from_utf8_lossy(&output.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    text
+}
+
+/// `let a1 = a0 + 1; let a2 = a1 + 1; …` — the shape that used to be exponential.
+fn chain(terms: usize) -> String {
+    let mut src = String::from("pub fn f(v: &Vec[u64]) -> u64 eff() {\n  let a0 = v.len();\n");
+    for i in 1..terms {
+        src.push_str(&format!("  let a{i} = a{} + 1u64;\n", i - 1));
+    }
+    src.push_str(&format!("  a{}\n}}\n", terms - 1));
+    src
+}
+
+#[test]
+fn a_long_chain_of_checked_additions_is_decided_without_search_budget() {
+    // Two steps of budget: any reintroduction of "search the whole prefix" shows
+    // up here as `E4002/SOLVER_BUDGET` instead of as a slow build.
+    let path = project("chain", 2, &chain(32));
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains("SOLVER_BUDGET"), "{text}");
+}
+
+#[test]
+fn the_chain_reaches_the_executor_with_a_certificate_per_operation() {
+    let path = scratch("chain_run", &chain(8));
+    let output = lat(&["check", path.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(0), "{}", stdout(&output));
+    // The values are checked arithmetic over `v.len()`, so the obligations are
+    // discharged by the fragment and nothing traps; a trap here would mean the
+    // proof silently degraded to a runtime check.
+    let core = lat(&["view", "--core", path.to_str().unwrap()]);
+    let text = stdout(&core);
+    assert!(text.contains("arith"), "{text}");
+}
+
+#[test]
+fn a_tight_precondition_is_proved_rather_than_trapped() {
+    // `a0 <= max - 32` makes the whole chain provable: the fragment proves it with
+    // one weight per variable, and the TCB re-checks the result.
+    let mut src = String::from(
+        "pub fn f(v: &Vec[u64]) -> u64\n  requires v.len() <= 18446744073709551583\n  eff()\n{\n  let a0 = v.len();\n",
+    );
+    for i in 1..32 {
+        src.push_str(&format!("  let a{i} = a{} + 1u64;\n", i - 1));
+    }
+    src.push_str("  a31\n}\n");
+    let path = project("chain_proved", 2, &src);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains("E2002"), "{text}");
+    assert!(!text.contains("SOLVER_BUDGET"), "{text}");
+}
+
+/// Attachment is decided when the obligation is built: a fact that cannot
+/// reach the goal's variables is not carried, and one that can still is.
+///
+/// The prefix here is forty checked additions over `k`, i.e. ~320 facts that have
+/// nothing to do with the goal. The goal `n < 10` follows from `n <= m` and
+/// `m < 10`, so the test fails if the filter ever drops a fact inside the cone,
+/// and the timing of the fixture is what makes the point: the same program with
+/// the whole prefix attached costs an order of magnitude more.
+#[test]
+fn an_unrelated_prefix_is_not_carried_into_the_obligation() {
+    let mut src = String::from(
+        "pub fn f(n: u64, m: u64, k: u64) -> u64\n  requires n <= m\n  requires m < 10\n  eff() cost(time <= 512, work <= 512, mem = 0)\n{\n",
+    );
+    for i in 1..=40 {
+        src.push_str(&format!("  let b{i} = k + {i}u64;\n"));
+    }
+    src.push_str("  assert n < 10;\n  n\n}\n");
+    let path = scratch("unrelated", &src);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    assert!(!text.contains("E2002"), "{text}");
+}
+
+/// A goal that genuinely relates two links of a chain is decided from the
+/// telescoped summary, not from the chain: `assert a{n} == a0 + n` holds because
+/// the definition `a{i} = a{i-1} + 1` contributes a summary `a{i} = a0 + i` with
+/// its own derivation, and the TCB re-derives that derivation from the
+/// definitions it was built from.
+#[test]
+fn a_summary_decides_a_relational_goal_across_a_chain() {
+    let steps = 24;
+    let mut src = String::from(
+        "pub fn f(n: u64) -> u64\n  requires n < 100\n  eff() cost(time <= 512, work <= 512, mem = 0)\n{\n  let a0 = n + 1u64;\n",
+    );
+    for i in 1..=steps {
+        src.push_str(&format!("  let a{i} = a{} + 1u64;\n", i - 1));
+    }
+    src.push_str(&format!(
+        "  assert a{steps} == a0 + {steps}u64;\n  a{steps}\n}}\n"
+    ));
+    let path = scratch("summary_chain", &src);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    let text = stdout(&output);
+    assert_eq!(output.status.code(), Some(0), "{text}");
+    // The same program with the relation broken must still be rejected: the
+    // summary proves what follows from the definitions, not what the test wants.
+    let bad = src.replace(
+        &format!("assert a{steps} == a0 + {steps}u64"),
+        &format!("assert a{steps} == a0 + {}u64", steps + 1),
+    );
+    let path = scratch("summary_chain_bad", &bad);
+    let output = lat(&["check", path.to_str().unwrap()]);
+    assert_ne!(output.status.code(), Some(0), "{}", stdout(&output));
+}

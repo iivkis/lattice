@@ -9,9 +9,12 @@
 
 pub mod conformance;
 pub mod container;
+pub mod derive;
 pub mod ed25519;
 pub mod machine;
+pub mod strbuf;
 pub mod value;
+pub mod vecbuf;
 
 pub use container::{Container, Trust, Verified, FORMAT_VERSION, MAGIC};
 pub use machine::{Arena, Machine, RunOutcome};

@@ -15,6 +15,32 @@ The implementation is derived from the specification text, with the partial
 coverage and deviations recorded below — no external crates, no network access,
 no LLM in the loop at build time. The workspace builds offline.
 
+## Direction
+
+LATTICE is built for code that **an LLM writes and a human signs off on**, so the
+design goal is not "syntax a model finds easy" — models read Rust fine — but:
+
+> **Wrong code does not compile; right code checks locally.**
+
+"Locally" is about the reviewer: understanding a claim should need a function,
+its types and its declared contracts, not the repository. The three pillars that
+make this true rather than aspirational are tracked as deviations, because none
+of them is implemented yet:
+
+| Pillar | Why | Tracked as |
+|---|---|---|
+| differential execution | two executors are an oracle, not a spare implementation: VM/native divergence must be a build error | D-70 |
+| translation validation of the backend | expansion is untrusted and re-checked (`gate_cert`); the LLVM backend is trusted wholesale — which is where a signed/unsigned comparison bug silently read past a `Vec` boundary | D-71 |
+| bounded, local obligations | a cheap-to-verify language: an obligation provable only from a long chain is a design defect, not a hard program | D-72 |
+
+The same document sets the surface rules (no gratuitous keyword collisions,
+symmetry between affordances, diagnostics that name the fix), treats module
+architecture as a checked property rather than a review habit, and describes one
+language for both ends: validated C-ABI binds at the bottom, and — instead of a
+new syntax for HTML/CSS — a typed UI library whose layout invariants are
+obligations, shipped to a browser as `.latb` with an IDL-checked host ABI.
+See [`docs/DIRECTION.md`](docs/DIRECTION.md) (Russian, like `STATUS.md`).
+
 ## Quick start
 
 ```bash
@@ -99,8 +125,9 @@ scripts/native-check.sh
 Without a container runtime or a package manager there is still a way to get a
 C/LLVM compiler: `pip install --user ziglang` ships `zig`, whose `zig cc` is a
 clang driver. The local check in `STATUS.md` used the installed clang-compatible
-driver (in this snapshot `clang 18.1.6`, Zig bootstrap); `llvm-as` was absent and
-is optional. On the current host, `lat conformance --op-matrix all` compares
+driver (in this snapshot `clang 22.1.8`, the `ziglang` bootstrap); `llvm-as` was
+absent and is optional. An older snapshot used `clang 18.1.6`, which is history,
+not a claim about the current host. On the current host, `lat conformance --op-matrix all` compares
 **13266** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
 compares **13728** cases, including 36 ordered scalar reduction γ-samples.
 Without clang the required native side is reported as `unchecked` (exit 3).
@@ -119,6 +146,8 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 
 ## Documentation
 
+- [`docs/DIRECTION.md`](docs/DIRECTION.md) — why the language is shaped this way,
+  the rules that follow from it, and the order of work (D-70/D-71/D-72 first).
 - [`STATUS.md`](STATUS.md) — what works and on what evidence, claim by claim.
 - [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated.
 - [`docs/cli-inventory.md`](docs/cli-inventory.md) — the §15.2 contract row by

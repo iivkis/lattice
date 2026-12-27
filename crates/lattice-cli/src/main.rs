@@ -864,6 +864,8 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
             let inner = items.iter().map(value_text).collect::<Vec<_>>().join(", ");
             format!("({inner})")
         }
+        Value::Str(s) => format!("\"{s}\""),
+        Value::Bytes(bytes) => format!("b{:?}", bytes),
         Value::Sym(s) => format!(":{s}"),
         Value::Poison => "poison".into(),
     }
@@ -1189,7 +1191,10 @@ fn cmd_stats(args: &Args) -> Result<i32, String> {
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
     }
-    let s = Stats::of_program(&a.core);
+    let s = match &a.expansion {
+        Some(expansion) => Stats::of_analysis(&a.core, expansion),
+        None => Stats::of_program(&a.core),
+    };
     if args.flag("json") {
         println!("{}", s.to_json().compact());
     } else {
@@ -1200,19 +1205,24 @@ fn cmd_stats(args: &Args) -> Result<i32, String> {
 
 fn cmd_mask(args: &Args) -> Result<i32, String> {
     let source = input(args)?;
-    let m = if source == "surface" {
+    let (m, derived_impls) = if source == "surface" {
         // The whole vocabulary: every opcode family the surface can lower to.
         let mut m = mask::OpcodeMask::default();
         for f in mask::OpcodeFamily::ALL {
             m.insert(f);
         }
-        m
+        (m, BTreeMap::new())
     } else {
         let a = load(args)?;
         if a.failed() {
             return Ok(report(&a, args.flag("json"), args.flag("first")));
         }
-        mask::opcode_mask(&a.core)
+        let derived_impls = a
+            .expansion
+            .as_ref()
+            .map(|expansion| lattice_expand::derive::derived_impl_counts(&expansion.items))
+            .unwrap_or_default();
+        (mask::opcode_mask(&a.core), derived_impls)
     };
     if args.flag("stats") || args.flag("json") {
         let families = m
@@ -1220,9 +1230,17 @@ fn cmd_mask(args: &Args) -> Result<i32, String> {
             .iter()
             .map(|n| Json::Str((*n).to_string()))
             .collect::<Vec<_>>();
+        let derived = derived_impls
+            .iter()
+            .map(|(name, count)| (name.clone(), Json::Int(*count as i64)))
+            .collect::<Vec<_>>();
         let obj = json_object(vec![
             ("opcode_families", json_array(families)),
             ("mask", Json::Int(m.0 as i64)),
+            (
+                "derived_impls",
+                Json::Obj(derived.into_iter().collect::<Vec<(String, Json)>>()),
+            ),
             (
                 "absent",
                 json_array(

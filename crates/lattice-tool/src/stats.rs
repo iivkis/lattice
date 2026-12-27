@@ -3,6 +3,7 @@
 use crate::json::{json_object, Json};
 use crate::mask::{opcode_mask, OpcodeFamily, OpcodeMask};
 use lattice_ast::core::{CoreProgram, Op};
+use lattice_expand::check::Expansion;
 use std::collections::BTreeMap;
 
 /// The counts the tool reports.
@@ -18,6 +19,8 @@ pub struct Stats {
     pub per_family: BTreeMap<String, usize>,
     /// Opcode family name → count of *obligations* it generated.
     pub per_opcode: BTreeMap<String, usize>,
+    /// §12.2 derived implementation count per trait, measured after expansion.
+    pub derived_impls: BTreeMap<String, usize>,
 }
 
 impl Stats {
@@ -46,6 +49,14 @@ impl Stats {
         s
     }
 
+    /// Program statistics together with source-level derived-impl counts.
+    /// Core alone cannot distinguish a hand-written impl from a derived one.
+    pub fn of_analysis(p: &CoreProgram, expansion: &Expansion) -> Stats {
+        let mut stats = Stats::of_program(p);
+        stats.derived_impls = lattice_expand::derive::derived_impl_counts(&expansion.items);
+        stats
+    }
+
     pub fn mask(&self, p: &CoreProgram) -> OpcodeMask {
         opcode_mask(p)
     }
@@ -56,6 +67,11 @@ impl Stats {
             .iter()
             .map(|(k, v)| (k.clone(), Json::Int(*v as i64)))
             .collect::<Vec<_>>();
+        let derived = self
+            .derived_impls
+            .iter()
+            .map(|(k, v)| (k.clone(), Json::Int(*v as i64)))
+            .collect::<Vec<_>>();
         json_object(vec![
             ("functions", Json::Int(self.functions as i64)),
             ("regions", Json::Int(self.regions as i64)),
@@ -63,6 +79,10 @@ impl Stats {
             ("obligations", Json::Int(self.obligations as i64)),
             ("effects", Json::Int(self.effects as i64)),
             ("capabilities", Json::Int(self.caps as i64)),
+            (
+                "derived_impls",
+                Json::Obj(derived.into_iter().collect::<Vec<(String, Json)>>()),
+            ),
             (
                 "families",
                 Json::Obj(fams.into_iter().collect::<Vec<(String, Json)>>()),
@@ -76,6 +96,15 @@ impl Stats {
             "functions: {}\nregions: {}\ninstructions: {}\nobligations: {}\neffects: {}\n",
             self.functions, self.regions, self.instrs, self.obligations, self.effects
         );
+        if !self.derived_impls.is_empty() {
+            let counts = self
+                .derived_impls
+                .iter()
+                .map(|(name, count)| format!("{name}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("derived_impls: {counts}\n"));
+        }
         for (fam, n) in &self.per_family {
             out.push_str(&format!("  {fam}: {n}\n"));
         }

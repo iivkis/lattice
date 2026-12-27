@@ -309,3 +309,39 @@ pub fn main() -> f32 { 2.5f64 }
         "E2001/LITERAL_MISMATCH",
     );
 }
+
+/// A mode is a use discipline, not part of the type's identity: `own u64` and
+/// `own P` (a struct with no owned resources) are the same types as `u64` and
+/// `P`. Treating them as distinct rejected `fn f(x: own u64) -> u64 { x }` and
+/// `let q: P = take(P { .. })`, and made `Result[own T, E]` from a stdlib
+/// generic unusable against a `Result[T, E]` binding.
+#[test]
+fn own_mode_of_a_resource_free_type_is_the_same_type() {
+    clean(
+        "own_scalar",
+        r#"
+pub fn take(x: own u64) -> u64 { x }
+pub fn main() -> u64 { let y: u64 = take(3u64); y }
+"#,
+    );
+    clean(
+        "own_copy_struct",
+        r#"
+pub struct P { x: u64 }
+pub fn take(p: own P) -> P { p }
+pub fn main() -> u64 { let q: P = take(P { x: 3 }); q.x }
+"#,
+    );
+    // A linear type still distinguishes the modes: `&T` is not `own T`.
+    let (code, text) = run(
+        "check",
+        "borrowed_vs_own",
+        r#"
+pub struct P { x: u64 }
+pub fn take(p: own P) -> u64 { p.x }
+pub fn main() -> u64 { let q = P { x: 3 }; take(&q) }
+"#,
+    );
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("E2001"), "{text}");
+}
