@@ -332,6 +332,7 @@ impl LemmaTable {
 /// Check a `ProofCert` against a goal. Returns `Ok(())` only when every step of
 /// the derivation has been re-derived; no variant may be accepted vacuously.
 pub fn check_proof(goal: &Goal, cert: &ProofCert, lemmas: &LemmaTable) -> Result<(), CertError> {
+    check_summaries(goal, lemmas)?;
     if goal.product.is_some() {
         // A product goal has its conclusion in `ProductGoal`; do not allow a
         // caller to hide a different, unrelated linear conclusion here.
@@ -488,6 +489,38 @@ fn describe_rlin(e: &RLinExpr) -> String {
         parts.push(format!("{}", e.constant));
     }
     parts.join(" + ")
+}
+
+/// Re-derive every summary the goal carries.
+///
+/// A summary is the one place where a fact enters a context without being
+/// observed, so it is checked exactly like a goal: its own premises are the
+/// hypotheses, its fact is the conclusion, and its derivation is the certificate.
+/// The premises are declared facts, at the same trust level as the goal's
+/// hypotheses; what the check binds is the step from those facts to this one, so
+/// no summary can be accepted that the premises do not entail.
+fn check_summaries(goal: &Goal, lemmas: &LemmaTable) -> Result<(), CertError> {
+    for (index, summary) in goal.summaries().iter().enumerate() {
+        if summary.premises.is_empty() {
+            return Err(CertError::new(format!(
+                "summary {index} `{} <= 0` has no premises: a derived fact must name what it follows from",
+                summary.fact
+            )));
+        }
+        let mut premise_goal = Goal::new(format!("summary {index}"));
+        for premise in &summary.premises {
+            premise_goal = premise_goal.assume(premise.clone(), "summary premise");
+        }
+        let premise_goal = premise_goal.with_conclusion(summary.fact.clone());
+        check_proof(&premise_goal, &summary.derivation, lemmas).map_err(|error| {
+            CertError::new(format!(
+                "summary {index} `{} <= 0` is not entailed by its premises: {}",
+                summary.fact, error.message
+            ))
+            .with_residual(error.residual.unwrap_or_default())
+        })?;
+    }
+    Ok(())
 }
 
 fn check_lia(goal: &Goal, tree: &LiaTree, hyps: &[Constraint]) -> Result<(), CertError> {
@@ -1849,6 +1882,68 @@ mod tests {
 
         let wrong = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::new(1, 2)])));
         assert!(check_proof(&g, &wrong, &LemmaTable::default()).is_err());
+    }
+
+    /// A derived fact enters the context only with its derivation, and the TCB
+    /// re-derives it: the summary is checked as its own obligation.
+    #[test]
+    fn a_summary_is_re_derived_from_its_premises() {
+        let premise = LinExpr::var("x").sub(&LinExpr::constant(1));
+        let summary = crate::term::Summary {
+            fact: premise.clone(),
+            premises: vec![premise.clone()],
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        // `x <= 1` is in the context twice (hypothesis and summary); either copy
+        // discharges `x <= 5`.
+        let g = goal_le(
+            vec![(premise.clone(), "x<=1")],
+            LinExpr::var("x").sub(&LinExpr::constant(5)),
+        )
+        .with_summary(summary);
+        let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
+            Fraction::one(),
+            Fraction::zero(),
+        ])));
+        assert!(check_proof(&g, &cert, &LemmaTable::default()).is_ok());
+    }
+
+    /// Understating a summary is a rejected certificate, not a wrong proof.
+    #[test]
+    fn a_summary_that_its_premises_do_not_entail_is_rejected() {
+        let premise = LinExpr::var("x").sub(&LinExpr::constant(1));
+        let summary = crate::term::Summary {
+            fact: LinExpr::var("x").add(&LinExpr::constant(1)),
+            premises: vec![premise.clone()],
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        let g = goal_le(
+            vec![(premise.clone(), "x<=1")],
+            LinExpr::var("x").sub(&LinExpr::constant(5)),
+        )
+        .with_summary(summary);
+        // The goal itself is still dischargeable, so only the summary is wrong.
+        let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![
+            Fraction::one(),
+            Fraction::zero(),
+        ])));
+        let error = check_proof(&g, &cert, &LemmaTable::default()).unwrap_err();
+        assert!(error.message.contains("not entailed"), "{}", error.message);
+    }
+
+    /// A fact with no stated premises is an assumption, which is what summaries
+    /// exist to avoid.
+    #[test]
+    fn a_summary_without_premises_is_rejected() {
+        let summary = crate::term::Summary {
+            fact: LinExpr::var("x").sub(&LinExpr::constant(1)),
+            premises: vec![],
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![]))),
+        };
+        let g = Goal::new("empty summary").with_summary(summary);
+        let cert = ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![])));
+        let error = check_proof(&g, &cert, &LemmaTable::default()).unwrap_err();
+        assert!(error.message.contains("no premises"), "{}", error.message);
     }
 
     #[test]

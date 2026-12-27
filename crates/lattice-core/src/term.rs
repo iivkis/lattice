@@ -530,6 +530,29 @@ impl ProductGoal {
     }
 }
 
+/// A fact that a goal carries as usable context but did not observe: it is
+/// *derived*, and it carries the derivation so the TCB re-checks it instead of
+/// trusting it.
+///
+/// This is what lets an obligation stop at a summary instead of dragging the
+/// chain of facts that produced it: `let x = e` contributes a fact about `x` and
+/// its derivation, and a later obligation sees one fact where it would have seen
+/// the whole prefix.
+///
+/// A summary cannot smuggle in an assumption. Its `premises` sit at exactly the
+/// trust level of `Goal::hypotheses` — facts the expansion declares for this
+/// program — and the derivation binds the two, so a wrong summary is a rejected
+/// certificate rather than a wrong proof.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    /// The fact this summary makes available, `expr <= 0`.
+    pub fact: LinExpr,
+    /// The declared facts the derivation uses, in certificate weight order.
+    pub premises: Vec<LinExpr>,
+    /// `premises ⊨ fact`, re-derived by `cert_check`.
+    pub derivation: crate::cert_check::ProofCert,
+}
+
 /// A proof obligation: `hypotheses ⊨ conclusion`.
 #[derive(Clone, Debug)]
 pub struct Goal {
@@ -544,6 +567,10 @@ pub struct Goal {
     /// A certified product lower bound, when this is not a linear goal.  The
     /// ordinary linear conclusion is deliberately not used in this case.
     pub product: Option<ProductGoal>,
+    /// Derived facts this obligation may use, each with its own derivation.
+    /// They follow the hypotheses and the range facts in `context_constraints`,
+    /// so every certificate written before summaries existed keeps its indices.
+    pub summaries: Vec<Summary>,
 }
 
 impl Goal {
@@ -555,6 +582,7 @@ impl Goal {
             statement: statement.into(),
             monoid: None,
             product: None,
+            summaries: Vec::new(),
         }
     }
     pub fn with_product(mut self, product: ProductGoal) -> Goal {
@@ -572,6 +600,14 @@ impl Goal {
     pub fn assume(mut self, c: LinExpr, origin: impl Into<String>) -> Goal {
         self.hypotheses.push(Constraint::le(c, origin));
         self
+    }
+    /// Attach a derived fact together with the derivation that establishes it.
+    pub fn with_summary(mut self, summary: Summary) -> Goal {
+        self.summaries.push(summary);
+        self
+    }
+    pub fn summaries(&self) -> &[Summary] {
+        &self.summaries
     }
     pub fn with_range(mut self, var: impl Into<String>, r: VarRange) -> Goal {
         self.ranges.insert(var.into(), r);
@@ -596,6 +632,9 @@ impl Goal {
                 ));
             }
         }
+        for summary in &self.summaries {
+            v.push(Constraint::le(summary.fact.clone(), "summary"));
+        }
         v
     }
     /// Checked version of the full assumption context.  Certificate checking
@@ -618,6 +657,9 @@ impl Goal {
                     format!("range {name} >= {lo}"),
                 ));
             }
+        }
+        for summary in &self.summaries {
+            v.push(Constraint::le(summary.fact.clone(), "summary"));
         }
         Some(v)
     }

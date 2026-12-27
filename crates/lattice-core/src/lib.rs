@@ -29,5 +29,6 @@ pub use linear_ifc::{
 pub use nbe::{round_up, Fuel, Ghost, NbeEnv, NbeError, Shape, Value};
 pub use reduce::{reduction_plan, ReduceStep};
 pub use term::{
-    Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, ProductGoal, RLinExpr, VarRange,
+    Constraint, Fraction, Goal, Interval, LinExpr, MonoidProp, ProductGoal, RLinExpr, Summary,
+    VarRange,
 };
