@@ -30,8 +30,8 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | чисто |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **949 passed, 0 failed, 61 harness**; exit 0 |
-| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **153 passed, 0 failed** (`--test derive` 40, `--test derived` 9, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
+| `cargo test --workspace --offline --all-targets` | **953 passed, 0 failed, 61 harness**; exit 0 |
+| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -58,10 +58,11 @@ derived;
 
 `derived;` — мягкое слово, стоящее на месте блока. Расширитель подставляет
 `e` до типизации, поэтому дальше это обычная функция: одинаковый Core с
-написанной руками (`crates/lattice-cli/tests/derived.rs`, 9 тестов), те же
+написанной руками (`crates/lattice-cli/tests/derived.rs`, 13 тестов), те же
 эффекты, стоимость, обязательства и оба исполнителя. Ноль определяющих клауз —
 `E4001/DERIVED_UNDEFINED`, две — `E4001/DERIVED_AMBIGUOUS`, «спецификация вместо
-терма» (`old(..)`, квантор, ссылка на `ret`) — `E4001/DERIVED_BODY`; у
+терма» (`old(..)`, квантор, ссылка на `ret`, const-параметр функции) —
+`E4001/DERIVED_BODY`; у
 `stream fn`/`chor fn` тело — форма, а не значение, и `derived` отклоняется по
 имени. Та же граница показана на `corpus/min/derived_*.lat` (4 строки в
 `corpus/CASES.md`).
