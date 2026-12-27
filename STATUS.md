@@ -28,8 +28,10 @@ D-72 — восемь мест, где обязательство тянуло �
 закрывает класс ошибок (закрыто — D-70/D-71/D-72/D-75/D-76), теперь
 функциональность (D-01.x, D-37) и покрытие §16 (D-02). Первым пунктом этой
 очереди был `format!`/`print!` (D-35): раскрытие есть, `print!` печатает через
-`&Cap[stdio]`, байты совпадают у VM и native; остаток (float-рендеринг,
-`Display` пользовательских типов, синтез стоимости) записан в самой записи.
+`&Cap[stdio]`, float печатается по §12.2 (shortest round-trip, экспонента на
+границах `1e16`/`1e-4`), байты совпадают у VM и native; остаток (`Display`
+пользовательских типов, синтез стоимости, IFC-запрет на печать секрета)
+записан в самой записи.
 
 Свежие измерения выполнены на рабочем дереве этой ветки.
 ABI design подтверждён пользователем: export multi-value uses
@@ -44,9 +46,9 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Форматирование сверено прокси-оракулом (wasm-сборка `rustfmt`, edition 2021): он воспроизводит все 157 неизменённых `.rs` файлов дерева байт в байт, и по его выводу выправлены 7 файлов этой ветки — 0 расхождений осталось. Дерево собирается без предупреждений, но **пока CI не подтвердил гейт, это расхождение, а не «чисто»** |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **1029 passed, 0 failed, 69 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
+| `cargo test --workspace --offline --all-targets` | **1031 passed, 0 failed, 69 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
-| D-35 targeted | **27 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 16 — рендеринг, паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
+| D-35 targeted | **29 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 18 — рендеринг (включая таблицу float-границ и паритет двух лестниц точности), паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
@@ -54,7 +56,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 | `lat conformance --op-matrix all --fp-mode strict` | **13950/13950**, native_checked=13950 (было 13266: добавлены семейства сравнений и сдвигов, D-71) |
 | `lat conformance --op-matrix all --fp-mode fast` | **14412/14412**, native_checked=14412 |
 | `lat audit-repo` | **passed=true, 10/10 checks** (48/58 кодов видны статическому аудиту: E3004 намеренно не выдаётся — см. D-35) |
-| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat` и `vm == llvm (format!)` — 7 на `scripts/fmt.lat` (сравниваются печатные байты, не только код возврата); `llvm-as` отсутствует (optional) |
+| `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat` и `vm == llvm (format!)` — 7 на `scripts/fmt.lat` (сравниваются печатные байты, включая float, не только код возврата); `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --backend both` — **3/3 tests agree (vm == native)**; `tests/backend.rs` **10/10** |
 | `scripts/cli-inventory.sh` | **ok**; `cli_inventory` **8/8**, removed flags return exit 2 |
 | targeted `rustfmt --check` for changed enum/monomorphise files | **ok**; full workspace fmt also passes |

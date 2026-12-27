@@ -328,6 +328,114 @@ void lat_str_push_debug(void *s, void *src) {
   lat_str_append(s, "\"", 1);
 }
 
+/* --- floats (§12.2: shortest round-trip) -------------------------------
+   `Display` prints the shortest decimal that parses back to the identical
+   value, never a trailing `.0` for integral values; `Debug` prints the same
+   digits and makes sure a `.` or an exponent is present (`1.0`, `1e16`).
+   Exponent form is used iff |x| >= 1e16 or 0 < |x| < 1e-4.
+
+   The digits are found by widening the precision until the correctly-rounded
+   decimal parses back to the value: at that precision the decimal *is* the
+   shortest round-tripping one, because a shorter one would have matched
+   earlier. The VM (`strbuf.rs`) runs the same loop with the same rounding, so
+   the two executors cannot disagree about a digit. `inf`/`NaN` are not in
+   §12.2's tables; they are printed the way the VM prints them. */
+static void lat_str_append_float_digits(void *s, int negative, const char *digits,
+                                        int ndigits, int exponent, int64_t debug) {
+  char out[64];
+  int at = 0;
+  int exponent_form = exponent >= 16 || exponent <= -5;
+  if (negative) out[at++] = '-';
+  if (exponent_form) {
+    out[at++] = digits[0];
+    if (ndigits > 1) {
+      out[at++] = '.';
+      memcpy(out + at, digits + 1, (size_t)(ndigits - 1));
+      at += ndigits - 1;
+    }
+    out[at++] = 'e';
+    unsigned magnitude = (unsigned)(exponent < 0 ? -exponent : exponent);
+    if (exponent < 0) out[at++] = '-';
+    char reversed[8];
+    int count = 0;
+    do {
+      reversed[count++] = (char)('0' + magnitude % 10);
+      magnitude /= 10;
+    } while (magnitude != 0);
+    while (count > 0) out[at++] = reversed[--count];
+  } else if (exponent >= 0) {
+    int whole = exponent + 1;
+    if (ndigits > whole) {
+      memcpy(out + at, digits, (size_t)whole);
+      at += whole;
+      out[at++] = '.';
+      memcpy(out + at, digits + whole, (size_t)(ndigits - whole));
+      at += ndigits - whole;
+    } else {
+      memcpy(out + at, digits, (size_t)ndigits);
+      at += ndigits;
+      for (int i = ndigits; i < whole; i++) out[at++] = '0';
+    }
+  } else {
+    out[at++] = '0';
+    out[at++] = '.';
+    for (int i = 0; i < -exponent - 1; i++) out[at++] = '0';
+    memcpy(out + at, digits, (size_t)ndigits);
+    at += ndigits;
+  }
+  /* `{:?}` must not print a bare integer: `2.0`, not `2` — but an exponent
+     already marks the value as a float, so `1e16` stays `1e16`, not `1e16.0`. */
+  if (debug != 0 && !exponent_form && memchr(out, '.', (size_t)at) == NULL) {
+    out[at++] = '.';
+    out[at++] = '0';
+  }
+  lat_str_append(s, out, (uint64_t)at);
+}
+
+static void lat_str_push_float(void *s, double value, int single, int64_t debug) {
+  if (value != value) {
+    lat_str_append(s, "NaN", 3);
+    return;
+  }
+  /* The sign of a zero is not `value < 0`, so read it from the reciprocal. */
+  int negative = (value < 0.0) || (value == 0.0 && 1.0 / value < 0.0);
+  double magnitude = negative ? -value : value;
+  /* `inf * 0` is a NaN; nothing finite survives that multiplication with a 0. */
+  if (magnitude * 0.0 != 0.0) {
+    lat_str_append(s, negative ? "-inf" : "inf", negative ? 4u : 3u);
+    return;
+  }
+  int max_digits = single ? 9 : 17;
+  char buffer[48];
+  for (int precision = 1; precision <= max_digits; precision++) {
+    int written = snprintf(buffer, sizeof buffer, "%.*e", precision - 1, magnitude);
+    if (written <= 0) break;
+    int round_trips = single ? (strtof(buffer, NULL) == (float)magnitude)
+                             : (strtod(buffer, NULL) == magnitude);
+    if (!round_trips) continue;
+    char digits[24];
+    int ndigits = 0;
+    const char *cursor = buffer;
+    while (*cursor != 'e' && *cursor != '\0') {
+      if (*cursor >= '0' && *cursor <= '9') digits[ndigits++] = *cursor;
+      cursor++;
+    }
+    /* A trailing zero would mean a shorter precision already matched. */
+    while (ndigits > 1 && digits[ndigits - 1] == '0') ndigits--;
+    int exponent = *cursor == 'e' ? atoi(cursor + 1) : 0;
+    lat_str_append_float_digits(s, negative, digits, ndigits, exponent, debug);
+    return;
+  }
+  /* 17 digits (`9` for `f32`) always round-trip; reaching here is a bug. */
+  lat_str_append(s, "NaN", 3);
+}
+
+void lat_str_push_f64(void *s, double v, int64_t debug) { lat_str_push_float(s, v, 0, debug); }
+
+void lat_str_push_f32(void *s, float v, int64_t debug) {
+  lat_str_push_float(s, (double)v, 1, debug);
+}
+
 /* --- one write of a finished string (§12.2 `print!`) -------------------
    `fd` 1 is stdout, 2 is stderr. The capability is a compile-time certificate
    (`eff(stdio)` + reachable `&Cap[stdio]`, E3005) and a runtime grant

@@ -60,8 +60,9 @@ and `std/fmt.lat` wraps the derived `Debug` traversal in
 
 - the formatting *forms* (`format!`/`print!`/`println!`/`eprint!`/`eprintln!`) do
   not call `fmt_display`/`fmt_debug`: the compiler renders each hole with the
-  runtime form of its static type (integers, `bool`, `char`, strings) or with the
-  derived `Debug` traversal, and the two executors must produce the same bytes;
+  runtime form of its static type (integers, `bool`, `char`, strings, and
+  `f32`/`f64` at §12.2's shortest round-trip) or with the derived `Debug`
+  traversal, and the two executors must produce the same bytes;
 - a user `impl Display` is therefore not honoured by `format!` (`E2001/FMT_DISPLAY`
   at the hole), and `std::fmt::to_string` executes only in the VM (D-65).
 

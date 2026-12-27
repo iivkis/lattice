@@ -8,8 +8,8 @@
 //!
 //! What is pinned here:
 //! * the bytes, in the VM, for every rendering the expansion has: integers of
-//!   both signs, `bool`, `char`, `&str` (display and debug), escaped bytes and
-//!   literal braces;
+//!   both signs, `bool`, `char`, floats (shortest round-trip, §12.2), `&str`
+//!   (display and debug), escaped bytes and literal braces;
 //! * that the native executable writes the *same* bytes and returns the same
 //!   code — the expansion is one of the few places where a value is produced by
 //!   two independent runtime implementations (Rust in the VM, C natively), so
@@ -131,6 +131,63 @@ fn unsigned_widths_survive_the_widening() {
         out,
         "18446744073709551615 4294967295 65535 255\n-9223372036854775808\n"
     );
+}
+
+/// §12.2 fixes the *text* of a float, not only its digits: the shortest decimal
+/// that round-trips, exponent form iff `|x| >= 1e16` or `0 < |x| < 1e-4`, no
+/// trailing `.0` in `Display`, and in `Debug` a `.` or an exponent always
+/// present. The boundary values on both sides of each threshold are here because
+/// an off-by-one in a threshold is invisible in the middle of the range.
+#[test]
+fn floats_are_rendered_shortest_with_the_specified_shape() {
+    let src = printing_main(
+        r#"  println!("{} {} {} {}", 0.0f64, -0.0f64, 1.0f64, 1.5f64);
+  println!("{} {} {}", 0.1f64, 0.25f64, 2.5f64);
+  println!("{} {} {}", 9999999999999998.0f64, 1e15f64, 1e16f64);
+  println!("{} {} {}", 0.0001f64, 0.00009f64, 0.00001f64);
+  println!("{} {} {}", 3.14159265358979f64, 1e300f64, 1e-300f64);
+  println!("{} {}", 123456789012345680.0f64, 0.30000000000000004f64);
+  println!("{:?} {:?} {:?}", 1.0f64, -2.5f64, 1e16f64);
+  println!("{:?} {:?}", 0.0f64, 1e-5f64);
+  println!("{} {} {:?}", 0.1f32, 1.0f32, 0.1f32);
+  println!("{} {} {:?}", 3.4028235e38f32, 0.33333334f32, 1.0f32);"#,
+    );
+    let (out, _) = run_vm("floats", &src);
+    assert_eq!(
+        out,
+        "0 -0 1 1.5\n\
+         0.1 0.25 2.5\n\
+         9999999999999998 1000000000000000 1e16\n\
+         0.0001 9e-5 1e-5\n\
+         3.14159265358979 1e300 1e-300\n\
+         1.2345678901234568e17 0.30000000000000004\n\
+         1.0 -2.5 1e16\n\
+         0.0 1e-5\n\
+         0.1 1 0.1\n\
+         3.4028235e38 0.33333334 1.0\n"
+    );
+}
+
+/// The float renderer is a precision ladder in *both* executors, so a program
+/// that prints floats is a differential test of the two ladders. The values are
+/// the ones where a shorter decimal does not round-trip and a longer one would:
+/// a `f32` hole whose shortest form is one digit (`0.1f32`) and a `f64` hole
+/// whose shortest form is seventeen (`1.2345678901234568e17`).
+#[test]
+fn floats_agree_between_the_executors() {
+    let src = printing_main(
+        r#"  println!("{} {} {}", 0.1f64, 0.30000000000000004f64, 1e300f64);
+  println!("{} {} {:?}", 1e-300f64, -0.0f64, 2.0f64);
+  println!("{} {} {:?}", 0.1f32, 0.33333334f32, 3.4028235e38f32);"#,
+    );
+    let (vm_out, _) = run_vm("float_bytes_vm", &src);
+    let (native_out, code) = run_native("float_bytes", &src);
+    assert_eq!(
+        vm_out, native_out,
+        "the two ladders must agree digit for digit"
+    );
+    assert_eq!(code, 0);
+    assert_eq!(vm_out.lines().count(), 3, "{vm_out}");
 }
 
 /// `{:?}` escapes what has to be escaped and nothing else: the quote, the
@@ -278,6 +335,7 @@ fn prints(cap: &Cap[stdio]) -> bool
   eff(stdio) cost(time <= 64, work <= 64, mem <= 256)
 {
   println!("{} {:?}", 5u8, "x");
+  println!("{} {:?} {}", 0.1f64, 1e16f64, 0.1f32);
   true
 }
 "#;
@@ -357,11 +415,13 @@ fn an_unrenderable_hole_is_diagnosed() {
 /// a rendering at all. Neither is silently printed through the integer path.
 #[test]
 fn holes_outside_the_rendering_rule_say_so() {
-    let float = "pub fn main() -> i64 {\n  let s: own String = format!(\"{}\", 1.5f64);\n  s.free();\n  0\n}\n";
-    let (code, out) = check("float", float);
+    // §12.2 names `f32`/`f64` as the float types with a `Display`; a narrower
+    // width is refused by name rather than rendered by a rule nobody wrote down.
+    let narrow = "pub fn main() -> i64 {\n  let s: own String = format!(\"{}\", 1.5f16);\n  s.free();\n  0\n}\n";
+    let (code, out) = check("narrow_float", narrow);
     assert_ne!(code, 0, "{out}");
     assert!(out.contains("E2001/FMT_FLOAT"), "{out}");
-    assert!(out.contains("shortest-round-trip"), "{out}");
+    assert!(out.contains("narrower widths"), "{out}");
 
     let tuple = "pub fn main() -> i64 {\n  let t = (1u64, 2u64);\n  let s: own String = format!(\"{:?}\", t);\n  s.free();\n  0\n}\n";
     let (code, out) = check("tuple", tuple);
