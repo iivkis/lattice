@@ -1,7 +1,7 @@
 # The gate: one job, no matrix, no third-party actions beyond checkout.
 #
-# Why this shape, measured on this repository (numbers and method in REVIEW.md
-# stage 12; every run so far is 35–45 s end to end):
+# Why this shape, measured on this repository (the numbers are in README.md,
+# section CI; every run so far is 35–45 s end to end):
 #
 #  * One job. The workspace has no external crates, so a single `cargo test`
 #    compiles all 14 crates once (13–28 s on a 4-core runner, depending on the

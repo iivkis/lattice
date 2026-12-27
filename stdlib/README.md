@@ -3,10 +3,10 @@
 The spec defines three layers with a strict dependency rule
 `core ← std ← stdx`.
 
-Current merged snapshot (2026-12-26, commit `ceba61a`, PR #29): all seven existing `.lat`
-files in `core/` and `std/` pass `lat check`; the `stdlib` integration tests and
-the full workspace run pass. The 20 `pow10` and 13 `factorial` valid table entries
-are runtime-checked. This is not a claim of complete §12.4/§16 conformance.
+Measured 2026-12-27 on `main` (`47bca2e`): every existing `.lat` file in `core/`
+and `std/` passes `lat check`; `cargo test -p lattice-cli --test stdlib` and the
+full workspace run pass. The 20 `pow10` and 13 `factorial` valid table entries are
+runtime-checked. This is not a claim of complete §12.4/§16 conformance.
 
 | Layer | Path | State in this repository |
 |---|---|---|

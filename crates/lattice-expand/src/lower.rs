@@ -15063,7 +15063,7 @@ impl<'a> Lowerer<'a> {
         // Indexing *reads through a borrow* (§4.3): `arr[i]` does not consume
         // an `own` array, so `let arr = arr.with(i, v)` is legal after reading
         // elements of the old one. Moving an element out of an array of owned
-        // values is not modelled here (see REVIEW.md).
+        // values is not modelled here (see DEVIATIONS D-28).
         let r = self.lower_borrowed_receiver(recv)?;
         let base = self.materialise(&r);
         // An index is an index/length context, not a use of the array's
