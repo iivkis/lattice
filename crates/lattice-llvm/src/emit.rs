@@ -2384,7 +2384,7 @@ fn emit_term(
 ) {
     let _ = Decay::Half;
     match t {
-        LirTerm::Ret(vs) => match (vs.len(), rets.first(), result_slots) {
+        LirTerm::Ret(vs, _) => match (vs.len(), rets.first(), result_slots) {
             (0, _, _) => {
                 let _ = writeln!(e.out, "  ret void");
             }
@@ -2920,7 +2920,7 @@ mod tests {
         let p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty())],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("define i64 @lat_main(i64 %v0)"));
@@ -2939,7 +2939,7 @@ mod tests {
                 ty: ty(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("add i64 %v0, %v0"));
@@ -2957,7 +2957,7 @@ mod tests {
                 ty: LirTy::u64(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("call i64 @lat_trap_add_64_u"), "{ir}");
@@ -2988,7 +2988,7 @@ mod tests {
                     ty: LirTy::u64(),
                 }],
                 vec![Some(1)],
-                LirTerm::Ret(vec![1]),
+                LirTerm::Ret(vec![1], Vec::new()),
             );
             let ir = emit_for_test(&p, &EmitOptions::default());
             assert!(ir.contains(helper), "{ir}");
@@ -3006,7 +3006,7 @@ mod tests {
                 ty: ty(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(
@@ -3027,7 +3027,7 @@ mod tests {
                 align: 64,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("alloca i8, i64 16, align 64"));
@@ -3053,7 +3053,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2), None, None],
-            LirTerm::Ret(Vec::new()),
+            LirTerm::Ret(Vec::new(), Vec::new()),
         );
         p.functions[0].params[0].1 = LirTy::Ptr {
             to: Box::new(ty()),
@@ -3093,7 +3093,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2)],
-            LirTerm::Ret(vec![2]),
+            LirTerm::Ret(vec![2], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(
@@ -3133,7 +3133,7 @@ mod tests {
                 },
             ],
             vec![Some(3), Some(4), Some(5), Some(6)],
-            LirTerm::Ret(vec![6]),
+            LirTerm::Ret(vec![6], Vec::new()),
         );
         p.functions[0].params = vec![(0, ft.clone()), (1, ft.clone()), (2, ft.clone())];
         p.functions[0].rets = vec![ft];
@@ -3159,7 +3159,7 @@ mod tests {
             ty: LirTy::Float { bits: 64 },
         }];
         invalid.functions[0].regions[0].results = vec![Some(3)];
-        invalid.functions[0].regions[0].term = LirTerm::Ret(vec![3]);
+        invalid.functions[0].regions[0].term = LirTerm::Ret(vec![3], Vec::new());
         let error = emit_module(&invalid, &EmitOptions::default())
             .expect_err("a unary rounding operation must not use Bin with a fictitious RHS");
         assert!(
@@ -3178,7 +3178,7 @@ mod tests {
                 ty: ft.clone(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         p.functions[0].params[0].1 = ft.clone();
         p.functions[0].rets = vec![ft];
@@ -3224,7 +3224,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2), Some(3), Some(4)],
-            LirTerm::Ret(vec![4]),
+            LirTerm::Ret(vec![4], Vec::new()),
         );
         let mut p = p;
         p.functions[0].params[0].1 = unsigned.clone();
@@ -3247,7 +3247,7 @@ mod tests {
                 ty: ty(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("srem i64 %v0, %v1_den"));
@@ -3264,7 +3264,7 @@ mod tests {
                 LirInstr::Const(lattice_ast::core::LitVal::Int(-1), LirTy::int(8, true)),
             ],
             vec![Some(1), Some(2)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let mut p = p;
         p.functions[0].rets = vec![ft];
@@ -3283,7 +3283,7 @@ mod tests {
                 value: 0,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.fptosi.sat.i32.f64"));
@@ -3291,7 +3291,7 @@ mod tests {
 
     #[test]
     fn zeroize_is_a_real_memset() {
-        let p = program(vec![LirInstr::Zeroize(0)], vec![None], LirTerm::Ret(vec![]));
+        let p = program(vec![LirInstr::Zeroize(0)], vec![None], LirTerm::Ret(vec![], Vec::new()));
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("llvm.memset.p0.i64"));
         assert!(ir.contains(", i8 0,"));
@@ -3299,7 +3299,7 @@ mod tests {
 
     #[test]
     fn fast_fp_mode_annotates_the_function() {
-        let p = program(vec![], vec![], LirTerm::Ret(vec![0]));
+        let p = program(vec![], vec![], LirTerm::Ret(vec![0], Vec::new()));
         let strict = emit_for_test(&p, &EmitOptions::default());
         let fast = emit_for_test(
             &p,
@@ -3324,7 +3324,7 @@ mod tests {
                 ty: ty(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         assert_eq!(
             emit_for_test(&p, &EmitOptions::default()),
@@ -3336,7 +3336,7 @@ mod tests {
         let p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty())],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let opts = EmitOptions {
             emit_main: true,
@@ -3362,7 +3362,7 @@ mod tests {
 
     #[test]
     fn native_main_rejects_an_unsupported_parameter_type() {
-        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new(), Vec::new()));
         p.functions[0].params = vec![(
             0,
             LirTy::Ptr {
@@ -3387,7 +3387,7 @@ mod tests {
         let mut p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(42), ty())],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         p.functions[0].params.clear();
         let opts = EmitOptions {
@@ -3403,7 +3403,7 @@ mod tests {
 
     #[test]
     fn a_void_entry_is_still_called_as_void() {
-        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        let mut p = program(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new(), Vec::new()));
         p.functions[0].rets.clear();
         p.functions[0].params.clear();
         let opts = EmitOptions {
@@ -3426,7 +3426,7 @@ mod tests {
                 ty: signed.clone(),
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("ashr i8"), "{ir}");
@@ -3442,7 +3442,7 @@ mod tests {
                 ty: unsigned,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         p.functions[0].params[0].1 = LirTy::int(8, false);
         p.functions[0].rets = vec![LirTy::int(8, false)];
@@ -3456,7 +3456,7 @@ mod tests {
         let mut p = program(
             vec![LirInstr::Const(lattice_ast::core::LitVal::Int(42), ty())],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         p.exports.entries.push(lattice_lir::exports::ExportEntry {
             name: "main".into(),

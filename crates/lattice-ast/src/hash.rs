@@ -539,7 +539,7 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
                     e.u32(intern(*a, &mut value_ids));
                 }
             }
-            Terminator::Ret(vs) => {
+            Terminator::Ret(vs, _) => {
                 e.tag(2);
                 e.u32(vs.len() as u32);
                 for v in vs {
@@ -653,7 +653,7 @@ mod tests {
                 label: "entry".into(),
                 params: Vec::new(),
                 instrs: vec![trap_instruction(trap)],
-                term: Terminator::Ret(vec![0]),
+                term: Terminator::Ret(vec![0], Vec::new()),
             }],
             kind: FnKind::Sync,
             eff: Vec::new(),

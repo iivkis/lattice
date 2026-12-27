@@ -690,7 +690,14 @@ pub enum Terminator {
         args: Vec<ValueId>,
     },
     /// `ret %v*`
-    Ret(Vec<ValueId>),
+    /// Return, with the final values of `&mut` parameters that the caller has
+    /// no address for: a `&mut` of an aggregate is written through on the
+    /// native side, but the VM carries the aggregate in the callee's frame, so
+    /// the update travels back through the exit (indexed by parameter slot,
+    /// empty when every `&mut` parameter is already a pointer). Making this part
+    /// of the terminator rather than a separate instruction means a return path
+    /// cannot forget it — the type is the check (DEVIATIONS D-79).
+    Ret(Vec<ValueId>, Vec<(u32, ValueId)>),
     /// `fold.brk R`
     FoldBrk(RegionId),
     /// `par.join R`
@@ -720,7 +727,7 @@ impl Terminator {
         match self {
             Terminator::Br { .. } => "br",
             Terminator::Jmp { .. } => "jmp",
-            Terminator::Ret(_) => "ret",
+            Terminator::Ret(..) => "ret",
             Terminator::FoldBrk(_) => "fold.brk",
             Terminator::ParJoin(_) => "par.join",
             Terminator::Suspend(_) => "suspend",
@@ -851,7 +858,7 @@ impl fmt::Display for CoreFn {
                     cond, then_region, then_args, else_region, else_args
                 )?,
                 Terminator::Jmp { target, args } => writeln!(f, "    jmp y{target}{args:?}")?,
-                Terminator::Ret(vs) => writeln!(
+                Terminator::Ret(vs, _) => writeln!(
                     f,
                     "    ret {}",
                     vs.iter()

@@ -151,7 +151,7 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
             }
         }
         match &region.term {
-            LirTerm::Ret(values) | LirTerm::Jmp { args: values, .. } => {
+            LirTerm::Ret(values, _) | LirTerm::Jmp { args: values, .. } => {
                 for value in values {
                     mark(*value);
                 }
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn local_allocation_preserves_its_array_length() {
-        let mut f = allocation_function(LirTerm::Ret(Vec::new()));
+        let mut f = allocation_function(LirTerm::Ret(Vec::new(), Vec::new()));
         assert_eq!(promote(&mut f, &|ty| ty.size().unwrap_or(1)), 1);
         match &f.regions[0].instrs[0] {
             LirInstr::Alloca { ty, .. } => assert_eq!(
@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn length_observed_allocation_stays_on_the_heap() {
-        let mut f = allocation_function(LirTerm::Ret(vec![1]));
+        let mut f = allocation_function(LirTerm::Ret(vec![1], Vec::new()));
         f.rets = vec![LirTy::u64()];
         f.regions[0].instrs.push(LirInstr::Len(0));
         f.regions[0].results.push(Some(1));
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn returned_allocation_is_not_promoted_to_a_dangling_frame_slot() {
-        let mut f = allocation_function(LirTerm::Ret(vec![0]));
+        let mut f = allocation_function(LirTerm::Ret(vec![0], Vec::new()));
         f.rets = vec![LirTy::Ptr {
             to: Box::new(LirTy::int(8, false)),
             mutable: true,

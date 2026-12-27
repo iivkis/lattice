@@ -89,8 +89,8 @@ fn term_text(
     };
     let values = |vs: &Vec<u32>| vs.iter().map(|v| name(*v)).collect::<Vec<_>>().join(", ");
     match term {
-        T::Ret(vs) if vs.is_empty() => "ret".into(),
-        T::Ret(vs) => format!("ret {}", values(vs)),
+        T::Ret(vs, _) if vs.is_empty() => "ret".into(),
+        T::Ret(vs, _) => format!("ret {}", values(vs)),
         T::Jmp { target, args } => format!("jmp {}({})", region(target), values(args)),
         T::Br {
             cond,
@@ -156,7 +156,7 @@ mod tests {
                         lattice_ast::surface::Type::unit(lattice_ast::Span::dummy()),
                     )],
                     instrs: vec![instr(Some(99), vec![42])],
-                    term: Terminator::Ret(Vec::new()),
+                    term: Terminator::Ret(Vec::new(), Vec::new()),
                 }],
                 kind: FnKind::Sync,
                 eff: Vec::new(),

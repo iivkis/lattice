@@ -833,7 +833,7 @@ mod tests {
                         LirTy::int(64, true),
                     )],
                     results: vec![Some(1)],
-                    term: LirTerm::Ret(vec![1]),
+                    term: LirTerm::Ret(vec![1], Vec::new()),
                 }],
                 is_poll: false,
                 state_slots: Vec::new(),
@@ -1021,7 +1021,7 @@ mod hosted_runtime_tests {
                     params: Vec::new(),
                     instrs: instructions,
                     results,
-                    term: LirTerm::Ret(vec![12]),
+                    term: LirTerm::Ret(vec![12], Vec::new()),
                 }],
                 is_poll: false,
                 state_slots: Vec::new(),
@@ -1126,7 +1126,7 @@ mod hosted_runtime_tests {
         program.functions[0].regions[0].instrs =
             vec![LirInstr::Const(LitVal::Int(42), LirTy::u64())];
         program.functions[0].regions[0].results = vec![Some(0)];
-        program.functions[0].regions[0].term = LirTerm::Ret(vec![0]);
+        program.functions[0].regions[0].term = LirTerm::Ret(vec![0], Vec::new());
         build(
             &program,
             &EmitOptions {
@@ -1215,7 +1215,7 @@ mod static_archive_tests {
                     params: vec![],
                     instrs: vec![LirInstr::Const(LitVal::Int(42), ty)],
                     results: vec![Some(0)],
-                    term: LirTerm::Ret(vec![0]),
+                    term: LirTerm::Ret(vec![0], Vec::new()),
                 }],
                 is_poll: false,
                 state_slots: vec![],

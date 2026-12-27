@@ -1019,7 +1019,7 @@ fn scalar_cmp_function(name: &str, ty: &Type) -> CoreFn {
                 "scalar_cmp.join",
                 vec![(8, ordering.clone())],
                 vec![],
-                Terminator::Ret(vec![8]),
+                Terminator::Ret(vec![8], Vec::new()),
             ),
             region(
                 5,

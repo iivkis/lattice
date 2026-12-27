@@ -7689,7 +7689,7 @@ impl<'a> Lowerer<'a> {
     fn diverges(&self) -> bool {
         matches!(
             self.current_term(),
-            Terminator::Ret(_) | Terminator::Stop(_) | Terminator::Yield(_)
+            Terminator::Ret(_, _) | Terminator::Stop(_) | Terminator::Yield(_)
         )
     }
 
@@ -8123,6 +8123,38 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// What the exit must carry back for `&mut` parameters the caller holds no
+    /// address for. A `&mut Arr`, `&mut String`, `&mut Vec` or buffer is a
+    /// pointer in both executors, so writing through it already reaches the
+    /// owner. A `&mut` of an *aggregate* (struct, enum, tuple) is a copy in the
+    /// VM's frame: the native side writes through the pointer, so the update has
+    /// to travel back through the exit terminator or the two executors would
+    /// disagree (DEVIATIONS D-79). The value recorded is the one the binding
+    /// holds at *this* exit, which is why the snapshot is taken here and not
+    /// once per function.
+    fn ret_writebacks(&self) -> Vec<(u32, ValueId)> {
+        let mut out = Vec::new();
+        for (index, param) in self.params.iter().enumerate() {
+            let TypeKind::Borrow {
+                mutable: true,
+                inner,
+                ..
+            } = &param.ty.kind
+            else {
+                continue;
+            };
+            if is_addressable_at_runtime(inner) {
+                continue;
+            }
+            if let Some(bind) = self.lookup(&param.name) {
+                if let Operand::Value(id) = bind.op {
+                    out.push((index as u32, id));
+                }
+            }
+        }
+        out
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
         self.reject_magic_bounds(decl);
         // A constant named in a clause reaches the solver as its value; this is
@@ -8417,19 +8449,20 @@ impl<'a> Lowerer<'a> {
                     );
                 }
                 if !matches!(v.ty.kind, TypeKind::Never)
-                    && !matches!(self.current_term(), Terminator::Ret(_))
+                    && !matches!(self.current_term(), Terminator::Ret(_, _))
                     && !matches!(self.current_term(), Terminator::Stop(_))
                     && !matches!(self.current_term(), Terminator::Yield(_))
                 {
                     let args = self.value_list(&v);
                     let cur = self.regions[self.cur].id;
-                    self.set_term(cur, Terminator::Ret(args));
+                    let writebacks = self.ret_writebacks();
+                    self.set_term(cur, Terminator::Ret(args, writebacks));
                 }
             }
             Err(d) => {
                 self.diags.push(d);
                 let cur = self.regions[self.cur].id;
-                self.set_term(cur, Terminator::Ret(vec![]));
+                self.set_term(cur, Terminator::Ret(vec![], Vec::new()));
             }
         }
         let eff = decl
@@ -9191,7 +9224,8 @@ impl<'a> Lowerer<'a> {
                 self.check_return_ensures(values, *span);
                 self.check_exit_leaks();
                 let cur = self.regions[self.cur].id;
-                self.set_term(cur, Terminator::Ret(args));
+                let writebacks = self.ret_writebacks();
+                self.set_term(cur, Terminator::Ret(args, writebacks));
                 Ok(Typed::never(*span))
             }
             Stmt::Break { values, span } => {
@@ -10820,7 +10854,7 @@ impl<'a> Lowerer<'a> {
                 // Same error type: the failing value already has the return
                 // type. Otherwise `Err(From::from(payload))` (§3.3).
                 match &convert {
-                    None => self.set_term(err_reg, Terminator::Ret(vec![base])),
+                    None => self.set_term(err_reg, Terminator::Ret(vec![base], Vec::new())),
                     Some(dst) => {
                         self.cur = self.index_of(err_reg);
                         let src_ty = result_error_name(&t.ty).unwrap_or_default();
@@ -10862,7 +10896,7 @@ impl<'a> Lowerer<'a> {
                             e.span,
                         );
                         let errv = self.materialise(&err);
-                        self.set_term(err_reg, Terminator::Ret(vec![errv]));
+                        self.set_term(err_reg, Terminator::Ret(vec![errv], Vec::new()));
                     }
                 }
                 // The payload exists only on the success path (`None` has none).
@@ -11520,22 +11554,11 @@ impl<'a> Lowerer<'a> {
             }
             _ => None,
         };
-        if let Some(pointee) = &mutably_borrowed {
-            if !is_addressable_at_runtime(pointee) {
-                return Err(Diagnostic::new(
-                    ErrorCode::MutBorrow,
-                    place.root.span,
-                    format!(
-                        "assignment through the borrow `{root}` needs an address for `{}`: the VM \
-                         carries a struct or an enum by value, so the write would stay in its copy \
-                         while native writes through the pointer (DEVIATIONS D-79). Assign into a \
-                         `let mut` value and return it instead",
-                        pointee.describe()
-                    ),
-                )
-                .with_subcode("THROUGH_BORROW"));
-            }
-        }
+        // A `&mut` of any type is writable now: an addressable pointee writes
+        // through a pointer in both executors, and an aggregate (struct, enum,
+        // tuple) travels back through the exit terminator, which the VM applies
+        // to the caller's operand (DEVIATIONS D-79).
+        let _ = &mutably_borrowed;
         // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)". A `&mut`
         // borrow *is* that permission — the owner had to be `mut` where the
         // borrow was taken — so only a plain binding has to be declared `mut`.
@@ -17428,7 +17451,7 @@ impl<'a> Lowerer<'a> {
         });
         if !matches!(
             self.current_term(),
-            Terminator::Ret(_)
+            Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
@@ -17785,7 +17808,7 @@ impl<'a> Lowerer<'a> {
         });
         if !matches!(
             self.current_term(),
-            Terminator::Ret(_)
+            Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
@@ -18013,7 +18036,7 @@ impl<'a> Lowerer<'a> {
         let implicit_back_edge = reachable
             && !matches!(
                 self.current_term(),
-                Terminator::Ret(_)
+                Terminator::Ret(_, _)
                     | Terminator::Jmp { .. }
                     | Terminator::Stop(_)
                     | Terminator::Yield(_)

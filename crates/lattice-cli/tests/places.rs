@@ -278,15 +278,15 @@ pub fn main(cap: &Cap[stdio]) -> i64
     assert!(out.contains("h.text"), "{out}");
 }
 
-/// A `&mut` of a *value* aggregate is still refused, and the refusal names the
-/// type: the VM carries `Counter` by value, so the write would stay in the
-/// callee's copy while native writes through the pointer. Closing this is the
-/// remainder of D-79, so the refusal is pinned with the reason it gives.
+/// A `&mut` of a *value* aggregate reaches the owner too: the VM carries the
+/// struct in the callee's frame, so the exit terminator names the final value
+/// and the caller writes it back into its operand. Native writes through the
+/// pointer, so `--backend both` is what makes the claim testable.
 #[test]
-fn a_store_through_a_value_aggregate_borrow_is_refused() {
-    let receiver = r#"pub struct Counter { total: u64 }
+fn a_store_through_a_value_aggregate_borrow_reaches_the_owner() {
+    let src = r#"pub struct Sink { total: u64 }
 
-impl Counter {
+impl Sink {
   fn bump(&mut self) -> u64
     eff() cost(time <= 16, work <= 16, mem <= 16)
   {
@@ -295,21 +295,37 @@ impl Counter {
   }
 }
 
-pub fn main(cap: &Cap[stdio]) -> i64
+pub fn add(s: &mut Sink, by: u64) -> u64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  s.total += by;
+  s.total
+}
+
+#[test]
+fn writes_are_visible(cap: &Cap[stdio]) -> bool
   eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
 {
-  let mut c = Counter { total: 0u64 };
-  let n = c.bump();
-  println!("{}", n);
-  0
+  let mut s = Sink { total: 0u64 };
+  s.bump();
+  s.bump();
+  add(&mut s, 5u64);
+  println!("{}", s.total);
+  s.total == 7u64
 }
 "#;
-    let (code, out) = check("borrow_receiver_store", receiver);
-    assert_eq!(code, 1, "{out}");
-    assert!(out.contains("E2007/THROUGH_BORROW"), "{out}");
-    assert!(out.contains("needs an address for `Counter`"), "{out}");
+    let p = scratch("aggregate_borrow", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
 
-    // A shared borrow has no permission to write at all: the diagnostic says to
+/// A shared borrow has no permission to write at all: the diagnostic says to
+/// take the parameter as `&mut`, not to restructure the program.
+#[test]
+fn a_store_through_a_shared_borrow_is_refused() {
     // take the parameter as `&mut`, not to restructure the program.
     let shared = r#"pub struct Sink { total: u64 }
 pub fn read(s: &Sink) -> u64

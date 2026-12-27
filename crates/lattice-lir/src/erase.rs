@@ -488,7 +488,7 @@ fn parameter_candidates(core: &CoreFn) -> Vec<ValueId> {
                 used.extend(else_args.iter().copied());
             }
             Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
-            Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
                 used.extend(vs.iter().copied());
             }
             _ => {}
@@ -1146,7 +1146,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         // here (§11.1). The VM's arena honours this instruction.
         if opts.zeroize_secrets {
             for v in secrets.iter().copied() {
-                let returned = matches!(&term, LirTerm::Ret(vs) if vs.contains(&v));
+                let returned = matches!(&term, LirTerm::Ret(vs, _) if vs.contains(&v));
                 if returned {
                     continue;
                 }
@@ -1285,7 +1285,7 @@ fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut 
                 used.extend(else_args.iter().copied());
             }
             Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
-            Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
                 used.extend(vs.iter().copied());
             }
             _ => {}
@@ -2320,7 +2320,7 @@ fn translate_term(
             target: *target,
             args: args_to(*target, args),
         },
-        Terminator::Ret(vs) => {
+        Terminator::Ret(vs, writebacks) => {
             // Core returns are positional. Filter both sides by the declared
             // return types: an erased field must not leave a hole or shift a
             // later scalar into the wrong C/LIR return slot. If the lists have
@@ -2335,7 +2335,13 @@ fn translate_term(
             } else {
                 ctx.values(vs)
             };
-            LirTerm::Ret(values)
+            LirTerm::Ret(
+                values,
+                writebacks
+                    .iter()
+                    .filter_map(|(index, v)| ctx.value(*v).map(|v| (*index, v)))
+                    .collect(),
+            )
         }
         Terminator::Unreachable => LirTerm::Unreachable,
         Terminator::Suspend(target) => LirTerm::Jmp {
@@ -2649,7 +2655,7 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 LirTerm::Jmp { target, args } => {
                     check_edge(*target, args, "jump")?;
                 }
-                LirTerm::Ret(values) => {
+                LirTerm::Ret(values, _) => {
                     check_lir_values(defined, &f.name, r.id, values.iter().copied(), "return")?;
                     // Generated poll functions retain the original region bodies
                     // but expose an encoded-state return ABI, so their original
@@ -2744,7 +2750,7 @@ mod tests {
                 ),
                 instr(Some(3), Op::CapCheck { cap: "sql".into() }, vec![], vec![]),
             ],
-            Terminator::Ret(vec![2]),
+            Terminator::Ret(vec![2], Vec::new()),
         );
         CoreFn {
             hash: Hash::zero(),
@@ -2777,7 +2783,7 @@ mod tests {
             result_ty: Some(crate::test_type("f64")),
             signature: None,
         }];
-        f.regions[0].term = Terminator::Ret(vec![2]);
+        f.regions[0].term = Terminator::Ret(vec![2], Vec::new());
         let mut report = EraseReport::default();
         let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
         assert_eq!(report.runtime_primitives, 0);
@@ -2811,7 +2817,7 @@ mod tests {
             }
             other => panic!("expected the add, got {other:?}"),
         }
-        assert_eq!(lir.regions[0].term, LirTerm::Ret(vec![2]));
+        assert_eq!(lir.regions[0].term, LirTerm::Ret(vec![2], Vec::new()));
     }
 
     #[test]
@@ -2832,7 +2838,7 @@ mod tests {
                     vec![],
                     vec![LitVal::Int(42)],
                 )],
-                Terminator::Ret(vec![1]),
+                Terminator::Ret(vec![1], Vec::new()),
             )],
             kind: FnKind::Sync,
             eff: vec![],
@@ -2853,7 +2859,7 @@ mod tests {
         // Values shift: the parameters are now 0=cap, 1=a, 2=b, 3=sum.
         f.regions[0].instrs[1].operands = vec![1, 2];
         f.regions[0].instrs[1].result = Some(3);
-        f.regions[0].term = Terminator::Ret(vec![3]);
+        f.regions[0].term = Terminator::Ret(vec![3], Vec::new());
         let mut report = EraseReport::default();
         let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
         assert_eq!(report.dropped_token_params, 1);
@@ -2925,7 +2931,7 @@ mod tests {
                     instr(None, Op::FoldNext { state_slots: 2 }, vec![], vec![]),
                     instr(None, Op::ParJoin { lanes: 3 }, vec![], vec![]),
                 ],
-                Terminator::Ret(vec![]),
+                Terminator::Ret(vec![], Vec::new()),
             )],
             kind: FnKind::Sync,
             eff: vec![],
@@ -2957,7 +2963,7 @@ mod tests {
             regions: vec![region(
                 0,
                 vec![instr(Some(2), Op::ChanSend, vec![0, 1], vec![])],
-                Terminator::Ret(vec![]),
+                Terminator::Ret(vec![], Vec::new()),
             )],
             kind: FnKind::Sync,
             eff: vec![],
@@ -3002,7 +3008,7 @@ mod tests {
                     label: "resume".into(),
                     params: vec![(5, crate::test_type("u32"))],
                     instrs: vec![],
-                    term: Terminator::Ret(vec![5]),
+                    term: Terminator::Ret(vec![5], Vec::new()),
                 },
             ],
             kind: FnKind::Async,
@@ -3046,7 +3052,7 @@ mod tests {
                     vec![],
                     vec![],
                 )],
-                Terminator::Ret(vec![]),
+                Terminator::Ret(vec![], Vec::new()),
             )],
             kind: FnKind::Sync,
             eff: vec![],
@@ -3089,7 +3095,7 @@ mod tests {
                     instr(Some(5), Op::FCeil(FloatTy::F64), vec![3], vec![]),
                     instr(Some(6), Op::FTrunc(FloatTy::F64), vec![3], vec![]),
                 ],
-                term: Terminator::Ret(vec![6]),
+                term: Terminator::Ret(vec![6], Vec::new()),
             }],
             kind: FnKind::Sync,
             eff: vec![],
@@ -3148,7 +3154,7 @@ mod tests {
         .expect("a well-formed erased function");
 
         let mut invalid = valid;
-        invalid.regions[0].term = LirTerm::Ret(Vec::new());
+        invalid.regions[0].term = LirTerm::Ret(Vec::new(), Vec::new());
         let error = validate_program(&LirProgram {
             functions: vec![invalid],
             exports: Default::default(),

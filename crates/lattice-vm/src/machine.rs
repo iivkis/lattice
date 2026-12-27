@@ -473,14 +473,26 @@ impl<'p> Machine<'p> {
                 break Err(e);
             }
             match &r.term {
-                LirTerm::Ret(vs) => {
+                LirTerm::Ret(vs, writebacks) => {
                     let mut rets = Vec::new();
                     for v in vs {
                         rets.push(self.value(&env, *v)?);
                     }
                     let mut updates = Vec::new();
                     for (index, (param, _)) in f.params.iter().enumerate() {
-                        updates.push((index, self.value(&env, *param)?));
+                        // A `&mut` aggregate parameter is a copy in this frame,
+                        // and a store rebinds the binding to a new value id, so
+                        // the parameter's own id still holds the *incoming*
+                        // value. The exit names the final one, and the caller
+                        // writes it back into its operand (DEVIATIONS D-79).
+                        let final_value = match writebacks
+                            .iter()
+                            .find(|(slot, _)| *slot as usize == index)
+                        {
+                            Some((_, id)) => self.value(&env, *id)?,
+                            None => self.value(&env, *param)?,
+                        };
+                        updates.push((index, final_value));
                     }
                     break Ok(RunOutcome {
                         rets,
@@ -887,9 +899,14 @@ impl<'p> Machine<'p> {
                     let Some((operand, ty)) = args.get(*index) else {
                         continue;
                     };
-                    if matches!(ty, LirTy::Ptr { mutable: true, .. }) {
-                        env.insert(*operand, value.clone());
-                    }
+                    // The exit names the final value of a `&mut` parameter; when
+                    // the callee changed nothing this is the value it was given,
+                    // so applying it unconditionally is safe. Filtering by the
+                    // argument's LIR type would miss a receiver passed as a bare
+                    // aggregate (`&mut self`), whose type carries no pointer
+                    // (DEVIATIONS D-79).
+                    let _ = ty;
+                    env.insert(*operand, value.clone());
                 }
                 let return_count = out.rets.len();
                 if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
@@ -1654,7 +1671,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2)],
-            LirTerm::Ret(vec![2]),
+            LirTerm::Ret(vec![2], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         let out = m.run("main", vec![Value::Int(40)]).expect("run");
@@ -1684,7 +1701,7 @@ mod tests {
                             ty: float.clone(),
                         }],
                         results: vec![Some(4)],
-                        term: LirTerm::Ret(vec![4]),
+                        term: LirTerm::Ret(vec![4], Vec::new()),
                     }],
                     is_poll: false,
                     state_slots: Vec::new(),
@@ -1738,7 +1755,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2)],
-            LirTerm::Ret(vec![2]),
+            LirTerm::Ret(vec![2], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         let d = m.run("main", vec![Value::Int(1)]).expect_err("trap");
@@ -1776,7 +1793,7 @@ mod tests {
                     params: vec![(2, ty())],
                     instrs: Vec::new(),
                     results: Vec::new(),
-                    term: LirTerm::Ret(vec![2]),
+                    term: LirTerm::Ret(vec![2], Vec::new()),
                 },
                 LirRegion {
                     id: 2,
@@ -1784,7 +1801,7 @@ mod tests {
                     params: vec![],
                     instrs: vec![LirInstr::Const(LitVal::Int(0), ty())],
                     results: vec![Some(3)],
-                    term: LirTerm::Ret(vec![3]),
+                    term: LirTerm::Ret(vec![3], Vec::new()),
                 },
             ],
             is_poll: false,
@@ -1861,7 +1878,7 @@ mod tests {
                     },
                 ],
                 results: vec![Some(1), Some(2)],
-                term: LirTerm::Ret(vec![2]),
+                term: LirTerm::Ret(vec![2], Vec::new()),
             }],
             is_poll: false,
             state_slots: Vec::new(),
@@ -1875,7 +1892,7 @@ mod tests {
                 aggregate: false,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         main.functions.push(callee);
         let mut m = Machine::new(&main);
@@ -1887,7 +1904,7 @@ mod tests {
 
     #[test]
     fn an_unknown_function_is_a_diagnostic() {
-        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![]));
+        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![], Vec::new()));
         let mut m = Machine::new(&prog);
         let d = m.run("nope", vec![]).expect_err("missing");
         assert!(d.message.contains("no such function"));
@@ -1901,7 +1918,7 @@ mod tests {
                 args: vec![0],
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let mut m = Machine::new(&prog).with_runtime(Box::new(RecordingRuntime::default()));
         let out = m.run("main", vec![Value::Int(0)]).expect("run");
@@ -1921,7 +1938,7 @@ mod tests {
                 aggregate: false,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![]),
+            LirTerm::Ret(vec![], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         let d = m.run("main", vec![Value::Int(0)]).expect_err("denied");
@@ -1989,7 +2006,7 @@ mod tests {
                 aggregate: false,
             }],
             vec![Some(1)],
-            LirTerm::Ret(vec![]),
+            LirTerm::Ret(vec![], Vec::new()),
         );
         let rec = Arc::new(Recorder::new(9));
         let mut m = Machine::new(&prog)
@@ -2036,7 +2053,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2), Some(3)],
-            LirTerm::Ret(vec![3]),
+            LirTerm::Ret(vec![3], Vec::new()),
         );
         prog.functions[0].rets = vec![aggregate];
         let rec = Arc::new(Recorder::new(7));
@@ -2104,7 +2121,7 @@ mod tests {
                 },
             ],
             vec![Some(1), Some(2), Some(3)],
-            LirTerm::Ret(vec![2, 3]),
+            LirTerm::Ret(vec![2, 3], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         let out = m.run("main", vec![Value::Int(0)]).expect("run");
@@ -2119,7 +2136,7 @@ mod tests {
         let mut env = BTreeMap::new();
         env.insert(0u32, Value::Int(100));
         env.insert(1u32, Value::Int(100));
-        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![]));
+        let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![], Vec::new()));
         let mut m = Machine::new(&prog);
         let err = m
             .exec(
@@ -2152,7 +2169,7 @@ mod tests {
         let prog = fn_with(
             vec![LirInstr::Copy(0)],
             vec![Some(1)],
-            LirTerm::Ret(vec![1]),
+            LirTerm::Ret(vec![1], Vec::new()),
         );
         let mut m = Machine::new(&prog);
         assert!(m.run("main", Vec::new()).is_err());
@@ -2164,7 +2181,7 @@ mod tests {
     fn f32_memory_uses_f32_bytes_and_reads_f32_values() {
         let f32ty = LirTy::Float { bits: 32 };
         let i32ty = LirTy::int(32, false);
-        let mut prog = fn_with(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new()));
+        let mut prog = fn_with(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new(), Vec::new()));
         {
             let f = &mut prog.functions[0];
             f.params.clear();
@@ -2190,7 +2207,7 @@ mod tests {
                 },
             ];
             f.regions[0].results = vec![Some(0), Some(1), Some(2), None, Some(3)];
-            f.regions[0].term = LirTerm::Ret(vec![3]);
+            f.regions[0].term = LirTerm::Ret(vec![3], Vec::new());
         }
         let mut m = Machine::new(&prog);
         let out = m.run("main", Vec::new()).expect("memory round trip");

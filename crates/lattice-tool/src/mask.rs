@@ -255,7 +255,7 @@ mod tests {
             label: "entry".into(),
             params: Vec::new(),
             instrs: ops.into_iter().map(instr).collect(),
-            term: Terminator::Ret(Vec::new()),
+            term: Terminator::Ret(Vec::new(), Vec::new()),
         });
         CoreProgram { functions: vec![f] }
     }

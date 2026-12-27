@@ -347,7 +347,9 @@ pub enum LirTerm {
         target: RegionId,
         args: Vec<LirValue>,
     },
-    Ret(Vec<LirValue>),
+    /// Return, with the final values of `&mut` parameters the caller holds no
+    /// address for (see `lattice_ast::core::Terminator::Ret`).
+    Ret(Vec<LirValue>, Vec<(u32, LirValue)>),
     /// Return a suspended future's state id (§11.1 async lowering).
     PollPending(u32),
     Unreachable,
