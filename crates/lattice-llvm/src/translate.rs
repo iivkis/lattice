@@ -327,16 +327,25 @@ mod tests {
             "lshr",
             "a logical shift right must not shift in a sign bit"
         );
-        for op in ["add", "addChecked", "subWrap", "bit:And", "bit:Or", "bit:Xor"] {
+        for op in [
+            "add",
+            "addChecked",
+            "subWrap",
+            "bit:And",
+            "bit:Or",
+            "bit:Xor",
+        ] {
             assert_eq!(
                 integer_binop(op, true),
                 integer_binop(op, false),
                 "`{op}` does not depend on signedness"
             );
         }
-        let problem =
-            validate("v0 = ashr i64 %v0, %v1", &integer_binop("bit:Shr", false).unwrap())
-                .expect_err("ashr for an unsigned value is wrong");
+        let problem = validate(
+            "v0 = ashr i64 %v0, %v1",
+            &integer_binop("bit:Shr", false).unwrap(),
+        )
+        .expect_err("ashr for an unsigned value is wrong");
         assert!(problem.contains("lshr"), "{problem}");
         assert!(integer_binop("bit:Rol", false).is_none());
     }
@@ -354,14 +363,20 @@ mod tests {
             from: "i64",
             to: "i8",
         };
-        assert_eq!(integer_cast(64, false, 8, narrow).unwrap().mnemonic, "trunc");
+        assert_eq!(
+            integer_cast(64, false, 8, narrow).unwrap().mnemonic,
+            "trunc"
+        );
         let same = Cast {
             from: "i64",
             to: "i64",
         };
         assert_eq!(integer_cast(64, true, 64, same).unwrap().mnemonic, "add");
-        let problem = validate("v0 = sext i8 %v0 to i64", &integer_cast(8, false, 64, ir).unwrap())
-            .expect_err("sext of an unsigned value is wrong");
+        let problem = validate(
+            "v0 = sext i8 %v0 to i64",
+            &integer_cast(8, false, 64, ir).unwrap(),
+        )
+        .expect_err("sext of an unsigned value is wrong");
         assert!(problem.contains("zext"), "{problem}");
         let problem = validate(
             "v0 = trunc i64 %v0 to i32",
@@ -398,7 +413,9 @@ mod tests {
                         format!("add {to} %v, 0")
                     };
                     validate(&format!("v0 = {body}"), &expected).unwrap_or_else(|problem| {
-                        panic!("`{body}` must be the {from}->{to} (signed: {signed}) cell: {problem}")
+                        panic!(
+                            "`{body}` must be the {from}->{to} (signed: {signed}) cell: {problem}"
+                        )
                     });
                 }
             }

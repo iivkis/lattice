@@ -1371,9 +1371,9 @@ mod tests {
         let r = run("all", FpMode::Strict).expect("matrix runs");
         let u64_max = u64::MAX.to_string();
         assert!(
-            r.cases.iter().any(|c| c.family == "cmp"
-                && c.ty == "u64"
-                && c.operands.contains(&u64_max)),
+            r.cases
+                .iter()
+                .any(|c| c.family == "cmp" && c.ty == "u64" && c.operands.contains(&u64_max)),
             "a `u64` comparison must see `u64::MAX`; D-69 hid above 2^63"
         );
         for ty in ["u8", "i8", "i32", "i64", "u64"] {
@@ -1385,9 +1385,9 @@ mod tests {
             );
         }
         assert!(
-            r.cases.iter().any(|c| c.family == "int"
-                && c.ty == "u64"
-                && c.operands.contains(&u64_max)),
+            r.cases
+                .iter()
+                .any(|c| c.family == "int" && c.ty == "u64" && c.operands.contains(&u64_max)),
             "an unsigned shift must see `u64::MAX`"
         );
         if r.native_skipped.is_none() {

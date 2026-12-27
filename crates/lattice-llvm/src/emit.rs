@@ -219,11 +219,7 @@ impl Emitter {
     /// and the decision is checked against an independent table before the
     /// instruction reaches the module. A disagreement — and a cell the table does
     /// not describe — fails the build instead of shipping a "similar" instruction.
-    fn emit_translated(
-        &mut self,
-        line: String,
-        expected: Option<crate::translate::Expected>,
-    ) {
+    fn emit_translated(&mut self, line: String, expected: Option<crate::translate::Expected>) {
         let Some(expected) = expected else {
             let d = crate::translate::refusal(
                 &line,
@@ -1704,17 +1700,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     // The table is given both type spellings, because the shape of a
                     // cast depends on them: `trunc i32 %v to i8` carries a `to`, the
                     // same-width `add i64 %v, 0` does not (D-71).
-                    let ir = crate::translate::Cast {
-                        from: &fi,
-                        to: &ti,
-                    };
+                    let ir = crate::translate::Cast { from: &fi, to: &ti };
                     crate::translate::integer_cast(*fb, *signed, *tb, ir)
                 }
                 (LirTy::Float { bits: fb }, LirTy::Float { bits: tb }) => {
-                    let ir = crate::translate::Cast {
-                        from: &fi,
-                        to: &ti,
-                    };
+                    let ir = crate::translate::Cast { from: &fi, to: &ti };
                     crate::translate::float_cast(*fb, *tb, ir)
                 }
                 (LirTy::Int { signed, .. }, LirTy::Float { .. }) => Some(

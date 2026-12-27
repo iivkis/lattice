@@ -11081,8 +11081,7 @@ impl<'a> Lowerer<'a> {
         // `a + b` — so the cost of `lat check` followed the program prefix again
         // through the back door (D-72). It is built on first use now, and never
         // for an expression without a division.
-        let contexts: std::cell::RefCell<Option<Vec<Vec<LinExpr>>>> =
-            std::cell::RefCell::new(None);
+        let contexts: std::cell::RefCell<Option<Vec<Vec<LinExpr>>>> = std::cell::RefCell::new(None);
         let mut axioms = Vec::new();
         let rewritten = div_rewrite_with_sign(expr, &mut axioms, &|num| {
             let mut slot = contexts.borrow_mut();
@@ -13040,7 +13039,8 @@ impl<'a> Lowerer<'a> {
         });
         self.obligations += 1;
         let id = self.obligations;
-        let monoid_goal = Goal::new(format!("associative reduction for `{short}`")).with_monoid(law);
+        let monoid_goal =
+            Goal::new(format!("associative reduction for `{short}`")).with_monoid(law);
         let facts = monoid_goal.hypotheses.len();
         let scope = self.obligation_scope();
         self.reqs.push(ObligationRequest {

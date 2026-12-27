@@ -65,91 +65,13 @@ jobs:
       # ~1 s: a formatting failure should not wait for a build.
       - name: format
         run: |
-          set +e
-          cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1
-          status=$?
           # Print each mismatch as an annotation (file:line) so the check-run
           # API shows where rustfmt differs, not just the exit code.
-          if [ $status -ne 0 ]; then
+          if ! cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1; then
             grep -E '^Diff in ' "$RUNNER_TEMP/fmt.txt" | head -20 \
               | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+            exit 1
           fi
-          exit $status
-
-      # TEMPORARY (reverted before merge): rustfmt prints at most ten
-      # "Diff in" lines, so the whole formatting diff is emitted as annotation
-      # chunks, ten per step — the most GitHub keeps for one level of a step.
-      - name: format diff 1 (temporary)
-        if: failure()
-        env:
-          FROM: "0"
-        run: |
-          cargo fmt --all > /dev/null 2>&1
-          git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
-          split -b 3800 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
-          n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
-          files=$(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff")
-          i=0
-          for f in "$RUNNER_TEMP"/chunk.*; do
-            if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
-              # Newlines become ~~ (one char, so a chunk stays under the 4 KB only the first paragraph of
-              # message limit of an annotation; `~~` never occurs in Rust source).
-              msg=$(awk '{ printf "%s~~", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
-              echo "::error::FMTDIFF|$i|$n|$files|${msg}"
-            fi
-            i=$((i + 1))
-          done
-          exit 0
-
-      # TEMPORARY (reverted before merge): rustfmt prints at most ten
-      # "Diff in" lines, so the whole formatting diff is emitted as annotation
-      # chunks, ten per step — the most GitHub keeps for one level of a step.
-      - name: format diff 2 (temporary)
-        if: failure()
-        env:
-          FROM: "10"
-        run: |
-          cargo fmt --all > /dev/null 2>&1
-          git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
-          split -b 3800 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
-          n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
-          files=$(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff")
-          i=0
-          for f in "$RUNNER_TEMP"/chunk.*; do
-            if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
-              # Newlines become ~~ (one char, so a chunk stays under the 4 KB only the first paragraph of
-              # message limit of an annotation; `~~` never occurs in Rust source).
-              msg=$(awk '{ printf "%s~~", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
-              echo "::error::FMTDIFF|$i|$n|$files|${msg}"
-            fi
-            i=$((i + 1))
-          done
-          exit 0
-
-      # TEMPORARY (reverted before merge): rustfmt prints at most ten
-      # "Diff in" lines, so the whole formatting diff is emitted as annotation
-      # chunks, ten per step — the most GitHub keeps for one level of a step.
-      - name: format diff 3 (temporary)
-        if: failure()
-        env:
-          FROM: "20"
-        run: |
-          cargo fmt --all > /dev/null 2>&1
-          git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
-          split -b 3800 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
-          n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
-          files=$(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff")
-          i=0
-          for f in "$RUNNER_TEMP"/chunk.*; do
-            if [ "$i" -ge "$FROM" ] && [ "$i" -lt $((FROM + 10)) ]; then
-              # Newlines become ~~ (one char, so a chunk stays under the 4 KB only the first paragraph of
-              # message limit of an annotation; `~~` never occurs in Rust source).
-              msg=$(awk '{ printf "%s~~", $0 }' "$f" | sed 's/%/%25/g' | tr -d '\r')
-              echo "::error::FMTDIFF|$i|$n|$files|${msg}"
-            fi
-            i=$((i + 1))
-          done
-          exit 0
 
       # Lints every target with warnings as errors (RUSTFLAGS already sets -D
       # warnings for the build; clippy needs the same bar). Runs after `fmt` and
