@@ -65,30 +65,39 @@ jobs:
       # ~1 s: a formatting failure should not wait for a build.
       - name: format
         run: |
+          set +e
+          cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1
+          status=$?
           # Print each mismatch as an annotation (file:line) so the check-run
           # API shows where rustfmt differs, not just the exit code.
-          if ! cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1; then
+          if [ $status -ne 0 ]; then
             grep -E '^Diff in ' "$RUNNER_TEMP/fmt.txt" | head -20 \
               | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
-            # TEMPORARY (reverted before merge): rustfmt prints at most ten
-            # "Diff in" lines, so the full fix is emitted here as numbered
-            # annotation chunks: 10 error + 10 warning + 10 notice per step.
-            cargo fmt --all > "$RUNNER_TEMP/fmt-run.txt" 2>&1
-            git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
-            echo "fmt diff: $(wc -c < "$RUNNER_TEMP/fmt.diff") bytes in $(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff") files"
-            split -b 20000 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
-            n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
-            i=0
-            for f in "$RUNNER_TEMP"/chunk.*; do
-              msg=$(sed 's/%/%25/g; s/$/%0A/' "$f" | tr -d '\r')
-              if [ "$i" -lt 10 ]; then lvl=error
-              elif [ "$i" -lt 20 ]; then lvl=warning
-              else lvl=notice; fi
-              echo "::${lvl}::FMTDIFF $i/$n%0A${msg}"
-              i=$((i + 1))
-            done
-            exit 1
           fi
+          exit $status
+
+      # TEMPORARY (reverted before merge): rustfmt prints at most ten
+      # "Diff in" lines, so the whole formatting diff is emitted here in
+      # numbered chunks — 10 error + 10 warning + 10 notice, the most GitHub
+      # keeps per step.
+      - name: format diff (temporary)
+        if: failure()
+        run: |
+          cargo fmt --all > /dev/null 2>&1
+          git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
+          echo "fmt diff: $(wc -c < "$RUNNER_TEMP/fmt.diff") bytes in $(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff") files"
+          split -b 19000 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
+          n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
+          i=0
+          for f in "$RUNNER_TEMP"/chunk.*; do
+            msg=$(sed 's/%/%25/g; s/$/%0A/' "$f" | tr -d '\r')
+            if [ "$i" -lt 10 ]; then lvl=error
+            elif [ "$i" -lt 20 ]; then lvl=warning
+            else lvl=notice; fi
+            echo "::${lvl}::FMTDIFF $i/$n%0A${msg}"
+            i=$((i + 1))
+          done
+          exit 0
 
       # Lints every target with warnings as errors (RUSTFLAGS already sets -D
       # warnings for the build; clippy needs the same bar). Runs after `fmt` and
