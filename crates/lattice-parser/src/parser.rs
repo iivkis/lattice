@@ -3303,7 +3303,18 @@ impl Parser {
         let params = self.parse_params();
         let ret = self.parse_ret();
         let clauses = self.parse_clauses();
-        let body = self.parse_block();
+        // `derived;` says the body is the term the contract defines the result by.
+        // The expander materialises it, so nothing downstream sees a special form;
+        // the word here is where a reviewer sees that the body is not written.
+        let derived = self.at_soft("derived");
+        let body = if derived {
+            let span = self.cur().span;
+            self.bump();
+            self.expect(Punct::Semi);
+            Block::empty(span)
+        } else {
+            self.parse_block()
+        };
         Some(FnDecl {
             name,
             generics,
@@ -3316,8 +3327,27 @@ impl Parser {
             is_stream: false,
             state: vec![],
             chor: None,
+            derived,
             span: start.join(self.cur().span),
         })
+    }
+
+    /// `derived;` where a block is required: a body whose *shape* carries the
+    /// meaning (a state machine, a choreography) is not something a contract
+    /// states, so the word is rejected here by name instead of surfacing as
+    /// `expected \`{\`` two lines later.
+    fn reject_derived(&mut self, what: &str) -> bool {
+        if !self.at_soft("derived") {
+            return false;
+        }
+        let span = self.cur().span;
+        self.bump();
+        self.eat(Punct::Semi);
+        self.error(
+            span,
+            format!("{what} cannot be derived: the contract states facts about values, not this body's shape"),
+        );
+        true
     }
 
     fn parse_stream(&mut self) -> Option<FnDecl> {
@@ -3338,6 +3368,9 @@ impl Parser {
             let _inv = self.parse_expr_contract();
         }
         let clauses = self.parse_clauses();
+        if self.reject_derived("a `stream fn` body (a state machine over a protocol)") {
+            return None;
+        }
         let body = self.parse_block();
         Some(FnDecl {
             name,
@@ -3349,6 +3382,7 @@ impl Parser {
             is_async: false,
             is_unsafe: false,
             is_stream: true,
+            derived: false,
             state,
             chor: None,
             span: start.join(self.cur().span),
@@ -3382,6 +3416,9 @@ impl Parser {
         let params = self.parse_params();
         let ret = self.parse_ret();
         let clauses = self.parse_clauses();
+        if self.reject_derived("a `chor fn` body (a message order between nodes)") {
+            return None;
+        }
         let body = self.parse_block();
         Some(FnDecl {
             name,
@@ -3395,6 +3432,7 @@ impl Parser {
             is_stream: false,
             state: vec![],
             chor: Some(ChorInfo { nodes, span: start }),
+            derived: false,
             span: start.join(self.cur().span),
         })
     }

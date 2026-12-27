@@ -3260,6 +3260,70 @@ impl SpineEntry {
     }
 }
 
+/// The term a clause defines the result by: the right-hand side of
+/// `ensures ret == e`.
+///
+/// `ret` is the name the checker binds to the result (`lower_function`), so it is
+/// the only name whose equality is a definition. A component of a multi-value
+/// result (`ret.0`) is deliberately not matched: the clause would define one
+/// component while the body would have to be a whole tuple, and which tuple is
+/// not something the contract says.
+fn defined_result(clause: &Expr) -> Option<Expr> {
+    let ExprKind::Binary {
+        op: BinOp::Eq,
+        lhs,
+        rhs,
+    } = &clause.kind
+    else {
+        return None;
+    };
+    let ExprKind::Path { path, args } = &lhs.kind else {
+        return None;
+    };
+    if !args.is_empty() || path.segments.len() != 1 {
+        return None;
+    }
+    let name = &path.segments[0].name;
+    (name == "ret").then(|| (**rhs).clone())
+}
+
+/// Why `term` cannot stand as a body, if it cannot.
+///
+/// A contract may speak about things a body cannot compute: quantifiers, the
+/// pre-state `old(..)`, the result itself. Such a clause is a statement about a
+/// program, not a program — the difference between "the result is an index `i`
+/// with `a[i] == k`" and "the result is `a.len() - 1`".
+fn specification_only(term: &Expr) -> Option<&'static str> {
+    match &term.kind {
+        ExprKind::Quantified { .. } => Some("a quantifier is not a value the body can compute"),
+        ExprKind::Implies { .. } => Some("an implication is a relation between facts, not a value"),
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Path { path, .. } = &callee.kind {
+                if path.segments.len() == 1 && path.segments[0].name == "old" {
+                    return Some("`old(..)` names the pre-state, which a body cannot return");
+                }
+            }
+            if let ExprKind::Path { path, .. } = &callee.kind {
+                if let [segment] = path.segments.as_slice() {
+                    if segment.name == "ret" {
+                        return Some("the result cannot be defined in terms of itself");
+                    }
+                }
+            }
+            args.iter().find_map(specification_only)
+        }
+        ExprKind::Path { path, .. } => {
+            if let [segment] = path.segments.as_slice() {
+                if matches!(segment.name.as_str(), "old" | "ret") {
+                    return Some("the clause names the pre-state or the result itself");
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// `expr` is a bare variable: `x`.
 fn is_plain_variable(expr: &LinExpr) -> bool {
     expr.coeffs.len() == 1 && expr.constant == 0 && expr.coeffs.values().next() == Some(&1)
@@ -7228,7 +7292,87 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The body a `derived` function does not write.
+    ///
+    /// A contract *defines* the result when it says `ensures ret == e`: then `e`
+    /// is a term the body can be. Anything else is a statement *about* a result,
+    /// and turning that into a program would be inventing one — which is why the
+    /// only thing accepted here is a definition, exactly one of them, written in
+    /// terms a body may use.
+    fn derived_body(&mut self, decl: &FnDecl) -> Option<Block> {
+        let mut defined = None;
+        for clause in &decl.clauses.ensures {
+            let Some(term) = defined_result(clause) else {
+                continue;
+            };
+            if let Some(problem) = specification_only(&term) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Contract,
+                        term.span,
+                        format!(
+                            "`{}` is derived, but the expression that defines its result is a specification, not a body: {problem}",
+                            decl.name.name
+                        ),
+                    )
+                    .with_subcode("DERIVED_BODY"),
+                );
+                return None;
+            }
+            if defined.is_some() {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Contract,
+                        decl.span,
+                        format!(
+                            "`{}` is derived, but more than one `ensures ret == <expr>` clause defines its result; which one is the body would be a choice, and a derived body is not chosen",
+                            decl.name.name
+                        ),
+                    )
+                    .with_subcode("DERIVED_AMBIGUOUS"),
+                );
+                return None;
+            }
+            defined = Some(term);
+        }
+        let Some(term) = defined else {
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Contract,
+                    decl.span,
+                    format!(
+                        "`{}` is derived, but no clause defines its result: state the body as `ensures ret == <expr>` (the compiler has nothing else to build it from)",
+                        decl.name.name
+                    ),
+                )
+                .with_subcode("DERIVED_UNDEFINED"),
+            );
+            return None;
+        };
+        let span = term.span;
+        Some(Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(term)),
+            span,
+        })
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
+        // A derived function has no body in the source; the body is the term its
+        // contract defines the result by. Everything below — typing, effects,
+        // cost, both executors, the obligations — sees an ordinary function.
+        let synthesized;
+        let decl = if decl.derived {
+            let body = self.derived_body(decl)?;
+            synthesized = FnDecl {
+                body,
+                derived: false,
+                ..decl.clone()
+            };
+            &synthesized
+        } else {
+            decl
+        };
         let entry = self.new_region("entry");
         self.cur = self.index_of(entry);
         self.ctx = vec![match kind {
