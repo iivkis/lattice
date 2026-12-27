@@ -12469,7 +12469,7 @@ fn read_through(t: &Typed) -> Typed {
         Some(ty) => Typed {
             op: t.op.clone(),
             ty,
-            label: t.label.clone(),
+            label: t.label,
         },
         None => t.clone(),
     }
@@ -13268,6 +13268,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// The payloads are evaluated in their own regions, for `lower_option_branch`'s
     /// reason: a write that the guard forbids must not happen and be discarded.
+    #[allow(clippy::too_many_arguments)] // `lower_option_branch` plus the two proof hypotheses, one per edge
     fn lower_result_branch(
         &mut self,
         cond: ValueId,
@@ -16926,11 +16927,9 @@ impl<'a> Lowerer<'a> {
                 let parameter_receiver = self.generic_bounds.contains_key(&head)
                     && sig.owner.as_ref().is_some_and(|owner| {
                         self.table.trait_methods.contains_key(owner)
-                            || self.table.standard_trait(owner, &name).is_some()
+                            || self.table.standard_trait(owner, name).is_some()
                     });
-                let target = if parameter_receiver {
-                    format!("{head}::{name}")
-                } else if sig.symbol.starts_with("core::") {
+                let target = if parameter_receiver || sig.symbol.starts_with("core::") {
                     format!("{head}::{name}")
                 } else {
                     sig.symbol.clone()

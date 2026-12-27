@@ -1029,10 +1029,10 @@ impl<'p> Machine<'p> {
                 match base {
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
-                        let bytes = if handle_slot(&ty) {
+                        let bytes = if handle_slot(ty) {
                             put_handle(&v)?
                         } else {
-                            write_scalar(&v, &ty, size)?
+                            write_scalar(&v, ty, size)?
                         };
                         self.arena.write(p, i.saturating_mul(size), &bytes)?;
                         Some(Value::Ptr(p))
@@ -1041,10 +1041,10 @@ impl<'p> Machine<'p> {
                     // the write moves no address (D-01.4).
                     Value::Slice { ptr: p, len, text } => {
                         let size = ty.size().unwrap_or(1) as usize;
-                        let bytes = if handle_slot(&ty) {
+                        let bytes = if handle_slot(ty) {
                             put_handle(&v)?
                         } else {
-                            write_scalar(&v, &ty, size)?
+                            write_scalar(&v, ty, size)?
                         };
                         self.arena.write(p, i.saturating_mul(size), &bytes)?;
                         Some(Value::Slice { ptr: p, len, text })

@@ -347,11 +347,11 @@ pub fn execute(
             } else {
                 host.arena().read(base, shift, len)?.to_vec()
             };
-            return execute(
+            execute(
                 "__lat_str_push",
                 &[args[0].clone(), Value::Bytes(bytes)],
                 host,
-            );
+            )
         }
         "len" => {
             require(args, 1, operation)?;
