@@ -70,6 +70,23 @@ jobs:
           if ! cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1; then
             grep -E '^Diff in ' "$RUNNER_TEMP/fmt.txt" | head -20 \
               | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+            # TEMPORARY (reverted before merge): rustfmt prints at most ten
+            # "Diff in" lines, so the full fix is emitted here as numbered
+            # annotation chunks: 10 error + 10 warning + 10 notice per step.
+            cargo fmt --all > "$RUNNER_TEMP/fmt-run.txt" 2>&1
+            git diff --no-color -U3 > "$RUNNER_TEMP/fmt.diff"
+            echo "fmt diff: $(wc -c < "$RUNNER_TEMP/fmt.diff") bytes in $(grep -c '^diff --git ' "$RUNNER_TEMP/fmt.diff") files"
+            split -b 20000 -d -a 3 "$RUNNER_TEMP/fmt.diff" "$RUNNER_TEMP/chunk."
+            n=$(ls "$RUNNER_TEMP"/chunk.* | wc -l)
+            i=0
+            for f in "$RUNNER_TEMP"/chunk.*; do
+              msg=$(sed 's/%/%25/g; s/$/%0A/' "$f" | tr -d '\r')
+              if [ "$i" -lt 10 ]; then lvl=error
+              elif [ "$i" -lt 20 ]; then lvl=warning
+              else lvl=notice; fi
+              echo "::${lvl}::FMTDIFF $i/$n%0A${msg}"
+              i=$((i + 1))
+            done
             exit 1
           fi
 
