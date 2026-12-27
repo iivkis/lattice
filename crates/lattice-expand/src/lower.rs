@@ -13911,6 +13911,241 @@ impl<'a> Lowerer<'a> {
         self.table.holds(element, "Copy") || self.generic_bounds.contains_key(&head_name(element))
     }
 
+    /// `Box[T]` (§12.2): one heap element.
+    ///
+    /// The object is the vector object with one element, so the whole container
+    /// reuses `__lat_vec_*` — including the element kind, which is what releases
+    /// an owned `T` on `free`. Nothing in the runtime has to know `Box` exists.
+    fn lower_box_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        if head_name(receiver) != "Box" {
+            return Ok(None);
+        }
+        let element = elem_of(receiver.strip_mode()).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                "cannot determine the element type of `Box`; write `Box[T]`",
+            )
+            .with_subcode("BOX_ELEMENT")
+        })?;
+        let call = |this: &mut Self, target: &str, operands: Vec<u32>, ret: Type| -> ValueId {
+            let value = this.emit(
+                Op::Call {
+                    target: CallTarget::Builtin(target.to_string()),
+                    nargs: operands.len() as u32,
+                },
+                operands,
+                vec![],
+            );
+            this.annotate_call(value, vec![], vec![ret.clone()], BTreeMap::new());
+            value
+        };
+        match name {
+            // The address of the element is the `&T` itself: an aggregate's LIR
+            // value is its address, and a scalar is loaded out of the block. No
+            // deref is involved either way, because the surface has none.
+            "get" | "borrow" | "as_ref" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Box::get` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let borrow = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: false,
+                        inner: Box::new(element),
+                    },
+                    span,
+                );
+                let value = call(self, "__lat_vec_at_last", vec![ops[0]], borrow.clone());
+                Ok(Some(Typed {
+                    op: Operand::Value(value),
+                    ty: borrow,
+                    label: Label::Public,
+                }))
+            }
+            // `take(own self) -> T`: the element moves out and the block goes.
+            // A `&self`/`&mut self` receiver cannot do this — that is the point
+            // of the linear receiver, and the checker enforces the mode.
+            "take" | "into_inner" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Box::take` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let value = call(self, "__lat_vec_at_last", vec![ops[0]], element.clone());
+                self.emit_void(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_shrink".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                // The element is out; the object (and, for an owning element,
+                // nothing else) goes now: `shrink` took the element out of the
+                // length, so `free` releases the block and the object only.
+                self.emit_void(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_free".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                Ok(Some(Typed {
+                    op: Operand::Value(value),
+                    ty: element,
+                    label: Label::Public,
+                }))
+            }
+            // `free(own self)` releases the element by its kind — the same path
+            // `Vec` uses, so `Box[String]` does not leak.
+            "free" | "close" | "drop" => {
+                self.emit_void(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_free".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                Ok(Some(Typed::unit(span)))
+            }
+            "is_empty" => {
+                let length = call(self, "__lat_vec_len", vec![ops[0]], path_type("u64", span));
+                let zero = self.const_operand(0, path_type("u64", span));
+                let value = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![length, zero],
+                    vec![],
+                );
+                Ok(Some(Typed {
+                    op: Operand::Value(value),
+                    ty: path_type("bool", span),
+                    label: Label::Public,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `Box[T]::new(v: own T) -> own Box[T]` (§12.2): allocate the object, record
+    /// what the element owns, and push it — the vector object with one element.
+    fn lower_box_new(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        else {
+            return Ok(None);
+        };
+        if path.segments.len() < 2
+            || path.segments[path.segments.len() - 2].name != "Box"
+            || path.segments.last().map(|id| id.name.as_str()) != Some("new")
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`Box::new` expects exactly one value",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let value = self.lower_expr(&args[0])?;
+        // The element type comes from the argument, or from the declaration.
+        let element = match head_name(&value.ty).as_str() {
+            "?" => elem_of(
+                &self
+                    .expected
+                    .as_ref()
+                    .map(|t| t.strip_mode().clone())
+                    .unwrap_or_else(|| named_type("Box", explicit.to_vec(), span)),
+            )
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Backend,
+                    span,
+                    "cannot determine the element type of `Box::new`; write `Box[T]::new(v)` \
+                     or annotate the binding as `own Box[T]`",
+                )
+                .with_subcode("BOX_ELEMENT")
+            })?,
+            _ => value.ty.strip_mode().clone(),
+        };
+        let Some(kind) = self
+            .element_kind(&element)
+            .or_else(|| self.element_copy_or_parameter(&element).then_some(0))
+        else {
+            return Err(Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                format!(
+                    "`Box[{}]` needs element drop glue, and this build has it only for \
+                     `String`, `Vec` and `Copy` elements (DEVIATIONS D-01.2)",
+                    element.describe()
+                ),
+            )
+            .with_subcode("BOX_ELEMENT"));
+        };
+        let boxed = named_type("Box", explicit.to_vec(), span);
+        let ty = Type::new(TypeKind::Own(Box::new(boxed)), span);
+        let object = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_vec_new".to_string()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        self.annotate_call(object, vec![], vec![ty.clone()], BTreeMap::new());
+        if kind != 0 {
+            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
+            self.emit_void(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
+                    nargs: 2,
+                },
+                vec![object, kind_value],
+                vec![],
+            );
+        }
+        let payload = self.materialise(&value);
+        self.emit_void(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_vec_push".to_string()),
+                nargs: 2,
+            },
+            vec![object, payload],
+            vec![],
+        );
+        Ok(Some(Typed {
+            op: Operand::Value(object),
+            ty,
+            label: Label::Public,
+        }))
+    }
+
     /// What a vector element owns, as the runtime's element kind (D-01.2).
     ///
     /// `String` and `Vec` are heap objects of one shape, so releasing one is a
@@ -15302,6 +15537,9 @@ impl<'a> Lowerer<'a> {
     ) -> Result<Typed, Diagnostic> {
         if let Some(derived) = self.lower_derived_call(callee, args, span)? {
             return Ok(derived);
+        }
+        if let Some(boxed) = self.lower_box_new(callee, args, span)? {
+            return Ok(boxed);
         }
         if let Some(buffer) = self.lower_buffer_from_str(callee, args, span)? {
             return Ok(buffer);
@@ -16783,7 +17021,14 @@ impl<'a> Lowerer<'a> {
         ) && self.receiver_type(recv).is_some_and(|ty| {
             matches!(head_name(&ty).as_str(), "StringBuf" | "ByteBuf" | "DynVec")
         });
-        let string_borrow = string_borrow || vector_borrow || buffer_borrow;
+        // `Box[T]` (§12.2): `get`/`is_empty` take `&self`, while `take`/`free`
+        // consume the `own` binding — that is the whole point of the linear
+        // receiver on `take(self) -> T`.
+        let box_borrow = matches!(name, "get" | "borrow" | "as_ref" | "is_empty")
+            && self
+                .receiver_type(recv)
+                .is_some_and(|ty| head_name(&ty) == "Box");
+        let string_borrow = string_borrow || vector_borrow || buffer_borrow || box_borrow;
         let intrinsic_borrow =
             matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
@@ -17054,6 +17299,9 @@ impl<'a> Lowerer<'a> {
         }
         if let Some(vector) = self.lower_vec_method(name, &r.ty, &ops, span)? {
             return Ok(vector);
+        }
+        if let Some(boxed) = self.lower_box_method(name, &r.ty, &ops, span)? {
+            return Ok(boxed);
         }
         if let Some(buffer) = self.lower_buffer_method(name, &r.ty, recv, &ops, span)? {
             return Ok(buffer);

@@ -24,6 +24,7 @@ pub const ALL: &[&str] = &[
     "BAD_SIG",
     "BAD_TAG",
     "BLOCKING_COST",
+    "BOX_ELEMENT",
     "BUFFER_CAPACITY",
     "BUSY",
     "CAPTURE",
