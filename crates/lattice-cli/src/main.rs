@@ -9,14 +9,17 @@
 
 mod acceptance;
 mod args;
+mod error;
 mod lsp;
 mod mcp;
 mod pipeline;
 mod pkg;
 mod settings;
 
-use args::{usage_error, Args};
+use args::Args;
+use error::{usage_error, CliError};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::manifest::FpContract;
 use lattice_expand::gates::CrateShape;
 use lattice_lir::erase::{
     erase_program, result_layout, validate_program, EraseOptions, EraseReport,
@@ -36,7 +39,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
-/// command line itself was wrong.
+/// command line itself was wrong, 3 this build cannot answer (§15.2). The kind
+/// is carried by [`CliError`], never by a message's text.
 const OK: i32 = 0;
 const REJECTED: i32 = 1;
 const USAGE: i32 = 2;
@@ -84,7 +88,7 @@ fn run(argv: &[String]) -> i32 {
     }
     if let Err(e) = args.validate() {
         eprintln!("{e}");
-        return USAGE;
+        return e.exit_code();
     }
     let result = match args.command.as_str() {
         "check" => cmd_check(&args),
@@ -111,13 +115,15 @@ fn run(argv: &[String]) -> i32 {
     };
     match result {
         Ok(code) => code,
-        Err(msg) if msg.contains("not implemented in this build") => {
-            eprintln!("{msg}");
-            UNAVAILABLE
+        // A rejection is rendered by the one §15 renderer, so `--json` applies
+        // to a missing input file exactly as it applies to a type error.
+        Err(e) if e.diagnostic().is_some() => {
+            let (d, path) = e.diagnostic().expect("guarded by the match arm");
+            report_one(path, "", d, args.flag("json"))
         }
-        Err(msg) => {
-            eprintln!("{msg}");
-            USAGE
+        Err(e) => {
+            eprintln!("{e}");
+            e.exit_code()
         }
     }
 }
@@ -128,7 +134,7 @@ fn run(argv: &[String]) -> i32 {
 
 /// The single input a command was given: a `.lat` file or the `lat.toml` of a
 /// package (§15.2).
-fn input(args: &Args) -> Result<&str, String> {
+fn input(args: &Args) -> Result<&str, CliError> {
     match args.positional.first() {
         Some(p) => Ok(p.as_str()),
         None => Err(usage_error(&format!(
@@ -149,14 +155,14 @@ fn is_manifest(arg: &str) -> bool {
 /// Resolve the manifest for the command's input (§1.2), searching upwards from
 /// the argument — whether that argument is a program or a `lat.toml`.
 fn settings_for(args: &Args) -> Result<settings::Settings, Diagnostic> {
-    settings::load(std::path::Path::new(
-        input(args).map_err(|e| tool_diagnostic(ErrorCode::Lex, "USAGE", e))?,
-    ))
+    settings::load(std::path::Path::new(input(args).map_err(|e| {
+        tool_diagnostic(ErrorCode::Lex, "USAGE", e.to_string())
+    })?))
 }
 
 /// The source file to compile: the argument itself, or the manifest's `entry`
 /// resolved next to the manifest.
-fn source_of(args: &Args, st: &settings::Settings) -> Result<String, String> {
+fn source_of(args: &Args, st: &settings::Settings) -> Result<String, CliError> {
     let arg = input(args)?;
     if is_manifest(arg) {
         let dir = st
@@ -194,7 +200,7 @@ fn opts_for(st: &settings::Settings) -> Options {
 /// `--triple T` → the facts `#[cfg]` evaluates against (§3.2). A malformed
 /// triple is a usage error: silently keeping the host facts would make
 /// `check --triple` a no-op, which is exactly what the inventory forbids.
-fn facts_of(args: &Args) -> Result<Option<lattice_expand::cfg::TargetFacts>, String> {
+fn facts_of(args: &Args) -> Result<Option<lattice_expand::cfg::TargetFacts>, CliError> {
     match args.value("triple") {
         None => Ok(None),
         Some(t) => lattice_expand::cfg::TargetFacts::from_triple(t)
@@ -203,7 +209,7 @@ fn facts_of(args: &Args) -> Result<Option<lattice_expand::cfg::TargetFacts>, Str
     }
 }
 
-fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
+fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
     let st = match settings_for(args) {
         Ok(st) => st,
         // A broken manifest is a diagnostic about the manifest, not about the
@@ -366,7 +372,22 @@ fn report(a: &pipeline::Analyzed, json: bool, first: bool) -> i32 {
     }
 }
 
-/// Report a single tool-level rejection (a failed build, a missing flag value).
+/// An input file that cannot be read or written is a rejection with the §15
+/// code `E1001/IO` (exit 1) — the same answer `check` gives for the same
+/// missing file. It used to be a bare string, which the dispatcher read as a
+/// usage error: `lat check nope.lat` exited 1 and `lat format nope.lat` exited
+/// 2 for the same cause (D-85).
+fn io_error(path: &str, action: &str, e: &std::io::Error) -> CliError {
+    CliError::Rejected {
+        diagnostic: tool_diagnostic(
+            ErrorCode::Lex,
+            "IO",
+            format!("cannot {action} `{path}`: {e}"),
+        ),
+        path: Some(path.to_string()),
+    }
+}
+
 /// Report a diagnostic that has no source file (manifest, capability grant).
 fn report_diagnostic(d: &Diagnostic, json: bool) -> i32 {
     report_one("", "", d, json)
@@ -388,7 +409,7 @@ fn report_one(path: &str, src: &str, d: &Diagnostic, json: bool) -> i32 {
 // check
 // ---------------------------------------------------------------------------
 
-fn cmd_check(args: &Args) -> Result<i32, String> {
+fn cmd_check(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     // A program's own diagnostics win over the environment's inability: if the
     // program is wrong, saying so is more useful than "cannot answer" (D-08).
@@ -426,7 +447,7 @@ fn target_of(name: &str) -> Result<BuildTarget, String> {
     })
 }
 
-fn cmd_build(args: &Args) -> Result<i32, String> {
+fn cmd_build(args: &Args) -> Result<i32, CliError> {
     let target_name = args
         .value("target")
         .ok_or_else(|| usage_error("`build` needs `--target <llvm|llvm-ir|c-lib|c-shared>`"))?
@@ -443,15 +464,19 @@ fn cmd_build(args: &Args) -> Result<i32, String> {
     if let Some(code) = refuse_unverified_ffi(&a, "build") {
         return Ok(code);
     }
+    // `load` already refused a broken manifest above, so this re-read cannot
+    // fail for a reason the report has not shown.
+    let st = settings_for(args).map_err(CliError::rejected)?;
+    let fp = st.manifest.fp;
     if args.flag("freestanding") {
         if target != BuildTarget::Exe {
             return Err(usage_error(
                 "`--freestanding` applies to `--target llvm` only",
             ));
         }
-        return build_with(&a, BuildTarget::FreestandingObj, &out, args);
+        return build_with(&a, BuildTarget::FreestandingObj, &out, args, fp);
     }
-    build_with(&a, target, &out, args)
+    build_with(&a, target, &out, args, fp)
 }
 
 /// Preserve source-level `Result` layout information for the native `main`
@@ -488,14 +513,17 @@ fn build_with(
     target: BuildTarget,
     out: &str,
     args: &Args,
-) -> Result<i32, String> {
+    fp: FpContract,
+) -> Result<i32, CliError> {
     let (lir, _erase) = match erase_checked_for_execution(a) {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
     };
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
-        strict_fp: args.value("fp-mode") != Some("fast"),
+        // §11.3: the FP contract is a property of the package (D-84), so the
+        // artifact cannot depend on how the command was typed.
+        strict_fp: fp == FpContract::Strict,
         emit_main: target == BuildTarget::Exe,
         native_results: native_result_metadata(a),
     };
@@ -657,7 +685,7 @@ fn value_for(ty: &LirTy, text: &str) -> Result<lattice_vm::value::Value, String>
     }
 }
 
-fn entry_function<'a>(lir: &'a LirProgram, entry: &str) -> Result<&'a LirFn, String> {
+fn entry_function<'a>(lir: &'a LirProgram, entry: &str) -> Result<&'a LirFn, CliError> {
     lir.functions
         .iter()
         .find(|f| f.name == entry)
@@ -671,7 +699,7 @@ fn entry_arguments(
     function: &LirFn,
     entry: &str,
     raw_args: &[String],
-) -> Result<Vec<lattice_vm::value::Value>, String> {
+) -> Result<Vec<lattice_vm::value::Value>, CliError> {
     if raw_args.len() != function.params.len() {
         return Err(usage_error(&format!(
             "entry `{entry}` expects {} argument(s), but {} were supplied",
@@ -687,7 +715,7 @@ fn entry_arguments(
         .collect()
 }
 
-fn suite_selection(value: Option<&str>) -> Result<Option<usize>, String> {
+fn suite_selection(value: Option<&str>) -> Result<Option<usize>, CliError> {
     match value {
         None | Some("all") => Ok(None),
         Some(text) => {
@@ -705,7 +733,7 @@ fn suite_selection(value: Option<&str>) -> Result<Option<usize>, String> {
     }
 }
 
-fn cmd_run(args: &Args) -> Result<i32, String> {
+fn cmd_run(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -807,7 +835,7 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
     }
 }
 
-fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
+fn default_entry(a: &pipeline::Analyzed) -> Result<String, CliError> {
     let names = a.function_names();
     if names.iter().any(|n| n == "main") {
         return Ok("main".into());
@@ -1048,7 +1076,7 @@ fn test_suite_json(
     ])
 }
 
-fn cmd_test(args: &Args) -> Result<i32, String> {
+fn cmd_test(args: &Args) -> Result<i32, CliError> {
     let suite = args.value("suite").unwrap_or("all");
     let suite_index = suite_selection(args.value("suite"))?;
     if args.positional.is_empty() {
@@ -1069,7 +1097,7 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
     cmd_test_source(args, suite, suite_index)
 }
 
-fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32, String> {
+fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32, CliError> {
     let results = acceptance::run(numbers).map_err(|error| usage_error(&error))?;
     let passed = results.iter().filter(|result| result.passed).count();
     let failed = results.len() - passed;
@@ -1121,7 +1149,7 @@ enum TestBackend {
 }
 
 impl TestBackend {
-    fn parse(value: Option<&str>) -> Result<TestBackend, String> {
+    fn parse(value: Option<&str>) -> Result<TestBackend, CliError> {
         match value {
             None | Some("both") => Ok(TestBackend::Both),
             Some("vm") => Ok(TestBackend::Vm),
@@ -1398,7 +1426,24 @@ impl NativeSide {
     /// Build the archive. `None` means "there is no second executor", and the note
     /// says why — a machine without a C compiler is not a failing test, it is a
     /// comparison that did not happen.
-    fn prepare(a: &pipeline::Analyzed, lir: &LirProgram) -> (Option<Self>, Option<String>) {
+    fn prepare(
+        a: &pipeline::Analyzed,
+        lir: &LirProgram,
+        fp: FpContract,
+    ) -> (Option<Self>, Option<String>) {
+        // §11.3: VM ≡ LLVM is a claim about `strict`. Under `fast` the two
+        // executors may differ inside the declared tolerance, so a bit-exact
+        // comparison would report a verdict the spec does not make — say the
+        // comparison did not happen instead (D-84).
+        if fp == FpContract::Fast {
+            return (
+                None,
+                Some(
+                    "skipped: package declares `[quality] fp = \"fast\"`".to_string()
+                        + "; §11.3 claims VM ≡ LLVM under `strict`",
+                ),
+            );
+        }
         let toolchain = Toolchain::detect();
         let Some(clang) = toolchain.clang.clone() else {
             return (None, Some("skipped: no C compiler on PATH".to_string()));
@@ -1483,7 +1528,7 @@ impl NativeSide {
     }
 }
 
-fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Result<i32, String> {
+fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Result<i32, CliError> {
     let json = args.flag("json");
     // Parsed before anything runs: a misspelled executor list is a usage error, not a
     // run that quietly used the default.
@@ -1592,7 +1637,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     // Two executors by default (§3.1, D-70): the program is built once into an
     // archive, and every selected test runs natively as well as in the VM.
     let (native_side, native_note) = if backend.runs_native() {
-        NativeSide::prepare(&a, &lir)
+        NativeSide::prepare(&a, &lir, st.manifest.fp)
     } else {
         (None, None)
     };
@@ -1718,7 +1763,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
 // Tooling (§13)
 // ---------------------------------------------------------------------------
 
-fn cmd_view(args: &Args) -> Result<i32, String> {
+fn cmd_view(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -1822,7 +1867,7 @@ fn kind_text(k: &lattice_ast::core::FnKind) -> &'static str {
     }
 }
 
-fn cmd_stats(args: &Args) -> Result<i32, String> {
+fn cmd_stats(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -1839,7 +1884,7 @@ fn cmd_stats(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
-fn cmd_mask(args: &Args) -> Result<i32, String> {
+fn cmd_mask(args: &Args) -> Result<i32, CliError> {
     let source = input(args)?;
     let (m, derived_impls) = if source == "surface" {
         // The whole vocabulary: every opcode family the surface can lower to.
@@ -1894,7 +1939,7 @@ fn cmd_mask(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
-fn cmd_doc(args: &Args) -> Result<i32, String> {
+fn cmd_doc(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -1921,7 +1966,7 @@ fn cmd_doc(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
-fn cmd_format(args: &Args) -> Result<i32, String> {
+fn cmd_format(args: &Args) -> Result<i32, CliError> {
     let path = input(args)?.to_string();
     if args.flag("ssmf") {
         // §15.2: `--ssmf` is a `format` flag; it prints the SSMF (Core) view.
@@ -1932,8 +1977,7 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
         print!("{}", ssmf_view(&a.core));
         return Ok(OK);
     }
-    let src =
-        std::fs::read_to_string(&path).map_err(|e| format!("lat: cannot read `{path}`: {e}"))?;
+    let src = std::fs::read_to_string(&path).map_err(|e| io_error(&path, "read", &e))?;
     let formatted = format::format_source(&src);
     if args.flag("check") {
         if formatted.text == src {
@@ -1948,8 +1992,7 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
     }
     if args.flag("write") {
         if formatted.text != src {
-            std::fs::write(&path, &formatted.text)
-                .map_err(|e| format!("lat: cannot write `{path}`: {e}"))?;
+            std::fs::write(&path, &formatted.text).map_err(|e| io_error(&path, "write", &e))?;
             println!("formatted {path}");
         }
         return Ok(OK);
@@ -1963,7 +2006,7 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
 /// (§2.4, §15.2). Prints the canonical content address of every function, one
 /// `name #hex` per line, sorted by name. `--regression` compares against a
 /// previous output and exits 1 on any changed, added or removed item.
-fn cmd_hash(args: &Args) -> Result<i32, String> {
+fn cmd_hash(args: &Args) -> Result<i32, CliError> {
     if let Some(dom) = args.value("domain") {
         if dom != "constants" {
             return Err(usage_error(&format!(
@@ -2000,7 +2043,11 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
             (Some(name), Some(h)) => {
                 want.insert(name.to_string(), h.trim_start_matches('#').to_string());
             }
-            _ => return Err(format!("lat hash: malformed line in `{prev}`: `{line}`")),
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "lat hash: malformed line in `{prev}`: `{line}`"
+                )))
+            }
         }
     }
     let mut changed = 0usize;
@@ -2050,7 +2097,7 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
 /// checked. Exit 1: VM/LLVM disagree or an available backend fails. Exit 3:
 /// nothing disagrees, but a required side (LLVM, or fast-mode γ sampling) was
 /// not checked, so the gate cannot be claimed green.
-fn cmd_conformance(args: &Args) -> Result<i32, String> {
+fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
     let matrix = args
         .value("op-matrix")
         .ok_or_else(|| usage_error("`conformance` needs --op-matrix all"))?;
@@ -2149,13 +2196,12 @@ fn cmd_conformance(args: &Args) -> Result<i32, String> {
     Ok(code)
 }
 
-fn cmd_replay(args: &Args) -> Result<i32, String> {
+fn cmd_replay(args: &Args) -> Result<i32, CliError> {
     let latr = args
         .positional
         .get(1)
         .ok_or_else(|| usage_error("`replay` needs a .lat file and a .latr trace"))?;
-    let bytes =
-        std::fs::read(latr).map_err(|e| format!("lat replay: cannot read `{latr}`: {e}"))?;
+    let bytes = std::fs::read(latr).map_err(|e| io_error(latr, "read", &e))?;
     let recorded = match Replay::read_v2(&bytes) {
         Ok(r) => r,
         Err(e) => return Ok(report_diagnostic(&e.diagnostic(), false)),
@@ -2221,7 +2267,7 @@ fn cmd_replay(args: &Args) -> Result<i32, String> {
     }
 }
 
-fn cmd_verify_bundle(args: &Args) -> Result<i32, String> {
+fn cmd_verify_bundle(args: &Args) -> Result<i32, CliError> {
     let path = args
         .positional
         .first()
@@ -2230,8 +2276,7 @@ fn cmd_verify_bundle(args: &Args) -> Result<i32, String> {
         Some(h) => Some(parse_pubkey_hex(h).map_err(|e| usage_error(&e))?),
         None => None,
     };
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("lat verify-bundle: cannot read `{path}`: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| io_error(path, "read", &e))?;
     let container = match lattice_vm::container::Container::parse(&bytes) {
         Ok(c) => c,
         Err(d) => return Ok(report_diagnostic(&d, false)),
@@ -2261,7 +2306,7 @@ fn parse_pubkey_hex(h: &str) -> Result<lattice_vm::ed25519::PublicKey, String> {
     Ok(lattice_vm::ed25519::PublicKey(out))
 }
 
-fn cmd_mcp(args: &Args) -> Result<i32, String> {
+fn cmd_mcp(args: &Args) -> Result<i32, CliError> {
     if args.flag("stats") {
         let path = args
             .positional
@@ -2280,14 +2325,14 @@ fn cmd_mcp(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
-fn cmd_lsp() -> Result<i32, String> {
+fn cmd_lsp() -> Result<i32, CliError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     lsp::serve(stdin.lock(), stdout.lock()).map_err(|e| format!("lat lsp: {e}"))?;
     Ok(OK)
 }
 
-fn cmd_audit(args: &Args) -> Result<i32, String> {
+fn cmd_audit(args: &Args) -> Result<i32, CliError> {
     let root = match args.value("root") {
         Some(r) => std::path::PathBuf::from(r),
         None => std::env::current_dir().map_err(|e| format!("lat: no working directory: {e}"))?,

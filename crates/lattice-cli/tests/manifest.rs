@@ -151,6 +151,80 @@ fn there_is_no_cli_profile_override() {
     assert!(text.contains("unknown flag"), "{text}");
 }
 
+/// A program the strict profile accepts as a library (`a + b` under a stated
+/// bound), so the FP tests observe codegen rather than the policy gates.
+const FP_PROGRAM: &str = r#"
+pub fn add(a: u64, b: u64) -> u64
+  requires a + b <= u64::MAX
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  a + b
+}
+"#;
+
+/// D-84: the FP contract is a manifest field, and it reaches the artifact.
+/// `--fp-mode fast` used to select it on `build`, which made the same source
+/// tree mean two different programs depending on how the command was typed;
+/// §10 says quality is policy declared in the manifest. This test pins both
+/// halves: the declaration changes the emitted IR, and its absence is `strict`.
+#[test]
+fn the_fp_contract_is_declared_in_the_manifest() {
+    let strict = project(
+        "fp-strict",
+        Some("[package]\nname = \"fp\"\nedition = \"3.0.6\"\nkind = \"lib\"\n"),
+        FP_PROGRAM,
+    );
+    let fast = project(
+        "fp-fast",
+        Some(
+            "[package]\nname = \"fp\"\nedition = \"3.0.6\"\nkind = \"lib\"\n\n[quality]\nfp = \"fast\"\n",
+        ),
+        FP_PROGRAM,
+    );
+    let emit = |dir: &Path| -> String {
+        let out = dir.join("artifact.ll");
+        let o = lat(&[
+            "build",
+            dir.join("lat.toml").to_str().unwrap(),
+            "--target",
+            "llvm-ir",
+            "-o",
+            out.to_str().unwrap(),
+        ]);
+        assert_eq!(o.status.code(), Some(0), "build: {}", stderr(&o));
+        std::fs::read_to_string(&out).unwrap()
+    };
+    let strict_ir = emit(&strict);
+    let fast_ir = emit(&fast);
+    assert!(
+        fast_ir.contains("\"fp-contract\"=\"fast\"") && fast_ir.contains("\"reassoc\"=\"nsz\""),
+        "fast must declare the §11.3 contract: {fast_ir}"
+    );
+    assert!(
+        !strict_ir.contains("\"fp-contract\"") && !strict_ir.contains("\"reassoc\""),
+        "strict must not emit fast-math attributes: {strict_ir}"
+    );
+    assert!(
+        strict_ir.contains("fp-mode strict"),
+        "strict must say so in the artifact: {strict_ir}"
+    );
+}
+
+/// An unknown FP mode is refused at its own key, not guessed.
+#[test]
+fn an_unknown_fp_contract_is_a_manifest_diagnostic() {
+    let dir = project(
+        "fp-bad",
+        Some("[package]\nname = \"fp\"\nedition = \"3.0.6\"\n\n[quality]\nfp = \"loose\"\n"),
+        LIB_PROGRAM,
+    );
+    let o = check(&dir.join("src/main.lat"));
+    let text = stdout(&o);
+    assert_eq!(o.status.code(), Some(1), "{text}");
+    assert!(text.contains("E1002"), "{text}");
+    assert!(text.contains("fp must be strict|fast"), "{text}");
+}
+
 const FOLD: &str = r#"
 pub fn sum_to(n: u64) -> u64
   eff() cost(time <= 8, work <= 8, mem = 0)

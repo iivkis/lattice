@@ -5,6 +5,7 @@
 //! a command does not read is a usage error: a typo must never turn into a
 //! default, and "the command exists" must not pretend to be conformance.
 
+use crate::error::{usage_error, CliError};
 use lattice_tool::json::{json_array, json_object, Json};
 
 /// One parsed command line.
@@ -43,6 +44,18 @@ const VALUE_FLAGS: &[&str] = &[
     "version",
     "op-matrix",
 ];
+
+/// Flags that existed once and no longer do: `(command, flag, where the setting
+/// went)`.
+///
+/// A removed flag must explain itself (§15.2's surface is a contract): "unknown
+/// flag" alone would leave the author of a working build script guessing why a
+/// command that accepted `--fp-mode` yesterday now rejects it (D-84).
+const RETIRED_FLAGS: &[(&str, &str, &str)] = &[(
+    "build",
+    "fp-mode",
+    "the FP contract is manifest-declared: put `fp = \"strict\"` (default) or `fp = \"fast\"` in [quality] of lat.toml (§10, §11.3)",
+)];
 
 /// Boolean flags known to the parser.
 const BOOL_FLAGS: &[&str] = &[
@@ -111,7 +124,6 @@ pub const COMMANDS: &[CommandSpec] = &[
             "--triple",
             "--freestanding",
             "--emit-header",
-            "--fp-mode",
             "--mod",
             "-o",
         ],
@@ -305,7 +317,7 @@ impl Args {
     }
 
     /// Validate command + flags + `mod` subcommand against the single table.
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate(&self) -> Result<(), CliError> {
         let mut allowed: Vec<&str> = COMMANDS
             .iter()
             .find(|c| c.name == self.command)
@@ -327,6 +339,15 @@ impl Args {
         let allowed: Vec<&str> = allowed.iter().map(|f| f.trim_start_matches('-')).collect();
         for (name, _) in &self.flags {
             if !allowed.contains(&name.as_str()) {
+                if let Some((_, _, hint)) = RETIRED_FLAGS
+                    .iter()
+                    .find(|(cmd, flag, _)| *cmd == self.command && *flag == name.as_str())
+                {
+                    return Err(usage_error(&format!(
+                        "error[E1002/RETIRED_FLAG]: `{}` takes no `--{name}`; {hint}",
+                        self.command
+                    )));
+                }
                 return Err(usage_error(&format!(
                     "`{}` has no flag `--{name}`",
                     self.command
@@ -413,15 +434,12 @@ impl Args {
         out.push_str("  * --help --json emits this exact inventory; --json is accepted only by\n");
         out.push_str("    check, test, conformance, audit-repo, mod *, and --help.\n");
         out.push_str(
-            "  * There are no relaxation flags: the profile is manifest-declared (§1.2).\n",
+            "  * There are no relaxation flags: the profile is manifest-declared (§1.2),\n",
         );
+        out.push_str("    and so is the FP contract (`[quality] fp`, §11.3).\n");
         out.push_str("  * A flag a command does not read is a usage error, never a quiet no-op.\n");
         out
     }
-}
-
-pub fn usage_error(msg: &str) -> String {
-    format!("lat: {msg}\n\n{}", Args::help_text())
 }
 
 #[cfg(test)]
@@ -507,7 +525,7 @@ mod tests {
             "run f.lat --json",
         ] {
             let a = Args::parse(&argv(line)).unwrap();
-            let err = a.validate().expect_err(line);
+            let err = a.validate().expect_err(line).to_string();
             assert!(err.contains("has no flag"), "{line}: {err}");
         }
     }

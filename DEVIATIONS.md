@@ -11,6 +11,9 @@ D-01…D-32 — исторический журнал v3.0.1; некоторые
 > D-61 закрыт удалением старого matrix, а не сохранением compatibility. В
 > нормативном §15.2 также удалены три inert флага: `run --fp-mode`,
 > `run --trusted-pubkey` и `build --sign-key`; они возвращают usage error.
+> `build --fp-mode` удалён по другой причине — настройка переехала в манифест
+> (`[quality] fp`), и флаг отвечает `E1002/RETIRED_FLAG` с указанием ключа
+> (D-84).
 
 ## Открытые записи — краткий индекс
 
@@ -1221,11 +1224,12 @@ implementation conformance или clean historical fixtures. Правило ос
   сверяют 7 констант; всего аудит выполняет 10 проверок.
 
 **Не сделано или частично (расхождения, которые остаются):**
-1. **`lat mod` (§1.3)** — 10 из 13 подкоманд реализованы; `replace`,
-   `dropreplace`, `release-check` отвечают exit 3. Root path-требования и
-   `[replace]` частично реализованы (D-39), но path внутри Git-модулей,
-   загрузка импортов из `vendor/`, `stdlib_tree` и полная сьюта 33 остаются
-   открытыми. Строковые и содержательные импорты проверяются (D-40).
+1. **`lat mod` (§1.3)** — все 13 подкоманд имеют рабочий путь, включая
+   `replace`, `dropreplace` и `release-check` (измерено: `mod replace foo = ./sub`
+   → 0, `mod dropreplace foo` → 0, `mod release-check` → 0; покрыто
+   `tests/mod_pkg.rs`). Root path-требования и `[replace]` частично реализованы
+   (D-39), но path внутри Git-модулей, загрузка импортов из `vendor/`,
+   `stdlib_tree` и полная сьюта 33 остаются открытыми. Строковые и содержательные импорты проверяются (D-40).
 2. **`verify-bundle`** — частично: доверие по публичному ключу реализовано,
    TCB-верификатор нет (D-38). **`replay`** — частично: проверка/перезапуск и
    `--entry` есть, запись трассы в CLI и остальные события VM нет (D-48).
@@ -1754,7 +1758,8 @@ D-44; историческая ошибка `E5005 does not fit in u64` закр
 штатный `url.<base>.insteadOf` в `GIT_CONFIG_COUNT`, без сети и без хуков в коде.
 
 Реализовано: `init`, `add`, `tidy`, `upgrade`, `download`, `verify`, `graph`,
-`why`, `vendor`, `clean`; MVS (§1.3.5); запросы `latest`/`vX.Y.Z`/ветка/коммит с
+`why`, `vendor`, `clean`, `replace`, `dropreplace`, `release-check` — все 13
+подкоманд §1.3.10 (D-86); MVS (§1.3.5); запросы `latest`/`vX.Y.Z`/ветка/коммит с
 псевдо-версиями (§1.3.2); discovery с `https://C` → `https://C.git` (§1.3.1);
 `lat.lock` с деревом `#H` (§1.3.7); кэш read-only с маркером (§1.3.8); строгий
 `vendor/modules.txt` (§1.3.11); `E8004/HASH_MISMATCH` при переносе тега.
@@ -1785,7 +1790,8 @@ version не считается переносом тега; перенос
    replacement path-требования внутри Git-модуля. Без такого replacement path
    внутри Git-модуля по-прежнему отклоняется явно: его relative path нельзя
    корректно разрешить без установки checkout. Команды `replace`, `dropreplace` и
-   `release-check` по-прежнему возвращают код 3. Поле `local_path` в `lat.lock`
+   `release-check` реализованы (D-86) — прежняя редакция этой записи называла их
+   заглушками с кодом 3. Поле `local_path` в `lat.lock`
    — расширение формата для locating локального источника; авторитетный текст
    §1.3.7 ещё не найден, поэтому Format conformance по этому полю не заявляется.
 4. **`tidy` сканирует все `.lat` корня** (кроме вложенных модулей, `vendor/`,
@@ -4178,3 +4184,163 @@ use sites»), и именно этого не хватало. Измерено �
 требует не правила чтения, а образа агрегата в арене — это D-67/D-82, и оно не
 делается побочно. Второй остаток — запись через заимствование скаляра (`&mut T`
 как место), тот же адрес: D-82.
+
+## D-84 — FP-контракт артефакта был свойством командной строки — **закрыто** (2026-12-26)
+
+**Что было.** §11.3 описывает два режима — `strict` (по умолчанию) и `fast`
+(`contract fast + reassoc nsz`), — и §15.2 перечисляет `--fp-mode strict|fast`
+в строке `lat build`. Режим выбирался только флагом: одно и то же дерево
+исходников давало **два разных артефакта** в зависимости от того, как набрана
+команда. `README.md` при этом утверждал обратное — «there are no relaxation
+flags: the profile is manifest-declared (§15.2), never a command-line mood», — а
+§10 спеки говорит то же про качество вообще («quality is policy, declared in the
+manifest … they cannot be toggled by CLI flags»).
+
+**Почему это важнее, чем выглядит.** `fast` не косметика: измерено на
+`target/debug/lat` до правки — `build --fp-mode fast` добавлял
+`attributes #0 = { "fp-contract"="fast" "reassoc"="nsz" }` и `#0` на каждый
+`define`, `strict` не добавлял ничего, кроме комментария
+`; fp-mode strict: no fast-math, fp-contract=off`. `reassoc` разрешает
+переставлять сложение, `nsz` — не различать знак нуля: результат программы
+меняется. Артефакт, чья семантика зависит от командной строки, нельзя ни
+заверить, ни воспроизвести: `lat.lock` не назвал бы, что именно собрано.
+
+**Что сделано.** Контракт объявлен в манифесте:
+
+```toml
+[quality]
+profile = "strict"
+fp      = "strict"   # "strict" (по умолчанию) | "fast"
+```
+
+* `lattice-ast/src/manifest.rs`: `FpContract { Strict, Fast }`, поле
+  `Manifest::fp`, ключ `quality.fp` в закрытой схеме `FIELDS`, значение вне
+  `strict|fast` — `E1002` («fp must be strict|fast»), `fp` входит в
+  `canonical_hash` (§1.2: `[quality]` участвует в хэше, значит смена контракта
+  меняет `lat.lock`).
+* `lattice-cli/src/main.rs`: `build_with` получает контракт из настроек
+  (`EmitOptions::strict_fp = fp == FpContract::Strict`); флаг больше не читается.
+* `lattice-cli/src/args.rs`: `--fp-mode` снят с `build`; retired-флаг отвечает
+  `E1002/RETIRED_FLAG` и называет ключ, куда переехала настройка (exit 2, ничего
+  не собирается) — удалённый флаг обязан объясняться.
+* `conformance --fp-mode strict|fast` **оставлен**: это инструмент измерения, его
+  работа — прогнать оба режима и сравнить (§11.4).
+* Кросс-проверка двух исполнителей (`lat test --backend native`) при
+  `fp = "fast"` больше не сравнивает побитово: §11.3 заявляет `VM ≡ LLVM` под
+  `strict`, под `fast` исполнители вправе расходиться внутри допуска, поэтому
+  сравнение помечается как **не состоявшееся** (`skipped: package declares
+  [quality] fp = "fast"`), а не как провал и не как успех.
+
+**Измерено** (`target/debug/lat`, 2026-12-26):
+
+| Вход | IR |
+|---|---|
+| `[quality] fp = "fast"` | `attributes #0 = { "fp-contract"="fast" "reassoc"="nsz" }`, `#0` на `define` |
+| без `[quality] fp` | `attributes #0` отсутствует, есть `; fp-mode strict: no fast-math, fp-contract=off` |
+| `[quality] fp = "loose"` | exit 1, `E1002`: «fp must be strict|fast» |
+| `build … --fp-mode fast` | exit 2, `E1002/RETIRED_FLAG`, ссылка на `[quality] fp` |
+
+Тесты: `tests/manifest.rs::the_fp_contract_is_declared_in_the_manifest`,
+`::an_unknown_fp_contract_is_a_manifest_diagnostic`,
+`tests/cli_inventory.rs::a_retired_flag_refuses_and_names_its_replacement`,
+`lattice-ast` unit `manifest::fp_contract_is_declared_in_the_manifest`.
+
+**Осознанное расхождение со спекой.** §1.2 объявляет схему манифеста закрытой и
+не содержит `quality.fp`; §15.2 перечисляет `--fp-mode` у `build`. Обе правки —
+отступление, записанное здесь по правилу репозитория (спеку не редактируем):
+реализация, не знающая ключа, ответит `E1002/MANIFEST_UNKNOWN_FIELD`, а
+`lat build --fp-mode` — usage error. Основание: §10 спеки («quality is policy,
+declared in the manifest, never a CLI flag») и §11.3, где режимы различаются по
+семантике, а не по удобству запуска.
+
+Точность ради: §15.2 (строка про запрещённые флаги) **не** перечисляет
+`--fp-mode` среди relaxation-флагов (`--lenient`, `--skip-proof`,
+`--no-arch-check`, `--skip-header-check`, `--unsafe`, `--allow-extern`, `--jit`),
+то есть спека считает его законным переключателем режима, а не ослаблением
+проверки. Поэтому это не исправление нарушения спеки, а сознательное ужесточение
+поверхности: два семантически разных артефакта не должны получаться из одного
+дерева по воле командной строки. Если совет по спеке решит иначе, откат —
+снять `fp` из `FIELDS`/`hash` и вернуть `--fp-mode` в список флагов `build`.
+
+## D-85 — код выхода решался подстрокой сообщения; три команды отвечали «usage» на отсутствующий файл — **закрыто** (2026-12-26)
+
+**Что было.** `main.rs` классифицировал отказ так:
+
+```rust
+Err(msg) if msg.contains("not implemented in this build") => UNAVAILABLE,
+Err(msg) => USAGE,
+```
+
+Производителя у первой ветки не было: единственное сообщение со словом «not
+implemented» читается «path requirements inside Git modules are not implemented»
+(`pkg/resolve.rs`), то есть ветка была мертва, а её наличие обещало поведение,
+которого никто не поддерживал. Вторая ветка делала `Err(String)` синонимом
+«командная строка неверна», поэтому один и тот же сбой получал разные коды:
+
+| Команда на несуществующий файл | было | стало |
+|---|---|---|
+| `check`, `run`, `test`, `view`, `doc`, `hash`, `stats` | 1, `E1001/IO` | 1, `E1001/IO` |
+| `format`, `verify-bundle`, `replay` | **2**, строка `lat: cannot read …` | 1, `E1001/IO` |
+
+§13 (и `README.md`) объявляют exit 2 как «the command line itself was wrong»:
+опечатка в пути — не ошибка командной строки, иначе скрипт, отличающий «я
+запустил не то» от «вход плохой», различить их не может.
+
+**Что сделано.** `crates/lattice-cli/src/error.rs`: тип `CliError` с двумя
+вариантами, у каждого свой код.
+
+* `Usage(String)` — exit 2, печать с таблицей флагов; `From<String>` сюда,
+  потому что собственные тексты команд — жалобы на командную строку.
+* `Rejected { diagnostic, path }` — exit 1, рендерится **тем же** §15-рендерером,
+  что и `check` (CEGSS-строка или `--json`-массив), с путём в начале строки.
+* Exit 3 вариантом **не** стал: «я не могу ответить» — не отказ о входе, и
+  команды, которые это знают (`refuse_unverified_ffi`, conformance `unchecked`),
+  возвращают `Ok(UNAVAILABLE)` явно.
+* `run` больше не читает текст ошибки; мёртвая ветка удалена вместе с причиной.
+* `format`, `verify-bundle`, `replay` возвращают `io_error(path, action, &e)`:
+  `E1001/IO`, exit 1.
+
+**Измерено** (2026-12-26): шесть команд × отсутствующий файл → exit 1,
+`◄ ⚠ REJECT nope.lat:1 [E1001/IO]: cannot read …`; `format nope.lat --json` →
+`[{"code":"E1001","subcode":"IO",…}]`, exit 1.
+
+Тесты: `tests/cli.rs::a_missing_input_file_is_one_rejection_in_every_command`,
+`::an_unreadable_file_keeps_its_json_shape`.
+
+**Остаток.** `pkg/resolve.rs` по-прежнему сообщает «path requirements inside Git
+modules are not implemented» как `E1006/PACKAGE` с exit 1 (структурно и видимо,
+но это ответ «отвергнуто», а не «недоступно»); ветка достижима только при
+установленном Git-checkout и входит в остаток D-39.
+
+## D-86 — `replace`, `dropreplace` и `release-check` были объявлены заглушками, хотя работали — **закрыто** (2026-12-26)
+
+**Что было.** В четырёх местах (`DEVIATIONS.md` — сводка открытых пунктов и
+запись D-39, `STATUS.md`, `docs/cli-inventory.md`) утверждалось: «`lat mod`
+реализует 10 из 13 подкоманд; `replace`, `dropreplace`, `release-check`
+возвращают exit 3». Измерено на текущем дереве:
+
+| Команда | Код | Ответ |
+|---|---|---|
+| `mod replace foo = ./sub` | **0** | `replaced foo = ./sub` |
+| `mod dropreplace foo` | **0** | `dropped replacement for foo` |
+| `mod release-check` | **0** | `release-check passed for p 0.1.0` |
+| `mod replace foo = bar` | 1 | `error[E1006/PACKAGE]: replacement … must be a path or module@version` |
+
+Тесты на них существовали и проходили всё это время
+(`tests/mod_pkg.rs::…` — `"replace"`, `"dropreplace"`, `"release-check"`), то
+есть расходилась не реализация, а проза.
+
+**Почему это запись, а не опечатка.** Ложь в сторону «не сделано» всё равно
+ложь: читатель, планирующий работу, считает закрытым то, что уже есть, а
+`cli-inventory` занижает поверхность (`10 из 13` вместо `13 из 13`). Причина
+системная: репозиторий пинует **структуру** (индекс `DEVIATIONS`, ссылки,
+флаги, счётчики), но не **утверждения о поведении** в прозе. Пока такой пинус
+есть только для таблицы «present/stub/absent» в `docs/cli-inventory.md`, статусы
+подкоманд `mod` держатся на честности автора.
+
+**Что сделано.** Все четыре места исправлены по замеру: 13 подкоманд §1.3.10
+имеют рабочий путь, `replace`/`dropreplace`/`release-check` названы
+реализованными в списке D-39 и в её отступлении 3, `STATUS.md` и
+`docs/cli-inventory.md` больше не обещают exit 3. Остаток D-39 (path внутри
+Git-модулей, `vendor/`-загрузка, `stdlib_tree`, полная сьюта 33) не тронут и
+остаётся открытым.

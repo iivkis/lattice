@@ -29,7 +29,7 @@
 | `check <file\|lat.toml> [--triple] [--json] [--first] [--mod]` | **есть** | — (`--triple` выбирает факты `#[cfg]`, см. сьюту 31; §7.2 header preflight для bind-блоков идёт при наличии C-фронтенда, `LAT_CLANG` выбирает его, ответ «нечем» — exit 3, D-08) | `check corpus/min/arr_len_axiom.lat` → 0; `--json` → `[]`; `--triple` меняет вердикт target-gated программы |
 | `run <file\|.latb> [--entry] [--caps] [--deterministic] [--mod]` | **частично** | `.latb` как вход не поддержан; `--fp-mode` и `--trusted-pubkey` для `run` отвергаются как usage error | `run f.lat --entry main --caps stdio` → 0; `run f.lat --fp-mode strict` → 2 |
 | `verify-bundle <file.latb> [--trusted-pubkey]` | **частично** | проверка подписи по ключу реализована; нет шага «caps ⊆ манифест» (команда не принимает манифест, D-38) и TCB-верификатора: без ключа бандл отклоняется (`PCC_UNAVAILABLE`) | `verify-bundle x.latb --trusted-pubkey <hex>` → 0 для подписанного ключом; чужой ключ → 1 `E8001`; без ключа → 1 `PCC_UNAVAILABLE` |
-| `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--fp-mode] [--mod] -o` | **частично** | `--target lbc` не реализовано, а `--sign-key` отвергается как usage error; внутренние multi-return вызовы используют caller-owned result storage, export multi-value C ABI отклоняется `E5001/RAW_ESCAPE`; `--emit-header` записывает C11-заголовок export table; `c-lib` собирается через `clang` + `ar` как статическая библиотека | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--sign-key abc` → 2; `--emit-header h.h` → 0 и создаёт `h.h` |
+| `build <file\|lat.toml> --target <llvm\|llvm-ir\|lbc\|c-lib\|c-shared> [--triple] [--freestanding] [--emit-header] [--mod] -o` | **частично** | `--target lbc` не реализовано, `--sign-key` отвергается как usage error, а `--fp-mode` — retired-флаг (`E1002/RETIRED_FLAG`, exit 2): FP-контракт объявляется манифестом, `[quality] fp = \"strict\"\|\"fast\"` (D-84); внутренние multi-return вызовы используют caller-owned result storage, export multi-value C ABI отклоняется `E5001/RAW_ESCAPE`; `--emit-header` записывает C11-заголовок export table; `c-lib` собирается через `clang` + `ar` как статическая библиотека | `build f.lat --target llvm-ir -o o.ll` → 0; `--target lbc` → 2; `--sign-key abc` → 2; `--fp-mode fast` → 2 с `E1002/RETIRED_FLAG`; `--emit-header h.h` → 0 и создаёт `h.h` |
 | `test [<file\|lat.toml>] [--suite <1..33\|all>] [--caps] [--json] [--mod] [--backend <vm\|native\|both>]` | **частично** | С исходным файлом `#[test(suite = N)]` назначает тест семантической сьюте §16, обычный `#[test]` остаётся в `all`; без файла `--suite all` последовательно запускает 33 semantic acceptance groups через их Cargo targets. `--caps` ограничивает grant через манифест для source mode; `--backend` выбирает исполнителей для source mode (`vm`, `native` или `both` — по умолчанию); `--json` emits one suite object with `suite`, `backend`, `passed`, `failed` and `failures[{code,span,message}]` | `test f.lat --suite 3` → 0; `test --suite all` → `33/33 semantic suites passed` в этом workspace; `--json` → one JSON object |
 | `conformance --op-matrix all [--fp-mode strict\|fast] [--json]` | **частично** | Текущая matrix: 13950 случаев в `strict`, 14412 в `fast`, 0 расхождений на host; оба режима `green` с clang, без clang → `unchecked`. Fast выполняет 36 ordered scalar reduction γ-сэмплов с exact rational reference; four-input samples различают `seq`/`tree`, а VM и LLVM используют общий `reduction_plan` для structured scalar `Reduce`. 0 — полный проверенный прогон, 3 — непроверенная обязательная сторона, 1 — расхождение/ошибка clang. Полная suite 20 не закрыта: нет aarch64/bf16, source-level tensor lowering и моноидных `AxiomApp` certificate для source reduction functions | `conformance --op-matrix all` → 0 с clang, 3 без него; `--fp-mode fast` → 0 с clang, 3 без него; `--op-matrix some` → 2 |
 | `audit-repo [--std-dir] [--runtime-dir] [--json]` | **частично** | `--std-dir` и `--runtime-dir` добавляют проверки существования и читаемости указанных каталогов; корень — cwd, `--root` — расширение | `audit-repo` → 0; `--std-dir stdlib --runtime-dir crates/lattice-runtime` → 0 с дополнительными checks |
@@ -64,14 +64,16 @@
 ## Флаги §15.2
 
 В измеряемой таблице `tests/cli_inventory.rs` — **34** исходные пары
-«команда + флаг»: **есть 31**, **заглушка 0**, **нет 3**;
+«команда + флаг»: **есть 30**, **заглушка 0**, **нет 4**;
 сумма 34. Это не полный whitelist текущего CLI: дополнительные и отдельно
 учитываемые флаги перечислены ниже; полный список — `lat --help --json`.
 
-Три флага в столбце «Нет» больше не принимаются как inert compatibility:
-`run --fp-mode/--trusted-pubkey` и `build --sign-key` возвращают usage error
-(exit 2), а не возврат 0 без эффекта. Это соответствует общей формулировке help
-«а flag a command does not read is a usage error». `build --emit-header`,
+Четыре флага в столбце «Нет» не принимаются — ни как inert compatibility, ни
+как настройка: `run --fp-mode/--trusted-pubkey`, `build --sign-key` и
+`build --fp-mode` возвращают usage error (exit 2), а не 0 без эффекта. Последний
+к тому же объясняет, куда переехала настройка (`[quality] fp`, D-84): retired-флаг
+без подсказки оставил бы рабочий скрипт без пути вперёд. Это соответствует общей
+формулировке help «a flag a command does not read is a usage error». `build --emit-header`,
 `test --caps` и оба `--…-dir` флагов audit имеют проверяемые эффекты.
 `format --surface` эквивалентен режиму по умолчанию; `format --ssmf` и
 `replay --entry` реализованы.
@@ -86,7 +88,7 @@
 | `check` | `--json`, `--first`, `--triple` | — | — |
 | `run` | `--entry`, `--caps`, `--deterministic` | — | `--fp-mode`, `--trusted-pubkey` |
 | `verify-bundle` | `--trusted-pubkey` | — | — |
-| `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--fp-mode`, `--emit-header`, `-o` | — | `--sign-key` |
+| `build` | `--target` (4 из 5 значений), `--triple`, `--freestanding`, `--emit-header`, `-o` | — | `--sign-key`, `--fp-mode` (retired, D-84) |
 | `test` | `--suite`, `--caps` | — | — |
 | `conformance` | `--op-matrix`, `--fp-mode` | — | — |
 | `audit-repo` | `--std-dir`, `--runtime-dir` | — | — |
@@ -99,9 +101,9 @@
 
 | | Сколько |
 |---|---|
-| есть | **31** |
+| есть | **30** |
 | заглушка | **0** |
-| нет | **3** (`run --fp-mode`, `run --trusted-pubkey`, `build --sign-key`) |
+| нет | **4** (`run --fp-mode`, `run --trusted-pubkey`, `build --sign-key`, `build --fp-mode`) |
 | **сумма** | **34** |
 
 ## Дополнительные и отдельно учитываемые флаги

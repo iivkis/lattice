@@ -58,7 +58,7 @@ D-72 — восемь мест, где обязательство тянуло �
 |---|---|
 | `cargo fmt --all -- --check` | **чисто, локально и в CI.** `cargo-fmt` в колесе нет, поэтому `scripts/rust-toolchain.sh` собирает rustfmt 1.10.0-stable из npm-архивов дистрибутива, а `scripts/fmt-check.sh` гоняет `cargo fmt --all -- --check` по всем **174** `.rs` файлам. По диффу rustfmt (31 хунк в 10 файлах, взят из прогона CI) дерево и приведено к норме: аргументы вызова шире 60 колонок уходят в вертикаль по одному на строку, а `vec![…]`, влезающий в 60, собирается в одну строку |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто, локально и в CI** (первый прогон, где линт вообще запустился: до этого `format` падал первым). Восемь находок, копившихся за красным fmt, исправлены: лишние `&` в `LirInstr::Update` и `standard_trait`, `return` в конце ветки, `clone` у `Copy`-типа `Label`, две одинаковые ветки в выборе `target`, `allow` с причиной у `lower_result_branch`. Локально — `scripts/clippy-check.sh` (clippy 0.1.99 из npm-тулчейна, свой `CARGO_TARGET_DIR`), ~11 с |
-| `cargo test --workspace --offline --all-targets` | **1106 passed, 0 failed, 75 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
+| `cargo test --workspace --offline --all-targets` | **1112 passed, 0 failed, 75 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **125 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 9, `--test vec` 13, `--test ownership_types` 9) |
 | D-35 targeted | **29 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 18 — рендеринг (включая таблицу float-границ и паритет двух лестниц точности), паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
@@ -409,13 +409,14 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 | Что | Текущее состояние | Где проверяется |
 |---|---|---|
 | Команды | **3 полностью** (`check`, `view`, `hash`), **13 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/cli-inventory.md`](docs/cli-inventory.md) |
-| Измеренные пары команда+флаг | **31 present / 0 stub / 3 absent** из 34 | тот же тест; три absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` (usage error, exit 2) |
+| Измеренные пары команда+флаг | **30 present / 0 stub / 4 absent** из 34 | тот же тест; четыре absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` и `build --fp-mode` (retired: настройка переехала в `[quality] fp`, D-84; usage error, exit 2) |
 | Мета-флаги | `--help [--json]` и `--version`; это не команды §15.2 | unit-тесты CLI |
 | Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/cli-inventory.md`](docs/cli-inventory.md) |
 
 `lat --version` печатает `lat 3.0.6`; старые команды `lat version` и `lat help`
 больше не являются поддерживаемой поверхностью. `lat mod replace`,
-`dropreplace` и `release-check` по-прежнему возвращают exit 3.
+`dropreplace` и `release-check` реализованы и отвечают 0 (измерено 2026-12-26;
+прежняя редакция этой строки называла их заглушками с exit 3 — D-86).
 
 ### Диагностики и аудит
 
@@ -498,7 +499,8 @@ D-74. Константа теперь несёт **значение**: `pub cons
    hover/completion и остальные LSP-возможности не анонсируются.
 8. `build --target lbc` не эмитится; `run --fp-mode`,
    `run --trusted-pubkey` и `build --sign-key` отвергаются с usage error
-   (exit 2), а не принимаются без эффекта. `lat --version` печатает версию
+   (exit 2), а не принимаются без эффекта; `build --fp-mode` удалён, настройка
+   объявляется в манифесте — `[quality] fp = "strict"|"fast"` (D-84). `lat --version` печатает версию
    workspace, но ещё не заявляет обязательный уровень conformance L1/L2/L3.
 9. Языковые разделы v3.0.6 не сверены полностью: bounded quantified/implication
    contract support (D-60; normative §14.2 имеет positive/negative regression)

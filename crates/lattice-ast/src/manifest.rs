@@ -374,6 +374,31 @@ impl QualityProfile {
     }
 }
 
+/// `[quality] fp`: the floating-point contract an artifact is built under
+/// (§11.3).
+///
+/// `strict` is the default and the only mode §11.3 calls conformance; `fast`
+/// trades exactness for the declared error bounds of §11.3 (`contract fast +
+/// reassoc nsz`). It is a *property of the package*, never of the command line:
+/// §10 says quality is policy declared in the manifest, and §11.3's two modes
+/// change what the artifact computes, so a flag would make ``lat build`` mean
+/// two different programs for the same source tree (D-84).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FpContract {
+    #[default]
+    Strict,
+    Fast,
+}
+
+impl FpContract {
+    pub fn name(self) -> &'static str {
+        match self {
+            FpContract::Strict => "strict",
+            FpContract::Fast => "fast",
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Executor {
     #[default]
@@ -419,6 +444,8 @@ pub struct Manifest {
     pub role: ArchRole,
     pub layers: Vec<String>,
     pub profile: QualityProfile,
+    /// `[quality] fp`: `strict` (default) or `fast` (§11.3, D-84).
+    pub fp: FpContract,
     pub executor: Executor,
     pub deterministic: bool,
     pub capabilities: Vec<String>,
@@ -473,7 +500,7 @@ const FIELDS: &[(&str, &[&str])] = &[
         &["module", "name", "version", "edition", "kind", "entry"],
     ),
     ("arch", &["role", "layers"]),
-    ("quality", &["profile"]),
+    ("quality", &["profile", "fp"]),
     ("runtime", &["executor", "deterministic"]),
     ("solver", &["budget_steps", "local_context"]),
     ("capabilities", &["allowed"]),
@@ -561,6 +588,7 @@ impl Manifest {
             role: ArchRole::App,
             layers: vec![],
             profile: QualityProfile::Strict,
+            fp: FpContract::Strict,
             executor: Executor::Multi,
             deterministic: false,
             capabilities: vec![],
@@ -694,6 +722,18 @@ impl Manifest {
                     )),
                     other => return Err(err(0, format!("unknown profile \"{other}\""))),
                 };
+        }
+        if let Some(v) = toml.str("quality", "fp") {
+            m.fp = match v.as_str() {
+                "strict" => FpContract::Strict,
+                "fast" => FpContract::Fast,
+                other => {
+                    return Err(err(
+                        0,
+                        format!("fp must be strict|fast, found \"{other}\" (MANIFEST_FIELD)"),
+                    ))
+                }
+            };
         }
         if let Some(v) = toml.str("runtime", "executor") {
             m.executor = match v.as_str() {
@@ -864,6 +904,7 @@ impl Manifest {
             e.str(l);
         }
         e.str(self.profile.name());
+        e.str(self.fp.name());
         e.u8(match self.executor {
             Executor::Multi => 0,
             Executor::Single => 1,
@@ -1295,6 +1336,27 @@ mod = "cache"
         )
         .unwrap();
         assert_ne!(a.canonical_hash(), b.canonical_hash());
+    }
+
+    /// D-84: the FP contract is a manifest field, and it is part of the hash a
+    /// lock names — two packages that build different artifacts are two
+    /// packages (§1.2).
+    #[test]
+    fn fp_contract_is_declared_in_the_manifest() {
+        let base = "[package]\nname = \"d\"\nedition = \"3.0.6\"\n";
+        let strict = Manifest::parse(base).unwrap();
+        assert_eq!(strict.fp, FpContract::Strict);
+        let fast = Manifest::parse(&format!("{base}[quality]\nfp = \"fast\"\n")).unwrap();
+        assert_eq!(fast.fp, FpContract::Fast);
+        assert_eq!(fast.fp.name(), "fast");
+        assert_ne!(strict.canonical_hash(), fast.canonical_hash());
+        let bad = Manifest::parse(&format!("{base}[quality]\nfp = \"loose\"\n"))
+            .expect_err("an unknown fp contract is refused");
+        assert!(
+            bad.message.contains("fp must be strict|fast"),
+            "{}",
+            bad.message
+        );
     }
 
     #[test]

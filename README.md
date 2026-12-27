@@ -73,8 +73,15 @@ lat conformance --op-matrix all    # VM vs LLVM; clang required
 
 Exit codes: `0` clean, `1` the program was rejected (or a test failed), `2` the
 command line itself was wrong, `3` a command or required conformance side is
-unavailable. There are no relaxation flags: the profile is manifest-declared
-(§15.2), never a command-line mood.
+unavailable. The code follows the *kind* of failure, never the text of a
+message: `crates/lattice-cli/src/error.rs` carries it in the type, so a missing
+input file is `E1001/IO`, exit 1, in every command (D-85).
+
+There are no relaxation flags: the profile is manifest-declared (§15.2), never a
+command-line mood — and so is the floating-point contract, `[quality] fp =
+"strict" | "fast"` (§11.3, D-84). `lat build --fp-mode` is retired and answers
+`E1002/RETIRED_FLAG` naming that key; only `lat conformance` still takes
+`--fp-mode`, because its job is to run both modes and compare them.
 
 ## CI
 

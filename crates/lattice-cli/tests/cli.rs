@@ -528,3 +528,68 @@ pub fn t_fail() -> bool
         assert!(String::from_utf8_lossy(&o.stderr).contains("1 to 33"));
     }
 }
+
+/// D-85: an input file that does not exist is one failure with one answer.
+///
+/// `check`, `run`, `test`, `view`, `doc`, `hash` and `stats` always reported it
+/// as `E1001/IO` with exit 1; `format`, `verify-bundle` and `replay` reported a
+/// bare string, which the dispatcher read as a usage error (exit 2). The exit
+/// code was decided by `msg.contains("not implemented in this build")` and by
+/// "every other `Err` is usage", so a typo in a path was indistinguishable from
+/// a mistyped flag. §13 makes exit 2 "the command line itself was wrong": a
+/// missing file is not that.
+#[test]
+fn a_missing_input_file_is_one_rejection_in_every_command() {
+    let dir = std::env::temp_dir().join(format!("lat-cli-missing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let missing = dir.join("nope.lat");
+    let missing_bundle = dir.join("nope.latb");
+    let missing_trace = dir.join("nope.latr");
+    let m = missing.to_str().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["check", m],
+        vec!["format", m],
+        vec!["doc", m],
+        vec!["stats", m],
+        vec!["hash", m],
+        vec!["verify-bundle", missing_bundle.to_str().unwrap()],
+        vec!["replay", m, missing_trace.to_str().unwrap()],
+    ];
+    for args in cases {
+        let o = lat(&args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stdout(&o));
+        let text = stdout(&o);
+        assert!(
+            text.contains("E1001/IO"),
+            "{args:?} must name the §15 code: {text}"
+        );
+        assert!(
+            text.contains("cannot read"),
+            "{args:?} must say what failed: {text}"
+        );
+    }
+}
+
+/// The `--json` form of the same rejection is the §13 array, not a plain line:
+/// a rejection rendered without its code would make tools parse prose.
+#[test]
+fn an_unreadable_file_keeps_its_json_shape() {
+    let dir = std::env::temp_dir().join(format!("lat-cli-missing-json-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let missing = dir.join("nope.lat");
+    let o = lat(&["format", missing.to_str().unwrap(), "--json"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let parsed = Json::parse(stdout(&o).trim()).expect("json input");
+    let Json::Arr(entries) = parsed else {
+        panic!("--json must print an array: {}", stdout(&o));
+    };
+    let Json::Obj(fields) = &entries[0] else {
+        panic!("entry must be an object");
+    };
+    let code = fields
+        .iter()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.clone())
+        .expect("code field");
+    assert_eq!(code, Json::Str("E1001".into()));
+}
