@@ -2302,6 +2302,23 @@ impl Parser {
     fn parse_atom(&mut self) -> Expr {
         let start = self.cur().span;
         match self.cur().kind.clone() {
+            // A `[` in atom position cannot be an index (postfix has already
+            // run), so it opens an array literal. `[a, b, c]` fixes the element
+            // type from its elements and the length from their count.
+            TokenKind::P(Punct::LBracket) => {
+                self.bump();
+                let mut elems = Vec::new();
+                while !self.at(Punct::RBracket) && !self.at_eof() {
+                    elems.push(self.parse_expr());
+                    if self.eat(Punct::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(Punct::RBracket);
+                let span = start.join(self.cur().span);
+                Expr::new(ExprKind::Array { elems }, span)
+            }
             TokenKind::Int { value, suffix, .. } => {
                 self.bump();
                 Expr::new(ExprKind::Lit(Lit::Int { value, suffix }), start)

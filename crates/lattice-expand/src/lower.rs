@@ -2491,6 +2491,11 @@ fn collect_quantifier_candidates(e: &Expr, out: &mut Vec<Expr>) {
         out.push(e.clone());
     }
     match &e.kind {
+        ExprKind::Array { elems } => {
+            for elem in elems {
+                collect_quantifier_candidates(elem, out);
+            }
+        }
         ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
             collect_quantifier_candidates_in_block(block, out);
         }
@@ -3249,6 +3254,11 @@ fn assigned_names(block: &Block, out: &mut BTreeSet<String>) {
 
 fn assigned_names_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
     match &e.kind {
+        ExprKind::Array { elems } => {
+            for elem in elems {
+                assigned_names_in_expr(elem, out);
+            }
+        }
         ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => assigned_names(block, out),
         ExprKind::If {
             cond,
@@ -9986,6 +9996,7 @@ impl<'a> Lowerer<'a> {
             None
         };
         match &e.kind {
+            ExprKind::Array { elems } => self.lower_array_literal(elems, e.span),
             ExprKind::Lit(l) => {
                 let mut t = self.lower_lit(l, e.span);
                 if let (
@@ -13822,6 +13833,96 @@ impl<'a> Lowerer<'a> {
     /// nonexistent `Arr::from_static` symbol in Core. Byte stores give both
     /// backends the same concrete array representation and let the normal
     /// non-escaping promotion pass handle local temporaries.
+    /// Lower `[a, b, c]` to a fixed array. The length is the element count and
+    /// the element type is the type of the elements — an array literal that
+    /// disagrees with an expected `Arr[T, n]` is a type error rather than a
+    /// silently converted value. The elements are stored one by one into a
+    /// block, which gives both backends the same representation and lets the
+    /// promotion pass keep a non-escaping array on the frame.
+    fn lower_array_literal(
+        &mut self,
+        elems: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let expected = self.expected.as_ref().and_then(|ty| {
+            (head_name(ty) == "Arr")
+                .then(|| Self::fixed_array(ty))
+                .flatten()
+        });
+        if elems.len() > 1 {
+            if let Some((_, want)) = &expected {
+                if *want as usize != elems.len() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "array literal has {} element(s), but the expected array has {} \
+                             (§3.2: the length is part of the type)",
+                            elems.len(),
+                            want
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+            }
+        }
+        let elem_expected = expected.as_ref().map(|(elem, _)| elem.clone());
+        let mut lowered = Vec::with_capacity(elems.len());
+        for elem in elems {
+            let value = match &elem_expected {
+                Some(want) => self.lower_expr_expected(elem, Some(want))?,
+                None => self.lower_expr(elem)?,
+            };
+            if let Some(want) = &elem_expected {
+                self.check_typed(want, &value, elem)?;
+            }
+            lowered.push(value);
+        }
+        let Some(first) = lowered.first() else {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "an array literal needs at least one element: the element type and the length \
+                 both come from the elements, so `[]` has no type (§3.2)",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        };
+        let elem_ty = first.ty.clone();
+        for (elem, value) in elems.iter().zip(lowered.iter()).skip(1) {
+            self.check_typed(&elem_ty, value, elem)?;
+        }
+        let len = u32::try_from(lowered.len()).map_err(|_| {
+            Diagnostic::new(ErrorCode::Type, span, "array literal is too large")
+                .with_subcode("TENSOR_SHAPE")
+        })?;
+        let out_ty = Self::array_type(&elem_ty, len, span);
+        let output = self.emit_typed(
+            Op::Alloc {
+                ty: type_key(&elem_ty),
+                count: len,
+            },
+            Vec::new(),
+            Vec::new(),
+            out_ty.clone(),
+        );
+        for (index, value) in lowered.into_iter().enumerate() {
+            let index_value = self.const_operand(index as i128, path_type("u64", span));
+            let elem_value = self.materialise(&value);
+            self.emit_void(
+                Op::Write {
+                    ty: type_key(&elem_ty),
+                },
+                vec![output, index_value, elem_value],
+                Vec::new(),
+            );
+        }
+        Ok(Typed {
+            op: Operand::Value(output),
+            ty: out_ty,
+            label: Label::Public,
+        })
+    }
+
     fn lower_arr_from_static(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
         if args.len() != 1 {
             return Err(Diagnostic::new(

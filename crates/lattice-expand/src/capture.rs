@@ -210,6 +210,11 @@ fn collect_expr(
     in_contract: bool,
 ) {
     match &e.kind {
+        ExprKind::Array { elems } => {
+            for elem in elems {
+                collect_expr(elem, scope, uses, in_contract);
+            }
+        }
         ExprKind::Lit(_) => {}
         ExprKind::Path { path, .. } => {
             if let Some(first) = path.segments.first() {

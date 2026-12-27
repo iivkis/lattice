@@ -410,6 +410,41 @@ fn an_element_borrow(cap: &Cap[stdio]) -> bool
     assert!(text.contains("A scalar element has no address"), "{text}");
 }
 
+/// An array literal makes an `Arr[T, n]` of aggregates constructible, and with
+/// aggregate images (D-79) a `&mut` of an element is an address in both
+/// executors: the element slot holds the image's address, so the callee writes
+/// into the element itself and the caller sees it.
+#[test]
+fn a_store_through_an_element_borrow_reaches_the_owner() {
+    let src = r#"#[repr("C")]
+pub struct Cell { n: u64 }
+
+pub fn bump(c: &mut Cell, by: u64) -> u64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  c.n += by;
+  c.n
+}
+
+#[test]
+fn elements_are_addressable(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut xs: Arr[Cell, 3] = [Cell { n: 1u64 }, Cell { n: 2u64 }, Cell { n: 3u64 }];
+  bump(&mut xs[1], 4u64);
+  xs[0].n += 10u64;
+  println!("{} {} {}", xs[0].n, xs[1].n, xs[2].n);
+  xs[0].n == 11u64 && xs[1].n == 6u64 && xs[2].n == 3u64
+}
+"#;
+    let p = scratch("element_borrow_reaches", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
 /// D-82 is a decision, not a queue: a borrow of a sub-object has no consumer
 /// because the language has no dereference, so an "address of a sub-object"
 /// instruction would produce a value nobody can use. This test is the trigger

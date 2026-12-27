@@ -738,6 +738,12 @@ impl Expr {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
+    /// `[a, b, c]` — a fixed array literal (§3.2 `Arr[T, n]`). The length is
+    /// part of the type, so the element count is the array's length; the
+    /// elements must all have one type, which is how `T` is fixed.
+    Array {
+        elems: Vec<Expr>,
+    },
     Lit(Lit),
     Path {
         path: Path,
