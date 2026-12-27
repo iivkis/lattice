@@ -16,13 +16,13 @@ D-72 — восемь мест, где обязательство тянуло �
 вакуумные доказательства в телах циклов, D-77 (см. ниже) — непроверяемую
 величину сдвига.
 
-Что осталось и как это читается: **39** открытых записей `DEVIATIONS.md`
-(12 «не сделано», 27 «частично») плюс 6 осознанных решений — это покрытие
-функциональности, а не классы тихих ошибок. Единственное известное расхождение
-исполнителей — величина сдвига вне ширины (**D-77**): `x << 64u64` проходит
-`lat check`, ловушек в IR нет, VM заворачивает, native получает poison, и
-`lat test` печатает `DIVERGED`. Сам вердикт `DIVERGED` закреплён юнит-тестом на
-сравнении (`both_verdict`), а не фикстурой.
+Что осталось и как это читается: **38** открытых записей `DEVIATIONS.md`
+(11 «не сделано», 27 «частично») плюс 6 осознанных решений — это покрытие
+функциональности, а не классы тихих ошибок. Известных расхождений исполнителей в
+дереве нет: последнее (**D-77** — величина сдвига) закрыто отказом на компиляции.
+`x << 64u64` теперь `E2002` с моделью-свидетелем, а не `DIVERGED` в рантайме;
+законная граница `x << 63u64` остаётся чистой. Вердикт `DIVERGED` по-прежнему
+существует и закреплён юнит-тестом на самом сравнении (`both_verdict`).
 
 Порядок работ — [`docs/DIRECTION.md`](docs/DIRECTION.md): сначала то, что
 закрывает класс ошибок (закрыто — D-70/D-71/D-72/D-75/D-76), теперь
@@ -41,7 +41,7 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 |---|---|
 | `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Дерево собирается без предупреждений, но **это расхождение с гейтом, а не «чисто»** |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
-| `cargo test --workspace --offline --all-targets` | **1005 passed, 0 failed, 67 harness**; exit 0 (включая `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
+| `cargo test --workspace --offline --all-targets` | **1011 passed, 0 failed, 68 harness**; exit 0 (включая `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
@@ -482,8 +482,8 @@ D-74. Константа теперь несёт **значение**: `pub cons
    §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются открытыми.
    `TRAP_OP` реализован для undischarged checked
    `Add`/`Sub`/`Mul`/`Neg`; `DivZero`, `Cast`, `Index` и `Alloc` остаются вне
-   операционной coverage (D-58), а величина сдвига не проверяется вовсе — VM
-   заворачивает, native получает poison, `lat test` печатает `DIVERGED` (D-77).
+   операционной coverage (D-58). Величина сдвига отвергается на компиляции
+   (D-77) — строгое подмножество ловушки, но не её форма.
 10. Native `main -> Result` и export multi-value C ABI реализованы для host
     scalar/C-struct/array result fields (D-55/D-59). Single-array export,
     16-bit float C ABI и cross-target layouts не закрыты.
