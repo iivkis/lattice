@@ -27,8 +27,8 @@
 расхождения со спекой — в [`DEVIATIONS.md`](DEVIATIONS.md); **вектор развития и
 критерий приоритезации — в [`docs/DIRECTION.md`](docs/DIRECTION.md)**.
 
-Кратко: **1094 тестов в 74 целях**; `lat test --suite all` — 33/33 (68 проверок
-по 39 уникальным Cargo-target'ам, каждый исполняется один раз); conformance
+Кратко: **1101 тест в 74 целях**; `lat test --suite all` — 33/33 (67 проверок
+по 38 уникальным Cargo-target'ам, каждый исполняется один раз); conformance
 13950 strict / 14412 fast; `lat audit-repo` — 10/10 (48 из 58 кодов видны
 статическому аудиту); `scripts/native-check.sh` сверяет VM и native, включая
 строки, строковые буферы, `Vec`, `derived`-тела и печатные байты `format!`

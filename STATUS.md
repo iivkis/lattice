@@ -2,8 +2,8 @@
 
 ## Снимок — 2026-12-27 UTC
 
-Ветка: `arena/1e021881-lattice`; всё описанное ниже уже в `main` (merge
-`47bca2e`, PR #37).
+Ветка: `arena/1e021881-lattice` (PR #45); снимок снят на её рабочем дереве —
+в `main` этого ещё нет.
 
 Фокус этапа — **закрытие классов ошибок, а не функциональность**, и он выполнен:
 D-70 (дифференциальное исполнение, `--backend vm|native|both`, по умолчанию оба),
@@ -16,8 +16,8 @@ D-72 — восемь мест, где обязательство тянуло �
 вакуумные доказательства в телах циклов, D-77 (см. ниже) — непроверяемую
 величину сдвига.
 
-Что осталось и как это читается: **39** открытых записей `DEVIATIONS.md`
-(11 «не сделано», 28 «частично») плюс 6 осознанных решений — это покрытие
+Что осталось и как это читается: **46** открытых записей `DEVIATIONS.md`
+(10 «не сделано», 30 «частично», 6 «осознанно») при 44 закрытых — это покрытие
 функциональности, а не классы тихих ошибок. Известных расхождений исполнителей в
 дереве нет: последнее (**D-77** — величина сдвига) закрыто отказом на компиляции.
 `x << 64u64` теперь `E2002` с моделью-свидетелем, а не `DIVERGED` в рантайме;
@@ -45,25 +45,26 @@ D-72 — восемь мест, где обязательство тянуло �
 неинстанцированный шаблон — объявленной подписью).
 
 Свежие измерения выполнены на рабочем дереве этой ветки.
-ABI design подтверждён пользователем: export multi-value uses
-`void f(..., f_result *out)`; native `main -> Result` uses `Ok=0` и typed `Err`
-status conversion. No-legacy cleanup удалил старый `corpus/spec` matrix и его
-harness; текущие §14-блоки извлекаются из спецификации через
-`normative_examples.rs` (с policy-root `pub` в памяти), а `corpus/min` остаётся
-isolated regression corpus. Нормативный §15.2 и parser inventory синхронизированы:
-три inert флага больше не перечисляются как supported surface.
+Устройство ABI согласовано с пользователем: экспорт нескольких значений идёт
+через `void f(..., f_result *out)`, а native `main -> Result` — через `Ok = 0` и
+типизированное приведение статуса `Err`. Чистка no-legacy убрала старую матрицу
+`corpus/spec` вместе с её harness; текущие §14-блоки извлекаются из спецификации
+через `normative_examples.rs` (с policy-root `pub` в памяти), а `corpus/min`
+остаётся изолированным регрессионным корпусом. Нормативный §15.2 и инвентарь
+парсера синхронизированы: три инертных флага больше не числятся поддержанной
+поверхностью.
 
 | Проверка | Результат |
 |---|---|
 | `cargo fmt --all -- --check` | **чисто, локально и в CI.** `cargo-fmt` в колесе нет, поэтому `scripts/rust-toolchain.sh` собирает rustfmt 1.10.0-stable из npm-архивов дистрибутива, а `scripts/fmt-check.sh` гоняет `cargo fmt --all -- --check` по всем **174** `.rs` файлам. По диффу rustfmt (31 хунк в 10 файлах, взят из прогона CI) дерево и приведено к норме: аргументы вызова шире 60 колонок уходят в вертикаль по одному на строку, а `vec![…]`, влезающий в 60, собирается в одну строку |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто, локально и в CI** (первый прогон, где линт вообще запустился: до этого `format` падал первым). Восемь находок, копившихся за красным fmt, исправлены: лишние `&` в `LirInstr::Update` и `standard_trait`, `return` в конце ветки, `clone` у `Copy`-типа `Label`, две одинаковые ветки в выборе `target`, `allow` с причиной у `lower_result_branch`. Локально — `scripts/clippy-check.sh` (clippy 0.1.99 из npm-тулчейна, свой `CARGO_TARGET_DIR`), ~11 с |
 | `cargo test --workspace --offline --all-targets` | **1101 passed, 0 failed, 74 harness**; exit 0 (включая `format_expand` — раскрытие `format!`/`print!`, D-35, `shifts` — граница величины сдвига, D-77, `ghost_soundness` — D-76, `backend` — D-75 и два гейта документации: `deviations` сверяет индекс с заголовками, `docs` — ссылки и сирот) |
-| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
+| targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **125 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 9, `--test vec` 13, `--test ownership_types` 9) |
 | D-35 targeted | **29 passed, 0 failed** (`--test format` 11 — литерал и арность; `--test format_expand` 18 — рендеринг (включая таблицу float-границ и паритет двух лестниц точности), паритет байтов VM/native, эффект и кап, видимость вызовов в дырке) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
-| `lat test --suite all` | **33/33 dispatcher suites passed** — 68 проверок по 39 уникальным target'ам, каждый target запускается один раз (было 67 запусков) |
+| `lat test --suite all` | **33/33 dispatcher suites passed** — 67 проверок по 38 уникальным Cargo-target'ам (`acceptance.rs`, `distinct_targets`), каждый target запускается один раз |
 | `lat conformance --op-matrix all --fp-mode strict` | **13950/13950**, native_checked=13950 (было 13266: добавлены семейства сравнений и сдвигов, D-71) |
 | `lat conformance --op-matrix all --fp-mode fast` | **14412/14412**, native_checked=14412 |
 | `lat audit-repo` | **passed=true, 10/10 checks** (48/58 кодов видны статическому аудиту: E3004 намеренно не выдаётся — см. D-35) |
@@ -317,7 +318,7 @@ Cargo-target'ам, и каждый target перезапускался стол�
 Остающийся рычаг — сборка инструмента с `opt-level = 1`: одно `lat`-обращение
 ускоряется втрое (40 мс → 14 мс на `scripts/vecbuf.lat`), но это отдельный
 профиль и отдельный target-каталог, поэтому по умолчанию не включено.
-Планировщик закреплён двумя модульными тестами в `acceptance.rs`. 
+Планировщик закреплён двумя модульными тестами в `acceptance.rs`.
 
 Вторая находка этого pass (тоже предсуществующая, `f8c486b`) — D-65 — закрыта
 наполовину. **(1) Строковый литерал теперь кодогенерируется:** литерал — это
@@ -340,16 +341,18 @@ Cargo-target'ам, и каждый target перезапускался стол�
 компилятора, а не вердикт C-компилятора о мангл-имени; план настоящего закрытия —
 в D-65.
 
-Host ABI probes: exported `(P, u64)` result copied into C caller storage gives
-`20 21 22`; shared-library `(Arr[u8,3], u64)` probe gives `abc 7`. Native
-`main -> Result[f64,u32]`: `Ok` → `0`, `Err(7)` → `7`; boolean and non-integer
-errors use the documented fallback/conversion rules. These are host measurements,
-not cross-target or full §16 evidence (D-55/D-59).
+Проверки host ABI: экспортированный результат `(P, u64)` копируется в хранилище
+вызывающего C-кода как `20 21 22`, а проба разделяемой библиотеки
+`(Arr[u8,3], u64)` даёт `abc 7`. Native `main -> Result[f64,u32]` возвращает
+`Ok` → `0` и `Err(7)` → `7`; для boolean и нецелых ошибок работают описанные
+правила приведения. Это измерения на host, а не cross-target и не полное
+свидетельство §16 (D-55/D-59).
 
 ## Доказательства по областям
 
 Числа — в таблице выше; здесь то, что не сводится к одной строке: чем измерено
-и что из этого не следует.
+и что из этого не следует. Датированные числа в разделах ниже — снимки на том
+дереве, где их снимали (D-14); текущие — только в таблице «Снимок».
 
 - Нативный драйвер в этом снимке — clang-совместимый `zig cc` (`clang 22.1.8`).
   `llvm-as` отсутствует, это optional-проверка: текстовый IR проверяется
@@ -357,13 +360,14 @@ not cross-target or full §16 evidence (D-55/D-59).
   stress и весь обязательный корпус §16 (D-02, D-49).
 - CI — `.github/workflows/ci.yml`: `fmt --check` → clippy (`-D warnings`) →
   `cargo test --workspace` → `lat audit-repo` → `scripts/native-check.sh`. На
-  коммите `4a64a3e` (PR #37) job зелёный, то есть форматирование и clippy в этом
-  окружении проверяет CI, а не локальный прогон.
+  коммите `e40aa4a` job зелёный целиком, включая fmt и clippy: с
+  `scripts/rust-toolchain.sh` (npm-архивы дистрибутива) обе ступени есть и в
+  этой среде, поэтому «проверено» здесь означает локальный прогон, а CI
+  подтверждает его на другой машине и другом компиляторе.
 - Старый `corpus/spec/` fixture matrix удалён в рамках no-legacy. Текущий
   [`corpus/CASES.md`](corpus/CASES.md) описывает `corpus/min/` и другие
   регрессионные сьюты; нормативные §14-программы остаются в спецификации и
   извлекаются `normative_examples.rs`; residual FFI bracket forms — D-62.
-
 
 ### Дифференциальный запуск: `lat test --backend vm|native|both`
 
@@ -499,8 +503,9 @@ D-74. Константа теперь несёт **значение**: `pub cons
    contract support (D-60; normative §14.2 имеет positive/negative regression)
    и исполнимость производных impl'ов вне VM (D-34/D-65) остаются
    ограничениями. `format!`/`print!` раскрываются (D-35), но float-дырки,
-   `Display` пользовательских типов и синтез стоимости — нет. D-62 current bracket audit закрыт для текущих examples;
-   parser rejects the old angle-bracket FFI form. `scope`, `for-in`,
+   `Display` пользовательских типов и синтез стоимости — нет. Аудит скобок
+   D-62 закрыт для текущих примеров: парсер отвергает старую угловую форму FFI.
+   `scope`, `for-in`,
    §14.10a/§14.11/§14.12, Appendix I и часть §11.1 остаются открытыми.
    `TRAP_OP` реализован для undischarged checked
    `Add`/`Sub`/`Mul`/`Neg`; `DivZero`, `Cast`, `Index` и `Alloc` остаются вне

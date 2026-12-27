@@ -41,6 +41,21 @@ fn heading_status(line: &str) -> Option<(String, &'static str)> {
     Some((number.to_string(), status))
 }
 
+/// The `n` in `### <status> (n)`: the heading makes a claim about its own table,
+/// and that claim drifts exactly like the rows did (`(29)` over thirty rows went
+/// unnoticed until the files were recounted by hand).
+fn index_declared(text: &str, heading: &str) -> usize {
+    let marker = format!("### {heading} (");
+    let start = text
+        .find(&marker)
+        .unwrap_or_else(|| panic!("DEVIATIONS.md has no `### {heading}` index table"));
+    let rest = &text[start + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("`### {heading} (…)` has no count in its heading"))
+}
+
 /// The rows of the `### <status> (n)` table, in order.
 fn index_rows(text: &str, heading: &str) -> Vec<String> {
     let start = text
@@ -115,6 +130,13 @@ fn the_index_lists_exactly_the_open_entries() {
             !listed.is_empty(),
             "the `{status}` table is empty — update or remove it"
         );
+        let declared = index_declared(DOC, heading);
+        assert_eq!(
+            declared,
+            listed.len(),
+            "`### {heading} ({declared})` counts its rows wrong: it lists {}",
+            listed.len()
+        );
     }
 }
 
@@ -134,5 +156,29 @@ fn closed_entries_are_not_listed_as_open() {
                 "{row} is closed but still listed under `{status}`"
             );
         }
+    }
+}
+
+/// The same three counts are quoted in `README.md` and `STATUS.md` ("46 открытых
+/// записей: 10 «не сделано», 30 «частично», 6 «осознанно»"). Those sentences
+/// drifted to `11/28` while the index said `10/30`, so they are checked too: the
+/// phrase is the claim, and the index is its source.
+#[test]
+fn the_open_counts_quoted_in_the_docs_match_the_index() {
+    let count = |heading: &str| index_rows(DOC, heading).len();
+    let phrase = format!(
+        "{} «не сделано», {} «частично», {} «осознанно»",
+        count("Не сделано"),
+        count("Частично"),
+        count("Осознанно")
+    );
+    for (name, text) in [
+        ("README.md", include_str!("../../../README.md")),
+        ("STATUS.md", include_str!("../../../STATUS.md")),
+    ] {
+        assert!(
+            text.contains(&phrase),
+            "{name} must quote the open entries as the index counts them: `{phrase}`"
+        );
     }
 }

@@ -90,6 +90,11 @@ run() {
     if [ "$status" = FAILED ]; then
         echo "--- $name failed; tail of $log ---" >&2
         tail -25 "$log" >&2
+        # A missing linker flag looks like a code failure in every step at once,
+        # so say which one it is instead of leaving five red rows to explain.
+        if grep -q "self-contained linker" "$log"; then
+            linker_hint=1
+        fi
     else
         rm -f "$log"
     fi
@@ -121,6 +126,15 @@ if [ "$quick" -eq 0 ]; then
     run "cli-inventory" bash scripts/cli-inventory.sh
     run "conformance strict" "$lat" conformance --op-matrix all --fp-mode strict
     run "conformance fast" "$lat" conformance --op-matrix all --fp-mode fast
+fi
+
+if [ "${linker_hint:-0}" = 1 ]; then
+    cat >&2 <<'HINT'
+hint: rustc could not find its self-contained linker (the npm toolchain has
+none), so every `cargo` step fails for a reason that is not in the code. Export
+the flags AGENTS.md documents and re-run:
+  export RUSTFLAGS="-C link-self-contained=no -C link-arg=-fuse-ld=bfd"
+HINT
 fi
 
 echo
