@@ -410,6 +410,28 @@ fn an_element_borrow(cap: &Cap[stdio]) -> bool
     assert!(text.contains("A scalar element has no address"), "{text}");
 }
 
+/// D-82 is a decision, not a queue: a borrow of a sub-object has no consumer
+/// because the language has no dereference, so an "address of a sub-object"
+/// instruction would produce a value nobody can use. This test is the trigger
+/// for reopening the entry — the day `*b` parses, it fails and the entry must be
+/// revisited.
+#[test]
+fn a_subobject_borrow_has_no_way_to_be_used() {
+    let src = r#"pub fn poke(b: &mut u8) -> u8
+  eff() cost(time <= 8, work <= 8, mem <= 8)
+{
+  *b = 5u8;
+  *b
+}
+
+pub fn main() -> i64 { 0 }
+"#;
+    let (code, out) = check("deref", src);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("E1002"), "{out}");
+    assert!(out.contains("found `*`"), "{out}");
+}
+
 /// A `&mut` of a field of a *layout-bearing* aggregate reaches the owner in
 /// both executors: the VM materialises a `#[repr("C")]` aggregate as an image in
 /// its arena, so `h.inner` is an address there just as it is in native code
