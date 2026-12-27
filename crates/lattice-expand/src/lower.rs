@@ -4185,6 +4185,10 @@ pub struct Lowerer<'a> {
     /// bounds the view was created with. `ValueId`s are SSA, so no versioning
     /// is needed: a value that is absent here was not created from a range.
     slice_bounds: BTreeMap<ValueId, (ValueId, ValueId)>,
+    /// The element shift of a view's first byte, keyed by the same SSA value.
+    /// `ByteBuf::as_bytes` shows the bytes *after* the eight-byte length header,
+    /// so indexing the view indexes the block eight bytes in (`u8` elements).
+    slice_shift: BTreeMap<ValueId, u64>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -4258,6 +4262,7 @@ impl<'a> Lowerer<'a> {
             shadow_names: BTreeMap::new(),
             shadow_contract_defs: BTreeMap::new(),
             slice_bounds: BTreeMap::new(),
+            slice_shift: BTreeMap::new(),
         }
     }
 
@@ -13281,6 +13286,62 @@ impl<'a> Lowerer<'a> {
                     },
                 )?
             }
+            // §12.2 `as_bytes(&self) -> &[u8]` and `as_mut_bytes(&mut self) ->
+            // &mut [u8]`: the inline bytes after the header, with the stored
+            // length. The ABI carries a pointer without a length, so the view is
+            // the block pointer plus a recorded shift and a recorded length
+            // (DEVIATIONS D-01.4): `.len()` inside this function answers from
+            // the header read made here, and indexing is shifted past the
+            // header. Text (`as_str`) is refused: a native `&str` is read through
+            // the runtime header, which a buffer does not have.
+            "as_bytes" | "as_mut_bytes" => {
+                if head_name(receiver) != "ByteBuf" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{name}` is defined for `ByteBuf[cap]`: an `&str` needs the runtime \
+                             string header, and a `StringBuf` does not have one — that is the \
+                             view-with-a-length ABI decision still open (DEVIATIONS D-01.4)"
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!("`{name}` takes no arguments"),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let zero = self.const_operand(0, u64_ty());
+                self.slice_bounds.insert(ops[0], (zero, length));
+                self.slice_shift.insert(ops[0], 8);
+                let slice_ty = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: name == "as_mut_bytes",
+                        inner: Box::new(Type::new(
+                            TypeKind::Slice(Box::new(path_type("u8", span))),
+                            span,
+                        )),
+                    },
+                    span,
+                );
+                Typed {
+                    op: Operand::Value(ops[0]),
+                    ty: slice_ty,
+                    label: Label::Public,
+                }
+            }
             // §12.2 `clear(&mut self)`: reset the length, keep the allocation.
             // The bytes are not touched — they are not live past the length, and
             // a buffer of `Copy` bytes has nothing to release.
@@ -16457,6 +16518,26 @@ impl<'a> Lowerer<'a> {
                     label,
                 })
             }
+            // The receiver *is* the string for `String`, `&str` and the path
+            // types: their bytes start at the pointer and the runtime header sits
+            // in front of them. A buffer has no such header — its length is its
+            // own eight-byte prefix — so handing it over as a `&str` read the
+            // allocation as the length (`s.as_str().len()` answered 16 for an
+            // empty `StringBuf[8]`). That is refused rather than answered
+            // (DEVIATIONS D-01.4).
+            "as_str" if matches!(head.as_str(), "StringBuf" | "ByteBuf" | "DynVec") => {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{head}::as_str` needs a string view: a native `&str` is read through \
+                         the runtime header that sits before its bytes, and a buffer's own \
+                         prefix is its dynamic length instead — the view that carries a length \
+                         is not in the ABI yet (DEVIATIONS D-01.4)"
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"))
+            }
             "as_str" => Ok(Typed {
                 op: Operand::Value(base),
                 ty: borrowed_type(path_type("str", span), span),
@@ -16656,7 +16737,21 @@ impl<'a> Lowerer<'a> {
         let idx_result = self.lower_borrowed_receiver(index);
         self.expected = old_expected;
         let idx = idx_result?;
-        let idx_op = self.materialise(&idx);
+        let mut idx_op = self.materialise(&idx);
+        // A view of a buffer starts after the length header, so its index is
+        // shifted by that many elements (DEVIATIONS D-01.4).
+        if let Some(shift) = self.slice_shift.get(&base).copied().filter(|s| *s > 0) {
+            let shift = self.const_operand(shift as i128, path_type("u64", span));
+            idx_op = self.emit(
+                Op::Arith {
+                    kind: ArithKind::Add,
+                    ty: PrimTy::U64,
+                    mode: ArithMode::Wrap,
+                },
+                vec![idx_op, shift],
+                vec![],
+            );
+        }
         self.push_field_index_facts(index);
         // The element type comes from the *array*, seen through `own` and `&`:
         // `arr[i]` on an `own Arr[u64, 2]` used to fall through to `u8`, which

@@ -6,6 +6,9 @@
 //! write that leaves the allocation and the `own` binding alone — a method that
 //! consumed the buffer would make the next statement on it `E3001`.
 //!
+//! A view of the inline bytes (`as_bytes`, `as_mut_bytes`) carries the stored
+//! length, so `.len()` on it answers the header and not the allocation.
+//!
 //! Appending is one guarded store: `try_push` writes the byte at `#len` and the
 //! new length into the header, or returns `Err((value, capacity))` without
 //! touching either. The remaining surface of the family (`as_str`, `as_bytes`,
@@ -146,4 +149,79 @@ fn is_err[T, E](r: Result[T, E]) -> bool { match r { Ok(_) => false, Err(_) => t
     assert_eq!(o.status.code(), Some(0), "{text}");
     assert!(text.contains("vm == native"), "{text}");
     assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// `as_bytes` and `as_mut_bytes` are views of the bytes after the header, and
+/// their length is the stored one: three bytes pushed, `view.len() == 3`.
+#[test]
+fn a_view_of_the_bytes_carries_the_stored_length() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[8] = ByteBuf::new();
+  let mut i: u64 = 0u64;
+  while i < 3u64 {
+    match b.try_push(65u8) {
+      Ok(_) => {}
+      Err(_) => {}
+    }
+    i = i + 1u64;
+  }
+  let v = b.as_bytes();
+  let w = b.as_mut_bytes();
+  println!("{} {} {}", v.len(), w.len(), b.len());
+  b.free();
+  0
+}
+"#;
+    let p = scratch("as_bytes", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "3 3 3\n0\n");
+}
+
+/// The view is the same block and the same read in both executors.
+#[test]
+fn a_view_of_the_bytes_agrees_between_the_executors() {
+    let src = r#"#[test]
+fn as_bytes_agrees(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[4] = ByteBuf::new();
+  let pushed = b.try_push(7u8);
+  let v = b.as_bytes();
+  let tail = b.as_mut_bytes();
+  let one: u64 = v.len();
+  let same: u64 = tail.len();
+  let header: u64 = b.len();
+  b.free();
+  one == 1u64 && same == 1u64 && header == 1u64
+}
+"#;
+    let p = scratch("as_bytes_both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// `as_str` is refused with the reason, not answered with a view that would be
+/// read as a native string through a header a buffer does not have.
+#[test]
+fn as_str_is_refused_with_its_reason() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let s: own StringBuf[8] = StringBuf::new();
+  let v = s.as_str();
+  s.free();
+  0
+}
+"#;
+    let p = scratch("as_str", src);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_ne!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("E2001") && text.contains("D-01.4"), "{text}");
 }
