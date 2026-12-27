@@ -65,16 +65,13 @@ jobs:
       # ~1 s: a formatting failure should not wait for a build.
       - name: format
         run: |
-          # Print each mismatch as an annotation (file:line) so the check-run
-          # API shows where rustfmt differs, not just the exit code. The
-          # annotation channel keeps 10 per level per step, and a line number is
-          # not enough to repair anything: the diff itself goes to the step
-          # summary, which is where a contributor without `rustfmt` (the
-          # container this repository is developed in has none) reads the text
-          # rustfmt would have written.
+          # The diff itself goes out as annotations: the check-run API is
+          # readable where the log is not, and a `file:line` without the text is
+          # not a repair. Each hunk starts with its own `Diff in …` line, so the
+          # annotations name the hunks and carry them. Why the text has to
+          # travel this way, and why in pieces: scripts/fmt-report.sh.
           if ! cargo fmt --all -- --check > "$RUNNER_TEMP/fmt.txt" 2>&1; then
-            grep -E '^Diff in ' "$RUNNER_TEMP/fmt.txt" | head -20 \
-              | while IFS= read -r l; do echo "::error::${l//%/%25}"; done
+            bash scripts/fmt-report.sh "$RUNNER_TEMP/fmt.txt"
             {
               echo '### `cargo fmt --all -- --check`'
               echo
