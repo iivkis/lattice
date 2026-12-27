@@ -858,11 +858,59 @@ fn erase_checked_with_core(
     Ok((lir, report))
 }
 
-/// Inspection layers use the original lowered Core.  In particular, an
-/// uninstantiated const-generic template is not silently converted into an
-/// empty LIR program just because a viewer asked for `--lir`.
-fn erase_checked(a: &pipeline::Analyzed) -> Result<(LirProgram, EraseReport), Diagnostic> {
-    erase_checked_with_core(a, &a.core)
+/// The LIR that `view --lir` shows, and the Core it could not show.
+///
+/// A viewer must show what an executor would receive — the monomorphised
+/// instances — because that is the only LIR the backends ever see (D-81). The
+/// templates behind them are *not* erased: one is not executable LIR at all, and
+/// erasing it invents a signature (`fn id() -> ()` for `fn id[T](x: T) -> T`) or
+/// fails with a value-count error that says nothing about the program. The
+/// templates are returned instead, so the caller can print their declared
+/// signature.
+///
+/// What is *not* papered over is a layout: a template whose const generic or
+/// enum payload never closed still fails here with `E5006`, exactly as the
+/// executors fail, because the alternative is a fabricated concrete layout
+/// (D-30). That check runs on both cores, so an unresolved template cannot hide
+/// behind the fact that no instance needed it.
+fn erase_for_view(a: &pipeline::Analyzed) -> Result<(LirProgram, Vec<String>), Diagnostic> {
+    let (core, validation) = a.execution_cores();
+    for template_core in [&validation, &a.core] {
+        let (_, report) = erase_program(template_core, &erase_options_for_core(a, template_core));
+        if let Some(error) = report.layout_errors.first() {
+            return Err(erasure_layout_error(error));
+        }
+    }
+    let (lir, _report) = erase_checked_with_core(a, &core)?;
+    // "This template has an instance" is a prefix test — an instance is named
+    // `template@<suffix>` — plus the plain name, because a function with no
+    // generics at all keeps it and is not a template in the first place.
+    let uninstantiated = a
+        .core
+        .functions
+        .iter()
+        .filter(|f| {
+            !lir.functions
+                .iter()
+                .any(|i| i.name == f.name || i.name.starts_with(&format!("{}@", f.name)))
+        })
+        .map(|f| {
+            let ps = f
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, type_text(&p.ty)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rs = f.rets.iter().map(type_text).collect::<Vec<_>>().join(", ");
+            format!(
+                "fn {}({}) -> {}  [template: declared signature, no instance to erase]",
+                f.name,
+                ps,
+                if rs.is_empty() { "()".to_string() } else { rs }
+            )
+        })
+        .collect();
+    Ok((lir, uninstantiated))
 }
 
 /// Build/run/test/replay execute concrete instances only. Unresolved generic
@@ -1624,7 +1672,7 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
         // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
         // layer in between except `LAT_DUMP_ERASE` on stderr.
-        let (lir, _report) = match erase_checked(&a) {
+        let (lir, templates) = match erase_for_view(&a) {
             Ok(value) => value,
             Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
         };
@@ -1643,6 +1691,12 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
                 if rs.is_empty() { "()".to_string() } else { rs },
                 f.regions.len()
             );
+        }
+        // A template that nothing reached: there is no erased body to show, so
+        // its declared signature is the honest answer (D-81). A template *with*
+        // instances is already visible above, one line per instance.
+        for line in &templates {
+            println!("{line}");
         }
         return Ok(OK);
     }
