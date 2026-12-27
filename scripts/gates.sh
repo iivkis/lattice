@@ -95,21 +95,14 @@ run() {
     fi
 }
 
-# `cargo fmt` and `cargo clippy` come with rustup, which the PyPI toolchain in
-# this container does not have. Formatting is still checked for real: the wasm
-# rustfmt behind `scripts/fmt-check.sh` reproduces the tree byte for byte, so the
-# fmt row is a check here, not a promise. Clippy has no such fallback and says so
-# (exit 3 → `skipped`); CI is where it runs.
-clippy_gate() {
-    cargo clippy --version >/dev/null 2>&1 || return 3
-    cargo clippy --workspace --offline --all-targets -- -D warnings
-}
-
 # The CLI binary is shared by every step below, so build it once.
 run "build (workspace)" cargo build --offline --workspace
 
+# `cargo fmt` and `cargo clippy` are not in the PyPI wheel; these two scripts
+# assemble the same components from npm (`scripts/rust-toolchain.sh`) and run
+# them exactly as Cargo would, or say so with exit 3 when that is impossible.
 run "fmt" bash scripts/fmt-check.sh
-run "clippy -D warnings" clippy_gate
+run "clippy -D warnings" bash scripts/clippy-check.sh
 run "vm unit tests" cargo test --offline -p lattice-vm --lib
 
 if [ "$quick" -eq 0 ]; then
