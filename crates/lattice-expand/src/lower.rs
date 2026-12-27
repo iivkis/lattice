@@ -7691,6 +7691,22 @@ impl<'a> Lowerer<'a> {
                 return;
             }
         }
+        // A view of a buffer's bytes is as long as the buffer is: without this
+        // the view's length is a free atom and every index into it is
+        // unprovable (DEVIATIONS D-01.4).
+        if let ExprKind::MethodCall {
+            recv,
+            name: method,
+            call_args,
+            ..
+        } = &value.kind
+        {
+            if matches!(method.name.as_str(), "as_bytes" | "as_mut_bytes") && call_args.is_empty() {
+                let len = LinExpr::var(format!("#len({})", expr_text(recv)));
+                self.state_view_length(format!("#len({name})"), len);
+                return;
+            }
+        }
         // A binding of a view names its length, so `let v = x[a..b]; v[i]` is
         // proved the same way an indexing into the array is (D-82).
         if let Some(len) = slice_view_length(value) {
@@ -13047,6 +13063,13 @@ impl<'a> Lowerer<'a> {
         let ok_region = self.new_region("res.ok");
         let err_region = self.new_region("res.err");
         let join = self.new_region("res.join");
+        // Ghost state is per-edge, as in `lower_if`: what the `Ok` region learns
+        // (a length that grew, say) must not be assumed in `Err`, and neither may
+        // leak past the join.
+        let saved_hyps = self.hyps.clone();
+        let saved_ranges = self.ranges.clone();
+        let saved_contract_defs = self.contract_defs.clone();
+        let saved_quantified_requires = self.quantified_requires.clone();
         let current = self.regions[self.cur].id;
         self.set_term(
             current,
@@ -13060,7 +13083,11 @@ impl<'a> Lowerer<'a> {
         );
 
         self.cur = self.index_of(ok_region);
+        self.capture_region_context(ok_region);
         let payload = ok(self)?;
+        // The payload is where the region's facts are added (an append states the
+        // new length), so the context is captured once they are in.
+        self.capture_region_context(ok_region);
         let value = self.construct_variant_typed(
             "Result",
             "Ok",
@@ -13078,8 +13105,14 @@ impl<'a> Lowerer<'a> {
             },
         );
 
+        self.hyps.assign(saved_hyps.clone());
+        self.ranges = saved_ranges.clone();
+        self.contract_defs = saved_contract_defs.clone();
+        self.quantified_requires = saved_quantified_requires.clone();
         self.cur = self.index_of(err_region);
+        self.capture_region_context(err_region);
         let payload = err(self)?;
+        self.capture_region_context(err_region);
         let value = self.construct_variant_typed(
             "Result",
             "Err",
@@ -13097,8 +13130,13 @@ impl<'a> Lowerer<'a> {
             },
         );
 
+        self.hyps.assign(saved_hyps);
+        self.ranges = saved_ranges;
+        self.contract_defs = saved_contract_defs;
+        self.quantified_requires = saved_quantified_requires;
         let join_index = self.index_of(join);
         self.cur = join_index;
+        self.capture_region_context(join);
         let result = self.fresh_value();
         self.regions[join_index]
             .params
@@ -13129,6 +13167,7 @@ impl<'a> Lowerer<'a> {
         &mut self,
         name: &str,
         receiver: &Type,
+        recv: &Expr,
         ops: &[u32],
         span: Span,
     ) -> Result<Option<Typed>, Diagnostic> {
@@ -13243,6 +13282,26 @@ impl<'a> Lowerer<'a> {
                     vec![length, one],
                     vec![],
                 );
+                // The header read *is* the length of the buffer, and a
+                // successful append makes it `#len + 1`: those two facts are what
+                // makes a view of the bytes usable inside the `Ok` region, where
+                // `i < #len(view)` becomes provable (DEVIATIONS D-01.4).
+                let len_atom = format!("#len({})", expr_text(recv));
+                self.add_ghost_eq(
+                    LinExpr::var(len_atom.clone()),
+                    LinExpr::var(format!("#v{length}")),
+                );
+                self.ranges.insert(
+                    format!("#v{length}"),
+                    VarRange {
+                        lo: Some(0),
+                        hi: None,
+                        integer: true,
+                    },
+                );
+                let ok_atom = len_atom.clone();
+                let ok_atom_inner = ok_atom.clone();
+                let err_atom = len_atom;
                 let unit_ty = Type::unit(span);
                 let err_ty = Type::new(
                     TypeKind::Tuple(vec![path_type("u8", span), path_type("u64", span)]),
@@ -13262,6 +13321,14 @@ impl<'a> Lowerer<'a> {
                     &result_ty,
                     span,
                     &mut move |this| {
+                        this.add_ghost_eq(
+                            LinExpr::var(ok_atom_inner.clone()),
+                            LinExpr::var(format!("#v{next}")),
+                        );
+                        this.add_ghost_eq(
+                            LinExpr::var(format!("#v{next}")),
+                            LinExpr::var(format!("#v{length}")).add(&LinExpr::constant(1)),
+                        );
                         this.emit_void(
                             Op::Write { ty: "u8".into() },
                             vec![base, offset, value],
@@ -13276,6 +13343,10 @@ impl<'a> Lowerer<'a> {
                         Ok(Vec::new())
                     },
                     &mut move |this| {
+                        this.add_ghost_eq(
+                            LinExpr::var(err_atom.clone()),
+                            LinExpr::var(format!("#v{length}")),
+                        );
                         let tuple = this.emit_typed(
                             Op::Tuple(2),
                             vec![value, cap_value],
@@ -16391,7 +16462,7 @@ impl<'a> Lowerer<'a> {
         if let Some(vector) = self.lower_vec_method(name, &r.ty, &ops, span)? {
             return Ok(vector);
         }
-        if let Some(buffer) = self.lower_buffer_method(name, &r.ty, &ops, span)? {
+        if let Some(buffer) = self.lower_buffer_method(name, &r.ty, recv, &ops, span)? {
             return Ok(buffer);
         }
         match name {

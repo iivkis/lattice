@@ -7,7 +7,10 @@
 //! consumed the buffer would make the next statement on it `E3001`.
 //!
 //! A view of the inline bytes (`as_bytes`, `as_mut_bytes`) carries the stored
-//! length, so `.len()` on it answers the header and not the allocation.
+//! length, so `.len()` on it answers the header and not the allocation, and an
+//! index into the view is proved against that same length — which is why the
+//! fixtures below check `b.len()` first: the length is dynamic, so a proof has to
+//! come from a condition the program states.
 //!
 //! Appending is one guarded store: `try_push` writes the byte at `#len` and the
 //! new length into the header, or returns `Err((value, capacity))` without
@@ -224,4 +227,61 @@ fn as_str_is_refused_with_its_reason() {
     let text = format!("{}{}", stdout(&o), stderr(&o));
     assert_ne!(o.status.code(), Some(0), "{text}");
     assert!(text.contains("E2001") && text.contains("D-01.4"), "{text}");
+}
+
+/// Reading through a view: the index is proved against the length the buffer
+/// states, and the byte read is the one that was pushed.
+#[test]
+fn an_index_into_a_view_reads_the_pushed_byte() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[4] = ByteBuf::new();
+  let r = b.try_push(65u8);
+  if b.len() >= 1u64 {
+    let v = b.as_bytes();
+    println!("{}", v[0u64]);
+  } else {
+    println!("full");
+  }
+  b.free();
+  0
+}
+"#;
+    let p = scratch("view_index", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "65\n0\n");
+}
+
+/// Writing through a view lands in the buffer, and the same program is the same
+/// two instructions in both executors.
+#[test]
+fn a_store_through_a_view_is_visible_in_the_buffer() {
+    let src = r#"#[test]
+fn view_store(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[4] = ByteBuf::new();
+  let r = b.try_push(65u8);
+  let ok = if b.len() >= 1u64 {
+    let w = b.as_mut_bytes();
+    w[0u64] = 66u8;
+    let v = b.as_bytes();
+    let byte = v[0u64];
+    println!("{}", byte);
+    byte == 66u8
+  } else {
+    false
+  };
+  b.free();
+  ok
+}
+"#;
+    let p = scratch("view_store", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
 }
