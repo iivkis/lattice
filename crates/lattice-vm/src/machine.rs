@@ -700,6 +700,38 @@ impl<'p> Machine<'p> {
                     _ => return Err(Trap::Unsupported("field of a non-aggregate".into())),
                 }
             }
+            LirInstr::FieldStore {
+                base,
+                index,
+                ty,
+                offset,
+                value,
+            } => {
+                // §3.4 `p.f = e`. A value aggregate is rebuilt — the same
+                // value-shaped model `Construct`/`Field` already use — while a
+                // pointer (an array block, or a struct materialised in the
+                // arena) is written through at the field's L4 offset. The
+                // result is the updated aggregate, which is how the lowering
+                // rebinds the place's root.
+                let b = self.value(env, *base)?;
+                let v = self.value(env, *value)?;
+                match b {
+                    Value::Agg(mut values) => {
+                        let slot = values.get_mut(*index as usize).ok_or_else(|| {
+                            Trap::Unsupported("field store index out of range".into())
+                        })?;
+                        *slot = v;
+                        Some(Value::Agg(values))
+                    }
+                    Value::Ptr(p) => {
+                        let size = ty.size().unwrap_or(1) as usize;
+                        let bytes = write_scalar(&v, ty, size)?;
+                        self.arena.write(p, *offset as usize, &bytes)?;
+                        Some(Value::Ptr(p))
+                    }
+                    _ => return Err(Trap::Unsupported("field store on a non-aggregate".into())),
+                }
+            }
             LirInstr::Update {
                 ptr,
                 index,

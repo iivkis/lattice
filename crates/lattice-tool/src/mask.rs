@@ -130,8 +130,8 @@ impl OpcodeFamily {
             | "cell_try_acquire" | "cell_release" | "cell_into_inner" | "box_new"
             | "box_into_inner" | "chan_send" | "chan_recv" | "mutex_lock" | "mutex_unlock"
             | "concurrency" => OpcodeFamily::Concurrency,
-            "construct" | "field" | "project" | "inject" | "tuple" | "pack" | "unpack"
-            | "algebraic" => OpcodeFamily::Algebraic,
+            "construct" | "field" | "field_set" | "project" | "inject" | "tuple" | "pack"
+            | "unpack" | "algebraic" => OpcodeFamily::Algebraic,
             "call" | "if" | "match" | "loop" | "ret" | "unreachable" | "grad" => {
                 OpcodeFamily::Control
             }
