@@ -96,6 +96,10 @@ fi
 
 run "audit-repo" "$lat" audit-repo
 run "native-check (vm == llvm)" bash scripts/native-check.sh
+# The differential check proper (D-70): both executors on the same tests. It is
+# cheap next to the workspace tests, and it is the step that would have caught D-69
+# and does catch D-67 today.
+run "cross (vm == native)" bash scripts/cross-check.sh
 
 if [ "$quick" -eq 0 ]; then
     run "semantic suites" "$lat" test --suite all

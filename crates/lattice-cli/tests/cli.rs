@@ -215,7 +215,7 @@ fn test_json_emits_one_suite_result_on_success() {
             .iter()
             .map(|(key, _)| key.as_str())
             .collect::<Vec<_>>(),
-        ["suite", "passed", "failed", "failures"]
+        ["suite", "backend", "passed", "failed", "failures"]
     );
     assert_eq!(object_field(&result, "suite"), &Json::Str("all".into()));
     assert_eq!(object_field(&result, "passed"), &Json::Int(1));

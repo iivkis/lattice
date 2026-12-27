@@ -25,7 +25,7 @@ pub mod emit;
 pub mod toolchain;
 pub mod verify;
 
-pub use driver::{build, Artifacts, BuildTarget};
+pub use driver::{build, hosted_runtime_for, Artifacts, BuildTarget, HostedRuntime};
 pub use emit::{emit_module, EmitOptions};
 pub use toolchain::{ToolKind, Toolchain};
 pub use verify::{verify_ir, IrError};

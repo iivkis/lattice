@@ -33,6 +33,7 @@ use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
 use pipeline::{analyze_file, tool_diagnostic, Options};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Command;
 
 /// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
 /// command line itself was wrong.
@@ -893,9 +894,18 @@ fn test_failure_json(d: &Diagnostic, path: &str, src: &str) -> Json {
     ])
 }
 
-fn test_suite_json(suite: &str, passed: usize, failed: usize, failures: Vec<Json>) -> Json {
+/// The §15.2 suite object. `backend` says which executors produced the verdicts —
+/// a machine consumer must not have to infer that from the absence of a divergence.
+fn test_suite_json(
+    suite: &str,
+    backend: &str,
+    passed: usize,
+    failed: usize,
+    failures: Vec<Json>,
+) -> Json {
     json_object(vec![
         ("suite", Json::Str(suite.to_string())),
+        ("backend", Json::Str(backend.to_string())),
         ("passed", Json::Int(passed as i64)),
         ("failed", Json::Int(failed as i64)),
         ("failures", json_array(failures)),
@@ -906,6 +916,14 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
     let suite = args.value("suite").unwrap_or("all");
     let suite_index = suite_selection(args.value("suite"))?;
     if args.positional.is_empty() {
+        // `--backend` chooses the executors for *one program's* tests. The acceptance
+        // suites already run their own binaries, so accepting the flag here would be a
+        // silent no-op — and a flag a command does not read is a usage error.
+        if args.value("backend").is_some() {
+            return Err(usage_error(
+                "`--backend` needs a source file: it chooses the executors for that program's `#[test]` functions",
+            ));
+        }
         let numbers = match suite_index {
             Some(number) => vec![number],
             None => (1..=33).collect(),
@@ -942,7 +960,7 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
     if json {
         println!(
             "{}",
-            test_suite_json(suite, passed, failed, failures).compact()
+            test_suite_json(suite, "acceptance", passed, failed, failures).compact()
         );
     } else if numbers.len() == 33 {
         println!("\n{passed}/33 semantic suites passed, {failed} failed");
@@ -952,8 +970,320 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
     Ok(if failed == 0 { OK } else { REJECTED })
 }
 
+/// Which executors a `lat test` source run uses.
+///
+/// `Both` is the default: two executors are the strongest oracle the project has
+/// (docs/DIRECTION.md §3.1, D-70), and a test nobody compared is a test that was
+/// not verified. The single-executor modes are not a weakening of that rule — they
+/// are an explicit request ("I want the fast one" / "I want the real one"), and an
+/// explicit request is the only way to get one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestBackend {
+    Vm,
+    Native,
+    Both,
+}
+
+impl TestBackend {
+    fn parse(value: Option<&str>) -> Result<TestBackend, String> {
+        match value {
+            None | Some("both") => Ok(TestBackend::Both),
+            Some("vm") => Ok(TestBackend::Vm),
+            Some("native") => Ok(TestBackend::Native),
+            Some(other) => Err(usage_error(&format!(
+                "`--backend {other}`: expected `vm`, `native` or `both`"
+            ))),
+        }
+    }
+
+    fn runs_vm(self) -> bool {
+        matches!(self, TestBackend::Vm | TestBackend::Both)
+    }
+
+    fn runs_native(self) -> bool {
+        matches!(self, TestBackend::Native | TestBackend::Both)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TestBackend::Vm => "vm",
+            TestBackend::Native => "native",
+            TestBackend::Both => "both",
+        }
+    }
+}
+
+/// What the VM said about one test, in the shape the report needs.
+#[derive(Clone)]
+enum VmAnswer {
+    /// Passed, with the phrase that describes what the test returned.
+    Pass(String),
+    /// Ran to a non-`true` answer, same phrase convention.
+    Fail(String),
+    /// The VM refused to run it at all (a trap); the diagnostic is its own.
+    Rejected(Diagnostic),
+}
+
+/// One test's outcome, ready to be reported.
+enum Verdict {
+    Pass {
+        note: String,
+    },
+    Fail {
+        diagnostic: Diagnostic,
+        line: String,
+    },
+}
+
+fn vm_phrase(answer: &VmAnswer) -> String {
+    match answer {
+        VmAnswer::Pass(phrase) | VmAnswer::Fail(phrase) => phrase.clone(),
+        VmAnswer::Rejected(d) => format!("trap {} {}", d.code.code(), d.message),
+    }
+}
+
+fn test_result_diagnostic(name: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Type,
+        lattice_ast::Span::dummy(),
+        format!("test `{name}` returned a non-`true` value"),
+    )
+    .with_subcode("TEST_RESULT")
+}
+
+/// The VM alone: the classic fast path.
+fn vm_verdict(name: &str, vm: &Option<VmAnswer>) -> Verdict {
+    match vm {
+        Some(VmAnswer::Pass(_)) => Verdict::Pass {
+            note: " (vm)".to_string(),
+        },
+        Some(VmAnswer::Fail(_)) => Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (returned a non-`true` value)"),
+        },
+        Some(VmAnswer::Rejected(d)) => Verdict::Fail {
+            diagnostic: d.clone(),
+            line: format!("FAILED  {name} ({} {})", d.code.code(), d.message),
+        },
+        // Unreachable: the caller only asks the VM when the backend includes it.
+        None => Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (the VM was not asked to run this test)"),
+        },
+    }
+}
+
+/// Native alone: here a test that cannot be built or linked was **not verified**,
+/// so it fails with the reason instead of falling back to another executor.
+fn native_verdict(name: &str, native: &Option<NativeRun>) -> Verdict {
+    match native {
+        Some(NativeRun::Observed {
+            passed: true,
+            detail,
+        }) => Verdict::Pass {
+            note: format!(" (native, {detail})"),
+        },
+        Some(NativeRun::Observed {
+            passed: false,
+            detail,
+        }) => Verdict::Fail {
+            diagnostic: Diagnostic::new(
+                ErrorCode::Type,
+                lattice_ast::Span::dummy(),
+                format!("test `{name}` did not pass natively ({detail})"),
+            )
+            .with_subcode("TEST_RESULT"),
+            line: format!("FAILED  {name} (did not pass natively: {detail})"),
+        },
+        Some(NativeRun::Unavailable(reason)) => Verdict::Fail {
+            diagnostic: Diagnostic::new(
+                ErrorCode::Backend,
+                lattice_ast::Span::dummy(),
+                format!("test `{name}` cannot be run natively: {reason}"),
+            )
+            .with_subcode("NATIVE"),
+            line: format!("FAILED  {name} (cannot run natively: {reason})"),
+        },
+        None => Verdict::Fail {
+            diagnostic: Diagnostic::new(
+                ErrorCode::Backend,
+                lattice_ast::Span::dummy(),
+                format!("test `{name}` was not run natively"),
+            )
+            .with_subcode("NATIVE"),
+            line: format!("FAILED  {name} (native execution is not available)"),
+        },
+    }
+}
+
+/// Both executors: agreement is the verdict, disagreement is the diagnostic.
+fn both_verdict(name: &str, vm: &Option<VmAnswer>, native: &Option<NativeRun>) -> Verdict {
+    let vm_passed = match vm {
+        Some(VmAnswer::Pass(_)) => Some(true),
+        Some(_) => Some(false),
+        None => None,
+    };
+    match native {
+        Some(NativeRun::Observed { passed, detail }) => {
+            if vm_passed == Some(*passed) {
+                if *passed {
+                    Verdict::Pass {
+                        note: " (vm == native)".to_string(),
+                    }
+                } else {
+                    // Both said no: that is an ordinary failing test, reported with
+                    // the VM's own reason.
+                    vm_verdict(name, vm)
+                }
+            } else {
+                let vm_text = vm.as_ref().map(vm_phrase).unwrap_or_default();
+                Verdict::Fail {
+                    diagnostic: Diagnostic::new(
+                        ErrorCode::Backend,
+                        lattice_ast::Span::dummy(),
+                        format!("test `{name}` diverges: VM saw {vm_text}, native saw {detail}"),
+                    )
+                    .with_subcode("DIVERGENCE"),
+                    line: format!("DIVERGED {name} (VM saw {vm_text}, native saw {detail})"),
+                }
+            }
+        }
+        // No native observation: the VM verdict stands, and the missing comparison is
+        // named rather than hidden.
+        Some(NativeRun::Unavailable(reason)) => {
+            if vm_passed == Some(true) {
+                Verdict::Pass {
+                    note: format!(" (not cross-checked: {reason})"),
+                }
+            } else {
+                vm_verdict(name, vm)
+            }
+        }
+        None => vm_verdict(name, vm),
+    }
+}
+
+/// Native side of `lat test --backend native|both` (D-70).
+///
+/// The program is built **once** as a static archive, and each test gets a C driver
+/// that calls its exported symbol. What is compared is the executor's own verdict —
+/// "the driver exited 0" against "the VM said the test passed" — so a trap in either
+/// executor is an observation, not a crash to interpret. A test whose symbol cannot
+/// be reached natively is reported as *not cross-checked*: silence about it would
+/// mean claiming a comparison that never happened.
+struct NativeSide {
+    dir: PathBuf,
+    clang: PathBuf,
+    archive: PathBuf,
+    /// Held for as long as the driver may need it: the source deletes itself when
+    /// dropped, and a static archive never carries the runtime.
+    runtime: Option<lattice_llvm::HostedRuntime>,
+}
+
+/// What the second executor saw for one test.
+enum NativeRun {
+    /// No native observation: the reason is shown instead of a verdict, and the VM
+    /// verdict stands alone.
+    Unavailable(String),
+    Observed {
+        passed: bool,
+        /// What the process returned — `exit 0`, `exit 1`, or that a signal ended it.
+        detail: String,
+    },
+}
+
+impl NativeSide {
+    /// Build the archive. `None` means "there is no second executor", and the note
+    /// says why — a machine without a C compiler is not a failing test, it is a
+    /// comparison that did not happen.
+    fn prepare(a: &pipeline::Analyzed, lir: &LirProgram) -> (Option<Self>, Option<String>) {
+        let toolchain = Toolchain::detect();
+        let Some(clang) = toolchain.clang.clone() else {
+            return (None, Some("skipped: no C compiler on PATH".to_string()));
+        };
+        let dir = std::env::temp_dir().join(format!("lat-cross-{}", std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return (
+                None,
+                Some(format!("skipped: cannot create `{}`: {e}", dir.display())),
+            );
+        }
+        let archive = dir.join("libcross.a");
+        let emit = EmitOptions {
+            triple: toolchain.triple.clone(),
+            strict_fp: true,
+            emit_main: false,
+            native_results: native_result_metadata(a),
+        };
+        let out = archive.to_string_lossy().to_string();
+        match build(lir, &emit, BuildTarget::StaticLib, &toolchain, &out) {
+            Ok(artifacts) => match lattice_llvm::hosted_runtime_for(&artifacts.ir) {
+                Ok(runtime) => (
+                    Some(NativeSide {
+                        dir,
+                        clang,
+                        archive,
+                        runtime,
+                    }),
+                    None,
+                ),
+                Err(d) => (
+                    None,
+                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
+                ),
+            },
+            Err(d) => (
+                None,
+                Some(format!("skipped: {} {}", d.code.code(), d.message)),
+            ),
+        }
+    }
+
+    fn run(&self, name: &str, returns_bool: bool) -> NativeRun {
+        let symbol = format!("lat_{name}");
+        let driver = self.dir.join(format!("drive_{name}.c"));
+        let exe = self.dir.join(format!("drive_{name}"));
+        let body = if returns_bool {
+            format!("extern unsigned char {symbol}(void);\nint main(void) {{ return {symbol}() ? 0 : 1; }}\n")
+        } else {
+            format!("extern void {symbol}(void);\nint main(void) {{ {symbol}(); return 0; }}\n")
+        };
+        if let Err(e) = std::fs::write(&driver, body) {
+            return NativeRun::Unavailable(format!("cannot write a driver: {e}"));
+        }
+        let mut link = Command::new(&self.clang);
+        link.arg("-O1").arg(&driver).arg(&self.archive);
+        if let Some(runtime) = &self.runtime {
+            link.arg(runtime.path());
+        }
+        let link = link.arg("-o").arg(&exe).output();
+        match link {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let detail = String::from_utf8_lossy(&out.stderr);
+                let first = detail.lines().next().unwrap_or("").to_string();
+                return NativeRun::Unavailable(format!("no native entry `{symbol}`: {first}"));
+            }
+            Err(e) => return NativeRun::Unavailable(format!("clang failed: {e}")),
+        }
+        match Command::new(&exe).output() {
+            Ok(out) => NativeRun::Observed {
+                passed: out.status.code() == Some(0),
+                detail: match out.status.code() {
+                    Some(code) => format!("exit {code}"),
+                    None => "terminated by a signal".to_string(),
+                },
+            },
+            Err(e) => NativeRun::Unavailable(format!("cannot start `{}`: {e}", exe.display())),
+        }
+    }
+}
+
 fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Result<i32, String> {
     let json = args.flag("json");
+    // Parsed before anything runs: a misspelled executor list is a usage error, not a
+    // run that quietly used the default.
+    let backend = TestBackend::parse(args.value("backend"))?;
     let a = load(args)?;
     if a.failed() {
         if json {
@@ -964,7 +1294,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
                 .collect();
             println!(
                 "{}",
-                test_suite_json(suite, 0, a.diagnostics.len(), failures).compact()
+                test_suite_json(suite, backend.label(), 0, a.diagnostics.len(), failures).compact()
             );
             return Ok(REJECTED);
         }
@@ -976,7 +1306,14 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             if json {
                 println!(
                     "{}",
-                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, "", "")],).compact()
+                    test_suite_json(
+                        suite,
+                        backend.label(),
+                        0,
+                        1,
+                        vec![test_failure_json(&d, "", "")],
+                    )
+                    .compact()
                 );
                 return Ok(REJECTED);
             }
@@ -989,7 +1326,14 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             if json {
                 println!(
                     "{}",
-                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, "", "")],).compact()
+                    test_suite_json(
+                        suite,
+                        backend.label(),
+                        0,
+                        1,
+                        vec![test_failure_json(&d, "", "")],
+                    )
+                    .compact()
                 );
                 return Ok(REJECTED);
             }
@@ -999,7 +1343,10 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     let cases = pipeline::test_cases(&a);
     if cases.is_empty() {
         if json {
-            println!("{}", test_suite_json(suite, 0, 0, Vec::new()).compact());
+            println!(
+                "{}",
+                test_suite_json(suite, backend.label(), 0, 0, Vec::new()).compact()
+            );
         } else {
             println!("no #[test] functions in {}", a.path);
         }
@@ -1020,62 +1367,131 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             if json {
                 println!(
                     "{}",
-                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, &a.path, &a.src)],)
-                        .compact()
+                    test_suite_json(
+                        suite,
+                        backend.label(),
+                        0,
+                        1,
+                        vec![test_failure_json(&d, &a.path, &a.src)],
+                    )
+                    .compact()
                 );
                 return Ok(REJECTED);
             }
             return Ok(report_one(&a.path, &a.src, &d, false));
         }
     };
+    // Two executors by default (§3.1, D-70): the program is built once into an
+    // archive, and every selected test runs natively as well as in the VM.
+    let (native_side, native_note) = if backend.runs_native() {
+        NativeSide::prepare(&a, &lir)
+    } else {
+        (None, None)
+    };
+    if let Some(note) = &native_note {
+        if !json {
+            println!("native: {note}");
+        }
+    }
+    // `--backend native` asked for the native executor specifically, so its absence
+    // cannot fall back to the VM: the request would be answered with something else.
+    if backend == TestBackend::Native && native_side.is_none() {
+        let reason = native_note.unwrap_or_else(|| "unknown reason".to_string());
+        let d = Diagnostic::new(
+            ErrorCode::Backend,
+            lattice_ast::Span::dummy(),
+            format!("native execution is not available: {reason}"),
+        )
+        .with_subcode("NATIVE");
+        if json {
+            println!(
+                "{}",
+                test_suite_json(
+                    suite,
+                    backend.label(),
+                    0,
+                    1,
+                    vec![test_failure_json(&d, &a.path, &a.src)]
+                )
+                .compact()
+            );
+        } else {
+            println!("FAILED  ({} {})", d.code.code(), d.message);
+        }
+        return Ok(REJECTED);
+    }
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut failures = Vec::new();
-    for (_, name) in &selected {
-        let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
-        match machine.run(name, Vec::new()) {
-            Ok(outcome) => {
-                let verdict = match outcome.rets.first() {
-                    None | Some(lattice_vm::value::Value::Unit) => true,
-                    Some(lattice_vm::value::Value::Bool(b)) => *b,
-                    Some(_) => false,
-                };
-                if verdict {
-                    passed += 1;
-                    if !json {
-                        println!("ok      {name}");
+    // The report says which executors *actually* produced verdicts, not which were
+    // asked for: `--backend both` on a host without a C compiler verified everything
+    // in the VM, and saying otherwise would be the same lie as a silent skip.
+    let mut native_observed = false;
+    for (index, name) in &selected {
+        let returns_bool = cases[*index].returns_bool;
+        let vm = if backend.runs_vm() {
+            let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
+            Some(match machine.run(name, Vec::new()) {
+                Ok(outcome) => match outcome.rets.first() {
+                    None | Some(lattice_vm::value::Value::Unit) => {
+                        VmAnswer::Pass("unit".to_string())
                     }
-                } else {
-                    failed += 1;
-                    let d = Diagnostic::new(
-                        ErrorCode::Type,
-                        lattice_ast::Span::dummy(),
-                        format!("test `{name}` returned a non-`true` value"),
-                    )
-                    .with_subcode("TEST_RESULT");
-                    failures.push(test_failure_json(&d, &a.path, &a.src));
-                    if !json {
-                        println!("FAILED  {name} (returned a non-`true` value)");
+                    Some(lattice_vm::value::Value::Bool(true)) => {
+                        VmAnswer::Pass("bool true".to_string())
                     }
+                    Some(lattice_vm::value::Value::Bool(false)) => {
+                        VmAnswer::Fail("bool false".to_string())
+                    }
+                    Some(other) => VmAnswer::Fail(format!("{other:?}")),
+                },
+                Err(d) => VmAnswer::Rejected(d),
+            })
+        } else {
+            None
+        };
+        let native = if backend.runs_native() {
+            native_side
+                .as_ref()
+                .map(|side| side.run(name, returns_bool))
+        } else {
+            None
+        };
+        if matches!(native, Some(NativeRun::Observed { .. })) {
+            native_observed = true;
+        }
+        let verdict = match backend {
+            TestBackend::Vm => vm_verdict(name, &vm),
+            TestBackend::Native => native_verdict(name, &native),
+            TestBackend::Both => both_verdict(name, &vm, &native),
+        };
+        match verdict {
+            Verdict::Pass { note } => {
+                passed += 1;
+                if !json {
+                    println!("ok      {name}{note}");
                 }
             }
-            Err(d) => {
+            Verdict::Fail { diagnostic, line } => {
                 failed += 1;
-                failures.push(test_failure_json(&d, &a.path, &a.src));
+                failures.push(test_failure_json(&diagnostic, &a.path, &a.src));
                 if !json {
-                    println!("FAILED  {name} ({} {})", d.code.code(), d.message);
+                    println!("{line}");
                 }
             }
         }
     }
+    let effective = match backend {
+        TestBackend::Both if !native_observed => "vm",
+        other => other.label(),
+    };
     if json {
         println!(
             "{}",
-            test_suite_json(suite, passed, failed, failures).compact()
+            test_suite_json(suite, effective, passed, failed, failures).compact()
         );
     } else {
         println!(
-            "\n{} passed, {} failed, {} not selected (suite {suite})",
+            "\n{} passed, {} failed, {} not selected (suite {suite}, backend {effective})",
             passed,
             failed,
             cases.len() - selected.len()

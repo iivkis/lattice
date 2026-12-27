@@ -20,6 +20,7 @@ pub struct Args {
 /// Which flags take a value. Everything else is boolean.
 const VALUE_FLAGS: &[&str] = &[
     "target",
+    "backend",
     "triple",
     "emit-header",
     "fp-mode",
@@ -131,7 +132,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         name: "test",
         category: "Run & test",
         summary: "run #[test] functions and acceptance suites",
-        flags: &["--suite", "--caps", "--json", "--mod"],
+        flags: &["--suite", "--caps", "--json", "--mod", "--backend"],
     },
     CommandSpec {
         name: "verify-bundle",

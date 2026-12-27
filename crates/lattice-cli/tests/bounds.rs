@@ -151,3 +151,58 @@ fn a_constant_definition_may_hold_the_number() {
     );
     assert_eq!(code, Some(0), "{text}");
 }
+
+/// A constant reaches the solver as its value — otherwise `requires x <= M` with
+/// `const M: u64 = 7u64` is a statement about a symbol nothing constrains, and the
+/// proof fails with `CE: M=8` (which is what happened before).
+#[test]
+fn a_constant_reaches_the_solver_as_its_value() {
+    let (code, text) = check(
+        "const-value",
+        "pub const HALF: u64 = 7u64;\n\npub fn f(x: u64) -> ret: u64\n  requires x <= HALF\n  ensures ret <= 7u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  HALF\n}\n",
+    );
+    assert_eq!(code, Some(0), "{text}");
+}
+
+/// A constant defined by an expression is evaluated, not merely stored.
+#[test]
+fn a_computed_constant_reaches_the_solver() {
+    let (code, text) = check(
+        "const-computed",
+        "pub const N: u64 = 2u64 * 3u64;\n\npub fn f(x: u64) -> ret: u64\n  requires x <= N\n  ensures ret <= 6u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  N\n}\n",
+    );
+    assert_eq!(code, Some(0), "{text}");
+}
+
+/// A constant may define a derived body, and the body is the number it holds.
+#[test]
+fn a_constant_defines_a_derived_body() {
+    let constant = scratch(
+        "const-derived",
+        "pub const M: u64 = 42u64;\n\npub fn f() -> ret: u64\n  ensures ret == M\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+    );
+    let number = scratch(
+        "const-derived-number",
+        "pub fn f() -> ret: u64\n  ensures ret == 42u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\nderived;\n",
+    );
+    assert_eq!(
+        core_view(&constant),
+        core_view(&number),
+        "the constant must lower to the value it holds"
+    );
+}
+
+/// A parameter shadows a constant of the same name: a contract about the
+/// parameter is not a contract about the constant.
+#[test]
+fn a_parameter_shadows_a_constant_of_the_same_name() {
+    let (code, text) = check(
+        "const-shadow",
+        "pub const K: u64 = 5000u64;\n\npub fn f(K: u64) -> ret: u64\n  requires K <= 10u64\n  ensures ret <= 10u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  K\n}\n",
+    );
+    assert_eq!(
+        code,
+        Some(0),
+        "the parameter, not the constant, is what `K` means here: {text}"
+    );
+}
