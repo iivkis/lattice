@@ -228,6 +228,10 @@ impl Default for Options {
 
 /// Analyze `src` as if it lived at `path`.
 pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
+    analyze_inner(path, src, opts)
+}
+
+fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
     let mut file = lattice_expand::parse_file(src);
     // §3.2 file modules: `mod x;` is loaded from `<dir>/x.lat` or `<dir>/x/mod.lat`.
     let mut module_diags = Vec::new();
@@ -338,7 +342,15 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
                     instruction.cert = Some(CertRef::new(
                         req.id,
                         proof.kind(),
-                        lattice_ast::hash::hash_str(&format!("{req:?}:{proof:?}")).to_string(),
+                        lattice_ast::hash::hash_str(&format!(
+                            "{}:{}:{:?}:{}:{:?}",
+                            req.function,
+                            req.id,
+                            req.kind,
+                            req.goal.cert_seed(),
+                            proof
+                        ))
+                        .to_string(),
                     ));
                 }
             }
