@@ -6,7 +6,7 @@
 //! that claims `eff(c)` without a token is rejected wherever it sits.
 
 use crate::name::ItemEntry;
-use crate::types::{head_name, type_key};
+use crate::types::head_name;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{Expr, ExprKind, FnDecl, Item, ParamKind};
 use lattice_ast::surface::{ItemKind, Type, TypeKind};
@@ -380,17 +380,6 @@ pub fn bind_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<St
         }
     }
     map
-}
-
-/// Type-level helper used by diagnostics: `&Cap[sql]` → `sql`.
-pub fn cap_name(ty: &Type) -> Option<String> {
-    if head_name(ty) != "Cap" {
-        return None;
-    }
-    match crate::types::type_args(ty).first() {
-        Some(lattice_ast::surface::TypeArg::Type(inner)) => Some(type_key(inner)),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

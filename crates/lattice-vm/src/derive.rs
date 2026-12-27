@@ -502,7 +502,7 @@ fn format_outcome(result: Result<Value, Trap>) -> Result<Value, Trap> {
     match result {
         Ok(value) => Ok(value),
         Err(Trap::Runtime(message)) => {
-            if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+            if lattice_ast::debug::dump("DERIVE_VALUES") {
                 eprintln!("derived format error: {message}");
             }
             let kind = format_error_kind(&message);
@@ -840,7 +840,7 @@ fn sink_format(value: &Value) -> Result<Format, Trap> {
     if !matches!(value, Value::Agg(_) | Value::Sym(_)) {
         return Err(Trap::Runtime("serializer is not a runtime sink".into()));
     }
-    if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+    if lattice_ast::debug::dump("DERIVE_VALUES") {
         eprintln!("derived sink value: {value:?}");
     }
     format_from_value(value)

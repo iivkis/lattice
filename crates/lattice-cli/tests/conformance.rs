@@ -87,8 +87,8 @@ fn fast_mode_checks_reduction_gamma_and_llvm() {
 
 #[test]
 fn missing_clang_is_unchecked_not_a_failure() {
-    let empty =
-        std::env::temp_dir().join(format!("lat-conformance-empty-path-{}", std::process::id()));
+    let empty = lattice_tool::scratch::base()
+        .join(format!("lat-conformance-empty-path-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_lat"))
         .args(["conformance", "--op-matrix", "all", "--json"])
@@ -108,7 +108,7 @@ fn missing_clang_is_unchecked_not_a_failure() {
 #[test]
 fn a_present_but_broken_clang_is_a_backend_failure() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = lattice_tool::scratch::base().join(format!(
         "lat-conformance-broken-clang-{}",
         std::process::id()
     ));

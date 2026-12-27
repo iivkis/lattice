@@ -75,7 +75,7 @@ fn llvm_ir(file: &str) -> Result<String, String> {
         .next()
         .unwrap_or(file)
         .trim_end_matches(".lat");
-    let p = std::env::temp_dir().join(format!("lat-d28-{}-{stem}.ll", std::process::id()));
+    let p = lattice_tool::scratch::base().join(format!("lat-d28-{}-{stem}.ll", std::process::id()));
     let o = lat(&[
         "build",
         &corpus(file),

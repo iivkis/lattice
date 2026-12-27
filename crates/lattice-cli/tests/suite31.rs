@@ -198,7 +198,7 @@ fn test_attributes_are_run_and_can_fail() {
 /// package checks instead of silently becoming an empty module.
 #[test]
 fn file_modules_and_package_boundaries_are_checked() {
-    let dir = std::env::temp_dir().join(format!("lat-suite31-pkg-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-suite31-pkg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(

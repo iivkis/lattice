@@ -156,9 +156,6 @@ impl Replay {
     pub fn kinds(&self) -> Vec<RecordKind> {
         self.records.iter().map(|r| r.kind).collect()
     }
-    pub fn by_kind(&self, kind: RecordKind) -> Vec<&TraceRecord> {
-        self.records.iter().filter(|r| r.kind == kind).collect()
-    }
 }
 
 #[cfg(test)]

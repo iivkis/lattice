@@ -4,13 +4,13 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 46 записей `DEVIATIONS.md` (10 «не сделано», 30 «частично», 6 «осознанно»).
-> Классы тихих ошибок **executor'ов** закрыты: дифференциальное исполнение,
-> валидация бэкенда, бюджет обязательств и обе половины сдвига (значение —
-> D-75, величина — D-77). Одно тихое расхождение объявлено и стоит первым в
-> очереди — D-87: поверхность §7.1 (`unsafe`, `Ptr`/`Region`/`Mmio`) парсится,
-> а операции понижаются в `Op::Ghost`; закрывается отказом, а не заглушкой
-> (`docs/DIRECTION.md` §10.5). Известных расхождений
+> 47 записей `DEVIATIONS.md` (10 «не сделано», 31 «частично», 6 «осознанно»)
+> при 46 закрытых. Классы тихих ошибок **executor'ов** закрыты:
+> дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
+> половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
+> не принимается молча: `unsafe`-форма, `unsafe fn` и региональные методы дают
+> `E5001/RAW_ESCAPE` (D-87 закрыт отказом, `docs/DIRECTION.md` §10.5), сама
+> реализация слоя — D-88. Известных расхождений
 > исполнителей в дереве нет, и это утверждение проверено, а не предположено:
 > `format!`/`print!` расширяются в `own String` и одну запись (D-35), а
 > печатные байты VM и native сравниваются и в `lat test --backend both`, и
@@ -195,6 +195,11 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   derived (D-73).
 - [`docs/constants.md`](docs/constants.md) — the §2.4 domain constants; the
   binary values are cross-checked by `lat audit-repo`.
+- [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
+  enforces and the move that satisfies it (generated from
+  `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
+- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the eight `LAT_DUMP_*`/`LAT_TRACE_VM`
+  switches and exactly what each prints.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the

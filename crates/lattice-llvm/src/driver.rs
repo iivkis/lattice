@@ -732,7 +732,7 @@ pub fn build(
         emission_opts.emit_main = false;
     }
     let ir = emit_module(program, &emission_opts)?;
-    if std::env::var("LAT_DUMP_IR").is_ok() {
+    if lattice_ast::debug::dump("IR") {
         eprintln!("{}", ir);
     }
     if let Err(errs) = verify_ir(&ir) {

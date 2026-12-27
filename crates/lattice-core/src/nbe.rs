@@ -285,9 +285,6 @@ impl NbeEnv {
     pub fn shape(&self, name: &str) -> Option<&Shape> {
         self.shapes.get(name)
     }
-    pub fn declare_shape(&mut self, name: impl Into<String>, s: Shape) {
-        self.shapes.insert(name.into(), s);
-    }
 
     pub fn eval(&self, e: &Ghost, fuel: &mut Fuel) -> Result<Value, NbeError> {
         fuel.spend()?;

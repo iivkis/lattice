@@ -69,6 +69,13 @@ export RUSTFLAGS="-C link-self-contained=no -C link-arg=-fuse-ld=bfd"
 `crt`-объекты собственной сборки). Флаги нужны и для `cargo test`, потому что
 каждый CLI-тест запускает процесс `lat`.
 
+Временные деревья (кросс-сборка, preflight-пробы, scratch тестов) создаются в
+одном месте — `lattice_tool::scratch::base()`. По умолчанию это системный
+`/tmp`; чтобы не сорить в нём, поставь `LAT_SCRATCH=$PWD/target/scratch` перед
+`cargo test` или `scripts/gates.sh`. Debug-дампы компилятора включены только
+переменными из [`docs/DEBUGGING.md`](docs/DEBUGGING.md) и на результат не
+влияют.
+
 ## rustfmt и clippy — рекомендуемое ПО
 
 Колесо `rustc-bin` даёт `rustc` и `cargo` и больше ничего: `cargo-fmt` и

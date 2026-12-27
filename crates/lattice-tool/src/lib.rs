@@ -10,9 +10,11 @@
 
 pub mod audit;
 pub mod doc;
+pub mod explain;
 pub mod format;
 pub mod json;
 pub mod mask;
+pub mod scratch;
 pub mod stats;
 pub mod stdlib_index;
 pub mod view;

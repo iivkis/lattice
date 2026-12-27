@@ -25,7 +25,8 @@ fn stderr(o: &Output) -> String {
 
 /// A fresh project tree; `tag` keeps parallel tests apart.
 fn project(tag: &str, manifest: Option<&str>, program: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-manifest-it-{}-{tag}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-manifest-it-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     if let Some(m) = manifest {
@@ -320,6 +321,7 @@ pub fn use_sql(cap: &Cap[sql], x: u64) -> u64
 {
   x + 1
 }
+
 
 pub fn seven() -> u64
   eff() cost(time <= 8, work <= 8, mem = 0)

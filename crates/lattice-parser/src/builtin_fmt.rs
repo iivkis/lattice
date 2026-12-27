@@ -187,12 +187,6 @@ pub fn split_args(rest: &[TokenTree]) -> Result<Vec<Vec<TokenTree>>, Span> {
     Ok(args)
 }
 
-/// Validate one builtin call. `name` is the form, `tokens` its delimited
-/// contents, `span` the call site.
-pub fn check_call(name: &str, tokens: &[TokenTree], span: Span) -> Vec<Diagnostic> {
-    check_call_with_context(name, tokens, span, false, false)
-}
-
 /// Context-aware variant used by the parser. Format arguments are parsed with
 /// the same contract and struct-literal context as the surrounding expression.
 pub fn check_call_with_context(

@@ -22,11 +22,11 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "LIST_STDLIB",
-        "the core/std/stdx module tree with item counts (`root`, default `stdlib`)",
+        "the module tree under `root` with item counts (`root` defaults to `stdlib`; point it at a package directory for that package's public API)",
     ),
     (
         "LIST_TRAITS",
-        "every public trait of the stdlib with its method names",
+        "every public trait under `root` with its method names",
     ),
     (
         "GET_SIGNATURE",
@@ -35,7 +35,12 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "GET_EXAMPLE",
-        "the `#[example]` program of a stdlib item; an error when it has none",
+        "the `#[example]` program of an item under `root`; an error when it has none",
+    ),
+    (
+        "EXPLAIN",
+        "what a diagnostic code enforces and the move that satisfies it (`code`: \
+         `E3002`, or `E3002/BORROW_ESCAPE`); `code` omitted lists every code",
     ),
 ];
 
@@ -227,8 +232,62 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 None => Err(format!("no #[example] for `{path}`")),
             }
         }
+        ("EXPLAIN", _) => explain_json(args),
         (other, _) => Err(format!("unknown tool `{other}`")),
     }
+}
+
+/// `EXPLAIN`: the published meaning of a code, or the whole table.
+///
+/// The knowledge is `lattice_tool::explain::TABLE` — the same table
+/// `docs/DIAGNOSTICS.md` is generated from — so an agent asking here and a
+/// person reading the document cannot get different answers.
+fn explain_json(args: Option<&Json>) -> Result<Json, String> {
+    let asked = args
+        .and_then(|a| get(a, "code"))
+        .and_then(text_of)
+        .unwrap_or_default();
+    if asked.is_empty() {
+        let rows: Vec<Json> = lattice_tool::explain::TABLE
+            .iter()
+            .map(|e| {
+                json_object(vec![
+                    ("code", Json::Str(e.code.code().into())),
+                    ("name", Json::Str(e.code.name().into())),
+                    ("means", Json::Str(e.means.into())),
+                    ("fix", Json::Str(e.fix.into())),
+                ])
+            })
+            .collect();
+        return Ok(json_array(rows));
+    }
+    let asked_text: &str = asked;
+    let (code_text, subcode) = match asked_text.split_once('/') {
+        Some((code, sub)) => (code, Some(sub)),
+        None => (asked_text, None),
+    };
+    let code = lattice_ast::diag::ErrorCode::ALL
+        .iter()
+        .copied()
+        .find(|c| c.code() == code_text)
+        .ok_or_else(|| {
+            format!("`{code_text}` is not an §15.1 code (see `code` omitted for the list)")
+        })?;
+    let entry = lattice_tool::explain::entry(code);
+    let mut out = vec![
+        ("code", Json::Str(code.code().into())),
+        ("name", Json::Str(code.name().into())),
+        ("means", Json::Str(entry.means.into())),
+        ("fix", Json::Str(entry.fix.into())),
+    ];
+    if let Some(sub) = subcode {
+        out.push(("subcode", Json::Str(sub.into())));
+        out.push((
+            "checker_emits_subcode",
+            Json::Bool(lattice_ast::subcodes::is_registered(sub)),
+        ));
+    }
+    Ok(json_object(out))
 }
 
 /// Answer one request line. Notifications (no `id`) get no answer.
@@ -320,6 +379,35 @@ mod tests {
             list.contains("LIST_STDLIB") && list.contains("GET_EXAMPLE"),
             "implemented stdlib queries not advertised: {list}"
         );
+        assert!(
+            list.contains("\"EXPLAIN\""),
+            "the diagnostic-code query is not advertised: {list}"
+        );
+    }
+
+    /// `EXPLAIN` answers from the same table `docs/DIAGNOSTICS.md` is generated
+    /// from, so an agent and a reader cannot be told different things.
+    #[test]
+    fn explain_answers_with_the_published_meaning() {
+        let reply = call("EXPLAIN", r#""code":"E5001/RAW_ESCAPE""#);
+        assert!(reply.contains("E5001"), "{reply}");
+        assert!(
+            reply.contains("checker_emits_subcode") && reply.contains(":true"),
+            "{reply}"
+        );
+        // An unemitted but spec-named subcode is reported as such, not invented.
+        let other = call("EXPLAIN", r#""code":"E3002/NOT_EMITTED_ANYWHERE""#);
+        assert!(
+            other.contains("checker_emits_subcode") && other.contains(":false"),
+            "{other}"
+        );
+        let bad = call("EXPLAIN", r#""code":"E9999""#);
+        assert!(
+            bad.contains("error") && bad.contains("not an §15.1 code"),
+            "{bad}"
+        );
+        let all = call("EXPLAIN", "");
+        assert!(all.contains("E1001") && all.contains("E8006"), "{all}");
     }
 
     #[test]

@@ -17,7 +17,7 @@ fn lat(args: &[&str]) -> Output {
 }
 
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-derived-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-derived-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).unwrap();

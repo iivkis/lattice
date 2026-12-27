@@ -1595,15 +1595,34 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     };
     let cases = pipeline::test_cases(&a);
     if cases.is_empty() {
+        // A green test run that ran nothing is the worst kind of green: CI sees
+        // exit 0 and believes the suite passed. "There is nothing to run" is
+        // not "the program is correct", so this is exit 3 (§15.2: this build
+        // cannot answer the question that was asked) — DIRECTION §10.3, where
+        // `нет` must differ from `не знаю`.
+        let why = format!(
+            "no #[test] functions in {}: nothing ran, so nothing is verified",
+            a.path
+        );
         if json {
             println!(
                 "{}",
-                test_suite_json(suite, backend.label(), 0, 0, Vec::new()).compact()
+                test_suite_json(
+                    suite,
+                    backend.label(),
+                    0,
+                    0,
+                    vec![test_failure_json(
+                        &tool_diagnostic(ErrorCode::Contract, "NO_TESTS", why.clone()),
+                        "",
+                        ""
+                    )]
+                )
+                .compact()
             );
-        } else {
-            println!("no #[test] functions in {}", a.path);
         }
-        return Ok(OK);
+        eprintln!("lat test: {why}");
+        return Ok(UNAVAILABLE);
     }
     let selected: Vec<(usize, String)> = cases
         .iter()
@@ -1779,7 +1798,7 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
         // The middle layer, made observable: Core → LIR is where ghost erasure
         // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
-        // layer in between except `LAT_DUMP_ERASE` on stderr.
+        // layer in between except `LAT_DUMP_ERASE` on stderr (`docs/DEBUGGING.md`).
         let (lir, templates) = match erase_for_view(&a) {
             Ok(value) => value,
             Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),

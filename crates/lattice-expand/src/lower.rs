@@ -344,7 +344,7 @@ fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
     }
     let head = head_name(ty);
     let is_int = crate::types::is_integer_name(&head);
-    let is_float = matches!(head.as_str(), "f16" | "bf16" | "f32" | "f64");
+    let is_float = lattice_ast::scalars::is_float(&head);
     let is_scalar = is_int || is_float || matches!(head.as_str(), "bool" | "char");
     if !is_scalar {
         return Ok(());
@@ -740,7 +740,7 @@ fn fixed_integer_bounds(ty: &Type) -> Option<(i128, i128)> {
 }
 
 fn is_float(ty: &Type) -> bool {
-    matches!(head_name(ty).as_str(), "f16" | "bf16" | "f32" | "f64")
+    lattice_ast::scalars::is_float(&head_name(ty))
 }
 
 /// Whether an integer-to-integer cast preserves every value of the source
@@ -1027,14 +1027,6 @@ fn lin_div_in_contexts(e: &Expr, contexts: &[Vec<LinExpr>]) -> Option<(LinExpr, 
     let mut ax = Vec::new();
     let rewritten = div_rewrite_with_sign(e, &mut ax, &|num| division_sign_across(num, contexts))?;
     Some((lin_of(&rewritten)?, ax))
-}
-
-/// `constraints_of` with the division rewrite; the second component is the
-/// axioms to assume.
-pub fn constraints_of_div(e: &Expr, positive: bool) -> Option<(Vec<LinExpr>, Vec<LinExpr>)> {
-    let mut ax = Vec::new();
-    let rewritten = div_rewrite(e, &mut ax)?;
-    Some((constraints_of(&rewritten, positive)?, ax))
 }
 
 /// Flatten only multiplication whose leaves are linear ghost expressions.
@@ -8611,7 +8603,7 @@ impl<'a> Lowerer<'a> {
                 .map(|c| (format!("{:?}", c.dim).to_lowercase(), expr_text(&c.expr)))
                 .collect(),
         };
-        if std::env::var_os("LAT_DUMP_PRE").is_some() {
+        if lattice_ast::debug::dump("PRE") {
             for r in &f.regions {
                 eprintln!(
                     "PRE R{} params {:?}",
@@ -8635,7 +8627,7 @@ impl<'a> Lowerer<'a> {
         }
         crate::sew::thread_region_params(&mut f, &self.value_ty);
         self.finalize_metadata(&mut f);
-        if std::env::var_os("LAT_DUMP_CORE").is_some() {
+        if lattice_ast::debug::dump("CORE") {
             eprintln!(
                 "fn {} params {:?}",
                 f.name,
@@ -10059,6 +10051,22 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_expr(&mut self, e: &Expr) -> Result<Typed, Diagnostic> {
+        // §7.1: an `unsafe` block was lowered as a plain block. The oracle's
+        // trust was claimed, nothing was checked differently, and the
+        // certificate did not mention it. Refuse it until §7.1 exists (D-87,
+        // DIRECTION §10.5).
+        if let ExprKind::UnsafeBlock(_) = &e.kind {
+            return Err(Diagnostic::new(
+                ErrorCode::RawEscape,
+                e.span,
+                "an `unsafe` block is §7.1 surface and this build has no semantics for it \
+                 (D-87): the block would be checked as ordinary safe code, so the guarantee it \
+                 names would be claimed and not proved. Remove the block; safe code needs no \
+                 oracle"
+                    .to_string(),
+            )
+            .with_subcode("RAW_ESCAPE"));
+        }
         // Destination patterns apply only to the top-level `par` being lowered.
         // Taking the option here also prevents a nested `par` in a call or
         // tuple from accidentally inheriting its parent's pattern.
@@ -15191,7 +15199,7 @@ impl<'a> Lowerer<'a> {
             })?;
             schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
         }
-        if std::env::var_os("LAT_DUMP_DERIVE_SCHEMA").is_some() {
+        if lattice_ast::debug::dump("DERIVE_SCHEMA") {
             eprintln!("derive schema {operation}: {schema_hex}");
         }
         let schema_bytes = lattice_ast::derive::hex_decode(&schema_hex).map_err(|message| {
@@ -16251,7 +16259,7 @@ impl<'a> Lowerer<'a> {
                     ..
                 },
             ) => {
-                if std::env::var_os("LAT_DUMP_DERIVE_TYPES").is_some() {
+                if lattice_ast::debug::dump("DERIVE_TYPES") {
                     eprintln!("borrow compare: {:?} {:?} mutable={x}/{y}", a, b);
                 }
                 x == y
@@ -16294,7 +16302,7 @@ impl<'a> Lowerer<'a> {
         let Some(TypeArg::Type(element)) = args.first() else {
             return false;
         };
-        if std::env::var_os("LAT_DUMP_DERIVE_TYPES").is_some() {
+        if lattice_ast::debug::dump("DERIVE_TYPES") {
             eprintln!("vec slice coercion: from={:?} to={:?}", from, to);
         }
         match &to.kind {
@@ -17198,43 +17206,25 @@ impl<'a> Lowerer<'a> {
                 self.emit_void(Op::Free, vec![base], vec![]);
                 Ok(Typed::unit(span))
             }
-            "expose_raw" => {
-                let v = self.emit(
-                    Op::Ghost {
-                        note: "expose_raw".into(),
-                    },
-                    vec![base],
-                    vec![],
-                );
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: path_type("Region", span),
-                    label,
-                })
-            }
-            "split" | "merge" | "rebuild" | "vec_load" | "vec_store" => {
-                let v = self.emit(
-                    Op::Ghost {
-                        note: format!("region::{name}"),
-                    },
-                    ops,
-                    vec![],
-                );
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: if name == "split" {
-                        Type::new(
-                            TypeKind::Tuple(vec![
-                                path_type("Region", span),
-                                path_type("Region", span),
-                            ]),
-                            span,
-                        )
-                    } else {
-                        path_type("Region", span)
-                    },
-                    label,
-                })
+            // §7.1 raw-memory surface. These calls move bytes through a region
+            // the checker cannot see, and the lowering has no model for that:
+            // it used to emit `Op::Ghost`, a named no-op, and type the result
+            // as `Region`. A program could then claim §7.1, get a certificate,
+            // and compute nothing it says. A surface that parses and does
+            // nothing is worse than a missing one, so it is refused until the
+            // real operations exist (D-87, DIRECTION §10.5).
+            "expose_raw" | "split" | "merge" | "rebuild" | "vec_load" | "vec_store" => {
+                Err(Diagnostic::new(
+                    ErrorCode::RawEscape,
+                    span,
+                    format!(
+                        "`{name}` is §7.1 raw-memory surface and this build has no semantics for \
+                         it (D-87): nothing is emitted for the call, so a program that used it \
+                         would claim §7.1 without touching memory. Remove the call and reach the \
+                         bytes through an `extern \"C\"` bind or a stdlib type"
+                    ),
+                )
+                .with_subcode("RAW_ESCAPE"))
             }
             _ => {
                 let result_ty = if matches!(name, "read" | "write" | "add") {

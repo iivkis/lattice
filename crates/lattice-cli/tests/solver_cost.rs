@@ -23,7 +23,7 @@ fn lat(args: &[&str]) -> Output {
 }
 
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-cost-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-cost-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).unwrap();
@@ -33,7 +33,7 @@ fn scratch(name: &str, src: &str) -> PathBuf {
 /// A project whose manifest pins the solver budget: the budget is a manifest
 /// setting (`[solver] budget_steps`), not a flag.
 fn project(name: &str, budget_steps: u64, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-cost-{}-{name}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-cost-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(
@@ -49,7 +49,7 @@ fn project(name: &str, budget_steps: u64, src: &str) -> PathBuf {
 
 /// The same project with the locality budget pinned (`[solver] local_context`).
 fn project_local(name: &str, budget_steps: u64, local_context: usize, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-cost-{}-{name}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-cost-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(

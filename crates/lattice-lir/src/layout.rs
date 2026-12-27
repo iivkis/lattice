@@ -116,10 +116,6 @@ impl LayoutEnv {
             .insert(name, (repr, fields.into_iter().map(|(_, ty)| ty).collect()));
     }
 
-    pub fn add_aggregate(&mut self, name: impl Into<String>) {
-        self.aggregates.insert(name.into());
-    }
-
     /// Record the source-level payload of every variant of an enum. The
     /// flattened types include named struct payloads, so `Project` can use the
     /// same declaration order as construction and pattern matching.

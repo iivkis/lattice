@@ -35,17 +35,6 @@ pub struct MonomorphisedProgram {
     pub enum_layout_validation: Vec<CoreFn>,
 }
 
-/// Monomorphise a lowered program after certificate/trap attachment.
-///
-/// Non-generic functions retain their names.  A generic function is emitted
-/// only as a concrete instance reached from a call; an uninstantiated template
-/// is deliberately omitted rather than being silently erased with a wrong
-/// array/layout.  The original `Lowered` list remains available to the solver,
-/// which has already attached certificates to the cloned instructions.
-pub fn monomorphise_program(functions: &[CoreFn], types: &TypeTable) -> Vec<CoreFn> {
-    monomorphise_for_execution(functions, types).functions
-}
-
 /// Close generic functions for execution and collect unresolved enum payload
 /// operations for a separate fail-closed layout check.
 pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> MonomorphisedProgram {
@@ -55,7 +44,7 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
             continue;
         };
         let generics: Vec<String> = signature.generics.iter().map(|g| g.name()).collect();
-        if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+        if lattice_ast::debug::dump("DERIVE_VALUES") {
             eprintln!(
                 "mono candidate {} generics={generics:?} params={:?}",
                 function.name, signature.params
@@ -310,7 +299,7 @@ impl Monomorphiser {
                     continue;
                 };
                 let mut args = signature.generic_args.clone();
-                if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                if lattice_ast::debug::dump("DERIVE_VALUES") {
                     eprintln!("rewrite {target} args={args:?} signature={signature:?}");
                 }
                 complete_args(&template, &signature, &mut args);
@@ -859,7 +848,7 @@ fn scalar_type(ty: &Type) -> Option<(String, Type)> {
 /// `None` for the float primitives, whose `Eq`/`Ord` instances are rejected.
 fn comparison_op(ty: &Type, pred: CmpPred) -> Option<Op> {
     match head_name(ty).as_str() {
-        "f16" | "bf16" | "f32" | "f64" => None,
+        name if lattice_ast::scalars::is_float(name) => None,
         _ => Some(Op::Cmp(pred)),
     }
 }

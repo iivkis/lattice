@@ -143,41 +143,19 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-pub fn hex(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        s.push_str(&format!("{:02x}", b));
-    }
-    s
-}
-
-pub fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let b = s.as_bytes();
-    for i in (0..b.len()).step_by(2) {
-        let hi = (b[i] as char).to_digit(16)?;
-        let lo = (b[i + 1] as char).to_digit(16)?;
-        out.push((hi * 16 + lo) as u8);
-    }
-    Some(out)
-}
-
 /// SHA-256 over `domain ‖ data`, rendered as a `Hash`.
 pub fn domain_hash(domain: &[u8], data: &[u8]) -> Hash {
     let mut buf = Vec::with_capacity(domain.len() + data.len());
     buf.extend_from_slice(domain);
     buf.extend_from_slice(data);
     Hash {
-        hex: hex(&sha256(&buf)),
+        hex: crate::hex::encode(&sha256(&buf)),
     }
 }
 
 pub fn hash_bytes(data: &[u8]) -> Hash {
     Hash {
-        hex: hex(&sha256(data)),
+        hex: crate::hex::encode(&sha256(data)),
     }
 }
 
@@ -599,15 +577,15 @@ mod tests {
     #[test]
     fn sha256_known_vectors() {
         assert_eq!(
-            hex(&sha256(b"")),
+            crate::hex::encode(&sha256(b"")),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
         assert_eq!(
-            hex(&sha256(b"abc")),
+            crate::hex::encode(&sha256(b"abc")),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert_eq!(
-            hex(&sha256(b"The quick brown fox jumps over the lazy dog")),
+            crate::hex::encode(&sha256(b"The quick brown fox jumps over the lazy dog")),
             "d7a8fbb307d7809469ca9abcb0082e4f8d5651e46d3cdb762d02d0bf37c9e592"
         );
     }
@@ -615,8 +593,8 @@ mod tests {
     #[test]
     fn hex_roundtrip() {
         let h = hash_str("lattice");
-        let bytes = unhex(&h.hex).unwrap();
-        assert_eq!(hex(&bytes), h.hex);
+        let bytes = crate::hex::decode(&h.hex).unwrap();
+        assert_eq!(crate::hex::encode(&bytes), h.hex);
     }
 
     #[test]

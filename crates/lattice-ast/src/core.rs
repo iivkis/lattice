@@ -665,14 +665,6 @@ impl Op {
             Unreachable => "unreachable",
         }
     }
-
-    /// Whether this instruction is a ghost (0-byte) operation erased by LIR.
-    pub fn is_ghost(&self) -> bool {
-        matches!(
-            self,
-            Op::Ghost { .. } | Op::CapCheck { .. } | Op::Assert { .. }
-        )
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -819,9 +811,6 @@ impl CoreFn {
     pub fn region(&self, id: RegionId) -> Option<&CoreRegion> {
         self.regions.iter().find(|r| r.id == id)
     }
-    pub fn region_mut(&mut self, id: RegionId) -> Option<&mut CoreRegion> {
-        self.regions.iter_mut().find(|r| r.id == id)
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -832,9 +821,6 @@ pub struct CoreProgram {
 impl CoreProgram {
     pub fn find(&self, hash: &str) -> Option<&CoreFn> {
         self.functions.iter().find(|f| f.hash.hex == hash)
-    }
-    pub fn find_hash(&self, hash: &Hash) -> Option<&CoreFn> {
-        self.functions.iter().find(|f| &f.hash == hash)
     }
 }
 
@@ -1144,10 +1130,6 @@ pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
         llvm: "(erased)",
     },
 ];
-
-pub fn opcode_family_names() -> Vec<&'static str> {
-    OPCODE_FAMILIES.iter().map(|f| f.family).collect()
-}
 
 /// The 8-tactic closed set (§2.5).
 pub const TACTICS: &[&str] = &["auto", "lia", "bit", "set", "arr", "sep", "cong", "cost"];

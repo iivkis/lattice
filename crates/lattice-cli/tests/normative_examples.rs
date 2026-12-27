@@ -117,7 +117,10 @@ fn normative_examples_have_current_frontend_verdicts() {
         ("14.4", "E1002"),
         ("14.5", "E1004:UNKNOWN_NAME"),
         ("14.6", "clean"),
-        ("14.7", "E3001:DOUBLE_CONSUME"),
+        // §14.7's `unsafe { }` is §7.1 surface: refused, not lowered as a
+        // plain safe block (D-87). The example stays normative; this row
+        // records what the frontend does with it today.
+        ("14.7", "E5001:RAW_ESCAPE"),
         // §14.8 passes `dto.email.as_str()` to a trait method without reaching
         // a capability: the view carries its own length now (D-01.5), so the
         // refusal it used to hit is gone and the section reaches the

@@ -4,7 +4,7 @@
 //! tautologies reject with the residual goal.
 
 use crate::counterexample::Reject;
-use lattice_core::{BitCert, BitFact, BitRule, Constraint, Goal, Interval, ProofCert, VarRange};
+use lattice_core::{BitCert, BitFact, BitRule, Constraint, Goal, Interval, ProofCert};
 use std::collections::BTreeMap;
 
 /// Tighten declared ranges with single-variable hypotheses (`x <= k`, `x >= k`).
@@ -274,33 +274,6 @@ fn missing(name: &str) -> Reject {
     )
 }
 
-/// The interval implied for a single linear form by the propagated ranges.
-pub fn eval_interval(goal: &Goal) -> Option<Interval> {
-    let ranges = propagate(goal);
-    let mut acc = Interval::exact(goal.conclusion.expr.constant);
-    for (v, c) in &goal.conclusion.expr.coeffs {
-        let iv = *ranges.get(v)?;
-        acc = acc.add(iv.mul_const(*c));
-    }
-    Some(acc)
-}
-
-/// Ranges to `VarRange` for the TCB.
-pub fn to_varrange(map: &BTreeMap<String, Interval>) -> BTreeMap<String, VarRange> {
-    map.iter()
-        .map(|(k, v)| {
-            (
-                k.clone(),
-                VarRange {
-                    lo: v.lo,
-                    hi: v.hi,
-                    integer: true,
-                },
-            )
-        })
-        .collect()
-}
-
 /// Shorthand used by expansion when it only knows a variable's domain.
 pub fn single_obligation(var: &str) -> BitObligation {
     BitObligation {
@@ -312,7 +285,7 @@ pub fn single_obligation(var: &str) -> BitObligation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lattice_core::{check_proof, LemmaTable, LinExpr};
+    use lattice_core::{check_proof, LemmaTable, LinExpr, VarRange};
 
     #[test]
     fn propagates_single_variable_bounds() {

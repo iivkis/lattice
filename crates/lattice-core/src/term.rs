@@ -811,15 +811,6 @@ impl Goal {
         }
         Some(v)
     }
-
-    /// Every hypothesis and the conclusion materialised as constraint list.
-    pub fn all_constraints(&self) -> Vec<Constraint> {
-        let mut v = self.hypotheses.clone();
-        if self.product.is_none() {
-            v.push(self.conclusion.clone());
-        }
-        v
-    }
 }
 
 /// Exact interval for a single expression, produced by interval propagation.

@@ -8,7 +8,7 @@
 
 use crate::types::{head_name, TypeTable};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{Attr, AttrArg, ExternBlock, ExternFn, Type, TypeKind};
+use lattice_ast::surface::{Attr, ExternBlock, ExternFn, Type, TypeKind};
 use lattice_ast::Span;
 use lattice_core::{check_ffi_boundary_with, FfiBoundaryCert, FfiSlot, FfiSlotKind};
 use std::collections::BTreeMap;
@@ -705,9 +705,7 @@ impl BindTable {
         }
         BindTable { blocks: map }
     }
-    pub fn is_bind(&self, name: &str) -> bool {
-        self.blocks.contains_key(name)
-    }
+
     pub fn caps(&self, name: &str) -> Vec<String> {
         self.blocks
             .get(name)
@@ -715,11 +713,6 @@ impl BindTable {
             .map(|c| vec![c])
             .unwrap_or_default()
     }
-}
-
-/// `#[out]` presence, used by role derivation and diagnostics.
-pub fn is_out_param(attrs: &[Attr]) -> bool {
-    attrs.iter().any(|a| a.name() == "out")
 }
 
 /// Sentinel/attr-only parameters are omitted at call sites (§7.2).
@@ -730,24 +723,6 @@ pub fn attr_only(attrs: &[Attr]) -> bool {
             Attr::Plain { name, .. } if name.name == "null_ptr" || name.name == "header_sentinel"
         )
     })
-}
-
-/// Named attribute argument (`#[bind(lib = "…")]`).
-pub fn named_arg<'a>(a: &'a Attr, key: &str) -> Option<&'a str> {
-    match a {
-        Attr::Plain { args, .. } => args.iter().find_map(|arg| match arg {
-            AttrArg::NameValue(id, lattice_ast::surface::AttrValue::Str(s)) if id.name == key => {
-                Some(s.as_str())
-            }
-            _ => None,
-        }),
-        Attr::Cfg(_) => None,
-    }
-}
-
-/// Key used for a bind's effect set in inference.
-pub fn effect_key(symbol: &str) -> String {
-    format!("bind:{symbol}")
 }
 
 #[cfg(test)]

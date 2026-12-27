@@ -31,7 +31,8 @@ fn scratch(name: &str, src: &str) -> PathBuf {
     // Tests run in parallel; each invocation needs an independent source and
     // output path rather than sharing one file through truncation and rewrite.
     let id = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("lat-cli-{}-{name}-{id}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-cli-{}-{name}-{id}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).expect("write source");
@@ -393,7 +394,8 @@ fn audit_repo_passes_on_this_workspace() {
 
 #[test]
 fn audit_repo_needs_a_workspace_root() {
-    let empty = std::env::temp_dir().join(format!("lat-audit-empty-{}", std::process::id()));
+    let empty =
+        lattice_tool::scratch::base().join(format!("lat-audit-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     let o = lat(&["audit-repo", "--root", empty.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
@@ -540,7 +542,7 @@ pub fn t_fail() -> bool
 /// missing file is not that.
 #[test]
 fn a_missing_input_file_is_one_rejection_in_every_command() {
-    let dir = std::env::temp_dir().join(format!("lat-cli-missing-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-cli-missing-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let missing = dir.join("nope.lat");
     let missing_bundle = dir.join("nope.latb");
@@ -574,7 +576,8 @@ fn a_missing_input_file_is_one_rejection_in_every_command() {
 /// a rejection rendered without its code would make tools parse prose.
 #[test]
 fn an_unreadable_file_keeps_its_json_shape() {
-    let dir = std::env::temp_dir().join(format!("lat-cli-missing-json-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-cli-missing-json-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let missing = dir.join("nope.lat");
     let o = lat(&["format", missing.to_str().unwrap(), "--json"]);
@@ -592,4 +595,73 @@ fn an_unreadable_file_keeps_its_json_shape() {
         .map(|(_, v)| v.clone())
         .expect("code field");
     assert_eq!(code, Json::Str("E1001".into()));
+}
+
+/// A test run that ran nothing must not look like a pass (F4).
+///
+/// `lat test` on a file with no `#[test]` used to exit 0 with a note. CI reads
+/// exit 0 as "the suite passed", so a file whose tests were all deleted was
+/// green forever. "Nothing to run" is not "the program is correct": it is the
+/// question this build cannot answer, which is exit 3 (§15.2, DIRECTION §10.3).
+#[test]
+fn a_test_run_with_no_tests_is_unchecked_not_green() {
+    let src = "\npub fn add(a: u64, b: u64) -> u64\n  requires a + b <= u64::MAX\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let p = scratch("no-tests", src);
+    let out = lat(&["test", p.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(text.contains("no #[test] functions"), "{text}");
+    assert!(text.contains("nothing is verified"), "{text}");
+    // `--json` must not report a clean empty suite either.
+    let json = lat(&["test", p.to_str().unwrap(), "--json"]);
+    assert_eq!(json.status.code(), Some(3), "{}", stdout(&json));
+    assert!(
+        stdout(&json).contains("nothing is verified"),
+        "{}",
+        stdout(&json)
+    );
+}
+
+/// §7.1 surface is refused, not silently lowered (D-87, DIRECTION §10.5).
+///
+/// The three forms the checker used to accept and then ignore: `unsafe { }`
+/// (lowered as a plain block), `unsafe fn` (checked as safe) and the region
+/// methods (lowered to a `ghost` no-op). Each must name the reason and exit 1.
+#[test]
+fn raw_surface_is_refused_instead_of_ignored() {
+    let block = "\npub fn f(xs: own Arr[u64, 4]) -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  let st = unsafe { 1 };\n  st\n}\n";
+    let p = scratch("raw-unsafe-block", block);
+    let out = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("E5001/RAW_ESCAPE"),
+        "{}",
+        stdout(&out)
+    );
+
+    let func = "\npub unsafe fn f(x: u64) -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  x\n}\n";
+    let p = scratch("raw-unsafe-fn", func);
+    let out = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("E5001/RAW_ESCAPE"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("on a function is §7.1 surface"),
+        "{}",
+        stdout(&out)
+    );
+
+    let region = "\npub fn f(xs: own Arr[u64, 4]) -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  let r = xs.expose_raw();\n  0\n}\n";
+    let p = scratch("raw-expose", region);
+    let out = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("E5001/RAW_ESCAPE"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("expose_raw"), "{}", stdout(&out));
 }

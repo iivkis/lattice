@@ -10,23 +10,6 @@ use crate::simplex::{phase_one, Budget, Lp, Outcome};
 use lattice_core::{Constraint, Fraction, Goal, LinExpr, VarRange};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// All program variables mentioned by a goal, in deterministic order.
-pub fn goal_vars(goal: &Goal) -> Vec<String> {
-    let mut vars: Vec<String> = Vec::new();
-    for v in goal.conclusion.expr.coeffs.keys() {
-        vars.push(v.clone());
-    }
-    for h in &goal.hypotheses {
-        for v in h.expr.coeffs.keys() {
-            if !vars.contains(v) {
-                vars.push(v.clone());
-            }
-        }
-    }
-    vars.sort();
-    vars
-}
-
 /// Reject goals that contain products of variables (`E2002/NONLINEAR`).
 pub fn is_linear(goal: &Goal) -> bool {
     goal.hypotheses.iter().all(|h| is_linear_expr(&h.expr)) && is_linear_expr(&goal.conclusion.expr)

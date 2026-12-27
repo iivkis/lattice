@@ -80,20 +80,6 @@ impl SourceFile {
             col: chunk.chars().count() as u32 + 1,
         }
     }
-
-    pub fn line_text(&self, line1: u32) -> &str {
-        let idx = (line1 as usize).saturating_sub(1);
-        if idx >= self.line_starts.len() {
-            return "";
-        }
-        let start = self.line_starts[idx] as usize;
-        let end = self
-            .line_starts
-            .get(idx + 1)
-            .map(|e| *e as usize)
-            .unwrap_or(self.text.len());
-        self.text[start..end].trim_end_matches(['\n', '\r'])
-    }
 }
 
 /// The collection of files belonging to one compilation.

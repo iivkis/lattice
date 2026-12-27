@@ -4,7 +4,7 @@
 //! and the conformance matrix iterates exactly these bits, so a family that is not
 //! in the mask is not tested and cannot be claimed.
 
-use lattice_ast::core::{CoreFn, CoreProgram, Op};
+use lattice_ast::core::CoreProgram;
 
 /// The opcode families, in a fixed order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -193,19 +193,6 @@ pub fn opcode_mask(program: &CoreProgram) -> OpcodeMask {
     m
 }
 
-/// The mask of one function.
-pub fn function_mask(f: &CoreFn) -> OpcodeMask {
-    let mut m = OpcodeMask::default();
-    for r in &f.regions {
-        for ins in &r.instrs {
-            if let Some(fam) = OpcodeFamily::from_name(ins.op.family()) {
-                m.insert(fam);
-            }
-        }
-    }
-    m
-}
-
 /// The families with no opcode in the program.
 pub fn absent(mask: &OpcodeMask) -> Vec<&'static str> {
     OpcodeFamily::ALL
@@ -215,15 +202,12 @@ pub fn absent(mask: &OpcodeMask) -> Vec<&'static str> {
         .collect()
 }
 
-/// `Op`'s family string, re-exported for callers that want the raw name.
-pub fn op_family(op: &Op) -> &'static str {
-    op.family()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lattice_ast::core::{ArithKind, ArithMode, CoreInstr, CoreRegion, PrimTy, Terminator};
+    use lattice_ast::core::{
+        ArithKind, ArithMode, CoreFn, CoreInstr, CoreRegion, Op, PrimTy, Terminator,
+    };
 
     fn instr(op: Op) -> CoreInstr {
         CoreInstr {

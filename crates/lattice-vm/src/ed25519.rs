@@ -9,7 +9,7 @@
 
 #![allow(clippy::needless_range_loop)]
 
-use lattice_ast::hash::hex;
+use lattice_ast::hex::encode as hex;
 
 type U256 = [u32; 8];
 
@@ -651,10 +651,10 @@ pub fn verify(pk: &PublicKey, msg: &[u8], sig: &Signature) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lattice_ast::hash::unhex;
+    use lattice_ast::hex::decode;
 
     fn seed(hex_s: &str) -> SecretKey {
-        let v = unhex(hex_s).expect("hex");
+        let v = decode(hex_s).expect("hex");
         let mut b = [0u8; 32];
         b.copy_from_slice(&v);
         SecretKey(b)

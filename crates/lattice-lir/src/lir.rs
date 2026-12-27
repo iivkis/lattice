@@ -71,9 +71,7 @@ impl LirTy {
     pub fn bool() -> LirTy {
         LirTy::Bool
     }
-    pub fn is_erased(&self) -> bool {
-        matches!(self, LirTy::Erased)
-    }
+
     /// The size in bytes when the type is stored (`None` for erased types).
     pub fn size(&self) -> Option<u32> {
         Some(match self {

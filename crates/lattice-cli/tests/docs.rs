@@ -170,3 +170,19 @@ fn every_document_is_reachable_from_the_readme() {
         orphans.join("\n")
     );
 }
+
+/// `docs/DIAGNOSTICS.md` is generated from `lattice_tool::explain::TABLE`: the
+/// table in the document must be exactly `explain::markdown()`, row for row.
+/// A code whose meaning changes in the table but not in the document (or a row
+/// on one side only) fails here, so prose cannot drift from the checker.
+#[test]
+fn the_code_table_matches_the_explanation_module() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/DIAGNOSTICS.md");
+    let doc = std::fs::read_to_string(&path).expect("read docs/DIAGNOSTICS.md");
+    let generated = lattice_tool::explain::markdown();
+    assert!(
+        doc.contains(&generated),
+        "docs/DIAGNOSTICS.md does not contain the table generated from \
+         `lattice-tool/src/explain.rs`; regenerate it from `explain::markdown()`"
+    );
+}

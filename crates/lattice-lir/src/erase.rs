@@ -1206,7 +1206,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
                 ctx.zeroized += 1;
             }
         }
-        if std::env::var("LAT_DUMP_ERASE").is_ok() {
+        if lattice_ast::debug::dump("ERASE") {
             eprintln!(
                 "erase {}.R{} core_params={} lir_params={:?} term={:?}",
                 core.name,

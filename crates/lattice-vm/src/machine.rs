@@ -127,10 +127,6 @@ impl Arena {
         }
     }
 
-    pub fn allocated(&self) -> usize {
-        self.bump
-    }
-
     pub fn live_blocks(&self) -> usize {
         self.blocks.values().filter(|b| b.live).count()
     }
@@ -517,7 +513,7 @@ impl<'p> Machine<'p> {
             let Some(r) = f.region(region_id) else {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
-            if std::env::var("LAT_TRACE_VM").is_ok() {
+            if lattice_ast::debug::trace_vm() {
                 let bound: Vec<String> = r
                     .params
                     .iter()
@@ -1196,7 +1192,7 @@ impl<'p> Machine<'p> {
                     }
                     let vals = decoded;
                     let derived = crate::derive::execute(target, &vals, self)?;
-                    if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                    if lattice_ast::debug::dump("DERIVE_VALUES") {
                         eprintln!("derived {target} returned {value:?}", value = derived.value);
                     }
                     for (index, value) in derived.updates {
@@ -1228,7 +1224,7 @@ impl<'p> Machine<'p> {
                     env.insert(*operand, value.clone());
                 }
                 let return_count = out.rets.len();
-                if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                if lattice_ast::debug::dump("DERIVE_VALUES") {
                     eprintln!("call {target} returned {:?}", out.rets);
                 }
                 let value = match return_count {

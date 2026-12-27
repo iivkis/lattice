@@ -13,7 +13,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn dir(test: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("lat-replay-{}-{test}", std::process::id()));
+    let d = lattice_tool::scratch::base().join(format!("lat-replay-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
     d
 }

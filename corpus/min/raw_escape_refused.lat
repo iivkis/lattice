@@ -1,0 +1,11 @@
+// MIN §7.1 — raw-memory surface is refused, not lowered as a no-op.
+// Closed (D-87 P0): `unsafe { }` used to lower as a plain safe block, so a
+// program could claim the oracle's trust for a memory access that was never
+// modelled and still get a certificate. The block is now `E5001/RAW_ESCAPE`:
+// the surface either works or is refused (DIRECTION §10.5).
+pub fn mmio_bit(mmio: own Mmio[0x1000, 16, 4]) -> u32
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let st = unsafe { mmio.read[u32](0x04) };
+  if st & 0x20 == 0 { st } else { st + 1 }
+}

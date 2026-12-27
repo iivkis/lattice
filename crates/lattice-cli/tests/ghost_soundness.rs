@@ -16,7 +16,8 @@ fn stdout(o: &Output) -> String {
 }
 
 fn check(name: &str, src: &str) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("lat-ghost-soundness-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-ghost-soundness-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).unwrap();
@@ -32,7 +33,8 @@ fn clean(name: &str, src: &str) {
 /// How many operational checks the emitted IR guards with a runtime trap
 /// (`lat build --target llvm-ir`, counting `call …@lat_trap_…`).
 fn trap_sites(name: &str, src: &str) -> usize {
-    let dir = std::env::temp_dir().join(format!("lat-ghost-soundness-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-ghost-soundness-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.lat"));
     let ir = path.with_extension("ll");
@@ -60,7 +62,8 @@ fn rejected(name: &str, src: &str, diagnostic: &str) {
 }
 
 fn run_entry(name: &str, src: &str, entry: &str, args: &[&str]) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("lat-ghost-soundness-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-ghost-soundness-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).unwrap();
@@ -1399,7 +1402,8 @@ pub fn fill(n: u8) -> u8 {
 "#;
     clean("loop-body-fill", source);
     let ir = {
-        let dir = std::env::temp_dir().join(format!("lat-ghost-soundness-{}", std::process::id()));
+        let dir = lattice_tool::scratch::base()
+            .join(format!("lat-ghost-soundness-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("loop-body-fill.lat");
         let ir = path.with_extension("ll");

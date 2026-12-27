@@ -14,7 +14,7 @@ struct Sandbox {
 }
 
 fn sandbox(name: &str) -> Sandbox {
-    let root = std::env::temp_dir().join(format!("lat-mod-{name}-{}", std::process::id()));
+    let root = lattice_tool::scratch::base().join(format!("lat-mod-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let fx = root.join("github.com");
     std::fs::create_dir_all(&fx).unwrap();

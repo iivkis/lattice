@@ -267,25 +267,6 @@ impl ErrorCode {
         }
     }
 
-    /// `true` for §8 POLICY codes (profile-scoped, never soundness gates).
-    pub fn is_policy(self) -> bool {
-        matches!(
-            self,
-            ErrorCode::DeadDecl
-                | ErrorCode::UselessValue
-                | ErrorCode::Hollow
-                | ErrorCode::VacuousWrapper
-                | ErrorCode::ExternInApp
-                | ErrorCode::Clone
-                | ErrorCode::SchemaCoupling
-                | ErrorCode::LossyError
-                | ErrorCode::PrimitiveObsession
-                | ErrorCode::UnreachableArm
-                | ErrorCode::Disconnected
-                | ErrorCode::TrapSite
-        )
-    }
-
     fn numeric(self) -> u16 {
         self.code()[1..].parse::<u16>().unwrap_or(9999)
     }
@@ -357,13 +338,13 @@ impl Diagnostic {
         }
     }
 
+    /// Attach the published subcode ([`crate::subcodes::ALL`]).
+    ///
+    /// Deliberately unchecked at runtime: a diagnostic is how the compiler
+    /// reports a broken program, so it must never be the thing that panics. The
+    /// vocabulary is held to the code by `crates/lattice-cli/tests/subcodes.rs`.
     pub fn with_subcode(mut self, sub: &'static str) -> Diagnostic {
         self.subcode = Some(sub);
-        self
-    }
-
-    pub fn with_goal(mut self, goal: impl Into<String>) -> Diagnostic {
-        self.goal = Some(goal.into());
         self
     }
 
@@ -374,16 +355,6 @@ impl Diagnostic {
 
     pub fn with_residual(mut self, r: impl Into<String>) -> Diagnostic {
         self.residual = Some(r.into());
-        self
-    }
-
-    pub fn with_cert(mut self, c: impl Into<String>) -> Diagnostic {
-        self.cert_ref = Some(c.into());
-        self
-    }
-
-    pub fn at_file(mut self, file: usize) -> Diagnostic {
-        self.file = file;
         self
     }
 
@@ -489,10 +460,6 @@ pub fn opt_json_str(s: Option<&str>) -> String {
     }
 }
 
-pub fn json_escape(s: &str) -> String {
-    json_str(s)
-}
-
 /// A collected diagnostic set; `finish` applies the deterministic precedence sort
 /// of §15.1.1 and drops nothing.
 #[derive(Clone, Debug, Default)]
@@ -525,11 +492,6 @@ impl Diagnostics {
         self.items.iter()
     }
 
-    pub fn into_vec(mut self) -> Vec<Diagnostic> {
-        self.sort();
-        self.items
-    }
-
     pub fn sort(&mut self) {
         self.items.sort_by(|a, b| {
             a.code
@@ -544,24 +506,6 @@ impl Diagnostics {
         let mut v = self.items.clone();
         v.sort_by_key(|d| d.code.precedence());
         v.iter().map(|d| d.cegss(sm)).collect::<Vec<_>>().join("\n")
-    }
-
-    pub fn render_with_source(&self, sm: &SourceMap) -> String {
-        let mut out = String::new();
-        let mut v = self.items.clone();
-        v.sort_by_key(|d| d.code.precedence());
-        for d in &v {
-            out.push_str(&d.cegss(sm));
-            out.push('\n');
-            if let Some(f) = sm.file(d.file) {
-                let loc = f.loc(d.span.start);
-                let text = f.line_text(loc.line);
-                if !text.is_empty() {
-                    out.push_str(&format!("   {} | {}\n", loc.line, text));
-                }
-            }
-        }
-        out
     }
 
     pub fn to_json(&self, sm: &SourceMap) -> String {
