@@ -322,6 +322,36 @@ else
     fi
 fi
 
+# 4g. Places (§3.1 `Place`/`AssignOp`, §3.4; D-79) are the other half of that
+#     question: a field store is a rebuilt aggregate in the VM and a store at an
+#     L4 offset natively, so the *representation* differs by construction. The
+#     printed bytes and the exit code (the program returns the sum it printed)
+#     must not.
+places_vm_out=$("$LAT" run "$root/scripts/places.lat" 2>/dev/null | sed '$d')
+places_vm_code=$("$LAT" run "$root/scripts/places.lat" 2>/dev/null | tail -n 1)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (places)" "skipped (needs clang)"
+elif ! "$LAT" build "$root/scripts/places.lat" --target llvm -o "$tmp/places" >"$tmp/places.log" 2>&1; then
+    say "vm == llvm (places)" "FAILED — see $tmp/places.log"
+    fail=1
+else
+    places_native_out=$("$tmp/places" 2>/dev/null)
+    "$tmp/places" >/dev/null 2>&1
+    places_native_code=$?
+    if [ -z "$places_vm_out" ]; then
+        say "vm == llvm (places)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$places_native_out" != "$places_vm_out" ]; then
+        say "vm == llvm (places)" "MISMATCH — the printed bytes differ"
+        fail=1
+    elif [ "$places_native_code" -ne "$places_vm_code" ]; then
+        say "vm == llvm (places)" "MISMATCH — vm=$places_vm_code native=$places_native_code"
+        fail=1
+    else
+        say "vm == llvm (places)" "ok ($places_vm_code from both; bytes agree)"
+    fi
+fi
+
 # 5. The VM is the executor that works: prove it once per run.
 if [ "$("$LAT" run "$root/stdlib/std/numeric.lat" --entry pow10 --arg 3 2>/dev/null)" = "1000" ]; then
     say "vm run pow10(3)" "ok (1000)"

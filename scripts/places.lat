@@ -1,0 +1,26 @@
+// Places and compound assignment (§3.1 `Place`/`AssignOp`, §3.4; G-06, D-79).
+//
+// The point of the fixture is the *representation* difference: the VM holds an
+// aggregate by value and rebuilds it (`Value::Agg`), while the native backend
+// writes through a pointer at the field's L4 offset. Both must print the same
+// bytes, so this file is executed by `scripts/native-check.sh` in both.
+//
+// It returns the sum of the values it printed, so the exit codes are compared
+// too, not just the text.
+pub struct Counter { total: u64, hits: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 512)
+{
+  let mut c = Counter { total: 0u64, hits: 0u64 };
+  c.total = 10u64;
+  c.total += 5u64;
+  c.total -= 1u64;
+  c.hits += 1u64;
+  c.hits *= 3u64;
+  let mut bytes = Arr::from_static("abcd");
+  bytes[1] = 90u8;
+  bytes[2] += 1u8;
+  println!("{} {} {} {}", c.total, c.hits, bytes[1], bytes[2]);
+  (c.total + c.hits + bytes[1] as u64 + bytes[2] as u64) as i64
+}

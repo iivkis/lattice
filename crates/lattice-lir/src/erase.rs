@@ -1857,6 +1857,35 @@ fn translate(
                 true,
             )
         }
+        FieldSet { index, .. } => {
+            // The mirror of `Field`, with the value becoming the field and the
+            // base coming back as the result so the lowering can rebind the
+            // place's root (§3.4 `p.f = e`).
+            let base_ty = ins.operands.first().and_then(|v| value_types.get(v));
+            let declared = ins
+                .result_ty
+                .as_ref()
+                .or_else(|| ins.result.and_then(|v| value_types.get(&v)));
+            let value = a(ctx, 1)?;
+            let (stored_ty, offset, retained_index) = base_ty
+                .and_then(|base| field_projection(base, *index, None, &opts.layout))
+                .unwrap_or_else(|| {
+                    let fallback = declared
+                        .and_then(|t| stored_lir_ty(t, &opts.layout))
+                        .unwrap_or(LirTy::u64());
+                    (fallback, 0, *index)
+                });
+            (
+                LirInstr::FieldStore {
+                    base: a(ctx, 0)?,
+                    index: retained_index,
+                    ty: stored_ty,
+                    offset,
+                    value,
+                },
+                true,
+            )
+        }
         Project { index, .. } => {
             let base_ty = ins.operands.first().and_then(|v| value_types.get(v));
             let declared = ins
@@ -2586,6 +2615,9 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                     }
                     LirInstr::Field { base, .. } => {
                         check_lir_value(defined, &f.name, r.id, *base, &site)?;
+                    }
+                    LirInstr::FieldStore { base, value, .. } => {
+                        check_lir_values(defined, &f.name, r.id, [*base, *value], &site)?;
                     }
                     LirInstr::Call { args, .. } => {
                         check_lir_values(

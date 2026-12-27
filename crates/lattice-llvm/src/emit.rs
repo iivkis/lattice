@@ -1994,6 +1994,39 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             );
             let _ = index; // the source index is retained for the VM's Agg view
         }
+        LirInstr::FieldStore {
+            base,
+            index,
+            ty,
+            offset,
+            value,
+        } => {
+            // The mirror of `Field`: one byte-addressed store at the same L4
+            // offset, then the base again as the result. Producing the base
+            // keeps `p.f = e` a place *update* in the lowering rather than a
+            // rebinding of the field: a borrowed place writes through the same
+            // pointer, and a value aggregate is rebuilt by the VM.
+            let v = d("fieldset");
+            if let Some(dst) = dst {
+                e.types
+                    .insert(dst, e.types.get(base).cloned().unwrap_or(LirTy::Unit));
+            }
+            let _ = writeln!(
+                e.out,
+                "  %fsoff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {offset}"
+            );
+            let _ = writeln!(
+                e.out,
+                "  store {} %v{value}, ptr %fsoff{tag}, align {}",
+                ir_ty(ty),
+                ty.align().unwrap_or(1).max(1)
+            );
+            let _ = index; // the source index is retained for the VM's Agg view
+            let _ = writeln!(
+                e.out,
+                "  {v} = getelementptr inbounds i8, ptr %v{base}, i64 0"
+            );
+        }
         LirInstr::Update {
             ptr,
             index,

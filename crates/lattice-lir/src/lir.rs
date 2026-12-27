@@ -245,6 +245,18 @@ pub enum LirInstr {
         /// Byte offset in the declared aggregate layout (L4).
         offset: u32,
     },
+    /// Static field replacement (§3.4 `p.f = e`): `value` becomes field
+    /// `index` of `base`, at the same L4 offset `Field` reads it from. The
+    /// instruction produces the updated aggregate so the lowering can rebind
+    /// the place's root: a value aggregate is rebuilt, a borrowed one is
+    /// written through and the produced value is that same pointer.
+    FieldStore {
+        base: LirValue,
+        index: u32,
+        ty: LirTy,
+        offset: u32,
+        value: LirValue,
+    },
     /// Direct call by canonical hash, a runtime builtin, or a bind symbol.
     /// Both sides of the ABI are explicit: no argument or result is inferred
     /// from the spelling of `target` (L3).
@@ -308,7 +320,9 @@ impl LirInstr {
             LirInstr::Alloca { .. } | LirInstr::Alloc { .. } | LirInstr::Free(_) => "alloc",
             LirInstr::Load { .. } | LirInstr::Store { .. } | LirInstr::Update { .. } => "mem",
             LirInstr::Len(_) => "len",
-            LirInstr::Construct { .. } | LirInstr::Field { .. } => "aggregate",
+            LirInstr::Construct { .. } | LirInstr::Field { .. } | LirInstr::FieldStore { .. } => {
+                "aggregate"
+            }
             LirInstr::Call { .. } => "call",
             LirInstr::Zeroize(_) => "zeroize",
             LirInstr::Reduce { .. } => "reduce",

@@ -8,10 +8,12 @@
 //!
 //! The shape this file pins is the one §12.1's formatting sink needs:
 //! a type holding an `own String` and a `&mut self` method that appends to that
-//! field through the field's own `&mut self` method. That is the only way to
-//! mutate a receiver today — assigning to a field path is D-79, not this file —
-//! so the receiver fix is worth exactly what this program shows: the mutation
-//! reaches the caller's value, in both executors, with the same bytes.
+//! field through the field's own `&mut self` method. Field places exist now
+//! (`p.f = e`, DEVIATIONS D-79), but a store *through a borrow* is still refused
+//! — `self.text = …` is `E2007/THROUGH_BORROW` — so a receiver is mutated
+//! through `&mut`-methods of its fields, and this file is worth exactly what it
+//! shows: the mutation reaches the caller's value, in both executors, with the
+//! same bytes.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -130,10 +132,10 @@ fn a_mut_receiver_agrees_between_the_executors() {
 }
 
 /// A `&mut self` method in a trait impl is the same receiver form, and the call
-/// reaches the impl. It is driven **concretely** here: dispatch through a `T:
-/// Fill` bound is a different hole (`E5005/VM: no such function Fill::fill`,
-/// DEVIATIONS D-80), and mixing the two would make this file fail for a reason
-/// it does not describe.
+/// reaches the impl. It is driven **concretely** here; dispatch through a `T:
+/// Fill` bound is `crates/lattice-cli/tests/trait_dispatch.rs` (D-80, closed),
+/// and mixing the two would make this file fail for a reason it does not
+/// describe.
 #[test]
 fn a_mut_receiver_works_in_a_trait_impl() {
     let src = r#"pub trait Fill { fn fill(&mut self, piece: &str) -> u64 eff() cost(time <= 16, work <= 16, mem <= 64); }

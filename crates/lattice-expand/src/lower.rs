@@ -187,6 +187,39 @@ struct Bind {
     /// operand itself did not change.
     generation: u64,
     is_state: bool,
+    /// Declared `let mut`. §3.4 makes the root of an assignment place required
+    /// to be `mut`, and that is a property of the declaration, not of the type.
+    mutable: bool,
+}
+
+/// One level of a place store, kept while the walk runs and replayed outwards
+/// (inner projection first) once the new value is known (§3.4 `p.f = e`).
+enum PlaceStore {
+    Field {
+        index: u32,
+        base: u32,
+        base_ty: Type,
+    },
+    Index {
+        base: u32,
+        index: u32,
+        elem_ty: Type,
+        base_ty: Type,
+    },
+}
+
+/// What a place walk needs from `xs[i]` (§3.1 `Place`, §3.3 index obligations).
+enum IndexPlace {
+    /// `xs[lo..hi]`: a slice view, never an assignable place.
+    Slice(Typed),
+    /// `xs[i]`: the receiver, the index operand (evaluated once) and the
+    /// element type, with the bounds/width obligations already emitted.
+    Element {
+        base: u32,
+        index: u32,
+        elem_ty: Type,
+        label: Label,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -923,6 +956,64 @@ fn division_sign_across(num: &LinExpr, contexts: &[Vec<LinExpr>]) -> DivisionSig
         }
     }
     combined.unwrap_or(DivisionSign::Unknown)
+}
+
+/// Replace every occurrence of the trait placeholder `Self` with `ty`.
+///
+/// A trait method reached through a type parameter (`t: &T`, `T: Trait`) has the
+/// trait's declaration as its signature, where `Self` means the implementing
+/// type. At the call site that place is taken by the parameter itself, so the
+/// recorded signature must say `T`, not `Self`: monomorphisation substitutes the
+/// parameter afterwards, and `Self` would survive it (D-80).
+fn substitute_self_with(ty: &Type, replacement: &Type) -> Type {
+    match &ty.kind {
+        TypeKind::Path { path, args } => {
+            if head_name(ty) == "Self" {
+                return replacement.clone();
+            }
+            Type::new(
+                TypeKind::Path {
+                    path: path.clone(),
+                    args: args
+                        .iter()
+                        .map(|arg| match arg {
+                            TypeArg::Type(inner) => {
+                                TypeArg::Type(substitute_self_with(inner, replacement))
+                            }
+                            other => other.clone(),
+                        })
+                        .collect(),
+                },
+                ty.span,
+            )
+        }
+        TypeKind::Own(inner) => Type::new(
+            TypeKind::Own(Box::new(substitute_self_with(inner, replacement))),
+            ty.span,
+        ),
+        TypeKind::Borrow {
+            lifetime,
+            mutable,
+            inner,
+        } => Type::new(
+            TypeKind::Borrow {
+                lifetime: lifetime.clone(),
+                mutable: *mutable,
+                inner: Box::new(substitute_self_with(inner, replacement)),
+            },
+            ty.span,
+        ),
+        TypeKind::Tuple(items) => Type::new(
+            TypeKind::Tuple(
+                items
+                    .iter()
+                    .map(|item| substitute_self_with(item, replacement))
+                    .collect(),
+            ),
+            ty.span,
+        ),
+        _ => ty.clone(),
+    }
 }
 
 /// Division rewrite with an explicitly supplied, checked hypothesis context.
@@ -2510,6 +2601,14 @@ fn collect_quantifier_candidates_in_block(block: &Block, out: &mut Vec<Expr>) {
                 }
             }
             Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
+            Stmt::AssignPlace { place, value, .. } => {
+                for step in &place.steps {
+                    if let lattice_ast::surface::PlaceStep::Index(index) = step {
+                        collect_quantifier_candidates(index, out);
+                    }
+                }
+                collect_quantifier_candidates(value, out);
+            }
         }
     }
     if let Some(tail) = &block.tail {
@@ -3112,6 +3211,15 @@ fn assigned_names(block: &Block, out: &mut BTreeSet<String>) {
         match stmt {
             Stmt::Assign { name, value, .. } => {
                 out.insert(name.name.clone());
+                assigned_names_in_expr(value, out);
+            }
+            Stmt::AssignPlace { place, value, .. } => {
+                out.insert(place.root.name.clone());
+                for step in &place.steps {
+                    if let lattice_ast::surface::PlaceStep::Index(index) = step {
+                        assigned_names_in_expr(index, out);
+                    }
+                }
                 assigned_names_in_expr(value, out);
             }
             Stmt::Let { value, .. }
@@ -4657,6 +4765,7 @@ impl<'a> Lowerer<'a> {
                     span,
                     generation,
                     is_state,
+                    mutable: false,
                 },
             );
         }
@@ -4665,6 +4774,16 @@ impl<'a> Lowerer<'a> {
     fn binding_span(&mut self, name: &str, span: Span) {
         if let Some(b) = self.env.last_mut().and_then(|s| s.get_mut(name)) {
             b.span = span;
+        }
+    }
+
+    /// Record that `name` was declared `let mut` (§3.4 places).
+    fn mark_mutable(&mut self, name: &str, mutable: bool) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(b) = scope.get_mut(name) {
+                b.mutable = mutable;
+                return;
+            }
         }
     }
 
@@ -8799,11 +8918,13 @@ impl<'a> Lowerer<'a> {
                 ty,
                 value,
                 by,
+                mutable,
                 span,
             } => {
                 if let Some(t) = ty {
                     check_literal_against(t, value)?;
                 }
+                let declared_mutable = *mutable;
                 // A `par` introduces its lane names in the enclosing scope. If
                 // this `let` pattern binds those same names, let the pattern do
                 // the binding instead of declaring each name a second time.
@@ -8832,6 +8953,11 @@ impl<'a> Lowerer<'a> {
                 {
                     self.mark_view(&name.name, &owner);
                 }
+                if let Pattern::Bind(name) = pattern {
+                    if declared_mutable {
+                        self.mark_mutable(&name.name, true);
+                    }
+                }
                 let rebound = self.rebound_ghost.clone();
                 self.record_value_facts(pattern, value, &ty, &rebound);
                 self.link_call_result_for_value(pattern, value, &v);
@@ -8846,6 +8972,12 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(Typed::unit(*span))
             }
+            Stmt::AssignPlace {
+                place,
+                op,
+                value,
+                span,
+            } => self.lower_place_assign(place, *op, value, *span),
             Stmt::Assign { name, value, span } => {
                 if self.fixed.contains(&name.name) {
                     return Err(Diagnostic::new(
@@ -8856,6 +8988,10 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_ASSIGNABLE"));
                 }
                 let existing = self.lookup(&name.name).cloned();
+                // A bare local keeps D-64's SSA rebinding, including for a
+                // binding that is not `mut`: the corpus relies on it, and §3.4's
+                // root-`mut` rule (`E2007`) is enforced for the place forms that
+                // actually mutate an aggregate (DEVIATIONS D-79).
                 if let Some(b) = existing.as_ref() {
                     check_literal_against(&b.ty, value)?;
                 }
@@ -11328,9 +11464,309 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lower `Place AssignOp Expr ";"` (§3.1, §3.4).
+    ///
+    /// The place is walked once: field reads and the index `Op::Read` are
+    /// emitted here, so an index subexpression is evaluated exactly once even
+    /// for a compound operator, and the §3.3 obligations of `p[i]` are
+    /// discharged by the same code that guards a read. The store then rebuilds
+    /// the aggregate outwards — `Op::FieldSet` for a field, `Op::Write` for an
+    /// index — and the root binding is rebound to the outermost result, which is
+    /// what makes the update visible to the rest of the function.
+    fn lower_place_assign(
+        &mut self,
+        place: &lattice_ast::surface::Place,
+        op: lattice_ast::surface::AssignOp,
+        value: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let root = place.root.name.clone();
+        let Some(binding) = self.lookup(&root).cloned() else {
+            return Err(self.unknown_name(&root, place.root.span));
+        };
+        if self.fixed.contains(&root) {
+            return Err(Diagnostic::new(
+                ErrorCode::Borrow,
+                span,
+                format!("`{root}` is a loop index and is not assignable"),
+            )
+            .with_subcode("NOT_ASSIGNABLE"));
+        }
+        // A store *through a borrow* is refused rather than miscompiled: the VM
+        // holds an aggregate by value, so `self.total = …` would write into the
+        // callee's copy while the native backend writes through the pointer, and
+        // the two executors would disagree. Writing into a `mut` value and
+        // returning it is the supported form (DEVIATIONS D-79).
+        if matches!(binding.ty.kind, TypeKind::Borrow { .. }) {
+            return Err(Diagnostic::new(
+                ErrorCode::MutBorrow,
+                place.root.span,
+                format!(
+                    "assignment through the borrow `{root}` is not implemented: the VM holds an \
+                     aggregate by value, so the write would not reach the owner (DEVIATIONS D-79). \
+                     Assign into a `let mut` value and return it instead"
+                ),
+            )
+            .with_subcode("THROUGH_BORROW"));
+        }
+        // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)".
+        if !binding.mutable {
+            return Err(Diagnostic::new(
+                ErrorCode::MutBorrow,
+                place.root.span,
+                format!(
+                    "the root of an assignment place must be declared `mut`: `{root}` is not, so \
+                     assigning into its fields or elements would mutate it (§3.4)"
+                ),
+            )
+            .with_subcode("IMMUTABLE_PLACE"));
+        }
+        let place_ty = self.place_type(place).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("the assignment place `{root}` has no closed type"),
+            )
+            .with_subcode("TYPE_MISMATCH")
+        })?;
+        // §3.4: the old value of the place must already have been consumed — a
+        // live `own` slot is a leak, and Copy values may be overwritten freely.
+        if self.table.is_linear(&place_ty) {
+            return Err(Diagnostic::new(
+                ErrorCode::Leak,
+                span,
+                format!(
+                    "assignment to `{}` replaces a live `own` value; consume it first (§3.4)",
+                    expr_text(&place.as_expr())
+                ),
+            )
+            .with_subcode("LEAK"));
+        }
+        // §3.4: "`e` is evaluated first". Both operators pay it before the
+        // place's projections are read, so a printing value and a printing index
+        // appear in that order and the old value of the place is still there
+        // when the new one is computed.
+        let written = self.lower_expr_expected(value, Some(&place_ty))?;
+        // Walk the place: reads and index operands, once, in source order.
+        let mut base = self.use_binding(&root, place.root.span, false)?;
+        let mut prefix = Expr::new(
+            ExprKind::Path {
+                path: Path::new(vec![place.root.clone()], place.root.span),
+                args: Vec::new(),
+            },
+            place.root.span,
+        );
+        let mut stores: Vec<PlaceStore> = Vec::new();
+        for step in &place.steps {
+            match step {
+                lattice_ast::surface::PlaceStep::Field(field) => {
+                    let base_ty = base.ty.clone();
+                    let head = head_name(&base_ty);
+                    let Some(info) = self.table.structs.get(&head) else {
+                        return Err(
+                            self.unknown_name(&format!("{head}.{}", field.name), field.span)
+                        );
+                    };
+                    let Some(index) = info.fields.iter().position(|(n, _)| n == &field.name) else {
+                        return Err(
+                            self.unknown_name(&format!("{head}.{}", field.name), field.span)
+                        );
+                    };
+                    let field_ty = info
+                        .fields
+                        .get(index)
+                        .map(|(_, ty)| {
+                            let subs = info
+                                .generic_arities
+                                .iter()
+                                .zip(type_args(&base_ty))
+                                .map(|(n, a)| (n.clone(), a.clone()))
+                                .collect();
+                            substitute(ty, &subs)
+                        })
+                        .unwrap_or_else(|| path_type("?", field.span));
+                    let operand = self.materialise(&base);
+                    let v = self.emit_typed(
+                        Op::Field {
+                            index: index as u32,
+                            ty: head.clone(),
+                        },
+                        vec![operand],
+                        vec![LitVal::Sym(field.name.clone())],
+                        field_ty.clone(),
+                    );
+                    base = Typed {
+                        op: Operand::Value(v),
+                        ty: field_ty,
+                        label: base.label,
+                    };
+                    stores.push(PlaceStore::Field {
+                        index: index as u32,
+                        base: operand,
+                        base_ty,
+                    });
+                    prefix = Expr::new(
+                        ExprKind::Field {
+                            recv: Box::new(prefix),
+                            name: field.clone(),
+                        },
+                        span,
+                    );
+                }
+                lattice_ast::surface::PlaceStep::Index(index) => {
+                    let parts = self.lower_index_parts(
+                        &prefix,
+                        Some(base.clone()),
+                        index,
+                        &None,
+                        &None,
+                        span,
+                    )?;
+                    let (read_base, read_index, elem_ty, label) = match parts {
+                        IndexPlace::Element {
+                            base,
+                            index,
+                            elem_ty,
+                            label,
+                        } => (base, index, elem_ty, label),
+                        IndexPlace::Slice(_) => {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                index.span,
+                                "a slice view is not an assignable place: `p[lo..hi] = e` has no \
+                                 element to store into",
+                            )
+                            .with_subcode("NOT_ASSIGNABLE"));
+                        }
+                    };
+                    let v = self.emit_typed(
+                        Op::Read {
+                            ty: type_key(&elem_ty),
+                        },
+                        vec![read_base, read_index],
+                        vec![],
+                        elem_ty.clone(),
+                    );
+                    let base_ty = base.ty.clone();
+                    stores.push(PlaceStore::Index {
+                        base: read_base,
+                        index: read_index,
+                        elem_ty: elem_ty.clone(),
+                        base_ty,
+                    });
+                    base = Typed {
+                        op: Operand::Value(v),
+                        ty: elem_ty,
+                        label,
+                    };
+                    prefix = Expr::new(
+                        ExprKind::Index {
+                            recv: Box::new(prefix),
+                            index: index.clone(),
+                            range_end: None,
+                            ty_arg: None,
+                        },
+                        span,
+                    );
+                }
+            }
+        }
+        let stored = match op.binary() {
+            None => {
+                self.check_typed(&place_ty, &written, value)?;
+                written
+            }
+            Some(binary) => {
+                // `p op= e` is `p = p op e` (§3.4). Both sides are already
+                // lowered — the value first, then the place's projections — so
+                // the arithmetic path sees values, not expressions, and no
+                // subexpression is evaluated twice.
+                self.lower_binary_with(
+                    &binary,
+                    Some(base.clone()),
+                    Some(written),
+                    &prefix,
+                    value,
+                    span,
+                )?
+            }
+        };
+        let mut updated = self.materialise(&stored);
+        let label = stored.label.join(base.label);
+        for store in stores.iter().rev() {
+            match store {
+                PlaceStore::Field {
+                    index,
+                    base,
+                    base_ty,
+                } => {
+                    let v = self.emit_typed(
+                        Op::FieldSet {
+                            index: *index,
+                            ty: head_name(base_ty),
+                        },
+                        vec![*base, updated],
+                        vec![],
+                        base_ty.clone(),
+                    );
+                    updated = v;
+                }
+                PlaceStore::Index {
+                    base,
+                    index,
+                    elem_ty,
+                    base_ty,
+                } => {
+                    let v = self.emit_typed(
+                        Op::Write {
+                            ty: type_key(elem_ty),
+                        },
+                        vec![*base, *index, updated],
+                        vec![],
+                        base_ty.clone(),
+                    );
+                    updated = v;
+                }
+            }
+        }
+        // The root now denotes the rebuilt aggregate.
+        self.next_binding_generation += 1;
+        let generation = self.next_binding_generation;
+        for scope in self.env.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(&root) {
+                entry.op = Operand::Value(updated);
+                entry.generation = generation;
+                entry.label = label;
+                break;
+            }
+        }
+        self.invalidate_value_facts(&root);
+        Ok(Typed::unit(span))
+    }
+
     fn lower_binary(
         &mut self,
         op: &BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        self.lower_binary_with(op, None, None, lhs, rhs, span)
+    }
+
+    /// `lower_binary` with operands that are already lowered.
+    ///
+    /// A compound assignment (§3.4 `p op= e`) has a left operand that is a
+    /// *place*: evaluating it as an expression again would evaluate its index
+    /// subexpressions twice and could consume an `own` binding a second time.
+    /// Passing the lowered values keeps the arithmetic — including the checked
+    /// overflow and divisor obligations — identical to `p = p op e`, while the
+    /// source expressions are still handed in for goal naming.
+    fn lower_binary_with(
+        &mut self,
+        op: &BinOp,
+        lhs_value: Option<Typed>,
+        rhs_value: Option<Typed>,
         lhs: &Expr,
         rhs: &Expr,
         span: Span,
@@ -11443,8 +11879,14 @@ impl<'a> Lowerer<'a> {
                 })
             }
             BinOp::Div | BinOp::Rem => {
-                let a = self.lower_expr(lhs)?;
-                let b = self.lower_expr(rhs)?;
+                let a = match lhs_value.clone() {
+                    Some(t) => t,
+                    None => self.lower_expr(lhs)?,
+                };
+                let b = match rhs_value.clone() {
+                    Some(t) => t,
+                    None => self.lower_expr(rhs)?,
+                };
                 self.check_binary(op, &a, &b, span)?;
                 // The literal-divisor decision below reads the operand *before*
                 // unification turns a literal into a cast constant (§2: an
@@ -11609,11 +12051,17 @@ impl<'a> Lowerer<'a> {
                 })
             }
             _ => {
-                let a = self.lower_expr(lhs)?;
+                let a = match lhs_value.clone() {
+                    Some(t) => t,
+                    None => self.lower_expr(lhs)?,
+                };
                 // Direct calls record their own contracts while their operands
                 // are lowered.  In particular, the left call is checked before
                 // the right operand contributes any ghost facts.
-                let b = self.lower_expr(rhs)?;
+                let b = match rhs_value.clone() {
+                    Some(t) => t,
+                    None => self.lower_expr(rhs)?,
+                };
                 self.check_binary(op, &a, &b, span)?;
                 // Arithmetic runs at one width (§4): `b + a` with `b: u64`,
                 // `a: u32` widens `a` here instead of reaching the backend as a
@@ -13966,6 +14414,9 @@ impl<'a> Lowerer<'a> {
             .as_ref()
             .map(|sig| self.generic_substitutions(sig, &explicit, &actual, None))
             .unwrap_or_default();
+        if let Some(sig) = &sig {
+            self.check_generic_bounds(sig, &call_generic_args, span)?;
+        }
         let ty = if let Some(sig) = sig {
             let (ret, _) = self.instantiate(&sig, &explicit, &actual, None);
             ret
@@ -14079,6 +14530,65 @@ impl<'a> Lowerer<'a> {
             &BTreeMap::new(),
         );
         Ok(typed)
+    }
+
+    /// Check that the actual type arguments of a call satisfy the callee's
+    /// declared trait bounds (§4.1, §12.1).
+    ///
+    /// A bound is an obligation at every instantiation, not a hint. Before this
+    /// check `drive[T: Peek](x: &T)` accepted a `Q` with no `impl Peek`,
+    /// monomorphised to a call of the nonexistent `Q::peek`, and the program
+    /// either died in a backend (`E5005/VM`) or, for a generic the compiler
+    /// dropped, reported nothing at all (D-80).
+    ///
+    /// Only traits that carry a declaration and only closed actual types are
+    /// decided here: an open parameter is the caller's own bound, and the
+    /// structural predicates (`Copy`, `Pod`, `Send`, …) are derived by §4.1
+    /// rules rather than by an `impl` item.
+    fn check_generic_bounds(
+        &self,
+        sig: &FnSignature,
+        substitutions: &BTreeMap<String, TypeArg>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        for generic in &sig.generics {
+            let lattice_ast::surface::GenericParam::Type(param, bounds) = generic else {
+                continue;
+            };
+            let Some(TypeArg::Type(actual)) = substitutions.get(&param.name) else {
+                continue;
+            };
+            let actual = actual.strip_mode().clone();
+            let head = head_name(&actual);
+            if head.is_empty() || head == "?" || self.generic_names.contains(&head) {
+                continue;
+            }
+            for bound in bounds {
+                let Some(trait_name) = bound.path.segments.last().map(|id| id.name.clone()) else {
+                    continue;
+                };
+                if !self.table.trait_methods.contains_key(&trait_name) {
+                    continue;
+                }
+                if self
+                    .table
+                    .trait_impls
+                    .contains(&(trait_name.clone(), head.clone()))
+                {
+                    continue;
+                }
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{head}` does not implement `{trait_name}`, which `{}` requires of `{}`",
+                        sig.symbol, param.name
+                    ),
+                )
+                .with_subcode("TRAIT_IMPL_MISSING"));
+            }
+        }
+        Ok(())
     }
 
     fn generic_substitutions(
@@ -14607,6 +15117,30 @@ impl<'a> Lowerer<'a> {
             }
         }
         None
+    }
+
+    /// The type of a place without lowering it (§3.1 `Place`). A store needs the
+    /// destination type *before* the value is lowered, and an `own` replacement
+    /// is decided on that same type, so the walk here is type-only.
+    fn place_type(&self, place: &lattice_ast::surface::Place) -> Option<Type> {
+        let mut ty = self.lookup(&place.root.name)?.ty.clone();
+        for step in &place.steps {
+            match step {
+                lattice_ast::surface::PlaceStep::Field(name) => {
+                    let info = self.table.structs.get(&head_name(&ty))?;
+                    let field = info.fields.iter().find(|(n, _)| n == &name.name)?.1.clone();
+                    let subs = info
+                        .generic_arities
+                        .iter()
+                        .zip(type_args(&ty))
+                        .map(|(n, a)| (n.clone(), a.clone()))
+                        .collect();
+                    ty = substitute(&field, &subs);
+                }
+                lattice_ast::surface::PlaceStep::Index(_) => ty = elem_of(&ty)?,
+            }
+        }
+        Some(ty)
     }
 
     fn receiver_type(&self, recv: &Expr) -> Option<Type> {
@@ -15149,18 +15683,47 @@ impl<'a> Lowerer<'a> {
             let custom_free = name == "free" && !free_intrinsic;
             if !matches!(name, "free" | "close" | "drop") || custom_free {
                 let (ret, instantiated) = self.instantiate(sig, type_args, &actual, Some(&r.ty));
-                let target = if sig.symbol.starts_with("core::") {
+                // A trait method reached through a type parameter is not a
+                // runtime symbol: the trait declares a signature, and the body
+                // that will run belongs to whatever type the parameter becomes.
+                // Emitting `Peek::peek` here made a generic function compile and
+                // then die in the VM (`no such function Peek::peek`). The call
+                // is emitted on the *parameter* instead (`T::peek`), so
+                // monomorphisation rewrites it to the instance's `P::peek` by the
+                // same substitution that already closes `T::default` (D-80).
+                let parameter_receiver = self.generic_bounds.contains_key(&head)
+                    && sig.owner.as_ref().is_some_and(|owner| {
+                        self.table.trait_methods.contains_key(owner)
+                            || self.table.standard_trait(owner, &name).is_some()
+                    });
+                let target = if parameter_receiver {
+                    format!("{head}::{name}")
+                } else if sig.symbol.starts_with("core::") {
                     format!("{head}::{name}")
                 } else {
                     sig.symbol.clone()
                 };
-                let call_params = sig
+                // The trait's own `Self` is the parameter here, so a signature
+                // that mentions it must be read as mentioning `T` — otherwise a
+                // `-> Self` method would carry an uninstantiable return type into
+                // the instance.
+                let receiver_param = r.ty.strip_mode().clone();
+                let self_substitute = |ty: &Type| -> Type {
+                    if parameter_receiver {
+                        substitute_self_with(ty, &receiver_param)
+                    } else {
+                        ty.clone()
+                    }
+                };
+                let call_params: Vec<Type> = sig
                     .params
                     .iter()
                     .zip(instantiated)
                     .filter(|(p, _)| !matches!(p.kind, ParamKind::AttrOnly(_)))
                     .map(|(_, ty)| ty.unwrap_or_else(|| path_type("?", span)))
+                    .map(|ty| self_substitute(&ty))
                     .collect();
+                let ret = self_substitute(&ret);
                 let generic_args = self.generic_substitutions(sig, type_args, &actual, Some(&r.ty));
                 let v = self.emit(
                     Op::Call {
@@ -15417,11 +15980,57 @@ impl<'a> Lowerer<'a> {
         ty_arg: &Option<Type>,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        match self.lower_index_parts(recv, None, index, range_end, ty_arg, span)? {
+            IndexPlace::Slice(t) => Ok(t),
+            IndexPlace::Element {
+                base,
+                index,
+                elem_ty,
+                label,
+            } => {
+                let v = self.emit_typed(
+                    Op::Read {
+                        ty: type_key(&elem_ty),
+                    },
+                    vec![base, index],
+                    vec![],
+                    elem_ty.clone(),
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: elem_ty,
+                    label,
+                })
+            }
+        }
+    }
+
+    /// The receiver, index operand and element type of `xs[i]`, with the §3.3
+    /// index obligations already discharged.
+    ///
+    /// A place store (§3.4 `p[i] = e`) needs exactly these pieces and must not
+    /// read the element it is about to replace, nor evaluate the index twice,
+    /// so the shared prologue lives here and `lower_index` adds the read.
+    /// `pre_lowered` lets a place walk hand in the receiver it has already
+    /// lowered.
+    #[allow(clippy::too_many_arguments)] // mirrors `lower_index`, which the place walk reuses
+    fn lower_index_parts(
+        &mut self,
+        recv: &Expr,
+        pre_lowered: Option<Typed>,
+        index: &Expr,
+        range_end: &Option<Option<Box<Expr>>>,
+        ty_arg: &Option<Type>,
+        span: Span,
+    ) -> Result<IndexPlace, Diagnostic> {
         // Indexing *reads through a borrow* (§4.3): `arr[i]` does not consume
         // an `own` array, so `let arr = arr.with(i, v)` is legal after reading
         // elements of the old one. Moving an element out of an array of owned
         // values is not modelled here (see DEVIATIONS D-28).
-        let r = self.lower_borrowed_receiver(recv)?;
+        let r = match pre_lowered {
+            Some(t) => t,
+            None => self.lower_borrowed_receiver(recv)?,
+        };
         let base = self.materialise(&r);
         // An index is an index/length context, not a use of the array's
         // element type or of the function's return type. In particular, the
@@ -15487,11 +16096,11 @@ impl<'a> Lowerer<'a> {
                 );
                 self.obligation(ObligationKind::Index, g, span, "lia", None);
             }
-            return Ok(Typed {
+            return Ok(IndexPlace::Slice(Typed {
                 op: Operand::Lit(LitVal::Unit),
                 ty: Type::new(TypeKind::Slice(Box::new(elem_ty)), span),
                 label: r.label,
-            });
+            }));
         }
         // Obligation: index in bounds (`i < len`), plus `0 <= i` when the type
         // of the index is a plain unsigned scalar.
@@ -15529,17 +16138,10 @@ impl<'a> Lowerer<'a> {
                 instr: before,
             }),
         );
-        let v = self.emit_typed(
-            Op::Read {
-                ty: type_key(&elem_ty),
-            },
-            vec![base, idx_op],
-            vec![],
-            elem_ty.clone(),
-        );
-        Ok(Typed {
-            op: Operand::Value(v),
-            ty: elem_ty,
+        Ok(IndexPlace::Element {
+            base,
+            index: idx_op,
+            elem_ty,
             label: r.label,
         })
     }

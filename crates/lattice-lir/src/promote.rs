@@ -117,6 +117,12 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                 }
                 LirInstr::Copy(value) | LirInstr::Free(value) => mark(*value),
                 LirInstr::Cast { value, .. } | LirInstr::Field { base: value, .. } => mark(*value),
+                // A field store keeps the base's identity as its result, so the
+                // base is treated exactly like an aggregate update's pointer.
+                LirInstr::FieldStore { base, value, .. } => {
+                    mark(*base);
+                    mark(*value);
+                }
                 LirInstr::Construct { args, .. }
                 | LirInstr::ValuedParJoin { args, .. }
                 | LirInstr::Reduce { args, .. }

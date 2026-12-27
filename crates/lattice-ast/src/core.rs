@@ -465,6 +465,15 @@ pub enum Op {
         index: u32,
         ty: String,
     },
+    /// Static field replacement (§3.4 `p.f = e`): operand 1 becomes field
+    /// `index` of operand 0, and the result is the updated aggregate. The
+    /// result keeps the operand's type, so the caller rebinds the place's root:
+    /// a value aggregate is rebuilt, while a borrow is written through the same
+    /// pointer and the rebinding is the identity.
+    FieldSet {
+        index: u32,
+        ty: String,
+    },
     Project {
         index: u32,
         variants: u32,
@@ -606,6 +615,7 @@ impl Op {
             MutexUnlock => "mutex_unlock",
             Construct { .. } => "construct",
             Field { .. } => "field",
+            FieldSet { .. } => "field_set",
             Project { .. } => "project",
             Inject { .. } => "inject",
             Tuple(_) => "tuple",

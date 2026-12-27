@@ -1,0 +1,411 @@
+//! Places and compound assignment (SPEC §3.1 `Place`/`AssignOp`, §3.4; G-06).
+//!
+//! §3.1 gives a statement the form `Place AssignOp Expr ";"` with
+//! `Place ::= IDENT ("." IDENT | "[" Expr "]")*` and the six operators `=`,
+//! `+=`, `-=`, `*=`, `/=`, `%=`. The implementation knew only `IDENT "=" Expr`:
+//! every other form died in the parser with `E1002 expected an expression,
+//! found '='`, so a `&mut self` method could not update its receiver through a
+//! field (DEVIATIONS D-79).
+//!
+//! What a store does is fixed by §3.4: the value is evaluated, the root must be
+//! `mut` (`E2007`), the index obligations of `p[i]` are the same as a read's
+//! (§3.3), and replacing a live `own` value is `E3003/LEAK`. The place's own
+//! subexpressions are evaluated **once**, which is why a compound operator is
+//! not a textual copy of `p = p op e`: the index is evaluated by the place walk
+//! and the same operand is handed to the arithmetic and to the store.
+//!
+//! A store through a *borrow* is refused (`E2007/THROUGH_BORROW`) rather than
+//! miscompiled: the VM holds an aggregate by value, so the write would land in
+//! the callee's copy while the native backend writes through the pointer. That
+//! boundary is asserted here so it cannot drift silently — closing it is the
+//! remainder of D-79.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn stdout(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).to_string()
+}
+
+fn scratch(name: &str, src: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("lat-places-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(format!("{name}.lat"));
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
+/// The program's own output (everything before `lat run`'s entry-result line).
+fn run_vm(name: &str, src: &str) -> String {
+    let p = scratch(name, src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    let text = stdout(&o);
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    match body.rsplit_once('\n') {
+        Some((printed, _result)) => format!("{printed}\n"),
+        None => String::new(),
+    }
+}
+
+fn run_native(name: &str, src: &str) -> (String, i64) {
+    let p = scratch(name, src);
+    let exe = p.with_extension("native");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "native build failed: {}{}",
+        stdout(&o),
+        stderr(&o)
+    );
+    let out = Command::new(&exe).output().expect("run native program");
+    (
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        out.status.code().unwrap_or(-1) as i64,
+    )
+}
+
+/// Both executors must print the same bytes, and the refusal rule for the same
+/// source must be the same too — one runtime is a bug report, not a proof.
+fn vm_and_native(name: &str, src: &str, expected: &str) {
+    let vm = run_vm(name, src);
+    assert_eq!(vm, expected, "vm: {vm}");
+    let (native, code) = run_native(name, src);
+    assert_eq!(native, vm, "vm and native must print the same bytes");
+    assert_eq!(code, 0);
+}
+
+fn check(name: &str, src: &str) -> (i32, String) {
+    let p = scratch(name, src);
+    let o = lat(&["check", p.to_str().unwrap()]);
+    (
+        o.status.code().unwrap_or(-1),
+        format!("{}{}", stdout(&o), stderr(&o)),
+    )
+}
+
+/// `p.f = e` and `p.f op= e` update the value the caller reads afterwards.
+#[test]
+fn a_field_store_updates_the_value() {
+    let src = r#"pub struct Counter { total: u64, hits: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut c = Counter { total: 0u64, hits: 0u64 };
+  c.total = 10u64;
+  c.total += 5u64;
+  c.hits += 1u64;
+  println!("{} {}", c.total, c.hits);
+  0
+}
+"#;
+    vm_and_native("field_store", src, "15 1\n");
+}
+
+/// All five compound operators, on a field and on an array element, with the
+/// arithmetic obligations of the corresponding binary operator.
+#[test]
+fn every_compound_operator_works() {
+    let src = r#"pub struct Acc { value: u64, rest: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 256)
+{
+  let mut a = Acc { value: 100u64, rest: 17u64 };
+  a.value += 3u64;
+  a.value -= 1u64;
+  a.value *= 2u64;
+  a.value /= 5u64;
+  a.rest %= 5u64;
+  let mut m = Arr::from_static("abcd");
+  m[0] += 1u8;
+  println!("{} {} {} {}", a.value, a.rest, m[0], m[3]);
+  0
+}
+"#;
+    vm_and_native("compound_ops", src, "40 2 98 100\n");
+}
+
+/// A chain: a field of a struct that is itself a struct, and a field that holds
+/// a fixed array.
+#[test]
+fn a_chain_of_projections_is_a_place() {
+    let nested = r#"pub struct Inner { n: u64 }
+
+pub struct Outer { inner: Inner, k: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 256)
+{
+  let mut o = Outer { inner: Inner { n: 7 }, k: 1 };
+  o.inner.n = 9u64;
+  o.inner.n += 2u64;
+  o.k *= 3u64;
+  o.k -= 1u64;
+  println!("{} {}", o.inner.n, o.k);
+  0
+}
+"#;
+    vm_and_native("nested_place", nested, "11 2\n");
+
+    let through_array = r#"pub struct Pack { bytes: Arr[u8, 4], tag: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 512)
+{
+  let mut p = Pack { bytes: Arr::from_static("abcd"), tag: 1u64 };
+  p.bytes[0] = 90u8;
+  p.bytes[3] += 2u8;
+  p.tag += 4u64;
+  println!("{} {} {}", p.bytes[0], p.bytes[3], p.tag);
+  0
+}
+"#;
+    vm_and_native("field_index_place", through_array, "90 102 5\n");
+}
+
+/// `p[i] = e` carries the §3.3 index obligations: an unguarded index is the
+/// same `E2002/UNPROVABLE` a read of `p[i]` gets, and `requires i < 4`
+/// discharges it.
+#[test]
+fn an_index_store_carries_the_index_obligations() {
+    let unguarded = r#"pub fn set(i: u64) -> u64
+  eff() cost(time <= 32, work <= 32, mem <= 64)
+{
+  let mut a = Arr::from_static("abcd");
+  a[i] = 1u8;
+  a[0] as u64
+}
+
+pub fn main() -> i64 { 0 }
+"#;
+    let (code, out) = check("index_store_unguarded", unguarded);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("E2002/UNPROVABLE"), "{out}");
+    assert!(out.contains("index into a"), "{out}");
+
+    let guarded = r#"pub fn set(i: u64) -> u64
+  requires i < 4
+  eff() cost(time <= 32, work <= 32, mem <= 64)
+{
+  let mut a = Arr::from_static("abcd");
+  a[i] = 1u8;
+  a[i] as u64
+}
+
+pub fn main() -> i64 { 0 }
+"#;
+    let (code, out) = check("index_store_guarded", guarded);
+    assert_eq!(code, 0, "{out}");
+}
+
+/// §3.4: the root of a place must be `mut`. The refusal names the rule, not the
+/// parser, and it is the same for a field and an element.
+#[test]
+fn a_non_mut_root_is_rejected() {
+    let src = r#"pub struct Counter { total: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let c = Counter { total: 0u64 };
+  c.total = 10u64;
+  println!("{}", c.total);
+  0
+}
+"#;
+    let (code, out) = check("immutable_root", src);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("E2007/IMMUTABLE_PLACE"), "{out}");
+    assert!(out.contains('c'), "{out}");
+
+    let array = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let a = Arr::from_static("abcd");
+  a[0] = 1u8;
+  println!("{}", a[0]);
+  0
+}
+"#;
+    let (code, out) = check("immutable_array_root", array);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("E2007/IMMUTABLE_PLACE"), "{out}");
+}
+
+/// Replacing a live `own` value in a field is a leak, not a silently dropped
+/// allocation (§3.4). Copy values may be overwritten freely — that is the case
+/// the tests above cover.
+#[test]
+fn replacing_a_live_own_field_is_a_leak() {
+    let src = r#"pub struct Holder { text: own String }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 128)
+{
+  let mut h = Holder { text: String::new() };
+  h.text = String::new();
+  println!("{}", h.text.len());
+  h.text.free();
+  0
+}
+"#;
+    let (code, out) = check("own_replace", src);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("E3003/LEAK"), "{out}");
+    assert!(out.contains("h.text"), "{out}");
+}
+
+/// A store whose root is a borrow is refused instead of being handed to one
+/// executor that writes through the pointer and another that does not.
+/// Closing this is the remainder of D-79, so the refusal is pinned with the
+/// reason it gives.
+#[test]
+fn a_store_through_a_borrow_is_refused() {
+    let receiver = r#"pub struct Counter { total: u64 }
+
+impl Counter {
+  fn bump(&mut self) -> u64
+    eff() cost(time <= 16, work <= 16, mem <= 16)
+  {
+    self.total += 1u64;
+    self.total
+  }
+}
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut c = Counter { total: 0u64 };
+  let n = c.bump();
+  println!("{}", n);
+  0
+}
+"#;
+    let (code, out) = check("borrow_receiver_store", receiver);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("E2007/THROUGH_BORROW"), "{out}");
+
+    let parameter = r#"pub fn store(a: &mut Arr[u8, 4], i: u64) -> u64
+  requires i < 4
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  a[i] = 1u8;
+  a[i] as u64
+}
+
+pub fn main() -> i64 { 0 }
+"#;
+    let (code, out) = check("borrow_param_store", parameter);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("E2007/THROUGH_BORROW"), "{out}");
+}
+
+/// §3.4: `p op= e` evaluates the place's own subexpressions **once**. The index
+/// here prints on every evaluation, so the count is in the output: a textual
+/// desugaring into `p = p op e` would print `idx` twice (once for the read, once
+/// for the store) and still leave the array at the wrong value.
+#[test]
+fn the_place_subexpressions_of_a_compound_store_are_evaluated_once() {
+    let src = r#"pub fn report(cap: &Cap[stdio]) -> u64
+  ensures ret < 4
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 32)
+{
+  println!("idx");
+  1u64
+}
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 128)
+{
+  let mut a = Arr::from_static("abcd");
+  a[report(cap)] += 1u8;
+  println!("{}", a[1]);
+  0
+}
+"#;
+    vm_and_native("once", src, "idx\n99\n");
+}
+
+/// The differential half: a store is executed by both backends and the printed
+/// bytes must agree, so `DIVERGED` must not appear.
+#[test]
+fn a_store_agrees_between_the_executors() {
+    let src = r#"pub struct Counter { total: u64, hits: u64 }
+
+#[test]
+fn stores_agree(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 256)
+{
+  let mut c = Counter { total: 0u64, hits: 0u64 };
+  c.total = 4u64;
+  c.total *= 3u64;
+  c.hits += 1u64;
+  let mut a = Arr::from_static("abcd");
+  a[2] = 90u8;
+  a[3] += 1u8;
+  println!("{} {} {} {}", c.total, c.hits, a[2], a[3]);
+  true
+}
+"#;
+    let p = scratch("both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = stdout(&o);
+    assert_eq!(o.status.code(), Some(0), "{}{}", text, stderr(&o));
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// §3.4 orders the two halves of a store: "`e` is evaluated first". That is
+/// observable only when both sides print, so this pins the order — the value's
+/// line, then the index's — and not just the count.
+#[test]
+fn the_value_of_a_store_is_evaluated_before_the_place_projections() {
+    let src = r#"pub fn idx(cap: &Cap[stdio]) -> u64
+  ensures ret < 4
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 32)
+{
+  println!("index");
+  1u64
+}
+
+pub fn val(cap: &Cap[stdio]) -> u8
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 32)
+{
+  println!("value");
+  97u8
+}
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 128)
+{
+  let mut a = Arr::from_static("abcd");
+  a[idx(cap)] = val(cap);
+  println!("{}", a[1]);
+  0
+}
+"#;
+    let p = scratch("order", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "value\nindex\n97\n0\n");
+}
