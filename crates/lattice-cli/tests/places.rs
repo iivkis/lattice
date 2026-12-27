@@ -23,7 +23,7 @@
 //! the VM side, so it stays `E2007/THROUGH_BORROW` — the remainder of D-79,
 //! pinned here so it cannot drift silently.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
@@ -40,8 +40,12 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).to_string()
 }
 
+/// Scratch under `target/tmp` rather than `/tmp`: these tests build native
+/// binaries (tens of megabytes per run), and a `cargo test` loop that leaves them
+/// in `/tmp` filled a 21 GB sandbox with 126 directories and 7 GB of artifacts.
+/// `CARGO_TARGET_TMPDIR` is per test binary and disappears with `cargo clean`.
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-places-{}", std::process::id()));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lat-places");
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
