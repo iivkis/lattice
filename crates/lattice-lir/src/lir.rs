@@ -206,6 +206,18 @@ pub enum LirInstr {
         count: u32,
     },
     Free(LirValue),
+    /// `base + index * sizeof(elem)`: the pointer a slice view starts at.
+    ///
+    /// A view with a non-zero start is *not* the base's identity: dropping the
+    /// start made every read through `&xs[1..3]` land on `xs[0]`, in both
+    /// executors and therefore invisibly to a differential test (DEVIATIONS
+    /// D-82). Keeping the offset as its own instruction is what makes the two
+    /// backends agree on the address of the first element.
+    Offset {
+        base: LirValue,
+        index: LirValue,
+        ty: LirTy,
+    },
     /// `*p[i]` with an explicit element type.
     Load {
         ptr: LirValue,
@@ -318,7 +330,10 @@ impl LirInstr {
             LirInstr::Bin { .. } | LirInstr::Tern { .. } | LirInstr::Un { .. } => "arith",
             LirInstr::Cast { .. } => "cast",
             LirInstr::Alloca { .. } | LirInstr::Alloc { .. } | LirInstr::Free(_) => "alloc",
-            LirInstr::Load { .. } | LirInstr::Store { .. } | LirInstr::Update { .. } => "mem",
+            LirInstr::Load { .. }
+            | LirInstr::Store { .. }
+            | LirInstr::Update { .. }
+            | LirInstr::Offset { .. } => "mem",
             LirInstr::Len(_) => "len",
             LirInstr::Construct { .. } | LirInstr::Field { .. } | LirInstr::FieldStore { .. } => {
                 "aggregate"

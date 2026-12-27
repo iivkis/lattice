@@ -1979,6 +1979,25 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 );
             }
         }
+        LirInstr::Offset { base, index, ty } => {
+            let v = d("offset");
+            if let Some(dst) = dst {
+                e.types.insert(
+                    dst,
+                    LirTy::Ptr {
+                        to: Box::new(ty.clone()),
+                        mutable: false,
+                    },
+                );
+            }
+            // A typed `gep` scales the index by the element size exactly as the
+            // VM's `Offset` does.
+            let _ = writeln!(
+                e.out,
+                "  {v} = getelementptr inbounds {}, ptr %v{base}, i64 %v{index}",
+                ir_ty(ty)
+            );
+        }
         LirInstr::Field {
             base,
             index,

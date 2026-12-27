@@ -213,6 +213,57 @@ pub fn main(cap: &Cap[stdio]) -> i64
     );
 }
 
+
+/// A view starts where its range starts. Dropping the start made every read
+/// through `&xs[1..3]` land on `xs[0]` — in both executors at once, which is why
+/// only a fixture with a non-zero start can see it (D-82).
+#[test]
+fn a_slice_view_starts_where_its_range_starts() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  let v = &xs[1u64..3u64];
+  println!("{} {}", v[0u64], v[1u64]);
+  0
+}
+"#;
+    vm_and_native("slice_start", src, "2 3\n");
+}
+
+/// The address step is the element size, not one byte: a `u16` view must land on
+/// the second half of the array, and the last element must still be readable.
+#[test]
+fn a_slice_view_scales_by_the_element_size() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let xs: Arr[u16, 4] = [10u16, 20u16, 30u16, 40u16];
+  let v = &xs[2u64..4u64];
+  println!("{} {}", v[0u64], v[1u64]);
+  0
+}
+"#;
+    vm_and_native("slice_stride", src, "30 40\n");
+}
+
+/// A shifted view is a real place: a store through it lands on the element the
+/// range names, and the neighbours are untouched.
+#[test]
+fn a_store_through_a_shifted_view_lands_on_its_first_element() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 32, work <= 32, mem <= 32)
+{
+  let mut xs: Arr[u8, 4] = [1u8, 2u8, 3u8, 4u8];
+  let v = &mut xs[1u64..3u64];
+  v[0u64] = 9u8;
+  println!("{} {} {} {}", xs[0u64], xs[1u64], xs[2u64], xs[3u64]);
+  0
+}
+"#;
+    vm_and_native("slice_store", src, "1 9 3 4\n");
+}
+
 /// Both executors must print the same bytes, and the refusal rule for the same
 /// source must be the same too — one runtime is a bug report, not a proof.
 fn vm_and_native(name: &str, src: &str, expected: &str) {

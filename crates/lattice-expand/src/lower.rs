@@ -19426,10 +19426,12 @@ fn bound_of(ty: &Type) -> Option<LinExpr> {
         TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) => return bound_of(inner),
         _ => return None,
     };
-    if !matches!(
-        head.as_str(),
-        "Arr" | "Tensor" | "Bytes" | "Vec" | "DynVec" | "ByteBuf"
-    ) {
+    // `ByteBuf[cap]` and `DynVec[T, cap]` are capacity-carrying types: their
+    // second argument is how much they *can* hold, not how much they do hold.
+    // Reading it as a length would assert `buf.len() == cap` about a buffer that
+    // is empty, so those two answer no bound and their length stays the atom the
+    // header read produces (D-01.4).
+    if !matches!(head.as_str(), "Arr" | "Tensor" | "Bytes" | "Vec") {
         return None;
     }
     let arg = args.get(1)?;

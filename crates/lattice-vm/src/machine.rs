@@ -171,39 +171,67 @@ impl Arena {
         }
     }
 
-    fn block(&self, ptr: u32) -> Result<&Block, Trap> {
-        match self.blocks.get(&ptr) {
-            Some(b) if b.live => Ok(b),
-            _ => Err(Trap::BadPointer(ptr)),
+    /// The live block that contains `ptr`, with the block's start.
+    ///
+    /// A pointer may point *inside* a block: a slice view with a non-zero start
+    /// is such a pointer, and so is a borrow of a field. Resolving by
+    /// containment is what makes an interior address a real address, the way it
+    /// is in the native model; `free` deliberately keeps requiring the exact
+    /// start, so releasing an interior pointer stays an error (DEVIATIONS D-82).
+    fn block_at(&self, ptr: u32) -> Result<(u32, &Block), Trap> {
+        if let Some(b) = self.blocks.get(&ptr) {
+            if b.live {
+                return Ok((ptr, b));
+            }
+        }
+        let (&start, b) = self
+            .blocks
+            .range(..=ptr)
+            .next_back()
+            .ok_or(Trap::BadPointer(ptr))?;
+        if b.live && (ptr as usize) < (start as usize).saturating_add(b.len) {
+            Ok((start, b))
+        } else {
+            Err(Trap::BadPointer(ptr))
         }
     }
 
+    /// Bytes from `ptr` to the end of its block: the length a view has.
     pub fn len_at(&self, ptr: u32) -> Result<usize, Trap> {
-        Ok(self.block(ptr)?.len)
+        let (start, b) = self.block_at(ptr)?;
+        Ok(b.len - (ptr as usize - start as usize))
     }
 
     pub fn read(&self, ptr: u32, offset: usize, len: usize) -> Result<&[u8], Trap> {
-        let b = self.block(ptr)?;
-        if offset + len > b.len {
-            return Err(Trap::OutOfBounds { offset, len: b.len });
+        let (start, b) = self.block_at(ptr)?;
+        let rel = (ptr - start) as usize;
+        if rel + offset + len > b.len {
+            return Err(Trap::OutOfBounds {
+                offset: rel + offset,
+                len: b.len,
+            });
         }
         let start = ptr as usize + offset;
         Ok(&self.data[start..start + len])
     }
 
     pub fn write(&mut self, ptr: u32, offset: usize, bytes: &[u8]) -> Result<(), Trap> {
-        let blen = self.block(ptr)?.len;
-        if offset + bytes.len() > blen {
-            return Err(Trap::OutOfBounds { offset, len: blen });
+        let (start, b) = self.block_at(ptr)?;
+        let rel = (ptr - start) as usize;
+        if rel + offset + bytes.len() > b.len {
+            return Err(Trap::OutOfBounds {
+                offset: rel + offset,
+                len: b.len,
+            });
         }
         let start = ptr as usize + offset;
         self.data[start..start + bytes.len()].copy_from_slice(bytes);
         Ok(())
     }
 
-    /// `ExplicitZeroize`: overwrite the whole block with zeros.
+    /// `ExplicitZeroize`: overwrite the rest of the block with zeros.
     pub fn zeroize(&mut self, ptr: u32) -> Result<(), Trap> {
-        let len = self.block(ptr)?.len;
+        let len = self.len_at(ptr)?;
         let start = ptr as usize;
         for b in &mut self.data[start..start + len] {
             *b = 0;
@@ -679,6 +707,24 @@ impl<'p> Machine<'p> {
                 let value = self.value(env, *v)?;
                 self.free_value(value)?;
                 None
+            }
+            LirInstr::Offset { base, index, ty } => {
+                // `base + index * sizeof(elem)`: the address a slice view starts
+                // at. The element type is explicit, so the VM and LLVM scale the
+                // index by the same number (DEVIATIONS D-82).
+                let p = self.value(env, *base)?;
+                let i = self.value(env, *index)?.as_int().unwrap_or(0);
+                let size = i128::from(ty.size().unwrap_or(1));
+                let Some(Value::Ptr(p)) = Some(p) else {
+                    return Err(Trap::Unsupported("offset of a non-pointer".into()));
+                };
+                let moved = i128::from(p).checked_add(i.checked_mul(size).ok_or_else(|| {
+                    Trap::Unsupported("pointer offset overflow".into())
+                })?);
+                let moved = moved.filter(|v| (0..=u32::MAX as i128).contains(v)).ok_or_else(|| {
+                    Trap::Unsupported("pointer offset out of the arena".into())
+                })?;
+                Some(Value::Ptr(moved as u32))
             }
             LirInstr::Load { ptr, index, ty } => {
                 let p = self.value(env, *ptr)?;

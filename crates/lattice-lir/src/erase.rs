@@ -421,6 +421,18 @@ fn borrow_lir_ty(inner: &Type, mutable: bool, env: &LayoutEnv) -> Option<LirTy> 
     }
 }
 
+/// The element type of a slice view: the `T` of the result's `&[T]`.
+fn view_element_ty(ins: &CoreInstr, env: &LayoutEnv) -> Option<LirTy> {
+    let mut ty = ins.result_ty.as_ref()?;
+    loop {
+        match &ty.kind {
+            TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) => ty = inner.as_ref(),
+            TypeKind::Slice(element) => return stored_lir_ty(element, env),
+            _ => return None,
+        }
+    }
+}
+
 pub fn stored_lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     if matches!(&ty.kind, TypeKind::Path { path, .. }
         if matches!(path.segments.last().map(|i| i.name.as_str()), Some("Fin" | "Nat")))
@@ -1754,18 +1766,36 @@ fn translate(
             (LirInstr::Copy(a(ctx, 0)?), true)
         }
         SliceView | CopySlice => {
-            // A slice view is a pointer value; erasure keeps the value identity.
-            (
-                LirInstr::Un {
-                    op: "slice_view".into(),
-                    operand: a(ctx, 0)?,
-                    ty: LirTy::Ptr {
-                        to: Box::new(LirTy::int(8, false)),
-                        mutable: false,
+            // A slice view is the base pointer advanced to the range's start: a
+            // zero start is the identity, any other start must move the pointer.
+            // Both cases are pointer values, so erasure keeps the value identity
+            // *and* the address.
+            let element = view_element_ty(ins, &opts.layout);
+            // `lo` is the view's first operand after the base; a literal zero
+            // start is the only case where the base *is* the view.
+            let start_is_zero = matches!(ins.lits.get(1), Some(LitVal::Int(0)));
+            let ptr_ty = LirTy::Ptr {
+                to: Box::new(element.clone().unwrap_or_else(|| LirTy::int(8, false))),
+                mutable: false,
+            };
+            match (start_is_zero, element) {
+                (false, Some(element)) if ins.operands.len() > 1 => (
+                    LirInstr::Offset {
+                        base: a(ctx, 0)?,
+                        index: a(ctx, 1)?,
+                        ty: element,
                     },
-                },
-                true,
-            )
+                    true,
+                ),
+                _ => (
+                    LirInstr::Un {
+                        op: "slice_view".into(),
+                        operand: a(ctx, 0)?,
+                        ty: ptr_ty,
+                    },
+                    true,
+                ),
+            }
         }
         Construct {
             ty,
@@ -2604,6 +2634,9 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                     | LirInstr::Len(value)
                     | LirInstr::Zeroize(value) => {
                         check_lir_value(defined, &f.name, r.id, *value, &site)?;
+                    }
+                    LirInstr::Offset { base, index, .. } => {
+                        check_lir_values(defined, &f.name, r.id, [*base, *index], &site)?;
                     }
                     LirInstr::Bin { lhs, rhs, .. } => {
                         check_lir_values(defined, &f.name, r.id, [*lhs, *rhs], &site)?;

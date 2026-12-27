@@ -116,6 +116,12 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                     mark(*value);
                 }
                 LirInstr::Copy(value) | LirInstr::Free(value) => mark(*value),
+                // A view's address is derived from the base, so the base must
+                // keep its identity (no stack promotion of the viewed object).
+                LirInstr::Offset { base, index, .. } => {
+                    mark(*base);
+                    mark(*index);
+                }
                 LirInstr::Cast { value, .. } | LirInstr::Field { base: value, .. } => mark(*value),
                 // A field store keeps the base's identity as its result, so the
                 // base is treated exactly like an aggregate update's pointer.
