@@ -13019,6 +13019,85 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// `Result[ok, err]` from a runtime condition: the `Ok` payload on the
+    /// `true` edge, the `Err` payload on the `false` edge, joined as one value.
+    ///
+    /// The payloads are evaluated in their own regions, for `lower_option_branch`'s
+    /// reason: a write that the guard forbids must not happen and be discarded.
+    fn lower_result_branch(
+        &mut self,
+        cond: ValueId,
+        result_ty: &Type,
+        span: Span,
+        ok: &mut dyn FnMut(&mut Self) -> Result<Vec<ValueId>, Diagnostic>,
+        err: &mut dyn FnMut(&mut Self) -> Result<Vec<ValueId>, Diagnostic>,
+    ) -> Result<Typed, Diagnostic> {
+        let ok_region = self.new_region("res.ok");
+        let err_region = self.new_region("res.err");
+        let join = self.new_region("res.join");
+        let current = self.regions[self.cur].id;
+        self.set_term(
+            current,
+            Terminator::Br {
+                cond,
+                then_args: vec![],
+                then_region: ok_region,
+                else_args: vec![],
+                else_region: err_region,
+            },
+        );
+
+        self.cur = self.index_of(ok_region);
+        let payload = ok(self)?;
+        let value = self.construct_variant_typed(
+            "Result",
+            "Ok",
+            result_ty.clone(),
+            payload,
+            Label::Public,
+            span,
+        );
+        let value = self.materialise(&value);
+        self.set_term(
+            ok_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![value],
+            },
+        );
+
+        self.cur = self.index_of(err_region);
+        let payload = err(self)?;
+        let value = self.construct_variant_typed(
+            "Result",
+            "Err",
+            result_ty.clone(),
+            payload,
+            Label::Public,
+            span,
+        );
+        let value = self.materialise(&value);
+        self.set_term(
+            err_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![value],
+            },
+        );
+
+        let join_index = self.index_of(join);
+        self.cur = join_index;
+        let result = self.fresh_value();
+        self.regions[join_index]
+            .params
+            .push((result, result_ty.clone()));
+        Ok(Typed {
+            op: Operand::Value(result),
+            ty: result_ty.clone(),
+            label: Label::Public,
+        })
+    }
+
     /// The fixed-capacity buffer methods of §12.2 (`StringBuf[cap]`,
     /// `ByteBuf[cap]`).
     ///
@@ -13027,10 +13106,13 @@ impl<'a> Lowerer<'a> {
     /// read or a header write — no runtime symbol, and the same two
     /// instructions in both executors.
     ///
-    /// What is *not* here needs a view of the inline bytes or a bounded append
-    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `try_push`, `try_from_str`), and
-    /// `DynVec` is not started at all: DEVIATIONS D-01.4 states each remainder
-    /// and why it is one.
+    /// `try_push` appends one byte under a guard; the guard is a real branch, so
+    /// the store and the header write happen in the region the capacity admits.
+    ///
+    /// What is *not* here needs a view of the inline bytes or a bounded copy
+    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `try_from_str`), and `DynVec` is
+    /// not started at all: DEVIATIONS D-01.4 states each remainder and why it
+    /// is one.
     fn lower_buffer_method(
         &mut self,
         name: &str,
@@ -13071,6 +13153,126 @@ impl<'a> Lowerer<'a> {
                     ty: path_type("bool", span),
                     label: Label::Public,
                 }
+            }
+            // §12.2 `try_push(&mut self, v: own T) -> Result[(), (own T, n)]`:
+            // the byte is stored at `#len` and the header grows, or the guard
+            // fails and the value comes back with the capacity — never dropped,
+            // never silently discarded. The elements of a `ByteBuf` are bytes;
+            // `StringBuf` has no `try_push` in §12.2 (it has `try_from_str`) and
+            // its element is not pinned to `u8`, so it is refused rather than
+            // guessed.
+            "try_push" => {
+                if head_name(receiver) != "ByteBuf" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`try_push` is defined for `ByteBuf[cap]`: a text buffer takes \
+                         `try_from_str`, and its element is not a `u8` by definition \
+                         (DEVIATIONS D-01.4)",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`try_push` takes exactly one argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let capacity = buffer_capacity(receiver)
+                    .and_then(|expr| lin_of(&expr))
+                    .and_then(|expr| expr.as_constant())
+                    .and_then(|capacity| u64::try_from(capacity).ok())
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            ErrorCode::Erasure,
+                            span,
+                            "`try_push` requires a concrete capacity before LIR erasure",
+                        )
+                        .with_subcode("BUFFER_CAPACITY")
+                    })?;
+                let base = ops[0];
+                let value = ops[1];
+                let index = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![base, index],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let cap_value = self.const_operand(capacity as i128, path_type("u64", span));
+                let cond = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![length, cap_value],
+                    vec![],
+                );
+                // `#len + 8` addresses the byte after the header, `#len + 1` is
+                // the new length. Both are wrapping adds on purpose: the guard
+                // above is the bound that matters, and a live length never
+                // approaches `u64::MAX`.
+                let eight = self.const_operand(8, path_type("u64", span));
+                let offset = self.emit(
+                    Op::Arith {
+                        kind: ArithKind::Add,
+                        ty: PrimTy::U64,
+                        mode: ArithMode::Wrap,
+                    },
+                    vec![length, eight],
+                    vec![],
+                );
+                let one = self.const_operand(1, path_type("u64", span));
+                let next = self.emit(
+                    Op::Arith {
+                        kind: ArithKind::Add,
+                        ty: PrimTy::U64,
+                        mode: ArithMode::Wrap,
+                    },
+                    vec![length, one],
+                    vec![],
+                );
+                let unit_ty = Type::unit(span);
+                let err_ty = Type::new(
+                    TypeKind::Tuple(vec![path_type("u8", span), path_type("u64", span)]),
+                    span,
+                );
+                let result_ty = named_type(
+                    "Result",
+                    vec![
+                        TypeArg::Type(unit_ty),
+                        TypeArg::Type(err_ty.clone()),
+                    ],
+                    span,
+                );
+                let err_ty_ok = err_ty.clone();
+                self.lower_result_branch(
+                    cond,
+                    &result_ty,
+                    span,
+                    &mut move |this| {
+                        this.emit_void(
+                            Op::Write { ty: "u8".into() },
+                            vec![base, offset, value],
+                            vec![],
+                        );
+                        let zero = this.const_operand(0, path_type("u64", span));
+                        this.emit_void(
+                            Op::Write { ty: "u64".into() },
+                            vec![base, zero, next],
+                            vec![],
+                        );
+                        Ok(Vec::new())
+                    },
+                    &mut move |this| {
+                        let tuple = this.emit_typed(
+                            Op::Tuple(2),
+                            vec![value, cap_value],
+                            Vec::new(),
+                            err_ty_ok.clone(),
+                        );
+                        Ok(vec![tuple])
+                    },
+                )?
             }
             // §12.2 `clear(&mut self)`: reset the length, keep the allocation.
             // The bytes are not touched — they are not live past the length, and

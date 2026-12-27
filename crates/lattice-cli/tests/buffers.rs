@@ -6,9 +6,11 @@
 //! write that leaves the allocation and the `own` binding alone — a method that
 //! consumed the buffer would make the next statement on it `E3001`.
 //!
-//! The remaining surface of the family (`as_str`, `as_bytes`, `as_mut_bytes`,
-//! `try_push`, `try_from_str`, `DynVec`) is not implemented; DEVIATIONS D-01.4
-//! states each remainder and what it is waiting for.
+//! Appending is one guarded store: `try_push` writes the byte at `#len` and the
+//! new length into the header, or returns `Err((value, capacity))` without
+//! touching either. The remaining surface of the family (`as_str`, `as_bytes`,
+//! `as_mut_bytes`, `try_from_str`, `DynVec`) is not implemented; DEVIATIONS
+//! D-01.4 states each remainder and what it is waiting for.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -79,6 +81,66 @@ fn buffers_agree(cap: &Cap[stdio]) -> bool
 }
 "#;
     let p = scratch("both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = format!("{}{}", stdout(&o), stderr(&o));
+    assert_eq!(o.status.code(), Some(0), "{text}");
+    assert!(text.contains("vm == native"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// `try_push` stores the byte and grows the header, and a full buffer answers
+/// `Err` instead: the fifth byte into a `ByteBuf[4]` is not stored, and the
+/// length stays at four.
+#[test]
+fn try_push_appends_until_the_capacity_is_reached() {
+    let src = r#"pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[4] = ByteBuf::new();
+  let mut accepted: u64 = 0u64;
+  let mut refused: u64 = 0u64;
+  let mut i: u64 = 0u64;
+  while i < 6u64 {
+    match b.try_push(65u8) {
+      Ok(_) => { accepted = accepted + 1u64; }
+      Err(_) => { refused = refused + 1u64; }
+    }
+    i = i + 1u64;
+  }
+  println!("{} {} {}", accepted, refused, b.len());
+  b.free();
+  0
+}
+"#;
+    let p = scratch("try_push", src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    assert_eq!(stdout(&o), "4 2 4\n0\n");
+}
+
+/// The same append loop through `#[test] --backend both`: the guard and the
+/// header write must be the same two instructions in both executors.
+#[test]
+fn try_push_agrees_between_the_executors() {
+    let src = r#"#[test]
+fn try_push_agrees(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 64)
+{
+  let mut b: own ByteBuf[2] = ByteBuf::new();
+  let first = b.try_push(65u8);
+  let second = b.try_push(66u8);
+  let third = b.try_push(67u8);
+  let length: u64 = b.len();
+  let empty = b.is_empty();
+  b.free();
+  let full_twice = length == 2u64 && empty == false;
+  full_twice && is_ok(first) && is_ok(second) && is_err(third)
+}
+
+fn is_ok[T, E](r: Result[T, E]) -> bool { match r { Ok(_) => true, Err(_) => false } }
+fn is_err[T, E](r: Result[T, E]) -> bool { match r { Ok(_) => false, Err(_) => true } }
+"#;
+    let p = scratch("try_push_both", src);
     let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
     let text = format!("{}{}", stdout(&o), stderr(&o));
     assert_eq!(o.status.code(), Some(0), "{text}");
