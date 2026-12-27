@@ -128,8 +128,9 @@ fn the_matrix_reads_the_same_at_the_core_and_lir_layers() {
             "const_len.lat",
             "first",
             "fn first(a: &Arr[...]) -> u64",
-            "E5006/LIR_INVALID",
-            "D-30: an unresolved const generic must be rejected, not lowered to [u64; 0]",
+            "fn first(a: &Arr[...]) -> u64  [template:",
+            "D-81: an uninstantiated template has no erased body to show, so its declared \
+             signature is printed; it is never lowered to [u64; 0] (D-30)",
         ),
         (
             "len_const.lat",
@@ -149,13 +150,6 @@ fn the_matrix_reads_the_same_at_the_core_and_lir_layers() {
     for (file, name, core, lir, why) in rows {
         let c = core_line(file, name);
         assert!(c.contains(core), "{file}: core line `{c}` lacks `{core}`");
-        if *lir == "E5006/LIR_INVALID" {
-            let o = lat(&["view", &corpus(file), "--lir"]);
-            assert_eq!(o.status.code(), Some(1), "{}{}", out(&o), err(&o));
-            let text = format!("{}{}", out(&o), err(&o));
-            assert!(text.contains(lir), "{file}: expected {lir}, got {text}");
-            continue;
-        }
         let l = lir_line(file, name);
         assert!(
             l.starts_with(lir),
