@@ -594,10 +594,20 @@ pub struct Goal {
     /// Derived facts this obligation may use, each with its own derivation, in a
     /// dependency order: a summary's `support` indexes name entries before it.
     ///
-    /// The entries are shared with the rest of the obligation's function (the
-    /// producer keeps one table and this is a prefix of it), so an obligation
-    /// costs a pointer per entry, not a copy.
-    pub summaries: Vec<std::rc::Rc<Summary>>,
+    /// The pool is **shared** with the rest of the obligation's function, and
+    /// `summary_len` says how much of it this obligation may cite: the entries
+    /// recorded before the obligation was stated. Building a goal therefore costs
+    /// one reference count, not a copy of the chain — the difference between an
+    /// obligation whose price follows its own neighbourhood and one whose price
+    /// follows the function (D-72).
+    ///
+    /// A pool may be longer than `summary_len`: entries past it belong to later
+    /// program points and are not visible to this obligation — `summaries()`
+    /// never reads past the prefix, and the TCB checks every citation against
+    /// exactly that slice.
+    pub summaries: std::rc::Rc<Vec<std::rc::Rc<Summary>>>,
+    /// How many entries of `summaries` this obligation may cite.
+    pub summary_len: usize,
     /// The summaries whose facts enter this obligation's context. Everything else
     /// in `summaries` is there to be cited by them.
     pub summary_roots: Vec<usize>,
@@ -612,7 +622,8 @@ impl Goal {
             statement: statement.into(),
             monoid: None,
             product: None,
-            summaries: Vec::new(),
+            summaries: std::rc::Rc::new(Vec::new()),
+            summary_len: 0,
             summary_roots: Vec::new(),
         }
     }
@@ -633,13 +644,30 @@ impl Goal {
         self
     }
     /// Attach a derived fact together with the derivation that establishes it.
+    /// Appending copies the pool if it is shared; the producer path uses
+    /// [`Goal::with_summary_pool`] instead, which never copies.
     pub fn with_summary(mut self, summary: impl Into<std::rc::Rc<Summary>>) -> Goal {
-        self.summaries.push(summary.into());
+        std::rc::Rc::make_mut(&mut self.summaries).push(summary.into());
+        self.summary_len = self.summaries.len();
         self
     }
-    /// The summaries this obligation needs, in dependency order.
+    /// Share a function's summary table, citing its first `len` entries.
+    ///
+    /// This is how the lowering attaches summaries to an obligation it is stating
+    /// in the middle of a function: the pool belongs to the function, the prefix
+    /// is what this obligation may look at, and stating the goal copies a pointer.
+    pub fn with_summary_pool(
+        mut self,
+        pool: std::rc::Rc<Vec<std::rc::Rc<Summary>>>,
+        len: usize,
+    ) -> Goal {
+        self.summaries = pool;
+        self.summary_len = len.min(self.summaries.len());
+        self
+    }
+    /// The summaries this obligation may cite, in dependency order.
     pub fn summaries(&self) -> &[std::rc::Rc<Summary>] {
-        &self.summaries
+        &self.summaries[..self.summary_len]
     }
     /// Mark summaries whose facts the goal may use directly.
     pub fn with_summary_roots(mut self, roots: Vec<usize>) -> Goal {

@@ -186,6 +186,7 @@ fn opts_for(st: &settings::Settings) -> Options {
     Options {
         shape: shape_of(st),
         budget_steps: st.manifest.budget_steps,
+        local_context: st.manifest.local_context,
         ..Options::default()
     }
 }

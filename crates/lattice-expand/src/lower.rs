@@ -86,6 +86,15 @@ pub struct ObligationRequest {
     /// A proposed certificate for non-arithmetic obligations.  The pipeline
     /// re-checks it before attaching a `CertRef` to the Core instruction.
     pub proof: Option<ProofCert>,
+    /// How many facts the obligation was built over: its neighbourhood, after
+    /// attachment has already dropped everything outside the cone of influence
+    /// (D-68).  This is the number the declared locality budget is compared with
+    /// (D-72) — the cost of an obligation has to follow its own neighbourhood,
+    /// and a neighbourhood past the budget is refused, not searched.
+    pub facts: usize,
+    /// The construct the obligation sits in — `fold`, `loop`, or straight-line
+    /// code — so the "where to split" advice can name it (D-72).
+    pub scope: Option<&'static str>,
 }
 
 /// A contract leaf is either an ordinary linear constraint or the explicitly
@@ -165,6 +174,13 @@ struct Bind {
     /// moved it. This is distinct from `moved` (possible double consume).
     live: bool,
     owns: bool,
+    /// The place this binding is a *view* of, when it is one: `let text = s.as_str()`
+    /// keeps `s`'s bytes, not a copy, so `text` is only valid while `s` is alive and
+    /// unchanged (D-67).
+    borrows: Option<String>,
+    /// Set when an owner named in `borrows` was freed or reassigned: the view points
+    /// at storage that no longer exists.
+    expired: Option<String>,
     span: Span,
     /// Incremented for every declaration or assignment, including same-value
     /// assignments.  Scope exit uses this to invalidate facts even when the
@@ -496,6 +512,38 @@ fn const_substituted(
 }
 
 /// The integer a term spells directly: `4294967295`, `-9223372036854775808`.
+/// Whether an expression contains a (truncating) division anywhere. Used to decide whether a
+/// rewrite that needs the whole hypothesis context has to run at all: the context
+/// is a full copy, and paying for it per instruction is what made the cost of
+/// `lat check` follow the length of the function rather than the obligation (D-72).
+fn expr_has_division(e: &Expr) -> bool {
+    let mut found = false;
+    crate::gates::walk_expr(e, &mut |e| {
+        if matches!(&e.kind, ExprKind::Binary { op: BinOp::Div, .. }) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether a type carries a borrowed view anywhere inside it.
+///
+/// `&T` is the obvious case; `Option[&T]` (what `get` answers) and a tuple of views
+/// are the same borrow with a wrapper, so the check is structural (D-67).
+fn type_holds_borrow(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Borrow { .. } => true,
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => type_holds_borrow(inner),
+        TypeKind::Tuple(fields) => fields.iter().any(type_holds_borrow),
+        TypeKind::Exists { ty, body, .. } => type_holds_borrow(ty) || type_holds_borrow(body),
+        TypeKind::Path { args, .. } => args.iter().any(|arg| match arg {
+            TypeArg::Type(inner) => type_holds_borrow(inner),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
 fn spelled_integer(term: &Expr) -> Option<i128> {
     match &term.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
@@ -3445,10 +3493,13 @@ struct FoldSpec {
 struct Attachment {
     /// Facts the obligation may use, in context order.
     facts: Vec<LinExpr>,
-    /// Derived facts with their derivations, in dependency order. These are
-    /// pointers into the lowering's own table, so an obligation costs a pointer
-    /// per entry instead of a copy of the chain.
-    summaries: Vec<std::rc::Rc<Summary>>,
+    /// Derived facts with their derivations, in dependency order, as a *shared*
+    /// prefix of the lowering's own table: `summaries_len` entries of `summaries`
+    /// are visible to this obligation. Handing over a pointer keeps the price of
+    /// stating a goal independent of how much the function has derived so far
+    /// (D-72).
+    summaries: Option<SummaryPool>,
+    summaries_len: usize,
     /// The entries of `summaries` whose facts this obligation may use.
     summary_roots: Vec<usize>,
     /// Range facts, restricted to the variables this obligation mentions.
@@ -3809,6 +3860,13 @@ impl std::ops::Deref for Hypotheses {
 }
 
 #[allow(dead_code)]
+/// A function's derived facts, shared between the goals that cite them.
+///
+/// A goal holds a pointer to the pool and the length of the prefix it may cite,
+/// so stating a goal costs a reference count rather than a copy of the chain the
+/// function has derived so far (D-72).
+type SummaryPool = std::rc::Rc<Vec<std::rc::Rc<Summary>>>;
+
 pub struct Lowerer<'a> {
     table: &'a TypeTable,
     module: Vec<String>,
@@ -3851,6 +3909,10 @@ pub struct Lowerer<'a> {
     /// The summaries recorded so far in this function, in dependency order. An
     /// obligation carries a prefix of it.
     summary_table: Vec<std::rc::Rc<Summary>>,
+    /// The last snapshot of `summary_table` published for goals, with its length.
+    /// Snapshots are taken at powers of two, so the total copying stays linear in
+    /// the number of summaries even though every goal shares a pool (D-72).
+    summary_pool_cache: std::cell::RefCell<Option<(usize, SummaryPool)>>,
     /// Telescoped definitions in force. Cleared whenever `hyps` is restored or
     /// captured, because a summary may only restate facts the current path has.
     spine: HashMap<String, SpineEntry>,
@@ -3936,6 +3998,9 @@ pub struct Lowerer<'a> {
     /// indices such as `mid + 1`, whose ghost read symbol is not itself a
     /// linear expression.
     quantifier_candidates: Vec<Expr>,
+    /// The texts of `quantifier_candidates`, so remembering one is a set insert
+    /// rather than a scan that re-renders every candidate already stored (D-72).
+    quantifier_candidate_texts: std::collections::HashSet<String>,
     quantified_error_reported: bool,
     next_quantifier: u32,
     /// Memoize proof states within one return-path instantiation.  `None`
@@ -3979,6 +4044,7 @@ impl<'a> Lowerer<'a> {
             env: vec![BTreeMap::new()],
             hyps: Hypotheses::default(),
             summary_table: Vec::new(),
+            summary_pool_cache: std::cell::RefCell::new(None),
             spine: HashMap::new(),
             scope_snapshots: Vec::new(),
             ranges: BTreeMap::new(),
@@ -4017,6 +4083,7 @@ impl<'a> Lowerer<'a> {
             quantified_requires: Vec::new(),
             loop_invariants: Vec::new(),
             quantifier_candidates: Vec::new(),
+            quantifier_candidate_texts: std::collections::HashSet::new(),
             quantified_error_reported: false,
             next_quantifier: 0,
             proof_memo: BTreeMap::new(),
@@ -4563,6 +4630,8 @@ impl<'a> Lowerer<'a> {
                     moved: false,
                     live: linear,
                     owns,
+                    borrows: None,
+                    expired: None,
                     span,
                     generation,
                     is_state,
@@ -4593,11 +4662,74 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// The owner whose storage a bound view keeps, if the binding is a view.
+    ///
+    /// `s.as_str()`/`v.get(i)`/`v.iter()` return a `&T` into the owner's block: the
+    /// value travels with the owner's lifetime, and nothing in the type system used
+    /// to enforce that (D-67). The chain is unwrapped back to the place it starts
+    /// from, because `s.as_str()` and `s.bytes()[0..2]` are the same borrow.
+    fn view_owner_of(value: &Expr, ty: &Type) -> Option<String> {
+        if !type_holds_borrow(ty) {
+            return None;
+        }
+        let mut expr = value;
+        loop {
+            match &expr.kind {
+                ExprKind::MethodCall { recv, .. } | ExprKind::Field { recv, .. } => expr = recv,
+                ExprKind::TupleIndex { recv, .. } => expr = recv,
+                ExprKind::Unary {
+                    op: UnOp::Deref | UnOp::MutRef,
+                    expr: inner,
+                } => expr = inner,
+                ExprKind::Path { path, args }
+                    if args.is_empty() && path.segments.len() == 1 =>
+                {
+                    return Some(path.segments[0].name.clone())
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Record that `name` is a view of `owner`.
+    fn mark_view(&mut self, name: &str, owner: &str) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(bind) = scope.get_mut(name) {
+                bind.borrows = Some(owner.to_string());
+                return;
+            }
+        }
+    }
+
+    /// The owner went away (freed, reassigned): every view of it is now a dangling
+    /// pointer, whatever the type system thinks.
+    fn expire_views_of(&mut self, owner: &str, how: &str) {
+        for scope in self.env.iter_mut() {
+            for bind in scope.values_mut() {
+                if bind.borrows.as_deref() == Some(owner) && bind.expired.is_none() {
+                    bind.expired = Some(format!("`{owner}` was {how}"));
+                }
+            }
+        }
+    }
+
     fn use_binding(&mut self, name: &str, span: Span, consume: bool) -> Result<Typed, Diagnostic> {
         let bind = match self.lookup(name) {
             Some(b) => b.clone(),
             None => return Err(self.unknown_name(name, span)),
         };
+        if let Some(reason) = &bind.expired {
+            return Err(Diagnostic::new(
+                ErrorCode::Borrow,
+                span,
+                format!(
+                    "`{name}` is a view of storage that no longer exists: {reason}, and the view is \
+                     used afterwards. A view keeps its owner's bytes, not a copy; free or reassign \
+                     it only after the last use of the view (DEVIATIONS D-67)"
+                ),
+            )
+            .with_subcode("VIEW_EXPIRY"));
+        }
         if bind.moved && bind.linear {
             return Err(Diagnostic::new(
                 ErrorCode::DoubleConsume,
@@ -4614,6 +4746,13 @@ impl<'a> Lowerer<'a> {
                     break;
                 }
             }
+        }
+        // A consumed owner takes every view of it with it (`free`, and any other
+        // consuming use). This is what native fails stop on, and the VM answers with
+        // a copy — the two executors disagreeing about a program that should never
+        // have been accepted (D-67).
+        if consume && bind.owns {
+            self.expire_views_of(name, "freed");
         }
         Ok(Typed {
             op: bind.op,
@@ -4787,8 +4926,8 @@ impl<'a> Lowerer<'a> {
         for h in &attachment.facts {
             g = g.assume(h.clone(), "context");
         }
-        for summary in attachment.summaries {
-            g = g.with_summary(summary);
+        if let Some(pool) = attachment.summaries {
+            g = g.with_summary_pool(pool, attachment.summaries_len);
         }
         g = g.with_summary_roots(attachment.summary_roots);
         for (variable, range) in attachment.ranges {
@@ -4812,8 +4951,8 @@ impl<'a> Lowerer<'a> {
         for h in &attachment.facts {
             g = g.assume(h.clone(), "context");
         }
-        for summary in attachment.summaries {
-            g = g.with_summary(summary);
+        if let Some(pool) = attachment.summaries {
+            g = g.with_summary_pool(pool, attachment.summaries_len);
         }
         g = g.with_summary_roots(attachment.summary_roots);
         for (variable, range) in attachment.ranges {
@@ -4881,7 +5020,9 @@ impl<'a> Lowerer<'a> {
             }
         }
         if let Some(last) = roots.iter().max() {
-            attachment.summaries = self.summary_table[..=*last].to_vec();
+            let len = *last + 1;
+            attachment.summaries = Some(self.summary_pool(len));
+            attachment.summaries_len = len;
         }
         roots.sort_unstable();
         attachment.summary_roots = roots;
@@ -4909,7 +5050,11 @@ impl<'a> Lowerer<'a> {
     /// One walk of the context. Returns the variables whose summaries this walk
     /// attaches, and which hypotheses it keeps.
     fn walk_context(&self, seeds: &[&str]) -> (HashSet<String>, Vec<usize>) {
-        let mut keep = vec![false; self.hyps.len()];
+        // `kept` is the set of positions in the neighbourhood, and it is small:
+        // a vector as long as the *whole* hypothesis list made attachment cost
+        // the program prefix again, which is exactly what it exists to avoid
+        // (D-72).
+        let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut kept: Vec<usize> = Vec::new();
         let mut summaries: HashSet<String> = HashSet::new();
         let mut visited: HashSet<&str> = HashSet::new();
@@ -4929,7 +5074,7 @@ impl<'a> Lowerer<'a> {
             }
             for position in self.hyps.positions(variable) {
                 let position = *position;
-                if keep[position] {
+                if !keep.insert(position) {
                     continue;
                 }
                 // A definition of a summarised variable is replaced by that
@@ -4945,7 +5090,6 @@ impl<'a> Lowerer<'a> {
                     }
                     continue;
                 }
-                keep[position] = true;
                 kept.push(position);
                 queue.extend(self.hyps[position].coeffs.keys().map(String::as_str));
             }
@@ -5380,6 +5524,20 @@ impl<'a> Lowerer<'a> {
         cases
     }
 
+    /// The enclosing construct an obligation is stated in, for the diagnostic
+    /// that says where to split (D-72). A reduction body is its own context —
+    /// its obligations are about one step of the reduction, not about the whole
+    /// sequence.
+    fn obligation_scope(&self) -> Option<&'static str> {
+        if !self.loop_invariants.is_empty() || !self.fold_specs.is_empty() {
+            // A loop and a `fold` reduction state the same kind of obligation:
+            // one step, over the state the loop keeps.
+            Some("loop")
+        } else {
+            None
+        }
+    }
+
     fn obligation(
         &mut self,
         kind: ObligationKind,
@@ -5397,6 +5555,8 @@ impl<'a> Lowerer<'a> {
             for hypothesis in case {
                 goal = goal.assume(hypothesis, "requires");
             }
+            let facts = goal.hypotheses.len();
+            let scope = self.obligation_scope();
             self.reqs.push(ObligationRequest {
                 function: self.fn_name.clone(),
                 id: self.obligations,
@@ -5407,6 +5567,8 @@ impl<'a> Lowerer<'a> {
                 span,
                 site,
                 proof: None,
+                facts,
+                scope,
             });
             last = tag;
         }
@@ -5553,6 +5715,28 @@ impl<'a> Lowerer<'a> {
         self.summary_table.push(std::rc::Rc::new(backward));
         entry.summaries = (forward_index, backward_index);
         self.spine.insert(var, entry);
+    }
+
+    /// A shared pool of the function's summary table, of which `len` entries are
+    /// visible to the obligation being stated.
+    ///
+    /// The table only grows, so a snapshot is never stale — only too short. The
+    /// snapshot is published at the next power of two, which bounds the total
+    /// copying and keeps stating a goal a pointer copy (D-72).
+    fn summary_pool(&self, len: usize) -> SummaryPool {
+        let total = self.summary_table.len();
+        let want = len.next_power_of_two().max(1).min(total);
+        {
+            let cache = self.summary_pool_cache.borrow();
+            if let Some((have, pool)) = cache.as_ref() {
+                if *have >= want {
+                    return std::rc::Rc::clone(pool);
+                }
+            }
+        }
+        let pool = std::rc::Rc::new(self.summary_table[..want].to_vec());
+        *self.summary_pool_cache.borrow_mut() = Some((want, std::rc::Rc::clone(&pool)));
+        pool
     }
 
     fn normalize_contract_expr_versioned(&self, e: &Expr) -> Option<Expr> {
@@ -7198,12 +7382,12 @@ impl<'a> Lowerer<'a> {
         let mut found = Vec::new();
         collect_quantifier_candidates(value, &mut found);
         for candidate in found {
+            // Deduplicated by text through an index, not by re-rendering every
+            // candidate stored so far: the previous scan rendered the whole list
+            // for every new candidate, which made recording a `let` cost the
+            // number of `let`s before it (D-72).
             let text = expr_text(&candidate);
-            if !self
-                .quantifier_candidates
-                .iter()
-                .any(|old| expr_text(old) == text)
-            {
+            if self.quantifier_candidate_texts.insert(text) {
                 self.quantifier_candidates.push(candidate);
             }
         }
@@ -7838,6 +8022,7 @@ impl<'a> Lowerer<'a> {
         self.quantified_requires.clear();
         self.loop_invariants.clear();
         self.quantifier_candidates.clear();
+        self.quantifier_candidate_texts.clear();
         self.quantified_error_reported = false;
         self.next_quantifier = 0;
         self.shadow_names.clear();
@@ -8607,6 +8792,13 @@ impl<'a> Lowerer<'a> {
                 });
                 let ty = ty.unwrap_or_else(|| Type::unit(*span));
                 self.bind_pattern(pattern, ty.clone(), v.op.clone(), v.label)?;
+                // A view keeps its owner's bytes, so the owner's death is the view's
+                // death. Recorded at the binding because that is where a place gets a
+                // name to expire (D-67).
+                if let (Pattern::Bind(name), Some(owner)) = (pattern, Self::view_owner_of(value, &ty))
+                {
+                    self.mark_view(&name.name, &owner);
+                }
                 let rebound = self.rebound_ghost.clone();
                 self.record_value_facts(pattern, value, &ty, &rebound);
                 self.link_call_result_for_value(pattern, value, &v);
@@ -8637,6 +8829,10 @@ impl<'a> Lowerer<'a> {
                 let v = self.lower_expr_expected(value, existing.as_ref().map(|b| &b.ty))?;
                 if let Some(b) = existing.as_ref() {
                     self.check_typed(&b.ty, &v, value)?;
+                }
+                // Reassigning an owner replaces the storage its views point into.
+                if existing.as_ref().is_some_and(|b| b.owns) {
+                    self.expire_views_of(&name.name, "reassigned");
                 }
                 let existing = self.lookup(&name.name).cloned();
                 match existing {
@@ -10857,21 +11053,33 @@ impl<'a> Lowerer<'a> {
             expr = definition;
         }
         let expr = &expr;
-        let mut contexts: Vec<Vec<LinExpr>> = self
-            .require_cases
-            .iter()
-            .map(|case| {
-                let mut context = self.hyps.clone();
-                context.extend(case.iter().cloned());
-                context
-            })
-            .collect();
-        if contexts.is_empty() {
-            contexts.push(self.hyps.clone());
-        }
+        // The context is only needed to decide the sign of a division, and a
+        // division is rare. It used to be cloned for every operand of every
+        // arithmetic operation — two full copies of the hypothesis list per
+        // `a + b` — so the cost of `lat check` followed the program prefix again
+        // through the back door (D-72). It is built on first use now, and never
+        // for an expression without a division.
+        let contexts: std::cell::RefCell<Option<Vec<Vec<LinExpr>>>> =
+            std::cell::RefCell::new(None);
         let mut axioms = Vec::new();
         let rewritten = div_rewrite_with_sign(expr, &mut axioms, &|num| {
-            division_sign_across(num, &contexts)
+            let mut slot = contexts.borrow_mut();
+            let built = slot.get_or_insert_with(|| {
+                let mut out: Vec<Vec<LinExpr>> = self
+                    .require_cases
+                    .iter()
+                    .map(|case| {
+                        let mut context = self.hyps.clone();
+                        context.extend(case.iter().cloned());
+                        context
+                    })
+                    .collect();
+                if out.is_empty() {
+                    out.push(self.hyps.clone());
+                }
+                out
+            });
+            division_sign_across(num, built)
         });
         match rewritten.and_then(|e| lin_of(&e)) {
             Some(linear) => (self.resolve_linear_form(linear), axioms),
@@ -12810,16 +13018,21 @@ impl<'a> Lowerer<'a> {
         });
         self.obligations += 1;
         let id = self.obligations;
+        let monoid_goal = Goal::new(format!("associative reduction for `{short}`")).with_monoid(law);
+        let facts = monoid_goal.hypotheses.len();
+        let scope = self.obligation_scope();
         self.reqs.push(ObligationRequest {
             function: self.fn_name.clone(),
             id,
             tag: format!("contract#{id}"),
             kind: ObligationKind::Contract,
-            goal: Goal::new(format!("associative reduction for `{short}`")).with_monoid(law),
+            goal: monoid_goal,
             tactic: "auto".to_string(),
             span,
             site: last_site,
             proof,
+            facts,
+            scope,
         });
         Ok(Typed {
             op: Operand::Value(result),
@@ -16862,18 +17075,28 @@ impl<'a> Lowerer<'a> {
         if let Some(spec) = self.fold_specs.last_mut() {
             spec.lets.push((name.clone(), value.clone(), depth));
         }
-        let division_contexts: Vec<Vec<LinExpr>> = self
-            .require_cases
-            .iter()
-            .map(|case| {
-                self.hyps
-                    .iter()
-                    .cloned()
-                    .chain(case.iter().cloned())
-                    .collect()
-            })
-            .collect();
-        if let Some((lin, axioms)) = lin_div_in_contexts(value, &division_contexts) {
+        // The context is only needed to decide the sign of a division, and it is
+        // a full copy of the hypothesis list: building it for every `let` — which
+        // the previous version did — made the cost of lowering follow the length
+        // of the function (D-72). It is built only when the initialiser actually
+        // contains a division.
+        let rewritten = if expr_has_division(value) {
+            let division_contexts: Vec<Vec<LinExpr>> = self
+                .require_cases
+                .iter()
+                .map(|case| {
+                    self.hyps
+                        .iter()
+                        .cloned()
+                        .chain(case.iter().cloned())
+                        .collect()
+                })
+                .collect();
+            lin_div_in_contexts(value, &division_contexts)
+        } else {
+            None
+        };
+        if let Some((lin, axioms)) = rewritten {
             self.hyps.extend(axioms);
             let v = LinExpr::var(ghost_name(&name));
             if let (Some(lin_v), Some(v_lin)) = (lin.clone().checked_sub(&v), v.checked_sub(&lin)) {

@@ -3,14 +3,17 @@
 ## Текущий incremental снимок — 2026-12-26 UTC
 
 Ветка: `arena/1e021881-lattice`, ответвлена от `05697892`. Фокус этого этапа —
-**коллекционный рантайм §12** (закрытие D-01 по-настоящему, а не разбиением на
-пункты): `String` (D-01.1) и `Vec[T]` для `Copy`-элементов (D-01.2) —
-`new`/`push`/`len`/`is_empty`/`clear`/`free`/`get`/`pop`/`remove` — в VM и в
-native, с одинаковыми ответами. По дороге закрыты три дефекта, найденные при
-проверке, а не тестами: D-69 (беззнаковое сравнение выдавалось как знаковое —
-безопасная программа читала за границей вектора), D-68 (решатель
-экспоненциален по цепочке checked-арифметики) и D-64/D-66 (SSA-присваивание в
-ветвях и `for i in 0..n`); D-67 (время жизни вида) остаётся открытым.
+**закрытие классов ошибок, а не функциональность**: D-70 (дифференциальное
+исполнение `--backend vm|native|both`, умолчание — оба), D-71 (трансляционная
+валидация LLVM-бэкенда), D-72 (бюджет и локальность обязательств) и D-67 (вид,
+переживший владельца) — все четыре закрыты на этом дереве. До этого закрыты
+D-68, D-69, D-64/D-66, D-74, D-73 (частично: `derived;`). По дороге закрытие
+D-71 нашло и исправило беззнаковый `>>` (`ashr` вместо `lshr`), а закрытие D-72
+— пять мест, где обязательство тянуло весь префикс функции (см. `DEVIATIONS.md`,
+D-72). Открытым остаётся D-75: переполнение `<<` VM считает ловушкой, а native
+заворачивает; это записанное расхождение, и `lat test` печатает для него
+`DIVERGED` (раньше эту роль играла программа D-67, теперь она отвергается
+компилятором).
 
 Направление работ и критерий отбора задач — [`docs/DIRECTION.md`](docs/DIRECTION.md):
 сначала то, что закрывает класс ошибок (дифференциальное исполнение,
@@ -28,16 +31,16 @@ isolated regression corpus. Нормативный §15.2 и parser inventory с
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | чисто |
-| `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок |
-| `cargo test --workspace --offline --all-targets` | **975 passed, 0 failed, 63 harness**; exit 0 |
+| `cargo fmt --all -- --check` | не запускался в этой среде: `cargo-fmt`/`cargo-clippy` не установлены, `rustup` и `static.rust-lang.org` недоступны. Дерево собирается без предупреждений, но **это расхождение с гейтом, а не «чисто»** |
+| `cargo clippy --workspace --offline --all-targets -- -D warnings` | то же: инструмент недоступен |
+| `cargo test --workspace --offline --all-targets` | **994 passed, 0 failed, 65 harness**; exit 0 |
 | targeted D-34/D-35/D-60/D-62/D-64/D-65/D-66 CLI + parser suites | **157 passed, 0 failed** (`--test derive` 40, `--test derived` 13, `--test loops` 20, `--test parse_examples` 16, `--test d65_backend` 5, `--test strings` 7, `--test vec` 13, `--test ownership_types` 8) |
 | `crates/lattice-cli/tests/variants.rs` | **15 passed** (previous merged snapshot) |
 | `crates/lattice-cli/tests/normative_examples.rs` | **1 passed**: current §14 blocks extracted from the specification |
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
 | `lat test --suite all` | **33/33 dispatcher suites passed** — 67 проверок по 38 уникальным target'ам, каждый target запускается один раз (было 67 запусков) |
-| `lat conformance --op-matrix all --fp-mode strict` | **13266/13266**, native_checked=13266 |
-| `lat conformance --op-matrix all --fp-mode fast` | **13728/13728**, native_checked=13728 |
+| `lat conformance --op-matrix all --fp-mode strict` | **13950/13950**, native_checked=13950 (было 13266: добавлены семейства сравнений и сдвигов, D-71) |
+| `lat conformance --op-matrix all --fp-mode fast` | **14412/14412**, native_checked=14412 |
 | `lat audit-repo` | **passed=true, 10/10 checks** |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat`; `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --backend both` — **3/3 tests agree (vm == native)**; `tests/backend.rs` **10/10** |
@@ -336,13 +339,13 @@ not cross-target or full §16 evidence (D-55/D-59).
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | чисто |
-| `cargo clippy --workspace --offline --all-targets -- -D warnings` | без ошибок и предупреждений |
-| `cargo test --workspace --offline --all-targets --no-fail-fast` | **781 passed, 0 failed, 53 harness** |
+| `cargo fmt --all -- --check` | недоступен в этой среде (`cargo-fmt` не установлен) — расхождение с гейтом |
+| `cargo clippy --workspace --offline --all-targets -- -D warnings` | недоступен в этой среде (`cargo-clippy` не установлен) |
+| `cargo test --workspace --offline --all-targets --no-fail-fast` | **994 passed, 0 failed, 65 harness** |
 | `lat test --suite all` | **33/33 semantic suites passed, 0 failed**; это dispatcher, а не полное Required evidence §16 |
 | `lat audit-repo --root . --json` | **10 проверок, passed=true**; **47/58** codes raised, **11** `NAMES_ONLY` |
-| `lat conformance --op-matrix all --fp-mode strict --json` | **13266/13266**, `native_checked=13266`, `green` |
-| `lat conformance --op-matrix all --fp-mode fast --json` | **13728/13728**, `native_checked=13728`, `green` |
+| `lat conformance --op-matrix all --fp-mode strict --json` | **13950/13950**, `native_checked=13950`, `green` (D-71 добавил сравнения и сдвиги) |
+| `lat conformance --op-matrix all --fp-mode fast --json` | **14412/14412**, `native_checked=14412`, `green` |
 | `scripts/native-check.sh` | IR, native executable, entry ABI, статический archive и VM == LLVM: **ok**; `llvm-as` absent (optional) |
 
 Нативные проверки выполнены через установленный clang-совместимый driver
@@ -382,11 +385,14 @@ unit-тест — `void`, потому что ABI у них разный. Наб
 нативном исполнении — отказ (`E5005/NATIVE`), а не тихий переход на VM; `--backend
 --suite all` — usage error (exit 2).
 
-Проверено на настоящем расхождении: программа из D-67 (вид читается после
-`free`) — `--backend vm` даёт `ok`, `--backend native` даёт `FAILED`, умолчание
-(`both`) печатает `DIVERGED stale_view (VM saw bool true, native saw terminated by
-a signal)`. Гейт: `scripts/cross-check.sh` (3/3 на `scripts/cross.lat` —
-арифметика, `String`, `Vec`), тесты `crates/lattice-cli/tests/backend.rs` (10).
+Проверено на настоящем расхождении: программа из D-75 (`u64::MAX << 1u64`) —
+`--backend vm` даёт `FAILED` (ловушка checked-арифметики), `--backend native` даёт
+`ok` (заворачивание), умолчание (`both`) печатает `DIVERGED overflowing_shift
+(VM saw trap …, native saw exit 0)`. Гейт: `scripts/cross-check.sh` (3/3 на
+`scripts/cross.lat` — арифметика, `String`, `Vec`), тесты
+`crates/lattice-cli/tests/backend.rs` (10). Прежняя фикстура (вид после `free`,
+D-67) больше не расходится: она отвергается на `lat check`
+(`crates/lattice-cli/tests/views.rs`).
 
 ### CLI §15.2
 

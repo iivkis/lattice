@@ -6,6 +6,7 @@
 
 use lattice_ast::core::{ArithMode, CertRef, CoreProgram, Op};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::manifest::DEFAULT_LOCAL_CONTEXT;
 use lattice_ast::Span;
 use lattice_core::cert_check::{check_proof, LemmaFact, LemmaTable};
 use lattice_expand::check::{expand_module, ExpandConfig, Expansion};
@@ -208,6 +209,10 @@ pub struct Options {
     pub shape: CrateShape,
     /// `[solver] budget_steps`: solver iterations per obligation (§6.3).
     pub budget_steps: u64,
+    /// `[solver] local_context`: how many facts one obligation may be built
+    /// over. Past this the obligation is refused with the place to split it,
+    /// before the solver is asked (D-72, §3.3 of `docs/DIRECTION.md`).
+    pub local_context: usize,
     /// `--triple T`, already parsed: the target whose facts `#[cfg]` evaluates
     /// against (§3.2). `None` means the host facts (`linux`/`x86_64`). The CLI
     /// rejects a malformed triple as a usage error, so nothing here needs to.
@@ -221,6 +226,7 @@ impl Default for Options {
             preflight: false,
             shape: CrateShape::default(),
             budget_steps: 20_000,
+            local_context: DEFAULT_LOCAL_CONTEXT,
             facts: None,
         }
     }
@@ -306,6 +312,14 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
         } else {
             tactic_for(req.kind)
         };
+        // The budget is checked before the solver runs, not after it gives up:
+        // an obligation over a neighbourhood past the declared budget is refused
+        // together with the place to split it. Checking it afterwards would mean
+        // paying for the search that the budget exists to avoid (D-72).
+        if req.facts > opts.local_context {
+            diagnostics.push(nonlocal_diagnostic(req, opts.local_context));
+            continue;
+        }
         let mut ob = Obligation::new(req.goal.clone(), tactic);
         ob.budget_steps = opts.budget_steps;
         ob.lemmas = lemmas.clone();
@@ -497,6 +511,48 @@ fn reject_diagnostic(req: &ObligationRequest, r: Reject) -> Diagnostic {
     d.counterexample = r.counterexample.map(|c| c.ce_field());
     d.residual = r.residual;
     d
+}
+
+/// An obligation that is not local, refused with the place to split it (D-72).
+///
+/// The message has to be applicable, not just correct: it says which function,
+/// which construct the obligation sits in, how far past the budget it is, and
+/// which surface feature makes a fact local — a contract (`requires`/`ensures`)
+/// on a helper function, or an `invariant` on the loop. A proof that needs to
+/// read a stretch of the program is a defect of the obligation, not a difficulty
+/// of the program, so the diagnosis names the split rather than suggesting a
+/// bigger budget.
+fn nonlocal_diagnostic(req: &ObligationRequest, budget: usize) -> Diagnostic {
+    let place = match req.scope {
+        Some("loop") => "inside a loop or a reduction",
+        _ => "in straight-line code",
+    };
+    let advice = match req.scope {
+        Some("loop") => format!(
+            "state the fact the loop keeps as its `invariant`, and let the loop body prove only \
+             one step of it; `{}` then has a local obligation per iteration instead of one \
+             obligation over the whole run",
+            req.function
+        ),
+        _ => format!(
+            "split `{}` at the point where the two values are compared and give the helper an \
+             `ensures` (or `requires`) that states the relation — a contract is what makes the \
+             fact local to the caller",
+            req.function
+        ),
+    };
+    Diagnostic::new(
+        ErrorCode::Proof,
+        req.span,
+        format!(
+            "obligation `{}` is not local: it was built over {} facts, the declared budget \
+             (`[solver] local_context`) is {budget}, and it sits {place}. A proof over a \
+             neighbourhood this size cannot be checked cheaply, so the obligation is refused \
+             instead of searched — {advice} (DEVIATIONS D-72)",
+            req.tag, req.facts
+        ),
+    )
+    .with_subcode("NONLOCAL")
 }
 
 /// Turn a solver's `&'static str` code into the enum, defaulting to `E4002`

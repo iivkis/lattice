@@ -2142,7 +2142,8 @@ mod tests {
         // The same step without the parent's fact does not follow from its own
         // premise alone, and the checker says so.
         let mut forged = g.clone();
-        forged.summaries[1] = std::rc::Rc::new(crate::term::Summary {
+        std::rc::Rc::make_mut(&mut forged.summaries)[1] =
+            std::rc::Rc::new(crate::term::Summary {
             fact: LinExpr::var("b"),
             premises: vec![LinExpr::var("b").sub(&LinExpr::var("a"))],
             support: vec![0],

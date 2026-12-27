@@ -23,6 +23,7 @@
 pub mod driver;
 pub mod emit;
 pub mod toolchain;
+pub mod translate;
 pub mod verify;
 
 pub use driver::{build, hosted_runtime_for, Artifacts, BuildTarget, HostedRuntime};

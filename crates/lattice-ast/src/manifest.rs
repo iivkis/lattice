@@ -423,6 +423,10 @@ pub struct Manifest {
     pub deterministic: bool,
     pub capabilities: Vec<String>,
     pub budget_steps: u64,
+    /// `[solver] local_context`: how many facts one obligation may be built
+    /// over. An obligation whose neighbourhood is larger is refused with the
+    /// place to split it, instead of being searched (D-72).
+    pub local_context: usize,
     pub build_mod: BuildMod,
     /// `(module path, exact version, path override)` (§1.2).
     pub dependencies: Vec<(String, String, Option<String>)>,
@@ -432,6 +436,23 @@ pub struct Manifest {
     pub retract: Vec<(String, String)>,
     pub raw: Toml,
 }
+
+/// Default `[solver] local_context`: how many facts one obligation may be built
+/// over before it is refused as non-local (D-72).
+///
+/// Sixty-four is twice the largest neighbourhood any fixture in this repository
+/// builds (the bound fragment attaches forty), so the budget does not fire on
+/// ordinary code — it fires on an obligation whose proof would have to read a
+/// stretch of the program. A project that wants a tighter discipline sets
+/// `[solver] local_context` in its manifest; a project that raises it is
+/// declaring that it accepts obligations that are not local.
+///
+/// The number is a *budget*, not a heuristic: the obligation pipeline already
+/// attaches only the cone of influence of the goal (D-68), so a neighbourhood
+/// this large is not "a big function" — it is a goal whose proof would have to
+/// read a stretch of the program, which is what §3.3 of `docs/DIRECTION.md`
+/// calls a defect of the obligation rather than a hard program.
+pub const DEFAULT_LOCAL_CONTEXT: usize = 64;
 
 /// §1.2 closed manifest schemas; an unknown field is `E1002/MANIFEST_UNKNOWN_FIELD`.
 const SECTIONS: &[&str] = &[
@@ -454,7 +475,7 @@ const FIELDS: &[(&str, &[&str])] = &[
     ("arch", &["role", "layers"]),
     ("quality", &["profile"]),
     ("runtime", &["executor", "deterministic"]),
-    ("solver", &["budget_steps"]),
+    ("solver", &["budget_steps", "local_context"]),
     ("capabilities", &["allowed"]),
     ("build", &["mod"]),
 ];
@@ -544,6 +565,7 @@ impl Manifest {
             deterministic: false,
             capabilities: vec![],
             budget_steps: 20_000,
+            local_context: DEFAULT_LOCAL_CONTEXT,
             build_mod: BuildMod::Cache,
             dependencies: vec![],
             replace: vec![],
@@ -693,6 +715,15 @@ impl Manifest {
                 return Err(err(0, format!("budget_steps must be positive, found {v}")));
             }
             m.budget_steps = v as u64;
+        }
+        if let Some(v) = toml.int("solver", "local_context") {
+            if v <= 0 {
+                return Err(err(
+                    0,
+                    format!("local_context must be positive, found {v}"),
+                ));
+            }
+            m.local_context = v as usize;
         }
         if toml.get("capabilities", "allowed").is_some() {
             m.capabilities = toml.array("capabilities", "allowed");
@@ -846,6 +877,7 @@ impl Manifest {
             e.str(c);
         }
         e.u64(self.budget_steps);
+        e.u64(self.local_context as u64);
         for (n, v, p) in &self.dependencies {
             e.str(n);
             e.str(v);
