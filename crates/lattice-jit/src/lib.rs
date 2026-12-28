@@ -311,6 +311,26 @@ pub enum Op {
         /// The VM's handle for this call site, for the slow path.
         site: u32,
     },
+    /// `vec[index] = value`: store one packed lane where it lives.
+    ///
+    /// The common path is a store: `regs[index] < len(regs[vec])` and the lane
+    /// address inside the arena, then `[data + index * 8] = value`. Everything
+    /// else leaves for the runtime through the same out-of-line call block a
+    /// [`Op::VecPush`] uses — an index past the length (the interpreter's
+    /// `OutOfBounds`, built by `vecbuf::element_at`'s own bound) and a handle that
+    /// is not a live vector. The write is not a rebuild of the vector: the handle
+    /// it stores through is the one the region already holds, so nothing here
+    /// needs a destination.
+    VecSet {
+        /// The vector handle, an arena offset.
+        vec: u32,
+        /// The element index.
+        index: u32,
+        /// The lane to store.
+        value: u32,
+        /// The VM's handle for this call site, for the slow path.
+        site: u32,
+    },
     /// A call to another function, whose body the VM executes. `token` is opaque
     /// to this crate: the VM resolves it when it compiles the region and gets it
     /// back unchanged in the callback.
@@ -450,6 +470,9 @@ fn reads(op: &Op) -> Vec<u32> {
         Op::VecLen { vec, .. } => vec![vec],
         Op::VecAt { vec, index, .. } => vec![vec, index],
         Op::VecPush { vec, value, .. } => vec![vec, value],
+        Op::VecSet {
+            vec, index, value, ..
+        } => vec![vec, index, value],
         Op::Call { args, argc, .. } => args[..argc as usize].to_vec(),
     }
 }
@@ -461,9 +484,9 @@ fn defined(op: &Op) -> u32 {
         | Op::Copy { dst, .. }
         | Op::Bin { dst, .. }
         | Op::BinK { dst, .. } => dst,
-        // `VecPush` defines nothing: a push answers `()`, and the region runs it
-        // for its effect.
-        Op::VecPush { .. } => NO_VALUE,
+        // `VecPush` and `VecSet` define nothing: they answer `()`, and the region
+        // runs them for their effect.
+        Op::VecPush { .. } | Op::VecSet { .. } => NO_VALUE,
         Op::CmpK { dst, .. }
         | Op::Cmp { dst, .. }
         | Op::VecLen { dst, .. }
@@ -673,6 +696,7 @@ pub fn fingerprint(region: &Region) -> u64 {
             Op::VecLen { .. } => 0x90,
             Op::VecAt { .. } => 0x98,
             Op::VecPush { .. } => 0xa0,
+            Op::VecSet { .. } => 0xa8,
             Op::Call { token, .. } => 0x60 + u64::from(*token),
         }
     }
@@ -737,6 +761,17 @@ pub fn fingerprint(region: &Region) -> u64 {
             }
             Op::VecPush { vec, value, site } => {
                 word(&mut h, u64::from(vec));
+                word(&mut h, u64::from(value));
+                word(&mut h, u64::from(site));
+            }
+            Op::VecSet {
+                vec,
+                index,
+                value,
+                site,
+            } => {
+                word(&mut h, u64::from(vec));
+                word(&mut h, u64::from(index));
                 word(&mut h, u64::from(value));
                 word(&mut h, u64::from(site));
             }
@@ -913,6 +948,9 @@ fn check_region(region: &Region, inside: &dyn Fn(u32) -> bool) -> Option<()> {
         Op::VecLen { dst, vec } => fits_in(dst) && fits_in(vec),
         Op::VecAt { dst, vec, index } => fits_in(dst) && fits_in(vec) && fits_in(index),
         Op::VecPush { vec, value, .. } => fits_in(vec) && fits_in(value),
+        Op::VecSet {
+            vec, index, value, ..
+        } => fits_in(vec) && fits_in(index) && fits_in(value),
         Op::Call {
             dst, argc, args, ..
         } => {
@@ -1020,7 +1058,7 @@ impl Program {
         let calls = regions.iter().any(|r| {
             r.ops
                 .iter()
-                .any(|op| matches!(op, Op::Call { .. } | Op::VecPush { .. }))
+                .any(|op| matches!(op, Op::Call { .. } | Op::VecPush { .. } | Op::VecSet { .. }))
         });
         asm.stack = calls;
         asm.prologue(calls);
@@ -1527,6 +1565,63 @@ impl Asm {
                 self.mov_r_mem(RAX, RBX, ARENA_OFF);
                 self.add_r_r(RAX, RCX);
                 self.mov_mem_r(RAX, 0, RDX); // len = len + 1
+                self.labels[cont] = Some(self.code.len());
+                self.calls.push(SlowCall {
+                    label: slow,
+                    cont,
+                    token: site,
+                    trap: trapped,
+                    spill,
+                    saved,
+                });
+            }
+            Op::VecSet {
+                vec,
+                index: at,
+                value,
+                site,
+            } => {
+                // A store while the index is inside the length: `if i < len { block[i] = v }`.
+                // The runtime keeps the other branch — an index past the length is
+                // its `OutOfBounds` (with its own length in the message) and a
+                // handle that is not a live vector is its `Unsupported` — so both
+                // exits are the same out-of-line call a full `VecPush` makes, and
+                // the trap the caller sees is the interpreter's.
+                let cont = self.label();
+                let slow = self.label();
+                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
+                let spill: Vec<(u32, u8)> = [vec, at, value]
+                    .iter()
+                    .filter_map(|id| match homes[*id as usize] {
+                        Loc::Reg(r) => Some((*id, r)),
+                        Loc::Slot => None,
+                    })
+                    .collect();
+                let saved = alloc.saved_at(index as usize);
+                self.mov_r_mem(RAX, RBX, ARENA_OFF);
+                self.handle(RCX, vec, alloc);
+                match homes[at as usize] {
+                    Loc::Reg(r) => self.mov_r_r(RBP, r),
+                    Loc::Slot => self.mov_r_mem(RBP, RBX, slot(at)),
+                }
+                self.mov_r_r(RDX, RAX);
+                self.add_r_r(RDX, RCX); // rdx: &object
+                self.mov_r_mem(RCX, RDX, 0); // len
+                self.cmp_r_r(RBP, RCX);
+                self.jcc(3, slow); // jae: the index is not a live element
+                self.mov_r_mem(RDX, RDX, VEC_DATA_OFF); // the element block
+                self.add_r_r(RDX, RAX);
+                self.mov_r_r(RCX, RBP);
+                self.shl_r_imm(RCX, 3);
+                self.add_r_r(RDX, RCX); // rdx: the address of the lane
+                self.mov_r_mem(RCX, RBX, ARENA_LAST_OFF);
+                self.cmp_r_r(RDX, RCX);
+                self.jcc(7, slow); // ja: not a live vector, the runtime answers
+                match homes[value as usize] {
+                    Loc::Reg(r) => self.mov_r_r(RAX, r),
+                    Loc::Slot => self.mov_r_mem(RAX, RBX, slot(value)),
+                }
+                self.mov_mem_r(rdx_reg(), 0, RAX); // the lane
                 self.labels[cont] = Some(self.code.len());
                 self.calls.push(SlowCall {
                     label: slow,
@@ -2644,6 +2739,101 @@ mod tests {
         assert_eq!(s.regs[2], 45, "the operation after the push still ran");
         let len = u64::from_le_bytes(arena[64..72].try_into().unwrap());
         assert_eq!(len, 2, "the runtime owns the growth: nothing was stored");
+    }
+
+    /// An element write is one store: `lanes[1] = 44`, with the bound taken from
+    /// the object's own length and the callback never reached.
+    #[test]
+    fn an_inline_element_write_stores_the_lane() {
+        // object at 64, element block at 128, three lanes live.
+        let mut arena = vec![0u8; 512];
+        put_lanes(&mut arena, 64, 128, &[11, 22, 33]);
+        let region = Region {
+            id: 1,
+            params: vec![0, 1, 2],
+            ops: vec![Op::VecSet {
+                vec: 0,
+                index: 1,
+                value: 2,
+                site: 0,
+            }],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("an element write compiles");
+        let mut s = state_with_lanes(&mut arena);
+        s.regs[0] = 64; // the handle
+        s.regs[1] = 1; // the index
+        s.regs[2] = 44; // the lane
+        let mut calls = 0;
+        let mut call = |_: &mut JitState, _: u32| {
+            calls += 1;
+            0u64
+        };
+        assert_eq!(program.run_with(&mut s, &mut call), EXIT_RETURN);
+        assert_eq!(calls, 0, "the index was inside the length: no call");
+        let lane = |arena: &[u8], i: usize| {
+            u64::from_le_bytes(arena[128 + i * 8..128 + i * 8 + 8].try_into().unwrap())
+        };
+        assert_eq!(lane(&arena, 0), 11, "the neighbours are untouched");
+        assert_eq!(lane(&arena, 1), 44, "the lane at `data + 1 * 8`");
+        assert_eq!(lane(&arena, 2), 33);
+        // The length is the runtime's: a store is not a push.
+        assert_eq!(
+            u64::from_le_bytes(arena[64..72].try_into().unwrap()),
+            3,
+            "the length did not move"
+        );
+    }
+
+    /// An index past the length leaves for the runtime — which is where the trap
+    /// comes from — and the operation after the write still runs.
+    #[test]
+    fn an_element_write_past_the_length_calls_out() {
+        let mut arena = vec![0u8; 512];
+        put_lanes(&mut arena, 64, 128, &[11, 22, 33]);
+        let region = Region {
+            id: 1,
+            params: vec![0, 1, 2],
+            ops: vec![
+                Op::VecSet {
+                    vec: 0,
+                    index: 1,
+                    value: 2,
+                    site: 7,
+                },
+                Op::BinK {
+                    dst: 3,
+                    a: 2,
+                    k: 1,
+                    kind: BinKind::AddWrap,
+                },
+            ],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("an element write compiles");
+        let mut s = state_with_lanes(&mut arena);
+        s.regs[0] = 64;
+        s.regs[1] = 3; // == len: not a live element
+        s.regs[2] = 44;
+        let mut seen: Vec<(u32, u64, u64, u64)> = Vec::new();
+        let mut call = |state: &mut JitState, token: u32| {
+            // The slow path publishes the handle, the index and the lane, which is
+            // where the interpreter's own call path reads them.
+            seen.push((token, state.regs[0], state.regs[1], state.regs[2]));
+            0u64
+        };
+        assert_eq!(program.run_with(&mut s, &mut call), EXIT_RETURN);
+        assert_eq!(
+            seen,
+            vec![(7, 64, 3, 44)],
+            "the site and all three arguments"
+        );
+        assert_eq!(s.regs[3], 45, "the operation after the write still ran");
+        assert_eq!(
+            u64::from_le_bytes(arena[128 + 3 * 8..128 + 4 * 8].try_into().unwrap()),
+            0,
+            "nothing was stored past the length"
+        );
     }
 
     /// The registers a call saves are the ones occupied **at the call**, not the
