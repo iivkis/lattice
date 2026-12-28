@@ -37,6 +37,38 @@ pub const FORMAT_VERSION: u32 = 3;
 /// The container magic.
 pub const MAGIC: &[u8; 4] = b"LATB";
 
+/// §11.4: the payload begins with `FORMAT_VERSION=3`. The rest of the payload is
+/// defined by its producer (the envelope treats it as opaque bytes), and the
+/// producer `lat build --target lbc` writes uses [`payload_of_source`].
+pub const PAYLOAD_VERSION: &[u8] = b"FORMAT_VERSION=3\n";
+
+/// A payload carrying a program's checked source, which is the form this
+/// toolchain can verify end to end: `lat run x.latb` re-derives the Core and the
+/// LIR from it and compares both hashes with the claims (the §11.4 TCB step
+/// `lir == erase(core)`), so an edited payload is refused rather than run.
+///
+/// The decoded-LIR payload of `docs/EXECUTION.md` P2 is the next step: it needs
+/// a serialiser for every `LirInstr`/`LirTy` variant and removes the re-erasure,
+/// which is measurable (`docs/EXECUTION.md` §1) but not yet written.
+pub fn payload_of_source(source: &str) -> Vec<u8> {
+    let mut out = PAYLOAD_VERSION.to_vec();
+    out.extend_from_slice(source.as_bytes());
+    out
+}
+
+/// The source a payload carries, or a diagnostic when the payload is not one this
+/// toolchain produces (a foreign or older bundle is refused, never guessed at).
+pub fn source_of_payload(payload: &[u8]) -> Result<&str, Diagnostic> {
+    let Some(rest) = payload.strip_prefix(PAYLOAD_VERSION) else {
+        return Err(bundle_error(
+            "bundle payload is not `FORMAT_VERSION=3` + source; refusing to guess its form",
+        )
+        .with_subcode("LATB_VERSION"));
+    };
+    std::str::from_utf8(rest)
+        .map_err(|_| bundle_error("bundle payload is not valid UTF-8 source").with_subcode("LATB"))
+}
+
 /// The signature domain separation tag (§2.4).
 pub const DOMAIN_SIG: &[u8] = b"LATTICE_LATB_SIG_V3";
 
@@ -405,6 +437,22 @@ mod tests {
 
     fn key(seed_byte: u8) -> SecretKey {
         SecretKey([seed_byte; 32])
+    }
+
+    #[test]
+    fn a_source_payload_round_trips_and_refuses_other_versions() {
+        let payload = payload_of_source("pub fn main() -> u64 { 1u64 }\n");
+        assert!(payload.starts_with(b"FORMAT_VERSION=3\n"));
+        assert_eq!(
+            source_of_payload(&payload).expect("source"),
+            "pub fn main() -> u64 { 1u64 }\n"
+        );
+        // A payload from another producer is refused, not guessed at: the first
+        // byte of a container's payload is a promise about its form.
+        let old = source_of_payload(b"FORMAT_VERSION=2\nfn main").expect_err("version");
+        assert_eq!(old.code, lattice_ast::diag::ErrorCode::Bundle);
+        let not_source = source_of_payload(b"FORMAT_VERSION=3\n\xff\xfe").expect_err("utf8");
+        assert_eq!(not_source.subcode, Some("LATB"));
     }
 
     #[test]

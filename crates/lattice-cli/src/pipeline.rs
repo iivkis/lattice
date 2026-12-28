@@ -25,6 +25,10 @@ pub struct Analyzed {
     pub core: CoreProgram,
     /// Present only when the file parsed and expanded.
     pub expansion: Option<Expansion>,
+    /// The capability mask a `.latb` container claims (§11.4), when the input was
+    /// one. `run` narrows the runtime grant to it: a bundle was built for a
+    /// program that declared these caps, so it cannot be run with more.
+    pub bundle_caps: Option<Vec<String>>,
 }
 
 impl Analyzed {
@@ -257,6 +261,7 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
                 functions: Vec::new(),
             },
             expansion: None,
+            bundle_caps: None,
         };
     }
     let facts = opts
@@ -426,6 +431,7 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
         diagnostics,
         core,
         expansion: Some(ex),
+        bundle_caps: None,
     }
 }
 

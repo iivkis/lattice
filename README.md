@@ -4,7 +4,7 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 48 записей `DEVIATIONS.md` (10 «не сделано», 32 «частично», 6 «осознанно»)
+> 47 записей `DEVIATIONS.md` (10 «не сделано», 32 «частично», 5 «осознанно»)
 > при 52 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
@@ -205,10 +205,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   numbers, and the three ceilings that set their sizes (step budget, arena,
   the native stack at `-O0`).
 - [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
-  answer (`.lat` → check → LIR → the interpreter; **not** `.latb`), where the
+  answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
   interpreter's nanoseconds go (≈210 ns per region entry against ≈47 ns per
   instruction), and the order of work that would close one order of magnitude:
-  flat frame first, certificates, `.latb` as an artifact, a closed JIT last.
+  flat frame first, `.latb` as an artifact, certificates, a closed JIT last.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
