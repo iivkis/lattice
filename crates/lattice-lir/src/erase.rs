@@ -1501,8 +1501,16 @@ fn translate(
     let (instr, has_result) = match &ins.op {
         Arith { kind, ty, mode } => {
             let (x, y) = (a(ctx, 0)?, a(ctx, 1)?);
+            // Three answers, and they are three different instructions (§3.3,
+            // §11.2): the obligation was discharged by a certificate, it stayed
+            // undischarged and must trap, or it was never represented. `Nocheck`
+            // says the overflow case is excluded *by the receipt*, so the runtime
+            // does not ask the question again — the receipt is what makes the
+            // difference observable, in the opcode name and in the program's #H.
             let mode = if ins.trap {
                 "Trap".to_string()
+            } else if ins.cert.is_some() {
+                "Nocheck".to_string()
             } else {
                 format!("{mode:?}")
             };
@@ -1534,9 +1542,16 @@ fn translate(
         }
         Neg { ty } => {
             let ty_l = prim_ty(*ty);
+            let name = if ins.trap {
+                "negTrap"
+            } else if ins.cert.is_some() {
+                "negNocheck"
+            } else {
+                "neg"
+            };
             (
                 LirInstr::Un {
-                    op: if ins.trap { "negTrap" } else { "neg" }.into(),
+                    op: name.into(),
                     operand: a(ctx, 0)?,
                     ty: ty_l,
                 },

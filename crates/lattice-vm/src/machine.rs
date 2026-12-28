@@ -1614,6 +1614,37 @@ fn bits_of(ty: &LirTy) -> Option<(u8, bool)> {
     }
 }
 
+/// Whether an integer `add`/`sub`/`mul` computes the machine result without
+/// asking about overflow: `*Wrap` by definition, `*Nocheck` because a discharged
+/// certificate excluded the case (§3.3, §11.2, P3 of `docs/EXECUTION.md`).
+///
+/// The mode is a *suffix*, so it is read with `ends_with` and stays inlined: a
+/// substring search for `Wrap` on every arithmetic instruction, and outlining a
+/// helper for the certified case, were both measurable (P1 lever 2 — a pre-decided
+/// opcode is the real fix; this is the cheap part of it).
+///
+/// A receipt that lies is a TCB bug, not a program's overflow, so a debug build
+/// asserts that the value fits instead of trapping: the interpreter the
+/// benchmarks measure is the release one, where the assertion does not exist.
+#[inline]
+fn certified_or_wrapping_neg(wide: i128, ty: &LirTy) -> i128 {
+    debug_assert!(
+        fit(wide, ty).is_ok(),
+        "a discharged certificate does not hold at `negNocheck`: {wide} does not fit {ty:?}"
+    );
+    wrap_to(wide, ty)
+}
+
+#[inline]
+fn certified_or_wrapping(op: &str, wide: i128, ty: &LirTy) -> bool {
+    let submitted = op.ends_with("Nocheck");
+    debug_assert!(
+        !submitted || fit(wide, ty).is_ok(),
+        "a discharged certificate does not hold at `{op}`: {wide} does not fit {ty:?}"
+    );
+    submitted || op.ends_with("Wrap")
+}
+
 /// Truncate/sign-extend an integer to the width of `ty`, and trap a checked
 /// overflow rather than wrapping silently.
 fn fit(i: i128, ty: &LirTy) -> Result<i128, Trap> {
@@ -1815,21 +1846,23 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
             other => return Err(Trap::Unsupported(format!("bit:{other}"))),
         }
     } else if op.starts_with("add") {
-        // `addWrap` wraps at the type width, `addChecked` traps.
+        // `addWrap` wraps by definition, `addNocheck` wraps because a discharged
+        // certificate excluded the overflow (§3.3, §11.2), `addChecked`/`addTrap`
+        // ask the question at run time.
         let wide = x.wrapping_add(y);
-        if op.contains("Wrap") {
+        if certified_or_wrapping(op, wide, ty) {
             return Ok(Value::Int(wrap_to(wide, ty)));
         }
         wide
     } else if op.starts_with("sub") {
         let wide = x.wrapping_sub(y);
-        if op.contains("Wrap") {
+        if certified_or_wrapping(op, wide, ty) {
             return Ok(Value::Int(wrap_to(wide, ty)));
         }
         wide
     } else if op.starts_with("mul") {
         let wide = x.wrapping_mul(y);
-        if op.contains("Wrap") {
+        if certified_or_wrapping(op, wide, ty) {
             return Ok(Value::Int(wrap_to(wide, ty)));
         }
         wide
@@ -1975,6 +2008,13 @@ fn fmax_ieee(x: f64, y: f64) -> f64 {
 
 fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
     match op {
+        "negNocheck" => match a {
+            Value::Float(_) => Ok(Value::float(-a.as_float().unwrap_or(0.0))),
+            _ => Ok(Value::Int(certified_or_wrapping_neg(
+                -a.as_int().unwrap_or(0),
+                ty,
+            ))),
+        },
         "neg" | "negTrap" => match a {
             Value::Float(_) => {
                 let f = a.as_float().unwrap_or(0.0);
@@ -2293,6 +2333,55 @@ mod tests {
         );
         let mut m = Machine::new(&prog);
         let out = m.run("main", vec![Value::Int(40)]).expect("run");
+        assert_eq!(out.rets, vec![Value::Int(42)]);
+    }
+
+    /// P3: an opcode whose overflow obligation a certificate discharged runs the
+    /// plain operation, and its answer is the exact one (`fit` would have passed
+    /// anyway). The neighbouring `*Trap` spelling is the one that asks at run time.
+    #[test]
+    fn a_certified_site_computes_the_exact_value_without_a_runtime_check() {
+        let ty = LirTy::Int {
+            bits: 64,
+            signed: false,
+        };
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(20), ty.clone()),
+                LirInstr::Const(LitVal::Int(22), ty.clone()),
+                LirInstr::Bin {
+                    op: "addNocheck".into(),
+                    lhs: 1,
+                    rhs: 2,
+                    ty: ty.clone(),
+                },
+            ],
+            vec![Some(1), Some(2), Some(3)],
+            LirTerm::Ret(vec![3], Vec::new()),
+        );
+        let mut m = Machine::new(&prog);
+        let out = m.run("main", vec![Value::Int(0)]).expect("run");
+        assert_eq!(out.rets, vec![Value::Int(42)]);
+
+        // The same operands through the trapping spelling must also answer 42
+        // (there is nothing to check here), so the two opcodes differ only in
+        // whether the question is asked, never in the value they return.
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(20), ty.clone()),
+                LirInstr::Const(LitVal::Int(22), ty.clone()),
+                LirInstr::Bin {
+                    op: "addTrap".into(),
+                    lhs: 1,
+                    rhs: 2,
+                    ty,
+                },
+            ],
+            vec![Some(1), Some(2), Some(3)],
+            LirTerm::Ret(vec![3], Vec::new()),
+        );
+        let mut m = Machine::new(&prog);
+        let out = m.run("main", vec![Value::Int(0)]).expect("run");
         assert_eq!(out.rets, vec![Value::Int(42)]);
     }
 

@@ -1785,11 +1785,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             // Integer arithmetic. Note the `checked` modes: they lower to the plain
             // operation, because the overflow case is excluded by a discharged
             // certificate, not by a runtime branch (§11.2).
-            let instr = if matches!(op.as_str(), "add" | "addChecked" | "addWrap") {
+            let instr = if matches!(op.as_str(), "add" | "addChecked" | "addWrap" | "addNocheck") {
                 "add"
-            } else if matches!(op.as_str(), "sub" | "subChecked" | "subWrap") {
+            } else if matches!(op.as_str(), "sub" | "subChecked" | "subWrap" | "subNocheck") {
                 "sub"
-            } else if matches!(op.as_str(), "mul" | "mulChecked" | "mulWrap") {
+            } else if matches!(op.as_str(), "mul" | "mulChecked" | "mulWrap" | "mulNocheck") {
                 "mul"
             } else if op == "div" {
                 if matches!(ty, LirTy::Int { signed: false, .. }) {
@@ -1931,7 +1931,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 return;
             }
             match op.as_str() {
-                "neg" => {
+                // `negNocheck` is the certified negation (P3): the receipt
+                // excluded the overflow, so the plain instruction is the answer.
+                "neg" | "negNocheck" => {
                     // `0 - x` is the negation for both signednesses; the operand
                     // order is reversed, which the validator does not care about,
                     // but the instruction and its type are checked.

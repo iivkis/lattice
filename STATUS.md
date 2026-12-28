@@ -73,8 +73,8 @@ D-72 — восемь мест, где обязательство тянуло �
 | `crates/lattice-cli/tests/par.rs` | **20 passed**, including C caller result copy |
 | §7.2 header preflight (D-08) | **работает и отвечает тремя разными кодами**: совпадающие прототипы — bind сертифицирован; несовпадающие — `E5003/HEADER_MISMATCH` со словами C-компилятора (exit 1); нет рабочего фронтенда или нет самого заголовка — exit 3 «unchecked» с именем заголовка. `lat check` запускает его при наличии фронтенда, `lat build`/`run`/`test` — безусловно, `view`/`doc`/`format` — никогда. Закрыто вместе с `tests/bind_preflight.rs` (4) |
 | `lat test --suite all` | **33/33 dispatcher suites passed** — 67 проверок по 38 уникальным Cargo-target'ам (`acceptance.rs`, `distinct_targets`), каждый target запускается один раз |
-| `lat conformance --op-matrix all --fp-mode strict` | **13950/13950**, native_checked=13950 (было 13266: добавлены семейства сравнений и сдвигов, D-71) |
-| `lat conformance --op-matrix all --fp-mode fast` | **14412/14412**, native_checked=14412 |
+| `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, native_checked=14161 (было 13950: добавлены сертифицированные `*Nocheck`, P3) |
+| `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, native_checked=14623 |
 | `lat audit-repo` | **passed=true, 10/10 checks** (48/58 кодов видны статическому аудиту: E3004 намеренно не выдаётся — см. D-35) |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm (derive)` — 15/15 на `scripts/derive_generic.lat`, `vm == llvm (loop state)` — 16 на `scripts/loop_state.lat`, `vm == llvm (string)` — 22 на `scripts/strings.lat`, `vm == llvm (string buffer)` — 47 на `scripts/strbuf.lat` и `vm == llvm (vector)` — 26 на `scripts/vecbuf.lat`, `vm == llvm (derived body)` — 48 на `scripts/derived_body.lat` и `vm == llvm (format!)` — 7 на `scripts/fmt.lat` (сравниваются печатные байты, включая float, не только код возврата); `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**; `lat test scripts/cross.lat --backend both` — **3/3 tests agree (vm == native)**; `tests/backend.rs` **10/10** |

@@ -688,6 +688,31 @@ fn int_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) 
                     got.ok(),
                 );
             }
+            // Certified sites (P3): a discharged certificate excluded the
+            // overflow, so the machine runs the plain operation and no trap path
+            // exists for the opcode. The row therefore feeds only pairs the
+            // receipt allows — an operand pair that overflows is not a program
+            // this instruction can come from — and both executors must answer
+            // with the exact value there.
+            for (op, exact) in [
+                ("addNocheck", x.checked_add(y)),
+                ("subNocheck", x.checked_sub(y)),
+                ("mulNocheck", x.checked_mul(y)),
+            ] {
+                let Some(want) = exact.filter(|v| fits(*v)) else {
+                    continue;
+                };
+                let got = bin_op(op, &ty, &Value::Int(x), &Value::Int(y));
+                record_int(
+                    report,
+                    native,
+                    Op::Bin(op, ty.clone()),
+                    name.clone(),
+                    IntInput::ints(x, y),
+                    Some(want),
+                    got.ok(),
+                );
+            }
             // Wrapping add/sub/mul reduce to the width.
             for (op, raw) in [
                 ("addWrap", x.wrapping_add(y)),
