@@ -200,10 +200,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
 - [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the nine `LAT_DUMP_*`/
   `LAT_TRACE_VM`/`LAT_STATS` switches and exactly what each prints.
-- [`docs/BENCH.md`](docs/BENCH.md) — VM against native, measured: the six
-  programs in `scripts/bench/`, the harness (`scripts/bench/run.sh`), the
-  numbers, and the three ceilings that set their sizes (step budget, arena,
-  the native stack at `-O0`).
+- [`docs/BENCH.md`](docs/BENCH.md) — VM against native and against a JavaScript
+  engine, measured: the six programs in `scripts/bench/`, the harnesses
+  (`scripts/bench/run.sh`, `scripts/bench/js.sh`), the numbers, and the three
+  ceilings that set their sizes (step budget, arena, the native stack at `-O0`).
 - [`docs/SPECIALISATION.md`](docs/SPECIALISATION.md) — what the interpreter
   literature says about the order of magnitude this VM is missing (Ertl & Gregg,
   Casey et al., Piumarta & Riccardi, and a 2026 static-types/bytecode paper with
