@@ -218,6 +218,20 @@ pub struct LinExpr {
     pub constant: i128,
 }
 
+/// Hashing follows the map's own order, so it is deterministic; equality stays
+/// the derived, exact one, so a hash collision costs a comparison and never an
+/// answer.
+impl std::hash::Hash for LinExpr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.constant.hash(state);
+        self.coeffs.len().hash(state);
+        for (name, coefficient) in &self.coeffs {
+            name.hash(state);
+            coefficient.hash(state);
+        }
+    }
+}
+
 impl LinExpr {
     pub fn constant(c: i128) -> LinExpr {
         LinExpr {
@@ -530,6 +544,88 @@ impl ProductGoal {
     }
 }
 
+/// A fact that a goal carries as usable context but did not observe: it is
+/// *derived*, and it carries the derivation so the TCB re-checks it instead of
+/// trusting it.
+///
+/// This is what lets an obligation stop at a summary instead of dragging the
+/// chain of facts that produced it: `let x = e` contributes a fact about `x` and
+/// its derivation, and a later obligation sees one fact where it would have seen
+/// the whole prefix.
+///
+/// A summary cannot smuggle in an assumption. Its `premises` sit at exactly the
+/// trust level of `Goal::hypotheses` — facts the expansion declares for this
+/// program — and the derivation binds the two, so a wrong summary is a rejected
+/// certificate rather than a wrong proof.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Summary {
+    /// The fact this summary makes available, `expr <= 0`.
+    pub fact: LinExpr,
+    /// The declared facts the derivation uses, in certificate weight order. A
+    /// step that telescopes a chain names one definition here and the fact it is
+    /// composed with in `support`.
+    pub premises: Vec<LinExpr>,
+    /// Summaries of this same goal whose facts the derivation uses, by index.
+    ///
+    /// This is what keeps a derived fact cheap at any depth: the step from a
+    /// parent's fact to this one does not carry the parent's own derivation, only
+    /// its index, and `cert_check` walks the indices in order. An index must be
+    /// smaller than the citing summary's own, so the order is a dependency order
+    /// and no summary can depend on itself or on a later one.
+    pub support: Vec<usize>,
+    /// `premises ∪ support ⊨ fact`, re-derived by `cert_check`.
+    pub derivation: crate::cert_check::ProofCert,
+}
+
+/// The function's table of derived facts, shared by every obligation instead of
+/// copied into each one.
+///
+/// The table only grows and an entry never changes, so a goal holds the table
+/// itself plus the length of the prefix it may cite (`Goal::summary_len`).
+/// Publishing an immutable snapshot per power of two is not enough: the table
+/// gains a couple of entries per statement, so almost every obligation is stated
+/// past the last snapshot and copied the whole prefix — the quadratic term D-72
+/// was still paying at 4096 instructions. Sharing the table makes stating a goal
+/// a reference count; the prefix length is what keeps an obligation from citing a
+/// fact recorded after it.
+#[derive(Debug, Default)]
+pub struct SummaryPool {
+    entries: std::cell::RefCell<Vec<std::rc::Rc<Summary>>>,
+}
+
+impl SummaryPool {
+    pub fn new() -> SummaryPool {
+        SummaryPool::default()
+    }
+
+    pub fn push(&self, summary: std::rc::Rc<Summary>) {
+        self.entries.borrow_mut().push(summary);
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.borrow().is_empty()
+    }
+
+    /// Entry `index`, when it lies inside the visible prefix.
+    ///
+    /// `None` outside it on purpose: an obligation must not cite a fact recorded
+    /// after it was stated, and the prefix is the only thing that says so.
+    pub fn entry(&self, index: usize, visible: usize) -> Option<std::rc::Rc<Summary>> {
+        if index >= visible {
+            return None;
+        }
+        self.entries.borrow().get(index).cloned()
+    }
+
+    fn snapshot(&self) -> Vec<std::rc::Rc<Summary>> {
+        self.entries.borrow().clone()
+    }
+}
+
 /// A proof obligation: `hypotheses ⊨ conclusion`.
 #[derive(Clone, Debug)]
 pub struct Goal {
@@ -544,6 +640,26 @@ pub struct Goal {
     /// A certified product lower bound, when this is not a linear goal.  The
     /// ordinary linear conclusion is deliberately not used in this case.
     pub product: Option<ProductGoal>,
+    /// Derived facts this obligation may use, each with its own derivation, in a
+    /// dependency order: a summary's `support` indexes name entries before it.
+    ///
+    /// The pool is **shared** with the rest of the obligation's function, and
+    /// `summary_len` says how much of it this obligation may cite: the entries
+    /// recorded before the obligation was stated. Building a goal therefore costs
+    /// one reference count, not a copy of the chain — the difference between an
+    /// obligation whose price follows its own neighbourhood and one whose price
+    /// follows the function (D-72).
+    ///
+    /// A pool may be longer than `summary_len`: entries past it belong to later
+    /// program points and are not visible to this obligation — `summary()`
+    /// never reads past the prefix, and the TCB checks every citation against
+    /// exactly that prefix.
+    pub summaries: std::rc::Rc<SummaryPool>,
+    /// How many entries of `summaries` this obligation may cite.
+    pub summary_len: usize,
+    /// The summaries whose facts enter this obligation's context. Everything else
+    /// in `summaries` is there to be cited by them.
+    pub summary_roots: Vec<usize>,
 }
 
 impl Goal {
@@ -555,6 +671,9 @@ impl Goal {
             statement: statement.into(),
             monoid: None,
             product: None,
+            summaries: std::rc::Rc::new(SummaryPool::new()),
+            summary_len: 0,
+            summary_roots: Vec::new(),
         }
     }
     pub fn with_product(mut self, product: ProductGoal) -> Goal {
@@ -572,6 +691,68 @@ impl Goal {
     pub fn assume(mut self, c: LinExpr, origin: impl Into<String>) -> Goal {
         self.hypotheses.push(Constraint::le(c, origin));
         self
+    }
+    /// Attach a derived fact together with the derivation that establishes it.
+    /// Appending copies the pool if it is shared; the producer path uses
+    /// [`Goal::with_summary_pool`] instead, which never copies.
+    pub fn with_summary(mut self, summary: impl Into<std::rc::Rc<Summary>>) -> Goal {
+        // The pool belongs to the function and is shared with the obligations
+        // stated around this one, so a goal that adds a fact of its own takes a
+        // copy of the table rather than appending to it behind their backs.
+        if std::rc::Rc::strong_count(&self.summaries) > 1 {
+            self.summaries = std::rc::Rc::new(SummaryPool {
+                entries: std::cell::RefCell::new(self.summaries.snapshot()),
+            });
+        }
+        self.summaries.push(summary.into());
+        self.summary_len = self.summaries.len();
+        self
+    }
+    /// Share a function's summary table, citing its first `len` entries.
+    ///
+    /// This is how the lowering attaches summaries to an obligation it is stating
+    /// in the middle of a function: the pool belongs to the function, the prefix
+    /// is what this obligation may look at, and stating the goal copies a pointer.
+    pub fn with_summary_pool(mut self, pool: std::rc::Rc<SummaryPool>, len: usize) -> Goal {
+        self.summaries = pool;
+        self.summary_len = len.min(self.summaries.len());
+        self
+    }
+    /// Entry `index`, when this obligation may cite it.
+    pub fn summary(&self, index: usize) -> Option<std::rc::Rc<Summary>> {
+        self.summaries.entry(index, self.summary_len)
+    }
+    /// How many entries of the table this obligation may cite.
+    pub fn visible_summaries(&self) -> usize {
+        self.summary_len
+    }
+    /// Mark summaries whose facts the goal may use directly.
+    pub fn with_summary_roots(mut self, roots: Vec<usize>) -> Goal {
+        self.summary_roots = roots;
+        self
+    }
+    pub fn summary_roots(&self) -> &[usize] {
+        &self.summary_roots
+    }
+    /// A canonical description of what this obligation claims, for hashing into a
+    /// certificate reference.
+    ///
+    /// It covers the hypotheses, the ranges, the conclusion and the facts of the
+    /// summaries the obligation actually uses — and deliberately not the rest of
+    /// the summary table. Those entries are shared bookkeeping of the function, so
+    /// including them would make the identifier of a proof grow with the length of
+    /// the prefix it happened to be built in.
+    pub fn cert_seed(&self) -> String {
+        let roots: Vec<LinExpr> = self
+            .summary_roots
+            .iter()
+            .filter_map(|root| self.summary(*root))
+            .map(|summary| summary.fact.clone())
+            .collect();
+        format!(
+            "{}|{:?}|{:?}|{:?}|{:?}",
+            self.statement, self.hypotheses, self.ranges, self.conclusion.expr, roots
+        )
     }
     pub fn with_range(mut self, var: impl Into<String>, r: VarRange) -> Goal {
         self.ranges.insert(var.into(), r);
@@ -594,6 +775,11 @@ impl Goal {
                     LinExpr::var(name.clone()).neg().add(&LinExpr::constant(lo)),
                     format!("range {name} >= {lo}"),
                 ));
+            }
+        }
+        for root in &self.summary_roots {
+            if let Some(summary) = self.summary(*root) {
+                v.push(Constraint::le(summary.fact.clone(), "summary"));
             }
         }
         v
@@ -619,16 +805,11 @@ impl Goal {
                 ));
             }
         }
-        Some(v)
-    }
-
-    /// Every hypothesis and the conclusion materialised as constraint list.
-    pub fn all_constraints(&self) -> Vec<Constraint> {
-        let mut v = self.hypotheses.clone();
-        if self.product.is_none() {
-            v.push(self.conclusion.clone());
+        for root in &self.summary_roots {
+            let summary = self.summary(*root)?;
+            v.push(Constraint::le(summary.fact.clone(), "summary"));
         }
-        v
+        Some(v)
     }
 }
 

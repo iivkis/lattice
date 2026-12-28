@@ -82,6 +82,32 @@ pub(crate) fn validate_expr_tokens(
     in_contract: bool,
     no_struct_lit: bool,
 ) -> Option<Span> {
+    parse_captured(tokens, in_contract, no_struct_lit)
+        .err()
+        .map(|e| e.0)
+}
+
+/// Parse one captured token-tree sequence as an expression.
+///
+/// Builtin format arguments are captured as token trees at the invocation site
+/// (§3.4) and typed holes are lowered later, in `lattice-expand`. Re-parsing the
+/// captured trees with the real expression grammar is what keeps `x as u64`,
+/// `try x` and a struct literal in an argument all meaning what they mean
+/// anywhere else. `Err` carries the first diagnostic or the first unconsumed
+/// token, exactly like `validate_expr_tokens`.
+pub fn parse_expr_tokens(
+    tokens: &[TokenTree],
+    in_contract: bool,
+    no_struct_lit: bool,
+) -> Result<lattice_ast::surface::Expr, Span> {
+    parse_captured(tokens, in_contract, no_struct_lit).map_err(|e| e.0)
+}
+
+fn parse_captured(
+    tokens: &[TokenTree],
+    in_contract: bool,
+    no_struct_lit: bool,
+) -> Result<lattice_ast::surface::Expr, (Span, Vec<Diagnostic>)> {
     fn flatten(tt: &TokenTree, out: &mut Vec<Token>) {
         match tt {
             TokenTree::Leaf(token) => out.push(token.clone()),
@@ -112,20 +138,19 @@ pub(crate) fn validate_expr_tokens(
         no_struct_lit,
         depth: 0,
     };
-    if in_contract {
-        parser.parse_expr_contract();
+    let expr = if in_contract {
+        parser.parse_expr_contract()
     } else {
-        parser.parse_expr();
-    }
+        parser.parse_expr()
+    };
     if parser.diags.is_empty() && parser.at_eof() {
-        None
+        Ok(expr)
     } else {
-        Some(
-            parser
-                .diags
-                .first()
-                .map_or_else(|| parser.cur().span, |d| d.span),
-        )
+        let span = parser
+            .diags
+            .first()
+            .map_or_else(|| parser.cur().span, |d| d.span);
+        Err((span, parser.diags))
     }
 }
 
@@ -1222,9 +1247,65 @@ impl Parser {
             Some(w) => match w {
                 "let" | "assert" | "return" | "break" | "continue" | "next" | "done" | "yield"
                 | "stop" | "send_tag" => true,
-                _ => matches!(self.nth(1).kind, TokenKind::P(Punct::Eq)),
+                _ => self.place_assign_ahead(),
             },
             None => false,
+        }
+    }
+
+    /// Does a `Place AssignOp` start here (§3.1)?
+    ///
+    /// The statement grammar has no marker for a place, and a block item is
+    /// classified *before* it is parsed, so the shape is recognised on the token
+    /// stream: a root identifier, any number of `.field`/`[expr]` projections,
+    /// then `=` or a compound operator (`+` followed by `=`, since `+=` is not a
+    /// token). `s.field(x)` and `v[0]` fail this test and stay expressions.
+    fn place_assign_ahead(&self) -> bool {
+        if !matches!(self.cur().kind, TokenKind::Ident(_)) {
+            return false;
+        }
+        let kind_at = |i: usize| self.toks.get(i).map(|t| &t.kind);
+        let mut i = self.pos + 1;
+        loop {
+            match kind_at(i) {
+                Some(TokenKind::P(Punct::Dot)) => {
+                    if !matches!(kind_at(i + 1), Some(TokenKind::Ident(_))) {
+                        return false;
+                    }
+                    i += 2;
+                }
+                Some(TokenKind::P(Punct::LBracket)) => {
+                    // The index is an arbitrary expression; only its extent
+                    // matters here, so brackets are matched up to their close.
+                    let mut depth = 1usize;
+                    i += 1;
+                    while let Some(kind) = kind_at(i) {
+                        match kind {
+                            TokenKind::P(Punct::LBracket) => depth += 1,
+                            TokenKind::P(Punct::RBracket) => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    if depth != 0 {
+                        return false;
+                    }
+                    i += 1;
+                }
+                _ => break,
+            }
+        }
+        match kind_at(i) {
+            Some(TokenKind::P(Punct::Eq)) => true,
+            Some(TokenKind::P(
+                Punct::Plus | Punct::Minus | Punct::Star | Punct::Slash | Punct::Percent,
+            )) => matches!(kind_at(i + 1), Some(TokenKind::P(Punct::Eq))),
+            _ => false,
         }
     }
 
@@ -1284,9 +1365,11 @@ impl Parser {
         match word.as_deref() {
             Some("let") => {
                 self.bump();
+                let mut mutable = false;
                 let pattern =
                     if self.at_soft("mut") && matches!(self.nth(1).kind, TokenKind::Ident(_)) {
                         self.bump();
+                        mutable = true;
                         Pattern::Bind(self.ident()?)
                     } else {
                         self.parse_pattern()
@@ -1305,6 +1388,7 @@ impl Parser {
                     ty,
                     value,
                     by,
+                    mutable,
                     span: start.join(self.cur().span),
                 })
             }
@@ -1430,24 +1514,122 @@ impl Parser {
                 })
             }
             _ => {
-                if let TokenKind::Ident(name) = self.cur().kind.clone() {
-                    if matches!(self.nth(1).kind, TokenKind::P(Punct::Eq)) {
-                        self.bump();
-                        self.bump();
-                        let value = self.parse_expr();
-                        self.expect(Punct::Semi);
-                        return Some(Stmt::Assign {
-                            name: Ident::new(name, start),
-                            value,
-                            span: start.join(self.cur().span),
-                        });
-                    }
+                if let Some(stmt) = self.parse_place_assign() {
+                    return Some(stmt);
                 }
                 let e = self.parse_expr();
                 self.expect(Punct::Semi);
                 Some(Stmt::Expr(e))
             }
         }
+    }
+
+    /// `Place AssignOp Expr ";"` (§3.1, §3.4): `p.f = e`, `v[i] += 1`.
+    ///
+    /// Nothing in the statement grammar separates a place from an expression,
+    /// and this parser has one token of lookahead. A candidate place is parsed
+    /// speculatively and rewound: `s.field(x);` and `v[0];` are expressions,
+    /// while `s.field = x;` and `v[0] += 1;` are statements. Only the token
+    /// position and the diagnostics cursor are restored.
+    ///
+    /// A bare local keeps the SSA rebinding statement (D-64): `x = e` is
+    /// `Stmt::Assign`, and `x op= e` is desugared here into `x = x op e`, which
+    /// is exactly §3.4's definition and needs no place at all. A place with a
+    /// projection keeps its `Place`, because the store has to rebuild the
+    /// aggregate it reaches into.
+    fn parse_place_assign(&mut self) -> Option<Stmt> {
+        let start = self.cur().span;
+        let TokenKind::Ident(name) = self.cur().kind.clone() else {
+            return None;
+        };
+        let save_pos = self.pos;
+        let save_diags = self.diags.len();
+        let root = Ident::new(name, start);
+        self.bump();
+        let mut steps = Vec::new();
+        loop {
+            if self.at(Punct::Dot) {
+                self.bump();
+                let TokenKind::Ident(field) = self.cur().kind.clone() else {
+                    self.pos = save_pos;
+                    self.diags.truncate(save_diags);
+                    return None;
+                };
+                let span = self.cur().span;
+                self.bump();
+                steps.push(PlaceStep::Field(Ident::new(field, span)));
+            } else if self.at(Punct::LBracket) {
+                self.bump();
+                let index = self.parse_expr();
+                if !self.eat(Punct::RBracket) {
+                    self.pos = save_pos;
+                    self.diags.truncate(save_diags);
+                    return None;
+                }
+                steps.push(PlaceStep::Index(Box::new(index)));
+            } else {
+                break;
+            }
+        }
+        // `+=` has no token of its own: it is `+` followed by `=`, and that pair
+        // cannot begin an expression continuation of a place.
+        let mut op = match self.cur().kind {
+            TokenKind::P(Punct::Eq) => Some(AssignOp::Assign),
+            _ => None,
+        };
+        if op.is_none() {
+            let candidate = match self.cur().kind {
+                TokenKind::P(Punct::Plus) => Some(AssignOp::Add),
+                TokenKind::P(Punct::Minus) => Some(AssignOp::Sub),
+                TokenKind::P(Punct::Star) => Some(AssignOp::Mul),
+                TokenKind::P(Punct::Slash) => Some(AssignOp::Div),
+                TokenKind::P(Punct::Percent) => Some(AssignOp::Rem),
+                _ => None,
+            };
+            if let (Some(candidate), TokenKind::P(Punct::Eq)) = (candidate, &self.nth(1).kind) {
+                op = Some(candidate);
+                self.bump();
+            }
+        }
+        let Some(op) = op else {
+            self.pos = save_pos;
+            self.diags.truncate(save_diags);
+            return None;
+        };
+        self.bump();
+        let value = self.parse_expr();
+        self.expect(Punct::Semi);
+        let span = start.join(self.cur().span);
+        if steps.is_empty() {
+            let value = match op.binary() {
+                Some(binary) => Expr::new(
+                    ExprKind::Binary {
+                        op: binary,
+                        lhs: Box::new(Expr::new(
+                            ExprKind::Path {
+                                path: Path::new(vec![root.clone()], root.span),
+                                args: Vec::new(),
+                            },
+                            root.span,
+                        )),
+                        rhs: Box::new(value),
+                    },
+                    span,
+                ),
+                None => value,
+            };
+            return Some(Stmt::Assign {
+                name: root,
+                value,
+                span,
+            });
+        }
+        Some(Stmt::AssignPlace {
+            place: Place { root, steps },
+            op,
+            value,
+            span,
+        })
     }
 
     fn parse_optional_proof(&mut self) -> Option<Proof> {
@@ -2120,6 +2302,23 @@ impl Parser {
     fn parse_atom(&mut self) -> Expr {
         let start = self.cur().span;
         match self.cur().kind.clone() {
+            // A `[` in atom position cannot be an index (postfix has already
+            // run), so it opens an array literal. `[a, b, c]` fixes the element
+            // type from its elements and the length from their count.
+            TokenKind::P(Punct::LBracket) => {
+                self.bump();
+                let mut elems = Vec::new();
+                while !self.at(Punct::RBracket) && !self.at_eof() {
+                    elems.push(self.parse_expr());
+                    if self.eat(Punct::Comma) {
+                        continue;
+                    }
+                    break;
+                }
+                self.expect(Punct::RBracket);
+                let span = start.join(self.cur().span);
+                Expr::new(ExprKind::Array { elems }, span)
+            }
             TokenKind::Int { value, suffix, .. } => {
                 self.bump();
                 Expr::new(ExprKind::Lit(Lit::Int { value, suffix }), start)
@@ -2575,7 +2774,13 @@ impl Parser {
         }
         let lo = self.parse_expr();
         self.expect(Punct::DotDot);
+        // The range end is a block-head position like `if`/`while`'s condition:
+        // the body's `{` starts the body, not a struct literal, so
+        // `for i in 0..n { … }` must parse as a `for` and not as `n { … }`.
+        let saved = self.no_struct_lit;
+        self.no_struct_lit = true;
         let hi = self.parse_expr();
+        self.no_struct_lit = saved;
         let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
             self.bump();
             self.parse_state_inits()
@@ -3173,8 +3378,14 @@ impl Parser {
                     kind: ParamKind::SelfRef { mutable: false },
                     span: start,
                 });
-            } else if self.at(Punct::Amp) && self.nth(1).is_soft("mut") && self.nth(2).is_kw("self")
+            } else if self.at(Punct::Amp)
+                && self.nth(1).is_soft("mut")
+                && self.nth(2).is_soft("self")
             {
+                // `self` lexes as an identifier, not a hard keyword (`tok.rs`
+                // `is_soft`), so asking `is_kw("self")` here made this branch
+                // unreachable and `&mut self` fell through to the type parser —
+                // `expected ")", found "&"`. DEVIATIONS D-78.
                 self.bump();
                 self.bump();
                 self.bump();
@@ -3297,7 +3508,18 @@ impl Parser {
         let params = self.parse_params();
         let ret = self.parse_ret();
         let clauses = self.parse_clauses();
-        let body = self.parse_block();
+        // `derived;` says the body is the term the contract defines the result by.
+        // The expander materialises it, so nothing downstream sees a special form;
+        // the word here is where a reviewer sees that the body is not written.
+        let derived = self.at_soft("derived");
+        let body = if derived {
+            let span = self.cur().span;
+            self.bump();
+            self.expect(Punct::Semi);
+            Block::empty(span)
+        } else {
+            self.parse_block()
+        };
         Some(FnDecl {
             name,
             generics,
@@ -3310,8 +3532,27 @@ impl Parser {
             is_stream: false,
             state: vec![],
             chor: None,
+            derived,
             span: start.join(self.cur().span),
         })
+    }
+
+    /// `derived;` where a block is required: a body whose *shape* carries the
+    /// meaning (a state machine, a choreography) is not something a contract
+    /// states, so the word is rejected here by name instead of surfacing as
+    /// `expected \`{\`` two lines later.
+    fn reject_derived(&mut self, what: &str) -> bool {
+        if !self.at_soft("derived") {
+            return false;
+        }
+        let span = self.cur().span;
+        self.bump();
+        self.eat(Punct::Semi);
+        self.error(
+            span,
+            format!("{what} cannot be derived: the contract states facts about values, not this body's shape"),
+        );
+        true
     }
 
     fn parse_stream(&mut self) -> Option<FnDecl> {
@@ -3332,6 +3573,9 @@ impl Parser {
             let _inv = self.parse_expr_contract();
         }
         let clauses = self.parse_clauses();
+        if self.reject_derived("a `stream fn` body (a state machine over a protocol)") {
+            return None;
+        }
         let body = self.parse_block();
         Some(FnDecl {
             name,
@@ -3343,6 +3587,7 @@ impl Parser {
             is_async: false,
             is_unsafe: false,
             is_stream: true,
+            derived: false,
             state,
             chor: None,
             span: start.join(self.cur().span),
@@ -3376,6 +3621,9 @@ impl Parser {
         let params = self.parse_params();
         let ret = self.parse_ret();
         let clauses = self.parse_clauses();
+        if self.reject_derived("a `chor fn` body (a message order between nodes)") {
+            return None;
+        }
         let body = self.parse_block();
         Some(FnDecl {
             name,
@@ -3389,6 +3637,7 @@ impl Parser {
             is_stream: false,
             state: vec![],
             chor: Some(ChorInfo { nodes, span: start }),
+            derived: false,
             span: start.join(self.cur().span),
         })
     }

@@ -1,0 +1,61 @@
+// Benchmark: walking a document of nodes and querying it.
+//
+// The document is what LATTICE would hold for a page it renders: nodes in
+// document order, three lanes per node (tag, parent, depth), built once and
+// then walked. This is the applied shape the JIT has to serve — a renderer
+// spends its time in `for node in document { … }`, not in `acc = acc + i` — and
+// it is the reason `v[i]` had to become a runtime read at all (DEVIATIONS D-98):
+// a vector's elements live in the vector runtime, not behind the handle.
+//
+// Two passes:
+//   * a depth pass that sums `depth` for every node under a `section` (tag 2);
+//   * a child-count pass that counts nodes whose parent is a `div` (tag 1).
+// Both are read-only, so they lower to `__lat_vec_at` calls and comparisons —
+// no allocation, and the arrays are built before the timed work.
+//
+//   LAT_JIT=1 LAT_JIT_STATS=1 lat run scripts/bench/dom.lat --arg 200000
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    let mut tag: own Vec[u64] = Vec::new();
+    let mut parent: own Vec[u64] = Vec::new();
+    let mut depth: own Vec[u64] = Vec::new();
+    let mut i = 0u64;
+    while i < n {
+        tag.push(i % 5u64);
+        parent.push(i / 4u64);
+        depth.push(i % 8u64);
+        i = i + 1u64;
+    }
+    let mut sections = 0u64;
+    let mut acc = 0u64;
+    let mut k = 0u64;
+    while k < n {
+        if k < tag.len() && k < depth.len() {
+            let t = tag[k];
+            if t == 2u64 {
+                sections = sections + 1u64;
+                acc = acc + depth[k];
+            }
+        }
+        k = k + 1u64;
+    }
+    let mut children = 0u64;
+    let mut j = 0u64;
+    while j < n {
+        if j < parent.len() && j < tag.len() {
+            let p = parent[j];
+            // The parent link is data, not a proof obligation: the checker
+            // cannot know an index it read from another vector is in range, so
+            // the guard is explicit — and it is what a renderer writes too.
+            if p < tag.len() {
+                if tag[p] == 1u64 {
+                    children = children + 1u64;
+                }
+            }
+        }
+        j = j + 1u64;
+    }
+    tag.free();
+    parent.free();
+    depth.free();
+    println!("{} {} {}", sections, acc, children);
+}

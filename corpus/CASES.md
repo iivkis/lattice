@@ -23,7 +23,7 @@ No result here is a §16 conformance claim.
 | 14.4 `atomic_transfer` | `E1002` (current parser gap) |
 | 14.5 `handle_delete_note` | `E1004/UNKNOWN_NAME` (missing helper) |
 | 14.6 `window_energy` | clean |
-| 14.7 `uart_tx_byte` | `E3001/DOUBLE_CONSUME` |
+| 14.7 `uart_tx_byte` | `E5001/RAW_ESCAPE` (§7.1 refused, D-87) |
 | 14.8 `clean_users_service` | `E3005/CAP_MISSING` |
 | 14.9 `telegram_bot_step` | clean |
 | 14.10 `sqlite_zero_unsafe_basis` | clean |
@@ -47,9 +47,14 @@ supported; it never restores an old fixture to make a check pass.
 | `arr_len_axiom.lat` | **clean (D-19a closed)** | `a.len()` equals the array's `n`; a false `ensures ret == n + 1` remains an `E2002` negative control |
 | `slice_bounds_goal.lat` | **clean (D-19b closed)** | the goal names source `lo`/`hi`; removing `hi <= n` remains an `E2002` negative control |
 | `mid_bounds.lat` | **clean (D-19c closed)** | `mid(lo,hi)` has the bounds facts needed by `a[mid]`; changing the index to `a[hi]` remains an `E2002` negative control |
-| `unknown_callee_type.lat` | `E3001` (open, D-21a) | builtin results (`read[u32]`, `vec_splat`) still lack complete signature typing |
+| `unknown_callee_type.lat` | `E3001` (open, D-21a) | a §7.1 `read[u32]` result still lacks signature typing; the bare call keeps the cause measurable now that `unsafe { }` is refused |
+| `raw_escape_refused.lat` | `E5001/RAW_ESCAPE` (**closed, D-87 P0**) | `unsafe { }` used to lower as a safe block; §7.1 surface is refused until it has real semantics |
 | `cap_in_stream_state.lat` | **clean (D-21b closed)** | a `&Cap` carried in `stream fn state(…)` is reachable; removing `net_cap` remains an `E3005` negative control |
 | `effect_without_cap.lat` | `E3005` (**correct**) | the §4.4 capability rule; this is a negative control |
+| `derived_body.lat` | clean | `derived;` — the body is the term `ensures ret == e` defines |
+| `derived_undefined.lat` | `E4001/DERIVED_UNDEFINED` (**correct**) | a relation (`ret >= x`) never determines a body |
+| `derived_ambiguous.lat` | `E4001/DERIVED_AMBIGUOUS` (**correct**) | two definitions would make the body a choice |
+| `derived_spec_term.lat` | `E4001/DERIVED_BODY` (**correct**) | `old(..)` names the pre-state; a body cannot return it |
 
 Run the pinned checks with:
 

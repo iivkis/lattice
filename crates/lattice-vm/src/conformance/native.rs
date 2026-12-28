@@ -23,6 +23,11 @@ pub(super) enum Op {
     Tern(&'static str, LirTy),
     Un(&'static str, LirTy),
     FloatCmp(&'static str, LirTy),
+    /// An integer comparison. It is its own operation rather than a `Bin` because
+    /// the result is `bool`, and because the predicate has to be interpreted with
+    /// the operand's signedness — the matrix cell that D-69 walked straight
+    /// through while it enumerated arithmetic only.
+    IntCmp(&'static str, LirTy),
     /// A structured scalar reduction over `count` inputs. The native harness
     /// supplies up to four inputs; both backends lower this one LIR operation
     /// through the shared ordered plan rather than a runtime primitive. `order`
@@ -39,7 +44,9 @@ pub(super) enum Op {
 impl Op {
     fn inputs(&self) -> Vec<LirTy> {
         match self {
-            Op::Bin(_, ty) | Op::FloatCmp(_, ty) => vec![ty.clone(), ty.clone()],
+            Op::Bin(_, ty) | Op::FloatCmp(_, ty) | Op::IntCmp(_, ty) => {
+                vec![ty.clone(), ty.clone()]
+            }
             Op::Tern(_, ty) => vec![ty.clone(), ty.clone(), ty.clone()],
             Op::Un(_, ty) => vec![ty.clone()],
             Op::Reduce { ty, count, .. } => vec![ty.clone(); *count],
@@ -50,7 +57,7 @@ impl Op {
     fn output(&self) -> LirTy {
         match self {
             Op::Bin(_, ty) | Op::Tern(_, ty) | Op::Un(_, ty) | Op::Reduce { ty, .. } => ty.clone(),
-            Op::FloatCmp(_, _) => LirTy::Bool,
+            Op::FloatCmp(_, _) | Op::IntCmp(_, _) => LirTy::Bool,
             Op::Cast(_, to) => to.clone(),
         }
     }
@@ -95,6 +102,12 @@ impl Op {
                 rhs: 1,
                 ty: ty.clone(),
             },
+            Op::IntCmp(pred, ty) => LirInstr::Bin {
+                op: format!("cmp:{pred}"),
+                lhs: 0,
+                rhs: 1,
+                ty: ty.clone(),
+            },
             Op::Cast(from, to) => LirInstr::Cast {
                 from: from.clone(),
                 to: to.clone(),
@@ -128,7 +141,7 @@ impl Op {
                 params: Vec::new(),
                 instrs: self.instructions(),
                 results: vec![Some(result)],
-                term: LirTerm::Ret(vec![result]),
+                term: LirTerm::Ret(vec![result], Vec::new()),
             }],
             is_poll: false,
             state_slots: Vec::new(),
@@ -144,6 +157,7 @@ impl Op {
                 format!("{op} {}", ty_label(ty))
             }
             Op::FloatCmp(pred, ty) => format!("fcmp:{pred} {}", ty_label(ty)),
+            Op::IntCmp(pred, ty) => format!("cmp:{pred} {}", ty_label(ty)),
             Op::Reduce {
                 op,
                 ty,
@@ -347,6 +361,8 @@ impl Native {
                 .map(|(i, op)| op.function(i))
                 .collect(),
             exports: Default::default(),
+            layouts: Default::default(),
+            aggregates: Default::default(),
         };
         let ir = emit_module(
             &program,
@@ -543,6 +559,12 @@ impl Op {
         let Op::Bin(op, LirTy::Int { bits, signed }) = self else {
             return None;
         };
+        // A left shift discards the bits it pushes past the width, in the VM and in
+        // `shl` alike (DEVIATIONS D-75), and the cells keep the amount below the
+        // width — so there is no overflow for this side to trap on.
+        if *op == "bit:Shl" {
+            return None;
+        }
         let checked = matches!(
             *op,
             "add" | "addChecked" | "sub" | "subChecked" | "mul" | "mulChecked" | "div" | "mod"

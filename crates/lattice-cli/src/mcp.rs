@@ -22,19 +22,25 @@ const TOOLS: &[(&str, &str)] = &[
     ),
     (
         "LIST_STDLIB",
-        "the core/std/stdx module tree with item counts (`root`, default `stdlib`)",
+        "the module tree under `root` with item counts (`root` defaults to `stdlib`; point it at a package directory for that package's public API)",
     ),
     (
         "LIST_TRAITS",
-        "every public trait of the stdlib with its method names",
+        "every public trait under `root` with its method names",
     ),
     (
         "GET_SIGNATURE",
-        "the header text of a public stdlib item (`path`: `Name` or `module::Name`)",
+        "the header text of a public stdlib item (`path`: `Name`, `module::Name`, \
+         `Type::method` or `module::Type::method`)",
     ),
     (
         "GET_EXAMPLE",
-        "the `#[example]` program of a stdlib item; an error when it has none",
+        "the `#[example]` program of an item under `root`; an error when it has none",
+    ),
+    (
+        "EXPLAIN",
+        "what a diagnostic code enforces and the move that satisfies it (`code`: \
+         `E3002`, or `E3002/BORROW_ESCAPE`); `code` omitted lists every code",
     ),
 ];
 
@@ -201,14 +207,16 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
             let e = idx
                 .find(&path)
                 .ok_or_else(|| format!("no public stdlib item `{path}`"))?;
-            Ok(json_object(vec![
-                (
-                    "path",
-                    Json::Str(format!("{}::{}", e.module.replace('/', "::"), e.name)),
-                ),
+            let mut out = vec![
+                ("path", Json::Str(e.path())),
+                ("module", Json::Str(e.module.clone())),
                 ("kind", Json::Str(e.kind.into())),
-                ("signature", Json::Str(e.signature.clone())),
-            ]))
+            ];
+            if let Some(container) = &e.container {
+                out.push(("container", Json::Str(container.clone())));
+            }
+            out.push(("signature", Json::Str(e.signature.clone())));
+            Ok(json_object(out))
         }
         ("GET_EXAMPLE", _) => {
             let path = item_path_arg(args)?;
@@ -218,17 +226,68 @@ fn call_tool(name: &str, args: Option<&Json>) -> Result<Json, String> {
                 .ok_or_else(|| format!("no public stdlib item `{path}`"))?;
             match &e.example {
                 Some(code) => Ok(json_object(vec![
-                    (
-                        "path",
-                        Json::Str(format!("{}::{}", e.module.replace('/', "::"), e.name)),
-                    ),
+                    ("path", Json::Str(e.path())),
                     ("example", Json::Str(code.clone())),
                 ])),
                 None => Err(format!("no #[example] for `{path}`")),
             }
         }
+        ("EXPLAIN", _) => explain_json(args),
         (other, _) => Err(format!("unknown tool `{other}`")),
     }
+}
+
+/// `EXPLAIN`: the published meaning of a code, or the whole table.
+///
+/// The knowledge is `lattice_tool::explain::TABLE` — the same table
+/// `docs/DIAGNOSTICS.md` is generated from — so an agent asking here and a
+/// person reading the document cannot get different answers.
+fn explain_json(args: Option<&Json>) -> Result<Json, String> {
+    let asked = args
+        .and_then(|a| get(a, "code"))
+        .and_then(text_of)
+        .unwrap_or_default();
+    if asked.is_empty() {
+        let rows: Vec<Json> = lattice_tool::explain::TABLE
+            .iter()
+            .map(|e| {
+                json_object(vec![
+                    ("code", Json::Str(e.code.code().into())),
+                    ("name", Json::Str(e.code.name().into())),
+                    ("means", Json::Str(e.means.into())),
+                    ("fix", Json::Str(e.fix.into())),
+                ])
+            })
+            .collect();
+        return Ok(json_array(rows));
+    }
+    let asked_text: &str = asked;
+    let (code_text, subcode) = match asked_text.split_once('/') {
+        Some((code, sub)) => (code, Some(sub)),
+        None => (asked_text, None),
+    };
+    let code = lattice_ast::diag::ErrorCode::ALL
+        .iter()
+        .copied()
+        .find(|c| c.code() == code_text)
+        .ok_or_else(|| {
+            format!("`{code_text}` is not an §15.1 code (see `code` omitted for the list)")
+        })?;
+    let entry = lattice_tool::explain::entry(code);
+    let mut out = vec![
+        ("code", Json::Str(code.code().into())),
+        ("name", Json::Str(code.name().into())),
+        ("means", Json::Str(entry.means.into())),
+        ("fix", Json::Str(entry.fix.into())),
+    ];
+    if let Some(sub) = subcode {
+        out.push(("subcode", Json::Str(sub.into())));
+        out.push((
+            "checker_emits_subcode",
+            Json::Bool(lattice_ast::subcodes::is_registered(sub)),
+        ));
+    }
+    Ok(json_object(out))
 }
 
 /// Answer one request line. Notifications (no `id`) get no answer.
@@ -320,6 +379,35 @@ mod tests {
             list.contains("LIST_STDLIB") && list.contains("GET_EXAMPLE"),
             "implemented stdlib queries not advertised: {list}"
         );
+        assert!(
+            list.contains("\"EXPLAIN\""),
+            "the diagnostic-code query is not advertised: {list}"
+        );
+    }
+
+    /// `EXPLAIN` answers from the same table `docs/DIAGNOSTICS.md` is generated
+    /// from, so an agent and a reader cannot be told different things.
+    #[test]
+    fn explain_answers_with_the_published_meaning() {
+        let reply = call("EXPLAIN", r#""code":"E5001/RAW_ESCAPE""#);
+        assert!(reply.contains("E5001"), "{reply}");
+        assert!(
+            reply.contains("checker_emits_subcode") && reply.contains(":true"),
+            "{reply}"
+        );
+        // An unemitted but spec-named subcode is reported as such, not invented.
+        let other = call("EXPLAIN", r#""code":"E3002/NOT_EMITTED_ANYWHERE""#);
+        assert!(
+            other.contains("checker_emits_subcode") && other.contains(":false"),
+            "{other}"
+        );
+        let bad = call("EXPLAIN", r#""code":"E9999""#);
+        assert!(
+            bad.contains("error") && bad.contains("not an §15.1 code"),
+            "{bad}"
+        );
+        let all = call("EXPLAIN", "");
+        assert!(all.contains("E1001") && all.contains("E8006"), "{all}");
     }
 
     #[test]
@@ -401,6 +489,136 @@ mod tests {
     fn get_example_without_an_example_attribute_is_an_error_not_data() {
         let r = call("GET_EXAMPLE", r#""path":"Clone""#);
         assert!(r.contains("-32602") && r.contains("no #[example]"), "{r}");
+    }
+
+    /// A throwaway stdlib tree: `files` are `(relative path, source)` pairs.
+    fn temp_root(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("lat-mcp-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (rel, src) in files {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, src).unwrap();
+        }
+        root
+    }
+
+    fn call_at(root: &std::path::Path, name: &str, extra: &str) -> String {
+        let args = if extra.is_empty() {
+            format!(r#""root":"{}""#, root.display())
+        } else {
+            format!(r#""root":"{}",{extra}"#, root.display())
+        };
+        handle(&format!(
+            r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{name}","arguments":{{{args}}}}}}}"#
+        ))
+        .unwrap()
+    }
+
+    /// §13 covers every public item, including the ones that are not at file
+    /// scope: a nested `mod` extends the module path, and an `impl` block's
+    /// methods belong to the type that declares them.
+    #[test]
+    fn nested_modules_and_impl_methods_are_indexed() {
+        let root = temp_root(
+            "nested",
+            &[(
+                "core/tree.lat",
+                r#"pub struct Point { x: u64 }
+
+impl Point {
+    fn norm(&self) -> u64 { self.x }
+}
+
+pub mod inner {
+    pub fn depth() -> u64 { 3u64 }
+}
+"#,
+            )],
+        );
+        let listing = call_at(&root, "LIST_STDLIB", "");
+        assert!(listing.contains("core/tree/inner"), "{listing}");
+        let method = call_at(&root, "GET_SIGNATURE", r#""path":"Point::norm""#);
+        assert!(
+            method.contains("method") && method.contains("fn norm(&self) -> u64"),
+            "{method}"
+        );
+        let full = call_at(
+            &root,
+            "GET_SIGNATURE",
+            r#""path":"core::tree::Point::norm""#,
+        );
+        assert!(full.contains("core::tree::Point::norm"), "{full}");
+        let nested = call_at(
+            &root,
+            "GET_SIGNATURE",
+            r#""path":"core::tree::inner::depth""#,
+        );
+        assert!(
+            nested.contains("pub fn depth() -> u64"),
+            "a nested module keeps its own items: {nested}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A trait's methods are public elements of their own: an implementor has to
+    /// provide them, so `GET_SIGNATURE` reaches them by both spellings, and a
+    /// method never shadows the type it belongs to.
+    #[test]
+    fn trait_methods_are_reachable_without_parsing_the_trait_header() {
+        let short = call("GET_SIGNATURE", r#""path":"Clone::clone""#);
+        assert!(short.contains("fn clone(&self) -> Self"), "{short}");
+        let full = call("GET_SIGNATURE", r#""path":"core::traits::Clone::clone""#);
+        assert!(full.contains("core::traits::Clone::clone"), "{full}");
+        let trait_itself = call("GET_SIGNATURE", r#""path":"core::traits::Clone""#);
+        assert!(
+            trait_itself.contains("pub trait Clone") && !trait_itself.contains(r#""container""#),
+            "a type must not be shadowed by its own method: {trait_itself}"
+        );
+    }
+
+    /// `GET_EXAMPLE` answers with a real program, and every example the index
+    /// carries is one the checker accepts — an example that does not compile is
+    /// worse than none.
+    #[test]
+    fn every_indexed_example_is_a_program_that_checks() {
+        let index =
+            lattice_tool::stdlib_index::build(std::path::Path::new(&stdlib_root())).unwrap();
+        let examples: Vec<_> = index
+            .entries
+            .iter()
+            .filter(|e| e.example.is_some())
+            .collect();
+        assert!(
+            !examples.is_empty(),
+            "no #[example] in stdlib: GET_EXAMPLE would answer nothing"
+        );
+        for entry in examples {
+            let program = entry.example.clone().unwrap();
+            let path = std::env::temp_dir().join(format!(
+                "lat-mcp-example-{}-{}.lat",
+                std::process::id(),
+                entry.name
+            ));
+            std::fs::write(&path, &program).unwrap();
+            let checked = call("CHECK", &format!(r#""path":"{}""#, path.display()));
+            assert!(
+                checked.contains(r#""[]""#),
+                "example of `{}` does not check: {checked}",
+                entry.path()
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn get_example_returns_the_program_of_an_annotated_item() {
+        let r = call("GET_EXAMPLE", r#""path":"core::numeric::is_even""#);
+        assert!(
+            r.contains("core::numeric::is_even")
+                && r.contains("pub fn main(cap: &Cap[stdio]) -> i64"),
+            "{r}"
+        );
     }
 
     #[test]

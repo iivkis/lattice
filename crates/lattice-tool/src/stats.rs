@@ -153,7 +153,7 @@ mod tests {
                             signature: None,
                         })
                         .collect(),
-                    term: Terminator::Ret(Vec::new()),
+                    term: Terminator::Ret(Vec::new(), Vec::new()),
                 }],
                 kind: FnKind::Sync,
                 eff: vec!["sql".into()],

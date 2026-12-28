@@ -92,11 +92,6 @@ pub struct ChorFn {
 }
 
 impl ChorFn {
-    /// The declared node names, in declaration order.
-    pub fn node_names(&self) -> Vec<Node> {
-        self.nodes.clone()
-    }
-
     /// The nodes that own at least one return component.
     pub fn returning_nodes(&self) -> Vec<Node> {
         let mut out: Vec<Node> = Vec::new();

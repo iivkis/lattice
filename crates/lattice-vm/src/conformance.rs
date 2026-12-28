@@ -688,6 +688,31 @@ fn int_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) 
                     got.ok(),
                 );
             }
+            // Certified sites (P3): a discharged certificate excluded the
+            // overflow, so the machine runs the plain operation and no trap path
+            // exists for the opcode. The row therefore feeds only pairs the
+            // receipt allows — an operand pair that overflows is not a program
+            // this instruction can come from — and both executors must answer
+            // with the exact value there.
+            for (op, exact) in [
+                ("addNocheck", x.checked_add(y)),
+                ("subNocheck", x.checked_sub(y)),
+                ("mulNocheck", x.checked_mul(y)),
+            ] {
+                let Some(want) = exact.filter(|v| fits(*v)) else {
+                    continue;
+                };
+                let got = bin_op(op, &ty, &Value::Int(x), &Value::Int(y));
+                record_int(
+                    report,
+                    native,
+                    Op::Bin(op, ty.clone()),
+                    name.clone(),
+                    IntInput::ints(x, y),
+                    Some(want),
+                    got.ok(),
+                );
+            }
             // Wrapping add/sub/mul reduce to the width.
             for (op, raw) in [
                 ("addWrap", x.wrapping_add(y)),
@@ -704,6 +729,92 @@ fn int_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) 
                     IntInput::ints(x, y),
                     Some(want),
                     got.ok(),
+                );
+            }
+        }
+    }
+}
+
+/// Integer comparisons over the boundary operands (D-71).
+///
+/// The arithmetic family enumerates operations on edge *values*; nothing looked at
+/// comparison at all, which is why a signed predicate on an unsigned operand could
+/// keep 13266 arithmetic cases green. The reference here is the ordering of the
+/// mathematical integers the operands denote: for an unsigned type every operand is
+/// non-negative, so `i128` ordering *is* the unsigned ordering, and for a signed
+/// type it is the signed one.
+fn int_cmp_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) {
+    let ty = int(bits, signed);
+    let name = format!("{}{bits}", if signed { "i" } else { "u" });
+    let edges = int_edges(bits, signed);
+    for &x in &edges {
+        for &y in &edges {
+            for (pred, want) in [
+                ("Eq", x == y),
+                ("Ne", x != y),
+                ("Lt", x < y),
+                ("Le", x <= y),
+                ("Gt", x > y),
+                ("Ge", x >= y),
+            ] {
+                let op = format!("cmp:{pred}");
+                let got = bin_op(&op, &ty, &Value::Int(x), &Value::Int(y)).ok();
+                native.record(
+                    report.cases.len(),
+                    Op::IntCmp(pred, ty.clone()),
+                    x as u64,
+                    y as u64,
+                    got.as_ref(),
+                );
+                let actual = got.and_then(|v| match v {
+                    Value::Bool(b) => Some(b),
+                    _ => None,
+                });
+                report.cases.push(Case {
+                    family: "cmp",
+                    ty: name.clone(),
+                    operands: vec![x.to_string(), y.to_string()],
+                    expected: want.to_string(),
+                    actual: actual.map_or("trap".into(), |b| b.to_string()),
+                    ok: actual == Some(want),
+                });
+            }
+        }
+    }
+}
+
+/// Shifts over the boundary operands (D-71).
+///
+/// A right shift is the second place where signedness hides: `lshr` and `ashr`
+/// agree below `2^(w-1)` and disagree everywhere above it, and an unsigned `>>`
+/// lowered as `ashr` answers `-1` for `u64::MAX >> 1` instead of `2^63-1`. The
+/// shift amounts stay below the width, where both backends define the result.
+fn int_shift_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) {
+    let ty = int(bits, signed);
+    let name = format!("{}{bits}", if signed { "i" } else { "u" });
+    let edges = int_edges(bits, signed);
+    for &x in &edges {
+        for amount in [0i128, 1, (bits - 1) as i128] {
+            // A left shift discards the bits it pushes past the width: that is
+            // what `shl` computes, what the VM computes, and the only obligation a
+            // shift carries is the amount (DEVIATIONS D-75). The exact result is
+            // therefore compared wrapped, not expected to trap.
+            let shifted = wrap(x << amount, bits, signed);
+            for (op, want) in [
+                ("bit:Shl", Some(shifted)),
+                // An arithmetic shift of a negative value is floor division by
+                // `2^k`, which is exactly what `i128 >>` does here.
+                ("bit:Shr", Some(wrap(x >> amount, bits, signed))),
+            ] {
+                let got = bin_op(op, &ty, &Value::Int(x), &Value::Int(amount)).ok();
+                record_int(
+                    report,
+                    native,
+                    Op::Bin(op, ty.clone()),
+                    name.clone(),
+                    IntInput::ints(x, amount),
+                    want,
+                    got,
                 );
             }
         }
@@ -1199,6 +1310,19 @@ fn run_with_toolchain(
     int_family(&mut report, &mut native, 32, true);
     int_family(&mut report, &mut native, 64, true);
     int_family(&mut report, &mut native, 64, false);
+    // Comparisons are their own family: the operations above all answer in the
+    // operand type, and the predicate's signedness is a separate translation step
+    // (D-69 → D-71).
+    int_cmp_family(&mut report, &mut native, 8, true);
+    int_cmp_family(&mut report, &mut native, 8, false);
+    int_cmp_family(&mut report, &mut native, 32, true);
+    int_cmp_family(&mut report, &mut native, 64, true);
+    int_cmp_family(&mut report, &mut native, 64, false);
+    int_shift_family(&mut report, &mut native, 8, true);
+    int_shift_family(&mut report, &mut native, 8, false);
+    int_shift_family(&mut report, &mut native, 32, true);
+    int_shift_family(&mut report, &mut native, 64, true);
+    int_shift_family(&mut report, &mut native, 64, false);
     cast_family(&mut report, &mut native, 64);
     cast_family(&mut report, &mut native, 32);
     int_to_float_family(&mut report, &mut native);
@@ -1254,6 +1378,44 @@ mod tests {
         }
         assert_eq!(r.failed(), 0, "{} cases disagree", r.failed());
         assert!(r.passed() > 1000, "matrix too small: {}", r.passed());
+    }
+
+    /// The comparison and shift families exist because the matrix used to enumerate
+    /// arithmetic only: 13266 green cases said nothing about `cmp`, and D-69 lived
+    /// exactly there. Both families must cover the boundary operands of every
+    /// signedness, and both must be compared with the emitted LLVM, not only with
+    /// the reference.
+    #[test]
+    fn comparisons_and_shifts_are_in_the_matrix_at_the_boundaries() {
+        let r = run("all", FpMode::Strict).expect("matrix runs");
+        let u64_max = u64::MAX.to_string();
+        assert!(
+            r.cases
+                .iter()
+                .any(|c| c.family == "cmp" && c.ty == "u64" && c.operands.contains(&u64_max)),
+            "a `u64` comparison must see `u64::MAX`; D-69 hid above 2^63"
+        );
+        for ty in ["u8", "i8", "i32", "i64", "u64"] {
+            assert!(
+                r.cases
+                    .iter()
+                    .any(|c| c.family == "cmp" && c.ty == ty && c.operands.len() == 2),
+                "no comparison cell for {ty}"
+            );
+        }
+        assert!(
+            r.cases
+                .iter()
+                .any(|c| c.family == "int" && c.ty == "u64" && c.operands.contains(&u64_max)),
+            "an unsigned shift must see `u64::MAX`"
+        );
+        if r.native_skipped.is_none() {
+            assert_eq!(
+                r.native_checked,
+                r.cases.len(),
+                "every case, comparisons included, must be compared with the LLVM side"
+            );
+        }
     }
 
     #[test]
@@ -1380,7 +1542,6 @@ mod tests {
             clang: None,
             opt: None,
             llc: None,
-            triple: None,
         };
         let r = run_with_toolchain("all", FpMode::Strict, &toolchain).expect("runs");
         assert!(r.native_skipped.is_some());

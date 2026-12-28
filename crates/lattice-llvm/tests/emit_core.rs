@@ -69,7 +69,7 @@ fn core_program() -> CoreProgram {
                         vec![],
                     ),
                 ],
-                term: Terminator::Ret(vec![2]),
+                term: Terminator::Ret(vec![2], Vec::new()),
             }],
             kind: FnKind::Sync,
             eff: vec![],
@@ -108,7 +108,6 @@ fn the_driver_refuses_native_targets_without_llvm() {
         clang: None,
         opt: None,
         llc: None,
-        triple: None,
     };
     let dir = std::env::temp_dir().join("lat_emit_core");
     std::fs::create_dir_all(&dir).expect("temp");
@@ -148,13 +147,15 @@ fn unsupported_lir_is_an_error_not_a_fallback() {
                     ty: ty.clone(),
                 }],
                 results: vec![Some(0)],
-                term: LirTerm::Ret(vec![0]),
+                term: LirTerm::Ret(vec![0], Vec::new()),
             }],
             is_poll: false,
             state_slots: vec![],
             calls: vec![],
         }],
         exports: Default::default(),
+        layouts: Default::default(),
+        aggregates: Default::default(),
     };
     for (op, ty, ret) in [
         ("cmp:Nope", LirTy::int(64, true), LirTy::Bool),

@@ -1,9 +1,13 @@
-//! Builtin formatting forms (SPEC §3.4, §12.2).
+//! Builtin formatting forms (SPEC §3.4, §12.2): the literal, the holes and the
+//! argument count.
 //!
-//! The format literal and argument count are checked at the literal. A valid
-//! call is recognised and validated, but its `String`/`core::fmt` expansion is
-//! not implemented (DEVIATIONS D-35), so it must be reported as
-//! `BUILTIN_UNLOWERED`, never as an unknown user macro.
+//! This file is about what the *parser* decides at the literal — a malformed
+//! literal, a mismatched argument count, a missing separator — and about the two
+//! things that must not happen to a valid call: it must never be reported as an
+//! unknown user macro (`UNEXPANDED`), and never as a form the checker accepted
+//! but the compiler did not implement (`BUILTIN_UNLOWERED` was the D-35 state and
+//! no longer exists: a valid call expands into `String` assembly). What the
+//! expansion *does* is pinned in `format_expand.rs`.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -15,7 +19,7 @@ fn lat(args: &[&str]) -> Output {
 }
 
 fn check(name: &str, src: &str) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("lat-format-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-format-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -30,15 +34,32 @@ fn main_with(stmt: &str) -> String {
     format!("fn main() -> i64 {{\n    {stmt}\n    0\n}}\n")
 }
 
+/// A valid call expands instead of being refused: the literal's braces are
+/// text, the holes are typed, and the assembled `own String` is consumed like
+/// any other owned value.
 #[test]
-fn valid_call_is_recognised_and_reported_as_unlowered() {
-    let (_, out) = check(
+fn a_valid_call_expands_and_is_neither_unknown_nor_unimplemented() {
+    let (code, out) = check(
         "valid",
-        &main_with(r#"let s = format!("a {} b {:?} {{x}}", 1, 2);"#),
+        &main_with(
+            r#"let s: own String = format!("a {} b {:?} {{x}}", 1u8, 2u8);
+    s.free();"#,
+        ),
     );
-    assert!(out.contains("E1003/BUILTIN_UNLOWERED"), "{out}");
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("BUILTIN_UNLOWERED"), "{out}");
     assert!(!out.contains("UNEXPANDED"), "{out}");
     assert!(!out.contains("FMT_"), "{out}");
+}
+
+/// The expansion is `own`: an unannotated binding of `format!` is still linear,
+/// so forgetting to free it is the ordinary residual error and not a silent
+/// leak the formatting form gets away with.
+#[test]
+fn the_assembled_string_is_linear() {
+    let (code, out) = check("linear", &main_with(r#"let s = format!("{}", 1u8);"#));
+    assert_ne!(code, 0, "{out}");
+    assert!(out.contains("E3003/LEAK"), "{out}");
 }
 
 #[test]
@@ -87,15 +108,16 @@ fn expression_arguments_are_not_mistaken_for_missing_separators() {
     ] {
         let source = format!(
             r#"pub fn f(x: i64, y: i64) -> i64 {{
-  let s = format!("{{}}", {expression});
+  let s: own String = format!("{{}}", {expression});
+  s.free();
   0
 }}
 pub fn main() -> i64 {{ 0 }}
 "#
         );
         let (_, out) = check(name, &source);
-        assert!(out.contains("BUILTIN_UNLOWERED"), "{name}: {out}");
-        assert!(!out.contains("FMT_"), "{name}: {out}");
+        assert!(!out.contains("FMT_SPEC"), "{name}: {out}");
+        assert!(!out.contains("UNEXPANDED"), "{name}: {out}");
     }
 }
 
@@ -114,11 +136,15 @@ fn print_without_a_literal_is_fmt_spec_but_println_alone_is_accepted() {
     assert!(!out.contains("FMT_SPEC"), "{out}");
 }
 
+/// A raw string is a format string like any other, and `println!` is legal where
+/// `eff(stdio)` is declared and a `&Cap[stdio]` is reachable (§4.4).
 #[test]
 fn raw_string_literal_is_accepted_as_format_string() {
-    let (_, out) = check("raw", &main_with(r##"let s = println!(r#"x {}"#, 3);"##));
-    assert!(out.contains("E1003/BUILTIN_UNLOWERED"), "{out}");
+    let source = "pub fn main(cap: &Cap[stdio]) -> i64\n  eff(stdio) cost(time <= 8, work <= 8, mem <= 64)\n{\n  println!(r#\"x {}\"#, 3u8);\n  0\n}\n";
+    let (code, out) = check("raw", source);
+    assert_eq!(code, 0, "{out}");
     assert!(!out.contains("FMT_"), "{out}");
+    assert!(!out.contains("BUILTIN_UNLOWERED"), "{out}");
 }
 
 #[test]

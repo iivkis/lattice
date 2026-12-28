@@ -65,7 +65,7 @@ impl Layout {
 }
 
 /// The struct definitions erasure needs to lay out aggregates.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct LayoutEnv {
     /// `struct name -> (repr, field types in declaration order)`
     pub structs: BTreeMap<String, (Repr, Vec<Type>)>,
@@ -116,10 +116,6 @@ impl LayoutEnv {
             .insert(name, (repr, fields.into_iter().map(|(_, ty)| ty).collect()));
     }
 
-    pub fn add_aggregate(&mut self, name: impl Into<String>) {
-        self.aggregates.insert(name.into());
-    }
-
     /// Record the source-level payload of every variant of an enum. The
     /// flattened types include named struct payloads, so `Project` can use the
     /// same declaration order as construction and pattern matching.
@@ -150,8 +146,8 @@ impl LayoutEnv {
                     "u64" | "i64" | "f64" | "c_long" | "c_ulong" | "c_size_t" | "c_ssize_t"
                     | "usize" | "isize" => Some(Layout::new(8, 8)),
                     "u128" | "i128" => Some(Layout::new(16, 16)),
-                    "CStr" | "Ptr" | "Str" | "str" | "String" | "Vec" | "DynVec"
-                    | "StringBuf" | "ByteBuf" => Some(Layout::new(8, 8)),
+                    "CStr" | "Ptr" | "Str" | "str" | "String" | "Vec" | "VecDeque" | "DynVec"
+                    | "Box" | "StringBuf" | "ByteBuf" => Some(Layout::new(8, 8)),
                     "Arr" => None,
                     "Nat" | "Fin" => None,
                     "Cap" | "LockLevel" | "Region" | "CellTicket" | "Escrow" | "Mmio" => None,

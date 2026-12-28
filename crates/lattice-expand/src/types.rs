@@ -5,8 +5,9 @@
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    Attr, AttrArg, Clauses, ExprKind, GenericParam, Generics, Ident, ImplItem, Item, ItemKind,
-    Param, ParamKind, Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UseDecl,
+    Attr, AttrArg, BinOp, Clauses, Expr, ExprKind, GenericParam, Generics, Ident, ImplItem, Item,
+    ItemKind, Lit, Param, ParamKind, Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UnOp,
+    UseDecl,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::{BTreeMap, BTreeSet};
@@ -201,6 +202,15 @@ pub struct TypeTable {
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSignature>>,
     pub uses: BTreeMap<Vec<String>, Vec<UseDecl>>,
     pub constants: BTreeMap<String, Type>,
+    /// Initialisers of the module-level `const` items, by qualified name.
+    ///
+    /// A contract that names a constant must see its *value*, not a symbol that
+    /// happens to have the same name in the goal and in the body: otherwise
+    /// `requires x <= M` with `const M: u8 = 255u8` proves nothing about 255.
+    /// The expression is kept (not the value) so a constant may be defined in
+    /// terms of another one and still be evaluated at use, without depending on
+    /// declaration order.
+    pub const_exprs: BTreeMap<String, Expr>,
     pub generics: BTreeSet<String>,
     /// Method names declared with `&self`/`&mut self` (a borrow of the
     /// receiver), and those declared with `self` (a move of it). A call of a
@@ -580,43 +590,47 @@ impl TypeTable {
         for item in standard_type_items() {
             match item.kind {
                 ItemKind::Enum(e) => {
-                    self.enums.entry(e.name.name.clone()).or_insert_with(|| EnumInfo {
-                        name: e.name.name.clone(),
-                        variants: e
-                            .variants
-                            .iter()
-                            .map(|v| (v.name.name.clone(), v.payload_types()))
-                            .collect(),
-                        repr_c: false,
-                        generics: e.generics.params.iter().map(|p| p.name()).collect(),
-                        variant_fields: e
-                            .variants
-                            .iter()
-                            .filter(|v| v.named)
-                            .map(|v| {
-                                (
-                                    v.name.name.clone(),
-                                    v.fields
-                                        .iter()
-                                        .map(|f| (f.name.name.clone(), f.ty.clone()))
-                                        .collect(),
-                                )
-                            })
-                            .collect(),
-                    });
+                    self.enums
+                        .entry(e.name.name.clone())
+                        .or_insert_with(|| EnumInfo {
+                            name: e.name.name.clone(),
+                            variants: e
+                                .variants
+                                .iter()
+                                .map(|v| (v.name.name.clone(), v.payload_types()))
+                                .collect(),
+                            repr_c: false,
+                            generics: e.generics.params.iter().map(|p| p.name()).collect(),
+                            variant_fields: e
+                                .variants
+                                .iter()
+                                .filter(|v| v.named)
+                                .map(|v| {
+                                    (
+                                        v.name.name.clone(),
+                                        v.fields
+                                            .iter()
+                                            .map(|f| (f.name.name.clone(), f.ty.clone()))
+                                            .collect(),
+                                    )
+                                })
+                                .collect(),
+                        });
                 }
                 ItemKind::Struct(s) => {
-                    self.structs.entry(s.name.name.clone()).or_insert_with(|| StructInfo {
-                        name: s.name.name.clone(),
-                        fields: s
-                            .fields
-                            .iter()
-                            .map(|f| (f.name.name.clone(), f.ty.clone()))
-                            .collect(),
-                        repr_c: false,
-                        is_opaque: false,
-                        generic_arities: s.generics.params.iter().map(|p| p.name()).collect(),
-                    });
+                    self.structs
+                        .entry(s.name.name.clone())
+                        .or_insert_with(|| StructInfo {
+                            name: s.name.name.clone(),
+                            fields: s
+                                .fields
+                                .iter()
+                                .map(|f| (f.name.name.clone(), f.ty.clone()))
+                                .collect(),
+                            repr_c: false,
+                            is_opaque: false,
+                            generic_arities: s.generics.params.iter().map(|p| p.name()).collect(),
+                        });
                 }
                 _ => {}
             }
@@ -827,8 +841,9 @@ impl TypeTable {
                         .extend(e.generics.params.iter().map(|g| g.name()));
                 }
                 ItemKind::Const(c) => {
-                    self.constants
-                        .insert(qualified(module, &c.name.name), c.ty.clone());
+                    let name = qualified(module, &c.name.name);
+                    self.constants.insert(name.clone(), c.ty.clone());
+                    self.const_exprs.insert(name, c.value.clone());
                 }
                 ItemKind::Mod(m) => {
                     if let Some(inner) = &m.items {
@@ -969,6 +984,61 @@ impl TypeTable {
         self.trait_methods.get(trait_name).and_then(|m| m.get(name))
     }
 
+    /// The integer value of a module-level `const`, if it has one.
+    ///
+    /// Evaluation is by use, with a depth limit instead of a visited set: a
+    /// constant defined in terms of another is resolved in place, and a cycle
+    /// simply stops resolving (`None`), which is the same answer as "not an
+    /// integer constant" and keeps the contract opaque rather than wrong.
+    pub fn const_value(&self, module: &[String], path: &Path) -> Option<i128> {
+        let expr = self
+            .const_exprs
+            .get(&qualified(module, &path.text()))
+            .or_else(|| self.const_exprs.get(&path.text()))?;
+        self.eval_const(expr, module, 32)
+    }
+
+    fn eval_const(&self, expr: &Expr, module: &[String], depth: usize) -> Option<i128> {
+        if depth == 0 {
+            return None;
+        }
+        match &expr.kind {
+            ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+            ExprKind::Unary {
+                op: UnOp::Neg,
+                expr,
+            } => self.eval_const(expr, module, depth - 1)?.checked_neg(),
+            ExprKind::Binary { op, lhs, rhs } => {
+                let a = self.eval_const(lhs, module, depth - 1)?;
+                let b = self.eval_const(rhs, module, depth - 1)?;
+                match op {
+                    BinOp::Add => a.checked_add(b),
+                    BinOp::Sub => a.checked_sub(b),
+                    BinOp::Mul => a.checked_mul(b),
+                    BinOp::Div => a.checked_div(b),
+                    BinOp::Rem => a.checked_rem(b),
+                    _ => None,
+                }
+            }
+            ExprKind::Cast { expr, .. } => self.eval_const(expr, module, depth - 1),
+            ExprKind::Path { path, args } => {
+                if let Some((_, value)) = crate::lower::primitive_bound(path, args) {
+                    return Some(value);
+                }
+                if !args.is_empty() || path.segments.len() != 1 {
+                    return None;
+                }
+                let expr = self
+                    .const_exprs
+                    .get(&qualified(module, &path.text()))
+                    .or_else(|| self.const_exprs.get(&path.text()))?
+                    .clone();
+                self.eval_const(&expr, module, depth - 1)
+            }
+            _ => None,
+        }
+    }
+
     pub fn constant(&self, module: &[String], path: &Path) -> Option<&Type> {
         self.constants
             .get(&qualified(module, &path.text()))
@@ -1107,18 +1177,9 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
                 "core::traits",
                 include_str!("../../../stdlib/core/traits.lat"),
             ),
-            (
-                "core::fmt",
-                include_str!("../../../stdlib/core/fmt.lat"),
-            ),
-            (
-                "core::hash",
-                include_str!("../../../stdlib/core/hash.lat"),
-            ),
-            (
-                "core::ser",
-                include_str!("../../../stdlib/core/ser.lat"),
-            ),
+            ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
+            ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
+            ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
             ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
             ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
             (
@@ -1172,11 +1233,7 @@ fn collect_standard_type_items(items: &[Item], out: &mut Vec<Item>) {
 /// Collect signatures from a standard module, including inline nested modules
 /// such as `std::ser::json`.  Signatures come from the actual source files;
 /// no second hand-maintained API list is introduced.
-fn collect_standard_items(
-    module: &str,
-    items: &[Item],
-    out: &mut BTreeMap<String, FnSignature>,
-) {
+fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<String, FnSignature>) {
     for item in items {
         match &item.kind {
             ItemKind::Fn(f) => {
@@ -1350,6 +1407,13 @@ pub fn infer_types(
     names: &[String],
     out: &mut BTreeMap<String, TypeArg>,
 ) {
+    // Ownership and borrows are checked at the call, not used to infer: an
+    // `own T` result against a `T` expectation still names `T`. Comparing the
+    // modes here would leave `from_json[T](..) -> Result[own T, E]` in a
+    // `Result[Outer, E]` binding unsolved, and the unresolved template would
+    // then be validated as an opaque `T`.
+    let formal = formal.strip_mode();
+    let actual = actual.strip_mode();
     if let TypeKind::Path { path, args } = &formal.kind {
         if args.is_empty() && path.segments.len() == 1 && names.contains(&path.segments[0].name) {
             if !matches!(actual.kind, TypeKind::Path { ref path, .. } if path.segments.len() == 1 && path.segments[0].name == "?")
@@ -1458,17 +1522,6 @@ impl TypeTable {
             env.opaque_facts.insert(name.clone(), facts);
         }
         env
-    }
-
-    pub fn opaque_facts_of(&self, name: &str) -> Vec<String> {
-        let mut facts = vec!["Pod".to_string(), "Copy".to_string()];
-        if let Some(f) = self.foreign.get(name) {
-            if f.thread_safe {
-                facts.push("Send".into());
-                facts.push("Sync".into());
-            }
-        }
-        facts
     }
 
     /// Derive and re-check a predicate, returning the certificate.
@@ -1629,28 +1682,6 @@ impl TypeTable {
             }
             _ => None,
         }
-    }
-
-    pub fn shape_env(&self) -> BTreeMap<String, Shape> {
-        let mut env = BTreeMap::new();
-        for (name, s) in &self.structs {
-            let fields = s
-                .fields
-                .iter()
-                .map(|(n, t)| Some((n.clone(), self.shape(t)?)))
-                .collect::<Option<Vec<_>>>();
-            if let Some(fields) = fields {
-                env.insert(
-                    name.clone(),
-                    Shape::Struct {
-                        name: name.clone(),
-                        fields,
-                        repr_c: s.repr_c,
-                    },
-                );
-            }
-        }
-        env
     }
 }
 

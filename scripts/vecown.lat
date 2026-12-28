@@ -1,0 +1,52 @@
+// `Vec[T]` of §12.2 with *owning* elements (DEVIATIONS D-01.2): the vector
+// records what its elements own, so `free`/`clear` release each `String` element
+// and each nested vector instead of leaking it. This fixture pushes owned
+// strings, pops one, removes one from the middle, clears and refills, then nests
+// a vector inside a vector — the recursion the element kind exists for. Every
+// observable is asserted against its expected value and the answer is a
+// constant, because the exit status is the one-byte channel
+// `scripts/native-check.sh` compares between the two executors.
+fn word(text: &str) -> own String {
+    let mut out = String::new();
+    out.push_str(text);
+    out
+}
+
+pub fn main() -> i64 {
+    let mut v: own Vec[own String] = Vec::new();
+    v.push(word("hello"));
+    v.push(word("world!"));
+
+    let first = v.len() as i64;
+    let popped = match v.pop() {
+        Some(s) => s,
+        None => String::new(),
+    };
+    let popped_len = popped.len() as i64;
+    popped.free();
+
+    let removed = match v.remove(0) {
+        Some(s) => s,
+        None => String::new(),
+    };
+    let removed_len = removed.len() as i64;
+    removed.free();
+    let after = v.len() as i64;
+
+    v.clear();
+    v.push(word("xy"));
+    let refilled = v.len() as i64;
+
+    let mut outer: own Vec[own Vec[own String]] = Vec::new();
+    outer.push(v);
+    let nested = outer.len() as i64;
+    outer.free();
+
+    let ok = first == 2
+        && popped_len == 6
+        && removed_len == 5
+        && after == 0
+        && refilled == 1
+        && nested == 1;
+    if ok { 87 } else { 13 }
+}

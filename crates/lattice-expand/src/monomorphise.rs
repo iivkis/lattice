@@ -10,10 +10,13 @@
 //! fabricated layout).
 
 use crate::types::{
-    infer_types, substitute, substitute_const_expr, type_key, FnSignature, TypeTable,
+    head_name, infer_types, substitute, substitute_const_expr, type_key, FnSignature, TypeTable,
 };
-use lattice_ast::core::{CallTarget, CoreFn, CoreSignature, Op};
-use lattice_ast::surface::{Expr, ExprKind, Type, TypeArg, TypeKind};
+use lattice_ast::core::{
+    CallTarget, CmpPred, CoreFn, CoreInstr, CoreParam, CoreRegion, CoreSignature, FnKind, LitVal,
+    Op, RegionId, Terminator, ValueId,
+};
+use lattice_ast::surface::{Expr, ExprKind, Mode, Type, TypeArg, TypeKind};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone)]
@@ -32,17 +35,6 @@ pub struct MonomorphisedProgram {
     pub enum_layout_validation: Vec<CoreFn>,
 }
 
-/// Monomorphise a lowered program after certificate/trap attachment.
-///
-/// Non-generic functions retain their names.  A generic function is emitted
-/// only as a concrete instance reached from a call; an uninstantiated template
-/// is deliberately omitted rather than being silently erased with a wrong
-/// array/layout.  The original `Lowered` list remains available to the solver,
-/// which has already attached certificates to the cloned instructions.
-pub fn monomorphise_program(functions: &[CoreFn], types: &TypeTable) -> Vec<CoreFn> {
-    monomorphise_for_execution(functions, types).functions
-}
-
 /// Close generic functions for execution and collect unresolved enum payload
 /// operations for a separate fail-closed layout check.
 pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> MonomorphisedProgram {
@@ -52,8 +44,11 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
             continue;
         };
         let generics: Vec<String> = signature.generics.iter().map(|g| g.name()).collect();
-        if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
-            eprintln!("mono candidate {} generics={generics:?} params={:?}", function.name, signature.params);
+        if lattice_ast::debug::dump("DERIVE_VALUES") {
+            eprintln!(
+                "mono candidate {} generics={generics:?} params={:?}",
+                function.name, signature.params
+            );
         }
         if generics.is_empty() {
             continue;
@@ -200,6 +195,7 @@ fn inspect_op_types(op: &Op, names: &BTreeSet<String>, needed: &mut BTreeSet<Str
         | Op::VolatileStore { ty }
         | Op::Atomic { ty, .. }
         | Op::Construct { ty, .. }
+        | Op::Copy { ty }
         | Op::Field { ty, .. } => keys.push(ty.clone()),
         _ => {}
     }
@@ -303,7 +299,7 @@ impl Monomorphiser {
                     continue;
                 };
                 let mut args = signature.generic_args.clone();
-                if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+                if lattice_ast::debug::dump("DERIVE_VALUES") {
                     eprintln!("rewrite {target} args={args:?} signature={signature:?}");
                 }
                 complete_args(&template, &signature, &mut args);
@@ -361,7 +357,8 @@ impl Monomorphiser {
         self.instance_names.insert(key, instance_name.clone());
         let mut function = template.function.clone();
         function.name = instance_name.clone();
-        substitute_function(&mut function, args);
+        let mut helpers = BTreeMap::new();
+        substitute_function(&mut function, args, &mut helpers);
         self.rewrite_calls(&mut function);
         let declarations = self.derive_declarations.clone();
         specialize_derived_schemas(&mut function, &declarations);
@@ -369,6 +366,15 @@ impl Monomorphiser {
         self.instance_functions
             .insert(instance_name.clone(), function);
         self.instance_order.push(instance_name.clone());
+        for (name, ty) in helpers {
+            if self.instance_functions.contains_key(&name) {
+                continue;
+            }
+            let mut helper = scalar_cmp_function(&name, &ty);
+            helper.hash = lattice_ast::hash::canonical_fn(&helper);
+            self.instance_functions.insert(name.clone(), helper);
+            self.instance_order.push(name);
+        }
         Some(instance_name)
     }
 }
@@ -514,6 +520,27 @@ fn replace_identifier(text: &str, name: &str, replacement: &str) -> String {
 }
 
 fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
+    // A trait call on a type parameter (`T::default()` from a derived `Default`
+    // body) is a statically dispatched call on that parameter. At a closed
+    // instance the parameter is gone, so the callee name must be rewritten
+    // too — otherwise the VM is asked for `T::default` at run time.
+    if let Op::Call {
+        target: CallTarget::Builtin(target),
+        ..
+    } = op
+    {
+        if let Some((owner, rest)) = target.split_once("::") {
+            if let Some(arg) = map.get(owner) {
+                let arg = substitute_arg(arg, map);
+                if let TypeArg::Type(ty) = &arg {
+                    let head = crate::types::head_name(&substitute(ty, map));
+                    if !head.is_empty() && head != owner {
+                        *target = format!("{head}::{rest}");
+                    }
+                }
+            }
+        }
+    }
     match op {
         Op::Cast { from, to, .. } => {
             *from = substitute_key(from, map);
@@ -530,6 +557,7 @@ fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
         | Op::VolatileStore { ty }
         | Op::Atomic { ty, .. }
         | Op::Construct { ty, .. }
+        | Op::Copy { ty }
         | Op::Field { ty, .. } => *ty = substitute_key(ty, map),
         _ => {}
     }
@@ -539,10 +567,7 @@ fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
 /// literal is call metadata, not a stringly type: its root is taken from the
 /// already substituted call signature and all generic arguments are resolved
 /// by `SchemaBuilder` while the declaration is walked again.
-fn specialize_derived_schemas(
-    function: &mut CoreFn,
-    declarations: &[lattice_ast::surface::Item],
-) {
+fn specialize_derived_schemas(function: &mut CoreFn, declarations: &[lattice_ast::surface::Item]) {
     for region in &mut function.regions {
         for ins in &mut region.instrs {
             let Some((operation, _old_hex)) = derived_target(ins) else {
@@ -634,7 +659,11 @@ fn result_ok_type(ty: &lattice_ast::surface::Type) -> Option<lattice_ast::surfac
     Some(strip_value_mode(ok))
 }
 
-fn substitute_function(function: &mut CoreFn, map: &BTreeMap<String, TypeArg>) {
+fn substitute_function(
+    function: &mut CoreFn,
+    map: &BTreeMap<String, TypeArg>,
+    helpers: &mut BTreeMap<String, Type>,
+) {
     for param in &mut function.params {
         param.ty = substitute(&param.ty, map);
     }
@@ -653,7 +682,348 @@ fn substitute_function(function: &mut CoreFn, map: &BTreeMap<String, TypeArg>) {
                 substitute_signature(signature, map);
             }
             substitute_op(&mut ins.op, map);
+            fold_scalar_default(ins);
+            fold_scalar_trait(ins, helpers);
         }
+    }
+}
+
+/// Close a scalar `Default::default()` left behind by a generic derived body.
+///
+/// A derived `Default` for `struct P[T] { x: T }` lowers `x: Default::default()`
+/// once, with `T` still open, into the statically dispatched call `T::default`.
+/// At an instance `T = u64` there is no `u64::default` runtime symbol — the
+/// scalar impls are intrinsics — so the call becomes the zero value directly.
+/// Erasure turns an instruction that has a result, no operands and one literal
+/// into `Const`, which both backends already emit.
+fn fold_scalar_default(ins: &mut lattice_ast::core::CoreInstr) {
+    let lattice_ast::core::Op::Call {
+        target: lattice_ast::core::CallTarget::Builtin(target),
+        ..
+    } = &ins.op
+    else {
+        return;
+    };
+    let Some((owner, method)) = target.split_once("::") else {
+        return;
+    };
+    if method != "default" || owner.contains("::") || !ins.operands.is_empty() {
+        return;
+    }
+    // Only a scalar owner is folded; a nominal owner (`P::default`) is a real
+    // runtime function and stays a call.
+    let ty = ins
+        .signature
+        .as_ref()
+        .and_then(|signature| signature.rets.first().cloned())
+        .or_else(|| ins.result_ty.clone());
+    let Some(ty) = ty else { return };
+    let literal = match crate::types::scalar_primitive(ty.strip_mode()).as_deref() {
+        Some("bool") => lattice_ast::core::LitVal::Bool(false),
+        Some("char") => lattice_ast::core::LitVal::Char('\0'),
+        Some(name) if name.starts_with('f') => lattice_ast::core::LitVal::Float(0.0),
+        Some(_) => lattice_ast::core::LitVal::Int(0),
+        None if matches!(ty.strip_mode().kind, lattice_ast::surface::TypeKind::Unit) => {
+            lattice_ast::core::LitVal::Unit
+        }
+        None => return,
+    };
+    ins.op = lattice_ast::core::Op::Ghost {
+        note: "scalar default".into(),
+    };
+    ins.operands.clear();
+    ins.lits = vec![literal];
+    ins.result_ty = Some(ty);
+    ins.signature = None;
+}
+
+/// The symbol prefix of the comparison helper this pass synthesizes.
+const SCALAR_CMP_PREFIX: &str = "__lat_scalar_cmp";
+
+/// Close a scalar trait call left behind by a generic derived body.
+///
+/// `#[derive(Clone/Eq/Ord)]` for `struct P[T] { x: T }` lowers the field
+/// operation once, with `T` still open, as the statically dispatched call
+/// `T::clone`/`T::eq`/`T::cmp`.  At an instance `T = u64` there is no such
+/// runtime symbol — the scalar impls are lowering intrinsics, not functions —
+/// so each call becomes the operation a concrete `u64` receiver would have
+/// produced.  A nominal owner (`Q::eq` for a derived `Q`) stays a call: that is
+/// a real function of the instance.
+fn fold_scalar_trait(ins: &mut CoreInstr, helpers: &mut BTreeMap<String, Type>) {
+    let Op::Call {
+        target: CallTarget::Builtin(target),
+        ..
+    } = &ins.op
+    else {
+        return;
+    };
+    let Some((owner, method)) = target.split_once("::") else {
+        return;
+    };
+    if owner.contains("::") {
+        return;
+    }
+    let Some(signature) = ins.signature.clone() else {
+        return;
+    };
+    // The compared value is the borrowed argument; `clone` has no `&self` in its
+    // resolved parameter list, so it is identified by the result instead.
+    let value = match method {
+        "clone" => signature.rets.first(),
+        "eq" | "cmp" => signature.params.get(1),
+        _ => None,
+    };
+    let Some((name, ty)) = value.and_then(scalar_type) else {
+        return;
+    };
+    if name != owner {
+        return;
+    }
+    // `Eq`/`Ord` reject f32/f64 fields at declaration and again at the concrete
+    // receiver of a derived call (`instantiated_diagnostic`), so a float owner
+    // here means the check was bypassed: leave the call to fail closed rather
+    // than give the instance an IEEE comparison an `Eq`/`Ord` impl may not have.
+    if matches!(method, "eq" | "cmp") && comparison_op(&ty, CmpPred::Eq).is_none() {
+        return;
+    }
+    match method {
+        "clone" if ins.operands.len() == 1 => {
+            ins.op = Op::Copy { ty: type_key(&ty) };
+            ins.lits.clear();
+            ins.result_ty = Some(ty);
+            ins.signature = None;
+        }
+        "eq" if ins.operands.len() == 2 => {
+            let is_bool = signature
+                .rets
+                .first()
+                .is_some_and(|ret| head_name(ret) == "bool");
+            if !is_bool {
+                return;
+            }
+            let Some(op) = comparison_op(&ty, CmpPred::Eq) else {
+                return;
+            };
+            ins.op = op;
+            ins.lits.clear();
+            ins.result_ty = signature.rets.first().cloned();
+            ins.signature = None;
+        }
+        "cmp" if ins.operands.len() == 2 => {
+            // `Ordering` needs control flow (three variants), so the instance
+            // calls a synthesized function instead of an inline comparison.
+            let Some(ordering) = signature.rets.first().cloned() else {
+                return;
+            };
+            if head_name(&ordering) != "Ordering" {
+                return;
+            }
+            let helper = format!("{}::{}", SCALAR_CMP_PREFIX, type_key(&ty));
+            helpers.insert(helper.clone(), ty.clone());
+            if let Op::Call {
+                target: CallTarget::Builtin(target),
+                ..
+            } = &mut ins.op
+            {
+                *target = helper;
+            }
+            ins.signature = Some(lattice_ast::core::CoreSignature {
+                params: vec![ty.clone(), ty.clone()],
+                rets: vec![ordering],
+                generic_args: BTreeMap::new(),
+            });
+        }
+        _ => {}
+    }
+}
+
+/// A closed scalar type and the type name its statically dispatched call uses.
+fn scalar_type(ty: &Type) -> Option<(String, Type)> {
+    let ty = ty.strip_mode().clone();
+    crate::types::scalar_primitive(&ty)?;
+    Some((head_name(&ty), ty))
+}
+
+/// The Core comparison that a concrete receiver of this scalar type uses, or
+/// `None` for the float primitives, whose `Eq`/`Ord` instances are rejected.
+fn comparison_op(ty: &Type, pred: CmpPred) -> Option<Op> {
+    match head_name(ty).as_str() {
+        name if lattice_ast::scalars::is_float(name) => None,
+        _ => Some(Op::Cmp(pred)),
+    }
+}
+
+/// The `Ordering`-producing body for one scalar type.
+///
+/// This is the same diamond lowering emits for a concrete `a.cmp(&b)`
+/// (`scalar_cmp.less/equality/equal/greater/join`), written once per instance
+/// type: every operation in it already has a VM and an LLVM form, so the
+/// instance needs no new backend support and no fabricated layout.
+fn scalar_cmp_function(name: &str, ty: &Type) -> CoreFn {
+    let span = ty.span;
+    let bool_ty = Type::path(lattice_ast::surface::Path::new(
+        vec![lattice_ast::surface::Ident::new("bool", span)],
+        span,
+    ));
+    let ordering = Type::path(lattice_ast::surface::Path::new(
+        vec![lattice_ast::surface::Ident::new("Ordering", span)],
+        span,
+    ));
+    let instr = |result: ValueId, op: Op, operands: Vec<ValueId>, lits, ty: Type| CoreInstr {
+        result: Some(result),
+        op,
+        operands,
+        lits,
+        cert: None,
+        trap: false,
+        result_ty: Some(ty),
+        signature: None,
+    };
+    let compare = |result: ValueId, pred: CmpPred| {
+        let op = comparison_op(ty, pred).expect("a non-float scalar comparison");
+        instr(result, op, vec![0, 1], vec![], bool_ty.clone())
+    };
+    // A variant value is a symbolic tag operand plus the declared payload; the
+    // tag is a literal, which lowering also spells `Ghost` + one literal.
+    let variant = |tag: ValueId, value: ValueId, name: &str| {
+        [
+            instr(
+                tag,
+                Op::Ghost {
+                    note: format!("const {name}"),
+                },
+                vec![],
+                vec![LitVal::Sym(name.into())],
+                Type::unit(span),
+            ),
+            instr(
+                value,
+                Op::Construct {
+                    ty: "Ordering".into(),
+                    variant: Some(name.into()),
+                    arity: 1,
+                },
+                vec![tag],
+                vec![],
+                ordering.clone(),
+            ),
+        ]
+    };
+    let region = |id: RegionId, label: &str, params, instrs, term| CoreRegion {
+        id,
+        label: label.into(),
+        params,
+        instrs,
+        term,
+    };
+    let [less_tag, less] = variant(3, 4, "Less");
+    let [equal_tag, equal] = variant(6, 7, "Equal");
+    let [greater_tag, greater] = variant(9, 10, "Greater");
+    CoreFn {
+        hash: lattice_ast::hash::Hash::zero(),
+        name: name.into(),
+        params: vec![
+            CoreParam {
+                name: "self".into(),
+                ty: ty.clone(),
+                mode: Mode::Elided,
+            },
+            CoreParam {
+                name: "other".into(),
+                ty: ty.clone(),
+                mode: Mode::Elided,
+            },
+        ],
+        rets: vec![ordering.clone()],
+        entry: 0,
+        regions: vec![
+            region(
+                0,
+                "scalar_cmp.entry",
+                vec![],
+                vec![
+                    instr(
+                        0,
+                        Op::Ghost {
+                            note: "param self".into(),
+                        },
+                        vec![],
+                        vec![],
+                        ty.clone(),
+                    ),
+                    instr(
+                        1,
+                        Op::Ghost {
+                            note: "param other".into(),
+                        },
+                        vec![],
+                        vec![],
+                        ty.clone(),
+                    ),
+                    compare(2, CmpPred::Lt),
+                ],
+                Terminator::Br {
+                    cond: 2,
+                    then_args: vec![],
+                    then_region: 1,
+                    else_args: vec![],
+                    else_region: 2,
+                },
+            ),
+            region(
+                1,
+                "scalar_cmp.less",
+                vec![],
+                vec![less_tag, less],
+                Terminator::Jmp {
+                    target: 4,
+                    args: vec![4],
+                },
+            ),
+            region(
+                2,
+                "scalar_cmp.equality",
+                vec![],
+                vec![compare(5, CmpPred::Eq)],
+                Terminator::Br {
+                    cond: 5,
+                    then_args: vec![],
+                    then_region: 3,
+                    else_args: vec![],
+                    else_region: 5,
+                },
+            ),
+            region(
+                3,
+                "scalar_cmp.equal",
+                vec![],
+                vec![equal_tag, equal],
+                Terminator::Jmp {
+                    target: 4,
+                    args: vec![7],
+                },
+            ),
+            region(
+                4,
+                "scalar_cmp.join",
+                vec![(8, ordering.clone())],
+                vec![],
+                Terminator::Ret(vec![8], Vec::new()),
+            ),
+            region(
+                5,
+                "scalar_cmp.greater",
+                vec![],
+                vec![greater_tag, greater],
+                Terminator::Jmp {
+                    target: 4,
+                    args: vec![10],
+                },
+            ),
+        ],
+        kind: FnKind::Sync,
+        eff: vec![],
+        cost: vec![],
     }
 }
 

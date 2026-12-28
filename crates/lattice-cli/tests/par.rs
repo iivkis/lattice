@@ -20,7 +20,7 @@ fn both(output: &Output) -> String {
 }
 
 fn scratch(test: &str, source: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-par-{}-{test}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-par-{}-{test}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("program.lat");
     std::fs::write(&path, source).unwrap();

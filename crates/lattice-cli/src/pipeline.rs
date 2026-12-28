@@ -6,6 +6,7 @@
 
 use lattice_ast::core::{ArithMode, CertRef, CoreProgram, Op};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::manifest::DEFAULT_LOCAL_CONTEXT;
 use lattice_ast::Span;
 use lattice_core::cert_check::{check_proof, LemmaFact, LemmaTable};
 use lattice_expand::check::{expand_module, ExpandConfig, Expansion};
@@ -24,6 +25,15 @@ pub struct Analyzed {
     pub core: CoreProgram,
     /// Present only when the file parsed and expanded.
     pub expansion: Option<Expansion>,
+    /// The capability mask a `.latb` container claims (§11.4), when the input was
+    /// one. `run` narrows the runtime grant to it: a bundle was built for a
+    /// program that declared these caps, so it cannot be run with more.
+    pub bundle_caps: Option<Vec<String>>,
+    /// The program a `.latb` carried, when the payload was the LIR form: already
+    /// decoded and linearly verified by `lattice_lir::payload::verify`, so the
+    /// frontend does not run at all. `core` is empty for such an input, and the
+    /// commands that read source refuse it rather than print an empty program.
+    pub artifact: Option<lattice_lir::LirProgram>,
 }
 
 impl Analyzed {
@@ -208,6 +218,10 @@ pub struct Options {
     pub shape: CrateShape,
     /// `[solver] budget_steps`: solver iterations per obligation (§6.3).
     pub budget_steps: u64,
+    /// `[solver] local_context`: how many facts one obligation may be built
+    /// over. Past this the obligation is refused with the place to split it,
+    /// before the solver is asked (D-72, §3.3 of `docs/DIRECTION.md`).
+    pub local_context: usize,
     /// `--triple T`, already parsed: the target whose facts `#[cfg]` evaluates
     /// against (§3.2). `None` means the host facts (`linux`/`x86_64`). The CLI
     /// rejects a malformed triple as a usage error, so nothing here needs to.
@@ -221,6 +235,7 @@ impl Default for Options {
             preflight: false,
             shape: CrateShape::default(),
             budget_steps: 20_000,
+            local_context: DEFAULT_LOCAL_CONTEXT,
             facts: None,
         }
     }
@@ -228,6 +243,10 @@ impl Default for Options {
 
 /// Analyze `src` as if it lived at `path`.
 pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
+    analyze_inner(path, src, opts)
+}
+
+fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
     let mut file = lattice_expand::parse_file(src);
     // §3.2 file modules: `mod x;` is loaded from `<dir>/x.lat` or `<dir>/x/mod.lat`.
     let mut module_diags = Vec::new();
@@ -247,6 +266,8 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
                 functions: Vec::new(),
             },
             expansion: None,
+            bundle_caps: None,
+            artifact: None,
         };
     }
     let facts = opts
@@ -302,6 +323,14 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
         } else {
             tactic_for(req.kind)
         };
+        // The budget is checked before the solver runs, not after it gives up:
+        // an obligation over a neighbourhood past the declared budget is refused
+        // together with the place to split it. Checking it afterwards would mean
+        // paying for the search that the budget exists to avoid (D-72).
+        if req.facts > opts.local_context {
+            diagnostics.push(nonlocal_diagnostic(req, opts.local_context));
+            continue;
+        }
         let mut ob = Obligation::new(req.goal.clone(), tactic);
         ob.budget_steps = opts.budget_steps;
         ob.lemmas = lemmas.clone();
@@ -338,7 +367,15 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
                     instruction.cert = Some(CertRef::new(
                         req.id,
                         proof.kind(),
-                        lattice_ast::hash::hash_str(&format!("{req:?}:{proof:?}")).to_string(),
+                        lattice_ast::hash::hash_str(&format!(
+                            "{}:{}:{:?}:{}:{:?}",
+                            req.function,
+                            req.id,
+                            req.kind,
+                            req.goal.cert_seed(),
+                            proof
+                        ))
+                        .to_string(),
                     ));
                 }
             }
@@ -400,6 +437,8 @@ pub fn analyze(path: &str, src: &str, opts: &Options) -> Analyzed {
         diagnostics,
         core,
         expansion: Some(ex),
+        bundle_caps: None,
+        artifact: None,
     }
 }
 
@@ -487,6 +526,48 @@ fn reject_diagnostic(req: &ObligationRequest, r: Reject) -> Diagnostic {
     d
 }
 
+/// An obligation that is not local, refused with the place to split it (D-72).
+///
+/// The message has to be applicable, not just correct: it says which function,
+/// which construct the obligation sits in, how far past the budget it is, and
+/// which surface feature makes a fact local — a contract (`requires`/`ensures`)
+/// on a helper function, or an `invariant` on the loop. A proof that needs to
+/// read a stretch of the program is a defect of the obligation, not a difficulty
+/// of the program, so the diagnosis names the split rather than suggesting a
+/// bigger budget.
+fn nonlocal_diagnostic(req: &ObligationRequest, budget: usize) -> Diagnostic {
+    let place = match req.scope {
+        Some("loop") => "inside a loop or a reduction",
+        _ => "in straight-line code",
+    };
+    let advice = match req.scope {
+        Some("loop") => format!(
+            "state the fact the loop keeps as its `invariant`, and let the loop body prove only \
+             one step of it; `{}` then has a local obligation per iteration instead of one \
+             obligation over the whole run",
+            req.function
+        ),
+        _ => format!(
+            "split `{}` at the point where the two values are compared and give the helper an \
+             `ensures` (or `requires`) that states the relation — a contract is what makes the \
+             fact local to the caller",
+            req.function
+        ),
+    };
+    Diagnostic::new(
+        ErrorCode::Proof,
+        req.span,
+        format!(
+            "obligation `{}` is not local: it was built over {} facts, the declared budget \
+             (`[solver] local_context`) is {budget}, and it sits {place}. A proof over a \
+             neighbourhood this size cannot be checked cheaply, so the obligation is refused \
+             instead of searched — {advice} (DEVIATIONS D-72)",
+            req.tag, req.facts
+        ),
+    )
+    .with_subcode("NONLOCAL")
+}
+
 /// Turn a solver's `&'static str` code into the enum, defaulting to `E4002`
 /// because a rejection with an unknown label is still a failed proof.
 fn error_code(code: &str) -> ErrorCode {
@@ -559,7 +640,15 @@ fn error_code(code: &str) -> ErrorCode {
 /// `ErrorCode::precedence` already encodes the class order; E5 is split here
 /// because a header mismatch (`E5003`) is a bind-preflight finding while a
 /// missing toolchain (`E5005`) is a backend one, and the spec orders them apart.
-pub fn order(diags: &mut [Diagnostic]) {
+/// Order diagnostics by precedence class, code, position and message, and
+/// collapse exact repeats.
+///
+/// Two stages can legitimately discover the same fact (a declaration-site
+/// check and the instantiated body of the item it generated). Reporting it
+/// twice is noise, and a caller counting diagnostics would double-count a
+/// single defect. Only an identical code, subcode, file, span and message is
+/// dropped — two different findings at one position are both kept.
+pub fn order(diags: &mut Vec<Diagnostic>) {
     diags.sort_by(|a, b| {
         let ka = class(a.code);
         let kb = class(b.code);
@@ -567,6 +656,14 @@ pub fn order(diags: &mut [Diagnostic]) {
             .then(a.code.code().cmp(b.code.code()))
             .then(a.span.start.cmp(&b.span.start))
             .then(a.message.cmp(&b.message))
+            .then(a.subcode.cmp(&b.subcode))
+    });
+    diags.dedup_by(|a, b| {
+        a.code == b.code
+            && a.subcode == b.subcode
+            && a.file == b.file
+            && a.span == b.span
+            && a.message == b.message
     });
 }
 
@@ -595,6 +692,9 @@ pub fn tool_diagnostic(code: ErrorCode, sub: &'static str, msg: impl Into<String
 pub struct TestCase {
     pub name: String,
     pub suites: Vec<usize>,
+    /// The test answers `bool`, so a second executor can report the same verdict
+    /// rather than merely "did not trap".
+    pub returns_bool: bool,
 }
 
 /// Tests in source order (attributes are visible on the expanded items).
@@ -632,9 +732,18 @@ pub fn test_cases(a: &Analyzed) -> Vec<TestCase> {
                 }
             }
             if is_test {
+                let returns_bool = f.ret.as_ref().is_some_and(|ret| {
+                    matches!(ret.components.as_slice(),
+                        [component] if matches!(&component.ty.kind,
+                            lattice_ast::surface::TypeKind::Path { path, args }
+                                if args.is_empty()
+                                    && path.segments.len() == 1
+                                    && path.segments[0].name == "bool"))
+                });
                 out.push(TestCase {
                     name: f.name.name.clone(),
                     suites,
+                    returns_bool,
                 });
             }
         }
@@ -646,7 +755,7 @@ pub fn test_cases(a: &Analyzed) -> Vec<TestCase> {
 mod tests {
     use super::*;
 
-    const OK: &str = "pub fn add(a: u64, b: u64) -> u64\n  requires a + b <= 18446744073709551615\n  eff() cost(time <= 4, work <= 4, mem = 0) { a + b }\n";
+    const OK: &str = "pub fn add(a: u64, b: u64) -> u64\n  requires a + b <= u64::MAX\n  eff() cost(time <= 4, work <= 4, mem = 0) { a + b }\n";
 
     #[test]
     fn a_clean_program_has_no_diagnostics_and_one_core_function() {
@@ -696,9 +805,13 @@ mod tests {
             budget_steps: 0,
             ..Options::default()
         };
+        // A relational fact is outside the box fragment, so this goal really does
+        // need the search: exhausting the budget is then a diagnostic, never a
+        // silent trap. (`a + 1` alone is decided by the box fragment, which needs
+        // no budget at all — see the test below.)
         let analyzed = analyze(
             "t.lat",
-            "pub fn f(a: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            "pub fn f(a: u64, b: u64) -> u64\n  requires b >= a\n  requires b < 10\n  eff() cost(time <= 4, work <= 4, mem = 0) { a + 1 }",
             &opts,
         );
         assert!(analyzed.failed());
@@ -709,6 +822,30 @@ mod tests {
             "{:?}",
             messages(&analyzed)
         );
+    }
+
+    #[test]
+    fn a_box_goal_is_decided_without_a_search_budget() {
+        // The bound fragment is a decision procedure with a certificate, not a
+        // search: it must not be reported as a budget exhaustion, and it must not
+        // turn a provable operation into a trap.
+        let opts = Options {
+            budget_steps: 0,
+            ..Options::default()
+        };
+        let analyzed = analyze(
+            "t.lat",
+            "pub fn f(a: u64) -> u64 requires a < 10 eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }",
+            &opts,
+        );
+        assert!(analyzed.diagnostics.is_empty(), "{:?}", messages(&analyzed));
+        let instruction = analyzed.core.functions[0].regions[0]
+            .instrs
+            .iter()
+            .find(|instruction| matches!(instruction.op, Op::Arith { .. }))
+            .expect("arithmetic instruction");
+        assert!(!instruction.trap);
+        assert!(instruction.cert.is_some());
     }
 
     #[test]

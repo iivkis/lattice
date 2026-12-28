@@ -135,12 +135,6 @@ impl Residual {
         self.bindings.insert(name.into(), BindState::Live);
     }
 
-    pub fn declare_copy(&mut self, name: impl Into<String>) {
-        // `Copy` bindings do not participate in the linear residual; tracking
-        // them would report spurious leaks.
-        let _ = name;
-    }
-
     /// Consume an `own` binding. Using a consumed binding twice is
     /// `E3001/DOUBLE_CONSUME`.
     pub fn consume(&mut self, name: &str) -> Result<(), LinearError> {
@@ -257,29 +251,7 @@ pub struct BorrowGraph {
     pub edges: Vec<(String, String)>,
 }
 
-impl BorrowGraph {
-    pub fn add_edge(&mut self, owner: impl Into<String>, view: impl Into<String>) {
-        self.edges.push((owner.into(), view.into()));
-    }
-    pub fn views_of(&self, owner: &str) -> Vec<&String> {
-        self.edges
-            .iter()
-            .filter(|(o, _)| o == owner)
-            .map(|(_, v)| v)
-            .collect()
-    }
-    /// Consuming an owner while a view is live is `E3001`.
-    pub fn check_owner_consumed(&self, owner: &str, live: &[String]) -> Result<(), LinearError> {
-        for view in self.views_of(owner) {
-            if live.iter().any(|l| l == view) {
-                return Err(LinearError::new(format!(
-                    "owner `{owner}` consumed while view `{view}` is live"
-                )));
-            }
-        }
-        Ok(())
-    }
-}
+impl BorrowGraph {}
 
 /// Check an information-flow edge: a `Secret` value may not reach a `Public`
 /// sink without `declassify` (§4.4, `E3004`).

@@ -12,7 +12,7 @@ use std::process::{Command, Output};
 const BIN: &str = env!("CARGO_BIN_EXE_lat");
 
 fn check(name: &str, src: &str) -> (i32, String) {
-    let dir = std::env::temp_dir().join(format!("lat-typecheck-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-typecheck-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -27,7 +27,7 @@ fn check(name: &str, src: &str) -> (i32, String) {
 }
 
 fn run(name: &str, src: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("lat-typerun-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-typerun-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p: PathBuf = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -101,4 +101,33 @@ fn unannotated_let_keeps_its_default_type() {
 fn matching_types_and_casts_are_accepted() {
     let src = "pub fn main() -> i64 {\n    let a: u64 = 3;\n    let b: bool = a < 5;\n    let c: u8 = 5u8;\n    let d: i64 = 5i64 + 1;\n    let e: c_int = 5i32;\n    let f: f64 = 2.5;\n    if b {\n        d + e as i64 + c as i64 + f as i64\n    } else {\n        0\n    }\n}\n";
     assert_eq!(run("matching", src), "18");
+}
+
+/// D-92: a call on something that is not a function is a *type* diagnostic that
+/// names the callee's type, and one code covers both shapes. It used to be
+/// `E1004/UNKNOWN_NAME` — "expression is not callable" — which points at a name
+/// the program never wrote, and it was the same code whether the callee was a
+/// block (where `(` after a block *is* a call of that block) or a local holding
+/// a `u64`.
+#[test]
+fn a_call_on_a_non_function_reports_the_callee_type() {
+    rejected(
+        "not_callable_local",
+        "pub fn main() -> i64 {\n    let f = 3u64;\n    f(4u64)\n}\n",
+        "NOT_CALLABLE",
+    );
+    rejected(
+        "not_callable_block",
+        "pub fn main(n: u64) -> i64 {\n    let x = 5u64;\n    if n > 0u64 { }\n    (x + 1u64) as i64\n}\n",
+        "NOT_CALLABLE",
+    );
+    let (_, out) = check(
+        "not_callable_message",
+        "pub fn main() -> i64 {\n    let f = 3u64;\n    f(4u64)\n}\n",
+    );
+    assert!(out.contains("E2001"), "{out}");
+    assert!(
+        out.contains("`u64`"),
+        "the message names the callee's type: {out}"
+    );
 }

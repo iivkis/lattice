@@ -1,0 +1,18 @@
+// Benchmark: calls and recursion. `fib(28)` is 634 621 calls and no allocation,
+// so the number is dominated by frame setup, argument passing and the checked
+// additions per returning call. The size is bounded by the VM's step budget
+// (10 M steps; `fib(30)` is refused with `E4005/VM`) and by the native stack —
+// recursion depth is linear in `n`, and n = 1000 overflows it.
+//
+//   scripts/bench/run.sh --only fib
+fn fib(n: u64) -> u64 {
+    if n < 2u64 {
+        n
+    } else {
+        fib(n - 1u64) + fib(n - 2u64)
+    }
+}
+
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    println!("{}", fib(n));
+}

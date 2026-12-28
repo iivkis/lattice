@@ -11,21 +11,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub struct DerivedResult {
     pub value: Value,
-    /// `(argument index, replacement)` for mutable sink/source/hasher operands.
-    pub updates: Vec<(usize, Value)>,
+    /// `(argument index, replacement)` for the one mutable sink/source/hasher
+    /// operand a builtin updates, when it updates one.
+    ///
+    /// This was a `Vec` and cost a heap allocation on **every** updating call —
+    /// and every `push`, `pop`, `insert` and `clear` updates its receiver, which
+    /// made three of the four calls in the vector benchmark's drain loop
+    /// allocate. A builtin never has more than one mutable operand: the receiver
+    /// it writes through. `None` costs nothing to build and nothing to drop.
+    pub update: Option<(usize, Value)>,
 }
 
 impl DerivedResult {
-    fn plain(value: Value) -> Self {
+    pub fn plain(value: Value) -> Self {
         Self {
             value,
-            updates: Vec::new(),
+            update: None,
         }
     }
-    fn updated(index: usize, value: Value, result: Value) -> Self {
+    pub fn updated(index: usize, value: Value, result: Value) -> Self {
         Self {
             value: result,
-            updates: vec![(index, value)],
+            update: Some((index, value)),
         }
     }
 }
@@ -35,7 +42,20 @@ impl DerivedResult {
 /// a user type merely because its schema has fields.
 pub trait DerivedHost {
     fn arena(&self) -> &Arena;
+    /// The arena is writable because the owned-string runtime allocates and
+    /// frees its byte blocks while a program appends (§12.2 `String`).
+    fn arena_mut(&mut self) -> &mut Arena;
     fn call_default(&mut self, type_name: &str) -> Result<Value, Trap>;
+    /// Elements of an owned vector (§12.2 `Vec[T]`).
+    ///
+    /// The VM keeps elements as values rather than bytes: an aggregate element
+    /// is a `Value::Agg`, and a byte buffer would have to invent an encoding per
+    /// element type. The native runtime stores the same elements as
+    /// `elem_size` bytes, so the two executors agree on the length, the order
+    /// and on what a later `get` returns.
+    fn vector_elements(&mut self, object: u32) -> &mut Vec<Value>;
+    /// Forget (and with it release) the elements of a freed vector.
+    fn drop_vector(&mut self, object: u32);
 }
 
 pub fn execute(
@@ -63,11 +83,7 @@ pub fn execute(
             require_args(args, 2, operation)?;
             let text = debug_value(&schema, schema.root, &args[0], 0)?;
             let formatter = append_formatter(&args[1], &text)?;
-            Ok(DerivedResult::updated(
-                1,
-                formatter,
-                ok(Value::Unit),
-            ))
+            Ok(DerivedResult::updated(1, formatter, ok(Value::Unit)))
         }
         "hash" => {
             require_args(args, 2, operation)?;
@@ -80,8 +96,14 @@ pub fn execute(
             require_args(args, 2, operation)?;
             let format = sink_format(&args[1])?;
             let (text, bytes) = match format {
-                Format::Json => (Some(serialize_json(&schema, schema.root, &args[0], 0)?), None),
-                Format::Binary => (None, Some(serialize_binary(&schema, schema.root, &args[0], 0)?)),
+                Format::Json => (
+                    Some(serialize_json(&schema, schema.root, &args[0], 0)?),
+                    None,
+                ),
+                Format::Binary => (
+                    None,
+                    Some(serialize_binary(&schema, schema.root, &args[0], 0)?),
+                ),
             };
             let out = append_sink(&args[1], text, bytes)?;
             Ok(DerivedResult::updated(1, out, ok(Value::Unit)))
@@ -114,6 +136,15 @@ pub fn execute(
                 .map(Value::Str)
                 .map(ok);
             Ok(DerivedResult::plain(format_outcome(result)?))
+        }
+        // The formatting expansion (§3.4 `format!`) needs the debug text
+        // itself, not the `Result[String, FmtErr]` a library-facing
+        // `to_string` returns: it appends the bytes to the line it is
+        // assembling. Same traversal, no wrapper.
+        "render" => {
+            require_args(args, 1, operation)?;
+            let text = debug_value(&schema, schema.root, &args[0], 0)?;
+            Ok(DerivedResult::plain(Value::Str(text)))
         }
         "to-json" => {
             require_args(args, 1, operation)?;
@@ -159,8 +190,49 @@ pub fn execute(
             let hash = hash_value(&schema, schema.root, &args[0], FNV_OFFSET, 0)?;
             Ok(DerivedResult::plain(Value::Int(hash as i128)))
         }
-        _ => Err(Trap::Runtime(format!("unknown derived operation `{operation}`"))),
+        _ => Err(Trap::Runtime(format!(
+            "unknown derived operation `{operation}`"
+        ))),
     }
+}
+
+/// Follow the ownership/borrow wrappers of a schema node to the payload it
+/// describes.  `Ref` adds no runtime field, so a view of `&str` is a view of
+/// `str` and the reflector must classify it that way.
+fn resolve_ref(
+    schema: &schema::DeriveSchema,
+    id: u32,
+    depth: usize,
+) -> Result<schema::DeriveType, Trap> {
+    if depth > 128 {
+        return Err(Trap::Runtime("derived type depth limit exceeded".into()));
+    }
+    match ty(schema, id)? {
+        schema::DeriveType::Ref(inner) => resolve_ref(schema, *inner, depth + 1),
+        other => Ok(other.clone()),
+    }
+}
+
+/// A text view is text only if its bytes are valid UTF-8; a reflector that
+/// replaced bad bytes with a substitute character would report a value the
+/// program never had.
+fn view_text(bytes: &[u8], text: bool) -> Result<String, Trap> {
+    if !text {
+        return Err(Trap::Runtime(
+            "a byte view reached derive where `str` is declared".into(),
+        ));
+    }
+    std::str::from_utf8(bytes)
+        .map(str::to_string)
+        .map_err(|_| Trap::Runtime("a text view is not valid UTF-8".into()))
+}
+
+/// An 8-bit element is the only kind a byte view can be a view of.
+fn is_byte_elem(schema: &schema::DeriveSchema, id: u32) -> Result<bool, Trap> {
+    Ok(matches!(
+        resolve_ref(schema, id, 0)?,
+        schema::DeriveType::Int { bits: 8, .. }
+    ))
 }
 
 /// Materialize arena-backed values at a derived-call boundary.  Ordinary VM
@@ -178,6 +250,35 @@ fn materialize_derived_value(
     }
     let node = ty(schema, id)?;
     match value {
+        // A view is already an `(address, length)` pair, so the boundary does
+        // not have to guess where the data ends (D-01.5).  `text` is the marker
+        // the type put on the value: a reflector reads it instead of sniffing
+        // the bytes, so `&str` and `&[u8]` cannot be confused for each other.
+        Value::Slice { ptr, len, text } => {
+            let bytes = arena.read(*ptr, 0, *len as usize)?;
+            match resolve_ref(schema, id, 0)? {
+                // A view of wider elements is a run of values, not a byte
+                // sequence; decoding it as bytes would invent a shape.
+                schema::DeriveType::Vec(inner) if !is_byte_elem(schema, inner)? => Err(
+                    Trap::Runtime("a view of non-byte elements reached derive as bytes".into()),
+                ),
+                // Where the schema names the kind too, the two must agree.
+                schema::DeriveType::Str => Ok(Value::Str(view_text(bytes, *text)?)),
+                schema::DeriveType::Bytes => {
+                    if *text {
+                        return Err(Trap::Runtime(
+                            "a text view reached derive where `[u8]` is declared".into(),
+                        ));
+                    }
+                    Ok(Value::Bytes(bytes.to_vec()))
+                }
+                // Otherwise the schema names the other side of the call (a
+                // deserialize target, say) and only the marker speaks for the
+                // value itself.
+                _ if *text => Ok(Value::Str(view_text(bytes, *text)?)),
+                _ => Ok(Value::Bytes(bytes.to_vec())),
+            }
+        }
         Value::Ptr(pointer) => {
             let pointer = *pointer;
             match node {
@@ -192,9 +293,7 @@ fn materialize_derived_value(
                     let bytes = arena.read(pointer, 0, size)?;
                     Ok(read_derived_scalar(bytes, *bits, *signed))
                 }
-                schema::DeriveType::Bool => Ok(Value::Bool(
-                    arena.read(pointer, 0, 1)?[0] != 0,
-                )),
+                schema::DeriveType::Bool => Ok(Value::Bool(arena.read(pointer, 0, 1)?[0] != 0)),
                 schema::DeriveType::Float { bits } => {
                     let size = (*bits as usize / 8).max(1);
                     Ok(read_derived_float(arena.read(pointer, 0, size)?, *bits))
@@ -335,7 +434,13 @@ fn materialize_array(
                 ))
             }
         };
-        values.push(materialize_derived_value(schema, elem, &value, arena, depth + 1)?);
+        values.push(materialize_derived_value(
+            schema,
+            elem,
+            &value,
+            arena,
+            depth + 1,
+        )?);
     }
     Ok(Value::Agg(values))
 }
@@ -354,7 +459,7 @@ fn derived_scalar_size(schema: &schema::DeriveSchema, id: u32) -> Result<usize, 
 }
 
 fn read_derived_scalar(bytes: &[u8], bits: u8, signed: bool) -> Value {
-    let n = (bits as usize / 8).min(16).max(1);
+    let n = (bits as usize / 8).clamp(1, 16);
     let mut value = 0i128;
     for (index, byte) in bytes.iter().take(n).enumerate() {
         value |= (*byte as i128) << (index * 8);
@@ -404,7 +509,7 @@ fn format_outcome(result: Result<Value, Trap>) -> Result<Value, Trap> {
     match result {
         Ok(value) => Ok(value),
         Err(Trap::Runtime(message)) => {
-            if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+            if lattice_ast::debug::derive_values() {
                 eprintln!("derived format error: {message}");
             }
             let kind = format_error_kind(&message);
@@ -441,7 +546,7 @@ fn format_error_kind(message: &str) -> &'static str {
     }
 }
 
-fn ty<'a>(schema: &'a schema::DeriveSchema, id: u32) -> Result<&'a schema::DeriveType, Trap> {
+fn ty(schema: &schema::DeriveSchema, id: u32) -> Result<&schema::DeriveType, Trap> {
     schema
         .types
         .get(id as usize)
@@ -449,7 +554,13 @@ fn ty<'a>(schema: &'a schema::DeriveSchema, id: u32) -> Result<&'a schema::Deriv
 }
 
 fn is_u8(schema: &schema::DeriveSchema, id: u32) -> bool {
-    matches!(ty(schema, id), Ok(schema::DeriveType::Int { bits: 8, signed: false }))
+    matches!(
+        ty(schema, id),
+        Ok(schema::DeriveType::Int {
+            bits: 8,
+            signed: false
+        })
+    )
 }
 
 fn fields(value: &Value) -> Result<&[Value], Trap> {
@@ -482,7 +593,9 @@ fn debug_value(
         schema::DeriveType::Bool => match value {
             Value::Bool(value) => Ok(value.to_string()),
             Value::Int(value) if *value == 0 || *value == 1 => Ok((*value == 1).to_string()),
-            _ => Err(Trap::Runtime("boolean Debug value has the wrong representation".into())),
+            _ => Err(Trap::Runtime(
+                "boolean Debug value has the wrong representation".into(),
+            )),
         },
         schema::DeriveType::Char => {
             let scalar = value
@@ -492,16 +605,15 @@ fn debug_value(
                 .ok_or_else(|| Trap::Runtime("char Debug value is not a Unicode scalar".into()))?;
             Ok(format!("{c:?}"))
         }
-        schema::DeriveType::Int { signed, .. } => value
+        schema::DeriveType::Int { .. } => value
             .as_int()
             .map(|value| value.to_string())
-            .ok_or_else(|| Trap::Runtime("integer Debug value is not scalar".into()))
-            .map(|text| if *signed { text } else { text }),
-        schema::DeriveType::Float { .. } => {
+            .ok_or_else(|| Trap::Runtime("integer Debug value is not scalar".into())),
+        schema::DeriveType::Float { bits } => {
             let value = value
                 .as_float()
                 .ok_or_else(|| Trap::Runtime("float Debug value is not scalar".into()))?;
-            Ok(debug_float(value))
+            Ok(debug_float(value, *bits == 32))
         }
         schema::DeriveType::Str | schema::DeriveType::String => match value {
             Value::Str(text) => Ok(format!("{text:?}")),
@@ -528,7 +640,9 @@ fn debug_value(
         schema::DeriveType::Array { elem, len } => {
             let values = sequence_values(value)?;
             if values.len() as u64 != *len {
-                return Err(Trap::Runtime("array Debug length does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "array Debug length does not match its schema".into(),
+                ));
             }
             let mut out = String::from("[");
             for (index, value) in values.iter().enumerate() {
@@ -543,7 +657,9 @@ fn debug_value(
         schema::DeriveType::Tuple(elements) => {
             let values = fields(value)?;
             if values.len() != elements.len() {
-                return Err(Trap::Runtime("tuple Debug arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "tuple Debug arity does not match its schema".into(),
+                ));
             }
             let mut out = String::from("(");
             for (index, (value, element)) in values.iter().zip(elements).enumerate() {
@@ -566,7 +682,9 @@ fn debug_value(
                     "Some({})",
                     debug_value(schema, *inner, &payload[0], depth + 1)?
                 )),
-                _ => Err(Trap::Runtime("Option Debug value has an invalid variant".into())),
+                _ => Err(Trap::Runtime(
+                    "Option Debug value has an invalid variant".into(),
+                )),
             }
         }
         schema::DeriveType::Result(ok_ty, err_ty) => {
@@ -580,13 +698,17 @@ fn debug_value(
                     "Err({})",
                     debug_value(schema, *err_ty, value, depth + 1)?
                 )),
-                _ => Err(Trap::Runtime("Result Debug value has an invalid variant".into())),
+                _ => Err(Trap::Runtime(
+                    "Result Debug value has an invalid variant".into(),
+                )),
             }
         }
         schema::DeriveType::Struct(st) => {
             let values = fields(value)?;
             if values.len() != st.fields.len() {
-                return Err(Trap::Runtime("struct Debug arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "struct Debug arity does not match its schema".into(),
+                ));
             }
             let mut out = format!("{} {{ ", st.name);
             let mut first = true;
@@ -621,7 +743,9 @@ fn debug_value(
                 .ok_or_else(|| Trap::Runtime("enum Debug value has an unknown variant".into()))?;
             let variant = &en.variants[index];
             if variant.fields.len() != payload.len() {
-                return Err(Trap::Runtime("enum Debug payload arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "enum Debug payload arity does not match its schema".into(),
+                ));
             }
             if variant.named {
                 let mut out = format!("{} {{ ", variant.name);
@@ -680,31 +804,22 @@ fn sequence_values(value: &Value) -> Result<Vec<Value>, Trap> {
         // `Vec<u8>` and fixed byte arrays have a compact VM representation.
         // Present their bytes as the same scalar elements used for aggregates
         // so every traversal sees one data-model sequence.
-        Value::Bytes(bytes) => Ok(bytes
-            .iter()
-            .map(|byte| Value::Int(*byte as i128))
-            .collect()),
+        Value::Bytes(bytes) => Ok(bytes.iter().map(|byte| Value::Int(*byte as i128)).collect()),
         _ => Err(Trap::Runtime(format!(
             "sequence value is not an aggregate: {value:?}"
         ))),
     }
 }
 
-fn debug_float(value: f64) -> String {
-    if value.is_nan() {
-        return "NaN".into();
-    }
-    if value == f64::INFINITY {
-        return "inf".into();
-    }
-    if value == f64::NEG_INFINITY {
-        return "-inf".into();
-    }
-    let mut text = format!("{value}");
-    if !text.contains(['.', 'e', 'E']) {
-        text.push_str(".0");
-    }
-    text
+/// `Debug` of a float, rendered exactly as a `{:?}` hole is (§12.2).
+///
+/// The derived traversal and the formatting forms have to agree: a struct field
+/// printed through `format!("{:?}", point)` and the same value printed through
+/// `format!("{:?}", point.x)` are the same float, and two renderings of it would
+/// be two rules where the specification has one. `single` keeps a `f32` field on
+/// the `f32` precision ladder, so `0.1f32` is `0.1` inside a struct too.
+fn debug_float(value: f64, single: bool) -> String {
+    String::from_utf8_lossy(&crate::strbuf::render_float(value, single, true)).into_owned()
 }
 
 #[derive(Clone, Copy)]
@@ -732,7 +847,7 @@ fn sink_format(value: &Value) -> Result<Format, Trap> {
     if !matches!(value, Value::Agg(_) | Value::Sym(_)) {
         return Err(Trap::Runtime("serializer is not a runtime sink".into()));
     }
-    if std::env::var_os("LAT_DUMP_DERIVE_VALUES").is_some() {
+    if lattice_ast::debug::derive_values() {
         eprintln!("derived sink value: {value:?}");
     }
     format_from_value(value)
@@ -804,7 +919,9 @@ fn append_formatter(value: &Value, text: &str) -> Result<Value, Trap> {
                 items[index] = Value::Str(format!("{existing}{text}"));
                 return Ok(Value::Agg(items));
             }
-            Err(Trap::Runtime("formatter has no writable string buffer".into()))
+            Err(Trap::Runtime(
+                "formatter has no writable string buffer".into(),
+            ))
         }
         _ => Err(Trap::Runtime("formatter is not a writable sink".into())),
     }
@@ -821,12 +938,17 @@ fn append_sink(value: &Value, text: Option<String>, bytes: Option<Vec<u8>>) -> R
         (Value::Agg(items), text, bytes) => {
             let mut items = items.clone();
             if format_from_value(value).is_none() {
-                return Err(Trap::Runtime("serializer does not identify its format".into()));
+                return Err(Trap::Runtime(
+                    "serializer does not identify its format".into(),
+                ));
             }
             let index = items
                 .iter()
                 .position(|item| {
-                    matches!((item, &text, &bytes), (Value::Str(_), Some(_), None) | (Value::Bytes(_), None, Some(_)))
+                    matches!(
+                        (item, &text, &bytes),
+                        (Value::Str(_), Some(_), None) | (Value::Bytes(_), None, Some(_))
+                    )
                 })
                 .ok_or_else(|| Trap::Runtime("serializer has no writable buffer".into()))?;
             match (&mut items[index], text, bytes) {
@@ -834,7 +956,11 @@ fn append_sink(value: &Value, text: Option<String>, bytes: Option<Vec<u8>>) -> R
                     *existing = format!("{existing}{text}");
                 }
                 (Value::Bytes(existing), None, Some(bytes)) => existing.extend(bytes),
-                _ => return Err(Trap::Runtime("serializer buffer kind does not match its format".into())),
+                _ => {
+                    return Err(Trap::Runtime(
+                        "serializer buffer kind does not match its format".into(),
+                    ))
+                }
             }
             Ok(Value::Agg(items))
         }
@@ -915,7 +1041,11 @@ fn hash_value(
             let value = match value {
                 Value::Bool(value) => *value,
                 Value::Int(value) if *value == 0 || *value == 1 => *value == 1,
-                _ => return Err(Trap::Runtime("boolean Hash value has the wrong representation".into())),
+                _ => {
+                    return Err(Trap::Runtime(
+                        "boolean Hash value has the wrong representation".into(),
+                    ))
+                }
             };
             byte(&mut state, u8::from(value));
             Ok(state)
@@ -927,9 +1057,9 @@ fn hash_value(
             bytes(&mut state, &value.to_le_bytes());
             Ok(state)
         }
-        schema::DeriveType::Float { .. } => Err(Trap::Runtime(
-            "derived Hash excludes float fields".into(),
-        )),
+        schema::DeriveType::Float { .. } => {
+            Err(Trap::Runtime("derived Hash excludes float fields".into()))
+        }
         schema::DeriveType::Str | schema::DeriveType::String => {
             let text = string_value(value, "string Hash value")?;
             bytes(&mut state, text.as_bytes());
@@ -953,7 +1083,9 @@ fn hash_value(
         schema::DeriveType::Array { elem, len } => {
             let values = sequence_values(value)?;
             if values.len() as u64 != *len {
-                return Err(Trap::Runtime("array Hash length does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "array Hash length does not match its schema".into(),
+                ));
             }
             for value in values {
                 state = hash_value(schema, *elem, &value, state, depth + 1)?;
@@ -963,10 +1095,12 @@ fn hash_value(
         schema::DeriveType::Tuple(elements) => {
             let values = fields(value)?;
             if values.len() != elements.len() {
-                return Err(Trap::Runtime("tuple Hash arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "tuple Hash arity does not match its schema".into(),
+                ));
             }
             for (value, element) in values.iter().zip(elements) {
-                state = hash_value(schema, *element, &value, state, depth + 1)?;
+                state = hash_value(schema, *element, value, state, depth + 1)?;
             }
             Ok(state)
         }
@@ -976,7 +1110,9 @@ fn hash_value(
             match (tag, payload) {
                 ("None", []) => Ok(state),
                 ("Some", [value]) => hash_value(schema, *inner, value, state, depth + 1),
-                _ => Err(Trap::Runtime("Option Hash value has an invalid variant".into())),
+                _ => Err(Trap::Runtime(
+                    "Option Hash value has an invalid variant".into(),
+                )),
             }
         }
         schema::DeriveType::Result(ok_ty, err_ty) => {
@@ -985,13 +1121,17 @@ fn hash_value(
             match (tag, payload) {
                 ("Ok", [value]) => hash_value(schema, *ok_ty, value, state, depth + 1),
                 ("Err", [value]) => hash_value(schema, *err_ty, value, state, depth + 1),
-                _ => Err(Trap::Runtime("Result Hash value has an invalid variant".into())),
+                _ => Err(Trap::Runtime(
+                    "Result Hash value has an invalid variant".into(),
+                )),
             }
         }
         schema::DeriveType::Struct(st) => {
             let values = fields(value)?;
             if values.len() != st.fields.len() {
-                return Err(Trap::Runtime("struct Hash arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "struct Hash arity does not match its schema".into(),
+                ));
             }
             for (field, value) in st.fields.iter().zip(values) {
                 state = hash_value(schema, field.ty, value, state, depth + 1)?;
@@ -1008,7 +1148,9 @@ fn hash_value(
             byte(&mut state, index as u8);
             let variant = &en.variants[index];
             if variant.fields.len() != payload.len() {
-                return Err(Trap::Runtime("enum Hash payload arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "enum Hash payload arity does not match its schema".into(),
+                ));
             }
             for (field, value) in variant.fields.iter().zip(payload) {
                 state = hash_value(schema, field.ty, value, state, depth + 1)?;
@@ -1052,7 +1194,9 @@ fn serialize_json(
     depth: usize,
 ) -> Result<String, Trap> {
     if depth > 128 {
-        return Err(Trap::Runtime("JSON serialization depth limit exceeded".into()));
+        return Err(Trap::Runtime(
+            "JSON serialization depth limit exceeded".into(),
+        ));
     }
     match ty(schema, id)? {
         schema::DeriveType::Ref(inner) => serialize_json(schema, *inner, value, depth + 1),
@@ -1060,7 +1204,9 @@ fn serialize_json(
         schema::DeriveType::Bool => match value {
             Value::Bool(value) => Ok(value.to_string()),
             Value::Int(value) if *value == 0 || *value == 1 => Ok((*value == 1).to_string()),
-            _ => Err(Trap::Runtime("boolean JSON value has the wrong representation".into())),
+            _ => Err(Trap::Runtime(
+                "boolean JSON value has the wrong representation".into(),
+            )),
         },
         schema::DeriveType::Char => {
             let scalar = value
@@ -1079,7 +1225,9 @@ fn serialize_json(
                 .as_float()
                 .ok_or_else(|| Trap::Runtime("float JSON value is not scalar".into()))?;
             if !value.is_finite() {
-                return Err(Trap::Runtime("JSON cannot represent a non-finite float".into()));
+                return Err(Trap::Runtime(
+                    "JSON cannot represent a non-finite float".into(),
+                ));
             }
             Ok(format!("{value}"))
         }
@@ -1090,7 +1238,11 @@ fn serialize_json(
             let bytes = bytes_value(value, "JSON bytes")?;
             Ok(format!(
                 "[{}]",
-                bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(",")
+                bytes
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
             ))
         }
         schema::DeriveType::Secret(_) => Err(Trap::Runtime(
@@ -1107,7 +1259,9 @@ fn serialize_json(
         schema::DeriveType::Array { elem, len } => {
             let values = sequence_values(value)?;
             if values.len() as u64 != *len {
-                return Err(Trap::Runtime("array JSON length does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "array JSON length does not match its schema".into(),
+                ));
             }
             let mut parts = Vec::with_capacity(values.len());
             for value in values {
@@ -1118,11 +1272,13 @@ fn serialize_json(
         schema::DeriveType::Tuple(elements) => {
             let values = fields(value)?;
             if values.len() != elements.len() {
-                return Err(Trap::Runtime("tuple JSON arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "tuple JSON arity does not match its schema".into(),
+                ));
             }
             let mut parts = Vec::with_capacity(values.len());
             for (value, element) in values.iter().zip(elements) {
-                parts.push(serialize_json(schema, *element, &value, depth + 1)?);
+                parts.push(serialize_json(schema, *element, value, depth + 1)?);
             }
             Ok(format!("[{}]", parts.join(",")))
         }
@@ -1131,7 +1287,9 @@ fn serialize_json(
             match (tag, payload) {
                 ("None", []) => Ok("null".into()),
                 ("Some", [value]) => serialize_json(schema, *inner, value, depth + 1),
-                _ => Err(Trap::Runtime("Option JSON value has an invalid variant".into())),
+                _ => Err(Trap::Runtime(
+                    "Option JSON value has an invalid variant".into(),
+                )),
             }
         }
         schema::DeriveType::Result(ok_ty, err_ty) => {
@@ -1139,7 +1297,11 @@ fn serialize_json(
             let (name, ty) = match (tag, payload) {
                 ("Ok", [value]) => ("Ok", (*ok_ty, value)),
                 ("Err", [value]) => ("Err", (*err_ty, value)),
-                _ => return Err(Trap::Runtime("Result JSON value has an invalid variant".into())),
+                _ => {
+                    return Err(Trap::Runtime(
+                        "Result JSON value has an invalid variant".into(),
+                    ))
+                }
             };
             Ok(format!(
                 "{{{}:{}}}",
@@ -1153,7 +1315,9 @@ fn serialize_json(
             }
             let values = fields(value)?;
             if values.len() != st.fields.len() {
-                return Err(Trap::Runtime("struct JSON arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "struct JSON arity does not match its schema".into(),
+                ));
             }
             let mut parts = Vec::new();
             for (field, value) in st.fields.iter().zip(values) {
@@ -1177,14 +1341,20 @@ fn serialize_json(
                 .ok_or_else(|| Trap::Runtime("enum JSON value has an unknown variant".into()))?;
             let variant = &en.variants[index];
             if variant.flags & schema::SER_SKIP != 0 {
-                return Err(Trap::Runtime("cannot serialize a skipped enum variant".into()));
+                return Err(Trap::Runtime(
+                    "cannot serialize a skipped enum variant".into(),
+                ));
             }
             if variant.fields.len() != payload.len() {
-                return Err(Trap::Runtime("enum JSON payload arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "enum JSON payload arity does not match its schema".into(),
+                ));
             }
             if variant.flags & schema::SER_TRANSPARENT != 0 {
                 if payload.len() != 1 {
-                    return Err(Trap::Runtime("transparent variant must have one field".into()));
+                    return Err(Trap::Runtime(
+                        "transparent variant must have one field".into(),
+                    ));
                 }
                 return serialize_json(schema, variant.fields[0].ty, &payload[0], depth + 1);
             }
@@ -1281,7 +1451,9 @@ impl JsonParser<'_> {
             Some(b'[') => self.array(),
             Some(b'{') => self.object(),
             Some(b'-' | b'0'..=b'9') => self.number().map(Json::Number),
-            _ => Err(Trap::Runtime("UnexpectedEnd or InvalidValue in JSON input".into())),
+            _ => Err(Trap::Runtime(
+                "UnexpectedEnd or InvalidValue in JSON input".into(),
+            )),
         }
     }
     fn literal(&mut self, literal: &[u8]) -> Result<(), Trap> {
@@ -1353,8 +1525,9 @@ impl JsonParser<'_> {
                             } else {
                                 first
                             };
-                            let c = char::from_u32(scalar)
-                                .ok_or_else(|| Trap::Runtime("invalid JSON Unicode scalar".into()))?;
+                            let c = char::from_u32(scalar).ok_or_else(|| {
+                                Trap::Runtime("invalid JSON Unicode scalar".into())
+                            })?;
                             out.push(c);
                         }
                         _ => return Err(Trap::Runtime("InvalidValue in JSON escape".into())),
@@ -1390,7 +1563,9 @@ impl JsonParser<'_> {
             Some(b'0') => {
                 self.at += 1;
                 if self.bytes.get(self.at).is_some_and(u8::is_ascii_digit) {
-                    return Err(Trap::Runtime("InvalidValue: leading zero in JSON number".into()));
+                    return Err(Trap::Runtime(
+                        "InvalidValue: leading zero in JSON number".into(),
+                    ));
                 }
             }
             Some(b'1'..=b'9') => {
@@ -1408,12 +1583,22 @@ impl JsonParser<'_> {
                 self.at += 1;
             }
             if self.at == fraction_start {
-                return Err(Trap::Runtime("InvalidValue: missing JSON fraction digits".into()));
+                return Err(Trap::Runtime(
+                    "InvalidValue: missing JSON fraction digits".into(),
+                ));
             }
         }
-        if self.bytes.get(self.at).is_some_and(|b| matches!(b, b'e' | b'E')) {
+        if self
+            .bytes
+            .get(self.at)
+            .is_some_and(|b| matches!(b, b'e' | b'E'))
+        {
             self.at += 1;
-            if self.bytes.get(self.at).is_some_and(|b| matches!(b, b'+' | b'-')) {
+            if self
+                .bytes
+                .get(self.at)
+                .is_some_and(|b| matches!(b, b'+' | b'-'))
+            {
                 self.at += 1;
             }
             let exponent_start = self.at;
@@ -1421,7 +1606,9 @@ impl JsonParser<'_> {
                 self.at += 1;
             }
             if self.at == exponent_start {
-                return Err(Trap::Runtime("InvalidValue: missing JSON exponent digits".into()));
+                return Err(Trap::Runtime(
+                    "InvalidValue: missing JSON exponent digits".into(),
+                ));
             }
         }
         let text = std::str::from_utf8(&self.bytes[start..self.at])
@@ -1525,7 +1712,9 @@ fn decode_json(
                 .next()
                 .ok_or_else(|| Trap::Runtime("InvalidValue: empty char".into()))?;
             if chars.next().is_some() {
-                return Err(Trap::Runtime("InvalidValue: char has multiple scalars".into()));
+                return Err(Trap::Runtime(
+                    "InvalidValue: char has multiple scalars".into(),
+                ));
             }
             Ok(Value::Int(c as i128))
         }
@@ -1566,7 +1755,11 @@ fn decode_json(
             let value = match bits {
                 32 => Value::float(value as f32 as f64),
                 64 => Value::float(value),
-                _ => return Err(Trap::Runtime("InvalidValue: unsupported float width".into())),
+                _ => {
+                    return Err(Trap::Runtime(
+                        "InvalidValue: unsupported float width".into(),
+                    ))
+                }
             };
             Ok(value)
         }
@@ -1666,7 +1859,9 @@ fn decode_json(
                 return Err(Trap::Runtime("InvalidType: expected Result object".into()));
             };
             if entries.len() != 1 {
-                return Err(Trap::Runtime("InvalidValue: Result must have one variant".into()));
+                return Err(Trap::Runtime(
+                    "InvalidValue: Result must have one variant".into(),
+                ));
             }
             let (name, value) = &entries[0];
             match name.as_str() {
@@ -1697,13 +1892,17 @@ fn decode_json(
                 if decoded.contains_key(&index) {
                     return Err(Trap::Runtime("DuplicateField".into()));
                 }
-                decoded.insert(index, decode_json(schema, st.fields[index].ty, value, depth + 1)?);
+                decoded.insert(
+                    index,
+                    decode_json(schema, st.fields[index].ty, value, depth + 1)?,
+                );
             }
             build_struct(schema, st, &mut decoded, depth)
         }
         schema::DeriveType::Enum(en) => {
             if en.variants.len() == 1
                 && en.variants[0].flags & schema::SER_TRANSPARENT != 0
+                && en.variants[0].flags & schema::SER_SKIP == 0
             {
                 let variant = &en.variants[0];
                 if variant.fields.len() != 1 {
@@ -1722,25 +1921,39 @@ fn decode_json(
                 }
                 _ => return Err(Trap::Runtime("InvalidType: expected enum object".into())),
             };
+            // `#[ser(skip)]` removes a variant from the form, so a name (or an
+            // index, for the binary format) that was skipped is not a variant
+            // this type knows how to read: it is UnknownVariant, never a silent
+            // decode of a field the writer never emits.
             let index = en
                 .variants
                 .iter()
-                .position(|variant| variant.wire == name)
+                .position(|variant| variant.wire == name && variant.flags & schema::SER_SKIP == 0)
                 .ok_or_else(|| Trap::Runtime("UnknownVariant".into()))?;
             let variant = &en.variants[index];
+            if variant.flags & schema::SER_TRANSPARENT != 0 {
+                return Err(Trap::Runtime(
+                    "InvalidValue: a transparent variant carries no tag to name it in a JSON enum"
+                        .into(),
+                ));
+            }
             if variant.named {
                 let Json::Object(entries) = payload else {
                     return Err(Trap::Runtime("InvalidType: expected variant fields".into()));
                 };
                 let mut decoded = BTreeMap::new();
                 for (name, value) in entries {
-                    let Some(index) = variant.fields.iter().position(|field| field.wire == *name) else {
+                    let Some(index) = variant.fields.iter().position(|field| field.wire == *name)
+                    else {
                         continue;
                     };
                     if decoded.contains_key(&index) {
                         return Err(Trap::Runtime("DuplicateField".into()));
                     }
-                    decoded.insert(index, decode_json(schema, variant.fields[index].ty, value, depth + 1)?);
+                    decoded.insert(
+                        index,
+                        decode_json(schema, variant.fields[index].ty, value, depth + 1)?,
+                    );
                 }
                 let values = build_fields(schema, &variant.fields, &mut decoded, depth)?;
                 let mut out = vec![Value::Sym(variant.name.clone())];
@@ -1750,7 +1963,9 @@ fn decode_json(
                 Ok(Value::Agg(vec![Value::Sym(variant.name.clone())]))
             } else {
                 let Json::Array(values) = payload else {
-                    return Err(Trap::Runtime("InvalidType: expected variant sequence".into()));
+                    return Err(Trap::Runtime(
+                        "InvalidType: expected variant sequence".into(),
+                    ));
                 };
                 let present = variant
                     .fields
@@ -1769,9 +1984,9 @@ fn decode_json(
                                 .ok_or_else(|| Trap::Runtime("MissingField".into()))?,
                         );
                     } else {
-                        let value = values
-                            .next()
-                            .ok_or_else(|| Trap::Runtime("InvalidValue: variant arity mismatch".into()))?;
+                        let value = values.next().ok_or_else(|| {
+                            Trap::Runtime("InvalidValue: variant arity mismatch".into())
+                        })?;
                         out.push(decode_json(schema, field.ty, value, depth + 1)?);
                     }
                 }
@@ -1836,9 +2051,15 @@ fn default_placeholder(id: u32) -> Value {
 /// Named defaults are resolved by the host after decoding.  Keeping a typed
 /// placeholder here lets the recursive decoders remain independent of the LIR
 /// call machinery; no placeholder is exposed to a successful public result.
-fn default_value(schema: &schema::DeriveSchema, id: u32, depth: usize) -> Result<Option<Value>, Trap> {
+fn default_value(
+    schema: &schema::DeriveSchema,
+    id: u32,
+    depth: usize,
+) -> Result<Option<Value>, Trap> {
     if depth > 128 {
-        return Err(Trap::Runtime("default decoding depth limit exceeded".into()));
+        return Err(Trap::Runtime(
+            "default decoding depth limit exceeded".into(),
+        ));
     }
     if matches!(
         ty(schema, id)?,
@@ -1855,7 +2076,9 @@ fn default_value_structural(
     depth: usize,
 ) -> Result<Option<Value>, Trap> {
     if depth > 128 {
-        return Err(Trap::Runtime("default decoding depth limit exceeded".into()));
+        return Err(Trap::Runtime(
+            "default decoding depth limit exceeded".into(),
+        ));
     }
     Ok(Some(match ty(schema, id)? {
         schema::DeriveType::Ref(inner) => return default_value(schema, *inner, depth + 1),
@@ -1906,10 +2129,14 @@ fn default_value_structural(
         }
         schema::DeriveType::Result(_, _) | schema::DeriveType::Secret(_) => return Ok(None),
         schema::DeriveType::Generic(name) => {
-            return Err(Trap::Runtime(format!("cannot default unclosed generic `{name}`")))
+            return Err(Trap::Runtime(format!(
+                "cannot default unclosed generic `{name}`"
+            )))
         }
         schema::DeriveType::Opaque(name) => {
-            return Err(Trap::Runtime(format!("cannot default opaque type `{name}`")))
+            return Err(Trap::Runtime(format!(
+                "cannot default opaque type `{name}`"
+            )))
         }
     }))
 }
@@ -1921,7 +2148,9 @@ fn resolve_defaults(
     depth: usize,
 ) -> Result<Value, Trap> {
     if depth > 128 {
-        return Err(Trap::Runtime("default resolution depth limit exceeded".into()));
+        return Err(Trap::Runtime(
+            "default resolution depth limit exceeded".into(),
+        ));
     }
     let Value::Agg(items) = value else {
         return Ok(value.clone());
@@ -1940,9 +2169,7 @@ fn resolve_defaults(
         };
         return match host.call_default(name) {
             Ok(default) => resolve_defaults(schema, &default, host, depth + 1),
-            Err(Trap::NoSuchFunction(_))
-                if matches!(name, "Duration" | "SockAddr" | "PathBuf") =>
-            {
+            Err(Trap::NoSuchFunction(_)) if matches!(name, "Duration" | "SockAddr" | "PathBuf") => {
                 // These standard named types have structural defaults in the
                 // reference library.  User types must have a real Default impl.
                 let fallback = default_value_structural(schema, id, depth + 1)?
@@ -1970,7 +2197,9 @@ fn serialize_binary(
     depth: usize,
 ) -> Result<Vec<u8>, Trap> {
     if depth > 128 {
-        return Err(Trap::Runtime("binary serialization depth limit exceeded".into()));
+        return Err(Trap::Runtime(
+            "binary serialization depth limit exceeded".into(),
+        ));
     }
     let mut out = Vec::new();
     encode_binary(schema, id, value, &mut out, depth)?;
@@ -1985,7 +2214,9 @@ fn encode_binary(
     depth: usize,
 ) -> Result<(), Trap> {
     if depth > 128 {
-        return Err(Trap::Runtime("binary serialization depth limit exceeded".into()));
+        return Err(Trap::Runtime(
+            "binary serialization depth limit exceeded".into(),
+        ));
     }
     match ty(schema, id)? {
         schema::DeriveType::Ref(inner) => encode_binary(schema, *inner, value, out, depth + 1)?,
@@ -1993,7 +2224,11 @@ fn encode_binary(
         schema::DeriveType::Bool => out.push(match value {
             Value::Bool(value) => u8::from(*value),
             Value::Int(value) if *value == 0 || *value == 1 => *value as u8,
-            _ => return Err(Trap::Runtime("boolean binary value has the wrong representation".into())),
+            _ => {
+                return Err(Trap::Runtime(
+                    "boolean binary value has the wrong representation".into(),
+                ))
+            }
         }),
         schema::DeriveType::Char | schema::DeriveType::Int { signed: false, .. } => {
             let value = value
@@ -2023,7 +2258,9 @@ fn encode_binary(
             out.extend_from_slice(&(value as f32).to_bits().to_le_bytes());
         }
         schema::DeriveType::Float { .. } => {
-            return Err(Trap::Runtime("unsupported float width in binary format".into()))
+            return Err(Trap::Runtime(
+                "unsupported float width in binary format".into(),
+            ))
         }
         schema::DeriveType::Str | schema::DeriveType::String => {
             let text = string_value(value, "binary string")?;
@@ -2036,7 +2273,9 @@ fn encode_binary(
             out.extend_from_slice(bytes);
         }
         schema::DeriveType::Secret(_) => {
-            return Err(Trap::Runtime("Secret has no Serialize implementation".into()))
+            return Err(Trap::Runtime(
+                "Secret has no Serialize implementation".into(),
+            ))
         }
         schema::DeriveType::Vec(element) => {
             let values = sequence_values(value)?;
@@ -2048,7 +2287,9 @@ fn encode_binary(
         schema::DeriveType::Array { elem, len } => {
             let values = sequence_values(value)?;
             if values.len() as u64 != *len {
-                return Err(Trap::Runtime("array binary length does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "array binary length does not match its schema".into(),
+                ));
             }
             for value in values {
                 encode_binary(schema, *elem, &value, out, depth + 1)?;
@@ -2057,10 +2298,12 @@ fn encode_binary(
         schema::DeriveType::Tuple(elements) => {
             let values = fields(value)?;
             if values.len() != elements.len() {
-                return Err(Trap::Runtime("tuple binary arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "tuple binary arity does not match its schema".into(),
+                ));
             }
             for (value, element) in values.iter().zip(elements) {
-                encode_binary(schema, *element, &value, out, depth + 1)?;
+                encode_binary(schema, *element, value, out, depth + 1)?;
             }
         }
         schema::DeriveType::Option(inner) => {
@@ -2071,7 +2314,11 @@ fn encode_binary(
                     out.push(1);
                     encode_binary(schema, *inner, value, out, depth + 1)?;
                 }
-                _ => return Err(Trap::Runtime("Option binary value has an invalid variant".into())),
+                _ => {
+                    return Err(Trap::Runtime(
+                        "Option binary value has an invalid variant".into(),
+                    ))
+                }
             }
         }
         schema::DeriveType::Result(ok_ty, err_ty) => {
@@ -2085,7 +2332,11 @@ fn encode_binary(
                     out.push(1);
                     encode_binary(schema, *err_ty, value, out, depth + 1)?;
                 }
-                _ => return Err(Trap::Runtime("Result binary value has an invalid variant".into())),
+                _ => {
+                    return Err(Trap::Runtime(
+                        "Result binary value has an invalid variant".into(),
+                    ))
+                }
             }
         }
         schema::DeriveType::Struct(st) => {
@@ -2094,7 +2345,9 @@ fn encode_binary(
             }
             let values = fields(value)?;
             if values.len() != st.fields.len() {
-                return Err(Trap::Runtime("struct binary arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "struct binary arity does not match its schema".into(),
+                ));
             }
             for (field, value) in st.fields.iter().zip(values) {
                 if field.flags & schema::SER_SKIP == 0 {
@@ -2111,15 +2364,21 @@ fn encode_binary(
                 .ok_or_else(|| Trap::Runtime("enum binary value has an unknown variant".into()))?;
             let variant = &en.variants[index];
             if variant.flags & schema::SER_SKIP != 0 {
-                return Err(Trap::Runtime("cannot serialize a skipped enum variant".into()));
+                return Err(Trap::Runtime(
+                    "cannot serialize a skipped enum variant".into(),
+                ));
             }
             if variant.fields.len() != payload.len() {
-                return Err(Trap::Runtime("enum binary payload arity does not match its schema".into()));
+                return Err(Trap::Runtime(
+                    "enum binary payload arity does not match its schema".into(),
+                ));
             }
             put_uleb(out, index as u64);
             if variant.flags & schema::SER_TRANSPARENT != 0 {
                 if payload.len() != 1 {
-                    return Err(Trap::Runtime("transparent variant must have one field".into()));
+                    return Err(Trap::Runtime(
+                        "transparent variant must have one field".into(),
+                    ));
                 }
                 encode_binary(schema, variant.fields[0].ty, &payload[0], out, depth + 1)?;
             } else {
@@ -2131,10 +2390,14 @@ fn encode_binary(
             }
         }
         schema::DeriveType::Generic(name) => {
-            return Err(Trap::Runtime(format!("derived Serialize cannot execute generic `{name}`")))
+            return Err(Trap::Runtime(format!(
+                "derived Serialize cannot execute generic `{name}`"
+            )))
         }
         schema::DeriveType::Opaque(name) => {
-            return Err(Trap::Runtime(format!("derived Serialize has no representation for `{name}`")))
+            return Err(Trap::Runtime(format!(
+                "derived Serialize has no representation for `{name}`"
+            )))
         }
     }
     Ok(())
@@ -2336,10 +2599,16 @@ fn decode_binary(
                 raw as i128
             };
             if *bits < 128 {
-                let max = if *signed { (1i128 << (*bits - 1)) - 1 } else { (1i128 << *bits) - 1 };
+                let max = if *signed {
+                    (1i128 << (*bits - 1)) - 1
+                } else {
+                    (1i128 << *bits) - 1
+                };
                 let min = if *signed { -(1i128 << (*bits - 1)) } else { 0 };
                 if value < min || value > max {
-                    return Err(Trap::Runtime("InvalidValue: binary integer overflow".into()));
+                    return Err(Trap::Runtime(
+                        "InvalidValue: binary integer overflow".into(),
+                    ));
                 }
             }
             Ok(Value::Int(value))
@@ -2350,9 +2619,13 @@ fn decode_binary(
         }
         schema::DeriveType::Float { bits: 32 } => {
             let bytes: [u8; 4] = decoder.take(4)?.try_into().unwrap();
-            Ok(Value::float(f32::from_bits(u32::from_le_bytes(bytes)) as f64))
+            Ok(Value::float(
+                f32::from_bits(u32::from_le_bytes(bytes)) as f64
+            ))
         }
-        schema::DeriveType::Float { .. } => Err(Trap::Runtime("unsupported binary float width".into())),
+        schema::DeriveType::Float { .. } => {
+            Err(Trap::Runtime("unsupported binary float width".into()))
+        }
         schema::DeriveType::Str | schema::DeriveType::String => {
             let raw_len = decoder.uleb()?;
             let len = checked_collection_len(
@@ -2374,7 +2647,9 @@ fn decode_binary(
             )?;
             Ok(Value::Bytes(decoder.take(len)?.to_vec()))
         }
-        schema::DeriveType::Secret(_) => Err(Trap::Runtime("Secret has no Deserialize implementation".into())),
+        schema::DeriveType::Secret(_) => Err(Trap::Runtime(
+            "Secret has no Deserialize implementation".into(),
+        )),
         schema::DeriveType::Vec(element) => {
             let raw_len = decoder.uleb()?;
             let minimum = binary_min_size(schema, *element, &mut BTreeSet::new());
@@ -2388,7 +2663,12 @@ fn decode_binary(
                 values.push(decode_binary(schema, *element, decoder, depth + 1)?);
             }
             if is_u8(schema, *element) {
-                Ok(Value::Bytes(values.into_iter().map(|v| v.as_int().unwrap_or(0) as u8).collect()))
+                Ok(Value::Bytes(
+                    values
+                        .into_iter()
+                        .map(|v| v.as_int().unwrap_or(0) as u8)
+                        .collect(),
+                ))
             } else {
                 Ok(Value::Agg(values))
             }
@@ -2405,7 +2685,12 @@ fn decode_binary(
                 values.push(decode_binary(schema, *elem, decoder, depth + 1)?);
             }
             if is_u8(schema, *elem) {
-                Ok(Value::Bytes(values.into_iter().map(|v| v.as_int().unwrap_or(0) as u8).collect()))
+                Ok(Value::Bytes(
+                    values
+                        .into_iter()
+                        .map(|v| v.as_int().unwrap_or(0) as u8)
+                        .collect(),
+                ))
             } else {
                 Ok(Value::Agg(values))
             }
@@ -2460,9 +2745,16 @@ fn decode_binary(
                 .variants
                 .get(index)
                 .ok_or_else(|| Trap::Runtime("UnknownVariant".into()))?;
+            // A skipped variant is not part of the form; its index is as
+            // unknown as an index past the end of the table.
+            if variant.flags & schema::SER_SKIP != 0 {
+                return Err(Trap::Runtime("UnknownVariant".into()));
+            }
             if variant.flags & schema::SER_TRANSPARENT != 0 {
                 if variant.fields.len() != 1 {
-                    return Err(Trap::Runtime("transparent variant must have one field".into()));
+                    return Err(Trap::Runtime(
+                        "transparent variant must have one field".into(),
+                    ));
                 }
                 let value = decode_binary(schema, variant.fields[0].ty, decoder, depth + 1)?;
                 return Ok(Value::Agg(vec![Value::Sym(variant.name.clone()), value]));

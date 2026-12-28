@@ -40,14 +40,11 @@ impl Ctx {
     }
 
     fn mirror_path(&self, url: &str) -> PathBuf {
-        self.cache
-            .join("git")
-            .join(format!("{}.git", hex(&lattice_ast::sha256(url.as_bytes()))))
+        self.cache.join("git").join(format!(
+            "{}.git",
+            lattice_ast::hex::encode(&lattice_ast::sha256(url.as_bytes()))
+        ))
     }
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// Where a module lives in its repository.

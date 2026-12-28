@@ -17,7 +17,6 @@
 //! certificate that `lattice-core` re-checks, or it emits a diagnostic.
 
 use crate::bind::{self, BindTable, Preflight};
-use crate::capture;
 use crate::cfg::{self, TargetFacts};
 use crate::derive;
 use crate::effects;
@@ -27,9 +26,7 @@ use crate::macros::MacroTable;
 use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::manifest::PackageKind;
-use lattice_ast::surface::{FnDecl, Item, ItemKind, Pattern};
-use lattice_ast::Span;
+use lattice_ast::surface::{FnDecl, Item, ItemKind};
 use lattice_core::{EffectCert, FfiBoundaryCert};
 use std::collections::BTreeMap;
 
@@ -86,10 +83,6 @@ pub struct Expansion {
 }
 
 impl Expansion {
-    pub fn has_errors(&self) -> bool {
-        !self.diagnostics.is_empty()
-    }
-
     /// All diagnostics, soundness errors first (§15.1.1 precedence).
     pub fn all_diagnostics(&mut self) -> Vec<Diagnostic> {
         let mut all = self.diagnostics.clone();
@@ -128,6 +121,71 @@ impl Expansion {
 }
 
 /// Expand and lower one module.
+/// The owned containers' `Free` impls, as source (§12.2; DEVIATIONS D-01.2).
+///
+/// A `Vec[T]` of elements the runtime cannot drop (`String`, `Vec` and `Copy`
+/// have runtime kinds; a nominal type does not) is released by draining it and
+/// freeing each element with `T::free`. That is a program, not a runtime entry
+/// point, so it is written here in the language it belongs to and lowers like
+/// any other item. `Copy` and `String`/`Vec` elements keep the runtime fast
+/// path; only a nominal element reaches these helpers.
+///
+/// The drain uses `take_last` rather than `pop` on purpose: `pop` builds an
+/// `Option[T]`, and an *uninstantiated* generic template that constructs an enum
+/// is refused by the layout check (`E5006`) — which would make every program
+/// that never needs drop glue fail.
+fn drop_glue_items() -> Vec<Item> {
+    // The parameter is on the *function*, not on an impl: a monomorphised
+    // `impl[T: Free] Free for Vec[T]` keeps `T` in its body (the erasure stage
+    // then has no layout for `Option[T]`), while a generic function is
+    // substituted correctly — measured, and the reason this is a free function.
+    // `#[allow_dead]`: the call sites are emitted by the lowering, not written
+    // in the program, so reachability cannot see the edge. `take_last` keeps the
+    // vector drain free of an `Option` (see the note below); the deque drains
+    // through `pop_front`, whose `Option` is fine because an unused helper is
+    // pruned before the layout check ever sees it.
+    const SOURCE: &str = r#"
+#[allow_dead]
+pub fn __lat_drop_vec[T: Free](v: &mut Vec[T]) {
+  while !v.is_empty() {
+    let last = v.take_last();
+    last.free();
+  }
+}
+
+#[allow_dead]
+pub fn __lat_drop_deque[T: Free](q: &mut VecDeque[T]) {
+  while !q.is_empty() {
+    match q.pop_front() {
+      Some(x) => x.free(),
+      None => {}
+    }
+  }
+}
+"#;
+    lattice_parser::parse_program(0, SOURCE).program.items
+}
+
+/// Drop the injected container helpers that no function calls (D-01.2).
+fn prune_unused_drop_helpers(funcs: &mut Vec<lattice_ast::core::CoreFn>) {
+    use lattice_ast::core::{CallTarget, Op};
+    let called: std::collections::BTreeSet<String> = funcs
+        .iter()
+        .flat_map(|function| function.regions.iter())
+        .flat_map(|region| region.instrs.iter())
+        .filter_map(|ins| match &ins.op {
+            Op::Call {
+                target: CallTarget::Builtin(name),
+                ..
+            } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    funcs.retain(|function| {
+        !function.name.starts_with("__lat_drop_") || called.contains(&function.name)
+    });
+}
+
 pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     let mut ex = Expansion::default();
 
@@ -171,27 +229,89 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     name::check_glob_imports(&tree, &mut name_diags);
     ex.diagnostics.append(&mut name_diags);
 
+    // 3b. Element drop glue (§12.2, DEVIATIONS D-01.2). A container's element is
+    // released by the element type's own `Free` impl, which lives in the
+    // program — the runtime cannot call back into it — so the walk is a program
+    // too: `__lat_drop_vec` is written here, in the language, and monomorphised
+    // per element type. It joins the item list *after* the name tree is built:
+    // it is support code, not an item the program declares, so module rules
+    // about public items and anchors do not apply to it, and an unused helper is
+    // pruned below rather than reported as dead code.
+    expanded.extend(drop_glue_items());
+
     // 4. Types, predicates and layout.
     let types = TypeTable::build(&expanded);
     derive::validate_derived_items(&user_items, &types, &mut ex.diagnostics);
     copy_clone_overlap(&user_items, &types, &mut ex.diagnostics);
 
-    // 5. Binds.
-    let mut bind_diags = Vec::new();
-    let blocks = bind::collect_blocks(&expanded, &types, &mut bind_diags);
-    let header_hash = None;
-    for block in &blocks {
-        let certs = block.certificates(
-            &types,
-            config.preflight,
-            header_hash.clone(),
-            &mut bind_diags,
-        );
-        ex.bind_certs.extend(certs);
-        if config.preflight {
-            ex.preflight
-                .push(bind::preflight(block, &types, &config.include_dirs));
+    // 5. Binds. Binds live inside modules as often as at the top of a file
+    // (`§14.10`'s `mod sql { extern "C" … }` is the canonical FFI program), so
+    // the block list is built from the flattened items — otherwise a bind inside
+    // a module is never certified and the preflight never sees it (D-08).
+    let mut flat: Vec<(Vec<String>, Item)> = Vec::new();
+    flatten_items(&expanded, &mut Vec::new(), &mut flat);
+    let flat_items: Vec<Item> = flat.iter().map(|(_, item)| item.clone()).collect();
+
+    // §7.1: `unsafe` on a function. The parser accepts the keyword and the
+    // checker used to ignore it, so the function was checked exactly like a
+    // safe one while claiming the oracle's trust. Refuse until §7.1 has
+    // semantics (D-87, DIRECTION §10.5). `is_unsafe` was previously unread.
+    for item in &flat_items {
+        if let ItemKind::Fn(f) = &item.kind {
+            let is_unsafe = f.is_unsafe;
+            if is_unsafe {
+                ex.diagnostics.push(
+                    Diagnostic::new(
+                        ErrorCode::RawEscape,
+                        f.span,
+                        "`unsafe` on a function is §7.1 surface and this build has no \
+                         semantics for it (D-87): the body would be checked as ordinary safe \
+                         code, so the guarantee the keyword names would be claimed and not \
+                         proved. Remove the keyword; safe code needs no oracle",
+                    )
+                    .with_subcode("RAW_ESCAPE"),
+                );
+            }
         }
+    }
+
+    // §7.2 makes the C header the ground truth, so the preflight runs *before*
+    // the certificates are built and the certificate is marked from its answer,
+    // not from the request to run it (D-08). A header that disagrees
+    // with the declared prototypes is `E5003/HEADER_MISMATCH` carrying clang's
+    // own words; "no clang" and "no such header here" are not rejections — they
+    // reach the caller as `Unavailable`/`NoHeader`, which `lat check|build|run|
+    // test` answer with exit 3 (unchecked), the same way `conformance` answers
+    // for a missing native side.
+    let mut bind_diags = Vec::new();
+    let blocks = bind::collect_blocks(&flat_items, &types, &mut bind_diags);
+    for block in &blocks {
+        let answer = if config.preflight && block.header.as_deref() != Some("none") {
+            let result = bind::preflight(block, &types, &config.include_dirs);
+            if let bind::Preflight::Failed { output } = &result {
+                bind_diags.push(
+                    Diagnostic::new(
+                        ErrorCode::HeaderMismatch,
+                        block.span,
+                        format!(
+                            "`clang -fsyntax-only` rejected the prototypes declared for bind block `{}`: {}",
+                            block.lib,
+                            bind::first_error_line(output)
+                        ),
+                    )
+                    .with_subcode("HEADER_MISMATCH"),
+                );
+            }
+            let status = bind::HeaderCheck::of(&result);
+            ex.preflight.push(result);
+            status
+        } else {
+            // `header = "none"` declares no ground truth to compare against, so
+            // the certificate keeps the TCB's "never validated" refusal.
+            bind::HeaderCheck::NotRequested
+        };
+        let certs = block.certificates(&types, &answer, &mut bind_diags);
+        ex.bind_certs.extend(certs);
     }
     ex.diagnostics.append(&mut bind_diags);
     ex.binds = BindTable::collect(&expanded, &types, &mut Vec::new());
@@ -200,8 +320,6 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     let callees = effects::callee_effects(&expanded);
     let bind_effs = effects::bind_effects(&expanded);
     let mut lowered = Lowered::default();
-    let mut flat: Vec<(Vec<String>, Item)> = Vec::new();
-    flatten_items(&expanded, &mut Vec::new(), &mut flat);
     for (module, item) in &flat {
         let ItemKind::Fn(decl) = &item.kind else {
             continue;
@@ -311,6 +429,11 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
                 .then(a.message.cmp(&b.message))
         });
     }
+    // A drop helper nothing calls is not part of this program: `lat view` shows
+    // the program and not its support code, and an uninstantiated template that
+    // constructs an enum is refused by the layout check — an unused helper must
+    // not be able to fail a program it never touches (D-01.2).
+    prune_unused_drop_helpers(&mut lowered.funcs);
     ex.lowered = lowered;
     ex.items = expanded;
     ex.tree = tree;
@@ -413,56 +536,6 @@ fn lower_one(
     out.captures.extend(lowerer.take_captures());
     out.contract_skips.extend(lowerer.take_contract_skips());
     out.par_discards.extend(lowerer.take_par_discards());
-}
-
-/// Capture analysis entry point used by the tests and by `lat check`'s
-/// `--show-captures` mode: analyse one closure body.
-pub fn captures_of(patterns: &[Pattern], body: &lattice_ast::surface::Block) -> Vec<String> {
-    let outer: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let body_expr = lattice_ast::surface::Expr::new(
-        lattice_ast::surface::ExprKind::Block(body.clone()),
-        body.span,
-    );
-    capture::analyse(patterns, &body_expr, &outer, false).free
-}
-
-/// Friendly accessor used by the CLI to report a `Span` in context.
-pub fn explain(d: &Diagnostic) -> String {
-    let mut s = format!("[{}]: {}", d.label(), d.message);
-    if let Some(g) = &d.goal {
-        s.push_str(&format!("\n  goal: {g}"));
-    }
-    if let Some(ce) = &d.counterexample {
-        s.push_str(&format!("\n  CE: {ce}"));
-    }
-    s
-}
-
-/// Crate shape from a manifest, with `core`/`std` layering flags derived from
-/// the package name (`§1.2`, `§8`).
-pub fn shape_for(manifest: &lattice_ast::manifest::Manifest) -> CrateShape {
-    let core_like = matches!(
-        manifest.name.as_str(),
-        "lattice-core" | "lattice-ast" | "lattice-hash"
-    );
-    let std_facade = manifest.name == "lattice-std";
-    CrateShape {
-        kind: manifest.kind,
-        role: manifest.role,
-        profile: manifest.profile,
-        layer_is_core: core_like,
-        layer_is_std_facade: std_facade,
-    }
-}
-
-/// True when the crate is a binary (whose `main` is a policy root).
-pub fn is_bin(shape: &CrateShape) -> bool {
-    shape.kind == PackageKind::Bin
-}
-
-/// Span of the first error, if any (the CLI reports one CEGSS line per error).
-pub fn first_error_span(diags: &[Diagnostic]) -> Option<Span> {
-    diags.first().map(|d| d.span)
 }
 
 #[cfg(test)]

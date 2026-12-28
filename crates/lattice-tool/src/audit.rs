@@ -39,7 +39,6 @@ pub const NAMES_ONLY: &[&str] = &[
     "E2004", // EXHAUSTIVE — no exhaustiveness rule in `match` checking yet
     "E3004", // SECRET_LEAK — labels exist, the flow check does not
     "E3009", // CLEANUP — abortable futures do not exist yet
-    "E4001", // CONTRACT — trait LSP checking not implemented
     "E4006", // SEPARATION — region split/merge not implemented
     "E4007", // COST — cost model checks are partial
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
@@ -104,8 +103,11 @@ pub struct AuditReport {
     pub checks: Vec<Check>,
     /// LoC per crate, under the §12.6 metric.
     pub loc: BTreeMap<String, usize>,
-    /// Every `unsafe` site found, as `file:line`.
+    /// Every `unsafe` site found outside a declared exception, as `file:line`.
     pub unsafe_sites: Vec<String>,
+    /// `unsafe` sites inside a crate that is allowed to have them
+    /// (`UNSAFE_BY_DESIGN`); counted, never silently dropped.
+    pub unsafe_by_design_sites: usize,
     /// Crates that do not `#![forbid(unsafe_code)]`.
     pub crates_without_forbid: Vec<String>,
     /// Dependencies that are not workspace crates.
@@ -327,9 +329,61 @@ fn code_lines(text: &str) -> Vec<(usize, &str)> {
 /// The auditor necessarily contains the patterns it searches for, so its own
 /// pattern tables are exempt. The exemption is named in the check detail rather
 /// than hidden, and it covers exactly one file.
+/// Does `code` contain `needle` where it starts a word rather than the tail of
+/// an identifier (`is_unsafe {` is not an `unsafe` block)?
+fn mentions_keyword(code: &str, needle: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = code[from..].find(needle) {
+        let start = from + at;
+        let preceded_by_ident = code[..start]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        if !preceded_by_ident {
+            return true;
+        }
+        from = start + needle.len();
+    }
+    false
+}
+
+/// Crates allowed to contain `unsafe` code, with the reason they are allowed to.
+///
+/// The rest of the workspace root-forbids it: the interpreter, the verifier, the
+/// LIR and the two back ends are safe Rust on purpose, and the auditor's job is
+/// to keep that true. The second executor cannot be: it maps executable memory
+/// (`mmap`/`mprotect`), fills it with bytes it encoded itself, and casts the
+/// page to a function pointer. Safe Rust has no way to do that without a
+/// foreign crate, and `no-external-deps` forbids those — so the exception is
+/// declared here, printed in the audit's output, and bounded to one crate
+/// (`docs/DEVIATIONS.md` D-97). A crate is not trusted because it is listed:
+/// it also has to deny `unsafe_op_in_unsafe_fn`, so every one of its `unsafe`
+/// blocks carries the operation it is allowed to perform unchecked.
+const UNSAFE_BY_DESIGN: [(&str, &str); 1] = [(
+    "lattice-jit",
+    "D-97: it maps and calls generated machine code",
+)];
+
+/// Whether `krate` is allowed to contain `unsafe`, and why.
+fn unsafe_by_design(krate: &str) -> Option<&'static str> {
+    UNSAFE_BY_DESIGN
+        .iter()
+        .find(|(name, _)| *name == krate)
+        .map(|(_, why)| *why)
+}
+
 fn is_auditor(path: &Path) -> bool {
     let text = path.to_string_lossy().replace('\\', "/");
     text.ends_with("lattice-tool/src/audit.rs")
+}
+
+/// Files that *name* codes without raising them: the auditor's own tables and
+/// the published catalog (`lattice-tool/src/explain.rs`, which has one row per
+/// code by construction). Counting them as raise sites would make the
+/// reachability check trivially green, which is the same as deleting it.
+fn names_codes_only(path: &Path) -> bool {
+    let text = path.to_string_lossy().replace('\\', "/");
+    is_auditor(path) || text.ends_with("lattice-tool/src/explain.rs")
 }
 
 /// The §15 taxonomy as `(variant, code)` pairs, parsed from the taxonomy itself
@@ -372,7 +426,7 @@ fn raised_codes(root: &Path, crates: &[String], names: &[(String, String)]) -> V
         rs_files(&root.join("crates").join(krate).join("src"), &mut files);
         for f in files {
             // The taxonomy and the auditor's own declared list are not raise sites.
-            if f.ends_with("lattice-ast/src/diag.rs") || is_auditor(&f) {
+            if f.ends_with("lattice-ast/src/diag.rs") || names_codes_only(&f) {
                 continue;
             }
             let Ok(text) = std::fs::read_to_string(&f) else {
@@ -413,7 +467,10 @@ pub fn audit_repo(root: &Path) -> AuditReport {
         });
     }
 
-    // 2. `#![forbid(unsafe_code)]` in every crate root.
+    // 2. `#![forbid(unsafe_code)]` in every crate root, or a declared exception
+    // that has to deny `unsafe_op_in_unsafe_fn` instead. A mention in a doc
+    // comment does not count: the attribute has to be the line.
+    let mut declared = Vec::new();
     for krate in &crates {
         // A crate root is `lib.rs`, or `main.rs` for a binary-only crate.
         let src = root.join("crates").join(krate).join("src");
@@ -421,16 +478,31 @@ pub fn audit_repo(root: &Path) -> AuditReport {
         for entry in ["lib.rs", "main.rs"] {
             text.push_str(&std::fs::read_to_string(src.join(entry)).unwrap_or_default());
         }
-        if !text.contains("forbid(unsafe_code)") {
-            report.crates_without_forbid.push(krate.clone());
+        let attribute = |wanted: &str| text.lines().any(|l| l.trim() == wanted);
+        match unsafe_by_design(krate) {
+            Some(why) => {
+                declared.push(format!("{krate} ({why})"));
+                if !attribute("#![deny(unsafe_op_in_unsafe_fn)]") {
+                    report.crates_without_forbid.push(krate.clone());
+                }
+            }
+            None => {
+                if !attribute("#![forbid(unsafe_code)]") {
+                    report.crates_without_forbid.push(krate.clone());
+                }
+            }
         }
     }
     report.checks.push(Check {
         id: "unsafe-forbidden",
-        claim: "every crate forbids `unsafe` at its root".into(),
+        claim: "every crate forbids `unsafe` at its root, or is a declared exception".into(),
         ok: report.crates_without_forbid.is_empty(),
         detail: if report.crates_without_forbid.is_empty() {
-            format!("{} crates", crates.len())
+            let mut detail = format!("{} crates", crates.len());
+            if !declared.is_empty() {
+                detail.push_str(&format!(", declared: {}", declared.join(", ")));
+            }
+            detail
         } else {
             format!("missing in: {}", report.crates_without_forbid.join(", "))
         },
@@ -449,6 +521,7 @@ pub fn audit_repo(root: &Path) -> AuditReport {
     for krate in &crates {
         let mut files = Vec::new();
         rs_files(&root.join("crates").join(krate).join("src"), &mut files);
+        let allowed = unsafe_by_design(krate).is_some();
         for f in files {
             let Ok(text) = std::fs::read_to_string(&f) else {
                 continue;
@@ -458,10 +531,16 @@ pub fn audit_repo(root: &Path) -> AuditReport {
             }
             for (line_no, line) in code_lines(&text) {
                 let code = line.trim_start();
-                if needles.iter().any(|n| code.contains(n)) {
-                    report
-                        .unsafe_sites
-                        .push(format!("{}:{line_no}", f.display()));
+                // The needle has to be the *keyword*: `is_unsafe {` and
+                // `NotUnsafe{}` contain the text without containing the item.
+                if needles.iter().any(|n| mentions_keyword(code, n)) {
+                    if allowed {
+                        report.unsafe_by_design_sites += 1;
+                    } else {
+                        report
+                            .unsafe_sites
+                            .push(format!("{}:{line_no}", f.display()));
+                    }
                 }
             }
         }
@@ -471,8 +550,21 @@ pub fn audit_repo(root: &Path) -> AuditReport {
         claim: "no safe code contains an `unsafe` block or item".into(),
         ok: report.unsafe_sites.is_empty(),
         detail: format!(
-            "{} sites (the auditor's own pattern tables are exempt)",
-            report.unsafe_sites.len()
+            "{} sites outside the declared exception, {} inside it{}",
+            report.unsafe_sites.len(),
+            report.unsafe_by_design_sites,
+            if UNSAFE_BY_DESIGN.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " ({})",
+                    UNSAFE_BY_DESIGN
+                        .iter()
+                        .map(|(name, _)| *name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
         ),
     });
 

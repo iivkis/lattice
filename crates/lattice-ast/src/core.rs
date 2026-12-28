@@ -379,6 +379,16 @@ pub enum Op {
     Write {
         ty: String,
     },
+    /// Value copy: the result is the operand's value under a fresh SSA name.
+    ///
+    /// Semantically a no-op, but a *typed* one: a derived `Clone` for a generic
+    /// field instantiated at a scalar has no `T::clone` runtime symbol (the
+    /// scalar impls are intrinsics), so the closed body needs a real operation
+    /// that both backends can execute. `Ghost` is not it — erasure drops its
+    /// result.
+    Copy {
+        ty: String,
+    },
     SliceView,
     CopySlice,
     ArrLenSet,
@@ -452,6 +462,36 @@ pub enum Op {
         arity: u32,
     },
     Field {
+        index: u32,
+        ty: String,
+    },
+    /// Address of element `index` of `base`, scaled by the stride of `ty`:
+    /// `base + index * size_of(ty)`. The address *is* the value, so a view of
+    /// inline bytes is a pointer to those bytes and not an index bias carried
+    /// beside the value (DEVIATIONS D-01.4).
+    Offset {
+        ty: String,
+    },
+    /// A slice over `[begin, end)` of operand 0: `base + begin * size_of(ty)`
+    /// and `end - begin` live elements, as one value. The length travels in the
+    /// value, so `.len()` on a view needs neither a side table nor the viewed
+    /// allocation (DEVIATIONS D-01.4).
+    Slice {
+        ty: String,
+    },
+    /// A slice of operands `[base, begin, length]` where the count is already a
+    /// value: `base + begin * size_of(ty)`, `length` elements. A buffer's inline
+    /// bytes and a `DynVec`'s elements are addressed this way, their length
+    /// being the stored header (DEVIATIONS D-01.4).
+    SliceAt {
+        ty: String,
+    },
+    /// Static field replacement (§3.4 `p.f = e`): operand 1 becomes field
+    /// `index` of operand 0, and the result is the updated aggregate. The
+    /// result keeps the operand's type, so the caller rebinds the place's root:
+    /// a value aggregate is rebuilt, while a borrow is written through the same
+    /// pointer and the rebinding is the identity.
+    FieldSet {
         index: u32,
         ty: String,
     },
@@ -556,7 +596,11 @@ impl Op {
             Len => "len",
             Read { .. } => "read",
             Write { .. } => "write",
+            Copy { .. } => "copy",
             SliceView => "slice_view",
+            Offset { .. } => "offset",
+            Slice { .. } => "slice",
+            SliceAt { .. } => "slice_at",
             CopySlice => "copy_slice",
             ArrLenSet => "arr_len_set",
             CrispArr => "crisp_arr",
@@ -595,6 +639,7 @@ impl Op {
             MutexUnlock => "mutex_unlock",
             Construct { .. } => "construct",
             Field { .. } => "field",
+            FieldSet { .. } => "field_set",
             Project { .. } => "project",
             Inject { .. } => "inject",
             Tuple(_) => "tuple",
@@ -619,14 +664,6 @@ impl Op {
             Ghost { .. } => "ghost",
             Unreachable => "unreachable",
         }
-    }
-
-    /// Whether this instruction is a ghost (0-byte) operation erased by LIR.
-    pub fn is_ghost(&self) -> bool {
-        matches!(
-            self,
-            Op::Ghost { .. } | Op::CapCheck { .. } | Op::Assert { .. }
-        )
     }
 }
 
@@ -669,7 +706,14 @@ pub enum Terminator {
         args: Vec<ValueId>,
     },
     /// `ret %v*`
-    Ret(Vec<ValueId>),
+    /// Return, with the final values of `&mut` parameters that the caller has
+    /// no address for: a `&mut` of an aggregate is written through on the
+    /// native side, but the VM carries the aggregate in the callee's frame, so
+    /// the update travels back through the exit (indexed by parameter slot,
+    /// empty when every `&mut` parameter is already a pointer). Making this part
+    /// of the terminator rather than a separate instruction means a return path
+    /// cannot forget it — the type is the check (DEVIATIONS D-79).
+    Ret(Vec<ValueId>, Vec<(u32, ValueId)>),
     /// `fold.brk R`
     FoldBrk(RegionId),
     /// `par.join R`
@@ -699,7 +743,7 @@ impl Terminator {
         match self {
             Terminator::Br { .. } => "br",
             Terminator::Jmp { .. } => "jmp",
-            Terminator::Ret(_) => "ret",
+            Terminator::Ret(..) => "ret",
             Terminator::FoldBrk(_) => "fold.brk",
             Terminator::ParJoin(_) => "par.join",
             Terminator::Suspend(_) => "suspend",
@@ -767,9 +811,6 @@ impl CoreFn {
     pub fn region(&self, id: RegionId) -> Option<&CoreRegion> {
         self.regions.iter().find(|r| r.id == id)
     }
-    pub fn region_mut(&mut self, id: RegionId) -> Option<&mut CoreRegion> {
-        self.regions.iter_mut().find(|r| r.id == id)
-    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -780,9 +821,6 @@ pub struct CoreProgram {
 impl CoreProgram {
     pub fn find(&self, hash: &str) -> Option<&CoreFn> {
         self.functions.iter().find(|f| f.hash.hex == hash)
-    }
-    pub fn find_hash(&self, hash: &Hash) -> Option<&CoreFn> {
-        self.functions.iter().find(|f| &f.hash == hash)
     }
 }
 
@@ -830,7 +868,7 @@ impl fmt::Display for CoreFn {
                     cond, then_region, then_args, else_region, else_args
                 )?,
                 Terminator::Jmp { target, args } => writeln!(f, "    jmp y{target}{args:?}")?,
-                Terminator::Ret(vs) => writeln!(
+                Terminator::Ret(vs, _) => writeln!(
                     f,
                     "    ret {}",
                     vs.iter()
@@ -1092,10 +1130,6 @@ pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
         llvm: "(erased)",
     },
 ];
-
-pub fn opcode_family_names() -> Vec<&'static str> {
-    OPCODE_FAMILIES.iter().map(|f| f.family).collect()
-}
 
 /// The 8-tactic closed set (§2.5).
 pub const TACTICS: &[&str] = &["auto", "lia", "bit", "set", "arr", "sep", "cong", "cost"];

@@ -25,13 +25,15 @@ use lattice_ast::core::{
 };
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    BinOp, Block, Expr, ExprKind, FieldInit, FnDecl, GenericParam, Ident, Lit, Mode, ParamKind,
-    Path, Pattern, Stmt, Type, TypeArg, TypeKind, UnOp,
+    BinOp, Block, Clauses, CostBound, Expr, ExprKind, FieldInit, FnDecl, GenericParam, Ident, Lit,
+    Mode, ParamKind, Path, Pattern, Stmt, Type, TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
-use lattice_core::cert_check::{AxiomApp, ProofCert};
-use lattice_core::{CaptureCert, Goal, Label, LinExpr, MonoidProp, ProductGoal, VarRange};
-use std::collections::{BTreeMap, BTreeSet};
+use lattice_core::cert_check::{AxiomApp, Farkas, LiaTree, ProofCert};
+use lattice_core::{
+    CaptureCert, Fraction, Goal, Label, LinExpr, MonoidProp, ProductGoal, Summary, VarRange,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObligationKind {
@@ -84,6 +86,15 @@ pub struct ObligationRequest {
     /// A proposed certificate for non-arithmetic obligations.  The pipeline
     /// re-checks it before attaching a `CertRef` to the Core instruction.
     pub proof: Option<ProofCert>,
+    /// How many facts the obligation was built over: its neighbourhood, after
+    /// attachment has already dropped everything outside the cone of influence
+    /// (D-68).  This is the number the declared locality budget is compared with
+    /// (D-72) — the cost of an obligation has to follow its own neighbourhood,
+    /// and a neighbourhood past the budget is refused, not searched.
+    pub facts: usize,
+    /// The construct the obligation sits in — `fold`, `loop`, or straight-line
+    /// code — so the "where to split" advice can name it (D-72).
+    pub scope: Option<&'static str>,
 }
 
 /// A contract leaf is either an ordinary linear constraint or the explicitly
@@ -163,23 +174,72 @@ struct Bind {
     /// moved it. This is distinct from `moved` (possible double consume).
     live: bool,
     owns: bool,
+    /// The place this binding is a *view* of, when it is one: `let text = s.as_str()`
+    /// keeps `s`'s bytes, not a copy, so `text` is only valid while `s` is alive and
+    /// unchanged (D-67).
+    borrows: Option<String>,
+    /// Set when an owner named in `borrows` was freed or reassigned: the view points
+    /// at storage that no longer exists.
+    expired: Option<String>,
     span: Span,
     /// Incremented for every declaration or assignment, including same-value
     /// assignments.  Scope exit uses this to invalidate facts even when the
     /// operand itself did not change.
     generation: u64,
     is_state: bool,
+    /// Declared `let mut`. §3.4 makes the root of an assignment place required
+    /// to be `mut`, and that is a property of the declaration, not of the type.
+    mutable: bool,
+    /// A parameter of the enclosing function (§3.1).  A parameter list has no
+    /// `mut` position, so the §3.4 root rule cannot ask a parameter for one;
+    /// rebinding it is the SSA form D-64 describes, and it is what the ghost
+    /// tests exercise (D-90).
+    param: bool,
+}
+
+/// One level of a place store, kept while the walk runs and replayed outwards
+/// (inner projection first) once the new value is known (§3.4 `p.f = e`).
+enum PlaceStore {
+    Field {
+        index: u32,
+        base: u32,
+        base_ty: Type,
+    },
+    Index {
+        base: u32,
+        index: u32,
+        elem_ty: Type,
+        base_ty: Type,
+    },
+}
+
+/// What a place walk needs from `xs[i]` (§3.1 `Place`, §3.3 index obligations).
+enum IndexPlace {
+    /// `xs[lo..hi]`: a slice view, never an assignable place.
+    Slice(Typed),
+    /// `xs[i]`: the receiver, the index operand (evaluated once) and the
+    /// element type, with the bounds/width obligations already emitted.
+    Element {
+        base: u32,
+        index: u32,
+        elem_ty: Type,
+        label: Label,
+        /// Whether the receiver is a runtime vector (`Vec`/`VecDeque`) rather
+        /// than an array. Their elements live in the vector runtime's own table,
+        /// not in the arena block behind the handle, so an element read is a
+        /// call into that runtime — a raw `Op::Read` at the handle would read
+        /// the header (DEVIATIONS D-98).
+        vec: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // `Closure` is entered once closure bodies are lowered in place
 enum Ctx {
     Fn,
     Fold,
     Loop,
     Stream,
     Chor,
-    Closure,
 }
 
 /// Whether a binding can be safely unfolded in a pure contract expression.
@@ -287,12 +347,15 @@ fn const_int(e: &Expr) -> Option<i128> {
 ///
 /// An unsuffixed integer may initialise a float, as before.
 fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
+    // A mode (`own`/`&`) is a use discipline, not part of the literal's type:
+    // `take(x: own u64)` still takes a `u64` literal.
+    let ty = ty.strip_mode();
     if is_unsigned_int(ty) && matches!(const_int(e), Some(v) if v < 0) {
         return Err(negative_unsigned(e.span, ty));
     }
     let head = head_name(ty);
     let is_int = crate::types::is_integer_name(&head);
-    let is_float = matches!(head.as_str(), "f16" | "bf16" | "f32" | "f64");
+    let is_float = lattice_ast::scalars::is_float(&head);
     let is_scalar = is_int || is_float || matches!(head.as_str(), "bool" | "char");
     if !is_scalar {
         return Ok(());
@@ -377,6 +440,275 @@ fn int_bits(ty: &Type) -> Option<u32> {
     })
 }
 
+/// The value of a primitive boundary constant: `u64::MAX`, `i8::MIN`, …
+///
+/// These spellings exist so a contract can state a bound *as* the type's bound.
+/// Before them the only way to write one was the number, which says nothing about
+/// which type it belongs to and drifts silently when the type changes; the
+/// checker rejects such a literal in a contract (`E4001/MAGIC_BOUND`), so the
+/// constant has to exist for the rejection to have a target.
+pub(crate) fn primitive_bound(path: &Path, args: &[TypeArg]) -> Option<(String, i128)> {
+    if !args.is_empty() || path.segments.len() != 2 {
+        return None;
+    }
+    let ty = path.segments[0].name.clone();
+    let (lo, hi) = fixed_integer_bounds(&path_type(&ty, path.span))?;
+    match path.segments[1].name.as_str() {
+        "MAX" => Some((ty, hi)),
+        "MIN" => Some((ty, lo)),
+        _ => None,
+    }
+}
+
+/// Replace a contract's references to integer `const` items with their values.
+///
+/// A constant must reach the solver as a number, or `requires x <= M` with
+/// `const M: u8 = 255u8` says nothing about 255. Names bound by the function
+/// itself (parameters) shadow a constant of the same name, so they are left
+/// alone. Returns `None` when nothing changed — an ordinary program pays nothing.
+fn const_substituted(
+    term: &Expr,
+    table: &crate::types::TypeTable,
+    module: &[String],
+    bound: &BTreeSet<String>,
+) -> Option<Expr> {
+    let rewrite = |e: &Expr| const_substituted(e, table, module, bound);
+    let rebuilt = |kind: ExprKind| Some(Expr::new(kind, term.span));
+    match &term.kind {
+        ExprKind::Path { path, args } => {
+            if !args.is_empty() || path.segments.len() != 1 {
+                return None;
+            }
+            let name = &path.segments[0].name;
+            if bound.contains(name) {
+                return None;
+            }
+            let value = table.const_value(module, path)?;
+            rebuilt(ExprKind::Lit(Lit::Int {
+                value,
+                suffix: None,
+            }))
+        }
+        ExprKind::Unary { op, expr } => rebuilt(ExprKind::Unary {
+            op: op.clone(),
+            expr: Box::new(rewrite(expr)?),
+        }),
+        ExprKind::Cast { expr, ty } => rebuilt(ExprKind::Cast {
+            expr: Box::new(rewrite(expr)?),
+            ty: ty.clone(),
+        }),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (a, b) = (rewrite(lhs), rewrite(rhs));
+            if a.is_none() && b.is_none() {
+                return None;
+            }
+            rebuilt(ExprKind::Binary {
+                op: op.clone(),
+                lhs: Box::new(a.unwrap_or_else(|| (**lhs).clone())),
+                rhs: Box::new(b.unwrap_or_else(|| (**rhs).clone())),
+            })
+        }
+        ExprKind::Call { callee, args } => {
+            let head = rewrite(callee);
+            let replaced: Vec<Option<Expr>> = args.iter().map(&rewrite).collect();
+            if head.is_none() && replaced.iter().all(Option::is_none) {
+                return None;
+            }
+            rebuilt(ExprKind::Call {
+                callee: Box::new(head.unwrap_or_else(|| (**callee).clone())),
+                args: args
+                    .iter()
+                    .zip(replaced)
+                    .map(|(old, new)| new.unwrap_or_else(|| old.clone()))
+                    .collect(),
+            })
+        }
+        ExprKind::Quantified {
+            forall,
+            params,
+            body,
+        } => rebuilt(ExprKind::Quantified {
+            forall: *forall,
+            params: params.clone(),
+            body: Box::new(rewrite(body)?),
+        }),
+        ExprKind::Implies { lhs, rhs, iff } => {
+            let (a, b) = (rewrite(lhs), rewrite(rhs));
+            if a.is_none() && b.is_none() {
+                return None;
+            }
+            rebuilt(ExprKind::Implies {
+                lhs: Box::new(a.unwrap_or_else(|| (**lhs).clone())),
+                rhs: Box::new(b.unwrap_or_else(|| (**rhs).clone())),
+                iff: *iff,
+            })
+        }
+        ExprKind::Block(block) => {
+            let tail = rewrite(block.tail.as_deref()?)?;
+            let mut block = block.clone();
+            block.tail = Some(Box::new(tail));
+            rebuilt(ExprKind::Block(block))
+        }
+        _ => None,
+    }
+}
+
+/// The integer a term spells directly: `4294967295`, `-9223372036854775808`.
+/// Whether an expression contains a (truncating) division anywhere. Used to decide whether a
+/// rewrite that needs the whole hypothesis context has to run at all: the context
+/// is a full copy, and paying for it per instruction is what made the cost of
+/// `lat check` follow the length of the function rather than the obligation (D-72).
+fn expr_has_division(e: &Expr) -> bool {
+    let mut found = false;
+    crate::gates::walk_expr(e, &mut |e| {
+        if matches!(&e.kind, ExprKind::Binary { op: BinOp::Div, .. }) {
+            found = true;
+        }
+    });
+    found
+}
+
+/// Whether a type carries a borrowed view anywhere inside it.
+///
+/// `&T` is the obvious case; `Option[&T]` (what `get` answers) and a tuple of views
+/// are the same borrow with a wrapper, so the check is structural (D-67).
+fn type_holds_borrow(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Borrow { .. } => true,
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => type_holds_borrow(inner),
+        TypeKind::Tuple(fields) => fields.iter().any(type_holds_borrow),
+        TypeKind::Exists { ty, body, .. } => type_holds_borrow(ty) || type_holds_borrow(body),
+        TypeKind::Path { args, .. } => args.iter().any(|arg| match arg {
+            TypeArg::Type(inner) => type_holds_borrow(inner),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn spelled_integer(term: &Expr) -> Option<i128> {
+    match &term.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Lit(Lit::Int { value, .. }) => value.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The type a contract term has without inference: a parameter, `ret`, a cast,
+/// a primitive bound, or arithmetic over those.
+///
+/// Only what a clause may name is resolved here. The point is not to type-check
+/// clauses (that happens later); it is to know *which* type a literal is being
+/// compared with, so a boundary is recognised as this type's boundary.
+fn contract_type_of(term: &Expr, env: &BTreeMap<String, Type>) -> Option<Type> {
+    match &term.kind {
+        ExprKind::Path { path, args } => {
+            if let Some((ty, _)) = primitive_bound(path, args) {
+                return Some(path_type(&ty, path.span));
+            }
+            if !args.is_empty() || path.segments.len() != 1 {
+                return None;
+            }
+            env.get(&path.segments[0].name).cloned()
+        }
+        ExprKind::Cast { ty, .. } => Some(ty.clone()),
+        ExprKind::Unary { expr, .. } => contract_type_of(expr, env),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let arithmetic = matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+            );
+            if !arithmetic {
+                return None;
+            }
+            let (a, b) = (contract_type_of(lhs, env), contract_type_of(rhs, env));
+            match (a, b) {
+                (Some(a), Some(b)) if head_name(&a) == head_name(&b) => Some(a),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// A boundary of the *type it is compared with*, spelled as a number.
+///
+/// The comparison is what makes it a boundary claim: `x <= 4294967295u64` with
+/// `x: u64` is `u64::MAX` written out; `n <= 2147483647` with `n: u64` is not —
+/// that is some domain limit of the program, and rewriting it as `i32::MAX` would
+/// be worse than the number, not better.
+fn magic_bound(term: &Expr, env: &BTreeMap<String, Type>) -> Option<(i128, String, Span)> {
+    if let ExprKind::Binary { op, lhs, rhs } = &term.kind {
+        let comparison = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
+        if comparison {
+            for (literal, other) in [(lhs, rhs), (rhs, lhs)] {
+                let Some(value) = spelled_integer(literal) else {
+                    continue;
+                };
+                let Some(ty) = contract_type_of(other, env) else {
+                    continue;
+                };
+                let head = head_name(&ty);
+                let Some((lo, hi)) = fixed_integer_bounds(&ty) else {
+                    continue;
+                };
+                // Zero is the minimum of every unsigned type, so `n > 0` would
+                // be "fixed" into `n > u64::MIN` — noise, not clarity. A boundary
+                // worth naming is the one a reader cannot derive from the type
+                // they see.
+                if value == 0 {
+                    continue;
+                }
+                let which = if value == hi {
+                    "MAX"
+                } else if value == lo {
+                    "MIN"
+                } else {
+                    continue;
+                };
+                return Some((value, format!("{head}::{which}"), literal.span));
+            }
+        }
+    }
+    let found = |e: &Expr| magic_bound(e, env);
+    match &term.kind {
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
+            block.tail.as_deref().and_then(found)
+        }
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => found(expr),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Implies { lhs, rhs, .. } => {
+            found(lhs).or_else(|| found(rhs))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => found(cond)
+            .or_else(|| then_block.tail.as_deref().and_then(found))
+            .or_else(|| else_block.as_deref().and_then(found)),
+        ExprKind::Quantified { body, .. } => found(body),
+        ExprKind::Tuple(items) => items.iter().find_map(found),
+        ExprKind::Call { callee, args } => found(callee).or_else(|| args.iter().find_map(found)),
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => found(recv).or_else(|| call_args.iter().find_map(found)),
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => found(recv),
+        ExprKind::Index { recv, index, .. } => found(recv).or_else(|| found(index)),
+        _ => None,
+    }
+}
+
 /// Exact endpoints for a fixed-width primitive integer. `Fin`, `Nat`, and
 /// `Int` are deliberately excluded: their bounds are type arguments or are
 /// unbounded, not a fixed-width machine integer.
@@ -419,7 +751,7 @@ fn fixed_integer_bounds(ty: &Type) -> Option<(i128, i128)> {
 }
 
 fn is_float(ty: &Type) -> bool {
-    matches!(head_name(ty).as_str(), "f16" | "bf16" | "f32" | "f64")
+    lattice_ast::scalars::is_float(&head_name(ty))
 }
 
 /// Whether an integer-to-integer cast preserves every value of the source
@@ -635,6 +967,64 @@ fn division_sign_across(num: &LinExpr, contexts: &[Vec<LinExpr>]) -> DivisionSig
     combined.unwrap_or(DivisionSign::Unknown)
 }
 
+/// Replace every occurrence of the trait placeholder `Self` with `ty`.
+///
+/// A trait method reached through a type parameter (`t: &T`, `T: Trait`) has the
+/// trait's declaration as its signature, where `Self` means the implementing
+/// type. At the call site that place is taken by the parameter itself, so the
+/// recorded signature must say `T`, not `Self`: monomorphisation substitutes the
+/// parameter afterwards, and `Self` would survive it (D-80).
+fn substitute_self_with(ty: &Type, replacement: &Type) -> Type {
+    match &ty.kind {
+        TypeKind::Path { path, args } => {
+            if head_name(ty) == "Self" {
+                return replacement.clone();
+            }
+            Type::new(
+                TypeKind::Path {
+                    path: path.clone(),
+                    args: args
+                        .iter()
+                        .map(|arg| match arg {
+                            TypeArg::Type(inner) => {
+                                TypeArg::Type(substitute_self_with(inner, replacement))
+                            }
+                            other => other.clone(),
+                        })
+                        .collect(),
+                },
+                ty.span,
+            )
+        }
+        TypeKind::Own(inner) => Type::new(
+            TypeKind::Own(Box::new(substitute_self_with(inner, replacement))),
+            ty.span,
+        ),
+        TypeKind::Borrow {
+            lifetime,
+            mutable,
+            inner,
+        } => Type::new(
+            TypeKind::Borrow {
+                lifetime: lifetime.clone(),
+                mutable: *mutable,
+                inner: Box::new(substitute_self_with(inner, replacement)),
+            },
+            ty.span,
+        ),
+        TypeKind::Tuple(items) => Type::new(
+            TypeKind::Tuple(
+                items
+                    .iter()
+                    .map(|item| substitute_self_with(item, replacement))
+                    .collect(),
+            ),
+            ty.span,
+        ),
+        _ => ty.clone(),
+    }
+}
+
 /// Division rewrite with an explicitly supplied, checked hypothesis context.
 /// Unknown signs retain the universally sound bounds above.
 fn lin_div_in_context(e: &Expr, hyps: &[LinExpr]) -> Option<(LinExpr, Vec<LinExpr>)> {
@@ -648,14 +1038,6 @@ fn lin_div_in_contexts(e: &Expr, contexts: &[Vec<LinExpr>]) -> Option<(LinExpr, 
     let mut ax = Vec::new();
     let rewritten = div_rewrite_with_sign(e, &mut ax, &|num| division_sign_across(num, contexts))?;
     Some((lin_of(&rewritten)?, ax))
-}
-
-/// `constraints_of` with the division rewrite; the second component is the
-/// axioms to assume.
-pub fn constraints_of_div(e: &Expr, positive: bool) -> Option<(Vec<LinExpr>, Vec<LinExpr>)> {
-    let mut ax = Vec::new();
-    let rewritten = div_rewrite(e, &mut ax)?;
-    Some((constraints_of(&rewritten, positive)?, ax))
 }
 
 /// Flatten only multiplication whose leaves are linear ghost expressions.
@@ -862,10 +1244,60 @@ fn return_value_exprs(values: &[Expr], count: usize) -> Vec<Expr> {
     Vec::new()
 }
 
+/// The bounds of a slice view, when `e` is one. A view is spelled `x[a..b]`, and
+/// its borrow `&x[a..b]` is the same pointer, so both forms are the same place.
+fn slice_view_bounds(e: &Expr) -> Option<(LinExpr, LinExpr)> {
+    let view = match &e.kind {
+        ExprKind::Unary {
+            op: UnOp::Deref | UnOp::MutRef,
+            expr,
+        } => expr.as_ref(),
+        _ => e,
+    };
+    let ExprKind::Index {
+        index,
+        range_end: Some(Some(end)),
+        ..
+    } = &view.kind
+    else {
+        return None;
+    };
+    Some((lin_of(index)?, lin_of(end)?))
+}
+
+/// The exact length of a slice view, in elements.
+///
+/// `len(x[a..b]) == b - a` is an equality and not a lower bound, because a view
+/// only exists when `a <= b` — the compiler refuses a range that is known to be
+/// inverted (`slice start <= slice end`) and traps on one that is not known to be
+/// valid. A range already known to be inverted therefore carries no fact here.
+/// The caller is responsible for the other half of the soundness rule: the
+/// bounds' ghost names must still mean what they meant where the view was
+/// formed, which is why the fact is stated at the binding and at the call
+/// argument rather than read back later (DEVIATIONS D-82).
+fn slice_view_length(e: &Expr) -> Option<LinExpr> {
+    let (lo, hi) = slice_view_bounds(e)?;
+    if let (Some(a), Some(b)) = (lo.as_constant(), hi.as_constant()) {
+        if a > b {
+            return None;
+        }
+    }
+    hi.checked_sub(&lo)
+}
+
 pub fn lin_of(e: &Expr) -> Option<LinExpr> {
     match &e.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(LinExpr::constant(*value)),
-        ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+        ExprKind::Path { path, args } => {
+            // `u64::MAX` is a *value* in a contract, not an opaque name: the
+            // constant exists so a bound can be stated as the type's bound and so
+            // the solver knows the number.
+            if let Some((_, value)) = primitive_bound(path, args) {
+                return Some(LinExpr::constant(value));
+            }
+            if !args.is_empty() || path.segments.len() != 1 {
+                return None;
+            }
             let name = &path.segments[0].name;
             if let Ok(v) = name.parse::<i128>() {
                 Some(LinExpr::constant(v))
@@ -925,6 +1357,15 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
             call_args,
             ..
         } if name.name == "len" && call_args.is_empty() => {
+            // A view with *constant* bounds has a known length in every
+            // context, so the atom is not needed at all: `#len(x[0..2])` is 2.
+            // A variable bound stays symbolic here — this rewrite has no state,
+            // and the bound's ghost name may have been rebound since the view
+            // was formed. Those cases are stated where the bounds are still
+            // current: at the binding and at the call argument (D-82).
+            if let Some(len) = slice_view_length(recv).filter(|len| len.coeffs.is_empty()) {
+                return Some(len);
+            }
             Some(LinExpr::var(format!("#len({})", expr_text(recv))))
         }
         ExprKind::Index {
@@ -1382,7 +1823,7 @@ fn normalize_contract_expr(
             // particular, `let mid = mid(lo, hi)` must not expand the callee
             // `mid` through the definition of the local `mid` and recurse
             // until the normalization fuel is exhausted.
-            let _ = callee;
+            let _callee = callee;
             for arg in args {
                 *arg = normalize_contract_expr(arg, defs, bound, fuel - 1, inline)?;
             }
@@ -2036,6 +2477,26 @@ fn loop_invariant_supported(e: &Expr) -> bool {
     })
 }
 
+/// `true` when `ty` names one of `params` (a type or a const parameter).
+///
+/// This mirrors the surface representation used by [`infer_types`]: a bare
+/// single-segment path, including a symbolic const used in a type position.
+fn mentions_param(ty: &Type, params: &[String]) -> bool {
+    match &ty.kind {
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => mentions_param(inner, params),
+        TypeKind::Borrow { inner, .. } => mentions_param(inner, params),
+        TypeKind::Tuple(items) => items.iter().any(|t| mentions_param(t, params)),
+        TypeKind::Path { path, args } => {
+            (args.is_empty() && path.segments.len() == 1 && params.contains(&path.segments[0].name))
+                || args.iter().any(|arg| match arg {
+                    TypeArg::Type(t) => mentions_param(t, params),
+                    TypeArg::Const(_) | TypeArg::Lifetime(_) | TypeArg::Range(_, _) => false,
+                })
+        }
+        _ => false,
+    }
+}
+
 fn instantiate_quantified_with_values(e: &Expr, values: &[Expr]) -> Option<Expr> {
     let (params, body) = quantified_parts(e)?;
     if params.len() != values.len() {
@@ -2081,6 +2542,11 @@ fn collect_quantifier_candidates(e: &Expr, out: &mut Vec<Expr>) {
         out.push(e.clone());
     }
     match &e.kind {
+        ExprKind::Array { elems } => {
+            for elem in elems {
+                collect_quantifier_candidates(elem, out);
+            }
+        }
         ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
             collect_quantifier_candidates_in_block(block, out);
         }
@@ -2191,6 +2657,14 @@ fn collect_quantifier_candidates_in_block(block: &Block, out: &mut Vec<Expr>) {
                 }
             }
             Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
+            Stmt::AssignPlace { place, value, .. } => {
+                for step in &place.steps {
+                    if let lattice_ast::surface::PlaceStep::Index(index) = step {
+                        collect_quantifier_candidates(index, out);
+                    }
+                }
+                collect_quantifier_candidates(value, out);
+            }
         }
     }
     if let Some(tail) = &block.tail {
@@ -2291,10 +2765,7 @@ pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
     }
     if let ExprKind::Binary { op, lhs, rhs } = &e.kind {
         let (a, b) = (lin_of(lhs)?, lin_of(rhs)?);
-        let (op, positive) = (op.clone(), positive);
-        let (op, flip) = if positive { (op, false) } else { (op, true) };
-        let _ = flip;
-        return constraints_from_cmp(&op, &a, &b, positive);
+        return constraints_from_cmp(op, &a, &b, positive);
     }
     None
 }
@@ -2788,6 +3259,168 @@ fn block_text(block: &Block) -> String {
     parts.join("; ")
 }
 
+fn assigned_names(block: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Assign { name, value, .. } => {
+                out.insert(name.name.clone());
+                assigned_names_in_expr(value, out);
+            }
+            Stmt::AssignPlace { place, value, .. } => {
+                out.insert(place.root.name.clone());
+                for step in &place.steps {
+                    if let lattice_ast::surface::PlaceStep::Index(index) = step {
+                        assigned_names_in_expr(index, out);
+                    }
+                }
+                assigned_names_in_expr(value, out);
+            }
+            Stmt::Let { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Value(value)
+            | Stmt::Done { value, .. }
+            | Stmt::Yield { value, .. }
+            | Stmt::Stop { value, .. }
+            | Stmt::Assert { cond: value, .. } => assigned_names_in_expr(value, out),
+            Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
+                for value in values {
+                    assigned_names_in_expr(value, out);
+                }
+            }
+            Stmt::Next { assigns, .. } => {
+                for assign in assigns {
+                    assigned_names_in_expr(&assign.value, out);
+                }
+            }
+            Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        assigned_names_in_expr(tail, out);
+    }
+}
+
+fn assigned_names_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
+    match &e.kind {
+        ExprKind::Array { elems } => {
+            for elem in elems {
+                assigned_names_in_expr(elem, out);
+            }
+        }
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => assigned_names(block, out),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            assigned_names_in_expr(cond, out);
+            assigned_names(then_block, out);
+            if let Some(other) = else_block {
+                assigned_names_in_expr(other, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            assigned_names_in_expr(scrutinee, out);
+            for arm in arms {
+                assigned_names(&arm.body, out);
+            }
+        }
+        ExprKind::For { body, .. } | ExprKind::While { body, .. } | ExprKind::Fold { body, .. } => {
+            assigned_names(body, out)
+        }
+        ExprKind::Tuple(items) => {
+            for item in items {
+                assigned_names_in_expr(item, out);
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Propagate(expr)
+        | ExprKind::Await(expr) => assigned_names_in_expr(expr, out),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Implies { lhs, rhs, .. } => {
+            assigned_names_in_expr(lhs, out);
+            assigned_names_in_expr(rhs, out);
+        }
+        ExprKind::Call { callee, args } => {
+            assigned_names_in_expr(callee, out);
+            for arg in args {
+                assigned_names_in_expr(arg, out);
+            }
+        }
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => {
+            assigned_names_in_expr(recv, out);
+            for arg in call_args {
+                assigned_names_in_expr(arg, out);
+            }
+        }
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            assigned_names_in_expr(recv, out)
+        }
+        ExprKind::Index {
+            recv,
+            index,
+            range_end,
+            ..
+        } => {
+            assigned_names_in_expr(recv, out);
+            assigned_names_in_expr(index, out);
+            if let Some(Some(end)) = range_end {
+                assigned_names_in_expr(end, out);
+            }
+        }
+        ExprKind::StructLit { fields, base, .. } => {
+            for field in fields {
+                assigned_names_in_expr(&field.value, out);
+            }
+            if let Some(base) = base {
+                assigned_names_in_expr(base, out);
+            }
+        }
+        ExprKind::TryElse { expr, handler, .. } => {
+            assigned_names_in_expr(expr, out);
+            assigned_names(handler, out);
+        }
+        // A closure body, a quantifier body and a `par` lane have their own
+        // binders and their own scope: they are not this loop's state.
+        ExprKind::Closure { .. }
+        | ExprKind::Quantified { .. }
+        | ExprKind::Par { .. }
+        | ExprKind::MacroCall { .. }
+        | ExprKind::Builtin(_)
+        | ExprKind::Lit(_)
+        | ExprKind::Path { .. } => {}
+    }
+}
+
+/// Collect the names a block introduces with `let` at its own level, plus the
+/// ones inside nested plain blocks (which extend the same scope).
+///
+/// The scan is deliberately shallow where a nested construct opens its own
+/// scope. A `let` that only shadows inside a branch or an inner loop does not
+/// redeclare the name for this body, and under-reporting a declaration can only
+/// add a carried parameter — over-reporting would drop one and silently lose
+/// the outer assignment, which is the defect this machinery exists to fix.
+fn declared_names(block: &Block, out: &mut BTreeSet<String>) {
+    for stmt in &block.stmts {
+        match stmt {
+            Stmt::Let { pattern, .. } => pattern_binding_names(pattern, out),
+            Stmt::Expr(e) => declared_names_in_expr(e, out),
+            _ => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        declared_names_in_expr(tail, out);
+    }
+}
+
+fn declared_names_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
+    if let ExprKind::Block(block) | ExprKind::UnsafeBlock(block) = &e.kind {
+        declared_names(block, out);
+    }
+}
+
 /// Merge the binding state of two arms of a branch.
 ///
 /// Only paths that reach the join contribute ownership state. A moved value
@@ -3018,10 +3651,389 @@ struct FoldSpec {
     function_result: bool,
 }
 
-// `module`, `exit`, `exit_params` and `state_slots` carry the lowering context
-// that later stages (`stream` state, `chor` locality, LIR emission) consume; they
-// are recorded now so that Core never has to be re-derived from Surface.
-#[allow(dead_code)]
+// `module` and `ctx` carry the lowering context that later stages (`stream`
+// state, `chor` locality, LIR emission) consume. A field nothing reads is not
+// kept "for later": it is either wired where it is needed or removed, because a
+// recorded-but-unread context is a claim the tree cannot check (D-52 owns the
+// async state slots when that stage arrives).
+/// The slice of the accumulated context one obligation gets.
+#[derive(Default)]
+struct Attachment {
+    /// Facts the obligation may use, in context order.
+    facts: Vec<LinExpr>,
+    /// Derived facts with their derivations, in dependency order, as a *shared*
+    /// prefix of the lowering's own table: `summaries_len` entries of `summaries`
+    /// are visible to this obligation. Handing over a pointer keeps the price of
+    /// stating a goal independent of how much the function has derived so far
+    /// (D-72).
+    summaries: Option<SummaryPool>,
+    summaries_len: usize,
+    /// The entries of `summaries` whose facts this obligation may use.
+    summary_roots: Vec<usize>,
+    /// Range facts, restricted to the variables this obligation mentions.
+    ranges: Vec<(String, VarRange)>,
+    /// Every variable the obligation mentions, including summary roots.
+    variables: BTreeSet<String>,
+}
+
+/// A telescoped definition: `x = scale*root + offset`, where `root` is the first
+/// variable of the chain that is not itself a translation.
+///
+/// The two facts `x - scale*root - offset <= 0` and its negation follow from the
+/// definition facts along the chain. Composing them once, at the definition, is
+/// what keeps an obligation from carrying the chain: the summary is one fact (with
+/// its own derivation) where the raw context had one fact per step.
+///
+/// An entry exists only when both of its facts are representable, and it names the
+/// definition it replaces, so an obligation can drop that definition by value. The
+/// same equality reaches `hyps` through paths that do not go through
+/// `add_ghost_eq`, and a copy left behind re-opens the chain.
+#[derive(Clone)]
+struct SpineEntry {
+    root: String,
+    /// Non-negative: negative multiples cannot be composed with non-negative
+    /// Farkas weights, so those definitions get no summary.
+    scale: i128,
+    offset: i128,
+    /// The definition itself, `x - b <= 0` and `b - x <= 0`. The same equality
+    /// reaches `hyps` through paths that do not go through `add_ghost_eq`, so it is
+    /// recognised by value — and only for a variable whose summary this obligation
+    /// actually attached, so nothing is dropped without being replaced.
+    definition: (LinExpr, LinExpr),
+    /// The multiplier of this step: `x = step*source + constant`.
+    step: i128,
+    /// This entry's `(forward, backward)` summaries in `Lowerer::summary_table`.
+    summaries: (usize, usize),
+}
+
+impl SpineEntry {
+    /// `x - scale*root - offset <= 0`
+    fn forward_fact(&self, var: &str) -> Option<LinExpr> {
+        let root = LinExpr::var(self.root.clone()).checked_scale(self.scale)?;
+        let expr = LinExpr::var(var).checked_sub(&root)?;
+        expr.checked_sub(&LinExpr::constant(self.offset))
+    }
+
+    /// `scale*root + offset - x <= 0`
+    fn backward_fact(&self, var: &str) -> Option<LinExpr> {
+        self.forward_fact(var)?.checked_neg()
+    }
+
+    /// Whether `hypothesis` is this definition, in either direction.
+    fn holds_definition(&self, hypothesis: &LinExpr) -> bool {
+        hypothesis == &self.definition.0 || hypothesis == &self.definition.1
+    }
+}
+
+/// The term a clause defines the result by: the right-hand side of
+/// `ensures ret == e`.
+///
+/// `ret` is the name the checker binds to the result (`lower_function`), so it is
+/// the only name whose equality is a definition. A component of a multi-value
+/// result (`ret.0`) is deliberately not matched: the clause would define one
+/// component while the body would have to be a whole tuple, and which tuple is
+/// not something the contract says.
+fn defined_result(clause: &Expr) -> Option<Expr> {
+    let ExprKind::Binary {
+        op: BinOp::Eq,
+        lhs,
+        rhs,
+    } = &clause.kind
+    else {
+        return None;
+    };
+    let ExprKind::Path { path, args } = &lhs.kind else {
+        return None;
+    };
+    if !args.is_empty() || path.segments.len() != 1 {
+        return None;
+    }
+    let name = &path.segments[0].name;
+    (name == "ret").then(|| (**rhs).clone())
+}
+
+/// Why `term` cannot stand as a body, if it cannot.
+///
+/// A contract may speak about things a body cannot compute: quantifiers, the
+/// pre-state `old(..)`, the result itself. Such a clause is a statement about a
+/// program, not a program — the difference between "the result is an index `i`
+/// with `a[i] == k`" and "the result is `a.len() - 1`".
+fn specification_only(term: &Expr) -> Option<&'static str> {
+    match &term.kind {
+        ExprKind::Quantified { .. } => Some("a quantifier is not a value the body can compute"),
+        ExprKind::Implies { .. } => Some("an implication is a relation between facts, not a value"),
+        ExprKind::Call { callee, args } => {
+            if let ExprKind::Path { path, .. } = &callee.kind {
+                if path.segments.len() == 1 && path.segments[0].name == "old" {
+                    return Some("`old(..)` names the pre-state, which a body cannot return");
+                }
+            }
+            if let ExprKind::Path { path, .. } = &callee.kind {
+                if let [segment] = path.segments.as_slice() {
+                    if segment.name == "ret" {
+                        return Some("the result cannot be defined in terms of itself");
+                    }
+                }
+            }
+            args.iter().find_map(specification_only)
+        }
+        ExprKind::Path { path, .. } => {
+            if let [segment] = path.segments.as_slice() {
+                if matches!(segment.name.as_str(), "old" | "ret") {
+                    return Some("the clause names the pre-state or the result itself");
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// The const parameter this term names, if it names one.
+///
+/// A const parameter is a type-level quantity: a contract may state `ret == n`,
+/// but a *body* has no binding for `n` — the value exists only in the
+/// instantiated type. Naming it is the same kind of mistake as naming the
+/// pre-state, so it is reported as one instead of surfacing as `unknown name`.
+///
+/// The walk covers the shapes a defining term realistically takes. It is a
+/// diagnostic aid, not a check: anything missed falls back to the ordinary
+/// unknown-name rule when the synthesised body is lowered, and nothing is
+/// accepted because of it.
+fn const_parameter(term: &Expr, consts: &BTreeSet<String>) -> Option<String> {
+    let path_name = |path: &Path, args: &[TypeArg]| -> Option<String> {
+        if !args.is_empty() || path.segments.len() != 1 {
+            return None;
+        }
+        let name = &path.segments[0].name;
+        consts.contains(name).then(|| name.clone())
+    };
+    match &term.kind {
+        ExprKind::Path { path, args } => path_name(path, args),
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => block
+            .tail
+            .as_deref()
+            .and_then(|tail| const_parameter(tail, consts)),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => const_parameter(expr, consts),
+        ExprKind::Binary { lhs, rhs, .. } => {
+            const_parameter(lhs, consts).or_else(|| const_parameter(rhs, consts))
+        }
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => const_parameter(cond, consts)
+            .or_else(|| {
+                then_block
+                    .tail
+                    .as_deref()
+                    .and_then(|tail| const_parameter(tail, consts))
+            })
+            .or_else(|| {
+                else_block
+                    .as_deref()
+                    .and_then(|other| const_parameter(other, consts))
+            }),
+        ExprKind::Tuple(items) => items.iter().find_map(|e| const_parameter(e, consts)),
+        ExprKind::Call { callee, args } => const_parameter(callee, consts)
+            .or_else(|| args.iter().find_map(|a| const_parameter(a, consts))),
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => const_parameter(recv, consts)
+            .or_else(|| call_args.iter().find_map(|a| const_parameter(a, consts))),
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            const_parameter(recv, consts)
+        }
+        ExprKind::Index { recv, index, .. } => {
+            const_parameter(recv, consts).or_else(|| const_parameter(index, consts))
+        }
+        _ => None,
+    }
+}
+
+/// `expr` is a bare variable: `x`.
+fn is_plain_variable(expr: &LinExpr) -> bool {
+    expr.coeffs.len() == 1 && expr.constant == 0 && expr.coeffs.values().next() == Some(&1)
+}
+
+/// `b` in `a = b` mentions exactly one variable, and it is not `a` itself: with
+/// `ab = a - b` in hand, that means `ab` has two variables, one of them `a`.
+fn b_is_single_variable(ab: &LinExpr, var: &str) -> bool {
+    ab.coeffs.len() == 2 && ab.coeffs.contains_key(var)
+}
+
+/// Split `ab = var - (coefficient*`source` + constant)` into its parts.
+fn affine_step(ab: &LinExpr, var: &str) -> Option<(String, i128, i128)> {
+    let (source, coefficient) = ab.coeffs.iter().find(|(name, _)| name.as_str() != var)?;
+    Some((
+        source.clone(),
+        coefficient.checked_neg()?,
+        ab.constant.checked_neg()?,
+    ))
+}
+
+/// The hypotheses of the current point of the program, with the two indexes the
+/// lowering needs to answer questions about them in constant time.
+///
+/// Both questions used to be full scans: "which hypotheses mention `x`?" (built
+/// from scratch for every obligation) and "is `h` itself a hypothesis?" (asked
+/// inside a scan over all hypotheses, which made recovering a definition
+/// `x = e` quadratic in the size of the prefix). The list is the single source of
+/// truth; the indexes are derived from it by the same three mutators, so they
+/// cannot drift: `push`/`extend` add, and `assign`/`truncate`/`retain` rebuild.
+#[derive(Default)]
+struct Hypotheses {
+    list: Vec<LinExpr>,
+    /// Positions of the hypotheses that mention a variable, by variable name.
+    by_name: HashMap<String, Vec<usize>>,
+    /// Positions of the hypotheses with no variables. A constant contradiction
+    /// closes any goal, so the attachment needs them for every obligation.
+    constants: Vec<usize>,
+    /// Positions of the hypotheses by a fingerprint of their exact content, so
+    /// "is the opposite direction also present?" is a lookup over a handful of
+    /// candidates. The fingerprint only narrows the search: every candidate is
+    /// still compared structurally, so a collision costs time, never an answer.
+    by_fingerprint: HashMap<u64, Vec<usize>>,
+    /// Each hypothesis's fingerprint of its negation, when that negation is
+    /// representable. This is what makes "the opposite direction is also a
+    /// hypothesis" one lookup per candidate instead of one built expression.
+    negated_fingerprints: Vec<Option<u64>>,
+}
+
+/// A deterministic fingerprint of a linear expression. `LinExpr::hash` follows the
+/// map's order, so equal expressions fingerprint equally.
+fn fingerprint(hypothesis: &LinExpr) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hypothesis.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Whether `b` is exactly `-a`, decided structurally: no negation is materialised,
+/// and an overflowing negation is "no such hypothesis".
+fn is_negation(a: &LinExpr, b: &LinExpr) -> bool {
+    if a.coeffs.len() != b.coeffs.len() {
+        return false;
+    }
+    if a.constant.checked_neg() != Some(b.constant) {
+        return false;
+    }
+    a.coeffs.iter().all(|(name, coefficient)| {
+        coefficient
+            .checked_neg()
+            .and_then(|negated| b.coeffs.get(name).copied().map(|other| other == negated))
+            == Some(true)
+    })
+}
+
+impl Hypotheses {
+    fn index_one(&mut self, position: usize, hypothesis: &LinExpr) {
+        for name in hypothesis.coeffs.keys() {
+            self.by_name.entry(name.clone()).or_default().push(position);
+        }
+        if hypothesis.coeffs.is_empty() {
+            self.constants.push(position);
+        }
+        self.by_fingerprint
+            .entry(fingerprint(hypothesis))
+            .or_default()
+            .push(position);
+        let negated = hypothesis
+            .coeffs
+            .iter()
+            .map(|(name, coefficient)| coefficient.checked_neg().map(|other| (name.clone(), other)))
+            .collect::<Option<Vec<(String, i128)>>>()
+            .zip(hypothesis.constant.checked_neg())
+            .map(|(coeffs, constant)| {
+                fingerprint(&LinExpr {
+                    coeffs: coeffs.into_iter().collect(),
+                    constant,
+                })
+            });
+        self.negated_fingerprints.push(negated);
+    }
+
+    fn push(&mut self, hypothesis: LinExpr) {
+        let position = self.list.len();
+        self.index_one(position, &hypothesis);
+        self.list.push(hypothesis);
+    }
+
+    fn extend(&mut self, hypotheses: impl IntoIterator<Item = LinExpr>) {
+        for hypothesis in hypotheses {
+            self.push(hypothesis);
+        }
+    }
+
+    fn assign(&mut self, list: Vec<LinExpr>) {
+        self.list = list;
+        self.by_name.clear();
+        self.constants.clear();
+        self.by_fingerprint.clear();
+        self.negated_fingerprints.clear();
+        for position in 0..self.list.len() {
+            let hypothesis = self.list[position].clone();
+            self.index_one(position, &hypothesis);
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        if len < self.list.len() {
+            let kept = self.list[..len].to_vec();
+            self.assign(kept);
+        }
+    }
+
+    fn retain(&mut self, keep: impl FnMut(&LinExpr) -> bool) {
+        let kept: Vec<LinExpr> = self.list.drain(..).filter(keep).collect();
+        self.assign(kept);
+    }
+
+    fn positions(&self, name: &str) -> &[usize] {
+        self.by_name.get(name).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn constants(&self) -> &[usize] {
+        &self.constants
+    }
+
+    /// Whether the hypothesis at `position` also has its opposite in the list —
+    /// the condition that makes it an equality rather than a one-sided bound.
+    fn contains_negation_at(&self, position: usize) -> bool {
+        let Some(negated) = self.negated_fingerprints[position] else {
+            return false;
+        };
+        let Some(candidates) = self.by_fingerprint.get(&negated) else {
+            return false;
+        };
+        candidates
+            .iter()
+            .any(|candidate| is_negation(&self.list[position], &self.list[*candidate]))
+    }
+}
+
+impl std::iter::FromIterator<LinExpr> for Hypotheses {
+    fn from_iter<I: IntoIterator<Item = LinExpr>>(iter: I) -> Self {
+        let mut hypotheses = Hypotheses::default();
+        hypotheses.extend(iter);
+        hypotheses
+    }
+}
+
+impl std::ops::Deref for Hypotheses {
+    type Target = Vec<LinExpr>;
+    fn deref(&self) -> &Self::Target {
+        &self.list
+    }
+}
+
+/// A function's derived facts, shared between the goals that cite them.
+///
+/// A goal holds the table itself and the length of the prefix it may cite, so
+/// stating a goal costs a reference count and never a copy of the chain the
+/// function has derived so far (D-72).
+type SummaryPool = std::rc::Rc<lattice_core::term::SummaryPool>;
+
 pub struct Lowerer<'a> {
     table: &'a TypeTable,
     module: Vec<String>,
@@ -3046,6 +4058,11 @@ pub struct Lowerer<'a> {
     generic_bounds: BTreeMap<String, Vec<String>>,
     leaked: BTreeSet<(String, u32, u32)>,
     regions: Vec<CoreRegion>,
+    /// Where each value was produced: `(region position, instruction index)`.
+    /// Filled by the emitter, so typing a value or asking what produced it is one
+    /// lookup instead of a scan over the whole function (D-72). Regions are only
+    /// ever appended, so a position stays valid while lowering runs.
+    value_site: HashMap<ValueId, (usize, usize)>,
     /// Structured parent region for each CFG region.  This is lowering
     /// metadata, not an additional runtime edge; it lets fold proof updates
     /// distinguish a dominating assignment from a sibling-branch assignment.
@@ -3060,15 +4077,20 @@ pub struct Lowerer<'a> {
     rets: Vec<Type>,
     env: Vec<BTreeMap<String, Bind>>,
     /// Linear hypotheses in force (loop guards, branch refinements, ranges).
-    hyps: Vec<LinExpr>,
+    hyps: Hypotheses,
+    /// The summaries recorded so far in this function, in dependency order. An
+    /// obligation carries a prefix of it and shares the table itself, so the n-th
+    /// obligation neither copies the table nor walks it (D-72).
+    summary_table: SummaryPool,
+    /// Telescoped definitions in force. Cleared whenever `hyps` is restored or
+    /// captured, because a summary may only restate facts the current path has.
+    spine: HashMap<String, SpineEntry>,
     /// Entry state for each lexical scope. Nested scopes restore their outer
     /// ghost context; the function-body scope is retained for its tail
     /// postcondition.
     scope_snapshots: Vec<ScopeSnapshot>,
     ranges: BTreeMap<String, VarRange>,
     ctx: Vec<Ctx>,
-    exit: Option<RegionId>,
-    exit_params: Vec<ValueId>,
     loop_head: Option<RegionId>,
     loop_exit: Option<RegionId>,
     loop_state_args: Vec<ValueId>,
@@ -3088,7 +4110,6 @@ pub struct Lowerer<'a> {
     /// the result names with the expressions actually returned on that path.
     fn_ensures: Vec<Expr>,
     fn_return_names: Vec<Option<String>>,
-    state_slots: u32,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
     /// Done paths collected while lowering a fold body, keyed by its exit.
@@ -3143,6 +4164,9 @@ pub struct Lowerer<'a> {
     /// indices such as `mid + 1`, whose ghost read symbol is not itself a
     /// linear expression.
     quantifier_candidates: Vec<Expr>,
+    /// The texts of `quantifier_candidates`, so remembering one is a set insert
+    /// rather than a scan that re-renders every candidate already stored (D-72).
+    quantifier_candidate_texts: std::collections::HashSet<String>,
     quantified_error_reported: bool,
     next_quantifier: u32,
     /// Memoize proof states within one return-path instantiation.  `None`
@@ -3176,6 +4200,7 @@ impl<'a> Lowerer<'a> {
             generic_bounds: BTreeMap::new(),
             leaked: BTreeSet::new(),
             regions: Vec::new(),
+            value_site: HashMap::new(),
             region_parents: BTreeMap::new(),
             region_contexts: BTreeMap::new(),
             cur: 0,
@@ -3184,12 +4209,12 @@ impl<'a> Lowerer<'a> {
             params: Vec::new(),
             rets: Vec::new(),
             env: vec![BTreeMap::new()],
-            hyps: Vec::new(),
+            hyps: Hypotheses::default(),
+            summary_table: std::rc::Rc::new(lattice_core::term::SummaryPool::new()),
+            spine: HashMap::new(),
             scope_snapshots: Vec::new(),
             ranges: BTreeMap::new(),
             ctx: vec![Ctx::Fn],
-            exit: None,
-            exit_params: Vec::new(),
             loop_head: None,
             loop_exit: None,
             loop_state_args: Vec::new(),
@@ -3204,7 +4229,6 @@ impl<'a> Lowerer<'a> {
             ret_ty: Vec::new(),
             fn_ensures: Vec::new(),
             fn_return_names: Vec::new(),
-            state_slots: 0,
             fold_specs: Vec::new(),
             fold_done_paths: BTreeMap::new(),
             fold_results: BTreeMap::new(),
@@ -3222,6 +4246,7 @@ impl<'a> Lowerer<'a> {
             quantified_requires: Vec::new(),
             loop_invariants: Vec::new(),
             quantifier_candidates: Vec::new(),
+            quantifier_candidate_texts: std::collections::HashSet::new(),
             quantified_error_reported: false,
             next_quantifier: 0,
             proof_memo: BTreeMap::new(),
@@ -3382,6 +4407,7 @@ impl<'a> Lowerer<'a> {
     ) -> ValueId {
         let v = self.fresh_value();
         let idx = self.index_of(region);
+        let slot = self.regions[idx].instrs.len();
         self.regions[idx].instrs.push(CoreInstr {
             result: Some(v),
             op,
@@ -3392,6 +4418,9 @@ impl<'a> Lowerer<'a> {
             result_ty: None,
             signature: None,
         });
+        // Where the value was produced, so typing it later does not scan the
+        // whole function (D-72: `materialise` runs for every operand).
+        self.value_site.insert(v, (idx, slot));
         v
     }
 
@@ -3492,14 +4521,24 @@ impl<'a> Lowerer<'a> {
 
     fn set_result_ty(&mut self, value: ValueId, ty: Type) {
         self.value_ty.insert(value, ty.clone());
-        for region in &mut self.regions {
-            for ins in &mut region.instrs {
-                if ins.result == Some(value) {
-                    ins.result_ty = Some(ty);
-                    return;
-                }
+        // Every operand of every instruction passes through here, so finding the
+        // producing instruction by scanning all of them made typing quadratic in
+        // the size of the function. The emitter records where each value was
+        // produced, which is one lookup instead (D-72).
+        let Some((region, slot)) = self.value_site.get(&value).copied() else {
+            return;
+        };
+        if let Some(instruction) = self.regions[region].instrs.get_mut(slot) {
+            if instruction.result == Some(value) {
+                instruction.result_ty = Some(ty);
             }
         }
+    }
+
+    /// The instruction that produced `value`, by the emitter's index.
+    fn instruction_of(&self, value: ValueId) -> Option<&CoreInstr> {
+        let (region, slot) = *self.value_site.get(&value)?;
+        self.regions[region].instrs.get(slot)
     }
 
     /// Fill metadata for operations whose result type is already determined by
@@ -3768,9 +4807,13 @@ impl<'a> Lowerer<'a> {
                     moved: false,
                     live: linear,
                     owns,
+                    borrows: None,
+                    expired: None,
                     span,
                     generation,
                     is_state,
+                    mutable: false,
+                    param: false,
                 },
             );
         }
@@ -3779,6 +4822,25 @@ impl<'a> Lowerer<'a> {
     fn binding_span(&mut self, name: &str, span: Span) {
         if let Some(b) = self.env.last_mut().and_then(|s| s.get_mut(name)) {
             b.span = span;
+        }
+    }
+
+    /// Record that `name` was declared `let mut` (§3.4 places).
+    fn mark_param(&mut self, name: &str) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(b) = scope.get_mut(name) {
+                b.param = true;
+                return;
+            }
+        }
+    }
+
+    fn mark_mutable(&mut self, name: &str, mutable: bool) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(b) = scope.get_mut(name) {
+                b.mutable = mutable;
+                return;
+            }
         }
     }
 
@@ -3798,11 +4860,72 @@ impl<'a> Lowerer<'a> {
         None
     }
 
+    /// The owner whose storage a bound view keeps, if the binding is a view.
+    ///
+    /// `s.as_str()`/`v.get(i)`/`v.iter()` return a `&T` into the owner's block: the
+    /// value travels with the owner's lifetime, and nothing in the type system used
+    /// to enforce that (D-67). The chain is unwrapped back to the place it starts
+    /// from, because `s.as_str()` and `s.bytes()[0..2]` are the same borrow.
+    fn view_owner_of(value: &Expr, ty: &Type) -> Option<String> {
+        if !type_holds_borrow(ty) {
+            return None;
+        }
+        let mut expr = value;
+        loop {
+            match &expr.kind {
+                ExprKind::MethodCall { recv, .. } | ExprKind::Field { recv, .. } => expr = recv,
+                ExprKind::TupleIndex { recv, .. } => expr = recv,
+                ExprKind::Unary {
+                    op: UnOp::Deref | UnOp::MutRef,
+                    expr: inner,
+                } => expr = inner,
+                ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+                    return Some(path.segments[0].name.clone())
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    /// Record that `name` is a view of `owner`.
+    fn mark_view(&mut self, name: &str, owner: &str) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(bind) = scope.get_mut(name) {
+                bind.borrows = Some(owner.to_string());
+                return;
+            }
+        }
+    }
+
+    /// The owner went away (freed, reassigned): every view of it is now a dangling
+    /// pointer, whatever the type system thinks.
+    fn expire_views_of(&mut self, owner: &str, how: &str) {
+        for scope in self.env.iter_mut() {
+            for bind in scope.values_mut() {
+                if bind.borrows.as_deref() == Some(owner) && bind.expired.is_none() {
+                    bind.expired = Some(format!("`{owner}` was {how}"));
+                }
+            }
+        }
+    }
+
     fn use_binding(&mut self, name: &str, span: Span, consume: bool) -> Result<Typed, Diagnostic> {
         let bind = match self.lookup(name) {
             Some(b) => b.clone(),
             None => return Err(self.unknown_name(name, span)),
         };
+        if let Some(reason) = &bind.expired {
+            return Err(Diagnostic::new(
+                ErrorCode::Borrow,
+                span,
+                format!(
+                    "`{name}` is a view of storage that no longer exists: {reason}, and the view is \
+                     used afterwards. A view keeps its owner's bytes, not a copy; free or reassign \
+                     it only after the last use of the view (DEVIATIONS D-67)"
+                ),
+            )
+            .with_subcode("VIEW_EXPIRY"));
+        }
         if bind.moved && bind.linear {
             return Err(Diagnostic::new(
                 ErrorCode::DoubleConsume,
@@ -3819,6 +4942,13 @@ impl<'a> Lowerer<'a> {
                     break;
                 }
             }
+        }
+        // A consumed owner takes every view of it with it (`free`, and any other
+        // consuming use). This is what native fails stop on, and the VM answers with
+        // a copy — the two executors disagreeing about a program that should never
+        // have been accepted (D-67).
+        if consume && bind.owns {
+            self.expire_views_of(name, "freed");
         }
         Ok(Typed {
             op: bind.op,
@@ -3987,14 +5117,22 @@ impl<'a> Lowerer<'a> {
         statement: impl Into<String>,
     ) -> Goal {
         let statement = statement.into();
+        let attachment = self.relevant_context(std::iter::once(&conclusion).chain(extra.iter()));
         let mut g = Goal::new(statement);
-        for h in self.hyps.iter().chain(extra.iter()) {
+        for h in &attachment.facts {
             g = g.assume(h.clone(), "context");
         }
-        // A binding's own variable is also itself a variable of the goal; the
-        // range facts are carried by the hypotheses above.
+        if let Some(pool) = attachment.summaries {
+            g = g.with_summary_pool(pool, attachment.summaries_len);
+        }
+        g = g.with_summary_roots(attachment.summary_roots);
+        for (variable, range) in attachment.ranges {
+            g = g.with_range(variable, range);
+        }
+        for h in extra {
+            g = g.assume(h.clone(), "context");
+        }
         g = g.with_conclusion(conclusion);
-        g.ranges = self.ranges.clone();
         g
     }
 
@@ -4004,12 +5142,200 @@ impl<'a> Lowerer<'a> {
         extra: &[LinExpr],
         statement: impl Into<String>,
     ) -> Goal {
+        let attachment = self.relevant_context(product.factors.iter().chain(extra.iter()));
         let mut g = Goal::new(statement).with_product(product);
-        for h in self.hyps.iter().chain(extra.iter()) {
+        for h in &attachment.facts {
             g = g.assume(h.clone(), "context");
         }
-        g.ranges = self.ranges.clone();
+        if let Some(pool) = attachment.summaries {
+            g = g.with_summary_pool(pool, attachment.summaries_len);
+        }
+        g = g.with_summary_roots(attachment.summary_roots);
+        for (variable, range) in attachment.ranges {
+            g = g.with_range(variable, range);
+        }
+        for h in extra {
+            g = g.assume(h.clone(), "context");
+        }
         g
+    }
+
+    /// The part of the accumulated context an obligation can use: the facts that
+    /// share a variable with the goal, transitively, plus any constant
+    /// contradiction (which closes any goal).
+    ///
+    /// Attachment is decided here, when the obligation is built, instead of being
+    /// left to the solver to rediscover from the whole prefix. Dropping an
+    /// assumption can only strengthen the obligation, so the filter cannot make a
+    /// proof unsound; what it can do is fail to prove something a dropped fact
+    /// would have decided, which the TCB then rejects rather than accepts.
+    ///
+    /// A variable with a spine entry contributes its summary *instead of* its
+    /// definition: the definition is dropped in the same step that attaches the
+    /// summary, and the walk continues from the summary's root instead of from the
+    /// intermediate variables of the chain. Dropping and attaching are one
+    /// decision on purpose — a dropped definition without a summary is a lost fact,
+    /// and a summary next to its own definition is what makes the reduction
+    /// expensive again.
+    ///
+    /// A variable whose summary cannot be represented keeps its definitions and is
+    /// walked like any other, so the fallback is the previous behaviour rather than
+    /// a hole.
+    fn relevant_context<'e>(&self, seeds: impl Iterator<Item = &'e LinExpr>) -> Attachment {
+        let mut attachment = Attachment::default();
+        if self.hyps.is_empty() {
+            return attachment;
+        }
+        let seeds: Vec<&str> = seeds
+            .flat_map(|seed| seed.coeffs.keys().map(String::as_str))
+            .collect();
+        let (attached, kept) = self.walk_context(&seeds);
+        // A constant contradiction closes any goal, so it is kept for every
+        // obligation; the rest of the context is the walk's result.
+        let mut carried: Vec<usize> = kept;
+        carried.extend(
+            self.hyps
+                .constants()
+                .iter()
+                .copied()
+                .filter(|position| self.hyps[*position].constant > 0),
+        );
+        carried.sort_unstable();
+        carried.dedup();
+        for position in &carried {
+            attachment.facts.push(self.hyps[*position].clone());
+        }
+        // An obligation carries a prefix of the function's summary table — the
+        // entries recorded so far — and names the ones it uses as roots. Sharing
+        // the entries keeps a goal's summaries independent of the chain length.
+        let mut roots: Vec<usize> = Vec::new();
+        for variable in &attached {
+            if let Some(entry) = self.spine.get(variable) {
+                roots.push(entry.summaries.0);
+                roots.push(entry.summaries.1);
+            }
+        }
+        if let Some(last) = roots.iter().max() {
+            let len = *last + 1;
+            attachment.summaries = Some(self.summary_pool(len));
+            attachment.summaries_len = len;
+        }
+        roots.sort_unstable();
+        attachment.summary_roots = roots;
+        let mut variables = attached.clone();
+        variables.extend(seeds.iter().map(|seed| seed.to_string()));
+        for position in &carried {
+            variables.extend(self.hyps[*position].coeffs.keys().cloned());
+        }
+        for variable in &variables {
+            attachment.variables.insert(variable.clone());
+            if let Some(range) = self.ranges.get(variable) {
+                attachment.ranges.push((variable.clone(), range.clone()));
+                continue;
+            }
+            // A summarised variable inherits the range its summary implies: the
+            // definition that used to give it one is not in the context any more,
+            // and the box fragment needs a bound per variable to decide at all.
+            if let Some(range) = self.implied_range(variable) {
+                attachment.ranges.push((variable.clone(), range));
+            }
+        }
+        attachment
+    }
+
+    /// One walk of the context. Returns the variables whose summaries this walk
+    /// attaches, and which hypotheses it keeps.
+    fn walk_context(&self, seeds: &[&str]) -> (HashSet<String>, Vec<usize>) {
+        // `kept` is the set of positions in the neighbourhood, and it is small:
+        // a vector as long as the *whole* hypothesis list made attachment cost
+        // the program prefix again, which is exactly what it exists to avoid
+        // (D-72).
+        let mut keep: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut kept: Vec<usize> = Vec::new();
+        let mut summaries: HashSet<String> = HashSet::new();
+        let mut visited: HashSet<&str> = HashSet::new();
+        let mut queue: Vec<&str> = seeds.to_vec();
+        while let Some(variable) = queue.pop() {
+            if !visited.insert(variable) {
+                continue;
+            }
+            if let Some(entry) = self.spine.get(variable) {
+                // A summarised variable stands for its summary: the root joins the
+                // walk, the intermediate variables of the chain do not. What the
+                // summary replaces is the *definition*, not every fact about the
+                // name: a bound or range stated about the variable itself is still
+                // a fact of this point of the program, and dropping it loses
+                // whatever the definition-chain would have said about it (that is
+                // how `mid(lo, hi)` bounds disappeared behind a summary).
+                summaries.insert(variable.to_string());
+                if entry.root.as_str() != variable {
+                    queue.push(entry.root.as_str());
+                }
+                for position in self.hyps.positions(variable) {
+                    let position = *position;
+                    if !keep.insert(position) {
+                        continue;
+                    }
+                    if entry.holds_definition(&self.hyps[position]) {
+                        continue;
+                    }
+                    kept.push(position);
+                }
+                continue;
+            }
+            for position in self.hyps.positions(variable) {
+                let position = *position;
+                if !keep.insert(position) {
+                    continue;
+                }
+                // A definition of a summarised variable is replaced by that
+                // variable's summary, and the summary's root joins the walk. Both
+                // halves happen in this one place, so a dropped definition always
+                // has its summary attached instead.
+                if let Some(defined) = self.replaced_definition(&self.hyps[position]) {
+                    if let Some(entry) = self.spine.get(&defined) {
+                        summaries.insert(defined.clone());
+                        if entry.root.as_str() != defined {
+                            queue.push(entry.root.as_str());
+                        }
+                    }
+                    continue;
+                }
+                kept.push(position);
+                queue.extend(self.hyps[position].coeffs.keys().map(String::as_str));
+            }
+        }
+        (summaries, kept)
+    }
+
+    /// The summarised variable whose definition `hypothesis` is, if any.
+    fn replaced_definition(&self, hypothesis: &LinExpr) -> Option<String> {
+        hypothesis.coeffs.keys().find_map(|name| {
+            self.spine
+                .get(name)
+                .filter(|entry| entry.holds_definition(hypothesis))
+                .map(|_| name.clone())
+        })
+    }
+
+    /// The range `x = scale*root + offset` implies for `x`, when `x` has no range
+    /// of its own and the root has one. `scale` is non-negative by construction, so
+    /// the interval maps monotonically.
+    fn implied_range(&self, variable: &str) -> Option<VarRange> {
+        let entry = self.spine.get(variable)?;
+        let root = self.ranges.get(&entry.root)?;
+        let map = |bound: i128| bound.checked_mul(entry.scale)?.checked_add(entry.offset);
+        Some(VarRange {
+            lo: match root.lo {
+                Some(lo) => Some(map(lo)?),
+                None => None,
+            },
+            hi: match root.hi {
+                Some(hi) => Some(map(hi)?),
+                None => None,
+            },
+            integer: true,
+        })
     }
 
     /// Run a loop-step obligation with the hypotheses and ranges from the
@@ -4021,7 +5347,8 @@ impl<'a> Lowerer<'a> {
         context: &(Vec<LinExpr>, BTreeMap<String, VarRange>),
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let old_hyps = std::mem::replace(&mut self.hyps, context.0.clone());
+        let old_hyps = std::mem::take(&mut self.hyps);
+        self.hyps.assign(context.0.clone());
         let old_ranges = std::mem::replace(&mut self.ranges, context.1.clone());
         let result = f(self);
         self.hyps = old_hyps;
@@ -4100,7 +5427,7 @@ impl<'a> Lowerer<'a> {
         for constraint in goal.context_constraints() {
             add(&constraint.expr);
         }
-        for hyp in &self.hyps {
+        for hyp in self.hyps.iter() {
             add(hyp);
         }
         for case in &self.require_cases {
@@ -4408,6 +5735,20 @@ impl<'a> Lowerer<'a> {
         cases
     }
 
+    /// The enclosing construct an obligation is stated in, for the diagnostic
+    /// that says where to split (D-72). A reduction body is its own context —
+    /// its obligations are about one step of the reduction, not about the whole
+    /// sequence.
+    fn obligation_scope(&self) -> Option<&'static str> {
+        if !self.loop_invariants.is_empty() || !self.fold_specs.is_empty() {
+            // A loop and a `fold` reduction state the same kind of obligation:
+            // one step, over the state the loop keeps.
+            Some("loop")
+        } else {
+            None
+        }
+    }
+
     fn obligation(
         &mut self,
         kind: ObligationKind,
@@ -4425,6 +5766,8 @@ impl<'a> Lowerer<'a> {
             for hypothesis in case {
                 goal = goal.assume(hypothesis, "requires");
             }
+            let facts = goal.hypotheses.len();
+            let scope = self.obligation_scope();
             self.reqs.push(ObligationRequest {
                 function: self.fn_name.clone(),
                 id: self.obligations,
@@ -4435,6 +5778,8 @@ impl<'a> Lowerer<'a> {
                 span,
                 site,
                 proof: None,
+                facts,
+                scope,
             });
             last = tag;
         }
@@ -4450,10 +5795,175 @@ impl<'a> Lowerer<'a> {
         // Keep both directions together.  If either subtraction overflows,
         // omit the equality rather than storing one wrapped direction and
         // accidentally treating an inequality as an equality.
-        if let (Some(ab), Some(ba)) = (a.clone().checked_sub(&b), b.clone().checked_sub(&a)) {
-            self.hyps.push(ab);
-            self.hyps.push(ba);
+        let Some((ab, ba)) = a.clone().checked_sub(&b).zip(b.clone().checked_sub(&a)) else {
+            return;
+        };
+        self.hyps.push(ab.clone());
+        self.hyps.push(ba.clone());
+        self.record_spine(&a, &b, &ab, &ba);
+    }
+
+    /// State what a view's length is, in one place.
+    ///
+    /// Both places that can know a slice view's length go through here — the
+    /// binding that names it and the call argument that passes it — so the fact
+    /// cannot be stated one way in one place and another way in the other. A
+    /// length is also a non-negative integer, which an indexing obligation needs
+    /// before it can compare it with an index (D-82).
+    fn state_view_length(&mut self, atom: String, len: LinExpr) {
+        self.add_ghost_eq(LinExpr::var(atom.clone()), len);
+        self.ranges.insert(
+            atom,
+            VarRange {
+                lo: Some(0),
+                hi: None,
+                integer: true,
+            },
+        );
+    }
+
+    /// Record the telescoped form of a definition `a = b`, when `a` is a plain
+    /// variable and `b` is affine in a single variable.
+    ///
+    /// The summary is composed from this definition and the parent's summary, so
+    /// its derivation is a two-term Farkas combination with the parent's weights
+    /// scaled by this step's coefficient. Anything that does not fit that shape
+    /// (several variables, a negative multiple, overflow, a definition that
+    /// mentions its own variable) gets no summary: the raw facts stay and the
+    /// obligation keeps carrying them.
+    fn record_spine(&mut self, a: &LinExpr, b: &LinExpr, ab: &LinExpr, ba: &LinExpr) {
+        // The equality arrives in both argument orders from different paths;
+        // normalise to the plain-variable side so every copy lands in one entry.
+        let (var, definition) = if is_plain_variable(a) {
+            let Some(name) = a.coeffs.keys().next().cloned() else {
+                return;
+            };
+            (name, ab.clone())
+        } else if is_plain_variable(b) {
+            // The other argument order: `ba = b - a` is exactly the shape the
+            // composition wants, and this is the copy that used to escape.
+            let Some(name) = b.coeffs.keys().next().cloned() else {
+                return;
+            };
+            (name, ba.clone())
+        } else {
+            return;
+        };
+        let Some((source, coefficient, constant)) = affine_step(&definition, &var) else {
+            self.spine.remove(&var);
+            return;
+        };
+        if !b_is_single_variable(&definition, &var) || coefficient < 0 {
+            self.spine.remove(&var);
+            return;
         }
+        // `x = y` is an alias: the composed summary states `x = root` and the
+        // root joins the walk, so the alias is not *hidden*, it is one step of the
+        // same chain. Keeping aliases uncompressed instead made every alias chain
+        // — and a chain of `a * 1` is a chain of aliases — carry its whole length
+        // in each obligation's neighbourhood, which is the cost D-72 removes.
+        let previous = self.spine.remove(&var);
+        // Compose with the *source's* summary, not with this variable's previous
+        // one: the chain is `x = k*y + c` over `y = k'*root + c'`.
+        let parent = self.spine.get(&source);
+        // An alias whose source is not summarised stays walkable. Summarising it
+        // would state `x = y` *instead of* the definition, and every later fact
+        // about `x` — a bound, a range, another alias — would then hang off a name
+        // whose own facts are no longer attached. That is how `mid(lo, hi)`'s
+        // bounds disappeared; a chain of `a = b` on top of a summarised base is
+        // still compressed, which is the case that matters for a product chain.
+        if parent.is_none() && coefficient == 1 && constant == 0 {
+            self.spine.remove(&var);
+            return;
+        }
+        let (root, scale, offset, inherited) = match parent {
+            Some(parent) => {
+                let Some(scale) = parent.scale.checked_mul(coefficient) else {
+                    return;
+                };
+                let Some(shift) = parent.offset.checked_mul(coefficient) else {
+                    return;
+                };
+                let Some(offset) = shift.checked_add(constant) else {
+                    return;
+                };
+                (parent.root.clone(), scale, offset, Some(parent.summaries))
+            }
+            None => (source, coefficient, constant, None),
+        };
+        let definition = (
+            definition.clone(),
+            definition
+                .clone()
+                .checked_neg()
+                .unwrap_or_else(|| definition.clone()),
+        );
+        let mut entry = SpineEntry {
+            root,
+            scale,
+            offset,
+            definition,
+            step: coefficient,
+            summaries: (0, 0),
+        };
+        // An unrepresentable summary must leave the definitions alone.
+        if entry.forward_fact(&var).is_none() || entry.backward_fact(&var).is_none() {
+            return;
+        }
+        if let Some(mut old) = previous {
+            if old.root == entry.root && old.scale == entry.scale && old.offset == entry.offset {
+                old.definition = entry.definition;
+                self.spine.insert(var, old);
+                return;
+            }
+        }
+        // One step per direction: this definition, plus the parent's fact scaled by
+        // the step. The parent is cited by index, so its own derivation is not
+        // copied — the chain lives in the citation order, not in the premises.
+        let (Some(forward_fact), Some(backward_fact)) =
+            (entry.forward_fact(&var), entry.backward_fact(&var))
+        else {
+            return;
+        };
+        let step = Fraction::from_int(entry.step);
+        let mut forward = Summary {
+            fact: forward_fact,
+            premises: vec![entry.definition.0.clone()],
+            support: Vec::new(),
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        let mut backward = Summary {
+            fact: backward_fact,
+            premises: vec![entry.definition.1.clone()],
+            support: Vec::new(),
+            derivation: ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one()]))),
+        };
+        if let Some((parent_forward, parent_backward)) = inherited {
+            forward.support = vec![parent_forward];
+            forward.derivation =
+                ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one(), step])));
+            backward.support = vec![parent_backward];
+            backward.derivation =
+                ProofCert::FarkasLia(LiaTree::Leaf(Farkas::plain(vec![Fraction::one(), step])));
+        }
+        let forward_index = self.summary_table.len();
+        self.summary_table.push(std::rc::Rc::new(forward));
+        let backward_index = self.summary_table.len();
+        self.summary_table.push(std::rc::Rc::new(backward));
+        entry.summaries = (forward_index, backward_index);
+        self.spine.insert(var, entry);
+    }
+
+    /// The function's summary table, of which `len` entries are visible to the
+    /// obligation being stated.
+    ///
+    /// The table is shared, not copied: publishing an immutable snapshot instead
+    /// copied the whole prefix into almost every obligation, because the table
+    /// grows by a couple of entries per statement and so is rarely at a power of
+    /// two — the last quadratic term of the attachment (D-72). `len` travels on
+    /// the goal as `summary_len`, which is what bounds what it may cite.
+    fn summary_pool(&self, _len: usize) -> SummaryPool {
+        std::rc::Rc::clone(&self.summary_table)
     }
 
     fn normalize_contract_expr_versioned(&self, e: &Expr) -> Option<Expr> {
@@ -5467,6 +6977,18 @@ impl<'a> Lowerer<'a> {
         if ensures.is_empty() {
             return;
         }
+        // The clause names `ret`, and the value substituted for it is the
+        // returned expression as written. If that expression is an integer
+        // constant, its *value* has to stand there, or the obligation talks about
+        // a symbol nothing constrains (D-74).
+        let substituted: Vec<Expr> = values
+            .iter()
+            .map(|value| {
+                const_substituted(value, self.table, &self.module, &self.entry_names)
+                    .unwrap_or_else(|| value.clone())
+            })
+            .collect();
+        let values = substituted.as_slice();
         // A proof state is only comparable within the same return-path
         // context.  In particular, do not reuse a proof from an earlier exit
         // whose hypotheses or returned values were different.
@@ -5599,7 +7121,8 @@ impl<'a> Lowerer<'a> {
         for ensures in &mut self.fn_ensures {
             *ensures = subst(ensures, &replacement);
         }
-        self.hyps = std::mem::take(&mut self.hyps)
+        let taken = std::mem::take(&mut self.hyps).to_vec();
+        self.hyps = taken
             .into_iter()
             .map(|h| rename_ghost_expr(&h, name, &old))
             .collect();
@@ -5968,6 +7491,16 @@ impl<'a> Lowerer<'a> {
         }
         map.entry("ret".to_string()).or_insert(result_expr);
 
+        // A view handed straight to a callee carries its own length: the atom a
+        // precondition talks about is the text of this very argument, so the fact
+        // is stated here — after the result is bound, where the proof context is
+        // rebuilt, and while the bounds still mean what they meant where the view
+        // was formed (D-82).
+        for arg in args {
+            if let Some(len) = slice_view_length(arg) {
+                self.state_view_length(format!("#len({})", expr_text(arg)), len);
+            }
+        }
         for req in &sig.clauses.requires {
             let instantiated = subst(req, &map);
             let statement = format!("requires of {}: {}", sig.symbol, expr_text(&instantiated));
@@ -6086,12 +7619,12 @@ impl<'a> Lowerer<'a> {
         let mut found = Vec::new();
         collect_quantifier_candidates(value, &mut found);
         for candidate in found {
+            // Deduplicated by text through an index, not by re-rendering every
+            // candidate stored so far: the previous scan rendered the whole list
+            // for every new candidate, which made recording a `let` cost the
+            // number of `let`s before it (D-72).
             let text = expr_text(&candidate);
-            if !self
-                .quantifier_candidates
-                .iter()
-                .any(|old| expr_text(old) == text)
-            {
+            if self.quantifier_candidate_texts.insert(text) {
                 self.quantifier_candidates.push(candidate);
             }
         }
@@ -6159,17 +7692,30 @@ impl<'a> Lowerer<'a> {
                 return;
             }
         }
-        if let ExprKind::Index {
-            index,
-            range_end: Some(Some(end)),
+        // A view of a buffer's bytes is as long as the buffer is: without this
+        // the view's length is a free atom and every index into it is
+        // unprovable (DEVIATIONS D-01.4).
+        if let ExprKind::MethodCall {
+            recv,
+            name: method,
+            call_args,
             ..
         } = &value.kind
         {
-            if let (Some(lo), Some(hi)) = (lin_of(index), lin_of(end)) {
-                if let Some(len) = hi.checked_sub(&lo) {
-                    self.add_ghost_eq(LinExpr::var(format!("#len({name})")), len);
-                }
+            if matches!(
+                method.name.as_str(),
+                "as_bytes" | "as_mut_bytes" | "as_slice" | "as_str"
+            ) && call_args.is_empty()
+            {
+                let len = LinExpr::var(format!("#len({})", expr_text(recv)));
+                self.state_view_length(format!("#len({name})"), len);
+                return;
             }
+        }
+        // A binding of a view names its length, so `let v = x[a..b]; v[i]` is
+        // proved the same way an indexing into the array is (D-82).
+        if let Some(len) = slice_view_length(value) {
+            self.state_view_length(format!("#len({name})"), len);
         }
         if let Some(lin) = lin_of(value) {
             self.add_ghost_eq(LinExpr::var(name.clone()), lin);
@@ -6238,11 +7784,12 @@ impl<'a> Lowerer<'a> {
         &self.regions[self.cur].term
     }
 
-    #[allow(dead_code)] // used by the terminator-context check when it descends
+    /// True once the current region has a terminator that leaves the function
+    /// (`return`, `stop`, `yield`): the value path can no longer fall through.
     fn diverges(&self) -> bool {
         matches!(
             self.current_term(),
-            Terminator::Ret(_) | Terminator::Stop(_) | Terminator::Yield(_)
+            Terminator::Ret(_, _) | Terminator::Stop(_) | Terminator::Yield(_)
         )
     }
 
@@ -6400,6 +7947,7 @@ impl<'a> Lowerer<'a> {
                     // assigned in this straight-line scope.  Facts mentioning
                     // a local binding are deliberately dropped: that local
                     // does not exist at the scope exit.
+                    let current_hyps: Vec<LinExpr> = current_hyps.to_vec();
                     self.hyps.extend(current_hyps.into_iter().filter(|h| {
                         (mentions_changed(h) || mentions_entry(h))
                             && !h.coeffs.keys().any(mentions_local)
@@ -6499,7 +8047,285 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The body a `derived` function does not write.
+    ///
+    /// A contract *defines* the result when it says `ensures ret == e`: then `e`
+    /// is a term the body can be. Anything else is a statement *about* a result,
+    /// and turning that into a program would be inventing one — which is why the
+    /// only thing accepted here is a definition, exactly one of them, written in
+    /// terms a body may use.
+    fn derived_body(&mut self, decl: &FnDecl) -> Option<Block> {
+        let mut defined = None;
+        for clause in &decl.clauses.ensures {
+            let Some(term) = defined_result(clause) else {
+                continue;
+            };
+            if let Some(problem) = specification_only(&term) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Contract,
+                        term.span,
+                        format!(
+                            "`{}` is derived, but the expression that defines its result is a specification, not a body: {problem}",
+                            decl.name.name
+                        ),
+                    )
+                    .with_subcode("DERIVED_BODY"),
+                );
+                return None;
+            }
+            if defined.is_some() {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Contract,
+                        decl.span,
+                        format!(
+                            "`{}` is derived, but more than one `ensures ret == <expr>` clause defines its result; which one is the body would be a choice, and a derived body is not chosen",
+                            decl.name.name
+                        ),
+                    )
+                    .with_subcode("DERIVED_AMBIGUOUS"),
+                );
+                return None;
+            }
+            defined = Some(term);
+        }
+        let Some(term) = defined else {
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Contract,
+                    decl.span,
+                    format!(
+                        "`{}` is derived, but no clause defines its result: state the body as `ensures ret == <expr>` (the compiler has nothing else to build it from)",
+                        decl.name.name
+                    ),
+                )
+                .with_subcode("DERIVED_UNDEFINED"),
+            );
+            return None;
+        };
+        let consts: BTreeSet<String> = decl
+            .generics
+            .params
+            .iter()
+            .filter_map(|param| match param {
+                GenericParam::Const(id, _) => Some(id.name.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(name) = const_parameter(&term, &consts) {
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Contract,
+                    term.span,
+                    format!(
+                        "`{}` is derived, but the expression that defines its result names the const parameter `{name}`, which is a type-level quantity: a body has no binding for it. State the result in terms the body can compute, or write the body",
+                        decl.name.name
+                    ),
+                )
+                .with_subcode("DERIVED_BODY"),
+            );
+            return None;
+        }
+        let span = term.span;
+        Some(Block {
+            stmts: Vec::new(),
+            tail: Some(Box::new(term)),
+            span,
+        })
+    }
+
+    /// A primitive boundary written as a number is rejected: the constant says
+    /// which type it bounds, and it cannot drift from that type.
+    fn reject_magic_bounds(&mut self, decl: &FnDecl) {
+        let mut env = BTreeMap::new();
+        for param in &decl.params {
+            if let ParamKind::Named { name, ty, .. } = &param.kind {
+                env.insert(name.name.clone(), ty.clone());
+            }
+        }
+        if let Some(ret) = &decl.ret {
+            if let [component] = ret.components.as_slice() {
+                env.insert("ret".to_string(), component.ty.clone());
+            }
+        }
+        let mut terms: Vec<&Expr> = Vec::new();
+        terms.extend(decl.clauses.requires.iter());
+        terms.extend(decl.clauses.ensures.iter());
+        terms.extend(decl.clauses.cost.iter().map(|bound| &bound.expr));
+        if let Some((meas, _)) = &decl.clauses.meas {
+            terms.push(meas);
+        }
+        for term in terms {
+            if let Some((value, spelling, span)) = magic_bound(term, &env) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Contract,
+                        span,
+                        format!(
+                            "`{value}` is the boundary of the type it is compared with, written as a number; write `{spelling}` instead — the constant names the type and cannot drift from it"
+                        ),
+                    )
+                    .with_subcode("MAGIC_BOUND"),
+                );
+            }
+        }
+    }
+
+    /// The function's clauses with integer constants replaced by their values.
+    ///
+    /// `None` when no clause mentions one: the substitution is for constants, and
+    /// an ordinary contract is not rewritten at all.
+    fn const_clauses(&self, decl: &FnDecl) -> Option<Clauses> {
+        let bound: BTreeSet<String> = decl
+            .params
+            .iter()
+            .filter_map(|param| match &param.kind {
+                ParamKind::Named { name, .. } => Some(name.name.clone()),
+                _ => None,
+            })
+            .collect();
+        let table = self.table;
+        let module = self.module.as_slice();
+        let mut changed = false;
+        let mut rewrite = |term: &Expr| {
+            let new = const_substituted(term, table, module, &bound);
+            changed |= new.is_some();
+            new.unwrap_or_else(|| term.clone())
+        };
+        let requires: Vec<Expr> = decl.clauses.requires.iter().map(&mut rewrite).collect();
+        let ensures: Vec<Expr> = decl.clauses.ensures.iter().map(&mut rewrite).collect();
+        let cost: Vec<CostBound> = decl
+            .clauses
+            .cost
+            .iter()
+            .map(|bound| {
+                let expr = rewrite(&bound.expr);
+                CostBound {
+                    expr,
+                    ..bound.clone()
+                }
+            })
+            .collect();
+        let meas = decl.clauses.meas.as_ref().map(|(expr, why)| {
+            let expr = rewrite(expr);
+            (Box::new(expr), why.clone())
+        });
+        if !changed {
+            return None;
+        }
+        Some(Clauses {
+            requires,
+            ensures,
+            cost,
+            meas,
+            ..decl.clauses.clone()
+        })
+    }
+
+    /// Whether the VM has storage this type can be written through: a handle in
+    /// both executors (`Arr`, `String`, `Vec`, a buffer), or an aggregate image
+    /// in the arena, which the VM materialises for every `repr(C)` aggregate
+    /// (DEVIATIONS D-79). A scalar and an enum are values on both sides of a
+    /// call and have no address to borrow.
+    /// Why a projection borrow has no address, said as the fix rather than as a
+    /// fact: an aggregate without `repr("C")` has no layout to address, while a
+    /// scalar element has no address in LIR at all (there is no instruction that
+    /// forms a pointer to a sub-object).
+    fn projection_borrow_hint(&self, ty: &Type) -> String {
+        let name = head_name(ty);
+        if self.table.structs.contains_key(&name) {
+            return "An aggregate needs a layout to have an address: annotate it \
+                    `#[repr(\"C\")]`, take the borrow of a whole `mut` value, or write the field \
+                    inside the callee and return the value (DEVIATIONS D-79)"
+                .to_string();
+        }
+        if self.table.enums.contains_key(&name) {
+            return "An enum is carried as a value in both executors: take the borrow of a whole \
+                    `mut` value, or write the field inside the callee and return the value \
+                    (DEVIATIONS D-79)"
+                .to_string();
+        }
+        "A scalar element has no address to borrow: LIR has no instruction that forms a \
+         pointer to a sub-object, so pass the whole `mut` value or have the callee return the \
+         new element (DEVIATIONS D-82)"
+            .to_string()
+    }
+
+    fn value_has_address(&self, ty: &Type) -> bool {
+        if is_addressable_at_runtime(ty) {
+            return true;
+        }
+        let name = head_name(ty);
+        self.table
+            .structs
+            .get(&name)
+            .map(|info| info.repr_c)
+            .unwrap_or(false)
+    }
+
+    /// What the exit must carry back for `&mut` parameters the caller holds no
+    /// address for. A `&mut Arr`, `&mut String`, `&mut Vec` or buffer is a
+    /// pointer in both executors, so writing through it already reaches the
+    /// owner. A `&mut` of an *aggregate* (struct, enum, tuple) is a copy in the
+    /// VM's frame: the native side writes through the pointer, so the update has
+    /// to travel back through the exit terminator or the two executors would
+    /// disagree (DEVIATIONS D-79). The value recorded is the one the binding
+    /// holds at *this* exit, which is why the snapshot is taken here and not
+    /// once per function.
+    fn ret_writebacks(&self) -> Vec<(u32, ValueId)> {
+        let mut out = Vec::new();
+        for (index, param) in self.params.iter().enumerate() {
+            let TypeKind::Borrow {
+                mutable: true,
+                inner,
+                ..
+            } = &param.ty.kind
+            else {
+                continue;
+            };
+            if self.value_has_address(inner) {
+                continue;
+            }
+            if let Some(bind) = self.lookup(&param.name) {
+                if let Operand::Value(id) = bind.op {
+                    out.push((index as u32, id));
+                }
+            }
+        }
+        out
+    }
+
     pub fn lower_fn(&mut self, decl: &FnDecl, kind: FnKind) -> Option<CoreFn> {
+        self.reject_magic_bounds(decl);
+        // A constant named in a clause reaches the solver as its value; this is
+        // the only rewrite, and everything after it sees an ordinary contract.
+        let substituted;
+        let decl = match self.const_clauses(decl) {
+            Some(clauses) => {
+                substituted = FnDecl {
+                    clauses,
+                    ..decl.clone()
+                };
+                &substituted
+            }
+            None => decl,
+        };
+        // A derived function has no body in the source; the body is the term its
+        // contract defines the result by. Everything below — typing, effects,
+        // cost, both executors, the obligations — sees an ordinary function.
+        let synthesized;
+        let decl = if decl.derived {
+            let body = self.derived_body(decl)?;
+            synthesized = FnDecl {
+                body,
+                derived: false,
+                ..decl.clone()
+            };
+            &synthesized
+        } else {
+            decl
+        };
         let entry = self.new_region("entry");
         self.cur = self.index_of(entry);
         self.ctx = vec![match kind {
@@ -6520,6 +8346,7 @@ impl<'a> Lowerer<'a> {
         self.quantified_requires.clear();
         self.loop_invariants.clear();
         self.quantifier_candidates.clear();
+        self.quantifier_candidate_texts.clear();
         self.quantified_error_reported = false;
         self.next_quantifier = 0;
         self.shadow_names.clear();
@@ -6610,6 +8437,7 @@ impl<'a> Lowerer<'a> {
                             mode,
                         });
                         self.declare("self", ty_self, Operand::Value(v), Label::Public, false);
+                        self.mark_param("self");
                         self.binding_span("self", p.span);
                         self.mark_declared("self");
                         continue;
@@ -6636,6 +8464,7 @@ impl<'a> Lowerer<'a> {
                 vec![],
             );
             self.declare(&name, ty.clone(), Operand::Value(v), Label::Public, false);
+            self.mark_param(&name);
             self.binding_span(&name, p.span);
             self.mark_declared(&name);
             self.push_binding_facts(&name, &ty);
@@ -6762,20 +8591,17 @@ impl<'a> Lowerer<'a> {
                         .with_subcode("TYPE_MISMATCH"),
                     );
                 }
-                if !matches!(v.ty.kind, TypeKind::Never)
-                    && !matches!(self.current_term(), Terminator::Ret(_))
-                    && !matches!(self.current_term(), Terminator::Stop(_))
-                    && !matches!(self.current_term(), Terminator::Yield(_))
-                {
+                if !matches!(v.ty.kind, TypeKind::Never) && !self.diverges() {
                     let args = self.value_list(&v);
                     let cur = self.regions[self.cur].id;
-                    self.set_term(cur, Terminator::Ret(args));
+                    let writebacks = self.ret_writebacks();
+                    self.set_term(cur, Terminator::Ret(args, writebacks));
                 }
             }
             Err(d) => {
                 self.diags.push(d);
                 let cur = self.regions[self.cur].id;
-                self.set_term(cur, Terminator::Ret(vec![]));
+                self.set_term(cur, Terminator::Ret(vec![], Vec::new()));
             }
         }
         let eff = decl
@@ -6800,7 +8626,7 @@ impl<'a> Lowerer<'a> {
                 .map(|c| (format!("{:?}", c.dim).to_lowercase(), expr_text(&c.expr)))
                 .collect(),
         };
-        if std::env::var_os("LAT_DUMP_PRE").is_some() {
+        if lattice_ast::debug::dump("PRE") {
             for r in &f.regions {
                 eprintln!(
                     "PRE R{} params {:?}",
@@ -6824,7 +8650,7 @@ impl<'a> Lowerer<'a> {
         }
         crate::sew::thread_region_params(&mut f, &self.value_ty);
         self.finalize_metadata(&mut f);
-        if std::env::var_os("LAT_DUMP_CORE").is_some() {
+        if lattice_ast::debug::dump("CORE") {
             eprintln!(
                 "fn {} params {:?}",
                 f.name,
@@ -7149,10 +8975,28 @@ impl<'a> Lowerer<'a> {
     /// has a well-defined source value even when the aggregate itself has no
     /// linear arithmetic representation.
     fn is_enum_projection(&self, value: ValueId) -> bool {
-        self.regions
-            .iter()
-            .flat_map(|region| region.instrs.iter())
-            .any(|ins| ins.result == Some(value) && matches!(ins.op, Op::Project { .. }))
+        // By producer, not by scanning the function: this runs for every binding,
+        // and a scan per binding was quadratic in the function's size (D-72).
+        self.instruction_of(value)
+            .is_some_and(|ins| matches!(ins.op, Op::Project { .. }))
+    }
+
+    /// Materialise an operand in a named region instead of the current one.
+    ///
+    /// A join parameter needs a value on *every* incoming edge, so the arm that
+    /// only bound a constant — the arm that did not assign the variable — has to
+    /// carry that constant into the join.  Emitting the `Ghost` that holds it in
+    /// the other region is what gives the phi a real second argument.
+    fn materialise_in(&mut self, region: RegionId, op: &Operand, ty: &Type) -> ValueId {
+        let saved = self.cur;
+        self.cur = self.index_of(region);
+        let value = self.materialise(&Typed {
+            op: op.clone(),
+            ty: ty.clone(),
+            label: Label::Public,
+        });
+        self.cur = saved;
+        value
     }
 
     fn materialise(&mut self, v: &Typed) -> ValueId {
@@ -7246,11 +9090,13 @@ impl<'a> Lowerer<'a> {
                 ty,
                 value,
                 by,
+                mutable,
                 span,
             } => {
                 if let Some(t) = ty {
                     check_literal_against(t, value)?;
                 }
+                let declared_mutable = *mutable;
                 // A `par` introduces its lane names in the enclosing scope. If
                 // this `let` pattern binds those same names, let the pattern do
                 // the binding instead of declaring each name a second time.
@@ -7271,6 +9117,19 @@ impl<'a> Lowerer<'a> {
                 });
                 let ty = ty.unwrap_or_else(|| Type::unit(*span));
                 self.bind_pattern(pattern, ty.clone(), v.op.clone(), v.label)?;
+                // A view keeps its owner's bytes, so the owner's death is the view's
+                // death. Recorded at the binding because that is where a place gets a
+                // name to expire (D-67).
+                if let (Pattern::Bind(name), Some(owner)) =
+                    (pattern, Self::view_owner_of(value, &ty))
+                {
+                    self.mark_view(&name.name, &owner);
+                }
+                if let Pattern::Bind(name) = pattern {
+                    if declared_mutable {
+                        self.mark_mutable(&name.name, true);
+                    }
+                }
                 let rebound = self.rebound_ghost.clone();
                 self.record_value_facts(pattern, value, &ty, &rebound);
                 self.link_call_result_for_value(pattern, value, &v);
@@ -7285,6 +9144,12 @@ impl<'a> Lowerer<'a> {
                 }
                 Ok(Typed::unit(*span))
             }
+            Stmt::AssignPlace {
+                place,
+                op,
+                value,
+                span,
+            } => self.lower_place_assign(place, *op, value, *span),
             Stmt::Assign { name, value, span } => {
                 if self.fixed.contains(&name.name) {
                     return Err(Diagnostic::new(
@@ -7295,12 +9160,35 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_ASSIGNABLE"));
                 }
                 let existing = self.lookup(&name.name).cloned();
+                // §3.4: `p = e` needs a `mut` root, and a bare local is a place
+                // as much as `p.f` or `p[i]` is — the rule cannot depend on the
+                // shape of the enclosing body, which is exactly how it used to
+                // be missed (D-90).  Two bindings are outside its reach: a loop
+                // slot the compiler declared (it is assigned by contract) and a
+                // parameter (a parameter list has no `mut` position, so asking
+                // for one is not something a program could satisfy).
                 if let Some(b) = existing.as_ref() {
+                    if !b.mutable && !b.param {
+                        return Err(Diagnostic::new(
+                            ErrorCode::MutBorrow,
+                            name.span,
+                            format!(
+                                "`{}` is not declared `mut`, so it cannot be reassigned (§3.4); \
+                                 declare it as `let mut {} = …`",
+                                name.name, name.name
+                            ),
+                        )
+                        .with_subcode("IMMUTABLE_PLACE"));
+                    }
                     check_literal_against(&b.ty, value)?;
                 }
                 let v = self.lower_expr_expected(value, existing.as_ref().map(|b| &b.ty))?;
                 if let Some(b) = existing.as_ref() {
                     self.check_typed(&b.ty, &v, value)?;
+                }
+                // Reassigning an owner replaces the storage its views point into.
+                if existing.as_ref().is_some_and(|b| b.owns) {
+                    self.expire_views_of(&name.name, "reassigned");
                 }
                 let existing = self.lookup(&name.name).cloned();
                 match existing {
@@ -7490,7 +9378,8 @@ impl<'a> Lowerer<'a> {
                 self.check_return_ensures(values, *span);
                 self.check_exit_leaks();
                 let cur = self.regions[self.cur].id;
-                self.set_term(cur, Terminator::Ret(args));
+                let writebacks = self.ret_writebacks();
+                self.set_term(cur, Terminator::Ret(args, writebacks));
                 Ok(Typed::never(*span))
             }
             Stmt::Break { values, span } => {
@@ -8154,6 +10043,36 @@ impl<'a> Lowerer<'a> {
         self.lower_expr_expected(e, expected)
     }
 
+    /// The `Result`/`Option` shape that a `?`/`try` operand must have, derived
+    /// from the expression's expected type and the enclosing function's
+    /// declared return type.
+    ///
+    /// `let o: Outer = try from_json(s) else |e| …` states the *ok* type, not
+    /// the operand's type. Without this, a generic whose only occurrence is
+    /// the result (`from_json[T]`) cannot be inferred at all and the raw
+    /// template `T` reaches the derived-schema validation.
+    fn propagate_operand_type(&self, span: Span, open_error: bool) -> Option<Type> {
+        let want = self.expected.clone()?;
+        let ret_head = self.ret_ty.first().map(head_name).unwrap_or_default();
+        if head_name(&want) == ret_head {
+            return None;
+        }
+        // `try … else` handles the error itself, so the operand's error type is
+        // free when the function does not return `Result`/`Option`. `?` hands
+        // it to the caller, so only the function's own error type is right.
+        let error = match (ret_head.as_str(), open_error) {
+            ("Result", _) => crate::types::type_args(self.ret_ty.first()?)
+                .get(1)
+                .cloned()?,
+            (_, true) => TypeArg::Type(path_type("?", span)),
+            _ => return None,
+        };
+        if ret_head == "Option" {
+            return Some(named_type("Option", vec![TypeArg::Type(want)], span));
+        }
+        Some(named_type("Result", vec![TypeArg::Type(want), error], span))
+    }
+
     fn lower_expr_expected(
         &mut self,
         e: &Expr,
@@ -8170,6 +10089,22 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_expr(&mut self, e: &Expr) -> Result<Typed, Diagnostic> {
+        // §7.1: an `unsafe` block was lowered as a plain block. The oracle's
+        // trust was claimed, nothing was checked differently, and the
+        // certificate did not mention it. Refuse it until §7.1 exists (D-87,
+        // DIRECTION §10.5).
+        if let ExprKind::UnsafeBlock(_) = &e.kind {
+            return Err(Diagnostic::new(
+                ErrorCode::RawEscape,
+                e.span,
+                "an `unsafe` block is §7.1 surface and this build has no semantics for it \
+                 (D-87): the block would be checked as ordinary safe code, so the guarantee it \
+                 names would be claimed and not proved. Remove the block; safe code needs no \
+                 oracle"
+                    .to_string(),
+            )
+            .with_subcode("RAW_ESCAPE"));
+        }
         // Destination patterns apply only to the top-level `par` being lowered.
         // Taking the option here also prevents a nested `par` in a call or
         // tuple from accidentally inheriting its parent's pattern.
@@ -8180,6 +10115,7 @@ impl<'a> Lowerer<'a> {
             None
         };
         match &e.kind {
+            ExprKind::Array { elems } => self.lower_array_literal(elems, e.span),
             ExprKind::Lit(l) => {
                 let mut t = self.lower_lit(l, e.span);
                 if let (
@@ -8218,6 +10154,9 @@ impl<'a> Lowerer<'a> {
                         _ => {}
                     }
                 }
+                if let Some((ty, value)) = primitive_bound(path, args) {
+                    return Ok(Typed::lit(LitVal::Int(value), path_type(&ty, e.span)));
+                }
                 let name = path
                     .segments
                     .first()
@@ -8231,6 +10170,14 @@ impl<'a> Lowerer<'a> {
                     return self.lower_variant_call(&en, &vn, &[], args, e.span);
                 }
                 if let Some(ty) = self.table.constant(&self.module, path) {
+                    // An integer constant is its value, everywhere: a symbol here
+                    // would leave `ret` opaque to the solver, so `requires x <= M`
+                    // would say nothing about the number `M` stands for (D-74).
+                    if path.segments.len() == 1 {
+                        if let Some(value) = self.table.const_value(&self.module, path) {
+                            return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
+                        }
+                    }
                     return Ok(Typed {
                         op: Operand::Lit(LitVal::Sym(path.text())),
                         ty: ty.clone(),
@@ -8255,7 +10202,7 @@ impl<'a> Lowerer<'a> {
                         label: Label::Public,
                     });
                 }
-                let _ = args;
+                let _args = args;
                 Err(self.unknown_name(&path.text(), e.span))
             }
             ExprKind::Block(b) => self.lower_block(b),
@@ -8681,7 +10628,11 @@ impl<'a> Lowerer<'a> {
                 pattern,
                 handler,
             } => {
-                let t = self.lower_expr(expr)?;
+                let want = self.propagate_operand_type(e.span, true);
+                let t = match &want {
+                    Some(want) => self.lower_expr_expected(expr, Some(want))?,
+                    None => self.lower_expr(expr)?,
+                };
                 if !self.unknown_type(&t.ty)
                     && !matches!(head_name(&t.ty).as_str(), "Result" | "Option")
                 {
@@ -8792,7 +10743,7 @@ impl<'a> Lowerer<'a> {
                 let saved_quantified_requires = self.quantified_requires.clone();
                 let saved_entry_ghost = self.entry_ghost.clone();
                 self.cur = self.index_of(err_reg);
-                self.hyps = saved_hyps.clone();
+                self.hyps.assign(saved_hyps.clone());
                 self.ranges = saved_ranges.clone();
                 self.contract_defs = saved_contract_defs.clone();
                 self.quantified_requires = saved_quantified_requires.clone();
@@ -8871,7 +10822,7 @@ impl<'a> Lowerer<'a> {
                     self.quantified_requires =
                         intersect_exprs(&[success.3.clone(), handler.3.clone()]);
                 } else {
-                    self.hyps = saved_hyps;
+                    self.hyps.assign(saved_hyps);
                     self.ranges = saved_ranges;
                     self.contract_defs = saved_contract_defs;
                     self.quantified_requires = saved_quantified_requires;
@@ -8986,7 +10937,11 @@ impl<'a> Lowerer<'a> {
                     )
                     .with_subcode("PROPAGATE_CONTEXT"));
                 }
-                let t = self.lower_expr(inner)?;
+                let want = self.propagate_operand_type(e.span, false);
+                let t = match &want {
+                    Some(want) => self.lower_expr_expected(inner, Some(want))?,
+                    None => self.lower_expr(inner)?,
+                };
                 // §3.3: `E2 == E`, or `E2: From[E]`. A `From` impl cannot be
                 // written in the surface grammar yet (`ImplDecl` takes a bare
                 // `Path` as trait, §3.1), so a mismatch between two known,
@@ -9070,7 +11025,7 @@ impl<'a> Lowerer<'a> {
                 // Same error type: the failing value already has the return
                 // type. Otherwise `Err(From::from(payload))` (§3.3).
                 match &convert {
-                    None => self.set_term(err_reg, Terminator::Ret(vec![base])),
+                    None => self.set_term(err_reg, Terminator::Ret(vec![base], Vec::new())),
                     Some(dst) => {
                         self.cur = self.index_of(err_reg);
                         let src_ty = result_error_name(&t.ty).unwrap_or_default();
@@ -9112,7 +11067,7 @@ impl<'a> Lowerer<'a> {
                             e.span,
                         );
                         let errv = self.materialise(&err);
-                        self.set_term(err_reg, Terminator::Ret(vec![errv]));
+                        self.set_term(err_reg, Terminator::Ret(vec![errv], Vec::new()));
                     }
                 }
                 // The payload exists only on the success path (`None` has none).
@@ -9157,23 +11112,21 @@ impl<'a> Lowerer<'a> {
                     label: t.label,
                 })
             }
-            ExprKind::MacroCall { name, .. } => {
-                // Builtin forms are validated by the parser (§3.4); their
-                // lowering is not implemented yet (D-35), so they are reported
-                // as such rather than as an unknown user macro.
-                let (msg, sub) = if lattice_parser::builtin_fmt::is_builtin(&name.name) {
-                    (
-                        format!("builtin `{}!` is recognised and validated, but its String/core::fmt expansion is not implemented yet", name.name),
-                        "BUILTIN_UNLOWERED",
-                    )
-                } else {
-                    (
+            ExprKind::MacroCall { name, tokens, .. } => {
+                // The five builtin formatting forms are not user macros: the
+                // parser validates them at the literal (§3.4) and this pass
+                // expands them into `String` assembly and one write (§12.2).
+                if lattice_parser::builtin_fmt::is_builtin(&name.name) {
+                    return self.lower_builtin_fmt(name, tokens, e.span);
+                }
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Macro,
+                        name.span,
                         format!("macro `{}` was not expanded before lowering", name.name),
-                        "UNEXPANDED",
                     )
-                };
-                self.diags
-                    .push(Diagnostic::new(ErrorCode::Macro, name.span, msg).with_subcode(sub));
+                    .with_subcode("UNEXPANDED"),
+                );
                 Ok(Typed::unit(e.span))
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
@@ -9306,6 +11259,47 @@ impl<'a> Lowerer<'a> {
                         span,
                     ),
                 };
+                // A `&mut` of a *projection* (`&mut h.inner`, `&mut xs[i]`)
+                // is only sound when the value sits at a stable address in both
+                // executors. An addressable value (`Arr`, `String`, `Vec`, a
+                // buffer) already is one, so passing the projection by value is
+                // passing the handle. Anything else is a copy in the callee
+                // while native writes through a pointer into the caller's
+                // storage: refuse it instead of letting the executors disagree
+                // (DEVIATIONS D-79).
+                if *op == UnOp::MutRef {
+                    let whole_value = matches!(
+                        &expr.kind,
+                        ExprKind::Path { path, args }
+                            if args.is_empty() && path.segments.len() == 1
+                    ) || matches!(
+                        &expr.kind,
+                        ExprKind::Unary {
+                            op: UnOp::Deref,
+                            ..
+                        }
+                    );
+                    if !whole_value {
+                        if let TypeKind::Borrow { inner, .. } = &ty.kind {
+                            if !self.value_has_address(inner) {
+                                return Err(Diagnostic::new(
+                                    ErrorCode::MutBorrow,
+                                    span,
+                                    format!(
+                                        "`&mut` of a projection has no address for `{}`: a write \
+                                         through this borrow would stay in the callee's copy \
+                                         while native writes into `{}` itself (DEVIATIONS D-79). \
+                                         {}",
+                                        inner.describe(),
+                                        expr_text(expr),
+                                        self.projection_borrow_hint(inner)
+                                    ),
+                                )
+                                .with_subcode("THROUGH_BORROW"));
+                            }
+                        }
+                    }
+                }
                 Ok(Typed {
                     op: t.op,
                     ty,
@@ -9328,11 +11322,7 @@ impl<'a> Lowerer<'a> {
             if !visiting.insert(value) {
                 return None;
             }
-            let ins = lowerer
-                .regions
-                .iter()
-                .flat_map(|region| region.instrs.iter())
-                .find(|ins| ins.result == Some(value))?;
+            let ins = lowerer.instruction_of(value)?;
             let result = match &ins.op {
                 Op::Ghost { .. } => match ins.lits.first() {
                     Some(LitVal::Float(value)) => Some(*value),
@@ -9381,29 +11371,24 @@ impl<'a> Lowerer<'a> {
     /// chain reduces to a constant.
     fn equality_rhs(&self, name: &str) -> Option<LinExpr> {
         let mut fallback = None;
-        for hypothesis in &self.hyps {
+        for position in self.hyps.positions(name).iter().copied() {
+            let hypothesis = &self.hyps[position];
             if hypothesis.coeffs.get(name) != Some(&1) {
                 continue;
             }
-            let Some(reverse) = hypothesis.clone().checked_neg() else {
-                continue;
-            };
-            if !self.hyps.iter().any(|candidate| {
-                candidate.coeffs == reverse.coeffs && candidate.constant == reverse.constant
-            }) {
+            if !self.hyps.contains_negation_at(position) {
                 continue;
             }
-            let Some(rhs) = LinExpr::var(name).checked_sub(hypothesis) else {
-                continue;
-            };
             // Destination linking may add `x = field` before the contract's
             // `field = constant`.  Prefer the constant equation so resolving
-            // `x` does not get stuck on the linking cycle.
-            if rhs.coeffs.is_empty() {
-                return Some(rhs);
+            // `x` does not get stuck on the linking cycle. `name - hypothesis`
+            // has no variables left exactly when the hypothesis mentions nothing
+            // but `name`, so that case needs no subtraction at all.
+            if hypothesis.coeffs.len() == 1 {
+                return hypothesis.constant.checked_neg().map(LinExpr::constant);
             }
             if fallback.is_none() {
-                fallback = Some(rhs);
+                fallback = LinExpr::var(name).checked_sub(hypothesis);
             }
         }
         fallback
@@ -9477,21 +11462,32 @@ impl<'a> Lowerer<'a> {
             expr = definition;
         }
         let expr = &expr;
-        let mut contexts: Vec<Vec<LinExpr>> = self
-            .require_cases
-            .iter()
-            .map(|case| {
-                let mut context = self.hyps.clone();
-                context.extend(case.iter().cloned());
-                context
-            })
-            .collect();
-        if contexts.is_empty() {
-            contexts.push(self.hyps.clone());
-        }
+        // The context is only needed to decide the sign of a division, and a
+        // division is rare. It used to be cloned for every operand of every
+        // arithmetic operation — two full copies of the hypothesis list per
+        // `a + b` — so the cost of `lat check` followed the program prefix again
+        // through the back door (D-72). It is built on first use now, and never
+        // for an expression without a division.
+        let contexts: std::cell::RefCell<Option<Vec<Vec<LinExpr>>>> = std::cell::RefCell::new(None);
         let mut axioms = Vec::new();
         let rewritten = div_rewrite_with_sign(expr, &mut axioms, &|num| {
-            division_sign_across(num, &contexts)
+            let mut slot = contexts.borrow_mut();
+            let built = slot.get_or_insert_with(|| {
+                let mut out: Vec<Vec<LinExpr>> = self
+                    .require_cases
+                    .iter()
+                    .map(|case| {
+                        let mut context = self.hyps.clone();
+                        context.extend(case.iter().cloned());
+                        context
+                    })
+                    .collect();
+                if out.is_empty() {
+                    out.push(self.hyps.clone());
+                }
+                out
+            });
+            division_sign_across(num, built)
         });
         match rewritten.and_then(|e| lin_of(&e)) {
             Some(linear) => (self.resolve_linear_form(linear), axioms),
@@ -9530,6 +11526,10 @@ impl<'a> Lowerer<'a> {
     /// same widths: erasure types the instruction, the VM truncates/extends, and
     /// the backend emits `zext`/`sext`/`trunc` instead of an ill-typed `add`.
     fn unify_operands(&mut self, a: &Typed, b: &Typed, span: Span) -> (ValueId, ValueId, Type) {
+        // `x + 1` with `x: &u64` reads the value: the borrow of a `Copy` scalar
+        // is the scalar itself, so this re-labels the operand and emits no
+        // instruction (DEVIATIONS D-79).
+        let (a, b) = (&read_through(a), &read_through(b));
         // §2: an unsuffixed literal is a typing variable solved by its context.
         // `a + 1` with `a: u32` therefore runs at `u32` — taking the literal's
         // default `i64` as the common type would widen the whole expression and
@@ -9624,6 +11624,10 @@ impl<'a> Lowerer<'a> {
     }
 
     fn check_binary(&self, op: &BinOp, a: &Typed, b: &Typed, span: Span) -> Result<(), Diagnostic> {
+        // The operands are checked under the scalars their borrows stand for:
+        // `x + 1` with `x: &u64` is arithmetic on the value the borrow reads
+        // (DEVIATIONS D-79).
+        let (a, b) = (&read_through(a), &read_through(b));
         if self.unknown_type(&a.ty) || self.unknown_type(&b.ty) {
             return Ok(());
         }
@@ -9714,9 +11718,344 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Lower `Place AssignOp Expr ";"` (§3.1, §3.4).
+    ///
+    /// The place is walked once: field reads and the index `Op::Read` are
+    /// emitted here, so an index subexpression is evaluated exactly once even
+    /// for a compound operator, and the §3.3 obligations of `p[i]` are
+    /// discharged by the same code that guards a read. The store then rebuilds
+    /// the aggregate outwards — `Op::FieldSet` for a field, `Op::Write` for an
+    /// index — and the root binding is rebound to the outermost result, which is
+    /// what makes the update visible to the rest of the function.
+    fn lower_place_assign(
+        &mut self,
+        place: &lattice_ast::surface::Place,
+        op: lattice_ast::surface::AssignOp,
+        value: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let root = place.root.name.clone();
+        let Some(binding) = self.lookup(&root).cloned() else {
+            return Err(self.unknown_name(&root, place.root.span));
+        };
+        if self.fixed.contains(&root) {
+            return Err(Diagnostic::new(
+                ErrorCode::Borrow,
+                span,
+                format!("`{root}` is a loop index and is not assignable"),
+            )
+            .with_subcode("NOT_ASSIGNABLE"));
+        }
+        // A store through a borrow writes into the *owner's* storage, so it is
+        // legal exactly when both executors have such storage: `&mut Arr`,
+        // `&mut String`, `&mut Vec`, `&mut StringBuf`/`ByteBuf`, `&mut Bytes`
+        // and `&mut [T]` all erase to a handle (`LirTy::Ptr`), and the VM and the
+        // native backend then write through the same thing. A `&mut` of a
+        // *value* aggregate (a struct or an enum, carried as `Value::Agg` in the
+        // VM) still has no address on the VM side, so it stays refused rather
+        // than silently diverging (DEVIATIONS D-79).
+        let mutably_borrowed = match &binding.ty.kind {
+            TypeKind::Borrow {
+                mutable: true,
+                inner,
+                ..
+            } => Some((**inner).clone()),
+            TypeKind::Borrow { inner, .. } => {
+                return Err(Diagnostic::new(
+                    ErrorCode::MutBorrow,
+                    place.root.span,
+                    format!(
+                        "`{root}` is a shared borrow (`{}`), so it cannot be written; take the \
+                         parameter as `&mut` instead (§4.2)",
+                        inner.describe()
+                    ),
+                )
+                .with_subcode("THROUGH_BORROW"));
+            }
+            _ => None,
+        };
+        // A `&mut` of any type is writable now: a pointee with an address writes
+        // through it in both executors, and an aggregate the VM carries by value
+        // travels back through the exit terminator, which the caller applies to
+        // its own operand (DEVIATIONS D-79).
+        // §3.4: "the root of `p` must be `mut` (`E2007` otherwise)". A `&mut`
+        // borrow *is* that permission — the owner had to be `mut` where the
+        // borrow was taken — so only a plain binding has to be declared `mut`.
+        if !binding.mutable && mutably_borrowed.is_none() {
+            return Err(Diagnostic::new(
+                ErrorCode::MutBorrow,
+                place.root.span,
+                format!(
+                    "the root of an assignment place must be declared `mut`: `{root}` is not, so \
+                     assigning into its fields or elements would mutate it (§3.4)"
+                ),
+            )
+            .with_subcode("IMMUTABLE_PLACE"));
+        }
+        let place_ty = self.place_type(place).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("the assignment place `{root}` has no closed type"),
+            )
+            .with_subcode("TYPE_MISMATCH")
+        })?;
+        // §3.4: the old value of the place must already have been consumed — a
+        // live `own` slot is a leak, and Copy values may be overwritten freely.
+        if self.table.is_linear(&place_ty) {
+            return Err(Diagnostic::new(
+                ErrorCode::Leak,
+                span,
+                format!(
+                    "assignment to `{}` replaces a live `own` value; consume it first (§3.4)",
+                    expr_text(&place.as_expr())
+                ),
+            )
+            .with_subcode("LEAK"));
+        }
+        // §3.4: "`e` is evaluated first". Both operators pay it before the
+        // place's projections are read, so a printing value and a printing index
+        // appear in that order and the old value of the place is still there
+        // when the new one is computed.
+        let written = self.lower_expr_expected(value, Some(&place_ty))?;
+        // Walk the place: reads and index operands, once, in source order.
+        let mut base = self.use_binding(&root, place.root.span, false)?;
+        let mut prefix = Expr::new(
+            ExprKind::Path {
+                path: Path::new(vec![place.root.clone()], place.root.span),
+                args: Vec::new(),
+            },
+            place.root.span,
+        );
+        let mut stores: Vec<PlaceStore> = Vec::new();
+        for step in &place.steps {
+            match step {
+                lattice_ast::surface::PlaceStep::Field(field) => {
+                    let base_ty = base.ty.clone();
+                    let head = head_name(&base_ty);
+                    let Some(info) = self.table.structs.get(&head) else {
+                        return Err(
+                            self.unknown_name(&format!("{head}.{}", field.name), field.span)
+                        );
+                    };
+                    let Some(index) = info.fields.iter().position(|(n, _)| n == &field.name) else {
+                        return Err(
+                            self.unknown_name(&format!("{head}.{}", field.name), field.span)
+                        );
+                    };
+                    let field_ty = info
+                        .fields
+                        .get(index)
+                        .map(|(_, ty)| {
+                            let subs = info
+                                .generic_arities
+                                .iter()
+                                .zip(type_args(&base_ty))
+                                .map(|(n, a)| (n.clone(), a.clone()))
+                                .collect();
+                            substitute(ty, &subs)
+                        })
+                        .unwrap_or_else(|| path_type("?", field.span));
+                    let operand = self.materialise(&base);
+                    let v = self.emit_typed(
+                        Op::Field {
+                            index: index as u32,
+                            ty: head.clone(),
+                        },
+                        vec![operand],
+                        vec![LitVal::Sym(field.name.clone())],
+                        field_ty.clone(),
+                    );
+                    base = Typed {
+                        op: Operand::Value(v),
+                        ty: field_ty,
+                        label: base.label,
+                    };
+                    stores.push(PlaceStore::Field {
+                        index: index as u32,
+                        base: operand,
+                        base_ty,
+                    });
+                    prefix = Expr::new(
+                        ExprKind::Field {
+                            recv: Box::new(prefix),
+                            name: field.clone(),
+                        },
+                        span,
+                    );
+                }
+                lattice_ast::surface::PlaceStep::Index(index) => {
+                    let parts = self.lower_index_parts(
+                        &prefix,
+                        Some(base.clone()),
+                        index,
+                        &None,
+                        &None,
+                        span,
+                    )?;
+                    let (read_base, read_index, elem_ty, label) = match parts {
+                        IndexPlace::Element {
+                            base,
+                            index,
+                            elem_ty,
+                            label,
+                            vec,
+                        } => {
+                            if vec {
+                                // The vector runtime has no element-write
+                                // accessor: `xs[i] = e` would write the handle's
+                                // header. Refused rather than silently wrong
+                                // (DEVIATIONS D-98).
+                                return Err(Diagnostic::new(
+                                    ErrorCode::Type,
+                                    span,
+                                    "assigning into a `Vec` element is not supported: the \
+                                     vector runtime exposes no element write, so `xs[i] = e` \
+                                     would overwrite the handle's header; rebuild the vector \
+                                     with `push`/`insert`/`remove`/`pop` instead",
+                                )
+                                .with_subcode("VEC_ELEMENT"));
+                            }
+                            (base, index, elem_ty, label)
+                        }
+                        IndexPlace::Slice(_) => {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                index.span,
+                                "a slice view is not an assignable place: `p[lo..hi] = e` has no \
+                                 element to store into",
+                            )
+                            .with_subcode("NOT_ASSIGNABLE"));
+                        }
+                    };
+                    let v = self.emit_typed(
+                        Op::Read {
+                            ty: type_key(&elem_ty),
+                        },
+                        vec![read_base, read_index],
+                        vec![],
+                        elem_ty.clone(),
+                    );
+                    let base_ty = base.ty.clone();
+                    stores.push(PlaceStore::Index {
+                        base: read_base,
+                        index: read_index,
+                        elem_ty: elem_ty.clone(),
+                        base_ty,
+                    });
+                    base = Typed {
+                        op: Operand::Value(v),
+                        ty: elem_ty,
+                        label,
+                    };
+                    prefix = Expr::new(
+                        ExprKind::Index {
+                            recv: Box::new(prefix),
+                            index: index.clone(),
+                            range_end: None,
+                            ty_arg: None,
+                        },
+                        span,
+                    );
+                }
+            }
+        }
+        let stored = match op.binary() {
+            None => {
+                self.check_typed(&place_ty, &written, value)?;
+                written
+            }
+            Some(binary) => {
+                // `p op= e` is `p = p op e` (§3.4). Both sides are already
+                // lowered — the value first, then the place's projections — so
+                // the arithmetic path sees values, not expressions, and no
+                // subexpression is evaluated twice.
+                self.lower_binary_with(
+                    &binary,
+                    Some(base.clone()),
+                    Some(written),
+                    &prefix,
+                    value,
+                    span,
+                )?
+            }
+        };
+        let mut updated = self.materialise(&stored);
+        let label = stored.label.join(base.label);
+        for store in stores.iter().rev() {
+            match store {
+                PlaceStore::Field {
+                    index,
+                    base,
+                    base_ty,
+                } => {
+                    let v = self.emit_typed(
+                        Op::FieldSet {
+                            index: *index,
+                            ty: head_name(base_ty),
+                        },
+                        vec![*base, updated],
+                        vec![],
+                        base_ty.clone(),
+                    );
+                    updated = v;
+                }
+                PlaceStore::Index {
+                    base,
+                    index,
+                    elem_ty,
+                    base_ty,
+                } => {
+                    let v = self.emit_typed(
+                        Op::Write {
+                            ty: type_key(elem_ty),
+                        },
+                        vec![*base, *index, updated],
+                        vec![],
+                        base_ty.clone(),
+                    );
+                    updated = v;
+                }
+            }
+        }
+        // The root now denotes the rebuilt aggregate.
+        self.next_binding_generation += 1;
+        let generation = self.next_binding_generation;
+        for scope in self.env.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(&root) {
+                entry.op = Operand::Value(updated);
+                entry.generation = generation;
+                entry.label = label;
+                break;
+            }
+        }
+        self.invalidate_value_facts(&root);
+        Ok(Typed::unit(span))
+    }
+
     fn lower_binary(
         &mut self,
         op: &BinOp,
+        lhs: &Expr,
+        rhs: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        self.lower_binary_with(op, None, None, lhs, rhs, span)
+    }
+
+    /// `lower_binary` with operands that are already lowered.
+    ///
+    /// A compound assignment (§3.4 `p op= e`) has a left operand that is a
+    /// *place*: evaluating it as an expression again would evaluate its index
+    /// subexpressions twice and could consume an `own` binding a second time.
+    /// Passing the lowered values keeps the arithmetic — including the checked
+    /// overflow and divisor obligations — identical to `p = p op e`, while the
+    /// source expressions are still handed in for goal naming.
+    fn lower_binary_with(
+        &mut self,
+        op: &BinOp,
+        lhs_value: Option<Typed>,
+        rhs_value: Option<Typed>,
         lhs: &Expr,
         rhs: &Expr,
         span: Span,
@@ -9829,8 +12168,14 @@ impl<'a> Lowerer<'a> {
                 })
             }
             BinOp::Div | BinOp::Rem => {
-                let a = self.lower_expr(lhs)?;
-                let b = self.lower_expr(rhs)?;
+                let a = match lhs_value.clone() {
+                    Some(t) => t,
+                    None => self.lower_expr(lhs)?,
+                };
+                let b = match rhs_value.clone() {
+                    Some(t) => t,
+                    None => self.lower_expr(rhs)?,
+                };
                 self.check_binary(op, &a, &b, span)?;
                 // The literal-divisor decision below reads the operand *before*
                 // unification turns a literal into a cast constant (§2: an
@@ -9948,8 +12293,12 @@ impl<'a> Lowerer<'a> {
                 // was rejected as unprovable).
                 let amount = lin_of(rhs)
                     .unwrap_or_else(|| LinExpr::var(format!("#v{}", self.obligation_var(&b, bo))));
+                // The goal is `amount - (bits - 1) <= 0`, i.e. `amount < bits`:
+                // goals are stated as non-positive expressions, so subtracting
+                // the width itself would accept `x << width` — the one amount
+                // LLVM defines as poison (D-77).
                 let g = self.make_goal(
-                    amount.sub(&LinExpr::constant(bits)),
+                    amount.sub(&LinExpr::constant(bits - 1)),
                     &[],
                     format!("shift amount below {bits}"),
                 );
@@ -9991,11 +12340,17 @@ impl<'a> Lowerer<'a> {
                 })
             }
             _ => {
-                let a = self.lower_expr(lhs)?;
+                let a = match lhs_value.clone() {
+                    Some(t) => t,
+                    None => self.lower_expr(lhs)?,
+                };
                 // Direct calls record their own contracts while their operands
                 // are lowered.  In particular, the left call is checked before
                 // the right operand contributes any ghost facts.
-                let b = self.lower_expr(rhs)?;
+                let b = match rhs_value.clone() {
+                    Some(t) => t,
+                    None => self.lower_expr(rhs)?,
+                };
                 self.check_binary(op, &a, &b, span)?;
                 // Arithmetic runs at one width (§4): `b + a` with `b: u64`,
                 // `a: u32` widens `a` here instead of reaching the backend as a
@@ -10156,6 +12511,34 @@ fn elem_of(ty: &Type) -> Option<Type> {
     }
 }
 
+/// The scalar a borrow of it is read as: `&u64` -> `u64`.
+///
+/// §3.1 has no dereference operator, and a borrow of a `Copy` scalar is
+/// represented by the scalar itself (`borrow_lir_ty` keeps `Int`/`Float`/`Bool`),
+/// so an `&T` used where `T` is expected is a read of the same value in both
+/// executors. A borrow of an aggregate is an address, not a value, and stays a
+/// different type (DEVIATIONS D-79).
+fn scalar_behind_borrow(ty: &Type) -> Option<Type> {
+    let TypeKind::Borrow { inner, .. } = &ty.kind else {
+        return None;
+    };
+    scalar_primitive(inner)?;
+    Some(inner.as_ref().clone())
+}
+
+/// The same value under the scalar its borrow stands for: no instruction, no new
+/// name, only the declared type a use site sees (see `scalar_behind_borrow`).
+fn read_through(t: &Typed) -> Typed {
+    match scalar_behind_borrow(&t.ty) {
+        Some(ty) => Typed {
+            op: t.op.clone(),
+            ty,
+            label: t.label,
+        },
+        None => t.clone(),
+    }
+}
+
 fn borrowed_type(inner: Type, span: Span) -> Type {
     Type::new(
         TypeKind::Borrow {
@@ -10245,7 +12628,24 @@ fn associated_constructor(
         .as_str();
     let name = path.segments.last()?.name.as_str();
     match (owner, name) {
-        ("StringBuf" | "ByteBuf", "new") => {
+        ("StringBuf" | "ByteBuf" | "DynVec", "new") => {
+            let inner = expected
+                .as_ref()
+                .map(|t| t.strip_mode())
+                .filter(|t| head_name(t) == owner)
+                .cloned();
+            Some(Type::new(
+                TypeKind::Own(Box::new(
+                    inner.unwrap_or_else(|| named_type(owner, explicit.to_vec(), span)),
+                )),
+                span,
+            ))
+        }
+        // `Vec::new() -> own Self`: the element type comes from the declared
+        // result type or the explicit path arguments; there is no element to
+        // infer it from, so an unannotated `Vec::new` is reported, not guessed.
+        // `VecDeque::new` is the same object (§12.2, D-01.3).
+        ("Vec" | "VecDeque", "new") => {
             let inner = expected
                 .as_ref()
                 .map(|t| t.strip_mode())
@@ -10306,6 +12706,8 @@ fn is_plain_type_name(name: &str) -> bool {
 /// above still apply; only the callee symbol is replaced after instantiation.
 fn derived_operation_for_name(name: &str) -> Option<&'static str> {
     match name {
+        "eq" => Some("eq"),
+        "cmp" => Some("cmp"),
         "fmt_debug" => Some("debug"),
         "hash" => Some("hash"),
         "serialize" => Some("serialize"),
@@ -10445,6 +12847,34 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Call the injected container helper (`__lat_drop_vec`) with the receiver's
+    /// own type as the instantiation (DEVIATIONS D-01.2).
+    fn emit_injected_drop(
+        &mut self,
+        name: &str,
+        receiver: u32,
+        receiver_ty: &Type,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let path = Path::new(vec![Ident::new(name, span)], span);
+        let Some(sig) = self.table.function(&self.module, &path).cloned() else {
+            return Err(Diagnostic::new(
+                ErrorCode::Erasure,
+                span,
+                format!("the drop helper `{name}` is missing from the expanded program"),
+            )
+            .with_subcode("VEC_ELEMENT"));
+        };
+        self.emit_function_call(
+            &sig.symbol,
+            &sig,
+            vec![receiver],
+            vec![receiver_ty.clone()],
+            span,
+        );
+        Ok(())
+    }
+
     fn emit_function_call(
         &mut self,
         symbol: &str,
@@ -10515,7 +12945,7 @@ impl<'a> Lowerer<'a> {
         } else {
             return Ok(None);
         };
-        if !matches!(owner, "StringBuf" | "ByteBuf")
+        if !matches!(owner, "StringBuf" | "ByteBuf" | "DynVec")
             || path.segments.last().map(|id| id.name.as_str()) != Some("new")
         {
             return Ok(None);
@@ -10550,7 +12980,30 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("BUFFER_CAPACITY")
             })?;
-        let count = capacity.checked_add(8).ok_or_else(|| {
+        // A byte buffer holds bytes; a `DynVec` holds `cap` elements of a known
+        // stride, so its block is the padded header plus `cap * stride` bytes.
+        let stride = match dynvec_element(&ty) {
+            Some(element) => dynvec_stride(&element).ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    format!(
+                        "`DynVec[{}]` needs the element's byte stride, and lowering computes \
+                         one only for scalars — a struct element's layout is D-41 (DEVIATIONS \
+                         D-01.4)",
+                        element.describe()
+                    ),
+                )
+                .with_subcode("BUFFER_CAPACITY")
+            })?,
+            None => 1,
+        };
+        let data = buffer_data_offset(stride);
+        let payload = capacity.checked_mul(stride).ok_or_else(|| {
+            Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
+                .with_subcode("BUFFER_CAPACITY")
+        })?;
+        let count = data.checked_add(payload).ok_or_else(|| {
             Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
                 .with_subcode("BUFFER_CAPACITY")
         })?;
@@ -10577,11 +13030,2535 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// §12.2 `StringBuf[cap]::from_str(&str) -> Result[own Self, cap]`: one
+    /// allocation, then one runtime copy into the buffer's own layout.
+    ///
+    /// The copy is a runtime primitive rather than a lowering loop: the source
+    /// is a `&str`, which the VM carries as a value and the native runtime as a
+    /// pointer with its own header, and a byte-at-a-time loop would have to
+    /// agree with both. The primitive answers the copied length, or `-1` when
+    /// the text does not fit — in which case the fresh block is released and
+    /// the capacity is handed back.
+    fn lower_buffer_from_str(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        else {
+            return Ok(None);
+        };
+        let owner = if path.segments.len() >= 2 {
+            path.segments[path.segments.len() - 2].name.as_str()
+        } else {
+            return Ok(None);
+        };
+        if owner != "StringBuf"
+            || path.segments.last().map(|id| id.name.as_str()) != Some("from_str")
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{owner}::from_str` expects exactly one `&str`"),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        // The buffer type: explicit path arguments, or the `Ok` payload of the
+        // declared result.
+        let inner = if !explicit.is_empty() {
+            named_type("StringBuf", explicit.to_vec(), span)
+                .strip_mode()
+                .clone()
+        } else {
+            let declared = self
+                .expected
+                .as_ref()
+                .map(|t| t.strip_mode())
+                .filter(|t| head_name(t) == "Result");
+            declared
+                .and_then(|t| type_args(t).first().cloned())
+                .and_then(|arg| match arg {
+                    TypeArg::Type(ty) => Some(ty.strip_mode().clone()),
+                    _ => None,
+                })
+                .filter(|t| head_name(t) == "StringBuf")
+                .ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        "cannot determine the capacity of `StringBuf::from_str`: name it in the \
+                         path (`StringBuf[16]::from_str(..)`) or declare the result type",
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?
+        };
+        let capacity = buffer_capacity(&inner)
+            .and_then(|expr| lin_of(&expr))
+            .and_then(|expr| expr.as_constant())
+            .and_then(|capacity| u32::try_from(capacity).ok())
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Erasure,
+                    span,
+                    "`StringBuf::from_str` requires a concrete capacity before LIR erasure",
+                )
+                .with_subcode("BUFFER_CAPACITY")
+            })?;
+        let count = capacity.checked_add(8).ok_or_else(|| {
+            Diagnostic::new(ErrorCode::Erasure, span, "buffer capacity is too large")
+                .with_subcode("BUFFER_CAPACITY")
+        })?;
+        let ty = Type::new(TypeKind::Own(Box::new(inner.clone())), span);
+        let source = self.lower_expr(&args[0])?;
+        let source = self.materialise(&source);
+        let buffer = self.emit_typed(
+            Op::Alloc {
+                ty: "u8".into(),
+                count,
+            },
+            Vec::new(),
+            Vec::new(),
+            ty.clone(),
+        );
+        let header = self.const_operand(0, path_type("u64", span));
+        self.emit_void(
+            Op::Write { ty: "u64".into() },
+            vec![buffer, header],
+            Vec::new(),
+        );
+        let shift = self.const_operand(8, path_type("u64", span));
+        let cap_value = self.const_operand(capacity as i128, path_type("u64", span));
+        let copied = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_buf_from_str".into()),
+                nargs: 4,
+            },
+            vec![buffer, shift, cap_value, source],
+            vec![],
+        );
+        self.annotate_call(
+            copied,
+            vec![],
+            vec![path_type("u64", span)],
+            BTreeMap::new(),
+        );
+        let refused = self.const_operand(-1, path_type("u64", span));
+        let cond = self.emit(
+            Op::Cmp(lattice_ast::core::CmpPred::Ne),
+            vec![copied, refused],
+            vec![],
+        );
+        let result_ty = named_type(
+            "Result",
+            vec![
+                TypeArg::Type(ty.clone()),
+                TypeArg::Type(path_type("u64", span)),
+            ],
+            span,
+        );
+        Ok(Some(self.lower_result_branch(
+            cond,
+            &result_ty,
+            span,
+            // The copied length is whatever the runtime answered; the term is
+            // exact by construction, so the branches add no hypotheses.
+            Vec::new(),
+            Vec::new(),
+            &mut move |this| {
+                let zero = this.const_operand(0, path_type("u64", span));
+                this.emit_void(
+                    Op::Write { ty: "u64".into() },
+                    vec![buffer, zero, copied],
+                    Vec::new(),
+                );
+                Ok(vec![buffer])
+            },
+            &mut move |this| {
+                // The text did not fit: the fresh block is released here, so the
+                // `Err` path leaves nothing behind.
+                this.emit_void(Op::Free, vec![buffer], vec![]);
+                Ok(vec![cap_value])
+            },
+        )?))
+    }
+
+    /// Lower `Vec::new()`/`VecDeque::new()` to the owned-vector runtime
+    /// (§12.2, D-01.2/D-01.3).
+    ///
+    /// A deque is the same object — the runtime family carries the front
+    /// operations — so the constructor is the same call with the same element
+    /// gate: the element size is recorded on the first push, and what the
+    /// elements own is written once here from the static element type.
+    /// Write the element shape into a fresh vector or boxed value: what the
+    /// elements own (`kind`, only when it is not `Copy`) and, for a `u64`
+    /// element, that the elements are packed eight-byte lanes.
+    ///
+    /// Both are properties of the static element type, so both are written once,
+    /// at `Vec::new`, instead of being guessed per operation: the runtime cannot
+    /// see the bytes of a `Value` and must not guess a width from them. Packing is
+    /// DEVIATIONS D-98 step 3 — a `u64` element is one eight-byte lane in the
+    /// element block, so a read is one `load` instead of a lookup in the runtime's
+    /// table of `Value`s, which machine code cannot reach at all.
+    fn mark_element_shape(&mut self, object: ValueId, element: &Type, kind: i64, span: Span) {
+        if kind != 0 {
+            // What the elements own is a property of the static element type, so
+            // it is written once here instead of being guessed per operation.
+            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
+            self.emit_void(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
+                    nargs: 2,
+                },
+                vec![object, kind_value],
+                vec![],
+            );
+        }
+        if head_name(element.strip_mode()) == "u64" {
+            let width = self.const_operand(8, path_type("u64", span));
+            self.emit_void(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_lane".to_string()),
+                    nargs: 2,
+                },
+                vec![object, width],
+                vec![],
+            );
+        }
+    }
+
+    fn lower_vec_ctor(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        else {
+            return Ok(None);
+        };
+        if path.segments.len() != 2 {
+            return Ok(None);
+        }
+        let owner = match path.segments[0].name.as_str() {
+            "Vec" => "Vec",
+            "VecDeque" => "VecDeque",
+            _ => return Ok(None),
+        };
+        if path.segments[1].name != "new" {
+            return Ok(None);
+        }
+        if !args.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{owner}::new` expects no arguments"),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let ty = associated_constructor(path, explicit, &self.expected, span).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                format!(
+                    "cannot determine the element type of `{owner}::new`; annotate the \
+                     binding as `own {owner}[T]` or write `{owner}[T]::new()`"
+                ),
+            )
+            .with_subcode(if owner == "VecDeque" {
+                "DEQUE_ELEMENT"
+            } else {
+                "VEC_ELEMENT"
+            })
+        })?;
+        let element = elem_of(ty.strip_mode()).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                format!(
+                    "cannot determine the element type of `{owner}::new`; annotate the \
+                     binding as `own {owner}[T]` or write `{owner}[T]::new()`"
+                ),
+            )
+            .with_subcode(if owner == "VecDeque" {
+                "DEQUE_ELEMENT"
+            } else {
+                "VEC_ELEMENT"
+            })
+        })?;
+        if head_name(&element) == "?" {
+            return Err(Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                format!(
+                    "cannot determine the element type of `{owner}::new`; annotate the \
+                     binding as `own {owner}[T]` or write `{owner}[T]::new()`"
+                ),
+            )
+            .with_subcode(if owner == "VecDeque" {
+                "DEQUE_ELEMENT"
+            } else {
+                "VEC_ELEMENT"
+            }));
+        }
+        self.refuse_nested_owned_container(&element, "Vec", &ty.describe(), span)?;
+        // A nominal element is admitted when its `Free` impl is resolvable: the
+        // runtime owns nothing for it (kind 0) and the injected `__lat_drop_vec`
+        // drains the vector and frees each element with `T::free` (D-01.2).
+        let Some(kind) = self
+            .element_kind(&element)
+            .or_else(|| self.element_copy_or_parameter(&element).then_some(0))
+            .or_else(|| {
+                self.method_signature(&element, "free")
+                    .is_some()
+                    .then_some(0)
+            })
+        else {
+            return Err(Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                format!(
+                    "`{owner}[{}]` needs element drop glue, and `{}` has no `Free` impl \
+                     (DEVIATIONS D-01.2): write `#[derive(Free)]` or `impl Free for {}` so \
+                     the container can release its elements",
+                    element.describe(),
+                    element.describe(),
+                    element.strip_mode().describe()
+                ),
+            )
+            .with_subcode(if owner == "VecDeque" {
+                "DEQUE_ELEMENT"
+            } else {
+                "VEC_ELEMENT"
+            }));
+        };
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_vec_new".to_string()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+        self.mark_element_shape(value, &element, kind, span);
+        Ok(Some(Typed {
+            op: Operand::Value(value),
+            ty,
+            label: Label::Public,
+        }))
+    }
+
+    /// `Option[T]` from a runtime condition: `Some(payload)` on the `true` edge,
+    /// `None` on the `false` edge, joined as one value.
+    ///
+    /// The payload is evaluated *inside* the `Some` region. That matters: an
+    /// element read out of range must not happen at all, not happen and be
+    /// discarded, because the native backend would read past the live elements.
+    fn lower_option_branch(
+        &mut self,
+        cond: ValueId,
+        payload_ty: &Type,
+        span: Span,
+        payload: &mut dyn FnMut(&mut Self) -> Result<ValueId, Diagnostic>,
+    ) -> Result<Typed, Diagnostic> {
+        let result_ty = named_type("Option", vec![TypeArg::Type(payload_ty.clone())], span);
+        let some_region = self.new_region("vec.some");
+        let none_region = self.new_region("vec.none");
+        let join = self.new_region("vec.join");
+        let current = self.regions[self.cur].id;
+        self.set_term(
+            current,
+            Terminator::Br {
+                cond,
+                then_args: vec![],
+                then_region: some_region,
+                else_args: vec![],
+                else_region: none_region,
+            },
+        );
+
+        self.cur = self.index_of(some_region);
+        let value = payload(self)?;
+        let some_value = self.construct_variant_typed(
+            "Option",
+            "Some",
+            result_ty.clone(),
+            vec![value],
+            Label::Public,
+            span,
+        );
+        let some_value = self.materialise(&some_value);
+        self.set_term(
+            some_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![some_value],
+            },
+        );
+
+        self.cur = self.index_of(none_region);
+        let none_value = self.construct_variant_typed(
+            "Option",
+            "None",
+            result_ty.clone(),
+            vec![],
+            Label::Public,
+            span,
+        );
+        let none_value = self.materialise(&none_value);
+        self.set_term(
+            none_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![none_value],
+            },
+        );
+
+        let join_index = self.index_of(join);
+        self.cur = join_index;
+        let result = self.fresh_value();
+        self.regions[join_index]
+            .params
+            .push((result, result_ty.clone()));
+        Ok(Typed {
+            op: Operand::Value(result),
+            ty: result_ty,
+            label: Label::Public,
+        })
+    }
+
+    /// `Result[ok, err]` from a runtime condition: the `Ok` payload on the
+    /// `true` edge, the `Err` payload on the `false` edge, joined as one value.
+    ///
+    /// The payloads are evaluated in their own regions, for `lower_option_branch`'s
+    /// reason: a write that the guard forbids must not happen and be discarded.
+    #[allow(clippy::too_many_arguments)] // `lower_option_branch` plus the two proof hypotheses, one per edge
+    fn lower_result_branch(
+        &mut self,
+        cond: ValueId,
+        result_ty: &Type,
+        span: Span,
+        ok_hyps: Vec<LinExpr>,
+        err_hyps: Vec<LinExpr>,
+        ok: &mut dyn FnMut(&mut Self) -> Result<Vec<ValueId>, Diagnostic>,
+        err: &mut dyn FnMut(&mut Self) -> Result<Vec<ValueId>, Diagnostic>,
+    ) -> Result<Typed, Diagnostic> {
+        let ok_region = self.new_region("res.ok");
+        let err_region = self.new_region("res.err");
+        let join = self.new_region("res.join");
+        // Ghost state is per-edge, as in `lower_if`: what the `Ok` region learns
+        // (a length that grew, say) must not be assumed in `Err`, and neither may
+        // leak past the join.
+        let saved_hyps = self.hyps.clone();
+        let saved_ranges = self.ranges.clone();
+        let saved_contract_defs = self.contract_defs.clone();
+        let saved_quantified_requires = self.quantified_requires.clone();
+        let current = self.regions[self.cur].id;
+        self.set_term(
+            current,
+            Terminator::Br {
+                cond,
+                then_args: vec![],
+                then_region: ok_region,
+                else_args: vec![],
+                else_region: err_region,
+            },
+        );
+
+        // The guard is a proof, not only a branch: what the condition states in
+        // ghost form becomes a hypothesis of the region, exactly as `lower_if`
+        // does with `constraints_of`.
+        self.hyps.extend(ok_hyps);
+        self.cur = self.index_of(ok_region);
+        self.capture_region_context(ok_region);
+        let payload = ok(self)?;
+        // The payload is where the region's facts are added (an append states the
+        // new length), so the context is captured once they are in.
+        self.capture_region_context(ok_region);
+        let value = self.construct_variant_typed(
+            "Result",
+            "Ok",
+            result_ty.clone(),
+            payload,
+            Label::Public,
+            span,
+        );
+        let value = self.materialise(&value);
+        self.set_term(
+            ok_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![value],
+            },
+        );
+
+        self.hyps.assign(saved_hyps.clone());
+        self.ranges = saved_ranges.clone();
+        self.contract_defs = saved_contract_defs.clone();
+        self.quantified_requires = saved_quantified_requires.clone();
+        self.hyps.extend(err_hyps);
+        self.cur = self.index_of(err_region);
+        self.capture_region_context(err_region);
+        let payload = err(self)?;
+        self.capture_region_context(err_region);
+        let value = self.construct_variant_typed(
+            "Result",
+            "Err",
+            result_ty.clone(),
+            payload,
+            Label::Public,
+            span,
+        );
+        let value = self.materialise(&value);
+        self.set_term(
+            err_region,
+            Terminator::Jmp {
+                target: join,
+                args: vec![value],
+            },
+        );
+
+        self.hyps.assign(saved_hyps);
+        self.ranges = saved_ranges;
+        self.contract_defs = saved_contract_defs;
+        self.quantified_requires = saved_quantified_requires;
+        let join_index = self.index_of(join);
+        self.cur = join_index;
+        self.capture_region_context(join);
+        let result = self.fresh_value();
+        self.regions[join_index]
+            .params
+            .push((result, result_ty.clone()));
+        Ok(Typed {
+            op: Operand::Value(result),
+            ty: result_ty.clone(),
+            label: Label::Public,
+        })
+    }
+
+    /// The fixed-capacity buffer methods of §12.2 (`StringBuf[cap]`,
+    /// `ByteBuf[cap]`).
+    ///
+    /// The layout is `lower_buffer_new`'s: a dynamic length in the first eight
+    /// bytes, the inline bytes after it. Everything here is therefore a header
+    /// read or a header write — no runtime symbol, and the same two
+    /// instructions in both executors.
+    ///
+    /// `try_push` appends one byte under a guard; the guard is a real branch, so
+    /// the store and the header write happen in the region the capacity admits.
+    ///
+    /// What is *not* here needs a view of the inline bytes or a bounded copy
+    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `try_from_str`), and `DynVec` is
+    /// not started at all: DEVIATIONS D-01.4 states each remainder and why it
+    /// is one.
+    fn lower_buffer_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        recv: &Expr,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        if !matches!(
+            head_name(receiver).as_str(),
+            "StringBuf" | "ByteBuf" | "DynVec"
+        ) {
+            return Ok(None);
+        }
+        let u64_ty = || path_type("u64", span);
+        let typed = match name {
+            // §12.2 `is_empty(&self) -> bool`: the stored length is zero.
+            "is_empty" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`is_empty` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let index = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], index],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let zero = self.const_operand(0, u64_ty());
+                let v = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![length, zero],
+                    vec![],
+                );
+                Typed {
+                    op: Operand::Value(v),
+                    ty: path_type("bool", span),
+                    label: Label::Public,
+                }
+            }
+            // §12.2 `try_push(&mut self, v: own T) -> Result[(), (own T, n)]`:
+            // the byte is stored at `#len` and the header grows, or the guard
+            // fails and the value comes back with the capacity — never dropped,
+            // never silently discarded. The elements of a `ByteBuf` are bytes;
+            // `StringBuf` has no `try_push` in §12.2 (it has `try_from_str`) and
+            // its element is not pinned to `u8`, so it is refused rather than
+            // guessed.
+            "try_push" => {
+                let element = dynvec_element(receiver);
+                if element.is_none() && head_name(receiver) != "ByteBuf" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`try_push` is defined for `ByteBuf[cap]` and `DynVec[T, cap]`: a text \
+                         buffer takes `try_from_str`, and its element is not a `u8` by \
+                         definition (DEVIATIONS D-01.4)",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let stride = match &element {
+                    Some(element) => dynvec_stride(element).ok_or_else(|| {
+                        Diagnostic::new(
+                            ErrorCode::Erasure,
+                            span,
+                            format!(
+                                "`DynVec[{}]::try_push` needs the element's byte stride, and \
+                                 lowering computes one only for scalars (DEVIATIONS D-01.4)",
+                                element.describe()
+                            ),
+                        )
+                        .with_subcode("BUFFER_CAPACITY")
+                    })?,
+                    None => 1,
+                };
+                let data_offset = buffer_data_offset(stride);
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`try_push` takes exactly one argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let capacity = buffer_capacity(receiver)
+                    .and_then(|expr| lin_of(&expr))
+                    .and_then(|expr| expr.as_constant())
+                    .and_then(|capacity| u64::try_from(capacity).ok())
+                    .ok_or_else(|| {
+                        Diagnostic::new(
+                            ErrorCode::Erasure,
+                            span,
+                            "`try_push` requires a concrete capacity before LIR erasure",
+                        )
+                        .with_subcode("BUFFER_CAPACITY")
+                    })?;
+                let base = ops[0];
+                let value = ops[1];
+                let index = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![base, index],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let cap_value = self.const_operand(capacity as i128, path_type("u64", span));
+                let cond = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![length, cap_value],
+                    vec![],
+                );
+                // `#len + 8` addresses the byte after the header, `#len + 1` is
+                // the new length. Both are wrapping adds on purpose: the guard
+                // above is the bound that matters, and a live length never
+                // approaches `u64::MAX`.
+                // The data area is an address, not an index bias: the first
+                // element sits `data_offset` bytes into the block, and the live
+                // length indexes the elements from there.
+                let start = self.const_operand(i128::from(data_offset), path_type("u64", span));
+                // The data area as a view of the live bytes: `SliceAt` carries
+                // both the address and the stored length, so a value declared
+                // `&[u8]` really is a slice (D-01.4).
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![base, start, length],
+                    Vec::new(),
+                    slice_view_ty(path_type("u8", span), span),
+                );
+                let offset = length;
+                let one = self.const_operand(1, path_type("u64", span));
+                let next = self.emit(
+                    Op::Arith {
+                        kind: ArithKind::Add,
+                        ty: PrimTy::U64,
+                        mode: ArithMode::Wrap,
+                    },
+                    vec![length, one],
+                    vec![],
+                );
+                // The header read *is* the length of the buffer, and a
+                // successful append makes it `#len + 1`: those two facts are what
+                // makes a view of the bytes usable inside the `Ok` region, where
+                // `i < #len(view)` becomes provable (DEVIATIONS D-01.4).
+                let len_atom = format!("#len({})", expr_text(recv));
+                self.add_ghost_eq(
+                    LinExpr::var(len_atom.clone()),
+                    LinExpr::var(format!("#v{length}")),
+                );
+                self.ranges.insert(
+                    format!("#v{length}"),
+                    VarRange {
+                        lo: Some(0),
+                        hi: None,
+                        integer: true,
+                    },
+                );
+                let element_key = element
+                    .as_ref()
+                    .map(type_key)
+                    .unwrap_or_else(|| "u8".to_string());
+                let ok_atom = len_atom.clone();
+                let ok_atom_inner = ok_atom.clone();
+                let err_atom = len_atom;
+                let unit_ty = Type::unit(span);
+                // The refused value keeps *its* type: a `DynVec[u32]` hands back a
+                // `u32`, so a `u8` slot here was not just a wrong annotation — the
+                // native backend stored an i32 through an i8 field (D-01.4).
+                let refused_ty = element.clone().unwrap_or_else(|| path_type("u8", span));
+                let err_ty = Type::new(
+                    TypeKind::Tuple(vec![refused_ty, path_type("u64", span)]),
+                    span,
+                );
+                let result_ty = named_type(
+                    "Result",
+                    vec![TypeArg::Type(unit_ty), TypeArg::Type(err_ty.clone())],
+                    span,
+                );
+                let err_ty_ok = err_ty.clone();
+                // The guard as a proof: inside `Ok` the buffer was not full, so
+                // `#len < cap` holds and a counter increment cannot pass the
+                // capacity — the same bound the owned-vector runtime relies on
+                // (`lat_str_push`/`lat_vec_push` add one under the same guard).
+                let length_atom = LinExpr::var(format!("#v{length}"));
+                let cap_atom = LinExpr::constant(i128::from(capacity));
+                let ok_hyps = vec![length_atom
+                    .clone()
+                    .sub(&cap_atom)
+                    .add(&LinExpr::constant(1))];
+                let err_hyps = vec![cap_atom.sub(&length_atom)];
+                self.lower_result_branch(
+                    cond,
+                    &result_ty,
+                    span,
+                    ok_hyps,
+                    err_hyps,
+                    &mut move |this| {
+                        this.add_ghost_eq(
+                            LinExpr::var(ok_atom_inner.clone()),
+                            LinExpr::var(format!("#v{next}")),
+                        );
+                        this.add_ghost_eq(
+                            LinExpr::var(format!("#v{next}")),
+                            LinExpr::var(format!("#v{length}")).add(&LinExpr::constant(1)),
+                        );
+                        this.emit_void(
+                            Op::Write {
+                                ty: element_key.clone(),
+                            },
+                            vec![data, offset, value],
+                            vec![],
+                        );
+                        let zero = this.const_operand(0, path_type("u64", span));
+                        this.emit_void(
+                            Op::Write { ty: "u64".into() },
+                            vec![base, zero, next],
+                            vec![],
+                        );
+                        Ok(Vec::new())
+                    },
+                    &mut move |this| {
+                        this.add_ghost_eq(
+                            LinExpr::var(err_atom.clone()),
+                            LinExpr::var(format!("#v{length}")),
+                        );
+                        let tuple = this.emit_typed(
+                            Op::Tuple(2),
+                            vec![value, cap_value],
+                            Vec::new(),
+                            err_ty_ok.clone(),
+                        );
+                        Ok(vec![tuple])
+                    },
+                )?
+            }
+            // §12.2 `as_bytes(&self) -> &[u8]` and `as_mut_bytes(&mut self) ->
+            // &mut [u8]`: the inline bytes after the header, with the stored
+            // length. The ABI carries a pointer without a length, so the view is
+            // the block pointer plus a recorded shift and a recorded length
+            // (DEVIATIONS D-01.4): `.len()` inside this function answers from
+            // the header read made here, and indexing is shifted past the
+            // header. Text (`as_str`) is refused: a native `&str` is read through
+            // the runtime header, which a buffer does not have.
+            "as_bytes" | "as_mut_bytes" => {
+                if head_name(receiver) != "ByteBuf" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{name}` is defined for `ByteBuf[cap]`: an `&str` needs the runtime \
+                             string header, and a `StringBuf` does not have one — that is the \
+                             view-with-a-length ABI decision still open (DEVIATIONS D-01.4)"
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!("`{name}` takes no arguments"),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let first = buffer_data_offset(1);
+                let first = self.const_operand(i128::from(first), u64_ty());
+                // The view is one value: the byte at `first` and the stored
+                // length. `SliceAt` puts both in it, so nothing has to remember
+                // the length on the side.
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![ops[0], first, length],
+                    Vec::new(),
+                    slice_view_ty(path_type("u8", span), span),
+                );
+                let slice_ty = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: name == "as_mut_bytes",
+                        inner: Box::new(Type::new(
+                            TypeKind::Slice(Box::new(path_type("u8", span))),
+                            span,
+                        )),
+                    },
+                    span,
+                );
+                Typed {
+                    op: Operand::Value(data),
+                    ty: slice_ty,
+                    label: Label::Public,
+                }
+            }
+            // §12.2 `as_slice(&self) -> &[T]`: the elements after the padded
+            // header, as long as the stored length. Same shape as `as_bytes` on
+            // a `ByteBuf`, with the element stride deciding the shift.
+            "as_slice" => {
+                let element = dynvec_element(receiver).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_slice` is defined for `DynVec[T, cap]`",
+                    )
+                    .with_subcode("TYPE_MISMATCH")
+                })?;
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_slice` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let stride = dynvec_stride(&element).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "`DynVec[{}]::as_slice` needs the element's byte stride, and \
+                             lowering computes one only for scalars (DEVIATIONS D-01.4)",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?;
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let first = buffer_data_offset(stride) / stride;
+                let first = self.const_operand(i128::from(first), u64_ty());
+                let data = self.emit_typed(
+                    Op::SliceAt {
+                        ty: type_key(&element),
+                    },
+                    vec![ops[0], first, length],
+                    Vec::new(),
+                    slice_view_ty(element.clone(), span),
+                );
+                let slice_ty = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: false,
+                        inner: Box::new(Type::new(
+                            TypeKind::Slice(Box::new(element.clone())),
+                            span,
+                        )),
+                    },
+                    span,
+                );
+                Typed {
+                    op: Operand::Value(data),
+                    ty: slice_ty,
+                    label: Label::Public,
+                }
+            }
+            // §12.2 `get(&self, i) -> Option[&T]`: a checked form, so the
+            // guard `i < #len` is a real branch and the read can neither trap
+            // nor need an obligation. The element is read where it lives (past
+            // the length header, `stride` apart); the borrow of a `Copy` scalar
+            // is the value itself, so the payload needs no address of its own
+            // (DEVIATIONS D-79).
+            "get" if head_name(receiver) == "DynVec" => {
+                if ops.len() != 2 {
+                    return Err(
+                        Diagnostic::new(ErrorCode::Type, span, "`get` expects an index")
+                            .with_subcode("TYPE_MISMATCH"),
+                    );
+                }
+                let element = dynvec_element(receiver).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`get` is defined for `DynVec[T, cap]`",
+                    )
+                    .with_subcode("TYPE_MISMATCH")
+                })?;
+                let stride = dynvec_stride(&element).ok_or_else(|| {
+                    Diagnostic::new(
+                        ErrorCode::Erasure,
+                        span,
+                        format!(
+                            "`DynVec[{}]::get` needs the element's byte stride, and lowering \
+                             computes one only for scalars (DEVIATIONS D-01.4)",
+                            element.describe()
+                        ),
+                    )
+                    .with_subcode("BUFFER_CAPACITY")
+                })?;
+                let header = self.const_operand(0, u64_ty());
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    u64_ty(),
+                );
+                let in_range = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![ops[1], length],
+                    vec![],
+                );
+                let borrowed = borrowed_type(element.clone(), span);
+                let mut read = |this: &mut Self| {
+                    let first =
+                        this.const_operand(i128::from(buffer_data_offset(stride)), u64_ty());
+                    let data =
+                        this.emit(Op::Offset { ty: "u8".into() }, vec![ops[0], first], vec![]);
+                    Ok(this.emit_typed(
+                        Op::Read {
+                            ty: type_key(&element),
+                        },
+                        vec![data, ops[1]],
+                        Vec::new(),
+                        borrowed.clone(),
+                    ))
+                };
+                return self
+                    .lower_option_branch(in_range, &borrowed, span, &mut read)
+                    .map(Some);
+            }
+            // §12.2 gives `get_mut` a `&mut T` payload. Writing through that
+            // borrow is the place discipline of §3.4 (the root of a place must
+            // be a `mut` binding, and a payload is not one), which is the case
+            // D-82 still defers for an element. Handing out a `&mut T` that
+            // cannot be written would be a value with no use, so the refusal
+            // names both readable alternatives instead (DEVIATIONS D-79).
+            "get_mut" => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`get_mut` needs a writable place through the returned `&mut T`; writing \
+                     through a borrow of an element is still deferred to the place discipline \
+                     of §3.4 (DEVIATIONS D-82). Read with `get`, or take a writable view with \
+                     `as_slice`/`as_mut_bytes`",
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            // §12.2 gives `get` to sequences. A fixed buffer's bytes or text
+            // are read as a view, not element by element: `ByteBuf` has
+            // `as_bytes`/`as_mut_bytes`, `StringBuf` has `as_str`.
+            "get" => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`get` is defined for `DynVec[T, cap]`; a buffer's contents are a view \
+                     (`as_bytes`/`as_str`), and `get` is not in §12.2 for it \
+                     (DEVIATIONS D-01.4)",
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            // §12.2 `clear(&mut self)`: reset the length, keep the allocation.
+            // The bytes are not touched — they are not live past the length, and
+            // a buffer of `Copy` bytes has nothing to release.
+            "clear" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`clear` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let index = self.const_operand(0, u64_ty());
+                let zero = self.const_operand(0, u64_ty());
+                self.emit_void(
+                    Op::Write { ty: "u64".into() },
+                    vec![ops[0], index, zero],
+                    Vec::new(),
+                );
+                Typed::unit(span)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(typed))
+    }
+
+    /// The `Vec[T]` methods of §12.2, executed by the owned-vector runtime.
+    ///
+    /// Like a `String`, the object has a stable address, so `push(&mut self, v)`
+    /// and `clear(&mut self)` mutate the receiver in place and a `&mut Vec[T]`
+    /// parameter appends to the caller's vector.
+    /// Whether a vector element is `Copy`, or a type parameter whose `Copy`-ness
+    /// is only settled by monomorphisation.
+    fn element_copy_or_parameter(&self, element: &Type) -> bool {
+        self.table.holds(element, "Copy") || self.generic_bounds.contains_key(&head_name(element))
+    }
+
+    /// `Box[T]` (§12.2): one heap element.
+    ///
+    /// The object is the vector object with one element, so the whole container
+    /// reuses `__lat_vec_*` — including the element kind, which is what releases
+    /// an owned `T` on `free`. Nothing in the runtime has to know `Box` exists.
+    fn lower_box_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        if head_name(receiver) != "Box" {
+            return Ok(None);
+        }
+        let element = elem_of(receiver.strip_mode()).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                "cannot determine the element type of `Box`; write `Box[T]`",
+            )
+            .with_subcode("BOX_ELEMENT")
+        })?;
+        let call = |this: &mut Self, target: &str, operands: Vec<u32>, ret: Type| -> ValueId {
+            let value = this.emit(
+                Op::Call {
+                    target: CallTarget::Builtin(target.to_string()),
+                    nargs: operands.len() as u32,
+                },
+                operands,
+                vec![],
+            );
+            this.annotate_call(value, vec![], vec![ret.clone()], BTreeMap::new());
+            value
+        };
+        match name {
+            // The address of the element is the `&T` itself: an aggregate's LIR
+            // value is its address, and a scalar is loaded out of the block. No
+            // deref is involved either way, because the surface has none.
+            "get" | "borrow" | "as_ref" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Box::get` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let borrow = Type::new(
+                    TypeKind::Borrow {
+                        lifetime: None,
+                        mutable: false,
+                        inner: Box::new(element),
+                    },
+                    span,
+                );
+                let value = call(self, "__lat_vec_at_last", vec![ops[0]], borrow.clone());
+                Ok(Some(Typed {
+                    op: Operand::Value(value),
+                    ty: borrow,
+                    label: Label::Public,
+                }))
+            }
+            // `take(own self) -> T`: the element moves out and the block goes.
+            // A `&self`/`&mut self` receiver cannot do this — that is the point
+            // of the linear receiver, and the checker enforces the mode.
+            "take" | "into_inner" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Box::take` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let value = call(self, "__lat_vec_at_last", vec![ops[0]], element.clone());
+                self.emit_void(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_shrink".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                // The element is out; the object (and, for an owning element,
+                // nothing else) goes now: `shrink` took the element out of the
+                // length, so `free` releases the block and the object only.
+                self.emit_void(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_free".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                Ok(Some(Typed {
+                    op: Operand::Value(value),
+                    ty: element,
+                    label: Label::Public,
+                }))
+            }
+            // `free(own self)` releases the element by its kind — the same path
+            // `Vec` uses, so `Box[String]` does not leak. A nominal element has
+            // no runtime kind, so the element's own `Free` releases it here and
+            // kind 0 leaves the runtime nothing to do.
+            "free" | "close" | "drop" => {
+                let region = receiver.describe();
+                self.refuse_nested_owned_container(&element, "Box", &region, span)?;
+                if self.element_needs_program_free(&element) {
+                    let Some(sig) = self.method_signature(&element, "free") else {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            format!(
+                                "`Box[{}]` cannot be released: `{}` has no `Free` impl, so \
+                                 nothing would free its element (DEVIATIONS D-01.2). Write \
+                                 `#[derive(Free)]` or `impl Free for {}`",
+                                element.describe(),
+                                element.describe(),
+                                element.strip_mode().describe()
+                            ),
+                        )
+                        .with_subcode("BOX_ELEMENT"));
+                    };
+                    // The element is released *through the live block* and the
+                    // block goes after it: `take` hands back an address into the
+                    // block it has just freed, which for an aggregate is a
+                    // dangling pointer (D-01.3 records the same defect on
+                    // `Box[aggregate]::take` in native). `at_last` keeps the
+                    // block alive for the element's own `Free`, which frees what
+                    // the element owns; `__lat_vec_free` then frees the block.
+                    let address = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at_last".to_string()),
+                            nargs: 1,
+                        },
+                        vec![ops[0]],
+                        vec![],
+                    );
+                    self.annotate_call(address, vec![], vec![element.clone()], BTreeMap::new());
+                    // A void call, annotated as one: the trait signature carries
+                    // `Self` as its result type, and passing that through would
+                    // type the call as returning the element.
+                    let freed = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin(sig.symbol.clone()),
+                            nargs: 1,
+                        },
+                        vec![address],
+                        vec![],
+                    );
+                    self.annotate_call(
+                        freed,
+                        vec![element.clone()],
+                        vec![Type::unit(span)],
+                        BTreeMap::new(),
+                    );
+                }
+                self.emit_void(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_free".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                Ok(Some(Typed::unit(span)))
+            }
+            "is_empty" => {
+                let length = call(self, "__lat_vec_len", vec![ops[0]], path_type("u64", span));
+                let zero = self.const_operand(0, path_type("u64", span));
+                let value = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                    vec![length, zero],
+                    vec![],
+                );
+                Ok(Some(Typed {
+                    op: Operand::Value(value),
+                    ty: path_type("bool", span),
+                    label: Label::Public,
+                }))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// `Box[T]::new(v: own T) -> own Box[T]` (§12.2): allocate the object, record
+    /// what the element owns, and push it — the vector object with one element.
+    fn lower_box_new(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path {
+            path,
+            args: explicit,
+        } = &callee.kind
+        else {
+            return Ok(None);
+        };
+        if path.segments.len() < 2
+            || path.segments[path.segments.len() - 2].name != "Box"
+            || path.segments.last().map(|id| id.name.as_str()) != Some("new")
+        {
+            return Ok(None);
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`Box::new` expects exactly one value",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let value = self.lower_expr(&args[0])?;
+        // The element type comes from the argument, or from the declaration.
+        let element = match head_name(&value.ty).as_str() {
+            "?" => elem_of(
+                &self
+                    .expected
+                    .as_ref()
+                    .map(|t| t.strip_mode().clone())
+                    .unwrap_or_else(|| named_type("Box", explicit.to_vec(), span)),
+            )
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Backend,
+                    span,
+                    "cannot determine the element type of `Box::new`; write `Box[T]::new(v)` \
+                     or annotate the binding as `own Box[T]`",
+                )
+                .with_subcode("BOX_ELEMENT")
+            })?,
+            _ => value.ty.strip_mode().clone(),
+        };
+        self.refuse_nested_owned_container(&element, "Box", "Box", span)?;
+        let Some(kind) = self
+            .element_kind(&element)
+            .or_else(|| self.element_copy_or_parameter(&element).then_some(0))
+            .or_else(|| {
+                self.method_signature(&element, "free")
+                    .is_some()
+                    .then_some(0)
+            })
+        else {
+            return Err(Diagnostic::new(
+                ErrorCode::Backend,
+                span,
+                format!(
+                    "`Box[{}]` needs element drop glue, and `{}` has no `Free` impl \
+                     (DEVIATIONS D-01.2): write `#[derive(Free)]` or `impl Free for {}`",
+                    element.describe(),
+                    element.describe(),
+                    element.strip_mode().describe()
+                ),
+            )
+            .with_subcode("BOX_ELEMENT"));
+        };
+        let boxed = named_type("Box", explicit.to_vec(), span);
+        let ty = Type::new(TypeKind::Own(Box::new(boxed)), span);
+        let object = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_vec_new".to_string()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        self.annotate_call(object, vec![], vec![ty.clone()], BTreeMap::new());
+        self.mark_element_shape(object, &element, kind, span);
+        let payload = self.materialise(&value);
+        self.emit_void(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_vec_push".to_string()),
+                nargs: 2,
+            },
+            vec![object, payload],
+            vec![],
+        );
+        Ok(Some(Typed {
+            op: Operand::Value(object),
+            ty,
+            label: Label::Public,
+        }))
+    }
+
+    /// Whether releasing the element needs the *program*: a nominal type whose
+    /// `Free` impl is ordinary code, which the runtime cannot call (D-01.2).
+    ///
+    /// `Copy` elements own nothing and `String`/`Vec` elements have a runtime
+    /// kind, so neither of them is this case.
+    fn element_needs_program_free(&self, element: &Type) -> bool {
+        // A container element inherits the question: the runtime frees a nested
+        // vector's block but cannot reach *its* elements, so `Vec[Vec[Bag]]`
+        // needs the program just as `Vec[Bag]` does (D-01.2).
+        if matches!(head_name(element).as_str(), "Vec" | "Box") {
+            if let Some(inner) = elem_of(element.strip_mode()) {
+                return self.element_needs_program_free(&inner);
+            }
+        }
+        self.element_kind(element).is_none() && !self.element_copy_or_parameter(element)
+    }
+
+    /// Whether the element is a container that itself needs program glue
+    /// (`Vec[Vec[Bag]]`, `Box[Vec[Bag]]`). Releasing such an element would need
+    /// `Free for Vec[T]`, and a monomorphised impl keeps `T` in its body, so the
+    /// erasure stage has no layout for it (D-01.2). Refused, not leaked.
+    fn element_is_nested_owned_container(&self, element: &Type) -> bool {
+        matches!(head_name(element).as_str(), "Vec" | "Box")
+            && elem_of(element.strip_mode())
+                .is_some_and(|inner| self.element_needs_program_free(&inner))
+    }
+
+    /// The one diagnostic for the nested case, so all three gates say the same
+    /// thing about the same program (D-01.2).
+    fn refuse_nested_owned_container(
+        &self,
+        element: &Type,
+        container: &str,
+        region: &str,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if !self.element_is_nested_owned_container(element) {
+            return Ok(());
+        }
+        Err(Diagnostic::new(
+            ErrorCode::Backend,
+            span,
+            format!(
+                "`{region}` holds `{}`, whose own elements are released by the program: a \
+                 container of containers that each own a resource needs `Free` on the inner \
+                 container, and this build cannot instantiate that (DEVIATIONS D-01.2). \
+                 Free the inner `{container}` yourself, or put it in a struct with \
+                 `#[derive(Free)]`",
+                element.describe()
+            ),
+        )
+        .with_subcode("VEC_ELEMENT"))
+    }
+
+    /// What a vector element owns, as the runtime's element kind (D-01.2).
+    ///
+    /// `String` and `Vec` are heap objects of one shape, so releasing one is a
+    /// payload free followed by the object; a `Vec` element recurses, which is
+    /// what kind `2` tells the runtime. A nominal element with its own `Free`
+    /// impl has no kind: its drop glue lives in the program, which the vector
+    /// runtime cannot call, so it stays refused.
+    fn element_kind(&self, element: &Type) -> Option<i64> {
+        let element = element.strip_mode();
+        if self.table.holds(element, "Copy") {
+            return Some(0);
+        }
+        match head_name(element).as_str() {
+            "String" => Some(1),
+            "Vec" => Some(2),
+            _ => None,
+        }
+    }
+
+    fn lower_vec_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        // §12.2: `Vec[T]` and `VecDeque[T]` are one object and one runtime — the
+        // deque adds the front operations (`push_front`/`pop_front`, D-01.3).
+        // Keeping them in one place keeps the element rules (what a `clear` may
+        // release, what `get` may copy) identical for both by construction.
+        let head = head_name(receiver);
+        if head != "Vec" && head != "VecDeque" {
+            return Ok(None);
+        }
+        let is_deque = head == "VecDeque";
+        // A deque declares the §12.2 surface and nothing else: falling through
+        // to the generic method path for a vector-only name produced a type
+        // error about a match, not a name error about the method (D-01.3).
+        if is_deque && matches!(name, "remove" | "take_last") {
+            return Err(Diagnostic::new(
+                ErrorCode::Name,
+                span,
+                format!(
+                    "unknown method `VecDeque::{name}`: §12.2 gives a deque `push_front`/\
+                     `pop_front`, and `pop_front` is the removal it has"
+                ),
+            )
+            .with_subcode("UNKNOWN_NAME"));
+        }
+        let u64_ty = || path_type("u64", span);
+        let element = elem_of(receiver.strip_mode());
+        // `push` is a move, so it is sound for any element the front end let in.
+        // `clear`/`free` have to release what the elements own, so they need an
+        // element kind (D-01.2).
+        // `free`/`clear` reach the runtime only when the runtime knows how to
+        // release the element. A nominal element is released by the program's
+        // `Free` impl (the injected `Free for Vec[T]`), so the call falls through
+        // to the ordinary method path instead of the intrinsic below; an element
+        // with no `Free` at all is refused rather than leaked.
+        let mut element_glue = false;
+        if matches!(name, "clear" | "free" | "close" | "drop") {
+            if let Some(element) = element.as_ref() {
+                let region = receiver.describe();
+                self.refuse_nested_owned_container(element, &head, &region, span)?;
+                if self.element_needs_program_free(element) {
+                    if self.method_signature(element, "free").is_none() {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            format!(
+                                "`{head}[{}]` cannot be released: `{}` has no `Free` impl, so \
+                                 nothing would free its elements (DEVIATIONS D-01.2). Write \
+                                 `#[derive(Free)]` or `impl Free for {}`",
+                                element.describe(),
+                                element.describe(),
+                                element.strip_mode().describe()
+                            ),
+                        )
+                        .with_subcode(if is_deque {
+                            "DEQUE_ELEMENT"
+                        } else {
+                            "VEC_ELEMENT"
+                        }));
+                    }
+                    element_glue = true;
+                }
+            }
+        }
+        // Draining the elements is a program: `__lat_drop_vec`/`__lat_drop_deque`
+        // walks the container and calls `T::free` on each element before the
+        // runtime releases the block. Emitted here, ahead of the runtime call
+        // below, so both executors see the same two steps in the same order
+        // (D-01.2).
+        if element_glue {
+            let helper = if is_deque {
+                "__lat_drop_deque"
+            } else {
+                "__lat_drop_vec"
+            };
+            self.emit_injected_drop(helper, ops[0], receiver, span)?;
+        }
+        // The deque is the same block with the same two ends: its back is the
+        // vector's `push`/`pop`, and its front is element 0 (D-01.3).
+        let name = match (is_deque, name) {
+            (true, "push_back") => "push",
+            (true, "pop_back") => "pop",
+            (_, other) => other,
+        };
+        // Read before the `builtin` closure borrows `self`: `get` copies the
+        // element, and only a `Copy` element survives that (D-01.2).
+        let element_copies = element
+            .as_ref()
+            .is_some_and(|element| self.table.holds(element, "Copy"));
+        // Index 0 is both the front element and the insertion point of
+        // `push_front`; it is created before the closure below borrows `self`.
+        let zero_index = self.const_operand(0, u64_ty());
+        let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
+            let value = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin(target.to_string()),
+                    nargs: operands.len() as u32,
+                },
+                operands,
+                vec![],
+            );
+            self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+            Typed {
+                op: Operand::Value(value),
+                ty,
+                label: Label::Public,
+            }
+        };
+        let typed = match name {
+            "len" | "is_empty" => {
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Erasure,
+                            span,
+                            "`Vec::len` produced a literal instead of a runtime length",
+                        )
+                        .with_subcode("VEC_ELEMENT"))
+                    }
+                };
+                if name == "len" {
+                    length
+                } else {
+                    let zero = self.const_operand(0, u64_ty());
+                    let v = self.emit(
+                        Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                        vec![value, zero],
+                        vec![],
+                    );
+                    Typed {
+                        op: Operand::Value(v),
+                        ty: path_type("bool", span),
+                        label: Label::Public,
+                    }
+                }
+            }
+            // §12.2 `get(&self, i) -> Option[&T]` and `pop(&mut self) ->
+            // Option[T]`, as `Option[T]`: this slice holds `Copy` elements, so
+            // selecting one copies it, and the borrow form needs a view whose
+            // lifetime is tied to the vector (D-67) rather than a copy.
+            "get" => {
+                // §12.2 spells `get` as `Option[&T]`, and there is no deref in the
+                // value language, so this build answers `Option[T]` by copying
+                // the element. That is sound only for a `Copy` element: a copied
+                // `String`/`Vec` handle would be released twice (D-01.2).
+                if let Some(element) = element.as_ref() {
+                    if !element_copies {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            format!(
+                                "`{head}[{}]::get` would copy the element, and `{}` owns a \
+                                 resource that the copy does not get (DEVIATIONS D-01.2); \
+                                 take the element with `pop`/`pop_front`/`remove`, which \
+                                 move it",
+                                element.describe(),
+                                element.describe()
+                            ),
+                        )
+                        .with_subcode(if is_deque {
+                            "DEQUE_ELEMENT"
+                        } else {
+                            "VEC_ELEMENT"
+                        }));
+                    }
+                }
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::get` expects an index",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `Vec::get`",
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                };
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let length_value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            "`Vec::get` produced a literal length",
+                        )
+                        .with_subcode("VEC_ELEMENT"))
+                    }
+                };
+                let in_range = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![ops[1], length_value],
+                    vec![],
+                );
+                let mut read = |this: &mut Self| {
+                    let value = this.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at".to_string()),
+                            nargs: 2,
+                        },
+                        vec![ops[0], ops[1]],
+                        vec![],
+                    );
+                    this.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                    Ok(value)
+                };
+                return self
+                    .lower_option_branch(in_range, &element, span, &mut read)
+                    .map(Some);
+            }
+            // §12.2 `remove(&mut self, i) -> Option[T]`: the value form, so it
+            // needs no view either. The element is read before the tail moves,
+            // which is what `__lat_vec_remove` guarantees on both sides.
+            // `VecDeque` does not declare `remove`, and its front is what the
+            // deque's own `pop_front` uses, so the name falls through there.
+            "remove" if !is_deque => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::remove` expects an index",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `Vec::remove`",
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                };
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let length_value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            "`Vec::remove` produced a literal length",
+                        )
+                        .with_subcode("VEC_ELEMENT"))
+                    }
+                };
+                let in_range = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Lt),
+                    vec![ops[1], length_value],
+                    vec![],
+                );
+                let mut take = |this: &mut Self| {
+                    let value = this.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_remove".to_string()),
+                            nargs: 2,
+                        },
+                        vec![ops[0], ops[1]],
+                        vec![],
+                    );
+                    this.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                    Ok(value)
+                };
+                return self
+                    .lower_option_branch(in_range, &element, span, &mut take)
+                    .map(Some);
+            }
+            "pop" => {
+                if !ops.is_empty() && ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::pop` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `Vec::pop`",
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                };
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let length_value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            "`Vec::pop` produced a literal length",
+                        )
+                        .with_subcode("VEC_ELEMENT"))
+                    }
+                };
+                // `Some` on the non-empty edge: `lower_option_branch` reads
+                // its condition as "produce the payload".
+                let zero = self.const_operand(0, u64_ty());
+                let filled = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Ne),
+                    vec![length_value, zero],
+                    vec![],
+                );
+                let mut take = |this: &mut Self| {
+                    let value = this.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at_last".to_string()),
+                            nargs: 1,
+                        },
+                        vec![ops[0]],
+                        vec![],
+                    );
+                    this.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                    this.emit_void(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_shrink".to_string()),
+                            nargs: 1,
+                        },
+                        vec![ops[0]],
+                        vec![],
+                    );
+                    Ok(value)
+                };
+                return self
+                    .lower_option_branch(filled, &element, span, &mut take)
+                    .map(Some);
+            }
+            // §12.2 `push_front(&mut self, v: own T)`: element 0 is the front, so
+            // this is an insertion at the head of the block, one `memmove` up.
+            "push_front" if is_deque => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`VecDeque::push_front` expects one element",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                builtin(
+                    "__lat_vec_insert",
+                    vec![ops[0], zero_index, ops[1]],
+                    Type::unit(span),
+                )
+            }
+            // §12.2 `pop_front(&mut self) -> Option[T]`: the front value leaves
+            // and the tail shifts down — `remove(0)`, in the `Option` shape
+            // `pop` already has.
+            "pop_front" if is_deque => {
+                if !ops.is_empty() && ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`VecDeque::pop_front` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `VecDeque::pop_front`",
+                    )
+                    .with_subcode(if is_deque {
+                        "DEQUE_ELEMENT"
+                    } else {
+                        "VEC_ELEMENT"
+                    }));
+                };
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let length_value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            "`VecDeque::pop_front` produced a literal length",
+                        )
+                        .with_subcode(if is_deque {
+                            "DEQUE_ELEMENT"
+                        } else {
+                            "VEC_ELEMENT"
+                        }))
+                    }
+                };
+                let zero = self.const_operand(0, u64_ty());
+                let filled = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Ne),
+                    vec![length_value, zero],
+                    vec![],
+                );
+                let mut take = |this: &mut Self| {
+                    let value = this.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_remove".to_string()),
+                            nargs: 2,
+                        },
+                        vec![ops[0], zero_index],
+                        vec![],
+                    );
+                    this.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                    Ok(value)
+                };
+                return self
+                    .lower_option_branch(filled, &element, span, &mut take)
+                    .map(Some);
+            }
+            "push" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!("`{head}::push` expects one element"),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                builtin("__lat_vec_push", vec![ops[0], ops[1]], Type::unit(span))
+            }
+            // `take_last(&mut self) -> T`: the last element, moved out, with no
+            // `Option` wrapper — what `pop` does minus the branch. It exists for
+            // the injected drop helpers, which must not construct an enum in a
+            // generic template (D-01.2), and it is the honest primitive behind
+            // `pop`.
+            "take_last" if !is_deque => {
+                if !ops.is_empty() && ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::take_last` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `Vec::take_last`",
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                };
+                let value = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_at_last".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                self.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                self.emit_void(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_shrink".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                Typed {
+                    op: Operand::Value(value),
+                    ty: element,
+                    label: Label::Public,
+                }
+            }
+            "clear" => builtin("__lat_vec_clear", vec![ops[0]], Type::unit(span)),
+            "free" | "close" | "drop" => builtin("__lat_vec_free", vec![ops[0]], Type::unit(span)),
+            _ => return Ok(None),
+        };
+        Ok(Some(typed))
+    }
+
+    /// Expand one builtin formatting form (§3.4, §12.2).
+    ///
+    /// The parser has already validated the literal and the argument count; this
+    /// is the typed half the specification places here: the arguments are
+    /// ordinary expressions evaluated left to right exactly once, and the result
+    /// is built as an `own String` by appending literal runs and rendered
+    /// arguments. `format!` returns that string; `print!`/`println!` (resp.
+    /// `eprint!`/`eprintln!`) append the newline, write the finished string once
+    /// and free it. The write is the only effectful step and it carries `stdio`
+    /// (§4.4), which is what makes the capability requirement bite: a function
+    /// that prints must declare `eff(stdio)`, and declaring it without a
+    /// reachable `&Cap[stdio]` is `E3005`.
+    ///
+    /// Rendering is type-directed because the hole decides it: `{}` and `{:?}`
+    /// of a scalar are the same decimal/`true`/`'c'` text, `&str`/`String` pass
+    /// through (Debug adds the quotes and escapes), and any other value is
+    /// rendered by its derived `Debug` traversal, whose schema this pass knows
+    /// and the call site does not. A type with no `#[derive(Debug)]` cannot be
+    /// formatted, and `{}` on a user type asks for a `Display` impl that this
+    /// implementation does not synthesize — both are diagnosed at the hole
+    /// rather than silently rendered as something else.
+    fn lower_builtin_fmt(
+        &mut self,
+        name: &Ident,
+        tokens: &[lattice_ast::surface::TokenTree],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        use lattice_parser::builtin_fmt::{self, Segment};
+
+        let spec = |message: String| Diagnostic::new(ErrorCode::Parse, span, message);
+        let form = name.name.as_str();
+        let Some((literal, raw_args)) = builtin_fmt::call_parts(form, tokens) else {
+            return Err(spec(format!(
+                "`{form}!` reached lowering in a shape the format checker never accepts (SPEC §3.4)"
+            ))
+            .with_subcode("FMT_SPEC"));
+        };
+        let segments = builtin_fmt::segments(&literal).map_err(|why| {
+            spec(format!(
+                "malformed format string in `{form}!`: {why} (SPEC §3.4)"
+            ))
+            .with_subcode("FMT_SPEC")
+        })?;
+        let holes = segments
+            .iter()
+            .filter(|segment| !matches!(segment, Segment::Text(_)))
+            .count();
+        if holes != raw_args.len() {
+            return Err(spec(format!(
+                "`{form}!` format string has {holes} placeholder(s) but {} argument(s) were given (SPEC §3.4)",
+                raw_args.len()
+            ))
+            .with_subcode("FMT_ARITY"));
+        }
+        // Left-to-right, exactly once: every argument is lowered before the
+        // accumulator exists, so a `?` inside an argument cannot leak the
+        // string being assembled.
+        let mut arguments = Vec::with_capacity(raw_args.len());
+        let mut label = Label::Public;
+        for tokens in &raw_args {
+            let argument = lattice_parser::parser::parse_expr_tokens(tokens, false, false)
+                .map_err(|_| {
+                    spec(format!(
+                        "an argument of `{form}!` could not be read as an expression (SPEC §3.4)"
+                    ))
+                    .with_subcode("FMT_SPEC")
+                })?;
+            let typed = self.lower_expr(&argument)?;
+            label = label.join(typed.label);
+            arguments.push(typed);
+        }
+        let string_ty = Type::new(TypeKind::Own(Box::new(path_type("String", span))), span);
+        let acc = self.fmt_new_string(span);
+        let mut holes = arguments.into_iter();
+        for segment in segments {
+            match segment {
+                Segment::Text(text) => self.fmt_push_text(acc, &text, span),
+                Segment::Display | Segment::Debug => {
+                    let debug = matches!(segment, Segment::Debug);
+                    let argument = holes.next().expect("arity was checked above");
+                    self.fmt_push_value(acc, argument, debug, span)?;
+                }
+            }
+        }
+        if form == "format" {
+            return Ok(Typed {
+                op: Operand::Value(acc),
+                ty: string_ty,
+                label,
+            });
+        }
+        let newline_form = matches!(form, "println" | "eprintln");
+        if newline_form {
+            self.fmt_push_text(acc, "\n", span);
+        }
+        // §4.4 says a `Secret`-labelled value may not reach a log. That rule is
+        // not enforced here, because this pass has no label to enforce it on:
+        // nothing propagates a flow label yet, so every operand is `Public` and a
+        // check on `label` would be a branch that can never be taken. The write
+        // is where such a rule belongs when labels exist (DEVIATIONS D-35).
+        let _ = &label;
+        let fd = if matches!(form, "eprint" | "eprintln") {
+            2
+        } else {
+            1
+        };
+        let fd = self.const_operand(fd, path_type("i64", span));
+        self.fmt_void_call("__lat_io_write", vec![acc, fd], span);
+        self.fmt_void_call("__lat_str_free", vec![acc], span);
+        Ok(Typed::unit(span))
+    }
+
+    fn fmt_new_string(&mut self, span: Span) -> ValueId {
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_new".to_string()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        let string_ty = Type::new(TypeKind::Own(Box::new(path_type("String", span))), span);
+        self.annotate_call(value, vec![], vec![string_ty], BTreeMap::new());
+        value
+    }
+
+    fn fmt_void_call(&mut self, target: &str, operands: Vec<ValueId>, span: Span) {
+        let nargs = operands.len() as u32;
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(target.to_string()),
+                nargs,
+            },
+            operands,
+            vec![],
+        );
+        self.annotate_call(value, vec![], vec![Type::unit(span)], BTreeMap::new());
+    }
+
+    /// Append one literal run. The literal is a `&str` constant, so this is the
+    /// same `push_str` an author would write by hand.
+    fn fmt_push_text(&mut self, acc: ValueId, text: &str, span: Span) {
+        let literal = self.materialise(&Typed {
+            op: Operand::Lit(LitVal::Str(text.to_string())),
+            ty: borrowed_type(path_type("str", span), span),
+            label: Label::Public,
+        });
+        self.fmt_void_call("__lat_str_push", vec![acc, literal], span);
+    }
+
+    /// The bytes of an owned `String` as a `&str` view (§12.2 `as_str`): an
+    /// address and a length in one value, so a reader never has to know how the
+    /// producer stores its length (D-01.5).
+    fn string_view(&mut self, object: ValueId, span: Span) -> ValueId {
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_as_str".into()),
+                nargs: 1,
+            },
+            vec![object],
+            vec![],
+        );
+        self.annotate_call(
+            value,
+            vec![],
+            vec![borrowed_type(path_type("str", span), span)],
+            BTreeMap::new(),
+        );
+        value
+    }
+
+    /// Append one `{}`/`{:?}` hole, rendered by its static type.
+    fn fmt_push_value(
+        &mut self,
+        acc: ValueId,
+        argument: Typed,
+        debug: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let head = head_name(&argument.ty);
+        // The debug-mode flag: the holes whose Display and Debug texts differ
+        // (a `char` is `'c'` with quotes, a `&str` is `"…"` with escapes) read
+        // it; an integer prints the same digits either way and ignores it.
+        let mode = |this: &mut Self, flag: bool| -> ValueId {
+            this.const_operand(i128::from(flag), path_type("u64", span))
+        };
+        match head.as_str() {
+            "str" | "String" => {
+                let value = self.materialise(&argument);
+                // A `String` is an object, a `&str` is a view: printing shows the
+                // bytes, so the object is `as_str()`-ed first (D-01.5).
+                let value = if head == "String" {
+                    self.string_view(value, span)
+                } else {
+                    value
+                };
+                let target = if debug {
+                    "__lat_str_push_debug"
+                } else {
+                    "__lat_str_push"
+                };
+                self.fmt_void_call(target, vec![acc, value], span);
+            }
+            // §12.2: `StringBuf`/`ByteBuf` are `Display`ed as their contents. The
+            // bytes are read with the stored length, so nothing about the
+            // allocation's size can leak into the text.
+            "StringBuf" | "ByteBuf" => {
+                if debug {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{{:?}}` on a `{head}` is not implemented: quoting and escaping \
+                             the contents is text behaviour this slice does not have \
+                             (DEVIATIONS D-01.4) — use `{{}}`, which renders the contents"
+                        ),
+                    )
+                    .with_subcode("FMT_SPEC"));
+                }
+                let value = self.materialise(&argument);
+                let header = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![value, header],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let shift = self.const_operand(8, path_type("u64", span));
+                self.fmt_void_call("__lat_str_push_buf", vec![acc, value, shift, length], span);
+            }
+            "bool" => {
+                // A `bool` is `i1` in the LIR and the runtime formatter takes it
+                // that way: erasure has no `Bool` → `Int` cast, and widening it
+                // here would be the only cast in this expansion that changes a
+                // value's LIR type without a source construct asking for it.
+                let value = self.materialise(&argument);
+                let flag = mode(self, debug);
+                self.fmt_void_call("__lat_str_push_bool", vec![acc, value, flag], span);
+            }
+            "char" => {
+                let value = self.materialise(&argument);
+                let flag = mode(self, debug);
+                self.fmt_void_call("__lat_str_push_char", vec![acc, value, flag], span);
+            }
+            "u8" | "u16" | "u32" | "u64" => {
+                let wide = self.fmt_widen(&argument, "u64", span);
+                let flag = mode(self, debug);
+                self.fmt_void_call("__lat_str_push_u64", vec![acc, wide, flag], span);
+            }
+            "i8" | "i16" | "i32" | "i64" => {
+                let wide = self.fmt_widen(&argument, "i64", span);
+                let flag = mode(self, debug);
+                self.fmt_void_call("__lat_str_push_i64", vec![acc, wide, flag], span);
+            }
+            "f32" | "f64" => {
+                // §12.2 fixes the text, not only the digits: the shortest decimal
+                // that round-trips, exponent form iff `|x| >= 1e16` or
+                // `0 < |x| < 1e-4`, and in `Debug` a `.` or an exponent always
+                // present. The runtime finds the digits by the same precision
+                // ladder in both executors, so a difference here would be a
+                // backend bug rather than a rounding style.
+                let value = self.materialise(&argument);
+                let flag = mode(self, debug);
+                let target = if head == "f32" {
+                    "__lat_str_push_f32"
+                } else {
+                    "__lat_str_push_f64"
+                };
+                self.fmt_void_call(target, vec![acc, value, flag], span);
+            }
+            "f16" | "bf16" => {
+                // §12.2 names `f32`/`f64` as the float types with a `Display`
+                // impl; the narrower widths have no defined rendering, and
+                // inventing one here would be a rule the specification does not
+                // have (DEVIATIONS D-35).
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "formatting a `{head}` is not implemented: §12.2 defines float rendering \
+                         for `f32`/`f64`, and there is no rule for the narrower widths \
+                         (DEVIATIONS D-35)"
+                    ),
+                )
+                .with_subcode("FMT_FLOAT"));
+            }
+            other => {
+                if !debug {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{{}}` on a `{other}` value needs `core::fmt::Display` (SPEC §12.2); \
+                             this implementation has it for scalars and strings, not for named types — \
+                             use `{{:?}}` with `#[derive(Debug)]` (DEVIATIONS D-35)"
+                        ),
+                    )
+                    .with_subcode("FMT_DISPLAY"));
+                }
+                let derived = crate::types::head_name(argument.ty.strip_mode());
+                if !self
+                    .table
+                    .derived_impls
+                    .contains(&("Debug".to_string(), derived.clone()))
+                {
+                    // A named type can gain the trait; a tuple, an array or a
+                    // slice cannot, and telling the author to derive `Debug` for
+                    // one of those would be advice that does not exist.
+                    let named = self.table.structs.contains_key(&derived)
+                        || self.table.enums.contains_key(&derived);
+                    return Err(if named {
+                        Diagnostic::new(
+                            ErrorCode::Derive,
+                            span,
+                            format!(
+                                "`{{:?}}` needs `Debug` for `{derived}`; add `#[derive(Debug)]` (SPEC §12.2)"
+                            ),
+                        )
+                        .with_subcode("DERIVE_MISSING")
+                    } else {
+                        Diagnostic::new(
+                            ErrorCode::Type,
+                            span,
+                            format!(
+                                "`{{:?}}` of a `{other}` is not implemented: the expansion renders \
+                                 scalars, strings and `#[derive(Debug)]` types (DEVIATIONS D-35)"
+                            ),
+                        )
+                        .with_subcode("FMT_UNSUPPORTED")
+                    });
+                }
+                if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                    &argument.ty,
+                    &self.generic_names,
+                    self.table,
+                    "to-string",
+                    span,
+                ) {
+                    return Err(diagnostic);
+                }
+                let rendered = self.fmt_derived_to_string(&argument, span)?;
+                self.fmt_void_call("__lat_str_push", vec![acc, rendered], span);
+                self.fmt_void_call("__lat_str_free", vec![rendered], span);
+            }
+        }
+        Ok(())
+    }
+
+    /// `__lat_derive_render:<schema>(value)`: the text of the derived `Debug`
+    /// traversal (§12.2). The schema is per type and is built here, at the
+    /// hole, where the static type is known; the text is appended to the line
+    /// being assembled rather than wrapped in a `Result` the hole would have to
+    /// unwrap again.
+    fn fmt_derived_to_string(
+        &mut self,
+        argument: &Typed,
+        span: Span,
+    ) -> Result<ValueId, Diagnostic> {
+        let mut builder = crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
+        builder.with_generics(&self.generic_names);
+        let schema = builder.for_type(&argument.ty).ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::Derive,
+                span,
+                "could not construct a typed traversal schema for a `{:?}` argument",
+            )
+            .with_subcode("DERIVE_UNKNOWN")
+        })?;
+        let schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
+        let value = self.materialise(argument);
+        let rendered = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(format!("__lat_derive_render:{schema_hex}")),
+                nargs: 1,
+            },
+            vec![value],
+            vec![],
+        );
+        self.annotate_call(
+            rendered,
+            vec![argument.ty.clone()],
+            vec![borrowed_type(path_type("str", span), span)],
+            BTreeMap::new(),
+        );
+        Ok(rendered)
+    }
+
+    /// Widen a scalar to the width a runtime formatter takes, without changing
+    /// the value: `zext` for an unsigned source, `sext` for a signed one. A
+    /// narrowing cast would be the only alternative and it would be a silent
+    /// truncation of the number being printed.
+    fn fmt_widen(&mut self, argument: &Typed, to: &str, span: Span) -> ValueId {
+        let from = type_key(&argument.ty);
+        if from == to {
+            return self.materialise(argument);
+        }
+        let operand = self.materialise(argument);
+        let value = self.emit(
+            Op::Cast {
+                kind: lattice_ast::core::CastKind::IntToInt,
+                from,
+                to: to.to_string(),
+            },
+            vec![operand],
+            vec![],
+        );
+        self.set_result_ty(value, path_type(to, span));
+        value
+    }
+
+    /// The `String` methods of §12.2, executed by the owned-string runtime.
+    ///
+    /// The object is at a stable address, so `push_str(&mut self, …)`,
+    /// `clear(&mut self)` and `free` mutate (or release) the receiver in place:
+    /// the caller's binding keeps referring to the same string and there is no
+    /// rebinding, no `own`-leak, and no difference between a local and a
+    /// `&mut String` parameter.
+    fn lower_string_method(
+        &mut self,
+        name: &str,
+        receiver: &Type,
+        ops: &[u32],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        if head_name(receiver) != "String" {
+            return Ok(None);
+        }
+        let str_ref = || borrowed_type(path_type("str", span), span);
+        let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
+            let value = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin(target.to_string()),
+                    nargs: operands.len() as u32,
+                },
+                operands,
+                vec![],
+            );
+            self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+            Typed {
+                op: Operand::Value(value),
+                ty,
+                label: Label::Public,
+            }
+        };
+        let typed = match name {
+            "len" | "is_empty" => {
+                let length = {
+                    let value = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_str_len".to_string()),
+                            nargs: 1,
+                        },
+                        vec![ops[0]],
+                        vec![],
+                    );
+                    self.annotate_call(
+                        value,
+                        vec![],
+                        vec![path_type("u64", span)],
+                        BTreeMap::new(),
+                    );
+                    value
+                };
+                if name == "len" {
+                    Typed {
+                        op: Operand::Value(length),
+                        ty: path_type("u64", span),
+                        label: Label::Public,
+                    }
+                } else {
+                    let zero = self.const_operand(0, path_type("u64", span));
+                    let v = self.emit(
+                        Op::Cmp(lattice_ast::core::CmpPred::Eq),
+                        vec![length, zero],
+                        vec![],
+                    );
+                    Typed {
+                        op: Operand::Value(v),
+                        ty: path_type("bool", span),
+                        label: Label::Public,
+                    }
+                }
+            }
+            "as_str" => builtin("__lat_str_as_str", vec![ops[0]], str_ref()),
+            "push_str" => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`String::push_str` expects one `&str` argument",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                builtin("__lat_str_push", vec![ops[0], ops[1]], Type::unit(span))
+            }
+            "clear" => builtin("__lat_str_clear", vec![ops[0]], Type::unit(span)),
+            "free" | "close" | "drop" => builtin("__lat_str_free", vec![ops[0]], Type::unit(span)),
+            _ => return Ok(None),
+        };
+        Ok(Some(typed))
+    }
+
+    /// Lower `String::new()` and `String::from_str(&str)` to the owned-string
+    /// runtime (§12.2).
+    ///
+    /// `String` is a growable heap object, not a fixed-capacity buffer: there is
+    /// no build-time layout to synthesize, and giving it a `StringBuf`-style
+    /// `Alloc` would make every append a reallocation of a fixed block. The
+    /// object lives at a stable address ({ len, cap, data }), so `push_str`
+    /// mutates it without rebinding the owner.
+    fn lower_string_ctor(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Option<Typed>, Diagnostic> {
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return Ok(None);
+        };
+        if path.segments.len() != 2 || path.segments[0].name != "String" {
+            return Ok(None);
+        }
+        let (target, arity) = match path.segments[1].name.as_str() {
+            "new" => ("__lat_str_new", 0usize),
+            "from_str" => ("__lat_str_from_str", 1usize),
+            _ => return Ok(None),
+        };
+        if args.len() != arity {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`String::{}` expects {arity} argument(s), got {}",
+                    path.segments[1].name,
+                    args.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let mut operands = Vec::new();
+        let mut label = Label::Public;
+        for argument in args {
+            let formal = borrowed_type(path_type("str", span), span);
+            let lowered = self.lower_expr_expected(argument, Some(&formal))?;
+            self.check_typed(&formal, &lowered, argument)?;
+            label = label.join(lowered.label);
+            operands.push(self.materialise(&lowered));
+        }
+        // §12.2: `String::new() -> own Self` and `String::from_str(&str) -> own
+        // Self`. The result is linear, so a dropped string is a leak rather than
+        // an unobserved allocation.
+        let ty = Type::new(TypeKind::Own(Box::new(path_type("String", span))), span);
+        let value = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(target.to_string()),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
+        Ok(Some(Typed {
+            op: Operand::Value(value),
+            ty,
+            label,
+        }))
+    }
+
     /// Lower `Arr::from_static("…")` to an owned fixed array. The constructor
     /// was previously recognized only for its result type, leaving a call to a
     /// nonexistent `Arr::from_static` symbol in Core. Byte stores give both
     /// backends the same concrete array representation and let the normal
     /// non-escaping promotion pass handle local temporaries.
+    /// Lower `[a, b, c]` to a fixed array. The length is the element count and
+    /// the element type is the type of the elements — an array literal that
+    /// disagrees with an expected `Arr[T, n]` is a type error rather than a
+    /// silently converted value. The elements are stored one by one into a
+    /// block, which gives both backends the same representation and lets the
+    /// promotion pass keep a non-escaping array on the frame.
+    fn lower_array_literal(&mut self, elems: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        let expected = self.expected.as_ref().and_then(|ty| {
+            (head_name(ty) == "Arr")
+                .then(|| Self::fixed_array(ty))
+                .flatten()
+        });
+        if elems.len() > 1 {
+            if let Some((_, want)) = &expected {
+                if *want as usize != elems.len() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "array literal has {} element(s), but the expected array has {} \
+                             (§3.2: the length is part of the type)",
+                            elems.len(),
+                            want
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+            }
+        }
+        let elem_expected = expected.as_ref().map(|(elem, _)| elem.clone());
+        let mut lowered = Vec::with_capacity(elems.len());
+        for elem in elems {
+            let value = match &elem_expected {
+                Some(want) => self.lower_expr_expected(elem, Some(want))?,
+                None => self.lower_expr(elem)?,
+            };
+            if let Some(want) = &elem_expected {
+                self.check_typed(want, &value, elem)?;
+            }
+            lowered.push(value);
+        }
+        let Some(first) = lowered.first() else {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "an array literal needs at least one element: the element type and the length \
+                 both come from the elements, so `[]` has no type (§3.2)",
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        };
+        let elem_ty = first.ty.clone();
+        for (elem, value) in elems.iter().zip(lowered.iter()).skip(1) {
+            self.check_typed(&elem_ty, value, elem)?;
+        }
+        let len = u32::try_from(lowered.len()).map_err(|_| {
+            Diagnostic::new(ErrorCode::Type, span, "array literal is too large")
+                .with_subcode("TENSOR_SHAPE")
+        })?;
+        let out_ty = Self::array_type(&elem_ty, len, span);
+        let output = self.emit_typed(
+            Op::Alloc {
+                ty: type_key(&elem_ty),
+                count: len,
+            },
+            Vec::new(),
+            Vec::new(),
+            out_ty.clone(),
+        );
+        for (index, value) in lowered.into_iter().enumerate() {
+            let index_value = self.const_operand(index as i128, path_type("u64", span));
+            let elem_value = self.materialise(&value);
+            self.emit_void(
+                Op::Write {
+                    ty: type_key(&elem_ty),
+                },
+                vec![output, index_value, elem_value],
+                Vec::new(),
+            );
+        }
+        Ok(Typed {
+            op: Operand::Value(output),
+            ty: out_ty,
+            label: Label::Public,
+        })
+    }
+
     fn lower_arr_from_static(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
         if args.len() != 1 {
             return Err(Diagnostic::new(
@@ -10818,16 +15795,22 @@ impl<'a> Lowerer<'a> {
         });
         self.obligations += 1;
         let id = self.obligations;
+        let monoid_goal =
+            Goal::new(format!("associative reduction for `{short}`")).with_monoid(law);
+        let facts = monoid_goal.hypotheses.len();
+        let scope = self.obligation_scope();
         self.reqs.push(ObligationRequest {
             function: self.fn_name.clone(),
             id,
             tag: format!("contract#{id}"),
             kind: ObligationKind::Contract,
-            goal: Goal::new(format!("associative reduction for `{short}`")).with_monoid(law),
+            goal: monoid_goal,
             tactic: "auto".to_string(),
             span,
             site: last_site,
             proof,
+            facts,
+            scope,
         });
         Ok(Typed {
             op: Operand::Value(result),
@@ -10898,7 +15881,7 @@ impl<'a> Lowerer<'a> {
             } else {
                 self.lower_call_argument(arg, expected.as_ref())?
             };
-            label = label.join(value.label.clone());
+            label = label.join(value.label);
             operands.push(self.materialise(&value));
             lowered.push(value.ty.clone());
         }
@@ -10923,9 +15906,13 @@ impl<'a> Lowerer<'a> {
             lowered.first().cloned()
         };
         if let Some(ty) = instantiated_ty {
-            if let Some(diagnostic) =
-                crate::derive::instantiated_diagnostic(&ty, &self.table, operation, span)
-            {
+            if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                &ty,
+                &self.generic_names,
+                self.table,
+                operation,
+                span,
+            ) {
                 return Err(diagnostic);
             }
         }
@@ -10948,9 +15935,9 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("DERIVE_UNKNOWN")
             })?;
-            let mut builder = crate::derive_schema::SchemaBuilder::new(
-                &self.table.derive_declarations,
-            );
+            let mut builder =
+                crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
+            builder.with_generics(&self.generic_names);
             let schema = builder.for_type(&schema_ty).ok_or_else(|| {
                 Diagnostic::new(
                     ErrorCode::Derive,
@@ -10961,7 +15948,7 @@ impl<'a> Lowerer<'a> {
             })?;
             schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
         }
-        if std::env::var_os("LAT_DUMP_DERIVE_SCHEMA").is_some() {
+        if lattice_ast::debug::dump("DERIVE_SCHEMA") {
             eprintln!("derive schema {operation}: {schema_hex}");
         }
         let schema_bytes = lattice_ast::derive::hex_decode(&schema_hex).map_err(|message| {
@@ -10996,8 +15983,20 @@ impl<'a> Lowerer<'a> {
         if let Some(derived) = self.lower_derived_call(callee, args, span)? {
             return Ok(derived);
         }
+        if let Some(boxed) = self.lower_box_new(callee, args, span)? {
+            return Ok(boxed);
+        }
+        if let Some(buffer) = self.lower_buffer_from_str(callee, args, span)? {
+            return Ok(buffer);
+        }
         if let Some(buffer) = self.lower_buffer_new(callee, args, span)? {
             return Ok(buffer);
+        }
+        if let Some(string) = self.lower_string_ctor(callee, args, span)? {
+            return Ok(string);
+        }
+        if let Some(vector) = self.lower_vec_ctor(callee, args, span)? {
+            return Ok(vector);
         }
         if let ExprKind::Path {
             path,
@@ -11120,12 +16119,19 @@ impl<'a> Lowerer<'a> {
                 if path.segments.len() == 1 {
                     if let Some(b) = self.lookup(&name) {
                         if head_name(&b.ty) != "FnPtr" {
+                            // The name is known and its type is what stops the
+                            // call, so this is a type diagnostic about the
+                            // callee, not an unknown-name one (D-92).
                             return Err(Diagnostic::new(
-                                ErrorCode::Name,
+                                ErrorCode::Type,
                                 callee.span,
-                                format!("`{name}` is not callable"),
+                                format!(
+                                    "`{name}` has type `{}`, which is not callable; a call needs \
+                                     a function or a `FnPtr`",
+                                    b.ty.describe()
+                                ),
                             )
-                            .with_subcode("UNKNOWN_NAME"));
+                            .with_subcode("NOT_CALLABLE"));
                         }
                         (
                             name.clone(),
@@ -11221,12 +16227,22 @@ impl<'a> Lowerer<'a> {
             _ => {
                 let t = self.lower_expr(callee)?;
                 if head_name(&t.ty) != "FnPtr" && head_name(&t.ty) != "?" {
+                    // A block followed by `(…)` is a *call* of that block, so the
+                    // diagnostic says what the block's type is and what a call
+                    // needs. It used to say "expression is not callable" under
+                    // `E1004/UNKNOWN_NAME`, which pointed at a name that did not
+                    // exist in the program (D-92).
                     return Err(Diagnostic::new(
-                        ErrorCode::Name,
+                        ErrorCode::Type,
                         callee.span,
-                        "expression is not callable",
+                        format!(
+                            "an expression of type `{}` is not callable; a call needs a function \
+                             or a `FnPtr` (a block followed by `(` is a call of the block, not a \
+                             new statement)",
+                            t.ty.describe()
+                        ),
                     )
-                    .with_subcode("UNKNOWN_NAME"));
+                    .with_subcode("NOT_CALLABLE"));
                 }
                 let base = self.materialise(&t);
                 (
@@ -11365,6 +16381,9 @@ impl<'a> Lowerer<'a> {
             .as_ref()
             .map(|sig| self.generic_substitutions(sig, &explicit, &actual, None))
             .unwrap_or_default();
+        if let Some(sig) = &sig {
+            self.check_generic_bounds(sig, &call_generic_args, span)?;
+        }
         let ty = if let Some(sig) = sig {
             let (ret, _) = self.instantiate(&sig, &explicit, &actual, None);
             ret
@@ -11388,9 +16407,9 @@ impl<'a> Lowerer<'a> {
         } else {
             path_type("?", span)
         };
-        if let Some(operation) = derived_operation_for_name(
-            target.rsplit("::").next().unwrap_or(target.as_str()),
-        ) {
+        if let Some(operation) =
+            derived_operation_for_name(target.rsplit("::").next().unwrap_or(target.as_str()))
+        {
             let schema_ty = if operation == "deserialize" {
                 derived_result_ok_type(&ty)
             } else {
@@ -11399,7 +16418,8 @@ impl<'a> Lowerer<'a> {
             if let Some(schema_ty) = schema_ty {
                 if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
                     &schema_ty,
-                    &self.table,
+                    &self.generic_names,
+                    self.table,
                     operation,
                     span,
                 ) {
@@ -11421,13 +16441,18 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("DERIVE_UNKNOWN")
             })?;
-            if let Some(diagnostic) =
-                crate::derive::instantiated_diagnostic(&schema_ty, &self.table, operation, span)
-            {
+            if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                &schema_ty,
+                &self.generic_names,
+                self.table,
+                operation,
+                span,
+            ) {
                 return Err(diagnostic);
             }
             let mut builder =
                 crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
+            builder.with_generics(&self.generic_names);
             let schema = builder.for_type(&schema_ty).ok_or_else(|| {
                 Diagnostic::new(
                     ErrorCode::Derive,
@@ -11472,6 +16497,65 @@ impl<'a> Lowerer<'a> {
             &BTreeMap::new(),
         );
         Ok(typed)
+    }
+
+    /// Check that the actual type arguments of a call satisfy the callee's
+    /// declared trait bounds (§4.1, §12.1).
+    ///
+    /// A bound is an obligation at every instantiation, not a hint. Before this
+    /// check `drive[T: Peek](x: &T)` accepted a `Q` with no `impl Peek`,
+    /// monomorphised to a call of the nonexistent `Q::peek`, and the program
+    /// either died in a backend (`E5005/VM`) or, for a generic the compiler
+    /// dropped, reported nothing at all (D-80).
+    ///
+    /// Only traits that carry a declaration and only closed actual types are
+    /// decided here: an open parameter is the caller's own bound, and the
+    /// structural predicates (`Copy`, `Pod`, `Send`, …) are derived by §4.1
+    /// rules rather than by an `impl` item.
+    fn check_generic_bounds(
+        &self,
+        sig: &FnSignature,
+        substitutions: &BTreeMap<String, TypeArg>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        for generic in &sig.generics {
+            let lattice_ast::surface::GenericParam::Type(param, bounds) = generic else {
+                continue;
+            };
+            let Some(TypeArg::Type(actual)) = substitutions.get(&param.name) else {
+                continue;
+            };
+            let actual = actual.strip_mode().clone();
+            let head = head_name(&actual);
+            if head.is_empty() || head == "?" || self.generic_names.contains(&head) {
+                continue;
+            }
+            for bound in bounds {
+                let Some(trait_name) = bound.path.segments.last().map(|id| id.name.clone()) else {
+                    continue;
+                };
+                if !self.table.trait_methods.contains_key(&trait_name) {
+                    continue;
+                }
+                if self
+                    .table
+                    .trait_impls
+                    .contains(&(trait_name.clone(), head.clone()))
+                {
+                    continue;
+                }
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{head}` does not implement `{trait_name}`, which `{}` requires of `{}`",
+                        sig.symbol, param.name
+                    ),
+                )
+                .with_subcode("TRAIT_IMPL_MISSING"));
+            }
+        }
+        Ok(())
     }
 
     fn generic_substitutions(
@@ -11543,9 +16627,24 @@ impl<'a> Lowerer<'a> {
             }
         }
         // A result-only generic (notably `from_json<T>`) is inferred from the
-        // expected result type when the input cannot mention `T`.
+        // expected result type when the input cannot mention `T`.  A generic
+        // that a parameter *does* mention is inferred from the argument only:
+        // the argument is a concrete value at the call site, and solving the
+        // parameter from the declared result would report a spurious argument
+        // or literal mismatch (`identity(3u8)` returned as `bool` would blame
+        // `3u8`) instead of the real result-type error.
         if let Some(expected) = self.expected.as_ref() {
-            infer_types(&sig.ret, expected, &names, &mut map);
+            let result_only: Vec<String> = names
+                .iter()
+                .filter(|name| {
+                    !sig.params.iter().any(|p| {
+                        p.ty()
+                            .is_some_and(|t| mentions_param(t, std::slice::from_ref(*name)))
+                    })
+                })
+                .cloned()
+                .collect();
+            infer_types(&sig.ret, expected, &result_only, &mut map);
         }
         // Resolve associated paths only after ordinary generic inference.  In
         // particular, `F::Error` is not a module path and must never be left
@@ -11735,7 +16834,6 @@ impl<'a> Lowerer<'a> {
         }
         let mut payload = Vec::new();
         let mut label = Label::Public;
-        let mut actual = Vec::new();
         for (i, a) in args.iter().enumerate() {
             let formal = fields.get(i).map(|f| substitute(f, &subs));
             let t = self.lower_expr_expected(a, formal.as_ref())?;
@@ -11745,11 +16843,9 @@ impl<'a> Lowerer<'a> {
             if let Some(f) = fields.get(i) {
                 infer_types(f, &t.ty, &info.generics, &mut subs);
             }
-            actual.push(t.ty.clone());
             label = label.join(t.label);
             payload.push(self.materialise(&t));
         }
-        let _ = actual;
         let mut out = self.construct_variant(en, vn, payload, label, span);
         if let Operand::Value(result) = out.op.clone() {
             for (index, arg) in args.iter().enumerate() {
@@ -11782,8 +16878,35 @@ impl<'a> Lowerer<'a> {
     /// Types are checked at their use site, not only for a hand-picked set of
     /// expression shapes. Unknown external/generic types are genuinely unknown;
     /// all other types (including references and aggregates) are comparable.
+    /// Two arms agree when their types match, or when one of them is a borrow of
+    /// a `Copy` scalar and the other is that scalar: the value is the same in
+    /// both executors, and with no `*` in the grammar the payload of
+    /// `Option[&T]` reaches the join only this way (DEVIATIONS D-79).
+    fn arm_types_agree(&self, prev: &Type, body: &Typed) -> bool {
+        let prev_read = scalar_behind_borrow(prev);
+        let body_read = scalar_behind_borrow(&body.ty);
+        self.types_match(prev, &body.ty)
+            || self.types_match(
+                prev_read.as_ref().unwrap_or(prev),
+                body_read.as_ref().unwrap_or(&body.ty),
+            )
+    }
+
     fn check_typed(&self, declared: &Type, t: &Typed, e: &Expr) -> Result<(), Diagnostic> {
-        if self.types_match(declared, &t.ty) {
+        // A borrow of a `Copy` scalar reads as the scalar at a use site: with no
+        // `*` in the grammar this is how an `Option[&T]` payload reaches a value
+        // position (DEVIATIONS D-79). The direction matters — the *expression*
+        // is read, the declared type is not — so passing an `own` value where a
+        // `&T` is declared stays a type error (that would be a borrow the
+        // program never took).
+        let read = scalar_behind_borrow(&t.ty);
+        let actual = match declared.kind {
+            // The declared type is a borrow: the borrow is what is expected, so
+            // it is passed as one (and a plain value is not a borrow).
+            TypeKind::Borrow { .. } => &t.ty,
+            _ => read.as_ref().unwrap_or(&t.ty),
+        };
+        if self.types_match(declared, actual) {
             return Ok(());
         }
         let want = scalar_primitive(declared).unwrap_or_else(|| type_key(declared));
@@ -11905,7 +17028,7 @@ impl<'a> Lowerer<'a> {
                     ..
                 },
             ) => {
-                if std::env::var_os("LAT_DUMP_DERIVE_TYPES").is_some() {
+                if lattice_ast::debug::dump("DERIVE_TYPES") {
                     eprintln!("borrow compare: {:?} {:?} mutable={x}/{y}", a, b);
                 }
                 x == y
@@ -11914,8 +17037,16 @@ impl<'a> Lowerer<'a> {
                         || self.vec_slice_borrow_matches(b, a))
             }
             (TypeKind::Own(a), TypeKind::Own(b)) => self.types_match(a, b),
-            (TypeKind::Own(a), _) => self.table.owns(a) && self.types_match(a, b),
-            (_, TypeKind::Own(b)) => self.table.owns(b) && self.types_match(a, b),
+            // For a type with no owned resources the mode carries no
+            // information: `own u64`/`own P` (a copy struct) is the same type
+            // as `u64`/`P`. Keeping them distinct rejected `fn f(x: own u64)
+            // -> u64 { x }` and `let q: P = take(P { .. })`.
+            (TypeKind::Own(a), _) => {
+                self.types_match(a, b) && (self.table.owns(a) || !self.table.is_linear(a))
+            }
+            (_, TypeKind::Own(b)) => {
+                self.types_match(a, b) && (self.table.owns(b) || !self.table.is_linear(b))
+            }
             (TypeKind::Tuple(a), TypeKind::Tuple(b)) => {
                 a.len() == b.len() && a.iter().zip(b).all(|(a, b)| self.types_match(a, b))
             }
@@ -11934,15 +17065,13 @@ impl<'a> Lowerer<'a> {
         let TypeKind::Path { path, args } = &from.kind else {
             return false;
         };
-        if path.segments.last().map(|id| id.name.as_str()) != Some("Vec")
-            || args.len() != 1
-        {
+        if path.segments.last().map(|id| id.name.as_str()) != Some("Vec") || args.len() != 1 {
             return false;
         }
         let Some(TypeArg::Type(element)) = args.first() else {
             return false;
         };
-        if std::env::var_os("LAT_DUMP_DERIVE_TYPES").is_some() {
+        if lattice_ast::debug::dump("DERIVE_TYPES") {
             eprintln!("vec slice coercion: from={:?} to={:?}", from, to);
         }
         match &to.kind {
@@ -11979,6 +17108,30 @@ impl<'a> Lowerer<'a> {
             }
         }
         None
+    }
+
+    /// The type of a place without lowering it (§3.1 `Place`). A store needs the
+    /// destination type *before* the value is lowered, and an `own` replacement
+    /// is decided on that same type, so the walk here is type-only.
+    fn place_type(&self, place: &lattice_ast::surface::Place) -> Option<Type> {
+        let mut ty = self.lookup(&place.root.name)?.ty.clone();
+        for step in &place.steps {
+            match step {
+                lattice_ast::surface::PlaceStep::Field(name) => {
+                    let info = self.table.structs.get(&head_name(&ty))?;
+                    let field = info.fields.iter().find(|(n, _)| n == &name.name)?.1.clone();
+                    let subs = info
+                        .generic_arities
+                        .iter()
+                        .zip(type_args(&ty))
+                        .map(|(n, a)| (n.clone(), a.clone()))
+                        .collect();
+                    ty = substitute(&field, &subs);
+                }
+                lattice_ast::surface::PlaceStep::Index(_) => ty = elem_of(&ty)?,
+            }
+        }
+        Some(ty)
     }
 
     fn receiver_type(&self, recv: &Expr) -> Option<Type> {
@@ -12293,7 +17446,64 @@ impl<'a> Lowerer<'a> {
             self.receiver_type(recv)
                 .and_then(|t| self.method_signature(&t, name))
         });
-        let intrinsic_borrow = matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp");
+        // §12.2 `String`: `push_str`/`clear` take `&mut self` and `is_empty`
+        // takes `&self`. They are runtime calls on the same object, so the
+        // receiver is borrowed, never consumed: mutating a string must not
+        // consume the `own` binding that holds it.
+        let string_borrow = matches!(name, "push_str" | "clear" | "is_empty")
+            && self
+                .receiver_type(recv)
+                .is_some_and(|ty| head_name(&ty) == "String");
+        // `Vec::push`/`clear` take `&mut self` and `is_empty` takes `&self` for
+        // the same reason: appending to an `own Vec` must not consume it.
+        // `get` takes `&self`, `pop`/`push`/`clear` take `&mut self`: none of
+        // them consumes the `own Vec` binding, which is still freed once.
+        // `VecDeque` is the same object, so it borrows the same way — including
+        // the front pair, which is the deque's whole point (D-01.3).
+        let vector_borrow = matches!(
+            name,
+            "push"
+                | "clear"
+                | "is_empty"
+                | "get"
+                | "pop"
+                | "remove"
+                | "push_front"
+                | "push_back"
+                | "pop_front"
+                | "pop_back"
+        ) && self
+            .receiver_type(recv)
+            .is_some_and(|ty| matches!(head_name(&ty).as_str(), "Vec" | "VecDeque"));
+        // `StringBuf`/`ByteBuf`/`DynVec` are fixed-capacity objects of the same
+        // runtime family as `String`/`Vec`: `clear`/`try_push` take `&mut self`,
+        // `is_empty`/`as_str`/`as_bytes`/`as_slice` take `&self`. None of them
+        // consumes the `own` binding, which is freed once by `free`.
+        let buffer_borrow = matches!(
+            name,
+            "is_empty"
+                | "clear"
+                | "try_push"
+                | "try_from_str"
+                | "as_str"
+                | "as_bytes"
+                | "as_mut_bytes"
+                | "as_slice"
+                | "get"
+                | "get_mut"
+        ) && self.receiver_type(recv).is_some_and(|ty| {
+            matches!(head_name(&ty).as_str(), "StringBuf" | "ByteBuf" | "DynVec")
+        });
+        // `Box[T]` (§12.2): `get`/`is_empty` take `&self`, while `take`/`free`
+        // consume the `own` binding — that is the whole point of the linear
+        // receiver on `take(self) -> T`.
+        let box_borrow = matches!(name, "get" | "borrow" | "as_ref" | "is_empty")
+            && self
+                .receiver_type(recv)
+                .is_some_and(|ty| head_name(&ty) == "Box");
+        let string_borrow = string_borrow || vector_borrow || buffer_borrow || box_borrow;
+        let intrinsic_borrow =
+            matches!(name, "len" | "is_some" | "is_none" | "as_str" | "cmp") || string_borrow;
         let borrows = preliminary.as_ref().is_some_and(|s| s.borrows_self()) || intrinsic_borrow;
         let r = if let Some(r) = prelowered {
             r
@@ -12305,8 +17515,9 @@ impl<'a> Lowerer<'a> {
         let head = head_name(&r.ty);
         if let Some(operation) = derived_operation_for_name(name) {
             if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
-                &r.ty.strip_mode(),
-                &self.table,
+                r.ty.strip_mode(),
+                &self.generic_names,
+                self.table,
                 operation,
                 span,
             ) {
@@ -12341,6 +17552,7 @@ impl<'a> Lowerer<'a> {
                         | "StringBuf"
                         | "ByteBuf"
                         | "Vec"
+                        | "VecDeque"
                         | "DynVec"
                         | "Ptr"
                         | "Mmio"
@@ -12415,7 +17627,7 @@ impl<'a> Lowerer<'a> {
             // cannot know it yet, so instantiate again with this argument's
             // actual type before checking it.  Checking only the stale `F`
             // made every concrete serializer fail with TYPE_MISMATCH.
-            let inferred_formal = sig.as_ref().map_or(None, |signature| {
+            let inferred_formal = sig.as_ref().and_then(|signature| {
                 let mut with_current = actual.clone();
                 with_current.push(t.ty.clone());
                 self.instantiate(signature, type_args, &with_current, Some(&r.ty))
@@ -12500,18 +17712,45 @@ impl<'a> Lowerer<'a> {
             let custom_free = name == "free" && !free_intrinsic;
             if !matches!(name, "free" | "close" | "drop") || custom_free {
                 let (ret, instantiated) = self.instantiate(sig, type_args, &actual, Some(&r.ty));
-                let target = if sig.symbol.starts_with("core::") {
+                // A trait method reached through a type parameter is not a
+                // runtime symbol: the trait declares a signature, and the body
+                // that will run belongs to whatever type the parameter becomes.
+                // Emitting `Peek::peek` here made a generic function compile and
+                // then die in the VM (`no such function Peek::peek`). The call
+                // is emitted on the *parameter* instead (`T::peek`), so
+                // monomorphisation rewrites it to the instance's `P::peek` by the
+                // same substitution that already closes `T::default` (D-80).
+                let parameter_receiver = self.generic_bounds.contains_key(&head)
+                    && sig.owner.as_ref().is_some_and(|owner| {
+                        self.table.trait_methods.contains_key(owner)
+                            || self.table.standard_trait(owner, name).is_some()
+                    });
+                let target = if parameter_receiver || sig.symbol.starts_with("core::") {
                     format!("{head}::{name}")
                 } else {
                     sig.symbol.clone()
                 };
-                let call_params = sig
+                // The trait's own `Self` is the parameter here, so a signature
+                // that mentions it must be read as mentioning `T` — otherwise a
+                // `-> Self` method would carry an uninstantiable return type into
+                // the instance.
+                let receiver_param = r.ty.strip_mode().clone();
+                let self_substitute = |ty: &Type| -> Type {
+                    if parameter_receiver {
+                        substitute_self_with(ty, &receiver_param)
+                    } else {
+                        ty.clone()
+                    }
+                };
+                let call_params: Vec<Type> = sig
                     .params
                     .iter()
                     .zip(instantiated)
                     .filter(|(p, _)| !matches!(p.kind, ParamKind::AttrOnly(_)))
                     .map(|(_, ty)| ty.unwrap_or_else(|| path_type("?", span)))
+                    .map(|ty| self_substitute(&ty))
                     .collect();
+                let ret = self_substitute(&ret);
                 let generic_args = self.generic_substitutions(sig, type_args, &actual, Some(&r.ty));
                 let v = self.emit(
                     Op::Call {
@@ -12528,6 +17767,18 @@ impl<'a> Lowerer<'a> {
                     label,
                 });
             }
+        }
+        if let Some(string) = self.lower_string_method(name, &r.ty, &ops, span)? {
+            return Ok(string);
+        }
+        if let Some(vector) = self.lower_vec_method(name, &r.ty, &ops, span)? {
+            return Ok(vector);
+        }
+        if let Some(boxed) = self.lower_box_method(name, &r.ty, &ops, span)? {
+            return Ok(boxed);
+        }
+        if let Some(buffer) = self.lower_buffer_method(name, &r.ty, recv, &ops, span)? {
+            return Ok(buffer);
         }
         match name {
             "len" => {
@@ -12547,7 +17798,7 @@ impl<'a> Lowerer<'a> {
                         ty: path_type("u64", span),
                         label,
                     })
-                } else if matches!(head.as_str(), "StringBuf" | "ByteBuf") {
+                } else if matches!(head.as_str(), "StringBuf" | "ByteBuf" | "DynVec") {
                     // L5: a dynamic buffer length is the stored `u64` header,
                     // not the allocator's capacity (or its allocation length).
                     let index = self.const_operand(0, path_type("u64", span));
@@ -12563,6 +17814,9 @@ impl<'a> Lowerer<'a> {
                         label,
                     })
                 } else {
+                    // A view carries its own live count, so `Op::Len` reads the
+                    // view's value — no side table and no refusal for a view
+                    // that came from elsewhere (D-01.4).
                     let v = self.emit(Op::Len, vec![base], vec![]);
                     Ok(Typed {
                         op: Operand::Value(v),
@@ -12624,6 +17878,57 @@ impl<'a> Lowerer<'a> {
                     label,
                 })
             }
+            // The receiver *is* the string for `String`, `&str` and the path
+            // types: their bytes start at the pointer and the runtime header
+            // sits in front of them. A buffer has no such header — its length is
+            // its own eight-byte prefix — so a view of it is `SliceAt` from that
+            // prefix. Declared `&str`, so the value itself says it is text
+            // (DEVIATIONS D-01.4/D-01.5).
+            "as_str" if head.as_str() == "StringBuf" => {
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_str` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let header = self.const_operand(0, path_type("u64", span));
+                let length = self.emit_typed(
+                    Op::Read { ty: "u64".into() },
+                    vec![ops[0], header],
+                    Vec::new(),
+                    path_type("u64", span),
+                );
+                let first =
+                    self.const_operand(i128::from(buffer_data_offset(1)), path_type("u64", span));
+                let view_ty = borrowed_type(path_type("str", span), span);
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![ops[0], first, length],
+                    Vec::new(),
+                    view_ty.clone(),
+                );
+                Ok(Typed {
+                    op: Operand::Value(data),
+                    ty: view_ty,
+                    label: Label::Public,
+                })
+            }
+            // Bytes are not text: a `ByteBuf` view says `&[u8]`, and calling
+            // it a string would be the substitution this ABI exists to
+            // prevent. A vector is not text either, and has `as_slice`.
+            "as_str" if matches!(head.as_str(), "ByteBuf" | "DynVec") => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`{head}::as_str` is not a string: the view that carries a length \
+                         exists now, and its kind is part of the type — a byte buffer is \
+                         `&[u8]` (`as_bytes`) and a vector is `&[T]` (`as_slice`) \
+                         (DEVIATIONS D-01.5)"
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH")),
             "as_str" => Ok(Typed {
                 op: Operand::Value(base),
                 ty: borrowed_type(path_type("str", span), span),
@@ -12692,43 +17997,25 @@ impl<'a> Lowerer<'a> {
                 self.emit_void(Op::Free, vec![base], vec![]);
                 Ok(Typed::unit(span))
             }
-            "expose_raw" => {
-                let v = self.emit(
-                    Op::Ghost {
-                        note: "expose_raw".into(),
-                    },
-                    vec![base],
-                    vec![],
-                );
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: path_type("Region", span),
-                    label,
-                })
-            }
-            "split" | "merge" | "rebuild" | "vec_load" | "vec_store" => {
-                let v = self.emit(
-                    Op::Ghost {
-                        note: format!("region::{name}"),
-                    },
-                    ops,
-                    vec![],
-                );
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: if name == "split" {
-                        Type::new(
-                            TypeKind::Tuple(vec![
-                                path_type("Region", span),
-                                path_type("Region", span),
-                            ]),
-                            span,
-                        )
-                    } else {
-                        path_type("Region", span)
-                    },
-                    label,
-                })
+            // §7.1 raw-memory surface. These calls move bytes through a region
+            // the checker cannot see, and the lowering has no model for that:
+            // it used to emit `Op::Ghost`, a named no-op, and type the result
+            // as `Region`. A program could then claim §7.1, get a certificate,
+            // and compute nothing it says. A surface that parses and does
+            // nothing is worse than a missing one, so it is refused until the
+            // real operations exist (D-87, DIRECTION §10.5).
+            "expose_raw" | "split" | "merge" | "rebuild" | "vec_load" | "vec_store" => {
+                Err(Diagnostic::new(
+                    ErrorCode::RawEscape,
+                    span,
+                    format!(
+                        "`{name}` is §7.1 raw-memory surface and this build has no semantics for \
+                         it (D-87): nothing is emitted for the call, so a program that used it \
+                         would claim §7.1 without touching memory. Remove the call and reach the \
+                         bytes through an `extern \"C\"` bind or a stdlib type"
+                    ),
+                )
+                .with_subcode("RAW_ESCAPE"))
             }
             _ => {
                 let result_ty = if matches!(name, "read" | "write" | "add") {
@@ -12762,11 +18049,78 @@ impl<'a> Lowerer<'a> {
         ty_arg: &Option<Type>,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        match self.lower_index_parts(recv, None, index, range_end, ty_arg, span)? {
+            IndexPlace::Slice(t) => Ok(t),
+            IndexPlace::Element {
+                base,
+                index,
+                elem_ty,
+                label,
+                vec,
+            } => {
+                if vec {
+                    // A vector's elements are the runtime's, not the handle's:
+                    // `xs[i]` asks the same builtin `Vec::get` answers with, so
+                    // the trap for a hand-written out-of-range index is the same
+                    // one and the two executors read the same element.
+                    let v = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at".to_string()),
+                            nargs: 2,
+                        },
+                        vec![base, index],
+                        vec![],
+                    );
+                    self.annotate_call(v, vec![], vec![elem_ty.clone()], BTreeMap::new());
+                    return Ok(Typed {
+                        op: Operand::Value(v),
+                        ty: elem_ty,
+                        label,
+                    });
+                }
+                let v = self.emit_typed(
+                    Op::Read {
+                        ty: type_key(&elem_ty),
+                    },
+                    vec![base, index],
+                    vec![],
+                    elem_ty.clone(),
+                );
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: elem_ty,
+                    label,
+                })
+            }
+        }
+    }
+
+    /// The receiver, index operand and element type of `xs[i]`, with the §3.3
+    /// index obligations already discharged.
+    ///
+    /// A place store (§3.4 `p[i] = e`) needs exactly these pieces and must not
+    /// read the element it is about to replace, nor evaluate the index twice,
+    /// so the shared prologue lives here and `lower_index` adds the read.
+    /// `pre_lowered` lets a place walk hand in the receiver it has already
+    /// lowered.
+    #[allow(clippy::too_many_arguments)] // mirrors `lower_index`, which the place walk reuses
+    fn lower_index_parts(
+        &mut self,
+        recv: &Expr,
+        pre_lowered: Option<Typed>,
+        index: &Expr,
+        range_end: &Option<Option<Box<Expr>>>,
+        ty_arg: &Option<Type>,
+        span: Span,
+    ) -> Result<IndexPlace, Diagnostic> {
         // Indexing *reads through a borrow* (§4.3): `arr[i]` does not consume
         // an `own` array, so `let arr = arr.with(i, v)` is legal after reading
         // elements of the old one. Moving an element out of an array of owned
-        // values is not modelled here (see REVIEW.md).
-        let r = self.lower_borrowed_receiver(recv)?;
+        // values is not modelled here (see DEVIATIONS D-28).
+        let r = match pre_lowered {
+            Some(t) => t,
+            None => self.lower_borrowed_receiver(recv)?,
+        };
         let base = self.materialise(&r);
         // An index is an index/length context, not a use of the array's
         // element type or of the function's return type. In particular, the
@@ -12806,7 +18160,16 @@ impl<'a> Lowerer<'a> {
                     Some(len_lin.clone()),
                 ),
             };
-            self.emit(Op::SliceView, vec![base, idx_op, hi], vec![]);
+            // The view *is* the base pointer (erasure keeps the identity), so
+            // the expression has a value: passing `&xs[lo..hi]` to a callee must
+            // hand over that pointer, not `unit` (DEVIATIONS D-82).
+            let slice_ty = Type::new(TypeKind::Slice(Box::new(elem_ty.clone())), span);
+            let view = self.emit_typed(
+                Op::SliceView,
+                vec![base, idx_op, hi],
+                vec![],
+                slice_ty.clone(),
+            );
             let lo = lin_of_expr(recv, index);
             if let Some(lo) = lo {
                 let g = self.make_goal(
@@ -12832,11 +18195,11 @@ impl<'a> Lowerer<'a> {
                 );
                 self.obligation(ObligationKind::Index, g, span, "lia", None);
             }
-            return Ok(Typed {
-                op: Operand::Lit(LitVal::Unit),
-                ty: Type::new(TypeKind::Slice(Box::new(elem_ty)), span),
+            return Ok(IndexPlace::Slice(Typed {
+                op: Operand::Value(view),
+                ty: slice_ty,
                 label: r.label,
-            });
+            }));
         }
         // Obligation: index in bounds (`i < len`), plus `0 <= i` when the type
         // of the index is a plain unsigned scalar.
@@ -12874,17 +18237,11 @@ impl<'a> Lowerer<'a> {
                 instr: before,
             }),
         );
-        let v = self.emit_typed(
-            Op::Read {
-                ty: type_key(&elem_ty),
-            },
-            vec![base, idx_op],
-            vec![],
-            elem_ty.clone(),
-        );
-        Ok(Typed {
-            op: Operand::Value(v),
-            ty: elem_ty,
+        Ok(IndexPlace::Element {
+            base,
+            index: idx_op,
+            vec: vec_element(&r.ty).is_some(),
+            elem_ty,
             label: r.label,
         })
     }
@@ -12923,7 +18280,7 @@ impl<'a> Lowerer<'a> {
         // `arr` as already consumed in the else arm).
         let saved_env = self.env.clone();
         // then-branch
-        self.hyps = saved_hyps.clone();
+        self.hyps.assign(saved_hyps.clone());
         self.contract_defs = saved_contract_defs.clone();
         self.quantified_requires = saved_quantified_requires.clone();
         if let Some(cs) = constraints_of(cond, true) {
@@ -12952,7 +18309,7 @@ impl<'a> Lowerer<'a> {
         ));
         // else-branch
         self.env = saved_env.clone();
-        self.hyps = saved_hyps.clone();
+        self.hyps.assign(saved_hyps.clone());
         self.contract_defs = saved_contract_defs.clone();
         self.quantified_requires = saved_quantified_requires.clone();
         if let Some(cs) = constraints_of(cond, false) {
@@ -13069,13 +18426,13 @@ impl<'a> Lowerer<'a> {
         );
         match contexts.len() {
             0 => {
-                self.hyps = saved_hyps;
+                self.hyps.assign(saved_hyps);
                 self.ranges = saved_ranges;
                 self.contract_defs = saved_contract_defs;
                 self.quantified_requires = saved_quantified_requires;
             }
             1 => {
-                self.hyps = contexts[0].0.clone();
+                self.hyps.assign(contexts[0].0.clone());
                 self.ranges = contexts[0].1.clone();
                 self.contract_defs = contexts[0].2.clone();
                 self.quantified_requires = contexts[0].3.clone();
@@ -13171,38 +18528,39 @@ impl<'a> Lowerer<'a> {
         // if i % 2 == 0 { acc = acc + i; } }` re-entered the loop head with the
         // pre-branch `acc` and returned 0 for any input. The join parameter is a
         // phi: each arm passes the value it bound.
-        let mut merged_bindings: Vec<(String, Type, ValueId, ValueId)> = Vec::new();
+        // A literal is a value too.  `let mut n = 0; if c { n = n + 1; }` leaves
+        // one arm at the constant `0` and the other at an arithmetic value, so
+        // the join still has to choose between them: comparing only SSA values
+        // skipped the literal arm, the merged environment kept the pre-branch
+        // binding, and the read after the `if` returned the stale constant under
+        // a fresh ghost id (D-64).  Each arm now materialises its own operand in
+        // its own region, so both edges pass a value to the parameter.
+        let mut merged_bindings: Vec<(String, Type, Bind, Bind)> = Vec::new();
         for (i, scope) in saved_env.iter().enumerate() {
             for (name, bind) in scope {
                 let arm = |env: &Vec<BTreeMap<String, Bind>>| {
-                    env.get(i)
-                        .and_then(|s| s.get(name))
-                        .and_then(|b| match b.op {
-                            Operand::Value(v) => Some(v),
-                            Operand::Lit(_) => None,
-                        })
+                    env.get(i).and_then(|s| s.get(name)).cloned()
                 };
-                let before = match bind.op {
-                    Operand::Value(v) => Some(v),
-                    Operand::Lit(_) => None,
+                let (Some(then_bind), Some(else_bind)) = (arm(&then_env), arm(&else_env)) else {
+                    continue;
                 };
-                if let (Some(x), Some(y)) = (arm(&then_env), arm(&else_env)) {
-                    if then_open && else_open && x != y && (Some(x) != before || Some(y) != before)
-                    {
-                        merged_bindings.push((name.clone(), bind.ty.clone(), x, y));
-                    }
+                if then_open && else_open && then_bind.op != else_bind.op {
+                    merged_bindings.push((name.clone(), bind.ty.clone(), then_bind, else_bind));
                 }
             }
         }
         merged_bindings.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, bty, x, y) in &merged_bindings {
+        for (name, bty, then_bind, else_bind) in &merged_bindings {
+            let x = self.materialise_in(then_end, &then_bind.op, &then_bind.ty);
+            let y = self.materialise_in(else_end, &else_bind.op, &else_bind.ty);
             let pv = self.fresh_value();
             params.push((pv, bty.clone()));
-            then_args.push(*x);
-            else_args.push(*y);
+            then_args.push(x);
+            else_args.push(y);
             for scope in self.env.iter_mut() {
                 if let Some(b) = scope.get_mut(name) {
                     b.op = Operand::Value(pv);
+                    b.ty = bty.clone();
                 }
             }
         }
@@ -13301,7 +18659,7 @@ impl<'a> Lowerer<'a> {
             let next_reg = self.new_region(&format!("match.test{i}"));
             self.env = saved_env.clone();
             // test condition
-            self.hyps = saved_hyps.clone();
+            self.hyps.assign(saved_hyps.clone());
             self.ranges = saved_ranges.clone();
             self.contract_defs = saved_contract_defs.clone();
             self.quantified_requires = saved_quantified_requires.clone();
@@ -13457,7 +18815,7 @@ impl<'a> Lowerer<'a> {
                             self.retype_literal(*v, &body.ty);
                         }
                         result_ty = Some(body.ty.clone());
-                    } else if !self.types_match(prev, &body.ty) {
+                    } else if !self.arm_types_agree(prev, &body) {
                         self.diags.push(
                             Diagnostic::new(
                                 ErrorCode::Type,
@@ -13564,7 +18922,7 @@ impl<'a> Lowerer<'a> {
             let quantified: Vec<_> = arm_contexts.iter().map(|ctx| ctx.3.clone()).collect();
             self.quantified_requires = intersect_exprs(&quantified);
         } else {
-            self.hyps = saved_hyps;
+            self.hyps.assign(saved_hyps);
             self.ranges = saved_ranges;
             self.contract_defs = saved_contract_defs;
             self.quantified_requires = saved_quantified_requires;
@@ -13816,8 +19174,22 @@ impl<'a> Lowerer<'a> {
             vec![hi_v],
             vec![LitVal::Int(0)],
         );
+        // An outer binding the body assigns is loop state too (D-64): the head
+        // carries it so the next iteration and the code after the loop read what
+        // the body assigned, exactly as for `while`.  The induction variable and
+        // the declared state slots are not carried twice.
+        let mut carried = self.loop_carried_locals(body);
+        carried.retain(|(name, _)| name != &var.name && !slot_names.iter().any(|(n, _)| n == name));
+        // Where each name lives now, i.e. before the head declares its own
+        // parameters: that is the binding the code after the loop must read.
+        let carried_home: Vec<Option<usize>> = carried
+            .iter()
+            .map(|(name, _)| self.binding_scope(name))
+            .collect();
+        let carried_init = self.snapshot_state(&carried);
         let mut args = vec![lo_v];
         args.extend(slot_vals.iter().copied());
+        args.extend(carried_init);
         let pre_region = self.regions[self.cur].id;
         self.set_term(
             pre_region,
@@ -13838,6 +19210,12 @@ impl<'a> Lowerer<'a> {
             self.regions[self.cur].params.push((pv, ty.clone()));
             state_params.push(pv);
         }
+        let mut carried_params = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_params.push(pv);
+        }
         // guard: `i < hi`
         let guard = self.emit_to(
             head,
@@ -13848,31 +19226,40 @@ impl<'a> Lowerer<'a> {
         // The exit receives the state at the moment the guard failed, so the
         // branch has to pass it — an exit region with parameters and a branch
         // that passes none silently binds them to `()`.
+        let mut exit_args = state_params.clone();
+        exit_args.extend(carried_params.iter().copied());
         self.set_term(
             head,
             Terminator::Br {
                 cond: guard,
                 then_args: vec![],
                 then_region: body_r,
-                else_args: state_params.clone(),
+                else_args: exit_args,
                 else_region: exit,
             },
         );
         // body: `lo <= i < hi` and the invariant are the hypotheses; `i` itself
         // is not assignable (§3.3).
         let saved = self.hyps.clone();
-        // The body guard is *strict*: `i < hi`, not `i <= hi`.
-        self.hyps.push(sub_const(
-            LinExpr::var(ghost_name(&var.name)).sub(&hi_lin),
-            -1,
-        ));
-        self.hyps
-            .push(LinExpr::var(ghost_name(&var.name)).neg().add(&lo_lin));
+        // The body guard is *strict*: `i < hi`, not `i <= hi`. As in the `while`
+        // head, these facts are stated over the ghost variables the body uses, so
+        // they are collected here and assumed after the body's entry definitions
+        // have been dropped (D-76).
+        let mut head_facts = vec![
+            sub_const(LinExpr::var(ghost_name(&var.name)).sub(&hi_lin), -1),
+            LinExpr::var(ghost_name(&var.name)).neg().add(&lo_lin),
+        ];
         if let Some(cs) = constraints_of(&full_inv, true) {
-            self.hyps.extend(cs);
+            head_facts.extend(cs);
         }
         self.cur = self.index_of(body_r);
         self.push_scope();
+        // A `for` body reasons about its own step as well; an outer binding the
+        // body assigns has no entry value any more, only the head's bounds
+        // (D-76, where the `while` head does the same).
+        for (name, _) in &carried {
+            self.invalidate_value_facts(name);
+        }
         if let Some(spec) = self.fold_specs.last_mut() {
             spec.body_depth = self.env.len();
             spec.body_region = self.regions[self.cur].id;
@@ -13893,8 +19280,25 @@ impl<'a> Lowerer<'a> {
                 Label::Public,
                 true,
             );
+            // A `with (…)` slot is assigned by the body by contract, so the
+            // §3.4 root rule is satisfied by the declaration itself (D-90).
+            self.mark_mutable(name, true);
             self.push_binding_facts(name, ty);
         }
+        for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            // A carried local is the *same* binding seen from the body's scope,
+            // so it inherits `mut` from the binding it shadows (§3.4): without
+            // this a `let mut p` is writable in straight code and in `if`, but
+            // not inside the loop that carries it (D-90).
+            let mutable = self.lookup(name).is_some_and(|b| b.mutable);
+            self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            if mutable {
+                self.mark_mutable(name, true);
+            }
+            self.push_binding_facts(name, ty);
+        }
+        // The head's guard and invariant, restated over the body's bindings.
+        self.hyps.extend(head_facts);
         // The induction hypotheses must include the actual types of the loop
         // parameters.  In particular, an unsigned accumulator cannot take a
         // negative value in a checked-arithmetic counterexample.
@@ -13912,6 +19316,7 @@ impl<'a> Lowerer<'a> {
         // afterwards produced a back edge with missing arguments — `LIR value …
         // is undefined` at run time.
         let state_after = self.snapshot_state(&slot_names);
+        let carried_after = self.snapshot_state(&carried);
         self.fixed.pop();
         self.pop_scope();
         let _ = body_result?;
@@ -13949,6 +19354,7 @@ impl<'a> Lowerer<'a> {
         );
         let mut next_args = vec![one];
         next_args.extend(state_after.iter().copied());
+        next_args.extend(carried_after);
         let recorded: BTreeMap<String, Expr> = self
             .fold_specs
             .last()
@@ -14004,7 +19410,7 @@ impl<'a> Lowerer<'a> {
         });
         if !matches!(
             self.current_term(),
-            Terminator::Ret(_)
+            Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
@@ -14019,7 +19425,7 @@ impl<'a> Lowerer<'a> {
             );
         }
         self.fold_specs.pop();
-        self.hyps = saved;
+        self.hyps.assign(saved);
         // exit
         self.cur = self.index_of(exit);
         let mut st_vals = Vec::new();
@@ -14028,6 +19434,13 @@ impl<'a> Lowerer<'a> {
             self.regions[self.cur].params.push((pv, ty.clone()));
             st_vals.push(pv);
         }
+        let mut carried_exit = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_exit.push(pv);
+        }
+        self.rebind_carried(&carried_home, &carried, &carried_exit);
         let result = match st_vals.len() {
             0 => Typed::unit(span),
             1 => Typed {
@@ -14046,6 +19459,66 @@ impl<'a> Lowerer<'a> {
             }
         };
         Ok(result)
+    }
+
+    /// Names a loop body assigns through a plain `name = value;` statement,
+    /// collected through nested blocks, branches and inner loops.
+    ///
+    /// A `while`/`for` head carries its state slots (`with (…)`) as region
+    /// parameters. An assignment to an *outer* binding is state too — the next
+    /// iteration and the code after the loop must see it — so the body's
+    /// assignments are scanned before the head is built. A name the body
+    /// re-declares with `let` is not this loop's state: the shadow is
+    /// iteration-local.
+    fn loop_carried_locals(&self, body: &Block) -> Vec<(String, Type)> {
+        let mut assigned = BTreeSet::new();
+        assigned_names(body, &mut assigned);
+        let mut declared = BTreeSet::new();
+        declared_names(body, &mut declared);
+        assigned
+            .into_iter()
+            .filter(|name| !declared.contains(name))
+            .filter_map(|name| {
+                let bind = self.lookup(&name)?;
+                Some((name, bind.ty.clone()))
+            })
+            .collect()
+    }
+
+    /// Index of the innermost scope that binds `name`.
+    ///
+    /// A loop's own head parameters are declared into whatever scope happens to
+    /// be current, and a nested loop sits inside scopes that disappear when its
+    /// statement finishes. Rebinding the enclosing name to the loop's exit
+    /// parameter must therefore remember *where* the name lived before the loop
+    /// declared anything, or the write lands in a scope that is about to be
+    /// popped and the code after the loop keeps the stale pre-loop value (D-64).
+    fn binding_scope(&self, name: &str) -> Option<usize> {
+        self.env.iter().rposition(|scope| scope.contains_key(name))
+    }
+
+    /// Rebind the enclosing binding of a loop's carried local to the value the
+    /// exit parameter holds, in the scope recorded by `binding_scope` before
+    /// the loop declared its parameters.
+    fn rebind_carried(
+        &mut self,
+        home: &[Option<usize>],
+        carried: &[(String, Type)],
+        exit: &[ValueId],
+    ) {
+        for (i, ((name, ty), pv)) in carried.iter().zip(exit).enumerate() {
+            let Some(Some(home)) = home.get(i) else {
+                continue;
+            };
+            if let Some(binding) = self
+                .env
+                .get_mut(*home)
+                .and_then(|scope| scope.get_mut(name))
+            {
+                binding.op = Operand::Value(*pv);
+                binding.ty = ty.clone();
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)] // the lowering context is passed explicitly
@@ -14119,6 +19592,20 @@ impl<'a> Lowerer<'a> {
             span,
             "while",
         );
+        // §4.2 mutation reaches an outer binding from inside the body, so the
+        // head has to carry that binding: the next iteration's condition and the
+        // code after the loop must both read what the body assigned.  These are
+        // not the loop's declared state slots (`with (…)` is the contract-visible
+        // form) — they are threaded without joining the proof obligations — but
+        // they are parameters, not a stale pre-loop binding.  Without this the
+        // value read after the loop came from inside the body region and the
+        // entry edge of the head passed it in a circle (D-64).
+        let carried = self.loop_carried_locals(body);
+        let carried_home: Vec<Option<usize>> = carried
+            .iter()
+            .map(|(name, _)| self.binding_scope(name))
+            .collect();
+        let carried_init = self.snapshot_state(&carried);
         self.emit_void(
             Op::FoldBegin {
                 decay,
@@ -14128,11 +19615,13 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         let pre = self.regions[self.cur].id;
+        let mut init_args = slot_vals.clone();
+        init_args.extend(carried_init);
         self.set_term(
             pre,
             Terminator::Jmp {
                 target: head,
-                args: slot_vals.clone(),
+                args: init_args,
             },
         );
         self.cur = self.index_of(head);
@@ -14141,6 +19630,12 @@ impl<'a> Lowerer<'a> {
             let pv = self.fresh_value();
             self.regions[self.cur].params.push((pv, ty.clone()));
             params.push(pv);
+        }
+        let mut carried_params = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_params.push(pv);
         }
         // condition is evaluated in the head every iteration
         for (name, ty) in &slot_names {
@@ -14152,32 +19647,64 @@ impl<'a> Lowerer<'a> {
                     Label::Public,
                     true,
                 );
+                // The slot is what the body's step clause assigns (D-90).
+                self.mark_mutable(name, true);
             }
+        }
+        for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            // A carried local is the *same* binding seen from the body's scope,
+            // so it inherits `mut` from the binding it shadows (§3.4): without
+            // this a `let mut p` is writable in straight code and in `if`, but
+            // not inside the loop that carries it (D-90).
+            let mutable = self.lookup(name).is_some_and(|b| b.mutable);
+            self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            if mutable {
+                self.mark_mutable(name, true);
+            }
+            self.push_binding_facts(name, ty);
         }
         let c = self.lower_expr(cond)?;
         self.check_typed(&path_type("bool", span), &c, cond)?;
         let cval = self.materialise(&c);
+        let mut exit_args = params.clone();
+        exit_args.extend(carried_params.iter().copied());
         self.set_term(
             head,
             Terminator::Br {
                 cond: cval,
                 then_args: vec![],
                 then_region: body_r,
-                else_args: params.clone(),
+                else_args: exit_args,
                 else_region: exit,
             },
         );
         let saved = self.hyps.clone();
+        // The head's context — the guard and the declared invariant — is stated
+        // over the same ghost variables the body will use, so it is collected here
+        // and assumed *after* the body's definitions have been dropped (D-76).
+        let mut head_facts: Vec<LinExpr> = Vec::new();
         if let Some(cs) = constraints_of(cond, true) {
-            self.hyps.extend(cs);
+            head_facts.extend(cs);
         }
         if let Some(inv_expr) = inv {
             if let Some(cs) = constraints_of(inv_expr, true) {
-                self.hyps.extend(cs);
+                head_facts.extend(cs);
             }
         }
         self.cur = self.index_of(body_r);
         self.push_scope();
+        // §3.3: the body reasons about the state of *this* step, not about the
+        // state on entry to the loop. `let mut i = 0u8` before the loop defines `i`
+        // at the entry edge only; carrying that definition into the body made `i`
+        // literally zero there, so every range check inside the body was proved
+        // from a value the body never had (`i * 3u8` was `0 * 3`) — accepted
+        // vacuously, while the same code outside a loop trapped (D-76). The
+        // definitions of the bindings the body assigns are dropped here; the head's
+        // guard and invariant, which are about the same variables, come back below,
+        // so `i = i + 1u8` stays provable from `i < n`.
+        for (name, _) in &carried {
+            self.invalidate_value_facts(name);
+        }
         if let Some(spec) = self.fold_specs.last_mut() {
             spec.body_depth = self.env.len();
             spec.body_region = self.regions[self.cur].id;
@@ -14190,11 +19717,27 @@ impl<'a> Lowerer<'a> {
                 Label::Public,
                 true,
             );
+            // The slot is what the body's step clause assigns (D-90).
+            self.mark_mutable(name, true);
             // A loop parameter is a new binding, not an unconstrained integer.
             // Keep its type range in the induction hypotheses as well as in the
             // body; otherwise an unsigned slot can take a negative counterexample.
             self.push_binding_facts(name, ty);
         }
+        for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            // A carried local is the *same* binding seen from the body's scope,
+            // so it inherits `mut` from the binding it shadows (§3.4): without
+            // this a `let mut p` is writable in straight code and in `if`, but
+            // not inside the loop that carries it (D-90).
+            let mutable = self.lookup(name).is_some_and(|b| b.mutable);
+            self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            if mutable {
+                self.mark_mutable(name, true);
+            }
+            self.push_binding_facts(name, ty);
+        }
+        // The head's facts, restated over the bindings the body just received.
+        self.hyps.extend(head_facts);
         // Capture the incoming state after adding the slot ranges.  The step
         // obligations are proved over this context, not over facts produced by
         // assignments later in the body.
@@ -14209,6 +19752,10 @@ impl<'a> Lowerer<'a> {
             .map(|s| s.step.clone())
             .unwrap_or_default();
         let state_after = self.snapshot_state(&slot_names);
+        // The carried locals' values after one iteration, read while the body's
+        // bindings still exist: they are the back edge's copy of what the body
+        // assigned.
+        let carried_after = self.snapshot_state(&carried);
         self.pop_scope();
         let _ = body_res?;
         let step: BTreeMap<String, Expr> = slot_names
@@ -14240,12 +19787,13 @@ impl<'a> Lowerer<'a> {
         });
         if !matches!(
             self.current_term(),
-            Terminator::Ret(_)
+            Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
                 | Terminator::Yield(_)
         ) {
-            let next = state_after.clone();
+            let mut next = state_after.clone();
+            next.extend(carried_after);
             let cur = self.regions[self.cur].id;
             self.set_term(
                 cur,
@@ -14256,8 +19804,22 @@ impl<'a> Lowerer<'a> {
             );
         }
         self.fold_specs.pop();
-        self.hyps = saved;
+        self.hyps.assign(saved);
         self.cur = self.index_of(exit);
+        // The exit receives the state the guard rejected, so it declares the same
+        // parameters the head passes; a carried local's parameter is what the
+        // code after the loop reads.
+        for (_, ty) in &slot_names {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+        }
+        let mut carried_exit = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_exit.push(pv);
+        }
+        self.rebind_carried(&carried_home, &carried, &carried_exit);
         // else block runs when the condition became false
         let mut result = Typed::unit(span);
         if let Some(eb) = else_block {
@@ -14424,6 +19986,10 @@ impl<'a> Lowerer<'a> {
                 Label::Public,
                 true,
             );
+            // A fold slot is assigned by the body by contract (`next i = …` and
+            // the implicit back edge), so the declaration itself is the §3.4
+            // permission (D-90).
+            self.mark_mutable(name, true);
         }
         // The slots' own ranges (an unsigned slot is `>= 0`) so that a
         // counterexample reads `i=0, n=0` rather than `i=-1`, and so the
@@ -14453,7 +20019,7 @@ impl<'a> Lowerer<'a> {
         let implicit_back_edge = reachable
             && !matches!(
                 self.current_term(),
-                Terminator::Ret(_)
+                Terminator::Ret(_, _)
                     | Terminator::Jmp { .. }
                     | Terminator::Stop(_)
                     | Terminator::Yield(_)
@@ -14659,18 +20225,28 @@ impl<'a> Lowerer<'a> {
         if let Some(spec) = self.fold_specs.last_mut() {
             spec.lets.push((name.clone(), value.clone(), depth));
         }
-        let division_contexts: Vec<Vec<LinExpr>> = self
-            .require_cases
-            .iter()
-            .map(|case| {
-                self.hyps
-                    .iter()
-                    .cloned()
-                    .chain(case.iter().cloned())
-                    .collect()
-            })
-            .collect();
-        if let Some((lin, axioms)) = lin_div_in_contexts(value, &division_contexts) {
+        // The context is only needed to decide the sign of a division, and it is
+        // a full copy of the hypothesis list: building it for every `let` — which
+        // the previous version did — made the cost of lowering follow the length
+        // of the function (D-72). It is built only when the initialiser actually
+        // contains a division.
+        let rewritten = if expr_has_division(value) {
+            let division_contexts: Vec<Vec<LinExpr>> = self
+                .require_cases
+                .iter()
+                .map(|case| {
+                    self.hyps
+                        .iter()
+                        .cloned()
+                        .chain(case.iter().cloned())
+                        .collect()
+                })
+                .collect();
+            lin_div_in_contexts(value, &division_contexts)
+        } else {
+            None
+        };
+        if let Some((lin, axioms)) = rewritten {
             self.hyps.extend(axioms);
             let v = LinExpr::var(ghost_name(&name));
             if let (Some(lin_v), Some(v_lin)) = (lin.clone().checked_sub(&v), v.checked_sub(&lin)) {
@@ -15554,14 +21130,92 @@ impl<'a> Lowerer<'a> {
     }
 }
 
+/// Whether a value of `ty` is a handle at runtime in *both* executors.
+///
+/// These are the types that erase to `LirTy::Ptr`: the VM keeps them in the
+/// arena or in a byte/string payload and the native backend passes the same
+/// pointer, so a store through `&mut` reaches the owner in both. A struct or an
+/// enum is carried by value in the VM (`Value::Agg`), which is exactly why it is
+/// not here (DEVIATIONS D-79).
+fn is_addressable_at_runtime(ty: &Type) -> bool {
+    match &ty.kind {
+        TypeKind::Slice(_) => true,
+        TypeKind::Own(inner) => is_addressable_at_runtime(inner),
+        TypeKind::Path { .. } => matches!(
+            head_name(ty).as_str(),
+            "Arr" | "Bytes" | "Str" | "str" | "String" | "Vec" | "DynVec" | "StringBuf" | "ByteBuf"
+        ),
+        _ => false,
+    }
+}
+
 /// Capacity expression of `StringBuf[cap]` or `ByteBuf[cap]`, including their
 /// `own` and borrowed forms. Unlike an array's element/capacity pair, a buffer
 /// has only the capacity type argument.
 fn buffer_capacity(ty: &Type) -> Option<lattice_ast::surface::Expr> {
-    if !matches!(head_name(ty).as_str(), "StringBuf" | "ByteBuf") {
+    match head_name(ty).as_str() {
+        "StringBuf" | "ByteBuf" => type_args(ty).first().and_then(type_arg_expr),
+        // `DynVec[T, cap]` carries the element first, the capacity second.
+        "DynVec" => type_args(ty).get(1).and_then(type_arg_expr),
+        _ => None,
+    }
+}
+
+/// Element type of `DynVec[T, cap]`, through `own` and `&`.
+fn dynvec_element(ty: &Type) -> Option<Type> {
+    if head_name(ty) != "DynVec" {
         return None;
     }
-    type_args(ty).first().and_then(type_arg_expr)
+    match type_args(ty).first()? {
+        TypeArg::Type(ty) => Some(ty.clone()),
+        _ => None,
+    }
+}
+
+/// Element type of `Vec[T]`/`VecDeque[T]`, through `own` and `&`.
+fn vec_element(ty: &Type) -> Option<Type> {
+    if !matches!(head_name(ty).as_str(), "Vec" | "VecDeque") {
+        return None;
+    }
+    match type_args(ty).first()? {
+        TypeArg::Type(ty) => Some(ty.clone()),
+        _ => None,
+    }
+}
+
+/// `&[T]` — the declared type of a view value. An address has to be declared as
+/// a borrow of a slice: erasure derives the LIR type of a value from its declared
+/// type, and a pointee type would make the value an element, not a pointer.
+fn slice_view_ty(element: Type, span: Span) -> Type {
+    Type::new(
+        TypeKind::Borrow {
+            lifetime: None,
+            mutable: false,
+            inner: Box::new(Type::new(TypeKind::Slice(Box::new(element)), span)),
+        },
+        span,
+    )
+}
+
+/// Byte stride of a `DynVec` element, or `None` when the element needs a layout
+/// lowering does not compute (a struct with its padding, a nested aggregate).
+fn dynvec_stride(ty: &Type) -> Option<u32> {
+    match head_name(ty).as_str() {
+        "u8" | "i8" | "bool" => Some(1),
+        "u16" | "i16" => Some(2),
+        "u32" | "i32" | "f32" | "char" => Some(4),
+        "u64" | "i64" | "f64" | "usize" | "isize" => Some(8),
+        _ => None,
+    }
+}
+
+/// Where a fixed-capacity buffer's elements start, given the stride of one
+/// element: the eight-byte length header padded up to a whole number of
+/// elements, so `index = i + shift` addresses element `i` with the ordinary
+/// element scaling (DEVIATIONS D-01.4).
+fn buffer_data_offset(stride: u32) -> u32 {
+    let stride = stride.max(1);
+    stride * (8u32.div_ceil(stride))
 }
 
 /// `n` from `Arr[T, n]`, `&Arr[T, n]`, `Vec[T, n]` — a linear form.
@@ -15572,10 +21226,12 @@ fn bound_of(ty: &Type) -> Option<LinExpr> {
         TypeKind::Borrow { inner, .. } | TypeKind::Own(inner) => return bound_of(inner),
         _ => return None,
     };
-    if !matches!(
-        head.as_str(),
-        "Arr" | "Tensor" | "Bytes" | "Vec" | "DynVec" | "ByteBuf"
-    ) {
+    // `ByteBuf[cap]` and `DynVec[T, cap]` are capacity-carrying types: their
+    // second argument is how much they *can* hold, not how much they do hold.
+    // Reading it as a length would assert `buf.len() == cap` about a buffer that
+    // is empty, so those two answer no bound and their length stays the atom the
+    // header read produces (D-01.4).
+    if !matches!(head.as_str(), "Arr" | "Tensor" | "Bytes" | "Vec") {
         return None;
     }
     let arg = args.get(1)?;

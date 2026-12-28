@@ -5,7 +5,7 @@
 //! the "mutation/move requires `move`" rule.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{Block, Expr, ExprKind, Lit, Pattern, Stmt};
+use lattice_ast::surface::{Block, Expr, ExprKind, Pattern, Stmt};
 use lattice_core::{Capture, CaptureCert, CaptureMode};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -210,6 +210,11 @@ fn collect_expr(
     in_contract: bool,
 ) {
     match &e.kind {
+        ExprKind::Array { elems } => {
+            for elem in elems {
+                collect_expr(elem, scope, uses, in_contract);
+            }
+        }
         ExprKind::Lit(_) => {}
         ExprKind::Path { path, .. } => {
             if let Some(first) = path.segments.first() {
@@ -518,14 +523,6 @@ pub fn build_cert(
         });
     }
     Ok(CaptureCert { captures })
-}
-
-/// Literal-only expressions are constant; used by the `const` evaluator.
-pub fn is_literal(e: &Expr) -> Option<i128> {
-    match &e.kind {
-        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

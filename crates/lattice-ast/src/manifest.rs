@@ -360,16 +360,29 @@ impl QualityProfile {
             QualityProfile::Standard => "standard",
         }
     }
-    pub fn policy_enabled(self, code: crate::diag::ErrorCode) -> bool {
+}
+
+/// `[quality] fp`: the floating-point contract an artifact is built under
+/// (§11.3).
+///
+/// `strict` is the default and the only mode §11.3 calls conformance; `fast`
+/// trades exactness for the declared error bounds of §11.3 (`contract fast +
+/// reassoc nsz`). It is a *property of the package*, never of the command line:
+/// §10 says quality is policy declared in the manifest, and §11.3's two modes
+/// change what the artifact computes, so a flag would make ``lat build`` mean
+/// two different programs for the same source tree (D-84).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum FpContract {
+    #[default]
+    Strict,
+    Fast,
+}
+
+impl FpContract {
+    pub fn name(self) -> &'static str {
         match self {
-            QualityProfile::Strict => code.is_policy(),
-            QualityProfile::Standard => matches!(
-                code,
-                crate::diag::ErrorCode::DeadDecl
-                    | crate::diag::ErrorCode::UselessValue
-                    | crate::diag::ErrorCode::Hollow
-                    | crate::diag::ErrorCode::ExternInApp
-            ),
+            FpContract::Strict => "strict",
+            FpContract::Fast => "fast",
         }
     }
 }
@@ -419,10 +432,16 @@ pub struct Manifest {
     pub role: ArchRole,
     pub layers: Vec<String>,
     pub profile: QualityProfile,
+    /// `[quality] fp`: `strict` (default) or `fast` (§11.3, D-84).
+    pub fp: FpContract,
     pub executor: Executor,
     pub deterministic: bool,
     pub capabilities: Vec<String>,
     pub budget_steps: u64,
+    /// `[solver] local_context`: how many facts one obligation may be built
+    /// over. An obligation whose neighbourhood is larger is refused with the
+    /// place to split it, instead of being searched (D-72).
+    pub local_context: usize,
     pub build_mod: BuildMod,
     /// `(module path, exact version, path override)` (§1.2).
     pub dependencies: Vec<(String, String, Option<String>)>,
@@ -432,6 +451,23 @@ pub struct Manifest {
     pub retract: Vec<(String, String)>,
     pub raw: Toml,
 }
+
+/// Default `[solver] local_context`: how many facts one obligation may be built
+/// over before it is refused as non-local (D-72).
+///
+/// Sixty-four is twice the largest neighbourhood any fixture in this repository
+/// builds (the bound fragment attaches forty), so the budget does not fire on
+/// ordinary code — it fires on an obligation whose proof would have to read a
+/// stretch of the program. A project that wants a tighter discipline sets
+/// `[solver] local_context` in its manifest; a project that raises it is
+/// declaring that it accepts obligations that are not local.
+///
+/// The number is a *budget*, not a heuristic: the obligation pipeline already
+/// attaches only the cone of influence of the goal (D-68), so a neighbourhood
+/// this large is not "a big function" — it is a goal whose proof would have to
+/// read a stretch of the program, which is what §3.3 of `docs/DIRECTION.md`
+/// calls a defect of the obligation rather than a hard program.
+pub const DEFAULT_LOCAL_CONTEXT: usize = 64;
 
 /// §1.2 closed manifest schemas; an unknown field is `E1002/MANIFEST_UNKNOWN_FIELD`.
 const SECTIONS: &[&str] = &[
@@ -452,9 +488,9 @@ const FIELDS: &[(&str, &[&str])] = &[
         &["module", "name", "version", "edition", "kind", "entry"],
     ),
     ("arch", &["role", "layers"]),
-    ("quality", &["profile"]),
+    ("quality", &["profile", "fp"]),
     ("runtime", &["executor", "deterministic"]),
-    ("solver", &["budget_steps"]),
+    ("solver", &["budget_steps", "local_context"]),
     ("capabilities", &["allowed"]),
     ("build", &["mod"]),
 ];
@@ -540,10 +576,12 @@ impl Manifest {
             role: ArchRole::App,
             layers: vec![],
             profile: QualityProfile::Strict,
+            fp: FpContract::Strict,
             executor: Executor::Multi,
             deterministic: false,
             capabilities: vec![],
             budget_steps: 20_000,
+            local_context: DEFAULT_LOCAL_CONTEXT,
             build_mod: BuildMod::Cache,
             dependencies: vec![],
             replace: vec![],
@@ -673,6 +711,18 @@ impl Manifest {
                     other => return Err(err(0, format!("unknown profile \"{other}\""))),
                 };
         }
+        if let Some(v) = toml.str("quality", "fp") {
+            m.fp = match v.as_str() {
+                "strict" => FpContract::Strict,
+                "fast" => FpContract::Fast,
+                other => {
+                    return Err(err(
+                        0,
+                        format!("fp must be strict|fast, found \"{other}\" (MANIFEST_FIELD)"),
+                    ))
+                }
+            };
+        }
         if let Some(v) = toml.str("runtime", "executor") {
             m.executor = match v.as_str() {
                 "multi" => Executor::Multi,
@@ -693,6 +743,12 @@ impl Manifest {
                 return Err(err(0, format!("budget_steps must be positive, found {v}")));
             }
             m.budget_steps = v as u64;
+        }
+        if let Some(v) = toml.int("solver", "local_context") {
+            if v <= 0 {
+                return Err(err(0, format!("local_context must be positive, found {v}")));
+            }
+            m.local_context = v as usize;
         }
         if toml.get("capabilities", "allowed").is_some() {
             m.capabilities = toml.array("capabilities", "allowed");
@@ -836,6 +892,7 @@ impl Manifest {
             e.str(l);
         }
         e.str(self.profile.name());
+        e.str(self.fp.name());
         e.u8(match self.executor {
             Executor::Multi => 0,
             Executor::Single => 1,
@@ -846,6 +903,7 @@ impl Manifest {
             e.str(c);
         }
         e.u64(self.budget_steps);
+        e.u64(self.local_context as u64);
         for (n, v, p) in &self.dependencies {
             e.str(n);
             e.str(v);
@@ -856,21 +914,6 @@ impl Manifest {
             e.str(t);
         }
         domain_hash(DOMAIN_CANON, &e.finish())
-    }
-
-    pub fn lockfile(&self) -> String {
-        let mut out = String::new();
-        out.push_str("# generated by lat; do not edit\n");
-        out.push_str(&format!("format = {LOCK_FORMAT}\n\n"));
-        out.push_str("[toolchain]\n");
-        out.push_str(&format!("edition = \"{}\"\n", self.edition));
-        out.push_str("stdlib_tree = \"#0000000000000000000000000000000000000000000000000000000000000000\"\n\n");
-        out.push_str("[requirements]\n");
-        out.push_str(&format!(
-            "fingerprint = \"#{}\"\n",
-            self.requirements_fingerprint().hex
-        ));
-        out
     }
 }
 
@@ -1266,6 +1309,27 @@ mod = "cache"
         )
         .unwrap();
         assert_ne!(a.canonical_hash(), b.canonical_hash());
+    }
+
+    /// D-84: the FP contract is a manifest field, and it is part of the hash a
+    /// lock names — two packages that build different artifacts are two
+    /// packages (§1.2).
+    #[test]
+    fn fp_contract_is_declared_in_the_manifest() {
+        let base = "[package]\nname = \"d\"\nedition = \"3.0.6\"\n";
+        let strict = Manifest::parse(base).unwrap();
+        assert_eq!(strict.fp, FpContract::Strict);
+        let fast = Manifest::parse(&format!("{base}[quality]\nfp = \"fast\"\n")).unwrap();
+        assert_eq!(fast.fp, FpContract::Fast);
+        assert_eq!(fast.fp.name(), "fast");
+        assert_ne!(strict.canonical_hash(), fast.canonical_hash());
+        let bad = Manifest::parse(&format!("{base}[quality]\nfp = \"loose\"\n"))
+            .expect_err("an unknown fp contract is refused");
+        assert!(
+            bad.message.contains("fp must be strict|fast"),
+            "{}",
+            bad.message
+        );
     }
 
     #[test]

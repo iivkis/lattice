@@ -70,7 +70,7 @@ pub fn thread_region_params(f: &mut CoreFn, known: &BTreeMap<ValueId, Type>) -> 
                         needed.insert(origin(&origin_of, *v));
                     }
                 }
-                Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+                Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
                     needed.extend(vs.iter().map(|v| origin(&origin_of, *v)));
                 }
                 _ => {}
@@ -149,7 +149,7 @@ fn max_value(f: &CoreFn) -> ValueId {
                     bump(*v);
                 }
             }
-            Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
                 for v in vs {
                     bump(*v);
                 }
@@ -241,7 +241,7 @@ fn rename_uses(
                 swap(v);
             }
         }
-        Terminator::Ret(vs) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+        Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
             for v in vs.iter_mut() {
                 swap(v);
             }

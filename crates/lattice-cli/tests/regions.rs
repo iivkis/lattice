@@ -27,7 +27,7 @@ fn stdout(o: &Output) -> String {
 }
 
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("lat-regions-{}", std::process::id()));
+    let dir = lattice_tool::scratch::base().join(format!("lat-regions-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join(format!("{name}.lat"));
     std::fs::write(&p, src).unwrap();
@@ -157,9 +157,10 @@ pub fn pick(x: u64) -> u64
         "a phi must not name itself as its predecessor:\n{ir}"
     );
     // The comparison has to be typed by its operands: `icmp sgt i1 %v0, %v1`
-    // was emitted for `x > 3` because a comparison's *result* is a bool.
+    // was emitted for `x > 3` because a comparison's *result* is a bool. The
+    // operand is `u64`, so the ordering predicate itself is unsigned (D-69).
     assert!(
-        ir.contains("icmp sgt i64 "),
+        ir.contains("icmp ugt i64 "),
         "comparison operands keep their own type:\n{ir}"
     );
 }

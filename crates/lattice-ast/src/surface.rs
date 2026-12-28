@@ -428,6 +428,104 @@ pub struct StateInit {
     pub value: Expr,
 }
 
+/// One step of a place: `Place ::= IDENT ("." IDENT | "[" Expr "]")*` (§3.1).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PlaceStep {
+    /// `.name`
+    Field(Ident),
+    /// `[expr]`
+    Index(Box<Expr>),
+}
+
+impl PlaceStep {
+    pub fn span(&self) -> Span {
+        match self {
+            PlaceStep::Field(id) => id.span,
+            PlaceStep::Index(e) => e.span,
+        }
+    }
+}
+
+/// An assignable place (§3.1 `Place`, §3.4 `p = e`/`p op= e`): a root binding
+/// plus the projections that reach into it. The root keeps its `Ident` because
+/// the root is what must be `mut` and what a store rebinds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub root: Ident,
+    pub steps: Vec<PlaceStep>,
+}
+
+impl Place {
+    /// `p.f` reads as an expression; a place is only a *store* target in
+    /// statement position, so the read form is what the checker needs to type
+    /// an `own` replacement and what `lat view` prints.
+    pub fn as_expr(&self) -> Expr {
+        let mut expr = Expr::new(
+            ExprKind::Path {
+                path: Path::new(vec![self.root.clone()], self.root.span),
+                args: Vec::new(),
+            },
+            self.root.span,
+        );
+        for step in &self.steps {
+            let span = expr.span.join(step.span());
+            expr = Expr::new(
+                match step {
+                    PlaceStep::Field(name) => ExprKind::Field {
+                        recv: Box::new(expr),
+                        name: name.clone(),
+                    },
+                    PlaceStep::Index(index) => ExprKind::Index {
+                        recv: Box::new(expr),
+                        index: index.clone(),
+                        range_end: None,
+                        ty_arg: None,
+                    },
+                },
+                span,
+            );
+        }
+        expr
+    }
+}
+
+/// `AssignOp ::= "=" | "+=" | "-=" | "*=" | "/=" | "%="` (§3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssignOp {
+    Assign,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+}
+
+impl AssignOp {
+    /// The arithmetic operator a compound assignment stands for (§3.4:
+    /// `p op= e` is sugar for `p = p op e`).
+    pub fn binary(self) -> Option<BinOp> {
+        match self {
+            AssignOp::Assign => None,
+            AssignOp::Add => Some(BinOp::Add),
+            AssignOp::Sub => Some(BinOp::Sub),
+            AssignOp::Mul => Some(BinOp::Mul),
+            AssignOp::Div => Some(BinOp::Div),
+            AssignOp::Rem => Some(BinOp::Rem),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AssignOp::Assign => "=",
+            AssignOp::Add => "+=",
+            AssignOp::Sub => "-=",
+            AssignOp::Mul => "*=",
+            AssignOp::Div => "/=",
+            AssignOp::Rem => "%=",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct NamedAssign {
     pub name: Ident,
@@ -441,10 +539,22 @@ pub enum Stmt {
         ty: Option<Type>,
         value: Expr,
         by: Option<Proof>,
+        /// `let mut x = …`. The writability of a place's root is `E2007` (§3.4),
+        /// so the declaration has to keep the flag: `Pattern::Bind` does not.
+        mutable: bool,
         span: Span,
     },
     Assign {
         name: Ident,
+        value: Expr,
+        span: Span,
+    },
+    /// `Place AssignOp Expr ";"` (§3.1). A store through a field or an index
+    /// keeps the place, because the place — not the value — is what the store
+    /// has to rebuild (§3.4).
+    AssignPlace {
+        place: Place,
+        op: AssignOp,
         value: Expr,
         span: Span,
     },
@@ -501,6 +611,7 @@ impl Stmt {
         match self {
             Stmt::Let { span, .. }
             | Stmt::Assign { span, .. }
+            | Stmt::AssignPlace { span, .. }
             | Stmt::Assert { span, .. }
             | Stmt::Return { span, .. }
             | Stmt::Break { span, .. }
@@ -627,6 +738,12 @@ impl Expr {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExprKind {
+    /// `[a, b, c]` — a fixed array literal (§3.2 `Arr[T, n]`). The length is
+    /// part of the type, so the element count is the array's length; the
+    /// elements must all have one type, which is how `T` is fixed.
+    Array {
+        elems: Vec<Expr>,
+    },
     Lit(Lit),
     Path {
         path: Path,
@@ -970,6 +1087,9 @@ pub struct FnDecl {
     pub state: Vec<Param>,
     /// `chor fn @nodes` (§9).
     pub chor: Option<ChorInfo>,
+    /// `derived;` instead of a body: the body is the term the contract defines
+    /// the result by (`ensures ret == e`), materialised by the expander.
+    pub derived: bool,
     pub span: Span,
 }
 

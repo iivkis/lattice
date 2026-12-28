@@ -38,11 +38,6 @@ impl Recorder {
         self.state.lock().expect("recorder lock").seed
     }
 
-    /// Which worker this recorder attributes events to (0 in deterministic mode).
-    pub fn set_worker(&self, worker: u32) {
-        self.state.lock().expect("recorder lock").worker = worker;
-    }
-
     /// Record one event and return its global sequence number.
     pub fn record(&self, mut rec: TraceRecord) -> Option<u64> {
         let mut st = self.state.lock().expect("recorder lock");

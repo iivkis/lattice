@@ -9,14 +9,17 @@
 
 mod acceptance;
 mod args;
+mod error;
 mod lsp;
 mod mcp;
 mod pipeline;
 mod pkg;
 mod settings;
 
-use args::{usage_error, Args};
+use args::Args;
+use error::{usage_error, CliError};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
+use lattice_ast::manifest::FpContract;
 use lattice_expand::gates::CrateShape;
 use lattice_lir::erase::{
     erase_program, result_layout, validate_program, EraseOptions, EraseReport,
@@ -30,12 +33,15 @@ use lattice_runtime::verify::{check_replay, ReplayVerdict};
 use lattice_runtime::LATR_VERSION;
 use lattice_tool::json::{cegss, json_array, json_diagnostic, json_object, Json};
 use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
+use lattice_vm::container::Claim;
 use pipeline::{analyze_file, tool_diagnostic, Options};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::Command;
 
 /// Exit codes: 0 clean, 1 the program was rejected or a test failed, 2 the
-/// command line itself was wrong.
+/// command line itself was wrong, 3 this build cannot answer (§15.2). The kind
+/// is carried by [`CliError`], never by a message's text.
 const OK: i32 = 0;
 const REJECTED: i32 = 1;
 const USAGE: i32 = 2;
@@ -83,7 +89,7 @@ fn run(argv: &[String]) -> i32 {
     }
     if let Err(e) = args.validate() {
         eprintln!("{e}");
-        return USAGE;
+        return e.exit_code();
     }
     let result = match args.command.as_str() {
         "check" => cmd_check(&args),
@@ -110,13 +116,15 @@ fn run(argv: &[String]) -> i32 {
     };
     match result {
         Ok(code) => code,
-        Err(msg) if msg.contains("not implemented in this build") => {
-            eprintln!("{msg}");
-            UNAVAILABLE
+        // A rejection is rendered by the one §15 renderer, so `--json` applies
+        // to a missing input file exactly as it applies to a type error.
+        Err(e) if e.diagnostic().is_some() => {
+            let (d, path) = e.diagnostic().expect("guarded by the match arm");
+            report_one(path, "", d, args.flag("json"))
         }
-        Err(msg) => {
-            eprintln!("{msg}");
-            USAGE
+        Err(e) => {
+            eprintln!("{e}");
+            e.exit_code()
         }
     }
 }
@@ -127,7 +135,7 @@ fn run(argv: &[String]) -> i32 {
 
 /// The single input a command was given: a `.lat` file or the `lat.toml` of a
 /// package (§15.2).
-fn input(args: &Args) -> Result<&str, String> {
+fn input(args: &Args) -> Result<&str, CliError> {
     match args.positional.first() {
         Some(p) => Ok(p.as_str()),
         None => Err(usage_error(&format!(
@@ -148,14 +156,14 @@ fn is_manifest(arg: &str) -> bool {
 /// Resolve the manifest for the command's input (§1.2), searching upwards from
 /// the argument — whether that argument is a program or a `lat.toml`.
 fn settings_for(args: &Args) -> Result<settings::Settings, Diagnostic> {
-    settings::load(std::path::Path::new(
-        input(args).map_err(|e| tool_diagnostic(ErrorCode::Lex, "USAGE", e))?,
-    ))
+    settings::load(std::path::Path::new(input(args).map_err(|e| {
+        tool_diagnostic(ErrorCode::Lex, "USAGE", e.to_string())
+    })?))
 }
 
 /// The source file to compile: the argument itself, or the manifest's `entry`
 /// resolved next to the manifest.
-fn source_of(args: &Args, st: &settings::Settings) -> Result<String, String> {
+fn source_of(args: &Args, st: &settings::Settings) -> Result<String, CliError> {
     let arg = input(args)?;
     if is_manifest(arg) {
         let dir = st
@@ -185,6 +193,7 @@ fn opts_for(st: &settings::Settings) -> Options {
     Options {
         shape: shape_of(st),
         budget_steps: st.manifest.budget_steps,
+        local_context: st.manifest.local_context,
         ..Options::default()
     }
 }
@@ -192,7 +201,7 @@ fn opts_for(st: &settings::Settings) -> Options {
 /// `--triple T` → the facts `#[cfg]` evaluates against (§3.2). A malformed
 /// triple is a usage error: silently keeping the host facts would make
 /// `check --triple` a no-op, which is exactly what the inventory forbids.
-fn facts_of(args: &Args) -> Result<Option<lattice_expand::cfg::TargetFacts>, String> {
+fn facts_of(args: &Args) -> Result<Option<lattice_expand::cfg::TargetFacts>, CliError> {
     match args.value("triple") {
         None => Ok(None),
         Some(t) => lattice_expand::cfg::TargetFacts::from_triple(t)
@@ -201,7 +210,7 @@ fn facts_of(args: &Args) -> Result<Option<lattice_expand::cfg::TargetFacts>, Str
     }
 }
 
-fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
+fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
     let st = match settings_for(args) {
         Ok(st) => st,
         // A broken manifest is a diagnostic about the manifest, not about the
@@ -217,6 +226,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
                     functions: Vec::new(),
                 },
                 expansion: None,
+                bundle_caps: None,
+                artifact: None,
             });
         }
     };
@@ -247,6 +258,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
                     functions: Vec::new(),
                 },
                 expansion: None,
+                bundle_caps: None,
+                artifact: None,
             });
         }
     }
@@ -274,6 +287,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
                     functions: Vec::new(),
                 },
                 expansion: None,
+                bundle_caps: None,
+                artifact: None,
             });
         }
     }
@@ -281,19 +296,268 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, String> {
     let path = path.as_str();
     let mut opts = opts_for(&st);
     opts.facts = facts_of(args)?;
+    // §7.2: `lat check` runs the header preflight when `clang` is present, and
+    // `lat build` (hence `run`/`test`, which build) runs it unconditionally.
+    // Only those four commands answer for the FFI boundary, so only they ask:
+    // `view`/`doc`/`format`/`stats` print what is written and make no claim
+    // about C compatibility, so they neither shell out to clang nor fail on its
+    // absence (D-08).
+    opts.preflight = matches!(args.command.as_str(), "check" | "build" | "run" | "test");
+    // §11.4/§15.2: a `.latb` argument is a container, and `run` accepts one. Its
+    // payload is the checked source, so the analysis runs on the payload rather
+    // than on the envelope; the trust step then needs a manifest and the analysed
+    // program, which is more than `verify-bundle` has, so it runs here.
+    if path.ends_with(".latb") {
+        let container = match read_container(path) {
+            Ok(c) => c,
+            Err(d) => return Ok(broken(path, d)),
+        };
+        // The payload decides whether the frontend runs at all: a LIR payload was
+        // decoded and linearly verified by the container, so there is nothing to
+        // analyse and nothing to re-derive (`docs/BENCH.md` §2.16).
+        return match lattice_vm::container::payload_of(&container.payload) {
+            Ok(lattice_vm::container::Payload::Source(src)) => {
+                let a = pipeline::analyze(path, src, &opts);
+                Ok(attach_bundle(a, &container, args, &st))
+            }
+            Ok(lattice_vm::container::Payload::Lir(program)) => {
+                Ok(attach_artifact(path, *program, &container, args))
+            }
+            Err(d) => Ok(broken(path, d)),
+        };
+    }
     Ok(analyze_file(path, &opts).unwrap_or_else(|e| {
         // A file that cannot be read is a lexical-level rejection, not a crash.
         let d = tool_diagnostic(ErrorCode::Lex, "IO", format!("cannot read `{path}`: {e}"));
-        pipeline::Analyzed {
-            path: path.into(),
-            src: String::new(),
-            diagnostics: vec![d],
-            core: lattice_ast::core::CoreProgram {
-                functions: Vec::new(),
-            },
-            expansion: None,
-        }
+        broken(path, d)
     }))
+}
+
+/// An analysis that stops before it starts: the subject is the file, and the
+/// reason is already a diagnostic.
+fn broken(path: &str, d: Diagnostic) -> pipeline::Analyzed {
+    pipeline::Analyzed {
+        path: path.into(),
+        src: String::new(),
+        diagnostics: vec![d],
+        core: lattice_ast::core::CoreProgram {
+            functions: Vec::new(),
+        },
+        expansion: None,
+        bundle_caps: None,
+        artifact: None,
+    }
+}
+
+/// Read and parse a `.latb` container. Bytes that are not one are refused, never
+/// repaired (§11.4).
+fn read_container(path: &str) -> Result<lattice_vm::container::Container, Diagnostic> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        tool_diagnostic(
+            ErrorCode::Bundle,
+            "IO",
+            format!("cannot read `{path}`: {e}"),
+        )
+    })?;
+    lattice_vm::container::Container::parse(&bytes)
+}
+
+/// The trust step of a `.latb` whose payload is the LIR form.
+///
+/// The container already decoded and validated the program linearly
+/// (`lattice_lir::payload::verify`): canonical bytes, per-function content
+/// addresses, SSA and control flow, sized types, aggregate table. What is left is
+/// what belongs to the container: `lir_hash` against the program in hand, and the
+/// mask against the manifest and `--caps`. `canonical_hash` is carried, not
+/// compared — there is no Core here to compare it with, and pretending otherwise
+/// would be a claim without a check.
+fn attach_artifact(
+    path: &str,
+    program: lattice_lir::LirProgram,
+    container: &lattice_vm::container::Container,
+    args: &Args,
+) -> pipeline::Analyzed {
+    let mut a = pipeline::Analyzed {
+        path: path.into(),
+        src: String::new(),
+        diagnostics: Vec::new(),
+        core: lattice_ast::core::CoreProgram {
+            functions: Vec::new(),
+        },
+        expansion: None,
+        bundle_caps: None,
+        artifact: Some(program),
+    };
+    // Commands that answer about a *source* program (doc, format, stats, and the
+    // native backends) have nothing to read here. `check`, `run` and `view` do,
+    // so they are the ones that accept this form.
+    if !matches!(args.command.as_str(), "check" | "run" | "view") {
+        a.diagnostics.push(
+            bundle_diagnostic(&format!(
+                "`{}` reads source, and this bundle carries the LIR payload; `check`, `run` and `view` accept it",
+                args.command
+            ))
+            .with_subcode("LATB_LIR"),
+        );
+        return a;
+    }
+    let Some(program) = &a.artifact else {
+        return a;
+    };
+    let lir_hash = program.hash().hex;
+    let claim = &container.claim;
+    if claim.lir_hash != lir_hash {
+        a.diagnostics.push(
+            bundle_diagnostic(&format!(
+                "bundle lir_hash {} does not match the program in its payload {lir_hash}",
+                claim.lir_hash
+            ))
+            .with_subcode("LIR_MISMATCH"),
+        );
+        return a;
+    }
+    // The mask must fit the manifest the bundle is run under, and any `--caps`
+    // grant must fit the mask (§11.4 `E8002`). Same rule for both payload forms.
+    let check = |_claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> { Ok(()) };
+    let trust = lattice_vm::container::Trust::Tcb(&check);
+    let st = match settings_for(args) {
+        Ok(st) => st,
+        Err(d) => {
+            a.diagnostics.push(d);
+            return a;
+        }
+    };
+    match lattice_vm::container::verify(container, trust, &st.manifest, &args.values("caps")) {
+        Ok(v) => {
+            a.bundle_caps = Some(v.caps);
+            a
+        }
+        Err(d) => {
+            a.diagnostics.push(d);
+            a
+        }
+    }
+}
+
+/// The trust step of a `.latb` input, run where the analysed program exists
+/// (§11.4). Every claim is checked against the program in hand rather than
+/// trusted: `canonical_hash` against the checked Core, `lir_hash` against the
+/// erased LIR (the `erase(core) == lir` obligation), and the capability mask
+/// against the manifest and `--caps`. A bundle that fails keeps its file and
+/// gains a diagnostic: it is rejected, not run.
+fn attach_bundle(
+    mut a: pipeline::Analyzed,
+    container: &lattice_vm::container::Container,
+    args: &Args,
+    st: &settings::Settings,
+) -> pipeline::Analyzed {
+    if a.failed() {
+        return a;
+    }
+    let refuse = |a: &mut pipeline::Analyzed, d: Diagnostic| a.diagnostics.push(d);
+    // The program in hand *is* the payload: `load` analysed `source_of_payload`,
+    // so the claims below are checked against exactly the bytes the container
+    // carries rather than against a second read of the file.
+    let (lir, _erase) = match erase_checked_for_execution(&a) {
+        Ok(v) => v,
+        Err(d) => {
+            refuse(&mut a, d);
+            return a;
+        }
+    };
+    let core_hash = core_program_hash(&a.core);
+    let lir_hash = lir.hash().hex;
+    let check = |claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> {
+        if claim.canonical_hash != core_hash {
+            return Err(bundle_diagnostic(&format!(
+                "bundle canonical_hash {} does not match the checked Core {core_hash}",
+                claim.canonical_hash
+            ))
+            .with_subcode("CORE_MISMATCH"));
+        }
+        if claim.lir_hash != lir_hash {
+            return Err(bundle_diagnostic(&format!(
+                "bundle lir_hash {} does not match the erased program {lir_hash}",
+                claim.lir_hash
+            ))
+            .with_subcode("LIR_MISMATCH"));
+        }
+        Ok(())
+    };
+    // `manifest_hash` is carried, not compared: §11.4 asks for the mask to fit the
+    // manifest the bundle is *run* under, which keeps a container portable between
+    // projects with the same dependency authority instead of tying it to one.
+    // §15.2 no-legacy cleanup removed `run --trusted-pubkey` as an inert flag, and
+    // this path does not bring it back: a signature is checked by `verify-bundle`,
+    // while `run` does the §11.4 TCB step, which is stronger — it re-derives the
+    // claims from the program instead of trusting whoever signed them. A signed
+    // bundle with no key to check it against is refused by the container itself
+    // (`NO_BUNDLE`), so the flag would only change *who* vouched, not whether
+    // anything was checked.
+    let trust = lattice_vm::container::Trust::Tcb(&check);
+    match lattice_vm::container::verify(container, trust, &st.manifest, &args.values("caps")) {
+        Ok(v) => {
+            a.bundle_caps = Some(v.caps);
+            a
+        }
+        Err(d) => {
+            refuse(&mut a, d);
+            a
+        }
+    }
+}
+
+/// The hash that names a checked program: over the `#H` of every function, in a
+/// fixed order, in the canonical domain — the same shape as `LirProgram::hash`,
+/// so the two claims in a container name two different layers of one program.
+fn core_program_hash(core: &lattice_ast::core::CoreProgram) -> String {
+    let mut strs: Vec<String> = core.functions.iter().map(|f| f.hash.hex.clone()).collect();
+    strs.sort();
+    lattice_ast::hash::domain_hash(lattice_ast::DOMAIN_CANON, strs.join("|").as_bytes()).hex
+}
+
+/// A `.latb` diagnostic: the container is the subject, not the source line.
+fn bundle_diagnostic(msg: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Bundle,
+        lattice_ast::Span::dummy(),
+        msg.to_string(),
+    )
+}
+
+/// The §7.2 question this machine cannot answer, if a bind block asked it.
+///
+/// A bind block is certified only against its C header, and the preflight is the
+/// only thing that reads one. "No clang here" and "clang cannot find the header"
+/// are not verdicts about the program, so they are not rejections either: the
+/// command answers exit 3 (unchecked), the same way `conformance` answers when
+/// the native side is missing. The alternative — reporting the bind as
+/// unvalidated — would blame the program for the environment (D-08).
+fn unverified_ffi(a: &pipeline::Analyzed) -> Option<String> {
+    for answer in &a.expansion.as_ref()?.preflight {
+        match answer {
+            lattice_expand::bind::Preflight::Unavailable { reason } => {
+                return Some(format!(
+                    "the §7.2 header preflight cannot run here — {reason} (install a working C frontend or point LAT_CLANG at one)"
+                ))
+            }
+            lattice_expand::bind::Preflight::NoHeader { header } => {
+                return Some(format!(
+                    "`clang` cannot find `{header}`, the header this bind block declares, so the §7.2 header preflight cannot run"
+                ))
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Refuse to answer for the FFI surface when `clang` never saw it: the command
+/// prints why and returns exit 3 (D-08).
+fn refuse_unverified_ffi(a: &pipeline::Analyzed, command: &str) -> Option<i32> {
+    let why = unverified_ffi(a)?;
+    eprintln!("lat {command}: {why}; bound prototypes stay unverified (D-08)");
+    Some(UNAVAILABLE)
 }
 
 /// Print diagnostics and return the exit code they imply.
@@ -322,7 +586,22 @@ fn report(a: &pipeline::Analyzed, json: bool, first: bool) -> i32 {
     }
 }
 
-/// Report a single tool-level rejection (a failed build, a missing flag value).
+/// An input file that cannot be read or written is a rejection with the §15
+/// code `E1001/IO` (exit 1) — the same answer `check` gives for the same
+/// missing file. It used to be a bare string, which the dispatcher read as a
+/// usage error: `lat check nope.lat` exited 1 and `lat format nope.lat` exited
+/// 2 for the same cause (D-85).
+fn io_error(path: &str, action: &str, e: &std::io::Error) -> CliError {
+    CliError::Rejected {
+        diagnostic: tool_diagnostic(
+            ErrorCode::Lex,
+            "IO",
+            format!("cannot {action} `{path}`: {e}"),
+        ),
+        path: Some(path.to_string()),
+    }
+}
+
 /// Report a diagnostic that has no source file (manifest, capability grant).
 fn report_diagnostic(d: &Diagnostic, json: bool) -> i32 {
     report_one("", "", d, json)
@@ -344,8 +623,16 @@ fn report_one(path: &str, src: &str, d: &Diagnostic, json: bool) -> i32 {
 // check
 // ---------------------------------------------------------------------------
 
-fn cmd_check(args: &Args) -> Result<i32, String> {
+fn cmd_check(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
+    // A program's own diagnostics win over the environment's inability: if the
+    // program is wrong, saying so is more useful than "cannot answer" (D-08).
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if let Some(code) = refuse_unverified_ffi(&a, "check") {
+        return Ok(code);
+    }
     Ok(report(&a, args.flag("json"), args.flag("first")))
 }
 
@@ -359,13 +646,9 @@ fn target_of(name: &str) -> Result<BuildTarget, String> {
         "llvm-ir" => BuildTarget::LlvmIr,
         "c-lib" => BuildTarget::StaticLib,
         "c-shared" => BuildTarget::SharedLib,
-        "lbc" => {
-            // `.lbc`/`.latb` containers are assembled by the stage-4 packing
-            // pipeline; emitting one is not part of this backend.
-            return Err(
-                "`--target lbc` is not emitted by this backend; use `c-lib` or `llvm-ir`".into(),
-            );
-        }
+        // `lbc` never reaches here: `cmd_build` writes the container itself
+        // before asking the native driver for a target (§11.4).
+        "lbc" => return Err("`--target lbc` is written by `cmd_build`, not the driver".into()),
         other => {
             return Err(format!(
                 "unknown target `{other}` (expected llvm, llvm-ir, c-lib or c-shared)"
@@ -374,11 +657,16 @@ fn target_of(name: &str) -> Result<BuildTarget, String> {
     })
 }
 
-fn cmd_build(args: &Args) -> Result<i32, String> {
+fn cmd_build(args: &Args) -> Result<i32, CliError> {
     let target_name = args
         .value("target")
-        .ok_or_else(|| usage_error("`build` needs `--target <llvm|llvm-ir|c-lib|c-shared>`"))?
+        .ok_or_else(|| usage_error("`build` needs `--target <llvm|llvm-ir|lbc|c-lib|c-shared>`"))?
         .to_string();
+    // §11.4: `lbc` is the VM's own artifact, not a native one, so it does not go
+    // through the LLVM driver at all.
+    if target_name == "lbc" {
+        return build_bundle(args);
+    }
     let target = target_of(&target_name).map_err(|e| usage_error(&e))?;
     let out = args
         .value("o")
@@ -388,15 +676,77 @@ fn cmd_build(args: &Args) -> Result<i32, String> {
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
     }
+    if let Some(code) = refuse_unverified_ffi(&a, "build") {
+        return Ok(code);
+    }
+    // `load` already refused a broken manifest above, so this re-read cannot
+    // fail for a reason the report has not shown.
+    let st = settings_for(args).map_err(CliError::rejected)?;
+    let fp = st.manifest.fp;
     if args.flag("freestanding") {
         if target != BuildTarget::Exe {
             return Err(usage_error(
                 "`--freestanding` applies to `--target llvm` only",
             ));
         }
-        return build_with(&a, BuildTarget::FreestandingObj, &out, args);
+        return build_with(&a, BuildTarget::FreestandingObj, &out, args, fp);
     }
-    build_with(&a, target, &out, args)
+    build_with(&a, target, &out, args, fp)
+}
+
+/// `lat build --target lbc -o out.latb` (§11.4, §15.2): write the container the
+/// VM runs. The claims are the three hashes the trust step re-derives, so a
+/// reader can refuse a bundle whose payload does not mean what it claims; the
+/// capability mask is the manifest's, which is what the program was built for.
+fn build_bundle(args: &Args) -> Result<i32, CliError> {
+    let out = args
+        .value("o")
+        .ok_or_else(|| usage_error("`build` needs `-o <out>`"))?
+        .to_string();
+    let a = load(args)?;
+    if a.failed() {
+        return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if let Some(code) = refuse_unverified_ffi(&a, "build") {
+        return Ok(code);
+    }
+    let st = settings_for(args).map_err(CliError::rejected)?;
+    let (lir, _erase) = match erase_checked_for_execution(&a) {
+        Ok(value) => value,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+    };
+    let claim = Claim {
+        canonical_hash: core_program_hash(&a.core),
+        lir_hash: lir.hash().hex,
+        manifest_hash: lattice_vm::container::manifest_hash(&st.manifest),
+        caps: st.manifest.capabilities.clone(),
+        // A certificate bundle is the §11.4 PCC payload `verify-bundle` reads;
+        // this producer writes the executable container, whose claims the reader
+        // re-derives from the payload itself.
+        has_bundle: false,
+    };
+    // The payload is the executable program, not the source it was derived from:
+    // a reader then decodes and validates linearly instead of running the frontend
+    // (`docs/BENCH.md` §2.16). The container, the claims and the mask are the same
+    // for both forms (`docs/DIRECTION.md` §11).
+    let payload = match lattice_vm::container::payload_of_lir(&lir) {
+        Ok(p) => p,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+    };
+    let container = lattice_vm::container::Container::new(claim, payload);
+    let bytes = container.encode();
+    if let Err(e) = std::fs::write(&out, &bytes) {
+        return Err(io_error(&out, "write", &e));
+    }
+    if !args.flag("json") {
+        println!(
+            "wrote {out} ({} bytes, core #{}, lir #{})",
+            bytes.len(),
+            container.claim.canonical_hash,
+            container.claim.lir_hash
+        );
+    }
+    Ok(OK)
 }
 
 /// Preserve source-level `Result` layout information for the native `main`
@@ -433,14 +783,17 @@ fn build_with(
     target: BuildTarget,
     out: &str,
     args: &Args,
-) -> Result<i32, String> {
+    fp: FpContract,
+) -> Result<i32, CliError> {
     let (lir, _erase) = match erase_checked_for_execution(a) {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, false)),
     };
     let emit = EmitOptions {
         triple: args.value("triple").map(|t| t.to_string()),
-        strict_fp: args.value("fp-mode") != Some("fast"),
+        // §11.3: the FP contract is a property of the package (D-84), so the
+        // artifact cannot depend on how the command was typed.
+        strict_fp: fp == FpContract::Strict,
         emit_main: target == BuildTarget::Exe,
         native_results: native_result_metadata(a),
     };
@@ -602,7 +955,7 @@ fn value_for(ty: &LirTy, text: &str) -> Result<lattice_vm::value::Value, String>
     }
 }
 
-fn entry_function<'a>(lir: &'a LirProgram, entry: &str) -> Result<&'a LirFn, String> {
+fn entry_function<'a>(lir: &'a LirProgram, entry: &str) -> Result<&'a LirFn, CliError> {
     lir.functions
         .iter()
         .find(|f| f.name == entry)
@@ -616,7 +969,7 @@ fn entry_arguments(
     function: &LirFn,
     entry: &str,
     raw_args: &[String],
-) -> Result<Vec<lattice_vm::value::Value>, String> {
+) -> Result<Vec<lattice_vm::value::Value>, CliError> {
     if raw_args.len() != function.params.len() {
         return Err(usage_error(&format!(
             "entry `{entry}` expects {} argument(s), but {} were supplied",
@@ -632,7 +985,7 @@ fn entry_arguments(
         .collect()
 }
 
-fn suite_selection(value: Option<&str>) -> Result<Option<usize>, String> {
+fn suite_selection(value: Option<&str>) -> Result<Option<usize>, CliError> {
     match value {
         None | Some("all") => Ok(None),
         Some(text) => {
@@ -650,10 +1003,13 @@ fn suite_selection(value: Option<&str>) -> Result<Option<usize>, String> {
     }
 }
 
-fn cmd_run(args: &Args) -> Result<i32, String> {
+fn cmd_run(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
+    }
+    if let Some(code) = refuse_unverified_ffi(&a, "run") {
+        return Ok(code);
     }
     let entry = match args.value("entry") {
         Some(e) => e.to_string(),
@@ -684,11 +1040,40 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
     let trace_path = args.value("trace");
     let trace =
         trace_path.map(|_| std::sync::Arc::new(lattice_runtime::recorder::Recorder::new(0)));
-    let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
+    // §11.4: a bundle declares the capabilities it was built with, so a run of one
+    // cannot be granted more than that even when the manifest allows it.
+    let caps = match &a.bundle_caps {
+        Some(mask) => rs
+            .caps
+            .iter()
+            .filter(|c| mask.iter().any(|m| m == *c))
+            .cloned()
+            .collect::<Vec<String>>(),
+        None => rs.caps.clone(),
+    };
+    let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(caps);
     if let Some(recorder) = &trace {
         machine = machine.with_trace(recorder.clone());
     }
+    // `LAT_STATS` is an implementation-local measurement switch, so it cannot
+    // add a `run` flag (a flag a command does not read would be a usage error);
+    // it reports to stderr, which `--json` keeps clean.
+    let stats = lattice_ast::debug::stats();
+    if let Some(level) = stats {
+        machine = machine.with_stats(level >= 2);
+    }
+    let started = std::time::Instant::now();
     let outcome = machine.run(&entry, vals);
+    if stats.is_some() {
+        machine.finish_stats(started.elapsed());
+        if let Some(stats) = machine.stats() {
+            eprint!("{}", stats.report());
+        }
+    }
+    machine.finish_jit_stats();
+    if let Some(stats) = machine.jit_stats() {
+        eprint!("{}", stats.report());
+    }
     if let (Some(path), Some(recorder)) = (trace_path, &trace) {
         recorder.close();
         if let Err(error) = std::fs::write(path, recorder.encode()) {
@@ -700,6 +1085,34 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
             .with_subcode("TRACE_IO");
             return Ok(report_one(&a.path, &a.src, &d, args.flag("json")));
         }
+    }
+    // §12.2: the bytes a program wrote with `print!`/`println!`/`eprint!`
+    // go to the real streams, in the order the program wrote them and before the
+    // entry result line. Under `--json` stdout carries the report, so the
+    // program's own stdout goes to stderr rather than corrupting it.
+    let (program_out, program_err) = machine.take_output();
+    if !program_out.is_empty() || !program_err.is_empty() {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        let mut err = std::io::stderr();
+        if !program_out.is_empty() {
+            if args.flag("json") {
+                let _ = err.write_all(&program_out);
+            } else {
+                let _ = out.write_all(&program_out);
+                // The result line is the CLI's own report, not the program's
+                // output: a program whose last byte is not a newline would
+                // otherwise have its last line glued to it.
+                if !program_out.ends_with(b"\n") {
+                    let _ = out.write_all(b"\n");
+                }
+            }
+        }
+        if !program_err.is_empty() {
+            let _ = err.write_all(&program_err);
+        }
+        let _ = out.flush();
+        let _ = err.flush();
     }
     match outcome {
         Ok(outcome) => {
@@ -721,8 +1134,11 @@ fn cmd_run(args: &Args) -> Result<i32, String> {
     }
 }
 
-fn default_entry(a: &pipeline::Analyzed) -> Result<String, String> {
-    let names = a.function_names();
+fn default_entry(a: &pipeline::Analyzed) -> Result<String, CliError> {
+    let names = match &a.artifact {
+        Some(program) => program.functions.iter().map(|f| f.name.clone()).collect(),
+        None => a.function_names(),
+    };
     if names.iter().any(|n| n == "main") {
         return Ok("main".into());
     }
@@ -828,11 +1244,63 @@ fn erase_checked_with_core(
     Ok((lir, report))
 }
 
-/// Inspection layers use the original lowered Core.  In particular, an
-/// uninstantiated const-generic template is not silently converted into an
-/// empty LIR program just because a viewer asked for `--lir`.
-fn erase_checked(a: &pipeline::Analyzed) -> Result<(LirProgram, EraseReport), Diagnostic> {
-    erase_checked_with_core(a, &a.core)
+/// The LIR that `view --lir` shows, and the Core it could not show.
+///
+/// A viewer must show what an executor would receive — the monomorphised
+/// instances — because that is the only LIR the backends ever see (D-81). The
+/// templates behind them are *not* erased: one is not executable LIR at all, and
+/// erasing it invents a signature (`fn id() -> ()` for `fn id[T](x: T) -> T`) or
+/// fails with a value-count error that says nothing about the program. The
+/// templates are returned instead, so the caller can print their declared
+/// signature.
+///
+/// What is *not* papered over is a layout: a template whose const generic or
+/// enum payload never closed still fails here with `E5006`, exactly as the
+/// executors fail, because the alternative is a fabricated concrete layout
+/// (D-30). That check runs on both cores, so an unresolved template cannot hide
+/// behind the fact that no instance needed it.
+fn erase_for_view(a: &pipeline::Analyzed) -> Result<(LirProgram, Vec<String>), Diagnostic> {
+    // A bundle that carries the LIR payload *is* the layer this view prints.
+    if let Some(program) = &a.artifact {
+        return Ok((program.clone(), Vec::new()));
+    }
+    let (core, validation) = a.execution_cores();
+    for template_core in [&validation, &a.core] {
+        let (_, report) = erase_program(template_core, &erase_options_for_core(a, template_core));
+        if let Some(error) = report.layout_errors.first() {
+            return Err(erasure_layout_error(error));
+        }
+    }
+    let (lir, _report) = erase_checked_with_core(a, &core)?;
+    // "This template has an instance" is a prefix test — an instance is named
+    // `template@<suffix>` — plus the plain name, because a function with no
+    // generics at all keeps it and is not a template in the first place.
+    let uninstantiated = a
+        .core
+        .functions
+        .iter()
+        .filter(|f| {
+            !lir.functions
+                .iter()
+                .any(|i| i.name == f.name || i.name.starts_with(&format!("{}@", f.name)))
+        })
+        .map(|f| {
+            let ps = f
+                .params
+                .iter()
+                .map(|p| format!("{}: {}", p.name, type_text(&p.ty)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rs = f.rets.iter().map(type_text).collect::<Vec<_>>().join(", ");
+            format!(
+                "fn {}({}) -> {}  [template: declared signature, no instance to erase]",
+                f.name,
+                ps,
+                if rs.is_empty() { "()".to_string() } else { rs }
+            )
+        })
+        .collect();
+    Ok((lir, uninstantiated))
 }
 
 /// Build/run/test/replay execute concrete instances only. Unresolved generic
@@ -841,6 +1309,11 @@ fn erase_checked(a: &pipeline::Analyzed) -> Result<(LirProgram, EraseReport), Di
 fn erase_checked_for_execution(
     a: &pipeline::Analyzed,
 ) -> Result<(LirProgram, EraseReport), Diagnostic> {
+    // A bundle that carried the LIR payload already holds the executable program;
+    // re-deriving it from source is what this form exists to avoid.
+    if let Some(program) = &a.artifact {
+        return Ok((program.clone(), EraseReport::default()));
+    }
     let (core, enum_layout_validation) = a.execution_cores();
     let (_, report) = erase_program(
         &enum_layout_validation,
@@ -860,6 +1333,9 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
         Value::Bool(b) => b.to_string(),
         Value::Float(b) => format!("{}", f64::from_bits(*b)),
         Value::Ptr(p) => format!("@{p}"),
+        Value::Slice { ptr, len, text } => {
+            format!("[{}@{}:{}]", len, ptr, if *text { "text" } else { "bytes" })
+        }
         Value::Agg(items) => {
             let inner = items.iter().map(value_text).collect::<Vec<_>>().join(", ");
             format!("({inner})")
@@ -893,19 +1369,36 @@ fn test_failure_json(d: &Diagnostic, path: &str, src: &str) -> Json {
     ])
 }
 
-fn test_suite_json(suite: &str, passed: usize, failed: usize, failures: Vec<Json>) -> Json {
+/// The §15.2 suite object. `backend` says which executors produced the verdicts —
+/// a machine consumer must not have to infer that from the absence of a divergence.
+fn test_suite_json(
+    suite: &str,
+    backend: &str,
+    passed: usize,
+    failed: usize,
+    failures: Vec<Json>,
+) -> Json {
     json_object(vec![
         ("suite", Json::Str(suite.to_string())),
+        ("backend", Json::Str(backend.to_string())),
         ("passed", Json::Int(passed as i64)),
         ("failed", Json::Int(failed as i64)),
         ("failures", json_array(failures)),
     ])
 }
 
-fn cmd_test(args: &Args) -> Result<i32, String> {
+fn cmd_test(args: &Args) -> Result<i32, CliError> {
     let suite = args.value("suite").unwrap_or("all");
     let suite_index = suite_selection(args.value("suite"))?;
     if args.positional.is_empty() {
+        // `--backend` chooses the executors for *one program's* tests. The acceptance
+        // suites already run their own binaries, so accepting the flag here would be a
+        // silent no-op — and a flag a command does not read is a usage error.
+        if args.value("backend").is_some() {
+            return Err(usage_error(
+                "`--backend` needs a source file: it chooses the executors for that program's `#[test]` functions",
+            ));
+        }
         let numbers = match suite_index {
             Some(number) => vec![number],
             None => (1..=33).collect(),
@@ -915,7 +1408,7 @@ fn cmd_test(args: &Args) -> Result<i32, String> {
     cmd_test_source(args, suite, suite_index)
 }
 
-fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32, String> {
+fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32, CliError> {
     let results = acceptance::run(numbers).map_err(|error| usage_error(&error))?;
     let passed = results.iter().filter(|result| result.passed).count();
     let failed = results.len() - passed;
@@ -942,7 +1435,7 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
     if json {
         println!(
             "{}",
-            test_suite_json(suite, passed, failed, failures).compact()
+            test_suite_json(suite, "acceptance", passed, failed, failures).compact()
         );
     } else if numbers.len() == 33 {
         println!("\n{passed}/33 semantic suites passed, {failed} failed");
@@ -952,8 +1445,405 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
     Ok(if failed == 0 { OK } else { REJECTED })
 }
 
-fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Result<i32, String> {
+/// Which executors a `lat test` source run uses.
+///
+/// `Both` is the default: two executors are the strongest oracle the project has
+/// (docs/DIRECTION.md §3.1, D-70), and a test nobody compared is a test that was
+/// not verified. The single-executor modes are not a weakening of that rule — they
+/// are an explicit request ("I want the fast one" / "I want the real one"), and an
+/// explicit request is the only way to get one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestBackend {
+    Vm,
+    Native,
+    Both,
+}
+
+impl TestBackend {
+    fn parse(value: Option<&str>) -> Result<TestBackend, CliError> {
+        match value {
+            None | Some("both") => Ok(TestBackend::Both),
+            Some("vm") => Ok(TestBackend::Vm),
+            Some("native") => Ok(TestBackend::Native),
+            Some(other) => Err(usage_error(&format!(
+                "`--backend {other}`: expected `vm`, `native` or `both`"
+            ))),
+        }
+    }
+
+    fn runs_vm(self) -> bool {
+        matches!(self, TestBackend::Vm | TestBackend::Both)
+    }
+
+    fn runs_native(self) -> bool {
+        matches!(self, TestBackend::Native | TestBackend::Both)
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            TestBackend::Vm => "vm",
+            TestBackend::Native => "native",
+            TestBackend::Both => "both",
+        }
+    }
+}
+
+/// What the VM said about one test, in the shape the report needs.
+#[derive(Clone)]
+enum VmAnswer {
+    /// Passed, with the phrase that describes what the test returned.
+    Pass(String),
+    /// Ran to a non-`true` answer, same phrase convention.
+    Fail(String),
+    /// The VM refused to run it at all (a trap); the diagnostic is its own.
+    Rejected(Diagnostic),
+}
+
+/// One test's outcome, ready to be reported.
+enum Verdict {
+    Pass {
+        note: String,
+    },
+    Fail {
+        diagnostic: Diagnostic,
+        line: String,
+    },
+}
+
+fn vm_phrase(answer: &VmAnswer) -> String {
+    match answer {
+        VmAnswer::Pass(phrase) | VmAnswer::Fail(phrase) => phrase.clone(),
+        VmAnswer::Rejected(d) => format!("trap {} {}", d.code.code(), d.message),
+    }
+}
+
+fn test_result_diagnostic(name: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Type,
+        lattice_ast::Span::dummy(),
+        format!("test `{name}` returned a non-`true` value"),
+    )
+    .with_subcode("TEST_RESULT")
+}
+
+/// The VM alone: the classic fast path.
+fn vm_verdict(name: &str, vm: &Option<VmAnswer>) -> Verdict {
+    match vm {
+        Some(VmAnswer::Pass(_)) => Verdict::Pass {
+            note: " (vm)".to_string(),
+        },
+        Some(VmAnswer::Fail(_)) => Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (returned a non-`true` value)"),
+        },
+        Some(VmAnswer::Rejected(d)) => Verdict::Fail {
+            diagnostic: d.clone(),
+            line: format!("FAILED  {name} ({} {})", d.code.code(), d.message),
+        },
+        // Unreachable: the caller only asks the VM when the backend includes it.
+        None => Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (the VM was not asked to run this test)"),
+        },
+    }
+}
+
+/// Native alone: here a test that cannot be built or linked was **not verified**,
+/// so it fails with the reason instead of falling back to another executor.
+fn native_verdict(name: &str, native: &Option<NativeRun>) -> Verdict {
+    match native {
+        Some(NativeRun::Observed {
+            passed: true,
+            detail,
+            ..
+        }) => Verdict::Pass {
+            note: format!(" (native, {detail})"),
+        },
+        Some(NativeRun::Observed {
+            passed: false,
+            detail,
+            ..
+        }) => Verdict::Fail {
+            diagnostic: Diagnostic::new(
+                ErrorCode::Type,
+                lattice_ast::Span::dummy(),
+                format!("test `{name}` did not pass natively ({detail})"),
+            )
+            .with_subcode("TEST_RESULT"),
+            line: format!("FAILED  {name} (did not pass natively: {detail})"),
+        },
+        Some(NativeRun::Unavailable(reason)) => Verdict::Fail {
+            diagnostic: Diagnostic::new(
+                ErrorCode::Backend,
+                lattice_ast::Span::dummy(),
+                format!("test `{name}` cannot be run natively: {reason}"),
+            )
+            .with_subcode("NATIVE"),
+            line: format!("FAILED  {name} (cannot run natively: {reason})"),
+        },
+        None => Verdict::Fail {
+            diagnostic: Diagnostic::new(
+                ErrorCode::Backend,
+                lattice_ast::Span::dummy(),
+                format!("test `{name}` was not run natively"),
+            )
+            .with_subcode("NATIVE"),
+            line: format!("FAILED  {name} (native execution is not available)"),
+        },
+    }
+}
+
+/// How a run's printed bytes read in a diagnostic: quoted, escaped, bounded.
+fn printed(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let mut escaped = String::new();
+    for ch in text.chars().take(120) {
+        match ch {
+            '\n' => escaped.push_str("\\n"),
+            '\t' => escaped.push_str("\\t"),
+            '\r' => escaped.push_str("\\r"),
+            ch => escaped.push(ch),
+        }
+    }
+    if text.chars().count() > 120 {
+        escaped.push('…');
+    }
+    format!("\"{escaped}\"")
+}
+
+/// Both executors: agreement is the verdict, disagreement is the diagnostic.
+///
+/// Agreement covers the printed bytes, not only the returned value. The
+/// `print!` family is an assembly followed by one write (§12.2), so a runtime
+/// that rendered a number, a quote or an escape differently would otherwise be
+/// invisible: every test would pass in both executors while producing different
+/// output.
+fn both_verdict(
+    name: &str,
+    vm: &Option<VmAnswer>,
+    native: &Option<NativeRun>,
+    vm_printed: &(Vec<u8>, Vec<u8>),
+) -> Verdict {
+    let vm_passed = match vm {
+        Some(VmAnswer::Pass(_)) => Some(true),
+        Some(_) => Some(false),
+        None => None,
+    };
+    match native {
+        Some(NativeRun::Observed {
+            passed,
+            detail,
+            stdout,
+            stderr,
+        }) => {
+            if vm.is_some() && (*stdout != vm_printed.0 || *stderr != vm_printed.1) {
+                let (vm_out, vm_err) = vm_printed;
+                let detail = if vm_out != stdout {
+                    format!(
+                        "VM printed {}, native printed {}",
+                        printed(vm_out),
+                        printed(stdout)
+                    )
+                } else {
+                    format!(
+                        "VM wrote {} to stderr, native wrote {}",
+                        printed(vm_err),
+                        printed(stderr)
+                    )
+                };
+                return Verdict::Fail {
+                    diagnostic: Diagnostic::new(
+                        ErrorCode::Backend,
+                        lattice_ast::Span::dummy(),
+                        format!("test `{name}` diverges: {detail}"),
+                    )
+                    .with_subcode("DIVERGENCE"),
+                    line: format!("DIVERGED {name} ({detail})"),
+                };
+            }
+            if vm_passed == Some(*passed) {
+                if *passed {
+                    Verdict::Pass {
+                        note: " (vm == native)".to_string(),
+                    }
+                } else {
+                    // Both said no: that is an ordinary failing test, reported with
+                    // the VM's own reason.
+                    vm_verdict(name, vm)
+                }
+            } else {
+                let vm_text = vm.as_ref().map(vm_phrase).unwrap_or_default();
+                Verdict::Fail {
+                    diagnostic: Diagnostic::new(
+                        ErrorCode::Backend,
+                        lattice_ast::Span::dummy(),
+                        format!("test `{name}` diverges: VM saw {vm_text}, native saw {detail}"),
+                    )
+                    .with_subcode("DIVERGENCE"),
+                    line: format!("DIVERGED {name} (VM saw {vm_text}, native saw {detail})"),
+                }
+            }
+        }
+        // No native observation: the VM verdict stands, and the missing comparison is
+        // named rather than hidden.
+        Some(NativeRun::Unavailable(reason)) => {
+            if vm_passed == Some(true) {
+                Verdict::Pass {
+                    note: format!(" (not cross-checked: {reason})"),
+                }
+            } else {
+                vm_verdict(name, vm)
+            }
+        }
+        None => vm_verdict(name, vm),
+    }
+}
+
+/// Native side of `lat test --backend native|both` (D-70).
+///
+/// The program is built **once** as a static archive, and each test gets a C driver
+/// that calls its exported symbol. What is compared is the executor's own verdict —
+/// "the driver exited 0" against "the VM said the test passed" — so a trap in either
+/// executor is an observation, not a crash to interpret. A test whose symbol cannot
+/// be reached natively is reported as *not cross-checked*: silence about it would
+/// mean claiming a comparison that never happened.
+struct NativeSide {
+    dir: PathBuf,
+    clang: PathBuf,
+    archive: PathBuf,
+    /// Held for as long as the driver may need it: the source deletes itself when
+    /// dropped, and a static archive never carries the runtime.
+    runtime: Option<lattice_llvm::HostedRuntime>,
+}
+
+/// What the second executor saw for one test.
+enum NativeRun {
+    /// No native observation: the reason is shown instead of a verdict, and the VM
+    /// verdict stands alone.
+    Unavailable(String),
+    Observed {
+        passed: bool,
+        /// What the process returned — `exit 0`, `exit 1`, or that a signal ended it.
+        detail: String,
+        /// Bytes the test wrote to its streams. The `print!` family is an
+        /// assembly plus one write (§12.2), so *what was printed* is part of what
+        /// the two executors have to agree on, not an invisible side channel.
+        stdout: Vec<u8>,
+        stderr: Vec<u8>,
+    },
+}
+
+impl NativeSide {
+    /// Build the archive. `None` means "there is no second executor", and the note
+    /// says why — a machine without a C compiler is not a failing test, it is a
+    /// comparison that did not happen.
+    fn prepare(
+        a: &pipeline::Analyzed,
+        lir: &LirProgram,
+        fp: FpContract,
+    ) -> (Option<Self>, Option<String>) {
+        // §11.3: VM ≡ LLVM is a claim about `strict`. Under `fast` the two
+        // executors may differ inside the declared tolerance, so a bit-exact
+        // comparison would report a verdict the spec does not make — say the
+        // comparison did not happen instead (D-84).
+        if fp == FpContract::Fast {
+            return (
+                None,
+                Some(
+                    "skipped: package declares `[quality] fp = \"fast\"`".to_string()
+                        + "; §11.3 claims VM ≡ LLVM under `strict`",
+                ),
+            );
+        }
+        let toolchain = Toolchain::detect();
+        let Some(clang) = toolchain.clang.clone() else {
+            return (None, Some("skipped: no C compiler on PATH".to_string()));
+        };
+        let dir = std::env::temp_dir().join(format!("lat-cross-{}", std::process::id()));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return (
+                None,
+                Some(format!("skipped: cannot create `{}`: {e}", dir.display())),
+            );
+        }
+        let archive = dir.join("libcross.a");
+        let emit = EmitOptions {
+            triple: toolchain.host_triple(),
+            strict_fp: true,
+            emit_main: false,
+            native_results: native_result_metadata(a),
+        };
+        let out = archive.to_string_lossy().to_string();
+        match build(lir, &emit, BuildTarget::StaticLib, &toolchain, &out) {
+            Ok(artifacts) => match lattice_llvm::hosted_runtime_for(&artifacts.ir) {
+                Ok(runtime) => (
+                    Some(NativeSide {
+                        dir,
+                        clang,
+                        archive,
+                        runtime,
+                    }),
+                    None,
+                ),
+                Err(d) => (
+                    None,
+                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
+                ),
+            },
+            Err(d) => (
+                None,
+                Some(format!("skipped: {} {}", d.code.code(), d.message)),
+            ),
+        }
+    }
+
+    fn run(&self, name: &str, returns_bool: bool) -> NativeRun {
+        let symbol = format!("lat_{name}");
+        let driver = self.dir.join(format!("drive_{name}.c"));
+        let exe = self.dir.join(format!("drive_{name}"));
+        let body = if returns_bool {
+            format!("extern unsigned char {symbol}(void);\nint main(void) {{ return {symbol}() ? 0 : 1; }}\n")
+        } else {
+            format!("extern void {symbol}(void);\nint main(void) {{ {symbol}(); return 0; }}\n")
+        };
+        if let Err(e) = std::fs::write(&driver, body) {
+            return NativeRun::Unavailable(format!("cannot write a driver: {e}"));
+        }
+        let mut link = Command::new(&self.clang);
+        link.arg("-O1").arg(&driver).arg(&self.archive);
+        if let Some(runtime) = &self.runtime {
+            link.arg(runtime.path());
+        }
+        let link = link.arg("-o").arg(&exe).output();
+        match link {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => {
+                let detail = String::from_utf8_lossy(&out.stderr);
+                let first = detail.lines().next().unwrap_or("").to_string();
+                return NativeRun::Unavailable(format!("no native entry `{symbol}`: {first}"));
+            }
+            Err(e) => return NativeRun::Unavailable(format!("clang failed: {e}")),
+        }
+        match Command::new(&exe).output() {
+            Ok(out) => NativeRun::Observed {
+                passed: out.status.code() == Some(0),
+                detail: match out.status.code() {
+                    Some(code) => format!("exit {code}"),
+                    None => "terminated by a signal".to_string(),
+                },
+                stdout: out.stdout,
+                stderr: out.stderr,
+            },
+            Err(e) => NativeRun::Unavailable(format!("cannot start `{}`: {e}", exe.display())),
+        }
+    }
+}
+
+fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Result<i32, CliError> {
     let json = args.flag("json");
+    // Parsed before anything runs: a misspelled executor list is a usage error, not a
+    // run that quietly used the default.
+    let backend = TestBackend::parse(args.value("backend"))?;
     let a = load(args)?;
     if a.failed() {
         if json {
@@ -964,11 +1854,15 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
                 .collect();
             println!(
                 "{}",
-                test_suite_json(suite, 0, a.diagnostics.len(), failures).compact()
+                test_suite_json(suite, backend.label(), 0, a.diagnostics.len(), failures).compact()
             );
             return Ok(REJECTED);
         }
         return Ok(report(&a, false, args.flag("first")));
+    }
+    // §7.2: a bind block is only executable once its header was read (D-08).
+    if let Some(code) = refuse_unverified_ffi(&a, "test") {
+        return Ok(code);
     }
     let st = match settings_for(args) {
         Ok(st) => st,
@@ -976,7 +1870,14 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             if json {
                 println!(
                     "{}",
-                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, "", "")],).compact()
+                    test_suite_json(
+                        suite,
+                        backend.label(),
+                        0,
+                        1,
+                        vec![test_failure_json(&d, "", "")],
+                    )
+                    .compact()
                 );
                 return Ok(REJECTED);
             }
@@ -989,7 +1890,14 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             if json {
                 println!(
                     "{}",
-                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, "", "")],).compact()
+                    test_suite_json(
+                        suite,
+                        backend.label(),
+                        0,
+                        1,
+                        vec![test_failure_json(&d, "", "")],
+                    )
+                    .compact()
                 );
                 return Ok(REJECTED);
             }
@@ -998,12 +1906,34 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     };
     let cases = pipeline::test_cases(&a);
     if cases.is_empty() {
+        // A green test run that ran nothing is the worst kind of green: CI sees
+        // exit 0 and believes the suite passed. "There is nothing to run" is
+        // not "the program is correct", so this is exit 3 (§15.2: this build
+        // cannot answer the question that was asked) — DIRECTION §10.3, where
+        // `нет` must differ from `не знаю`.
+        let why = format!(
+            "no #[test] functions in {}: nothing ran, so nothing is verified",
+            a.path
+        );
         if json {
-            println!("{}", test_suite_json(suite, 0, 0, Vec::new()).compact());
-        } else {
-            println!("no #[test] functions in {}", a.path);
+            println!(
+                "{}",
+                test_suite_json(
+                    suite,
+                    backend.label(),
+                    0,
+                    0,
+                    vec![test_failure_json(
+                        &tool_diagnostic(ErrorCode::Contract, "NO_TESTS", why.clone()),
+                        "",
+                        ""
+                    )]
+                )
+                .compact()
+            );
         }
-        return Ok(OK);
+        eprintln!("lat test: {why}");
+        return Ok(UNAVAILABLE);
     }
     let selected: Vec<(usize, String)> = cases
         .iter()
@@ -1020,62 +1950,137 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             if json {
                 println!(
                     "{}",
-                    test_suite_json(suite, 0, 1, vec![test_failure_json(&d, &a.path, &a.src)],)
-                        .compact()
+                    test_suite_json(
+                        suite,
+                        backend.label(),
+                        0,
+                        1,
+                        vec![test_failure_json(&d, &a.path, &a.src)],
+                    )
+                    .compact()
                 );
                 return Ok(REJECTED);
             }
             return Ok(report_one(&a.path, &a.src, &d, false));
         }
     };
+    // Two executors by default (§3.1, D-70): the program is built once into an
+    // archive, and every selected test runs natively as well as in the VM.
+    let (native_side, native_note) = if backend.runs_native() {
+        NativeSide::prepare(&a, &lir, st.manifest.fp)
+    } else {
+        (None, None)
+    };
+    if let Some(note) = &native_note {
+        if !json {
+            println!("native: {note}");
+        }
+    }
+    // `--backend native` asked for the native executor specifically, so its absence
+    // cannot fall back to the VM: the request would be answered with something else.
+    if backend == TestBackend::Native && native_side.is_none() {
+        let reason = native_note.unwrap_or_else(|| "unknown reason".to_string());
+        let d = Diagnostic::new(
+            ErrorCode::Backend,
+            lattice_ast::Span::dummy(),
+            format!("native execution is not available: {reason}"),
+        )
+        .with_subcode("NATIVE");
+        if json {
+            println!(
+                "{}",
+                test_suite_json(
+                    suite,
+                    backend.label(),
+                    0,
+                    1,
+                    vec![test_failure_json(&d, &a.path, &a.src)]
+                )
+                .compact()
+            );
+        } else {
+            println!("FAILED  ({} {})", d.code.code(), d.message);
+        }
+        return Ok(REJECTED);
+    }
     let mut passed = 0usize;
     let mut failed = 0usize;
     let mut failures = Vec::new();
-    for (_, name) in &selected {
-        let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
-        match machine.run(name, Vec::new()) {
-            Ok(outcome) => {
-                let verdict = match outcome.rets.first() {
-                    None | Some(lattice_vm::value::Value::Unit) => true,
-                    Some(lattice_vm::value::Value::Bool(b)) => *b,
-                    Some(_) => false,
-                };
-                if verdict {
-                    passed += 1;
-                    if !json {
-                        println!("ok      {name}");
+    // The report says which executors *actually* produced verdicts, not which were
+    // asked for: `--backend both` on a host without a C compiler verified everything
+    // in the VM, and saying otherwise would be the same lie as a silent skip.
+    let mut native_observed = false;
+    for (index, name) in &selected {
+        let returns_bool = cases[*index].returns_bool;
+        let mut vm_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        let vm = if backend.runs_vm() {
+            let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
+            let answer = Some(match machine.run(name, Vec::new()) {
+                Ok(outcome) => match outcome.rets.first() {
+                    None | Some(lattice_vm::value::Value::Unit) => {
+                        VmAnswer::Pass("unit".to_string())
                     }
-                } else {
-                    failed += 1;
-                    let d = Diagnostic::new(
-                        ErrorCode::Type,
-                        lattice_ast::Span::dummy(),
-                        format!("test `{name}` returned a non-`true` value"),
-                    )
-                    .with_subcode("TEST_RESULT");
-                    failures.push(test_failure_json(&d, &a.path, &a.src));
-                    if !json {
-                        println!("FAILED  {name} (returned a non-`true` value)");
+                    Some(lattice_vm::value::Value::Bool(true)) => {
+                        VmAnswer::Pass("bool true".to_string())
                     }
+                    Some(lattice_vm::value::Value::Bool(false)) => {
+                        VmAnswer::Fail("bool false".to_string())
+                    }
+                    Some(other) => VmAnswer::Fail(format!("{other:?}")),
+                },
+                Err(d) => VmAnswer::Rejected(d),
+            });
+            vm_printed = (
+                machine.stdout_bytes().to_vec(),
+                machine.stderr_bytes().to_vec(),
+            );
+            answer
+        } else {
+            None
+        };
+        let native = if backend.runs_native() {
+            native_side
+                .as_ref()
+                .map(|side| side.run(name, returns_bool))
+        } else {
+            None
+        };
+        if matches!(native, Some(NativeRun::Observed { .. })) {
+            native_observed = true;
+        }
+        let verdict = match backend {
+            TestBackend::Vm => vm_verdict(name, &vm),
+            TestBackend::Native => native_verdict(name, &native),
+            TestBackend::Both => both_verdict(name, &vm, &native, &vm_printed),
+        };
+        match verdict {
+            Verdict::Pass { note } => {
+                passed += 1;
+                if !json {
+                    println!("ok      {name}{note}");
                 }
             }
-            Err(d) => {
+            Verdict::Fail { diagnostic, line } => {
                 failed += 1;
-                failures.push(test_failure_json(&d, &a.path, &a.src));
+                failures.push(test_failure_json(&diagnostic, &a.path, &a.src));
                 if !json {
-                    println!("FAILED  {name} ({} {})", d.code.code(), d.message);
+                    println!("{line}");
                 }
             }
         }
     }
+    let effective = match backend {
+        TestBackend::Both if !native_observed => "vm",
+        other => other.label(),
+    };
     if json {
         println!(
             "{}",
-            test_suite_json(suite, passed, failed, failures).compact()
+            test_suite_json(suite, effective, passed, failed, failures).compact()
         );
     } else {
         println!(
-            "\n{} passed, {} failed, {} not selected (suite {suite})",
+            "\n{} passed, {} failed, {} not selected (suite {suite}, backend {effective})",
             passed,
             failed,
             cases.len() - selected.len()
@@ -1088,7 +2093,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
 // Tooling (§13)
 // ---------------------------------------------------------------------------
 
-fn cmd_view(args: &Args) -> Result<i32, String> {
+fn cmd_view(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -1104,8 +2109,8 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
         // The middle layer, made observable: Core → LIR is where ghost erasure
         // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
-        // layer in between except `LAT_DUMP_ERASE` on stderr.
-        let (lir, _report) = match erase_checked(&a) {
+        // layer in between except `LAT_DUMP_ERASE` on stderr (`docs/DEBUGGING.md`).
+        let (lir, templates) = match erase_for_view(&a) {
             Ok(value) => value,
             Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
         };
@@ -1124,6 +2129,35 @@ fn cmd_view(args: &Args) -> Result<i32, String> {
                 if rs.is_empty() { "()".to_string() } else { rs },
                 f.regions.len()
             );
+            // The bodies, which is the half of this layer that the executor
+            // runs: a region's parameters, its instructions in order (each with
+            // the value it defines, when it defines one) and its terminator.
+            // Printing only the signatures made this switch a duplicate of the
+            // human view for everything the reader actually wants to see -
+            // which operand an instruction folds, and where a region hands its
+            // values on.
+            for region in &f.regions {
+                let rp = region
+                    .params
+                    .iter()
+                    .map(|(v, t)| format!("v{v}: {}", lir_text(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("  y{}({rp}):", region.id);
+                for (index, instr) in region.instrs.iter().enumerate() {
+                    match region.results.get(index).copied().flatten() {
+                        Some(dst) => println!("    v{dst} = {instr:?}"),
+                        None => println!("    {instr:?}"),
+                    }
+                }
+                println!("    -> {:?}", region.term);
+            }
+        }
+        // A template that nothing reached: there is no erased body to show, so
+        // its declared signature is the honest answer (D-81). A template *with*
+        // instances is already visible above, one line per instance.
+        for line in &templates {
+            println!("{line}");
         }
         return Ok(OK);
     }
@@ -1186,7 +2220,7 @@ fn kind_text(k: &lattice_ast::core::FnKind) -> &'static str {
     }
 }
 
-fn cmd_stats(args: &Args) -> Result<i32, String> {
+fn cmd_stats(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -1203,7 +2237,7 @@ fn cmd_stats(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
-fn cmd_mask(args: &Args) -> Result<i32, String> {
+fn cmd_mask(args: &Args) -> Result<i32, CliError> {
     let source = input(args)?;
     let (m, derived_impls) = if source == "surface" {
         // The whole vocabulary: every opcode family the surface can lower to.
@@ -1220,9 +2254,7 @@ fn cmd_mask(args: &Args) -> Result<i32, String> {
         let derived_impls = a
             .expansion
             .as_ref()
-            .map(|expansion| {
-                lattice_expand::derive::derived_impl_counts(&expansion.items)
-            })
+            .map(|expansion| lattice_expand::derive::derived_impl_counts(&expansion.items))
             .unwrap_or_default();
         (mask::opcode_mask(&a.core), derived_impls)
     };
@@ -1260,7 +2292,7 @@ fn cmd_mask(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
-fn cmd_doc(args: &Args) -> Result<i32, String> {
+fn cmd_doc(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -1287,7 +2319,7 @@ fn cmd_doc(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
-fn cmd_format(args: &Args) -> Result<i32, String> {
+fn cmd_format(args: &Args) -> Result<i32, CliError> {
     let path = input(args)?.to_string();
     if args.flag("ssmf") {
         // §15.2: `--ssmf` is a `format` flag; it prints the SSMF (Core) view.
@@ -1298,8 +2330,7 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
         print!("{}", ssmf_view(&a.core));
         return Ok(OK);
     }
-    let src =
-        std::fs::read_to_string(&path).map_err(|e| format!("lat: cannot read `{path}`: {e}"))?;
+    let src = std::fs::read_to_string(&path).map_err(|e| io_error(&path, "read", &e))?;
     let formatted = format::format_source(&src);
     if args.flag("check") {
         if formatted.text == src {
@@ -1314,8 +2345,7 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
     }
     if args.flag("write") {
         if formatted.text != src {
-            std::fs::write(&path, &formatted.text)
-                .map_err(|e| format!("lat: cannot write `{path}`: {e}"))?;
+            std::fs::write(&path, &formatted.text).map_err(|e| io_error(&path, "write", &e))?;
             println!("formatted {path}");
         }
         return Ok(OK);
@@ -1329,7 +2359,7 @@ fn cmd_format(args: &Args) -> Result<i32, String> {
 /// (§2.4, §15.2). Prints the canonical content address of every function, one
 /// `name #hex` per line, sorted by name. `--regression` compares against a
 /// previous output and exits 1 on any changed, added or removed item.
-fn cmd_hash(args: &Args) -> Result<i32, String> {
+fn cmd_hash(args: &Args) -> Result<i32, CliError> {
     if let Some(dom) = args.value("domain") {
         if dom != "constants" {
             return Err(usage_error(&format!(
@@ -1366,7 +2396,11 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
             (Some(name), Some(h)) => {
                 want.insert(name.to_string(), h.trim_start_matches('#').to_string());
             }
-            _ => return Err(format!("lat hash: malformed line in `{prev}`: `{line}`")),
+            _ => {
+                return Err(CliError::Usage(format!(
+                    "lat hash: malformed line in `{prev}`: `{line}`"
+                )))
+            }
         }
     }
     let mut changed = 0usize;
@@ -1416,7 +2450,7 @@ fn cmd_hash(args: &Args) -> Result<i32, String> {
 /// checked. Exit 1: VM/LLVM disagree or an available backend fails. Exit 3:
 /// nothing disagrees, but a required side (LLVM, or fast-mode γ sampling) was
 /// not checked, so the gate cannot be claimed green.
-fn cmd_conformance(args: &Args) -> Result<i32, String> {
+fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
     let matrix = args
         .value("op-matrix")
         .ok_or_else(|| usage_error("`conformance` needs --op-matrix all"))?;
@@ -1515,13 +2549,12 @@ fn cmd_conformance(args: &Args) -> Result<i32, String> {
     Ok(code)
 }
 
-fn cmd_replay(args: &Args) -> Result<i32, String> {
+fn cmd_replay(args: &Args) -> Result<i32, CliError> {
     let latr = args
         .positional
         .get(1)
         .ok_or_else(|| usage_error("`replay` needs a .lat file and a .latr trace"))?;
-    let bytes =
-        std::fs::read(latr).map_err(|e| format!("lat replay: cannot read `{latr}`: {e}"))?;
+    let bytes = std::fs::read(latr).map_err(|e| io_error(latr, "read", &e))?;
     let recorded = match Replay::read_v2(&bytes) {
         Ok(r) => r,
         Err(e) => return Ok(report_diagnostic(&e.diagnostic(), false)),
@@ -1587,7 +2620,7 @@ fn cmd_replay(args: &Args) -> Result<i32, String> {
     }
 }
 
-fn cmd_verify_bundle(args: &Args) -> Result<i32, String> {
+fn cmd_verify_bundle(args: &Args) -> Result<i32, CliError> {
     let path = args
         .positional
         .first()
@@ -1596,8 +2629,7 @@ fn cmd_verify_bundle(args: &Args) -> Result<i32, String> {
         Some(h) => Some(parse_pubkey_hex(h).map_err(|e| usage_error(&e))?),
         None => None,
     };
-    let bytes =
-        std::fs::read(path).map_err(|e| format!("lat verify-bundle: cannot read `{path}`: {e}"))?;
+    let bytes = std::fs::read(path).map_err(|e| io_error(path, "read", &e))?;
     let container = match lattice_vm::container::Container::parse(&bytes) {
         Ok(c) => c,
         Err(d) => return Ok(report_diagnostic(&d, false)),
@@ -1627,7 +2659,7 @@ fn parse_pubkey_hex(h: &str) -> Result<lattice_vm::ed25519::PublicKey, String> {
     Ok(lattice_vm::ed25519::PublicKey(out))
 }
 
-fn cmd_mcp(args: &Args) -> Result<i32, String> {
+fn cmd_mcp(args: &Args) -> Result<i32, CliError> {
     if args.flag("stats") {
         let path = args
             .positional
@@ -1646,14 +2678,14 @@ fn cmd_mcp(args: &Args) -> Result<i32, String> {
     Ok(OK)
 }
 
-fn cmd_lsp() -> Result<i32, String> {
+fn cmd_lsp() -> Result<i32, CliError> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     lsp::serve(stdin.lock(), stdout.lock()).map_err(|e| format!("lat lsp: {e}"))?;
     Ok(OK)
 }
 
-fn cmd_audit(args: &Args) -> Result<i32, String> {
+fn cmd_audit(args: &Args) -> Result<i32, CliError> {
     let root = match args.value("root") {
         Some(r) => std::path::PathBuf::from(r),
         None => std::env::current_dir().map_err(|e| format!("lat: no working directory: {e}"))?,
@@ -1720,6 +2752,83 @@ mod tests {
 
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(|x| x.to_string()).collect()
+    }
+
+    /// A disagreement between the executers is reported as a divergence, with both
+    /// answers named. No program in the suite is known to diverge any more — D-75's
+    /// `<<` and D-76's loop arithmetic were the last two — so the reporting is
+    /// pinned here, on the comparison itself, instead of on a fixture that would
+    /// have to be a bug to exist.
+    #[test]
+    fn a_disagreement_between_the_executors_is_a_divergence() {
+        let vm = Some(VmAnswer::Rejected(Diagnostic::new(
+            ErrorCode::Backend,
+            lattice_ast::Span::dummy(),
+            "`286` does not fit in u8 (checked arithmetic)",
+        )));
+        let native = Some(NativeRun::Observed {
+            passed: true,
+            detail: "exit 0".to_string(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        match both_verdict("wraps", &vm, &native, &(Vec::new(), Vec::new())) {
+            Verdict::Fail { diagnostic, line } => {
+                assert_eq!(diagnostic.subcode, Some("DIVERGENCE"));
+                assert_eq!(diagnostic.code, ErrorCode::Backend);
+                assert!(line.starts_with("DIVERGED wraps (VM saw trap"), "{line}");
+                assert!(line.contains("native saw exit 0"), "{line}");
+            }
+            Verdict::Pass { note } => panic!("a disagreement is not a pass: {note}"),
+        }
+        // The same two answers from opposite sides is the same verdict.
+        let vm = Some(VmAnswer::Pass("true".to_string()));
+        let native = Some(NativeRun::Observed {
+            passed: false,
+            detail: "exit 1".to_string(),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        });
+        match both_verdict("misses", &vm, &native, &(Vec::new(), Vec::new())) {
+            Verdict::Fail { line, .. } => {
+                assert!(line.starts_with("DIVERGED misses (VM saw true"), "{line}")
+            }
+            Verdict::Pass { note } => panic!("a disagreement is not a pass: {note}"),
+        }
+    }
+
+    /// Same verdict, different bytes: the `print!` family (§12.2) makes output a
+    /// first-class part of the answer, so two executors that both return `true`
+    /// while printing different text are a divergence, not a pass.
+    #[test]
+    fn a_difference_in_printed_bytes_is_a_divergence() {
+        let vm = Some(VmAnswer::Pass("bool true".to_string()));
+        let native = Some(NativeRun::Observed {
+            passed: true,
+            detail: "exit 0".to_string(),
+            stdout: b"-0\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        match both_verdict("prints", &vm, &native, &(b"0\n".to_vec(), Vec::new())) {
+            Verdict::Fail { diagnostic, line } => {
+                assert_eq!(diagnostic.subcode, Some("DIVERGENCE"));
+                assert!(line.starts_with("DIVERGED prints (VM printed"), "{line}");
+                assert!(line.contains("\"0\\n\""), "{line}");
+                assert!(line.contains("\"-0\\n\""), "{line}");
+            }
+            Verdict::Pass { note } => panic!("different output is not a pass: {note}"),
+        }
+        // Identical bytes on both sides leave the ordinary verdict alone.
+        let native = Some(NativeRun::Observed {
+            passed: true,
+            detail: "exit 0".to_string(),
+            stdout: b"0\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        match both_verdict("prints", &vm, &native, &(b"0\n".to_vec(), Vec::new())) {
+            Verdict::Pass { note } => assert!(note.contains("vm == native"), "{note}"),
+            Verdict::Fail { line, .. } => panic!("same bytes are not a divergence: {line}"),
+        }
     }
 
     #[test]

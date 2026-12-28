@@ -3,10 +3,10 @@
 The spec defines three layers with a strict dependency rule
 `core ← std ← stdx`.
 
-Current merged snapshot (2026-12-26, commit `ceba61a`, PR #29): all seven existing `.lat`
-files in `core/` and `std/` pass `lat check`; the `stdlib` integration tests and
-the full workspace run pass. The 20 `pow10` and 13 `factorial` valid table entries
-are runtime-checked. This is not a claim of complete §12.4/§16 conformance.
+Measured 2026-12-27 on `main` (`47bca2e`): every existing `.lat` file in `core/`
+and `std/` passes `lat check`; `cargo test -p lattice-cli --test stdlib` and the
+full workspace run pass. The 20 `pow10` and 13 `factorial` valid table entries are
+runtime-checked. This is not a claim of complete §12.4/§16 conformance.
 
 | Layer | Path | State in this repository |
 |---|---|---|
@@ -51,6 +51,20 @@ but avoids asking the linear verifier to prove exponential or nonlinear inductio
 Every valid table entry is checked by the compiler and covered by a runtime
 reference-value regression. The wildcard is outside the function precondition;
 it is not an assumption used to discharge an arithmetic obligation.
+
+## Formatting
+
+`core/fmt.lat` declares `Formatter` and the `Display`/`Debug` contracts of §12.1,
+and `std/fmt.lat` wraps the derived `Debug` traversal in
+`std::fmt::to_string`. Two limits are real and recorded in `DEVIATIONS.md` D-35:
+
+- the formatting *forms* (`format!`/`print!`/`println!`/`eprint!`/`eprintln!`) do
+  not call `fmt_display`/`fmt_debug`: the compiler renders each hole with the
+  runtime form of its static type (integers, `bool`, `char`, strings, and
+  `f32`/`f64` at §12.2's shortest round-trip) or with the derived `Debug`
+  traversal, and the two executors must produce the same bytes;
+- a user `impl Display` is therefore not honoured by `format!` (`E2001/FMT_DISPLAY`
+  at the hole), and `std::fmt::to_string` executes only in the VM (D-65).
 
 ## What is deliberately missing
 

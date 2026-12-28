@@ -1,0 +1,23 @@
+// Benchmark: `String::push_str` — one runtime call per iteration, each copying
+// its bytes and growing the payload block. Nothing but the induction variable
+// is arithmetic.
+//
+// 30 000 appends of 8 bytes is a round number well under the VM's ceiling, not a
+// comfortable size: the arena charges every growth (no block is ever reused,
+// `Arena::alloc`), so a payload's churn is about twice its live size. With the
+// 8 MiB budget (docs/BENCH.md §4) the ceiling is ~262 144 appends of 8 bytes —
+// 200 000 is accepted, 300 000 is refused with `E5005/VM: arena exhausted`. The
+// native side has no such limit, which is itself part of the answer.
+//
+//   scripts/bench/run.sh --only string
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    let mut s = String::new();
+    let mut i = 0u64;
+    while i < n {
+        s.push_str("abcdefgh");
+        i = i + 1u64;
+    }
+    let len = s.len();
+    s.free();
+    println!("{}", len);
+}

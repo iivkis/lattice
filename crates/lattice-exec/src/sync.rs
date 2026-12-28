@@ -93,9 +93,7 @@ impl<'a, T> RankedGuard<'a, T> {
     pub fn value(&self) -> &T {
         self.guard.as_ref().expect("live guard")
     }
-    pub fn value_mut(&mut self) -> &mut T {
-        self.guard.as_mut().expect("live guard")
-    }
+
     /// Release, clearing the rank entry.
     pub fn unlock(mut self, held: &mut HeldRanks) {
         self.guard = None;
@@ -157,17 +155,7 @@ impl<T> Sender<T> {
         state.queue.push_back(value);
         Ok(())
     }
-    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
-        let mut state = self.shared.lock().expect("channel lock");
-        if state.closed {
-            return Err(TrySendError::Closed(value));
-        }
-        if state.capacity > 0 && state.queue.len() >= state.capacity {
-            return Err(TrySendError::Full(value));
-        }
-        state.queue.push_back(value);
-        Ok(())
-    }
+
     pub fn close(&self) {
         let mut state = self.shared.lock().expect("channel lock");
         state.closed = true;

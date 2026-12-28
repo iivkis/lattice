@@ -4,7 +4,7 @@
 //! and the conformance matrix iterates exactly these bits, so a family that is not
 //! in the mask is not tested and cannot be claimed.
 
-use lattice_ast::core::{CoreFn, CoreProgram, Op};
+use lattice_ast::core::CoreProgram;
 
 /// The opcode families, in a fixed order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -118,7 +118,7 @@ impl OpcodeFamily {
             | "float" => OpcodeFamily::Float,
             "cast" => OpcodeFamily::Cast,
             "alloc" | "try_alloc" | "alloc_fill" | "free" => OpcodeFamily::Alloc,
-            "len" | "read" | "write" | "slice_view" | "copy_slice" | "arr_len_set"
+            "len" | "read" | "write" | "copy" | "slice_view" | "copy_slice" | "arr_len_set"
             | "crisp_arr" => OpcodeFamily::Mem,
             "matmul" | "reduce" | "scan" | "tensor_shape" | "reshape" | "slice_tensor"
             | "vec_splat" | "vec_load" | "vec_store" | "vec_extract" | "vec_insert"
@@ -130,8 +130,8 @@ impl OpcodeFamily {
             | "cell_try_acquire" | "cell_release" | "cell_into_inner" | "box_new"
             | "box_into_inner" | "chan_send" | "chan_recv" | "mutex_lock" | "mutex_unlock"
             | "concurrency" => OpcodeFamily::Concurrency,
-            "construct" | "field" | "project" | "inject" | "tuple" | "pack" | "unpack"
-            | "algebraic" => OpcodeFamily::Algebraic,
+            "construct" | "field" | "field_set" | "project" | "inject" | "tuple" | "pack"
+            | "unpack" | "algebraic" => OpcodeFamily::Algebraic,
             "call" | "if" | "match" | "loop" | "ret" | "unreachable" | "grad" => {
                 OpcodeFamily::Control
             }
@@ -193,19 +193,6 @@ pub fn opcode_mask(program: &CoreProgram) -> OpcodeMask {
     m
 }
 
-/// The mask of one function.
-pub fn function_mask(f: &CoreFn) -> OpcodeMask {
-    let mut m = OpcodeMask::default();
-    for r in &f.regions {
-        for ins in &r.instrs {
-            if let Some(fam) = OpcodeFamily::from_name(ins.op.family()) {
-                m.insert(fam);
-            }
-        }
-    }
-    m
-}
-
 /// The families with no opcode in the program.
 pub fn absent(mask: &OpcodeMask) -> Vec<&'static str> {
     OpcodeFamily::ALL
@@ -215,15 +202,12 @@ pub fn absent(mask: &OpcodeMask) -> Vec<&'static str> {
         .collect()
 }
 
-/// `Op`'s family string, re-exported for callers that want the raw name.
-pub fn op_family(op: &Op) -> &'static str {
-    op.family()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lattice_ast::core::{ArithKind, ArithMode, CoreInstr, CoreRegion, PrimTy, Terminator};
+    use lattice_ast::core::{
+        ArithKind, ArithMode, CoreFn, CoreInstr, CoreRegion, Op, PrimTy, Terminator,
+    };
 
     fn instr(op: Op) -> CoreInstr {
         CoreInstr {
@@ -255,7 +239,7 @@ mod tests {
             label: "entry".into(),
             params: Vec::new(),
             instrs: ops.into_iter().map(instr).collect(),
-            term: Terminator::Ret(Vec::new()),
+            term: Terminator::Ret(Vec::new(), Vec::new()),
         });
         CoreProgram { functions: vec![f] }
     }

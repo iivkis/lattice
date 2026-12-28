@@ -85,7 +85,7 @@ fn core_add42() -> CoreProgram {
                         vec![],
                     ),
                 ],
-                term: Terminator::Ret(vec![2]),
+                term: Terminator::Ret(vec![2], Vec::new()),
             }],
             kind: FnKind::Sync,
             eff: vec![],
@@ -190,7 +190,7 @@ fn the_vm_refuses_a_capability_call_it_was_not_granted() {
                 aggregate: false,
             }],
             results: vec![None],
-            term: LirTerm::Ret(vec![]),
+            term: LirTerm::Ret(vec![], Vec::new()),
         }],
         is_poll: false,
         state_slots: Vec::new(),
@@ -199,6 +199,8 @@ fn the_vm_refuses_a_capability_call_it_was_not_granted() {
     let program = LirProgram {
         functions: vec![f],
         exports: Default::default(),
+        layouts: Default::default(),
+        aggregates: Default::default(),
     };
     let mut machine = Machine::new(&program);
     let d = machine.run("query", vec![]).expect_err("denied");
@@ -235,7 +237,7 @@ fn primitives_go_through_the_runtime() {
                 args: Vec::new(),
             }],
             results: vec![Some(1)],
-            term: LirTerm::Ret(vec![1]),
+            term: LirTerm::Ret(vec![1], Vec::new()),
         }],
         is_poll: false,
         state_slots: Vec::new(),
@@ -244,6 +246,8 @@ fn primitives_go_through_the_runtime() {
     let program = LirProgram {
         functions: vec![f],
         exports: Default::default(),
+        layouts: Default::default(),
+        aggregates: Default::default(),
     };
     let mut machine = Machine::new(&program).with_runtime(Box::new(RecordingRuntime::default()));
     let out = machine.run("spawner", vec![]).expect("run");

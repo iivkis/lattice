@@ -4,6 +4,17 @@
 use lattice_llvm::toolchain::Toolchain;
 use std::process::Command;
 
+/// The size of the matrix, pinned.
+///
+/// Arithmetic over the boundary classes accounted for 13266 cells; D-71 added the
+/// comparison family (8/32/64-bit, signed and unsigned) and the shift family
+/// (`0`, `1`, `bits-1` amounts), which is 684 more, and the fast mode adds the
+/// reduction cells. The numbers are pinned because "the matrix is green" means
+/// nothing if the matrix shrank: a cell that quietly disappears is a check that
+/// stopped happening.
+const CELLS_STRICT: usize = 14161;
+const CELLS_FAST: usize = 14623;
+
 fn lat(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lat"))
         .args(args)
@@ -18,7 +29,10 @@ fn strict_matrix_is_green_only_when_llvm_is_available() {
     assert!(out.contains("0 failed"), "VM/LLVM mismatch: {out}");
     if Toolchain::detect().can_build_native() {
         assert_eq!(o.status.code(), Some(0), "{out}");
-        assert!(out.contains("LLVM: 13266 native cases compared"), "{out}");
+        assert!(
+            out.contains(&format!("LLVM: {CELLS_STRICT} native cases compared")),
+            "{out}"
+        );
         assert!(out.contains("status: green"), "{out}");
     } else {
         assert_eq!(o.status.code(), Some(3), "{out}");
@@ -41,7 +55,10 @@ fn json_has_the_contract_fields() {
     }
     if Toolchain::detect().can_build_native() {
         assert!(out.contains("\"status\":\"green\""), "{out}");
-        assert!(out.contains("\"native_checked\":13266"), "{out}");
+        assert!(
+            out.contains(&format!("\"native_checked\":{CELLS_STRICT}")),
+            "{out}"
+        );
         assert!(out.contains("\"unchecked\":[]"), "{out}");
     } else {
         assert!(out.contains("\"status\":\"unchecked\""), "{out}");
@@ -56,7 +73,10 @@ fn fast_mode_checks_reduction_gamma_and_llvm() {
     assert!(out.contains("0 failed"), "{out}");
     if Toolchain::detect().can_build_native() {
         assert_eq!(o.status.code(), Some(0), "{out}");
-        assert!(out.contains("LLVM: 13728 native cases compared"), "{out}");
+        assert!(
+            out.contains(&format!("LLVM: {CELLS_FAST} native cases compared")),
+            "{out}"
+        );
         assert!(out.contains("status: green"), "{out}");
     } else {
         assert_eq!(o.status.code(), Some(3), "{out}");
@@ -67,8 +87,8 @@ fn fast_mode_checks_reduction_gamma_and_llvm() {
 
 #[test]
 fn missing_clang_is_unchecked_not_a_failure() {
-    let empty =
-        std::env::temp_dir().join(format!("lat-conformance-empty-path-{}", std::process::id()));
+    let empty = lattice_tool::scratch::base()
+        .join(format!("lat-conformance-empty-path-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_lat"))
         .args(["conformance", "--op-matrix", "all", "--json"])
@@ -88,7 +108,7 @@ fn missing_clang_is_unchecked_not_a_failure() {
 #[test]
 fn a_present_but_broken_clang_is_a_backend_failure() {
     use std::os::unix::fs::PermissionsExt;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = lattice_tool::scratch::base().join(format!(
         "lat-conformance-broken-clang-{}",
         std::process::id()
     ));

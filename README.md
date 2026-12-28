@@ -2,9 +2,20 @@
 
 > **Статус.** Реализация частичная: CLI — 3 команды полностью, 13 частично,
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
-> реализованы частично; статический аудит видит 47 из 58 кодов (он не сканирует
-> `lattice-cli`). Актуальные проверки и ограничения — в [`STATUS.md`](STATUS.md)
-> и [`DEVIATIONS.md`](DEVIATIONS.md) (D-33 и далее).
+> реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
+> names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
+> 50 записей `DEVIATIONS.md` (10 «не сделано», 33 «частично», 7 «осознанно»)
+> при 52 закрытых. Классы тихих ошибок **executor'ов** закрыты:
+> дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
+> половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
+> не принимается молча: `unsafe`-форма, `unsafe fn` и региональные методы дают
+> `E5001/RAW_ESCAPE` (D-87 закрыт отказом, `docs/DIRECTION.md` §10.5), сама
+> реализация слоя — D-88. Известных расхождений
+> исполнителей в дереве нет, и это утверждение проверено, а не предположено:
+> `format!`/`print!` расширяются в `own String` и одну запись (D-35), а
+> печатные байты VM и native сравниваются и в `lat test --backend both`, и
+> отдельной фикстурой. Актуальные проверки и ограничения —
+> в [`STATUS.md`](STATUS.md).
 
 A Rust implementation of the LATTICE v3.0.6 specification: a statically checked
 systems language with linear ownership, information-flow labels, effect and
@@ -14,6 +25,32 @@ reverse-mode differentiation.
 The implementation is derived from the specification text, with the partial
 coverage and deviations recorded below — no external crates, no network access,
 no LLM in the loop at build time. The workspace builds offline.
+
+## Direction
+
+LATTICE is built for code that **an LLM writes and a human signs off on**, so the
+design goal is not "syntax a model finds easy" — models read Rust fine — but:
+
+> **Wrong code does not compile; right code checks locally.**
+
+"Locally" is about the reviewer: understanding a claim should need a function,
+its types and its declared contracts, not the repository. Three pillars make that
+true rather than aspirational, and all three are properties of the build now, not
+habits — they were deviations until they were closed:
+
+| Pillar | What it means now | Closed as |
+|---|---|---|
+| differential execution | two executors are an oracle, not a spare implementation: `lat test` runs every `#[test]` in both and a divergence is `E5005/DIVERGENCE`, not silence | D-70 |
+| translation validation of the backend | expansion is untrusted and re-checked (`gate_cert`); the LLVM backend is now validated cell by cell against the VM, because trusting it wholesale is how a signed/unsigned comparison went on to read past a `Vec` boundary | D-71 |
+| bounded, local obligations | a cheap-to-verify language: an obligation provable only from a long chain is a design defect, not a hard program — the solver's cost per obligation is constant (≈0.47 ms) | D-72 |
+
+The same document sets the surface rules (no gratuitous keyword collisions,
+symmetry between affordances, diagnostics that name the fix), treats module
+architecture as a checked property rather than a review habit, and describes one
+language for both ends: validated C-ABI binds at the bottom, and — instead of a
+new syntax for HTML/CSS — a typed UI library whose layout invariants are
+obligations, shipped to a browser as `.latb` with an IDL-checked host ABI.
+See [`docs/DIRECTION.md`](docs/DIRECTION.md) (Russian, like `STATUS.md`).
 
 ## Quick start
 
@@ -39,8 +76,15 @@ lat conformance --op-matrix all    # VM vs LLVM; clang required
 
 Exit codes: `0` clean, `1` the program was rejected (or a test failed), `2` the
 command line itself was wrong, `3` a command or required conformance side is
-unavailable. There are no relaxation flags: the profile is manifest-declared
-(§15.2), never a command-line mood.
+unavailable. The code follows the *kind* of failure, never the text of a
+message: `crates/lattice-cli/src/error.rs` carries it in the type, so a missing
+input file is `E1001/IO`, exit 1, in every command (D-85).
+
+There are no relaxation flags: the profile is manifest-declared (§15.2), never a
+command-line mood — and so is the floating-point contract, `[quality] fp =
+"strict" | "fast"` (§11.3, D-84). `lat build --fp-mode` is retired and answers
+`E1002/RETIRED_FLAG` naming that key; only `lat conformance` still takes
+`--fp-mode`, because its job is to run both modes and compare them.
 
 ## CI
 
@@ -49,6 +93,17 @@ GitHub's runner, `fmt --check` → `cargo clippy --workspace --all-targets` →
 `cargo test --workspace --all-targets` → `lat audit-repo` →
 `scripts/native-check.sh`. The workflow enforces `RUSTFLAGS=-D warnings`; the
 native script checks what the host toolchain can actually do.
+
+`fmt --check` and `clippy` also run in the development container, which has a
+`rustc`/`cargo` wheel and no rustup:
+[`scripts/rust-toolchain.sh`](scripts/rust-toolchain.sh) assembles the same
+components from their npm distribution archives (`rustc`, `rust-std`, `clippy`,
+`rustfmt`, pinned to one release — `clippy-driver` and `rustfmt` load
+`librustc_driver-<hash>.so` from the toolchain, so versions cannot be mixed), and
+`scripts/fmt-check.sh` / `scripts/clippy-check.sh` run them exactly as Cargo
+would. When CI does report a formatting failure, the step lists each hunk as an
+annotation and puts the whole diff in the step summary, so the expected text is
+readable without downloading the log.
 
 What made it fast, measured rather than assumed:
 
@@ -93,16 +148,23 @@ scripts/native-check.sh
 # native exe (clang)           ok — add(3, 4) => 7
 # native entry ABI             ok — 20 + 22 => 42; missing argument => 2
 # vm == llvm (clang)           ok (7; archive verified)
+# vm == llvm (derive)          ok (15)
+# vm == llvm (loop state)      ok (16 from both)
+# vm == llvm (derived body)    ok (48 from both)
+# vm == llvm (string)          ok (22 from both)
+# vm == llvm (string buffer)   ok (47 from both)
+# vm == llvm (vector)          ok (26 from both)
 # vm run pow10(3)              ok (1000)
 ```
 
 Without a container runtime or a package manager there is still a way to get a
 C/LLVM compiler: `pip install --user ziglang` ships `zig`, whose `zig cc` is a
 clang driver. The local check in `STATUS.md` used the installed clang-compatible
-driver (in this snapshot `clang 18.1.6`, Zig bootstrap); `llvm-as` was absent and
-is optional. On the current host, `lat conformance --op-matrix all` compares
-**13266** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
-compares **13728** cases, including 36 ordered scalar reduction γ-samples.
+driver (in this snapshot `clang 22.1.8`, the `ziglang` bootstrap); `llvm-as` was
+absent and is optional. An older snapshot used `clang 18.1.6`, which is history,
+not a claim about the current host. On the current host, `lat conformance --op-matrix all` compares
+**14161** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
+compares **14623** cases, including 36 ordered scalar reduction γ-samples.
 Without clang the required native side is reported as `unchecked` (exit 3).
 These are host measurements, not a claim of complete §11.4/§16 conformance.
 
@@ -119,15 +181,60 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 
 ## Documentation
 
+- [`docs/DIRECTION.md`](docs/DIRECTION.md) — why the language is shaped this way,
+  the rules that follow from it, and the order of work (D-70/D-71/D-72 first).
 - [`STATUS.md`](STATUS.md) — what works and on what evidence, claim by claim.
-- [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated.
+- [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated;
+  the index at the top is checked against the entries by `tests/deviations.rs`.
+- [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.
 - [`docs/cli-inventory.md`](docs/cli-inventory.md) — the §15.2 contract row by
   row: every command and flag, marked present / partial / stub / absent, with
   the command that shows it (pinned by `tests/cli_inventory.rs`).
-- [`REVIEW.md`](REVIEW.md) — the historical stage-by-stage review log, including
-  defects found and fixed by review.
-- [`REVIEW-FINDINGS.md`](REVIEW-FINDINGS.md) — retained pre-fix review evidence;
-  use [`STATUS.md`](STATUS.md) for the current state.
+- [`docs/DERIVED.md`](docs/DERIVED.md) — how much of a body a contract can
+  actually supply (`derived;`), measured, and why a constraining contract is not
+  derived (D-73).
+- [`docs/constants.md`](docs/constants.md) — the §2.4 domain constants; the
+  binary values are cross-checked by `lat audit-repo`.
+- [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
+  enforces and the move that satisfies it (generated from
+  `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
+- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the nine `LAT_DUMP_*`/
+  `LAT_TRACE_VM`/`LAT_STATS` switches and exactly what each prints.
+- [`docs/BENCH.md`](docs/BENCH.md) — VM against native and against a JavaScript
+  engine, measured: the six programs in `scripts/bench/`, the harnesses
+  (`scripts/bench/run.sh`, `scripts/bench/js.sh`), the numbers, and the three
+  ceilings that set their sizes (step budget, arena, the native stack at `-O0`).
+- [`docs/SPECIALISATION.md`](docs/SPECIALISATION.md) — what the interpreter
+  literature says about the order of magnitude this VM is missing (Ertl & Gregg,
+  Casey et al., Piumarta & Riccardi, and a 2026 static-types/bytecode paper with
+  its cost model), measured against our own counters: a fifth to two fifths of
+  every instruction the VM executes is a literal load, so the next lever is the
+  instruction count at erasure (S1) rather than another nanosecond inside the
+  dispatch loop.
+- [`docs/PIPELINE.md`](docs/PIPELINE.md) — the layers one program passes through
+  (surface → Core SSMF → LIR → LLVM IR), what each one holds and drops, and the
+  `.latb` envelope byte for byte: which hash promises what, and why the payload
+  is the verified source rather than a bytecode.
+- [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
+  answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
+  interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per
+  instruction), and the order of work that would close one order of magnitude:
+  the flat frame, borrowed operands, an aggregate moved across a region edge
+  rather than copied, `.latb` as an artifact, certificates — and a closed JIT
+  last, only when the profile blames dispatch rather than memory.
+- [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
+  which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
-  other regression suites; normative §14 programs remain in the specification.
-- [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.
+  other regression suites ([`suite1_4`](corpus/suite1_4/README.md),
+  [`suite31`](corpus/suite31/README.md)); normative §14 programs remain in the
+  specification.
+- [`AGENTS.md`](AGENTS.md) — how to build and test in a fresh sandbox, and the
+  rules a change is reviewed against.
+- [`docs/JIT.md`](docs/JIT.md) — which kind of JIT this architecture can
+  actually use (regional template JIT with registers, not copy-and-patch), what
+  the literature says in numbers, and the staged plan with kill criteria.
+
+The historical stage-by-stage review log lived in `REVIEW.md`, and the pre-fix
+review evidence in `REVIEW-FINDINGS.md`; both were removed once every defect in
+them had become a closed `D-xx` record with its date and evidence. History is
+`git log`; the current state is `STATUS.md`.

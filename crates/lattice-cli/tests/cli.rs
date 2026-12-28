@@ -12,7 +12,7 @@ static SCRATCH_ID: AtomicU64 = AtomicU64::new(0);
 
 const OK: &str = "\
 pub fn add(a: u64, b: u64) -> u64
-  requires a + b <= 18446744073709551615
+  requires a + b <= u64::MAX
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   a + b
@@ -31,7 +31,8 @@ fn scratch(name: &str, src: &str) -> PathBuf {
     // Tests run in parallel; each invocation needs an independent source and
     // output path rather than sharing one file through truncation and rewrite.
     let id = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("lat-cli-{}-{name}-{id}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-cli-{}-{name}-{id}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).expect("write source");
@@ -215,7 +216,7 @@ fn test_json_emits_one_suite_result_on_success() {
             .iter()
             .map(|(key, _)| key.as_str())
             .collect::<Vec<_>>(),
-        ["suite", "passed", "failed", "failures"]
+        ["suite", "backend", "passed", "failed", "failures"]
     );
     assert_eq!(object_field(&result, "suite"), &Json::Str("all".into()));
     assert_eq!(object_field(&result, "passed"), &Json::Int(1));
@@ -347,7 +348,7 @@ fn format_is_idempotent_and_checkable() {
 
 #[test]
 fn doc_writes_markdown_for_the_module() {
-    let src = "/// Adds two numbers.\npub fn add(a: u64, b: u64) -> u64\n  requires a + b <= 18446744073709551615\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let src = "/// Adds two numbers.\npub fn add(a: u64, b: u64) -> u64\n  requires a + b <= u64::MAX\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
     let p = scratch("doc", src);
     let dir = p.parent().unwrap().join("docs");
     let o = lat(&["doc", p.to_str().unwrap(), "-o", dir.to_str().unwrap()]);
@@ -393,7 +394,8 @@ fn audit_repo_passes_on_this_workspace() {
 
 #[test]
 fn audit_repo_needs_a_workspace_root() {
-    let empty = std::env::temp_dir().join(format!("lat-audit-empty-{}", std::process::id()));
+    let empty =
+        lattice_tool::scratch::base().join(format!("lat-audit-empty-{}", std::process::id()));
     std::fs::create_dir_all(&empty).unwrap();
     let o = lat(&["audit-repo", "--root", empty.to_str().unwrap()]);
     assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
@@ -481,7 +483,7 @@ fn source_exports_reach_the_llvm_symbol_and_c_header() {
         r#"
 #[export("answer")]
 pub fn answer(x: u64) -> u64
-  requires x < 18446744073709551615
+  requires x < u64::MAX
   eff() cost(time <= 4, work <= 4, mem = 0)
 { x + 1 }
 "#,
@@ -527,4 +529,139 @@ pub fn t_fail() -> bool
         assert!(!stdout(&o).contains("t_pass"), "suite {suite} ran tests");
         assert!(String::from_utf8_lossy(&o.stderr).contains("1 to 33"));
     }
+}
+
+/// D-85: an input file that does not exist is one failure with one answer.
+///
+/// `check`, `run`, `test`, `view`, `doc`, `hash` and `stats` always reported it
+/// as `E1001/IO` with exit 1; `format`, `verify-bundle` and `replay` reported a
+/// bare string, which the dispatcher read as a usage error (exit 2). The exit
+/// code was decided by `msg.contains("not implemented in this build")` and by
+/// "every other `Err` is usage", so a typo in a path was indistinguishable from
+/// a mistyped flag. §13 makes exit 2 "the command line itself was wrong": a
+/// missing file is not that.
+#[test]
+fn a_missing_input_file_is_one_rejection_in_every_command() {
+    let dir = lattice_tool::scratch::base().join(format!("lat-cli-missing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let missing = dir.join("nope.lat");
+    let missing_bundle = dir.join("nope.latb");
+    let missing_trace = dir.join("nope.latr");
+    let m = missing.to_str().unwrap();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["check", m],
+        vec!["format", m],
+        vec!["doc", m],
+        vec!["stats", m],
+        vec!["hash", m],
+        vec!["verify-bundle", missing_bundle.to_str().unwrap()],
+        vec!["replay", m, missing_trace.to_str().unwrap()],
+    ];
+    for args in cases {
+        let o = lat(&args);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {}", stdout(&o));
+        let text = stdout(&o);
+        assert!(
+            text.contains("E1001/IO"),
+            "{args:?} must name the §15 code: {text}"
+        );
+        assert!(
+            text.contains("cannot read"),
+            "{args:?} must say what failed: {text}"
+        );
+    }
+}
+
+/// The `--json` form of the same rejection is the §13 array, not a plain line:
+/// a rejection rendered without its code would make tools parse prose.
+#[test]
+fn an_unreadable_file_keeps_its_json_shape() {
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-cli-missing-json-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let missing = dir.join("nope.lat");
+    let o = lat(&["format", missing.to_str().unwrap(), "--json"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let parsed = Json::parse(stdout(&o).trim()).expect("json input");
+    let Json::Arr(entries) = parsed else {
+        panic!("--json must print an array: {}", stdout(&o));
+    };
+    let Json::Obj(fields) = &entries[0] else {
+        panic!("entry must be an object");
+    };
+    let code = fields
+        .iter()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.clone())
+        .expect("code field");
+    assert_eq!(code, Json::Str("E1001".into()));
+}
+
+/// A test run that ran nothing must not look like a pass (F4).
+///
+/// `lat test` on a file with no `#[test]` used to exit 0 with a note. CI reads
+/// exit 0 as "the suite passed", so a file whose tests were all deleted was
+/// green forever. "Nothing to run" is not "the program is correct": it is the
+/// question this build cannot answer, which is exit 3 (§15.2, DIRECTION §10.3).
+#[test]
+fn a_test_run_with_no_tests_is_unchecked_not_green() {
+    let src = "\npub fn add(a: u64, b: u64) -> u64\n  requires a + b <= u64::MAX\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  a + b\n}\n";
+    let p = scratch("no-tests", src);
+    let out = lat(&["test", p.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(3), "{}", stdout(&out));
+    let text = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(text.contains("no #[test] functions"), "{text}");
+    assert!(text.contains("nothing is verified"), "{text}");
+    // `--json` must not report a clean empty suite either.
+    let json = lat(&["test", p.to_str().unwrap(), "--json"]);
+    assert_eq!(json.status.code(), Some(3), "{}", stdout(&json));
+    assert!(
+        stdout(&json).contains("nothing is verified"),
+        "{}",
+        stdout(&json)
+    );
+}
+
+/// §7.1 surface is refused, not silently lowered (D-87, DIRECTION §10.5).
+///
+/// The three forms the checker used to accept and then ignore: `unsafe { }`
+/// (lowered as a plain block), `unsafe fn` (checked as safe) and the region
+/// methods (lowered to a `ghost` no-op). Each must name the reason and exit 1.
+#[test]
+fn raw_surface_is_refused_instead_of_ignored() {
+    let block = "\npub fn f(xs: own Arr[u64, 4]) -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  let st = unsafe { 1 };\n  st\n}\n";
+    let p = scratch("raw-unsafe-block", block);
+    let out = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("E5001/RAW_ESCAPE"),
+        "{}",
+        stdout(&out)
+    );
+
+    let func = "\npub unsafe fn f(x: u64) -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  x\n}\n";
+    let p = scratch("raw-unsafe-fn", func);
+    let out = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("E5001/RAW_ESCAPE"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out).contains("on a function is §7.1 surface"),
+        "{}",
+        stdout(&out)
+    );
+
+    let region = "\npub fn f(xs: own Arr[u64, 4]) -> u64\n  eff() cost(time <= 8, work <= 8, mem = 0)\n{\n  let r = xs.expose_raw();\n  0\n}\n";
+    let p = scratch("raw-expose", region);
+    let out = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("E5001/RAW_ESCAPE"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(stdout(&out).contains("expose_raw"), "{}", stdout(&out));
 }

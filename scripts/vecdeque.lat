@@ -1,0 +1,88 @@
+// `VecDeque[T]` of §12.2 (DEVIATIONS D-01.3): the vector object with the front
+// operations. This fixture pushes at both ends, reads the front, pops at both
+// ends across the first block reallocation, refills after `clear`, and repeats
+// the whole thing with owning `String` elements — the drain goes through the
+// program's `Free` impl there, not through the runtime's element kind. Every
+// observable is asserted against its expected value and the answer is a
+// constant, because the exit status is the one-byte channel
+// `scripts/native-check.sh` compares between the two executors.
+fn word(text: &str) -> own String {
+    let mut out = String::new();
+    out.push_str(text);
+    out
+}
+
+pub fn main() -> i64 {
+    let mut q: own VecDeque[u64] = VecDeque::new();
+    q.push_front(1u64);
+    q.push_front(0u64);
+    q.push_back(2u64);
+
+    let filled = q.len() as i64;
+    let front = match q.get(0) {
+        Some(x) => x,
+        None => 9u64,
+    };
+
+    // Front pushes past the first block: the order survives the reallocation,
+    // which is the point of moving the tail instead of the head.
+    let mut i = 0u64;
+    while i < 10u64 {
+        q.push_front(i);
+        i = i + 1u64;
+    }
+    let grown = q.len() as i64;
+    let top = match q.pop_front() {
+        Some(x) => x,
+        None => 9u64,
+    };
+    let back = match q.pop_back() {
+        Some(x) => x,
+        None => 9u64,
+    };
+
+    q.clear();
+    let emptied = q.len() as i64;
+    q.push_front(5u64);
+    let refilled = q.len() as i64;
+    let only = match q.pop_front() {
+        Some(x) => x,
+        None => 9u64,
+    };
+    let nothing = match q.pop_front() {
+        Some(x) => x,
+        None => 7u64,
+    };
+    q.free();
+
+    // The same sequence with elements that own a resource: the runtime drains
+    // them through the injected `__lat_drop_deque`, and `pop_front` moves one
+    // out by hand.
+    let mut d: own VecDeque[own String] = VecDeque::new();
+    d.push_front(word("ab"));
+    d.push_front(word("cdef"));
+    let owned = d.len() as i64;
+    let taken = match d.pop_front() {
+        Some(s) => s,
+        None => String::new(),
+    };
+    let taken_len = taken.len() as i64;
+    taken.free();
+    d.clear();
+    let drained = d.len() as i64;
+    d.free();
+
+    let ok = filled == 3
+        && front == 0
+        && grown == 13
+        && top == 9
+        && back == 2
+        && emptied == 0
+        && refilled == 1
+        && only == 5
+        && nothing == 7
+        && owned == 2
+        && taken_len == 4
+        && drained == 0;
+    if ok { 87 } else { 13 }
+}

@@ -34,8 +34,6 @@ pub struct Toolchain {
     pub clang: Option<PathBuf>,
     pub opt: Option<PathBuf>,
     pub llc: Option<PathBuf>,
-    /// The triple clang reports, when it is there.
-    pub triple: Option<String>,
 }
 
 fn which(name: &str) -> Option<PathBuf> {
@@ -52,25 +50,28 @@ fn which(name: &str) -> Option<PathBuf> {
 impl Toolchain {
     /// Probe the PATH.
     pub fn detect() -> Toolchain {
-        let clang = which("clang");
-        let triple = clang.as_ref().and_then(|c| {
-            let out = Command::new(c).arg("-dumpmachine").output().ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            let s = String::from_utf8(out.stdout).ok()?.trim().to_string();
-            if s.is_empty() {
-                None
-            } else {
-                Some(s)
-            }
-        });
         Toolchain {
-            clang,
+            clang: which("clang"),
             opt: which("opt"),
             llc: which("llc"),
-            triple,
         }
+    }
+
+    /// The triple the C compiler reports, for the one caller that needs it (the
+    /// cross-check, which emits a static archive with the host triple baked in).
+    ///
+    /// It used to be probed in [`Toolchain::detect`], i.e. on **every** `lat
+    /// build`, by spawning `clang -dumpmachine` — and with a driver like `zig cc`
+    /// that is ~33 ms of process start-up for an answer most builds never read.
+    /// Seeking it is now the caller's decision.
+    pub fn host_triple(&self) -> Option<String> {
+        let clang = self.clang.as_ref()?;
+        let out = Command::new(clang).arg("-dumpmachine").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let triple = String::from_utf8(out.stdout).ok()?.trim().to_string();
+        (!triple.is_empty()).then_some(triple)
     }
 
     pub fn has(&self, kind: ToolKind) -> bool {
@@ -128,7 +129,6 @@ mod tests {
             clang: None,
             opt: None,
             llc: None,
-            triple: None,
         };
         let d = t.require(ToolKind::Clang).expect_err("missing clang");
         assert_eq!(d.code, ErrorCode::Backend);

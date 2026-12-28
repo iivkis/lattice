@@ -9,7 +9,7 @@
 use crate::counterexample::Reject;
 use crate::interval::{prove_bit, BitObligation};
 use crate::omega::prove_bounded;
-use crate::simplex::{Budget, BudgetExceeded};
+use crate::simplex::Budget;
 use lattice_core::{Goal, ProofCert};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,12 +53,6 @@ pub fn unroll(
             }
         }
     }
-}
-
-/// Budget helper so callers can surface `E4002/SOLVER_BUDGET` uniformly.
-pub fn budget_exceeded(goal: &Goal, e: BudgetExceeded, used: u64) -> Reject {
-    let _ = e;
-    Reject::budget(goal, used)
 }
 
 #[cfg(test)]

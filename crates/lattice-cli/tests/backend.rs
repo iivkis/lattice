@@ -1,0 +1,268 @@
+//! `lat test --backend vm|native|both` (D-70).
+//!
+//! Two executors are the default, and the two single-executor modes are an explicit
+//! request rather than a silent degradation. What these tests pin down is that each
+//! mode really uses the executor it names — the discriminating program is a genuine
+//! VM/native divergence (D-67), so "vm" and "native" cannot both be the same code
+//! path — plus the cases where a comparison could not happen: that must be reported,
+//! never turned into a silent pass.
+
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_lat");
+
+fn lat(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run lat")
+}
+
+fn lat_with_path(args: &[&str], path: &str) -> Output {
+    Command::new(BIN)
+        .args(args)
+        .env("PATH", path)
+        .output()
+        .expect("run lat")
+}
+
+fn file(name: &str, src: &str) -> PathBuf {
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-backend-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join(name);
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
+fn stdout(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+const AGREEING: &str = "#[test]\npub fn adds() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  1u64 + 1u64 == 2u64\n}\n\n#[test]\npub fn units() -> bool\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  true\n}\n";
+
+/// `u64::MAX << 1` used to be the repository's one honest divergence: a trap in the
+/// VM and a wrapped `shl` natively. D-75 settled it the way §3.3 states the
+/// obligation — a shift owes its *amount*, not its value — so both executors now
+/// discard the bit that leaves the width and agree on `18446744073709551614`.
+const WRAPPING_SHIFT: &str = "#[test]\npub fn overflowing_shift() -> bool\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  (u64::MAX << 1u64) == 18446744073709551614u64\n}\n";
+
+/// The permanent asymmetry between the executors: the §12.2 derived-`Debug`
+/// traversal is a VM-side reflective walker with no native runtime (D-65). One
+/// executor runs this program; the other refuses it with its own diagnostic.
+const VM_ONLY: &str = "use std::fmt;\n\n#[derive(Debug)]\npub struct Outer { a: i64 }\n\n#[test]\npub fn formats_a_derived_debug() -> bool\n  eff() cost(time <= 8, work <= 8, mem <= 64)\n{\n  let text = try fmt::to_string(&Outer { a: 1 }) else |e| { return false; };\n  let ok = text.as_str() == \"Outer { a: 1 }\";\n  text.free();\n  ok\n}\n";
+
+/// A loop that builds an aggregate per iteration used to emit its `alloca`
+/// inside the loop body, so a `-O0` build — exactly what `lat build` produces —
+/// grew the stack by the slot size per iteration and died by SIGSEGV at about
+/// 131 000 iterations, where the VM kept counting (DEVIATIONS D-91). The slots
+/// now live at the top of the entry block, once per function.
+#[test]
+fn a_long_loop_with_an_aggregate_keeps_its_stack() {
+    const SRC: &str = "pub fn main(n: u64) -> i64 {\n  let mut i = 0u64;\n  let mut acc = 0u64;\n  while i < n {\n    let o = Some(i);\n    let x = match o { Some(y) => y, None => 0u64 };\n    acc = acc + 1u64;\n    let _ = x;\n    i = i + 1u64;\n  }\n  acc as i64\n}\n";
+    let p = file("long-loop.lat", SRC);
+    let exe = p.with_extension("native");
+    let out = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    if out.status.code() != Some(0) {
+        let text = stdout(&out);
+        assert!(
+            text.contains("no C compiler"),
+            "build failed for a reason other than a missing toolchain: {text}"
+        );
+        eprintln!("native: skipped: no C compiler on PATH");
+        return;
+    }
+    // 300 000 iterations is past the size that used to crash; the answer comes
+    // back as the exit status's low byte, 300 000 % 256 = 224.
+    let run = Command::new(&exe)
+        .arg("300000")
+        .status()
+        .expect("run the native program");
+    assert_eq!(run.code(), Some(224), "native exit status");
+    let vm = lat(&["run", p.to_str().unwrap(), "--arg", "300000"]);
+    assert_eq!(vm.status.code(), Some(0), "{}", stdout(&vm));
+    assert_eq!(
+        String::from_utf8_lossy(&vm.stdout).trim(),
+        "300000",
+        "the VM counts the same iterations"
+    );
+}
+
+#[test]
+fn both_executors_run_by_default() {
+    let p = file("default.lat", AGREEING);
+    let out = lat(&["test", p.to_str().unwrap()]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("ok      adds (vm == native)"),
+        "the default is both executors: {text}"
+    );
+    assert!(text.contains("backend both"), "{text}");
+}
+
+#[test]
+fn backend_vm_runs_the_vm_only() {
+    let p = file("vm-only.lat", AGREEING);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "vm"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("ok      adds (vm)"), "{text}");
+    assert!(
+        !text.contains("native"),
+        "no native work was asked for: {text}"
+    );
+}
+
+#[test]
+fn backend_native_runs_the_native_side_only() {
+    let p = file("native-only.lat", AGREEING);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "native"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("ok      adds (native, exit 0)"), "{text}");
+    assert!(
+        !text.contains("(vm)"),
+        "the VM was not asked to run: {text}"
+    );
+}
+
+/// `u64::MAX << 1` wraps in both executors (D-75), so the modes now agree on the
+/// program that used to pin the divergence.
+#[test]
+fn a_shift_that_used_to_diverge_now_agrees() {
+    let p = file("wrapping.lat", WRAPPING_SHIFT);
+    let path = p.to_str().unwrap();
+
+    let vm = lat(&["test", path, "--backend", "vm"]);
+    let text = stdout(&vm);
+    assert_eq!(vm.status.code(), Some(0), "{text}");
+    assert!(text.contains("ok      overflowing_shift (vm)"), "{text}");
+
+    let both = lat(&["test", path]);
+    let text = stdout(&both);
+    assert_eq!(both.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("ok      overflowing_shift (vm == native)"),
+        "both executors must agree on a wrapping `<<`: {text}"
+    );
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// The three modes are three different answers about the same program, and each one
+/// is the answer its own executor produced: the derived-`Debug` traversal runs in the
+/// VM and cannot be built for a native target (D-65).
+#[test]
+fn each_backend_is_really_used() {
+    let p = file("vm-only-runtime.lat", VM_ONLY);
+    let path = p.to_str().unwrap();
+
+    // The VM has the reflective walker, so the test runs there — and only there.
+    let vm = lat(&["test", path, "--backend", "vm"]);
+    let text = stdout(&vm);
+    assert_eq!(vm.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("ok      formats_a_derived_debug (vm)"),
+        "{text}"
+    );
+    assert!(!text.contains("native"), "{text}");
+
+    // Native asked for exactly what does not exist, and names the traversal.
+    let native = lat(&["test", path, "--backend", "native"]);
+    let text = stdout(&native);
+    assert_ne!(native.status.code(), Some(0), "{text}");
+    assert!(text.contains("FAILED"), "{text}");
+    assert!(text.contains("E5005"), "{text}");
+    assert!(text.contains("no runtime for this target"), "{text}");
+    assert!(text.contains("__lat_derive_debug"), "{text}");
+
+    // Both: the VM verdict stands and the comparison that did not happen is named
+    // rather than turned into a silent pass.
+    let both = lat(&["test", path]);
+    let text = stdout(&both);
+    assert!(text.contains("native: skipped: E5005"), "{text}");
+    assert!(text.contains("no runtime for this target"), "{text}");
+    assert!(
+        text.contains("ok      formats_a_derived_debug (vm)"),
+        "{text}"
+    );
+}
+
+/// A test that answers `false` in both executors is an ordinary failure, not a
+/// divergence — otherwise every red test would also look like a broken executor.
+#[test]
+fn a_failing_test_is_not_a_divergence() {
+    let p = file(
+        "fails.lat",
+        "#[test]\npub fn wrong() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  1u64 + 1u64 == 3u64\n}\n",
+    );
+    let out = lat(&["test", p.to_str().unwrap()]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("FAILED  wrong"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+#[test]
+fn an_unknown_backend_is_a_usage_error() {
+    let p = file("bad-backend.lat", AGREEING);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "wasm"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(
+        text.contains("`--backend wasm`: expected `vm`, `native` or `both`"),
+        "{text}"
+    );
+}
+
+#[test]
+fn backend_outside_a_test_source_is_a_usage_error() {
+    let out = lat(&["test", "--suite", "all", "--backend", "vm"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(2), "{text}");
+    assert!(text.contains("`--backend` needs a source file"), "{text}");
+}
+
+/// No C compiler means no second executor. The VM verdict still stands, and the
+/// missing comparison is reported — claiming verification would be a lie.
+#[test]
+fn no_c_compiler_is_not_a_failure() {
+    let p = file("no-clang.lat", AGREEING);
+    let dir = lattice_tool::scratch::base()
+        .join(format!("lat-backend-empty-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = lat_with_path(&["test", p.to_str().unwrap()], dir.to_str().unwrap());
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("native: skipped: no C compiler on PATH"),
+        "{text}"
+    );
+    assert!(text.contains("ok      adds"), "{text}");
+}
+
+/// … but `--backend native` asked for precisely what is missing, so that is a
+/// rejection: answering with the VM would be answering a different question.
+#[test]
+fn native_without_a_compiler_is_a_rejection() {
+    let p = file("no-clang-native.lat", AGREEING);
+    let dir = lattice_tool::scratch::base()
+        .join(format!("lat-backend-empty-path2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = lat_with_path(
+        &["test", p.to_str().unwrap(), "--backend", "native"],
+        dir.to_str().unwrap(),
+    );
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("native execution is not available"), "{text}");
+}

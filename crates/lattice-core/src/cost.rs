@@ -238,10 +238,7 @@ impl Cost {
             mem: self.mem.clone().add(&other.mem),
         }
     }
-    pub fn branch_max(&self, other: &Cost) -> Cost {
-        // `max` is not a polynomial; a sound upper bound is the sum.
-        self.seq(other)
-    }
+
     pub fn scale(&self, k: i128) -> Cost {
         Cost {
             time: self.time.clone().scale(k),
@@ -249,13 +246,7 @@ impl Cost {
             mem: self.mem.clone().scale(k),
         }
     }
-    pub fn map_vars(&self, f: &dyn Fn(&Poly) -> Poly) -> Cost {
-        Cost {
-            time: f(&self.time),
-            work: f(&self.work),
-            mem: f(&self.mem),
-        }
-    }
+
     pub fn describe(&self) -> String {
         format!(
             "time <= {}, work <= {}, mem <= {}",
