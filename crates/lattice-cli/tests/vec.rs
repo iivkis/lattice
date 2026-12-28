@@ -814,3 +814,55 @@ pub fn main() -> i64 {
     // `a_compiled_build_loop_pushes_what_the_interpreter_pushes`, which take
     // their size from `--arg`; this one is about the block at scale.
 }
+
+/// Growth past the arena's first buffer, read back in the same run.
+///
+/// The arena's buffer starts at 1 MiB and moves when it grows, and a compiled
+/// region reads the address from the state at every element for exactly this
+/// reason (`docs/JIT.md` §6.1). 200 000 lanes need a 2 MiB element block, so the
+/// walk reads elements the arena allocated after it had already moved once — an
+/// inline read that cached the old address would read the buffer that moved.
+#[test]
+fn lanes_stay_readable_after_the_arena_moved() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  let mut i = 0u64;
+  while i < 200000u64 {
+    v.push(i);
+    i = i + 1u64;
+  }
+  let mut k = 0u64;
+  let mut sum = 0u64;
+  while k < 200000u64 {
+    if k < v.len() {
+      sum = sum + v[k];
+    }
+    k = k + 1u64;
+  }
+  let ok = sum == 19999900000u64;
+  v.free();
+  if ok { 42 } else { 99 }
+}
+"#;
+    let vm: i64 = run("moved", src).parse().unwrap();
+    assert_eq!(vm, 42, "0+1+…+199 999 in push order");
+    let p = scratch("moved_jit", src);
+    let o = Command::new(BIN)
+        .args(["run", p.to_str().unwrap()])
+        .env("LAT_JIT", "1")
+        .env("LAT_JIT_STATS", "1")
+        .output()
+        .expect("run lat");
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    assert_eq!(
+        stdout(&o).trim(),
+        "42",
+        "the compiled walk reads the same lanes: {err}"
+    );
+    // Two loops, both machine code: a test whose walk fell back to the
+    // interpreter would compare the interpreter with itself.
+    assert!(err.contains("compiled 2"), "both loops compiled: {err}");
+    assert_eq!(native("moved", src), vm, "and the block natively agrees");
+}

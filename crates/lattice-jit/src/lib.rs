@@ -60,6 +60,11 @@ pub const NO_VALUE: u32 = u32::MAX;
 /// A call's callee trapped. The trap itself is the VM's to name: it came from the
 /// interpreter, not from a guard this crate emitted.
 pub const TRAP_CALL: u64 = 3;
+/// An inline element read (`Op::VecAt`) failed its bound. The stub publishes the
+/// handle and the index, and the VM re-answers through the runtime's own
+/// `element_at` — so the trap is the interpreter's, including its length, and a
+/// read the guard refused but the runtime accepts cannot slip out as a value.
+pub const TRAP_VEC_RANGE: u64 = 5;
 
 /// How many arguments one call may pass through the state. A wider call site is
 /// refused when the region is compiled, so a region never runs out of room.
@@ -69,7 +74,7 @@ pub const CALL_ARGS: usize = 8;
 ///
 /// `#[repr(C)]` because the offsets are compiled into the emitted code as
 /// constants: `REGS_OFF`, `STEPS_OFF`, `BUDGET_OFF`, `EXIT_OFF`, `TARGET_OFF`,
-/// `TRAP_OFF`, `VALUE_OFF`.
+/// `TRAP_OFF`, `VALUE_OFF`, `ARENA_OFF`, `ARENA_LAST_OFF`.
 #[repr(C)]
 pub struct JitState {
     /// The register file: one `u64` per value id of the frame.
@@ -104,6 +109,22 @@ pub struct JitState {
     /// are returned, which edge was taken, which operation trapped — is the plan
     /// of *that* region, not of the one the body was entered through.
     pub from: u64,
+    /// The arena's first byte, as the address generated code loads through.
+    ///
+    /// An element of a `Vec[u64]` is a packed eight-byte lane in the arena
+    /// (DEVIATIONS D-98 step 3), so a read is `[arena + data + i * 8]` — one
+    /// instruction instead of a call into the runtime, which is what made a
+    /// document walk cost half a microsecond per element (`docs/BENCH.md` §2.23).
+    /// The VM rewrites this **after every callback**: the arena grows inside a
+    /// `push` and its buffer moves when it does, so the address is only valid
+    /// until the next call out of machine code.
+    pub arena: usize,
+    /// The last address a lane may start at: `arena + len - 8`.
+    ///
+    /// The one check the runtime's `block_at` would otherwise do. An element read
+    /// compares its address against it and leaves for the trap stub, so a stale or
+    /// foreign handle cannot make machine code read outside the arena.
+    pub arena_last: usize,
 }
 
 impl Default for JitState {
@@ -119,6 +140,8 @@ impl Default for JitState {
             ctx: std::ptr::null_mut(),
             call: 0,
             from: 0,
+            arena: 0,
+            arena_last: 0,
         }
     }
 }
@@ -133,6 +156,13 @@ const VALUE_OFF: i32 = TRAP_OFF + 8;
 const CTX_OFF: i32 = VALUE_OFF + 8;
 const CALL_OFF: i32 = CTX_OFF + 8;
 const FROM_OFF: i32 = CALL_OFF + 8;
+const ARENA_OFF: i32 = FROM_OFF + 8;
+const ARENA_LAST_OFF: i32 = ARENA_OFF + 8;
+
+/// Where a vector object keeps its element block: `{len, cap, data, elem_size,
+/// kind}`, five words, the layout `lattice-vm`'s `vecbuf` owns (`DATA_OFFSET`).
+/// The length is at offset zero, which is why `VecLen` loads `[handle]` directly.
+const VEC_DATA_OFF: i32 = 16;
 
 /// A `u64` operation, the code generator's half of the VM's `IntOp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -241,6 +271,27 @@ pub enum Op {
         b: u32,
         /// The comparison.
         pred: CmpPred,
+    },
+    /// `regs[dst] = len(regs[vec])`: the element count of a packed-lane vector,
+    /// read from the first word of its object without a call.
+    VecLen {
+        /// Destination value id.
+        dst: u32,
+        /// The vector handle, an arena offset.
+        vec: u32,
+    },
+    /// `regs[dst] = arena[data + regs[index] * 8]`: one element of a packed-lane
+    /// vector, loaded where it lives. The guard is `regs[index] < len(regs[vec])`
+    /// and, for safety, `address <= arena_last`; either failure leaves for the
+    /// trap stub, and the VM re-answers through the runtime so the trap is the
+    /// interpreter's (`TRAP_VEC_RANGE`).
+    VecAt {
+        /// Destination value id.
+        dst: u32,
+        /// The vector handle, an arena offset.
+        vec: u32,
+        /// The element index.
+        index: u32,
     },
     /// A call to another function, whose body the VM executes. `token` is opaque
     /// to this crate: the VM resolves it when it compiles the region and gets it
@@ -378,6 +429,8 @@ fn reads(op: &Op) -> Vec<u32> {
         Op::BinK { a, .. } => vec![a],
         Op::CmpK { a, .. } => vec![a],
         Op::Cmp { a, b, .. } => vec![a, b],
+        Op::VecLen { vec, .. } => vec![vec],
+        Op::VecAt { vec, index, .. } => vec![vec, index],
         Op::Call { args, argc, .. } => args[..argc as usize].to_vec(),
     }
 }
@@ -389,7 +442,11 @@ fn defined(op: &Op) -> u32 {
         | Op::Copy { dst, .. }
         | Op::Bin { dst, .. }
         | Op::BinK { dst, .. } => dst,
-        Op::CmpK { dst, .. } | Op::Cmp { dst, .. } | Op::Call { dst, .. } => dst,
+        Op::CmpK { dst, .. }
+        | Op::Cmp { dst, .. }
+        | Op::VecLen { dst, .. }
+        | Op::VecAt { dst, .. }
+        | Op::Call { dst, .. } => dst,
     }
 }
 
@@ -406,7 +463,7 @@ fn guarded(op: &Op) -> bool {
         } | Op::BinK {
             kind: BinKind::AddTrap | BinKind::SubTrap | BinKind::MulTrap,
             ..
-        }
+        } | Op::VecAt { .. }
     )
 }
 
@@ -544,6 +601,8 @@ pub fn fingerprint(region: &Region) -> u64 {
             Op::BinK { kind, .. } => 0x40 + (*kind as u64),
             Op::CmpK { pred, .. } => 0x58 + (*pred as u64),
             Op::Cmp { pred, .. } => 0x50 + (*pred as u64),
+            Op::VecLen { .. } => 0x90,
+            Op::VecAt { .. } => 0x98,
             Op::Call { token, .. } => 0x60 + u64::from(*token),
         }
     }
@@ -596,6 +655,15 @@ pub fn fingerprint(region: &Region) -> u64 {
                 word(&mut h, u64::from(dst));
                 word(&mut h, u64::from(a));
                 word(&mut h, u64::from(b));
+            }
+            Op::VecLen { dst, vec } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(vec));
+            }
+            Op::VecAt { dst, vec, index } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(vec));
+                word(&mut h, u64::from(index));
             }
             Op::Call {
                 dst,
@@ -767,6 +835,8 @@ fn check_region(region: &Region, inside: &dyn Fn(u32) -> bool) -> Option<()> {
         Op::BinK { dst, a, .. } => fits_in(dst) && fits_in(a),
         Op::CmpK { dst, a, .. } => fits_in(dst) && fits_in(a),
         Op::Cmp { dst, a, b, .. } => fits_in(dst) && fits_in(a) && fits_in(b),
+        Op::VecLen { dst, vec } => fits_in(dst) && fits_in(vec),
+        Op::VecAt { dst, vec, index } => fits_in(dst) && fits_in(vec) && fits_in(index),
         Op::Call {
             dst, argc, args, ..
         } => {
@@ -1240,6 +1310,68 @@ impl Asm {
                 let args = args[..argc as usize].to_vec();
                 self.call(dst, token, &args, index, alloc);
             }
+            Op::VecLen { dst, vec } => {
+                // `dst = [arena + handle]`: the object's first word is the length.
+                // The arena's address is read here rather than cached in a
+                // register, because a callback may have moved it (a `push` grows
+                // the arena's buffer).
+                self.mov_r_mem(RAX, RBX, ARENA_OFF);
+                self.handle(RCX, vec, alloc);
+                self.add_r_r(RAX, RCX);
+                self.mov_r_mem(RCX, RAX, 0);
+                match homes[dst as usize] {
+                    Loc::Reg(d) => self.mov_r_r(d, RCX),
+                    Loc::Slot => self.mov_mem_r(RBX, slot(dst), RCX),
+                }
+            }
+            Op::VecAt {
+                dst,
+                vec,
+                index: at,
+            } => {
+                // One load instead of a call: the lane is `[data + i * 8]`, the
+                // bound is the object's own length, and the arena's last valid
+                // address catches a handle that is not a live vector. A guard
+                // publishes its operands (rcx: the handle, rbp: the index, both
+                // live until the last check), so the VM rebuilds the trap from the
+                // interpreter's own `element_at` — the length in the message is the
+                // runtime's, not a copy of it.
+                let caught = self.stub(
+                    EXIT_TRAP,
+                    0,
+                    TRAP_VEC_RANGE,
+                    index,
+                    vec![(vec, RCX), (at, RBP)],
+                );
+                self.mov_r_mem(RAX, RBX, ARENA_OFF);
+                self.handle(RCX, vec, alloc);
+                match homes[at as usize] {
+                    Loc::Reg(r) => self.mov_r_r(RBP, r),
+                    Loc::Slot => self.mov_r_mem(RBP, RBX, slot(at)),
+                }
+                self.mov_r_r(RDX, RAX);
+                self.add_r_r(RDX, RCX);
+                self.mov_r_mem(RDX, RDX, 0); // len
+                self.cmp_r_r(RBP, RDX);
+                self.jcc(3, caught); // jae: index >= len
+                self.mov_r_r(RDX, RAX);
+                self.add_r_r(RDX, RCX);
+                self.mov_r_mem(RDX, RDX, VEC_DATA_OFF); // the element block
+                self.add_r_r(RDX, RAX);
+                self.mov_r_r(RAX, RBP);
+                self.shl_r_imm(RAX, 3);
+                self.add_r_r(RDX, RAX); // rdx: the address of the lane
+                self.mov_r_mem(RAX, RBX, ARENA_LAST_OFF);
+                self.cmp_r_r(RDX, RAX);
+                self.jcc(7, caught); // ja: the lane would end past the arena
+                match homes[dst as usize] {
+                    Loc::Reg(d) => self.mov_r_mem(d, RDX, 0),
+                    Loc::Slot => {
+                        self.mov_r_mem(RAX, RDX, 0);
+                        self.mov_mem_r(RBX, slot(dst), RAX);
+                    }
+                }
+            }
             Op::CmpK { dst, a, k, pred } => {
                 match homes[a as usize] {
                     Loc::Reg(r) => self.cmp_r_r_imm(RCX, r, k),
@@ -1275,6 +1407,14 @@ impl Asm {
                     Loc::Slot => self.mov_mem_r(RBX, slot(dst), RAX),
                 }
             }
+        }
+    }
+
+    /// A vector handle, where the allocator put it.
+    fn handle(&mut self, work: u8, vec: u32, alloc: &Alloc) {
+        match alloc.homes[vec as usize] {
+            Loc::Reg(r) => self.mov_r_r(work, r),
+            Loc::Slot => self.mov_r_mem(work, RBX, slot(vec)),
         }
     }
 
@@ -1897,6 +2037,16 @@ impl Asm {
         self.code.push(0xC0 | ((src & 7) << 3) | (dst & 7));
     }
 
+    /// `shl dst, imm8` (`REX.W C1 /4 ib`). Used to turn an element index into a
+    /// byte offset; there is no `lea`, and adding a scale to an address is not
+    /// what this encoder does.
+    fn shl_r_imm(&mut self, dst: u8, imm: u8) {
+        self.rex(true, 0, dst);
+        self.code.push(0xC1);
+        self.code.push(0xE0 | (dst & 7));
+        self.code.push(imm);
+    }
+
     fn imul_r_r(&mut self, dst: u8, src: u8) {
         self.rex(true, dst, src);
         self.code.push(0x0F);
@@ -2129,10 +2279,174 @@ mod tests {
             ctx: std::ptr::null_mut(),
             call: 0,
             from: 0,
+            arena: 0,
+            arena_last: 0,
         });
         s.regs[0] = 7;
         s.regs[1] = 5;
         s
+    }
+
+    /// The same state with a vector object and a packed element block reachable
+    /// through `arena`: the arena `sync_arena` would publish, laid out the way
+    /// `vecbuf` lays a vector out (`{len, cap, data, elem_size, kind}` and eight
+    /// bytes per lane). The buffer must outlive the state, so the test holds it
+    /// and the caller keeps the `Vec` alive until the program has run.
+    fn state_with_lanes(arena: &mut [u8]) -> Box<JitState> {
+        let mut s = state();
+        s.arena = arena.as_ptr() as usize;
+        s.arena_last = s.arena + arena.len() - 8;
+        s
+    }
+
+    /// Lay a three-element packed vector out at arena offset `object` and return
+    /// the handle. `data` is where the element block goes.
+    fn put_lanes(arena: &mut [u8], object: u32, data: u32, lanes: &[u64]) {
+        let object = object as usize;
+        arena[object..object + 8].copy_from_slice(&(lanes.len() as u64).to_le_bytes());
+        arena[object + 8..object + 16].copy_from_slice(&(lanes.len() as u64).to_le_bytes());
+        arena[object + 16..object + 24].copy_from_slice(&u64::from(data).to_le_bytes());
+        arena[object + 24..object + 32].copy_from_slice(&8u64.to_le_bytes());
+        for (i, lane) in lanes.iter().enumerate() {
+            let at = data as usize + i * 8;
+            arena[at..at + 8].copy_from_slice(&lane.to_le_bytes());
+        }
+    }
+
+    /// An element read is one load: `regs[3] = lanes[1]`, with the arena's
+    /// address taken from the state at the access — not held in a register across
+    /// a call, which a `push` would invalidate.
+    #[test]
+    fn an_inline_element_read_loads_the_lane() {
+        // object at 64, element block at 128: the arena the VM would publish.
+        let mut arena = vec![0u8; 512];
+        put_lanes(&mut arena, 64, 128, &[11, 22, 33]);
+        let region = Region {
+            id: 1,
+            params: vec![0, 1],
+            ops: vec![
+                Op::VecLen { dst: 2, vec: 0 },
+                Op::VecAt {
+                    dst: 3,
+                    vec: 0,
+                    index: 1,
+                },
+            ],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("a lane read compiles");
+        let mut s = state_with_lanes(&mut arena);
+        s.regs[0] = 64; // the handle
+        s.regs[1] = 1; // the index
+        assert_eq!(program.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[3], 22, "the lane at `data + 1 * 8`");
+        assert_eq!(s.steps, 2, "two instructions, two steps");
+        // The length is the object's first word. A value that dies before the
+        // terminator is not published (the caller reads the returned values, not
+        // every slot), so the length is checked on its own.
+        let only = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![Op::VecLen { dst: 1, vec: 0 }],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&only).expect("a length read compiles");
+        let mut s = state_with_lanes(&mut arena);
+        s.regs[0] = 64;
+        assert_eq!(program.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[1], 3, "three elements");
+    }
+
+    /// The bound is the object's own length, and a read past it leaves for the
+    /// trap stub with its operands published — the VM rebuilds the interpreter's
+    /// `OutOfBounds` from them, so the machine code reports no length of its own.
+    #[test]
+    fn an_element_read_past_the_end_traps_and_publishes_its_operands() {
+        let mut arena = vec![0u8; 512];
+        put_lanes(&mut arena, 64, 128, &[11, 22, 33]);
+        let region = Region {
+            id: 1,
+            params: vec![0, 1],
+            ops: vec![Op::VecAt {
+                dst: 2,
+                vec: 0,
+                index: 1,
+            }],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("a lane read compiles");
+        let mut s = state_with_lanes(&mut arena);
+        s.regs[0] = 64;
+        s.regs[1] = 3; // one past the last lane
+        assert_eq!(program.run(&mut s), EXIT_TRAP);
+        assert_eq!(s.trap, TRAP_VEC_RANGE);
+        assert_eq!(s.value, 0, "the op that trapped");
+        assert_eq!(s.regs[0], 64, "the handle, published for the re-run");
+        assert_eq!(s.regs[1], 3, "the index, published for the re-run");
+        assert_eq!(s.regs[2], 0, "a refused read writes nothing");
+    }
+
+    /// A handle that is not a live vector cannot make the code read outside the
+    /// arena: the address check catches it and leaves for the same stub, so the VM
+    /// answers with the runtime's own trap instead of a value from nowhere.
+    #[test]
+    fn a_lane_read_outside_the_arena_traps() {
+        let mut arena = vec![0u8; 512];
+        // A length of three and a data block one byte from the end: the third
+        // lane would end past the arena.
+        put_lanes(&mut arena, 64, 128, &[11, 22, 33]);
+        let object = 64usize;
+        arena[object + 16..object + 24].copy_from_slice(&504u64.to_le_bytes());
+        let region = Region {
+            id: 1,
+            params: vec![0, 1],
+            ops: vec![Op::VecAt {
+                dst: 2,
+                vec: 0,
+                index: 1,
+            }],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("a lane read compiles");
+        let mut s = state_with_lanes(&mut arena);
+        s.regs[0] = 64;
+        s.regs[1] = 1; // inside the length, outside the arena
+        assert_eq!(program.run(&mut s), EXIT_TRAP);
+        assert_eq!(s.trap, TRAP_VEC_RANGE);
+        assert_eq!(s.regs[2], 0, "nothing was loaded");
+    }
+
+    /// The arena's address is read at every element, not cached in a register:
+    /// the VM rewrites it after each callback because a `push` grows the buffer,
+    /// and a region that kept the old address would read a buffer that moved.
+    #[test]
+    fn a_second_run_uses_the_arena_address_the_state_now_holds() {
+        let mut first = vec![0u8; 512];
+        put_lanes(&mut first, 64, 128, &[1, 2, 3]);
+        let region = Region {
+            id: 1,
+            params: vec![0, 1],
+            ops: vec![Op::VecAt {
+                dst: 2,
+                vec: 0,
+                index: 1,
+            }],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("a lane read compiles");
+        let mut s = state_with_lanes(&mut first);
+        s.regs[0] = 64;
+        s.regs[1] = 1;
+        assert_eq!(program.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[2], 2);
+        // The same handle, a different buffer: what a growth looks like from the
+        // state's side.
+        let mut second = vec![0u8; 512];
+        put_lanes(&mut second, 64, 128, &[4, 5, 6]);
+        s.arena = second.as_ptr() as usize;
+        s.arena_last = s.arena + second.len() - 8;
+        assert_eq!(program.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[2], 5, "the lane in the buffer the state names now");
     }
 
     /// The smallest thing that proves the ABI, the prologue and the epilogue: a
