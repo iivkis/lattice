@@ -3,6 +3,9 @@
 //!
 //! The order is fixed and each stage is a pure function of the previous one:
 //!
+//! 0. linking — the `core`/`std` bodies the program names join it, and
+//!    expansion re-runs until the set of named items stops growing
+//!    (`stdlib_link`; a signature without a body is `E1004/STDLIB_UNLINKED`),
 //! 1. `#[cfg]` elision (`E1005`),
 //! 2. sandboxed macro expansion (`E1003`),
 //! 3. item collection and visibility (`E1004`),
@@ -186,7 +189,50 @@ fn prune_unused_drop_helpers(funcs: &mut Vec<lattice_ast::core::CoreFn>) {
     });
 }
 
+/// Expand and lower one module, linking the `core`/`std` bodies it names.
+///
+/// A standard declaration is a signature: a call to one type checks, gets a
+/// cost and an effect set, and then names a function no executor has. So
+/// expansion runs to a fixed point — each round splices in the bodies of the
+/// standard keys the previous round consulted (`crate::stdlib_link`), which
+/// brings the bodies they name in turn. A program that names no standard item
+/// expands once, and a key is spliced at most once, so the loop terminates.
 pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
+    let mut items = items.to_vec();
+    let mut linked: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut ex = expand_once(&items, config);
+    loop {
+        let wanted: std::collections::BTreeSet<String> = {
+            let resolved = ex.types.resolved_standard.borrow();
+            resolved.difference(&linked).cloned().collect()
+        };
+        if wanted.is_empty() {
+            return ex;
+        }
+        // Marked before the splice: a key with no body to link is reported once
+        // and never retried, `splice` says which ones those are.
+        linked.extend(wanted.iter().cloned());
+        let missing = crate::stdlib_link::splice(&mut items, &wanted);
+        if !missing.is_empty() {
+            ex.diagnostics.push(
+                Diagnostic::new(
+                    ErrorCode::Name,
+                    lattice_ast::span::Span::dummy(),
+                    format!(
+                        "`{}` is declared in the standard signature table but has no body to \
+                         link; a call to it would type check and then fail in every executor",
+                        missing.join("`, `")
+                    ),
+                )
+                .with_subcode("STDLIB_UNLINKED"),
+            );
+            return ex;
+        }
+        ex = expand_once(&items, config);
+    }
+}
+
+fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     let mut ex = Expansion::default();
 
     // 1. `#[cfg]` elision.

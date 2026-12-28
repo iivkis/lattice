@@ -90,9 +90,11 @@ measured by `lat audit-repo` (2026-12-27):
 * **signatures** — every public item is reachable by `GET_SIGNATURE` (`lat doc`,
   and `lat check` on the files themselves);
 * **examples** — 18 of 23 public functions carry an `#[example]` program, and all
-  19 programs check; the five `std::search`/`std::sort` functions cannot have one
-  yet because `Arr[u32, n]` is not instantiated at a call site, so nothing can
-  call them (D-30);
+  19 programs check **and run**: the library is linked into the program that names
+  it, so each example is executed in the VM and must return its documented answer
+  (`tests/stdlib_link.rs`). The five `std::search`/`std::sort` functions cannot
+  have an example yet because `Arr[u32, n]` is not instantiated at a call site,
+  so nothing can call them (D-30);
 * **`cost`/`eff`** — 18 claims are *derived* rather than trusted: `mem = 0` and
   `eff()` by construction (no allocation, no effectful call reachable), `time`
   and `work` by call substitution. Per-instruction derivation and the five
