@@ -381,7 +381,7 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                     mutable: false,
                     text: true,
                 },
-                "CStr" | "String" | "Vec" | "DynVec" | "Box" | "Ptr" => LirTy::Ptr {
+                "CStr" | "String" | "Vec" | "VecDeque" | "DynVec" | "Box" | "Ptr" => LirTy::Ptr {
                     to: Box::new(LirTy::int(8, false)),
                     mutable: false,
                 },

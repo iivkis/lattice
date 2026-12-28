@@ -201,14 +201,22 @@ elem_size}`, `Vec::new`, `push(&mut self, v: own T)`, `len`, `is_empty`, `clear`
 `remove` первого/среднего/последнего индекса и за границей, агрегатный элемент
 через `get`/`remove`, `&Vec`/`&mut Vec`-получатель без расхода владения
 (`tests/vec.rs` 13, 10 модульных в `lattice-vm/src/vecbuf.rs`,
-`scripts/vecbuf.lat`, строка `vm == llvm (vector)` — 26 из обоих). У `DynVec[T,cap]`
+`scripts/vecbuf.lat`, строка `vm == llvm (vector)` — 26 из обоих). Следом сделан `VecDeque[T]` (D-01.3): тот же объект и тот же рантайм, у которого
+фронт — элемент 0, поэтому `push_front` — вставка в голову блока
+(`__lat_vec_insert`, `memmove` хвоста вверх), `pop_front` — `remove(0)` в форме
+`Option`, `push_back`/`pop_back` — собственные `push`/`pop` вектора, а `clear`/
+`free` освобождают элементы тем же путём (номинальные — подставляемой
+`__lat_drop_deque`, как у `Vec`). VM и native считают одинаково: порядок после
+двадцати фронтовых push через первую реаллокацию, `get`, оба конца, владеющий
+`String`/`Bag` с `pop_front` + `free`, `clear`+refill (`tests/deque.rs` 7,
+`scripts/vecdeque.lat`, строка `vm == llvm (deque)` — 87 из обоих). У `DynVec[T,cap]`
 сделан `get(&self, i) -> Option[&T]` (страж — настоящая ветка, payload читается
 правилом D-83: заимствование `Copy`-скаляра есть само значение), поэтому в
 `tests/buffers.rs` он проверен в обоих исполнителях. Осталось: `get`/`pop`/`remove`
 у `Vec` отдают копию, а не `Option[&T]`/вью, `DynVec::get_mut` (ждёт записи через
 заимствование, D-82), `iter`, `try_push`, вложенный владеющий контейнер как
-элемент; затем пункты D-01.3–D-01.7 (HashMap/BTreeMap/sets/VecDeque/Box, буферы,
-итераторы, OS-сервисы, stdx, `#[example]`, `cost`/`eff`).
+элемент; затем пункты D-01.3–D-01.7 (HashMap/BTreeMap/sets — `VecDeque` и `Box`
+сделаны, буферы, итераторы, OS-сервисы, stdx, `#[example]`, `cost`/`eff`).
 
 Третья находка этого pass — производительность, не корректность: решатель
 обязательств по переполнению растёт надлинейно с длиной цепочки **checked**

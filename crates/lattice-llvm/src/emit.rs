@@ -806,6 +806,32 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
 /// runtime copies `elem_size` bytes per element: a scalar is spilled to a stack
 /// slot first (a `Call` operand of integer type is a value, not an address),
 /// while an aggregate operand is already the pointer to its memory.
+/// The address the vector runtime copies an element from (or to).
+///
+/// An aggregate's LIR value *is* its address, so it is already the source. A
+/// pointer or a scalar is a *value* (the handle of a `String`, a nested `Vec`, or
+/// a number), so it is spilled to a slot first — reading the bytes at the handle
+/// would store the object's first field instead of the handle.
+fn element_address(e: &mut Emitter, value: u32, ty: &LirTy, size: u32) -> Option<String> {
+    match ty {
+        LirTy::Struct { .. } => Some(format!("ptr %v{value}")),
+        LirTy::Ptr { .. } | LirTy::Int { .. } | LirTy::Bool | LirTy::Float { .. } => {
+            let slot = e.fresh_value()?;
+            let _ = writeln!(e.out, "  %v{slot} = alloca i8, i64 {size}, align 8");
+            let _ = writeln!(
+                e.out,
+                "  store {} %v{value}, ptr %v{slot}, align {size}",
+                ir_ty(ty)
+            );
+            Some(format!("ptr %v{slot}"))
+        }
+        other => {
+            e.fail(format!("cannot store a `{other:?}` element in a vector"));
+            None
+        }
+    }
+}
+
 fn emit_vector_runtime(
     e: &mut Emitter,
     operation: &str,
@@ -819,30 +845,8 @@ fn emit_vector_runtime(
         "push" => match (arg(0), arg(1)) {
             (Some((vector, _)), Some((element, ty))) => {
                 let size = ty.size().unwrap_or(8).max(1);
-                // An aggregate's LIR value *is* its address, so it is already
-                // the source `lat_vec_push` copies from. A pointer is a value
-                // (the handle of a `String` or a nested `Vec`), so it is spilled
-                // to a slot and the slot's address is the source — reading the
-                // bytes at the handle would store the object's first field.
-                let pointer = match ty {
-                    LirTy::Struct { .. } => format!("ptr %v{element}"),
-                    LirTy::Ptr { .. } | LirTy::Int { .. } | LirTy::Bool | LirTy::Float { .. } => {
-                        let Some(slot) = e.fresh_value() else {
-                            e.fail("no fresh SSA id for a vector element spill");
-                            return;
-                        };
-                        let _ = writeln!(e.out, "  %v{slot} = alloca i8, i64 {size}, align 8");
-                        let _ = writeln!(
-                            e.out,
-                            "  store {} %v{element}, ptr %v{slot}, align {size}",
-                            ir_ty(&ty)
-                        );
-                        format!("ptr %v{slot}")
-                    }
-                    other => {
-                        e.fail(format!("cannot store a `{other:?}` element in a vector"));
-                        return;
-                    }
+                let Some(pointer) = element_address(e, element, &ty, size) else {
+                    return;
                 };
                 (
                     e.need_intrinsic("lat_vec_push", "void", &["ptr", "ptr", "i64"]),
@@ -852,6 +856,32 @@ fn emit_vector_runtime(
             }
             _ => {
                 e.fail("`Vec::push` needs the vector and one element");
+                return;
+            }
+        },
+        // `insert(i, v)` — the front half of `VecDeque` (§12.2, D-01.3): the same
+        // bytes `push` writes, with the tail moved up by one element first. The
+        // runtime copies the element out of the way before it moves anything, so
+        // the element may come from the same block.
+        "insert" => match (arg(0), arg(1), arg(2)) {
+            (Some((vector, _)), Some((index, _)), Some((element, ty))) => {
+                let size = ty.size().unwrap_or(8).max(1);
+                let Some(pointer) = element_address(e, element, &ty, size) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_vec_insert", "void", &["ptr", "i64", "ptr", "i64"]),
+                    "void",
+                    vec![
+                        format!("ptr %v{vector}"),
+                        format!("i64 %v{index}"),
+                        pointer,
+                        format!("i64 {size}"),
+                    ],
+                )
+            }
+            _ => {
+                e.fail("`Vec::insert` needs the vector, an index and one element");
                 return;
             }
         },

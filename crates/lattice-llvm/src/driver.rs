@@ -569,6 +569,41 @@ void lat_vec_push(void *v, const void *element, uint64_t elem_size) {
   f[0] += 1;
 }
 
+/* Insertion at an index — the front half of `VecDeque` (§12.2, D-01.3).
+   `remove` in the other direction: the tail moves up one element, so the element
+   is copied out of the way *first* — the source may point into the block the
+   tail is about to move (`q.push_front(q.get(0)) of an aggregate), and the grow
+   below may reallocate that block. The front end only reaches here with
+   `index <= len`; the check is the fail-stop for a hand-written LIR. */
+void lat_vec_insert(void *v, uint64_t index, const void *element,
+                    uint64_t elem_size) {
+  uint64_t *f = lat_vec_fields(v);
+  if (elem_size == 0) abort();
+  if (f[3] != 0 && f[3] != elem_size) abort(); /* one vector, one element type */
+  if (index > f[0]) abort();
+  void *copy = lat_alloc(elem_size);
+  memcpy(copy, element, (size_t)elem_size);
+  if (f[3] == 0) {
+    f[3] = elem_size;
+    f[1] = LAT_VECTOR_MIN_CAPACITY;
+    f[2] = (uint64_t)(uintptr_t)lat_alloc(f[1] * elem_size);
+  }
+  if (f[0] == f[1]) {
+    uint64_t grown = f[1] * 2;
+    void *next = lat_alloc(grown * elem_size);
+    memcpy(next, (void *)(uintptr_t)f[2], (size_t)(f[0] * elem_size));
+    lat_free((void *)(uintptr_t)f[2]);
+    f[2] = (uint64_t)(uintptr_t)next;
+    f[1] = grown;
+  }
+  char *data = (char *)(uintptr_t)f[2];
+  memmove(data + (size_t)((index + 1) * elem_size), data + (size_t)(index * elem_size),
+          (size_t)((f[0] - index) * elem_size));
+  memcpy(data + (size_t)(index * elem_size), copy, (size_t)elem_size);
+  lat_free(copy);
+  f[0] += 1;
+}
+
 uint64_t lat_vec_len(void *v) { return lat_vec_fields(v)[0]; }
 
 /* Order-preserving removal: the element is copied out before the tail moves, so

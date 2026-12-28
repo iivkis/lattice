@@ -140,6 +140,38 @@ fn free_vector(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
     host.arena_mut().free(object)
 }
 
+/// Make room for one more element: the block is allocated on the first push and
+/// doubled when it is full, like the C runtime does byte for byte.
+///
+/// The element size is a property of the static type, so the native runtime takes
+/// it from the emitter and this one does not need it: the element is already a
+/// value. The capacity still grows by elements, which is what `len == cap` has to
+/// mean on both sides.
+fn reserve_one(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
+    let size = 1u64;
+    let len = read_u64(host, object, LEN_OFFSET)?;
+    let capacity = read_u64(host, object, CAP_OFFSET)?;
+    if capacity == 0 {
+        // The element block is allocated on the first push: an empty vector owns
+        // nothing yet, exactly like the C runtime.
+        let data = host.arena_mut().alloc((MIN_CAPACITY * size) as usize)?;
+        write_u64(host, object, CAP_OFFSET, MIN_CAPACITY)?;
+        write_u64(host, object, DATA_OFFSET, u64::from(data))?;
+    } else if len == capacity {
+        let grown = capacity * 2;
+        let old = read_u64(host, object, DATA_OFFSET)? as u32;
+        let next = host.arena_mut().alloc((grown * size) as usize)?;
+        if len != 0 {
+            let bytes = host.arena().read(old, 0, (len * size) as usize)?.to_vec();
+            host.arena_mut().write(next, 0, &bytes)?;
+        }
+        host.arena_mut().free(old)?;
+        write_u64(host, object, CAP_OFFSET, grown)?;
+        write_u64(host, object, DATA_OFFSET, u64::from(next))?;
+    }
+    Ok(())
+}
+
 /// Execute one `__lat_vec_*` builtin.
 pub fn execute(
     target: &str,
@@ -185,34 +217,38 @@ pub fn execute(
                 return Ok(DerivedResult::updated(0, Value::Bytes(grown), Value::Unit));
             }
             let object = object_of(&args[0], operation)?;
-            // The element size is a property of the static type, so the native
-            // runtime takes it from the emitter and this one does not need it:
-            // the element is already a value. The capacity still grows by
-            // elements, which is what `len == cap` has to mean in both.
-            let size = 1u64;
-            let len = read_u64(host, object, LEN_OFFSET)?;
-            let capacity = read_u64(host, object, CAP_OFFSET)?;
-            if capacity == 0 {
-                // The element block is allocated on the first push: an empty
-                // vector owns nothing yet, exactly like the C runtime.
-                let data = host.arena_mut().alloc((MIN_CAPACITY * size) as usize)?;
-                write_u64(host, object, CAP_OFFSET, MIN_CAPACITY)?;
-                write_u64(host, object, DATA_OFFSET, u64::from(data))?;
-            } else if len == capacity {
-                let grown = capacity * 2;
-                let old = read_u64(host, object, DATA_OFFSET)? as u32;
-                let next = host.arena_mut().alloc((grown * size) as usize)?;
-                if len != 0 {
-                    let bytes = host.arena().read(old, 0, (len * size) as usize)?.to_vec();
-                    host.arena_mut().write(next, 0, &bytes)?;
-                }
-                host.arena_mut().free(old)?;
-                write_u64(host, object, CAP_OFFSET, grown)?;
-                write_u64(host, object, DATA_OFFSET, u64::from(next))?;
-            }
+            reserve_one(host, object)?;
             host.vector_elements(object).push(args[1].clone());
             let len = read_u64(host, object, LEN_OFFSET)? + 1;
             write_u64(host, object, LEN_OFFSET, len)?;
+            Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
+        }
+        // Insertion at an index — the front half of `VecDeque` (§12.2, D-01.3).
+        // The tail moves up one slot, which is the same `memmove` the native
+        // runtime does in the other direction for `remove`; `push_front` only
+        // ever passes 0, and the bound is the fail-stop for a hand-written LIR.
+        "insert" => {
+            require(args, 3, operation)?;
+            if matches!(&args[0], Value::Bytes(_)) {
+                return Err(Trap::Unsupported(
+                    "a byte vector has no insertion point".into(),
+                ));
+            }
+            let object = object_of(&args[0], operation)?;
+            let index = args[1]
+                .as_int()
+                .ok_or_else(|| Trap::Runtime("`insert` needs an integer index".into()))?;
+            let len = read_u64(host, object, LEN_OFFSET)?;
+            if index < 0 || index as u64 > len {
+                return Err(Trap::OutOfBounds {
+                    offset: index.max(0) as usize,
+                    len: len as usize,
+                });
+            }
+            reserve_one(host, object)?;
+            host.vector_elements(object)
+                .insert(index as usize, args[2].clone());
+            write_u64(host, object, LEN_OFFSET, len + 1)?;
             Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
         }
         "at" => {
@@ -493,6 +529,56 @@ mod tests {
             (0..11).map(Value::Int).collect::<Vec<_>>(),
             "order survives reallocation"
         );
+    }
+
+    /// `insert` is the front half of `VecDeque` (D-01.3): the value lands at the
+    /// index and the tail moves up, across the capacity boundary as well.
+    #[test]
+    fn insert_keeps_the_tail_in_order() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        for value in 0..9 {
+            push(&mut h, object, value);
+        }
+        // At the head, in the middle, at the last position, then at the head
+        // again — the last one lands after the block has already grown.
+        for (index, value) in [(0i128, 100i128), (5, 200), (10, 300), (0, 400)] {
+            execute(
+                "__lat_vec_insert",
+                &[Value::Ptr(object), Value::Int(index), Value::Int(value)],
+                &mut h,
+            )
+            .unwrap();
+        }
+        let elements = h.vector_elements(object).clone();
+        assert_eq!(
+            elements,
+            [400, 100, 0, 1, 2, 3, 200, 4, 5, 6, 7, 300, 8]
+                .into_iter()
+                .map(Value::Int)
+                .collect::<Vec<_>>(),
+            "each insertion lands at its index"
+        );
+        assert_eq!(len(&mut h, object), 13);
+    }
+
+    /// An index past the live length is a trap, not a write into the block: the
+    /// front end never passes one, and a hand-written LIR must not corrupt it.
+    #[test]
+    fn insert_past_the_end_traps() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        push(&mut h, object, 1);
+        let error = match execute(
+            "__lat_vec_insert",
+            &[Value::Ptr(object), Value::Int(2), Value::Int(9)],
+            &mut h,
+        ) {
+            Ok(_) => panic!("inserting past the end must trap"),
+            Err(error) => error,
+        };
+        assert!(matches!(error, Trap::OutOfBounds { .. }), "{error:?}");
+        assert_eq!(len(&mut h, object), 1);
     }
 
     /// The object address is stable; growth replaces only the element block.
