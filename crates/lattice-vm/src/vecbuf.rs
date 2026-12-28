@@ -172,6 +172,35 @@ fn reserve_one(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
     Ok(())
 }
 
+/// The live length of the arena vector `object`: the `len` builtin's answer.
+pub fn element_len(host: &dyn DerivedHost, object: u32) -> Result<Value, Trap> {
+    let len = read_u64(host, object, LEN_OFFSET)?;
+    Ok(Value::Int(i128::from(len)))
+}
+
+/// The element at `index` of the arena vector `object`.
+///
+/// One function, two callers: the interpreter's `at` and the machine code's
+/// inline read of the same builtin (`Machine::jit_call`). A second copy of the
+/// bound would be a second answer for a read past the end, so there is one.
+pub fn element_at(host: &mut dyn DerivedHost, object: u32, index: i128) -> Result<Value, Trap> {
+    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+    if index < 0 || index >= len {
+        return Err(Trap::OutOfBounds {
+            offset: index as usize,
+            len: len as usize,
+        });
+    }
+    let elements = host.vector_elements(object);
+    elements
+        .get(index as usize)
+        .cloned()
+        .ok_or(Trap::OutOfBounds {
+            offset: index as usize,
+            len: elements.len(),
+        })
+}
+
 /// Execute one `__lat_vec_*` builtin.
 pub fn execute(
     target: &str,
@@ -251,30 +280,54 @@ pub fn execute(
             write_u64(host, object, LEN_OFFSET, len + 1)?;
             Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
         }
-        "at" => {
-            require(args, 2, operation)?;
+        "set" => {
+            // The element write `xs[i] = e`. It exists so that an index
+            // assignment is a store into the vector and not a rebuild of it: the
+            // handle is the same object, and what the vector answers afterwards is
+            // the new element. Bounds are checked exactly as `at` checks them, so
+            // a write past the length traps instead of scribbling past the block.
+            require(args, 3, operation)?;
             let index = args[1]
                 .as_int()
-                .ok_or_else(|| Trap::Runtime("`at` needs an integer index".into()))?;
+                .ok_or_else(|| Trap::Runtime("`set` needs an integer index".into()))?;
             match &args[0] {
                 Value::Ptr(object) => {
-                    let len = read_u64(host, *object, LEN_OFFSET)? as i128;
+                    let object = *object;
+                    let len = read_u64(host, object, LEN_OFFSET)? as i128;
                     if index < 0 || index >= len {
                         return Err(Trap::OutOfBounds {
                             offset: index as usize,
                             len: len as usize,
                         });
                     }
-                    let elements = host.vector_elements(*object);
-                    let value = elements
-                        .get(index as usize)
-                        .cloned()
-                        .ok_or(Trap::OutOfBounds {
+                    let element = args[2].clone();
+                    let elements = host.vector_elements(object);
+                    let Some(slot) = elements.get_mut(index as usize) else {
+                        return Err(Trap::OutOfBounds {
                             offset: index as usize,
                             len: elements.len(),
-                        })?;
-                    Ok(DerivedResult::plain(value))
+                        });
+                    };
+                    *slot = element;
+                    Ok(DerivedResult::plain(Value::Ptr(object)))
                 }
+                Value::Bytes(_) => Err(Trap::Unsupported(
+                    "a copy-valued byte vector has no element to write: an index write is a \
+                     derived update of the value, not a store into the arena"
+                        .into(),
+                )),
+                other => Err(Trap::Unsupported(format!(
+                    "`{other:?}` is not a vector value"
+                ))),
+            }
+        }
+        "at" => {
+            require(args, 2, operation)?;
+            let index = args[1]
+                .as_int()
+                .ok_or_else(|| Trap::Runtime("`at` needs an integer index".into()))?;
+            match &args[0] {
+                Value::Ptr(object) => Ok(DerivedResult::plain(element_at(host, *object, index)?)),
                 Value::Bytes(bytes) => {
                     // A negative index cannot select a byte, and `max(0)` keeps
                     // the offset reported by the trap non-negative.
@@ -408,8 +461,10 @@ pub fn execute(
         }
         "len" => {
             require(args, 1, operation)?;
+            if let Value::Ptr(object) = &args[0] {
+                return Ok(DerivedResult::plain(element_len(host, *object)?));
+            }
             let len = match &args[0] {
-                Value::Ptr(object) => read_u64(host, *object, LEN_OFFSET)?,
                 Value::Bytes(bytes) => bytes.len() as u64,
                 other => {
                     return Err(Trap::Unsupported(format!(
@@ -640,12 +695,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            pushed.updates,
-            vec![(0, Value::Bytes(vec![1, 2]))],
+            pushed.update,
+            Some((0, Value::Bytes(vec![1, 2]))),
             "a byte element keeps its low eight bits"
         );
         let cleared = execute("__lat_vec_clear", &[Value::Bytes(vec![1, 2])], &mut h).unwrap();
-        assert_eq!(cleared.updates, vec![(0, Value::Bytes(Vec::new()))]);
+        assert_eq!(cleared.update, Some((0, Value::Bytes(Vec::new()))));
         // A copy-valued vector holds no allocation, so freeing it releases
         // nothing and must not trap.
         execute("__lat_vec_free", &[Value::Bytes(vec![1, 2])], &mut h).unwrap();
@@ -653,6 +708,15 @@ mod tests {
 
     fn at(h: &mut Host, object: u32, index: i128) -> Result<Value, Trap> {
         execute("__lat_vec_at", &[Value::Ptr(object), Value::Int(index)], h).map(|r| r.value)
+    }
+
+    fn set(h: &mut Host, object: u32, index: i128, value: Value) -> Result<Value, Trap> {
+        execute(
+            "__lat_vec_set",
+            &[Value::Ptr(object), Value::Int(index), value],
+            h,
+        )
+        .map(|r| r.value)
     }
 
     fn at_last(h: &mut Host, object: u32) -> Result<Value, Trap> {
@@ -679,6 +743,34 @@ mod tests {
             at(&mut h, object, -1),
             Err(Trap::OutOfBounds { .. })
         ));
+    }
+
+    /// The element write stores into the live element and answers the handle it
+    /// wrote through; the read afterwards sees the new value. The bounds are the
+    /// read's bounds: a write past the length traps instead of scribbling past
+    /// the block, and no index past the end ever grows the length.
+    #[test]
+    fn element_write_is_bounds_checked() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        push(&mut h, object, 11);
+        push(&mut h, object, 22);
+        assert_eq!(
+            set(&mut h, object, 0, Value::Int(7)).unwrap(),
+            Value::Ptr(object)
+        );
+        assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(7));
+        assert_eq!(at(&mut h, object, 1).unwrap(), Value::Int(22));
+        assert!(matches!(
+            set(&mut h, object, 2, Value::Int(9)),
+            Err(Trap::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            set(&mut h, object, -1, Value::Int(9)),
+            Err(Trap::OutOfBounds { .. })
+        ));
+        // A refused write leaves the block as it was.
+        assert_eq!(at(&mut h, object, 1).unwrap(), Value::Int(22));
     }
 
     /// `at_last` reads the last live element and `shrink` drops the length,

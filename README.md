@@ -4,8 +4,8 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 49 записей `DEVIATIONS.md` (10 «не сделано», 32 «частично», 6 «осознанно»)
-> при 46 закрытых. Классы тихих ошибок **executor'ов** закрыты:
+> 50 записей `DEVIATIONS.md` (10 «не сделано», 33 «частично», 7 «осознанно»)
+> при 52 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
 > не принимается молча: `unsafe`-форма, `unsafe fn` и региональные методы дают
@@ -163,8 +163,8 @@ clang driver. The local check in `STATUS.md` used the installed clang-compatible
 driver (in this snapshot `clang 22.1.8`, the `ziglang` bootstrap); `llvm-as` was
 absent and is optional. An older snapshot used `clang 18.1.6`, which is history,
 not a claim about the current host. On the current host, `lat conformance --op-matrix all` compares
-**13950** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
-compares **14412** cases, including 36 ordered scalar reduction γ-samples.
+**14161** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
+compares **14623** cases, including 36 ordered scalar reduction γ-samples.
 Without clang the required native side is reported as `unchecked` (exit 3).
 These are host measurements, not a claim of complete §11.4/§16 conformance.
 
@@ -198,17 +198,30 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
   enforces and the move that satisfies it (generated from
   `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
-- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the eight `LAT_DUMP_*`/`LAT_TRACE_VM`
-  switches and exactly what each prints.
-- [`docs/BENCH.md`](docs/BENCH.md) — VM against native, measured: the six
-  programs in `scripts/bench/`, the harness (`scripts/bench/run.sh`), the
-  numbers, and the three ceilings that set their sizes (step budget, arena,
-  the native stack at `-O0`).
+- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the nine `LAT_DUMP_*`/
+  `LAT_TRACE_VM`/`LAT_STATS` switches and exactly what each prints.
+- [`docs/BENCH.md`](docs/BENCH.md) — VM against native and against a JavaScript
+  engine, measured: the six programs in `scripts/bench/`, the harnesses
+  (`scripts/bench/run.sh`, `scripts/bench/js.sh`), the numbers, and the three
+  ceilings that set their sizes (step budget, arena, the native stack at `-O0`).
+- [`docs/SPECIALISATION.md`](docs/SPECIALISATION.md) — what the interpreter
+  literature says about the order of magnitude this VM is missing (Ertl & Gregg,
+  Casey et al., Piumarta & Riccardi, and a 2026 static-types/bytecode paper with
+  its cost model), measured against our own counters: a fifth to two fifths of
+  every instruction the VM executes is a literal load, so the next lever is the
+  instruction count at erasure (S1) rather than another nanosecond inside the
+  dispatch loop.
+- [`docs/PIPELINE.md`](docs/PIPELINE.md) — the layers one program passes through
+  (surface → Core SSMF → LIR → LLVM IR), what each one holds and drops, and the
+  `.latb` envelope byte for byte: which hash promises what, and why the payload
+  is the verified source rather than a bytecode.
 - [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
-  answer (`.lat` → check → LIR → the interpreter; **not** `.latb`), where the
-  interpreter's nanoseconds go (≈210 ns per region entry against ≈47 ns per
+  answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
+  interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per
   instruction), and the order of work that would close one order of magnitude:
-  flat frame first, certificates, `.latb` as an artifact, a closed JIT last.
+  the flat frame, borrowed operands, an aggregate moved across a region edge
+  rather than copied, `.latb` as an artifact, certificates — and a closed JIT
+  last, only when the profile blames dispatch rather than memory.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
@@ -217,6 +230,9 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   specification.
 - [`AGENTS.md`](AGENTS.md) — how to build and test in a fresh sandbox, and the
   rules a change is reviewed against.
+- [`docs/JIT.md`](docs/JIT.md) — which kind of JIT this architecture can
+  actually use (regional template JIT with registers, not copy-and-patch), what
+  the literature says in numbers, and the staged plan with kill criteria.
 
 The historical stage-by-stage review log lived in `REVIEW.md`, and the pre-fix
 review evidence in `REVIEW-FINDINGS.md`; both were removed once every defect in

@@ -190,6 +190,11 @@ struct Bind {
     /// Declared `let mut`. §3.4 makes the root of an assignment place required
     /// to be `mut`, and that is a property of the declaration, not of the type.
     mutable: bool,
+    /// A parameter of the enclosing function (§3.1).  A parameter list has no
+    /// `mut` position, so the §3.4 root rule cannot ask a parameter for one;
+    /// rebinding it is the SSA form D-64 describes, and it is what the ghost
+    /// tests exercise (D-90).
+    param: bool,
 }
 
 /// One level of a place store, kept while the walk runs and replayed outwards
@@ -219,6 +224,12 @@ enum IndexPlace {
         index: u32,
         elem_ty: Type,
         label: Label,
+        /// Whether the receiver is a runtime vector (`Vec`/`VecDeque`) rather
+        /// than an array. Their elements live in the vector runtime's own table,
+        /// not in the arena block behind the handle, so an element read is a
+        /// call into that runtime — a raw `Op::Read` at the handle would read
+        /// the header (DEVIATIONS D-98).
+        vec: bool,
     },
 }
 
@@ -4802,6 +4813,7 @@ impl<'a> Lowerer<'a> {
                     generation,
                     is_state,
                     mutable: false,
+                    param: false,
                 },
             );
         }
@@ -4814,6 +4826,15 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Record that `name` was declared `let mut` (§3.4 places).
+    fn mark_param(&mut self, name: &str) {
+        for scope in self.env.iter_mut().rev() {
+            if let Some(b) = scope.get_mut(name) {
+                b.param = true;
+                return;
+            }
+        }
+    }
+
     fn mark_mutable(&mut self, name: &str, mutable: bool) {
         for scope in self.env.iter_mut().rev() {
             if let Some(b) = scope.get_mut(name) {
@@ -8416,6 +8437,7 @@ impl<'a> Lowerer<'a> {
                             mode,
                         });
                         self.declare("self", ty_self, Operand::Value(v), Label::Public, false);
+                        self.mark_param("self");
                         self.binding_span("self", p.span);
                         self.mark_declared("self");
                         continue;
@@ -8442,6 +8464,7 @@ impl<'a> Lowerer<'a> {
                 vec![],
             );
             self.declare(&name, ty.clone(), Operand::Value(v), Label::Public, false);
+            self.mark_param(&name);
             self.binding_span(&name, p.span);
             self.mark_declared(&name);
             self.push_binding_facts(&name, &ty);
@@ -9137,11 +9160,26 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_ASSIGNABLE"));
                 }
                 let existing = self.lookup(&name.name).cloned();
-                // A bare local keeps D-64's SSA rebinding, including for a
-                // binding that is not `mut`: the corpus relies on it, and §3.4's
-                // root-`mut` rule (`E2007`) is enforced for the place forms that
-                // actually mutate an aggregate (DEVIATIONS D-79).
+                // §3.4: `p = e` needs a `mut` root, and a bare local is a place
+                // as much as `p.f` or `p[i]` is — the rule cannot depend on the
+                // shape of the enclosing body, which is exactly how it used to
+                // be missed (D-90).  Two bindings are outside its reach: a loop
+                // slot the compiler declared (it is assigned by contract) and a
+                // parameter (a parameter list has no `mut` position, so asking
+                // for one is not something a program could satisfy).
                 if let Some(b) = existing.as_ref() {
+                    if !b.mutable && !b.param {
+                        return Err(Diagnostic::new(
+                            ErrorCode::MutBorrow,
+                            name.span,
+                            format!(
+                                "`{}` is not declared `mut`, so it cannot be reassigned (§3.4); \
+                                 declare it as `let mut {} = …`",
+                                name.name, name.name
+                            ),
+                        )
+                        .with_subcode("IMMUTABLE_PLACE"));
+                    }
                     check_literal_against(&b.ty, value)?;
                 }
                 let v = self.lower_expr_expected(value, existing.as_ref().map(|b| &b.ty))?;
@@ -11861,7 +11899,25 @@ impl<'a> Lowerer<'a> {
                             index,
                             elem_ty,
                             label,
-                        } => (base, index, elem_ty, label),
+                            vec,
+                        } => {
+                            if vec {
+                                // The vector runtime has no element-write
+                                // accessor: `xs[i] = e` would write the handle's
+                                // header. Refused rather than silently wrong
+                                // (DEVIATIONS D-98).
+                                return Err(Diagnostic::new(
+                                    ErrorCode::Type,
+                                    span,
+                                    "assigning into a `Vec` element is not supported: the \
+                                     vector runtime exposes no element write, so `xs[i] = e` \
+                                     would overwrite the handle's header; rebuild the vector \
+                                     with `push`/`insert`/`remove`/`pop` instead",
+                                )
+                                .with_subcode("VEC_ELEMENT"));
+                            }
+                            (base, index, elem_ty, label)
+                        }
                         IndexPlace::Slice(_) => {
                             return Err(Diagnostic::new(
                                 ErrorCode::Type,
@@ -16048,12 +16104,19 @@ impl<'a> Lowerer<'a> {
                 if path.segments.len() == 1 {
                     if let Some(b) = self.lookup(&name) {
                         if head_name(&b.ty) != "FnPtr" {
+                            // The name is known and its type is what stops the
+                            // call, so this is a type diagnostic about the
+                            // callee, not an unknown-name one (D-92).
                             return Err(Diagnostic::new(
-                                ErrorCode::Name,
+                                ErrorCode::Type,
                                 callee.span,
-                                format!("`{name}` is not callable"),
+                                format!(
+                                    "`{name}` has type `{}`, which is not callable; a call needs \
+                                     a function or a `FnPtr`",
+                                    b.ty.describe()
+                                ),
                             )
-                            .with_subcode("UNKNOWN_NAME"));
+                            .with_subcode("NOT_CALLABLE"));
                         }
                         (
                             name.clone(),
@@ -16149,12 +16212,22 @@ impl<'a> Lowerer<'a> {
             _ => {
                 let t = self.lower_expr(callee)?;
                 if head_name(&t.ty) != "FnPtr" && head_name(&t.ty) != "?" {
+                    // A block followed by `(…)` is a *call* of that block, so the
+                    // diagnostic says what the block's type is and what a call
+                    // needs. It used to say "expression is not callable" under
+                    // `E1004/UNKNOWN_NAME`, which pointed at a name that did not
+                    // exist in the program (D-92).
                     return Err(Diagnostic::new(
-                        ErrorCode::Name,
+                        ErrorCode::Type,
                         callee.span,
-                        "expression is not callable",
+                        format!(
+                            "an expression of type `{}` is not callable; a call needs a function \
+                             or a `FnPtr` (a block followed by `(` is a call of the block, not a \
+                             new statement)",
+                            t.ty.describe()
+                        ),
                     )
-                    .with_subcode("UNKNOWN_NAME"));
+                    .with_subcode("NOT_CALLABLE"));
                 }
                 let base = self.materialise(&t);
                 (
@@ -17968,7 +18041,28 @@ impl<'a> Lowerer<'a> {
                 index,
                 elem_ty,
                 label,
+                vec,
             } => {
+                if vec {
+                    // A vector's elements are the runtime's, not the handle's:
+                    // `xs[i]` asks the same builtin `Vec::get` answers with, so
+                    // the trap for a hand-written out-of-range index is the same
+                    // one and the two executors read the same element.
+                    let v = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at".to_string()),
+                            nargs: 2,
+                        },
+                        vec![base, index],
+                        vec![],
+                    );
+                    self.annotate_call(v, vec![], vec![elem_ty.clone()], BTreeMap::new());
+                    return Ok(Typed {
+                        op: Operand::Value(v),
+                        ty: elem_ty,
+                        label,
+                    });
+                }
                 let v = self.emit_typed(
                     Op::Read {
                         ty: type_key(&elem_ty),
@@ -18131,6 +18225,7 @@ impl<'a> Lowerer<'a> {
         Ok(IndexPlace::Element {
             base,
             index: idx_op,
+            vec: vec_element(&r.ty).is_some(),
             elem_ty,
             label: r.label,
         })
@@ -19170,10 +19265,21 @@ impl<'a> Lowerer<'a> {
                 Label::Public,
                 true,
             );
+            // A `with (…)` slot is assigned by the body by contract, so the
+            // §3.4 root rule is satisfied by the declaration itself (D-90).
+            self.mark_mutable(name, true);
             self.push_binding_facts(name, ty);
         }
         for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            // A carried local is the *same* binding seen from the body's scope,
+            // so it inherits `mut` from the binding it shadows (§3.4): without
+            // this a `let mut p` is writable in straight code and in `if`, but
+            // not inside the loop that carries it (D-90).
+            let mutable = self.lookup(name).is_some_and(|b| b.mutable);
             self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            if mutable {
+                self.mark_mutable(name, true);
+            }
             self.push_binding_facts(name, ty);
         }
         // The head's guard and invariant, restated over the body's bindings.
@@ -19526,10 +19632,20 @@ impl<'a> Lowerer<'a> {
                     Label::Public,
                     true,
                 );
+                // The slot is what the body's step clause assigns (D-90).
+                self.mark_mutable(name, true);
             }
         }
         for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            // A carried local is the *same* binding seen from the body's scope,
+            // so it inherits `mut` from the binding it shadows (§3.4): without
+            // this a `let mut p` is writable in straight code and in `if`, but
+            // not inside the loop that carries it (D-90).
+            let mutable = self.lookup(name).is_some_and(|b| b.mutable);
             self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            if mutable {
+                self.mark_mutable(name, true);
+            }
             self.push_binding_facts(name, ty);
         }
         let c = self.lower_expr(cond)?;
@@ -19586,13 +19702,23 @@ impl<'a> Lowerer<'a> {
                 Label::Public,
                 true,
             );
+            // The slot is what the body's step clause assigns (D-90).
+            self.mark_mutable(name, true);
             // A loop parameter is a new binding, not an unconstrained integer.
             // Keep its type range in the induction hypotheses as well as in the
             // body; otherwise an unsigned slot can take a negative counterexample.
             self.push_binding_facts(name, ty);
         }
         for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            // A carried local is the *same* binding seen from the body's scope,
+            // so it inherits `mut` from the binding it shadows (§3.4): without
+            // this a `let mut p` is writable in straight code and in `if`, but
+            // not inside the loop that carries it (D-90).
+            let mutable = self.lookup(name).is_some_and(|b| b.mutable);
             self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            if mutable {
+                self.mark_mutable(name, true);
+            }
             self.push_binding_facts(name, ty);
         }
         // The head's facts, restated over the bindings the body just received.
@@ -19845,6 +19971,10 @@ impl<'a> Lowerer<'a> {
                 Label::Public,
                 true,
             );
+            // A fold slot is assigned by the body by contract (`next i = …` and
+            // the implicit back edge), so the declaration itself is the §3.4
+            // permission (D-90).
+            self.mark_mutable(name, true);
         }
         // The slots' own ranges (an unsigned slot is `>= 0`) so that a
         // counterexample reads `i=0, n=0` rather than `i=-1`, and so the
@@ -21019,6 +21149,17 @@ fn buffer_capacity(ty: &Type) -> Option<lattice_ast::surface::Expr> {
 /// Element type of `DynVec[T, cap]`, through `own` and `&`.
 fn dynvec_element(ty: &Type) -> Option<Type> {
     if head_name(ty) != "DynVec" {
+        return None;
+    }
+    match type_args(ty).first()? {
+        TypeArg::Type(ty) => Some(ty.clone()),
+        _ => None,
+    }
+}
+
+/// Element type of `Vec[T]`/`VecDeque[T]`, through `own` and `&`.
+fn vec_element(ty: &Type) -> Option<Type> {
+    if !matches!(head_name(ty).as_str(), "Vec" | "VecDeque") {
         return None;
     }
     match type_args(ty).first()? {

@@ -628,6 +628,6 @@ mod tests {
             &mut h,
         )
         .unwrap();
-        assert_eq!(pushed.updates, vec![(0, Value::Str("abcd".into()))]);
+        assert_eq!(pushed.update, Some((0, Value::Str("abcd".into()))));
     }
 }

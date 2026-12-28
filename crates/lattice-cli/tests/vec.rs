@@ -38,6 +38,78 @@ fn run(name: &str, src: &str) -> String {
     stdout(&o).trim().to_string()
 }
 
+/// The same program with machine code on: `LAT_JIT=1`, and the JIT's counters
+/// from `LAT_JIT_STATS=1` — a differential test whose right-hand side never
+/// entered a compiled body would compare the interpreter with itself.
+fn run_jit(name: &str, src: &str) -> (String, u64) {
+    let p = scratch(name, src);
+    let o = Command::new(BIN)
+        .args(["run", p.to_str().unwrap(), "--arg", "5"])
+        .env("LAT_JIT", "1")
+        .env("LAT_JIT_STATS", "1")
+        .output()
+        .expect("run lat");
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    let entries = err
+        .split_whitespace()
+        .position(|w| w == "entries")
+        .and_then(|at| err.split_whitespace().nth(at + 1))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    (stdout(&o).trim().to_string(), entries)
+}
+
+/// An element read in compiled code answers what the interpreter answers.
+///
+/// A walk calls `__lat_vec_at` (and `__lat_vec_len` for the bound) once per
+/// element per vector, so the compiled path answers both straight from the
+/// register file instead of dispatching through the interpreter's `Call` arm
+/// (`Machine::jit_call`). That shortcut is only safe if it is the *same* read:
+/// the bound, the trap and the value all come from `vecbuf::element_at`. This
+/// test is what says so, on a program whose loop is a body — the counters must
+/// show the body was entered, or the two sides would be the same executor twice.
+#[test]
+fn a_compiled_walk_reads_what_the_interpreter_reads() {
+    let src = r#"
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    let mut xs: own Vec[u64] = Vec::new();
+    let mut i = 0u64;
+    while i < n {
+        xs.push(i * 3u64);
+        i = i + 1u64;
+    }
+    let mut sum = 0u64;
+    let mut hits = 0u64;
+    let mut k = 0u64;
+    while k < n {
+        if k < xs.len() {
+            let v = xs[k];
+            if v == k * 3u64 {
+                sum = sum + v;
+                hits = hits + 1u64;
+            }
+        }
+        k = k + 1u64;
+    }
+    xs.free();
+    println!("{} {} {}", sum, hits, n);
+}
+"#;
+    let plain = {
+        let p = scratch("walk-vm", src);
+        let o = lat(&["run", p.to_str().unwrap(), "--arg", "5"]);
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        stdout(&o).trim().to_string()
+    };
+    let (compiled, entries) = run_jit("walk-jit", src);
+    assert!(
+        entries > 0,
+        "no body was entered, so this test compared nothing: {compiled:?} vs {plain:?}"
+    );
+    assert_eq!(compiled, plain, "compiled and interpreted walks disagree");
+}
+
 fn check(name: &str, src: &str) -> String {
     let p = scratch(name, src);
     let o = lat(&["check", p.to_str().unwrap()]);
@@ -368,6 +440,85 @@ pub fn main() -> i64 {
     let vm: i64 = run("get", src).parse().unwrap();
     assert_eq!(vm, 26);
     assert_eq!(native("get", src), vm, "the two executors agree");
+}
+
+/// `v[i]` reads an element where the bounds obligation was discharged by the
+/// enclosing guard (DEVIATIONS D-98).
+///
+/// Until D-98 the read lowered to a raw `Op::Read` at the *handle*, which is the
+/// object `{len, cap, data, elem_size, kind}` — so `v[8]` read the header, `v[9]`
+/// left the object's 64 bytes and trapped, and both executors were wrong in the
+/// same way, which is why no differential test saw it. The read is now the same
+/// runtime builtin `Vec::get` answers with, and the two executors agree on the
+/// elements, the trap and the answer.
+#[test]
+fn index_reads_an_element_through_the_runtime() {
+    let src = r#"
+pub fn main(n: u64) -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  let mut i = 0u64;
+  while i < n {
+    v.push(i * 10u64);
+    i = i + 1u64;
+  }
+  let mut k = 0u64;
+  let mut acc = 0u64;
+  while k < n {
+    if k < v.len() {
+      acc = acc + v[k];
+    }
+    k = k + 1u64;
+  }
+  v.free();
+  acc as i64
+}
+"#;
+    let p = scratch("index_lir", src);
+    let o = lat(&["view", "--lir", p.to_str().unwrap()]);
+    let lir = stdout(&o);
+    assert!(
+        lir.contains("__lat_vec_at"),
+        "the element read is the runtime's: {lir}"
+    );
+    assert!(
+        !lir.contains("Load {"),
+        "and it is not a raw load at the handle: {lir}"
+    );
+    let p = scratch("index10", src);
+    let o = lat(&["run", p.to_str().unwrap(), "--arg", "10"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "450", "0+10+…+90");
+    let q = scratch("index9", src);
+    let o = lat(&["run", q.to_str().unwrap(), "--arg", "9"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(
+        stdout(&o).trim(),
+        "360",
+        "nine elements, and the block grew twice"
+    );
+}
+
+/// `v[i] = e` is refused rather than silently writing the handle's header: the
+/// vector runtime has no element-write accessor (DEVIATIONS D-98).
+#[test]
+fn index_assignment_into_a_vector_is_refused() {
+    let src = r#"
+pub fn main(n: u64) -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(n);
+  if 0u64 < v.len() {
+    v[0] = n + 1u64;
+  }
+  v.free();
+  n as i64
+}
+"#;
+    let out = check("index-store", src);
+    assert!(out.contains("VEC_ELEMENT"), "{out}");
+    assert!(
+        out.contains("no element write"),
+        "the refusal names the reason: {out}"
+    );
 }
 
 /// `pop(&mut self) -> Option[T]` takes the last element, in order, and reports

@@ -189,6 +189,27 @@ pub enum LirInstr {
         rhs: LirValue,
         ty: LirTy,
     },
+    /// `lhs op k`: a binary operation whose right operand is a literal.
+    ///
+    /// Erasure emits `Const` + `Bin` for `i + 1u64`, and the interpreter pays two
+    /// dispatches, two region-slot writes and two reads for what is one
+    /// operation. A literal is data, not a value: it has no address, nothing to
+    /// take ownership of, and nothing to move across an edge, so it can travel
+    /// inside the instruction instead of being materialised in a slot first
+    /// (`docs/SPECIALISATION.md`, S1 — the class called "operand from the
+    /// instruction" in the literature).
+    ///
+    /// This is not a peephole that two backends may spell differently: both
+    /// lower *this* instruction, and `lit_ty` is the type the folded `Const`
+    /// declared, so the VM rounds the operand exactly as the `Const` would have
+    /// and the emitter types it identically.
+    BinK {
+        op: String,
+        lhs: LirValue,
+        k: LitVal,
+        lit_ty: LirTy,
+        ty: LirTy,
+    },
     /// A three-operand arithmetic operation. In particular, `ffma` must keep
     /// its addend; lowering it to `Bin` silently changes the operation.
     Tern {
@@ -363,7 +384,10 @@ impl LirInstr {
     pub fn family(&self) -> &'static str {
         match self {
             LirInstr::Const(..) | LirInstr::Copy(_) => "move",
-            LirInstr::Bin { .. } | LirInstr::Tern { .. } | LirInstr::Un { .. } => "arith",
+            LirInstr::Bin { .. }
+            | LirInstr::BinK { .. }
+            | LirInstr::Tern { .. }
+            | LirInstr::Un { .. } => "arith",
             LirInstr::Cast { .. } => "cast",
             LirInstr::Alloca { .. } | LirInstr::Alloc { .. } | LirInstr::Free(_) => "alloc",
             LirInstr::Load { .. }
@@ -382,6 +406,92 @@ impl LirInstr {
             LirInstr::Runtime { .. } => "runtime",
             LirInstr::FoldBegin { .. } | LirInstr::FoldNext { .. } => "fold",
             LirInstr::ParJoin { .. } | LirInstr::ValuedParJoin { .. } => "join",
+        }
+    }
+
+    /// Append every value this instruction **reads**, in operand order.
+    ///
+    /// This is the one statement of "which values does an instruction consume".
+    /// Two things depend on it and must not disagree: the validator, which
+    /// refuses an instruction that reads a value its region has not defined yet
+    /// (`lattice_lir::erase`), and the VM, which moves a value out of its slot
+    /// instead of copying it when that read is the value's last one
+    /// (`lattice_vm::machine`). A wrong answer here is not a slow program, it is
+    /// a program that reads a slot it already emptied, so the match is
+    /// exhaustive on purpose: a new instruction has to say what it reads.
+    ///
+    /// A *defined* value is not a read: `results` names what the instruction
+    /// writes, and `Construct`'s `args` is the list it consumes.
+    pub fn reads_into(&self, out: &mut Vec<LirValue>) {
+        match self {
+            LirInstr::Const(..)
+            | LirInstr::Alloca { .. }
+            | LirInstr::Alloc { .. }
+            | LirInstr::FoldBegin { .. }
+            | LirInstr::FoldNext { .. }
+            | LirInstr::ParJoin { .. } => {}
+            LirInstr::Copy(value)
+            | LirInstr::Free(value)
+            | LirInstr::Len(value)
+            | LirInstr::Zeroize(value) => out.push(*value),
+            LirInstr::Offset { base, index, .. }
+            | LirInstr::Load {
+                ptr: base, index, ..
+            }
+            | LirInstr::FieldStore {
+                base, value: index, ..
+            } => {
+                out.push(*base);
+                out.push(*index);
+            }
+            LirInstr::MakeSlice {
+                base, begin, end, ..
+            } => {
+                out.push(*base);
+                out.push(*begin);
+                out.push(*end);
+            }
+            LirInstr::SliceAt {
+                base,
+                begin,
+                length,
+                ..
+            } => {
+                out.push(*base);
+                out.push(*begin);
+                out.push(*length);
+            }
+            LirInstr::Bin { lhs, rhs, .. } => {
+                out.push(*lhs);
+                out.push(*rhs);
+            }
+            LirInstr::BinK { lhs, .. } => out.push(*lhs),
+            LirInstr::Tern {
+                lhs, rhs, addend, ..
+            } => {
+                out.push(*lhs);
+                out.push(*rhs);
+                out.push(*addend);
+            }
+            LirInstr::Un { operand, .. } | LirInstr::Cast { value: operand, .. } => {
+                out.push(*operand);
+            }
+            LirInstr::Store {
+                ptr, index, value, ..
+            }
+            | LirInstr::Update {
+                ptr, index, value, ..
+            } => {
+                out.push(*ptr);
+                out.push(*index);
+                out.push(*value);
+            }
+            LirInstr::Field { base, .. } => out.push(*base),
+            LirInstr::Construct { args, .. }
+            | LirInstr::Reduce { args, .. }
+            | LirInstr::Runtime { args, .. }
+            | LirInstr::ValuedParJoin { args, .. } => out.extend(args.iter().copied()),
+            LirInstr::Call { args, .. } => out.extend(args.iter().map(|(value, _)| *value)),
         }
     }
 }
@@ -482,6 +592,25 @@ impl LirFn {
     }
 }
 
+/// A `#[repr("C")]` aggregate resolved to what an executor actually reads.
+///
+/// `LirTy::Struct` carries a name, a size and an alignment, and `LayoutEnv`
+/// explains it with *surface* types and layout rules. Those are frontend data: an
+/// executor needs the answer, not the derivation — the byte offset and the stored
+/// type of every field. Keeping the answer on the program is also what lets a
+/// bundle carry a program without carrying the frontend (`lattice_lir::payload`,
+/// `docs/DIRECTION.md` §11).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Agg {
+    /// Whether the aggregate has an L4 layout at all. Only a `repr(C)` aggregate
+    /// has an image in the arena; an enum or a bare struct is a value
+    /// (DEVIATIONS D-79).
+    pub repr_c: bool,
+    /// `(byte offset, stored type)` of each retained field, in declaration order.
+    /// An erased field has no offset and is absent.
+    pub fields: Vec<(u32, LirTy)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LirProgram {
     pub functions: Vec<LirFn>,
@@ -492,9 +621,75 @@ pub struct LirProgram {
     /// apart — which is exactly what an aggregate materialised in the arena
     /// (D-79 step 4) needs for `Debug`, equality and hashing.
     pub layouts: crate::layout::LayoutEnv,
+    /// `layouts` resolved into what the executor reads. Derived, never a second
+    /// opinion: [`LirProgram::resolve_aggregates`] is the only writer, and it
+    /// computes from `layouts` alone.
+    pub aggregates: std::collections::BTreeMap<String, Agg>,
 }
 
 impl LirProgram {
+    /// Resolve `layouts` into `aggregates`.
+    ///
+    /// This is a cache of a computation, not a second source of truth: the field
+    /// types, the C11 offsets and the erased-field skipping are the same rules
+    /// `lattice_vm::machine` used to apply per read. A struct whose field types
+    /// have no layout resolves to an empty field list, which is what the executor
+    /// did with it before (`image_values` returned no values).
+    pub fn resolve_aggregates(&mut self) {
+        use crate::layout::{Layout, Repr};
+        let mut out = std::collections::BTreeMap::new();
+        for (name, (repr, fields)) in &self.layouts.structs {
+            let mut sizes = Vec::with_capacity(fields.len());
+            let mut laid_out = true;
+            for field in fields {
+                match self.layouts.layout(field) {
+                    Some(l) => sizes.push(l),
+                    None => {
+                        laid_out = false;
+                        break;
+                    }
+                }
+            }
+            let mut resolved = Vec::new();
+            if laid_out {
+                for (index, field) in fields.iter().enumerate() {
+                    let Some(offset) = Layout::field_offset(&sizes, index) else {
+                        break;
+                    };
+                    let Some(ty) = crate::erase::stored_lir_ty(field, &self.layouts) else {
+                        continue;
+                    };
+                    resolved.push((offset, ty));
+                }
+            }
+            out.insert(
+                name.clone(),
+                Agg {
+                    repr_c: *repr == Repr::C,
+                    fields: resolved,
+                },
+            );
+        }
+        // An aggregate with no L4 layout — an enum, or a struct without
+        // `repr(C)` — has no fields to address, and the payload must still be able
+        // to answer for the name a value carries. Same for any name the program
+        // mentions that the environment does not define: the answer is "no image,
+        // no fields", which is what the executor did with it before.
+        for name in &self.layouts.aggregates {
+            out.entry(name.clone()).or_insert(Agg {
+                repr_c: false,
+                fields: Vec::new(),
+            });
+        }
+        for name in crate::payload::struct_names(self) {
+            out.entry(name).or_insert(Agg {
+                repr_c: false,
+                fields: Vec::new(),
+            });
+        }
+        self.aggregates = out;
+    }
+
     pub fn find(&self, hash: &str) -> Option<&LirFn> {
         self.functions.iter().find(|f| f.hash.hex == hash)
     }

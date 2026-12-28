@@ -7,26 +7,43 @@
 # single `cargo test -p … --test …` / one `lat run`), and run this once before a
 # commit.
 #
-#   scripts/gates.sh            all gates (~6-7 minutes)
-#   scripts/gates.sh --quick    the cheap subset (~30 s): build, fmt, clippy,
+#   scripts/gates.sh            all gates (~2 minutes warm)
+#   scripts/gates.sh --quick    the cheap subset (~15 s): build, fmt, clippy,
 #                               VM unit tests, audit-repo, native-check
+#   GATE_TIMEOUT=60 ...         per-step limit (default 240 s); a step that hits
+#                               it stops the run, because a hung binary pins a
+#                               core and the later rows then measure the scheduler
 #
-# The profile of the full run on this machine (2 cores), so the cost is not a
-# surprise. After the suite runner was deduplicated and parallelised:
+# The profile of the full run on this machine (2 cores, warm target directory),
+# so the cost is not a surprise. After the suite runner was deduplicated and
+# parallelised:
 #
-#   workspace tests   ~165 s   every CLI test spawns a `lat` process; the test
+#   workspace tests    ~55 s   every CLI test spawns a `lat` process (it also
+#                              runs the VM unit tests, so the full profile does
+#                              not run them twice); the test
 #                              binaries already run two at a time (`cargo test`
 #                              defaults to one thread per core, which measures at
 #                              the floor here: `--test-threads=1/2/4/8` on
 #                              `--test derive` is 20.0/9.7/10.9/10.4 s)
-#   semantic suites    ~103 s  was ~190 s: the 33 suites name 67 checks over 38
+#   semantic suites    ~23 s   was ~190 s before the runner deduplicated the
+#                              targets: the 33 suites name 67 checks over 38
 #                              distinct targets, so each target now runs once
 #                              and the checks run on a pool of `LAT_SUITE_JOBS`
 #                              workers (default: one per core, `1` = serial)
-#   native-check         ~14 s
-#   vm unit tests         ~5 s
-#   cli-inventory         ~5 s
-#   build/fmt/clippy/audit/conformance   < 3 s each
+#   vm unit tests        ~7 s   (quick profile only)
+#   cli-inventory        ~6 s
+#   build                ~4 s
+#   audit/native/cross/conformance/fmt   ≤ 2 s each
+#
+# Full profile warm, measured after the duplicate VM run was dropped: 89 s total
+# (build 1 s, fmt 1 s, clippy 1 s, workspace tests 54 s, audit/native/cross ≤ 2 s
+# each, semantic suites 23 s, cli-inventory 6 s, conformance ≤ 1 s).
+#
+# A cold target directory adds the build: ~2 min for the workspace in debug.
+# A run that is much slower than this is not the gate set — check for leftovers
+# first (`ps -eo pid,etimes,pcpu,args --sort=-pcpu | head`). Two orphaned test
+# binaries from a killed run have been observed holding both cores at 80 % and
+# turning this script into a half-hour job with no failing row to show for it.
 #
 # What is *not* free: the two heavy steps run the same targets twice by design
 # (`cargo test --workspace` for every target, then the §16 suites for their own
@@ -42,14 +59,38 @@
 #   LAT_SUITE_JOBS=1 lat test --suite all                  # suites strictly in order
 #   lat run /tmp/x.lat ; lat build /tmp/x.lat --target llvm -o /tmp/x.bin
 #
-# Exit status is 0 only if every step passed. The table is printed even when a
-# step fails, so one run shows every failure instead of the first one.
+# Exit status is 0 only if every step passed. Each step's row is printed as soon
+# as the step ends, and the table is printed again at the end, so one run shows
+# every failure instead of the first one — and a run in progress shows which step
+# it is on.
+#
+# Every step runs under `timeout $GATE_TIMEOUT` (default 240 s). A step that
+# exceeds it ends the run: a hung test binary pins a core, every later step then
+# measures the scheduler instead of the code, and twelve steps at the old 900 s
+# limit is a three-hour wait with no answer at the end. The timeout prints the
+# processes holding the cores, so the leftovers can be killed before a re-run. If a step does time out, look for its binary with
+# `ps -eo pid,etimes,pcpu,args | sort -k3 -nr | head` before re-running: a killed
+# runner can leave test processes behind, and they keep the cores busy.
 set -u
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 1
 
 export PATH="$HOME/.local/bin:$PATH"
+
+# One run at a time in one checkout. A second `gates.sh` does not fail loudly: it
+# blocks on Cargo's target-directory lock with no output at all, which is
+# indistinguishable from a hang — and that is exactly what an interrupted run
+# leaves behind (the runner dies, its `cargo test` children keep the lock). The
+# lock is held by an open descriptor, so it is released when this process dies.
+lock="${TMPDIR:-/tmp}/lattice-gates-$(printf '%s' "$root" | cksum | cut -d' ' -f1).lock"
+exec 9>"$lock" || exit 4
+if ! flock -n 9; then
+    echo "gates: another run in this checkout holds $lock" >&2
+    echo "gates: wait for it, or stop it — a longer timeout does not help:" >&2
+    echo "gates:   ps -eo pid,etimes,args | grep -E 'gates.sh|cargo' | grep -v grep" >&2
+    exit 4
+fi
 
 quick=0
 [ "${1:-}" = "--quick" ] && quick=1
@@ -60,6 +101,7 @@ fail=0
 rows=()
 
 skip=0
+stopped=0
 
 # Exit status 3 means "this environment cannot answer": the gate is reported as
 # `skipped`, not as a pass and not as a failure. A green row for a tool that never
@@ -70,24 +112,55 @@ run() {
     shift
     local log
     log=$(mktemp)
-    local start end status rc
+    local start end status rc row
+    # 240 s is ~25x the slowest *measured* step (workspace tests, ~95 s on a warm
+    # target directory), so a step that reaches it is stuck, not slow. The steps
+    # that compile the tree are the exception: on a cold `target/` the same test
+    # step spends minutes in `rustc` before it runs anything, and a 240 s limit
+    # kills it while it is working. Those steps pass `LIMIT=`, which is
+    # `GATE_SLOW_TIMEOUT` (default 900 s) — and they print that they are compiling,
+    # so a run that is waiting is distinguishable from a run that has hung.
+    local limit=${LIMIT:-${GATE_TIMEOUT:-240}}
+    if [ -n "${LIMIT:-}" ]; then
+        echo "... $name: compiling, limit ${limit}s (a cold target directory is minutes)"
+    fi
     start=$(date +%s)
-    if "$@" >"$log" 2>&1; then
+    timeout "$limit" "$@" >"$log" 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
         status=ok
         pass=$((pass + 1))
+    elif [ "$rc" -eq 3 ]; then
+        status=skipped
+        skip=$((skip + 1))
+    elif [ "$rc" -eq 124 ]; then
+        status="TIMEOUT"
+        fail=$((fail + 1))
+        stopped=1
+        echo "--- $name exceeded ${limit}s and was killed ---" >&2
     else
-        rc=$?
-        if [ "$rc" -eq 3 ]; then
-            status=skipped
-            skip=$((skip + 1))
-        else
-            status=FAILED
-            fail=$((fail + 1))
-        fi
+        status=FAILED
+        fail=$((fail + 1))
     fi
     end=$(date +%s)
-    rows+=("$(printf '%-34s %-7s %4ss' "$name" "$status" "$((end - start))")")
-    if [ "$status" = FAILED ]; then
+    row=$(printf '%-34s %-7s %4ss' "$name" "$status" "$((end - start))")
+    rows+=("$row")
+    # Print as it happens: a run that is going to take six minutes should say
+    # which minute it is in.
+    echo "$row"
+    # A hung step pins a core; every later step would then measure the scheduler
+    # instead of the code, and the run would take the rest of the limit times the
+    # number of steps for no answer. Stop here and say so.
+    if [ "$stopped" = 1 ]; then
+        echo
+        printf '%s\n' "${rows[@]}"
+        echo
+        echo "stopped after \`$name\` timed out at ${limit}s; not running the rest"
+        echo "leftovers pinning a core (kill them before re-running):"
+        ps -eo pid,etimes,pcpu,args --sort=-pcpu 2>/dev/null | head -4
+        exit 1
+    fi
+    if [ "$status" = FAILED ] || [ "$status" = TIMEOUT ]; then
         echo "--- $name failed; tail of $log ---" >&2
         tail -25 "$log" >&2
         # A missing linker flag looks like a code failure in every step at once,
@@ -100,18 +173,28 @@ run() {
     fi
 }
 
+# The steps that compile the tree: cold `target/` is minutes of `rustc`, not a
+# hang, so they get `GATE_SLOW_TIMEOUT` (default 900 s) instead of `GATE_TIMEOUT`.
+run_slow() {
+    LIMIT=${GATE_SLOW_TIMEOUT:-900} run "$@"
+}
+
 # The CLI binary is shared by every step below, so build it once.
-run "build (workspace)" cargo build --offline --workspace
+run_slow "build (workspace)" cargo build --offline --workspace
 
 # `cargo fmt` and `cargo clippy` are not in the PyPI wheel; these two scripts
 # assemble the same components from npm (`scripts/rust-toolchain.sh`) and run
 # them exactly as Cargo would, or say so with exit 3 when that is impossible.
 run "fmt" bash scripts/fmt-check.sh
 run "clippy -D warnings" bash scripts/clippy-check.sh
-run "vm unit tests" cargo test --offline -p lattice-vm --lib
+# The VM unit tests are one of the workspace targets, so the full profile runs
+# them once, inside `workspace tests`; the quick profile needs them on their own.
+if [ "$quick" -eq 1 ]; then
+    run_slow "vm unit tests" cargo test --offline -p lattice-vm --lib
+fi
 
 if [ "$quick" -eq 0 ]; then
-    run "workspace tests" cargo test --workspace --offline --all-targets
+    run_slow "workspace tests" cargo test --workspace --offline --all-targets
 fi
 
 run "audit-repo" "$lat" audit-repo

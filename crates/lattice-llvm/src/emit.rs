@@ -1462,7 +1462,7 @@ fn emit_io_write(e: &mut Emitter, args: &[(u32, LirTy)], dst: Option<u32>) {
 /// The address an operand denotes. A slice is a `{ ptr, i64 }` value whose
 /// first field is the address, so every consumer of the address extracts it —
 /// the length rides in the value instead of beside it (DEVIATIONS D-01.4).
-fn operand_ptr(e: &mut Emitter, value: u32, tag: u32) -> String {
+fn operand_ptr(e: &mut Emitter, value: u32, tag: &str) -> String {
     if matches!(e.types.get(&value), Some(LirTy::Slice { .. })) {
         let _ = writeln!(
             e.out,
@@ -1505,8 +1505,15 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         return;
     };
     // Keep the established result-based spelling for valued instructions;
-    // only void instructions need the independent temporary counter.
-    let tag = dst.unwrap_or(temporary);
+    // only void instructions need the independent temporary counter — and that
+    // counter must not be spelled like a value id. It used to be: `%saddr34`
+    // named both a valued `MakeSlice` whose result is value 34 and a void
+    // `SliceAt` whose temporary happened to be 34, and clang answered with
+    // "multiple definition of local value". Two namespaces, two spellings.
+    let tag = match dst {
+        Some(v) => v.to_string(),
+        None => format!("t{temporary}"),
+    };
     let d = |n: &str| match dst {
         Some(v) => format!("%v{v}"),
         None => format!("%{n}_tmp{temporary}"),
@@ -1622,6 +1629,36 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 _ => format!("add {} %v{v}, 0", ir_ty(&t)),
             };
             let _ = writeln!(e.out, "  {} = {body}", d("copy"));
+        }
+        // A literal erasure folded into its operation (S1). The lowering is the
+        // one for the pair it replaces — materialise the constant, then run the
+        // ordinary binary emitter — so neither the emitted code nor the native
+        // answer can depend on whether the fold happened, and there is no second
+        // implementation of `add`/`cmp`/trap helpers to keep in step. LLVM folds
+        // an immediate back into the instruction by itself.
+        LirInstr::BinK {
+            op,
+            lhs,
+            k,
+            lit_ty,
+            ty,
+        } => {
+            let Some(literal) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a folded literal");
+                return;
+            };
+            emit_instr(
+                e,
+                &LirInstr::Const(k.clone(), lit_ty.clone()),
+                Some(literal),
+            );
+            let pair = LirInstr::Bin {
+                op: op.clone(),
+                lhs: *lhs,
+                rhs: literal,
+                ty: ty.clone(),
+            };
+            emit_instr(e, &pair, dst);
         }
         LirInstr::Bin { op, lhs, rhs, ty } => {
             let v = d("bin");
@@ -1785,11 +1822,11 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             // Integer arithmetic. Note the `checked` modes: they lower to the plain
             // operation, because the overflow case is excluded by a discharged
             // certificate, not by a runtime branch (§11.2).
-            let instr = if matches!(op.as_str(), "add" | "addChecked" | "addWrap") {
+            let instr = if matches!(op.as_str(), "add" | "addChecked" | "addWrap" | "addNocheck") {
                 "add"
-            } else if matches!(op.as_str(), "sub" | "subChecked" | "subWrap") {
+            } else if matches!(op.as_str(), "sub" | "subChecked" | "subWrap" | "subNocheck") {
                 "sub"
-            } else if matches!(op.as_str(), "mul" | "mulChecked" | "mulWrap") {
+            } else if matches!(op.as_str(), "mul" | "mulChecked" | "mulWrap" | "mulNocheck") {
                 "mul"
             } else if op == "div" {
                 if matches!(ty, LirTy::Int { signed: false, .. }) {
@@ -1931,7 +1968,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 return;
             }
             match op.as_str() {
-                "neg" => {
+                // `negNocheck` is the certified negation (P3): the receipt
+                // excluded the overflow, so the plain instruction is the answer.
+                "neg" | "negNocheck" => {
                     // `0 - x` is the negation for both signednesses; the operand
                     // order is reversed, which the validator does not care about,
                     // but the instruction and its type are checked.
@@ -2160,7 +2199,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, ty.clone());
             }
             let size = ty.size().unwrap_or(1).max(1);
-            let base = operand_ptr(e, *ptr, tag);
+            let base = operand_ptr(e, *ptr, &tag);
             let _ = writeln!(e.out, "  %off{d} = mul i64 %v{index}, {size}", d = tag);
             let _ = writeln!(
                 e.out,
@@ -2181,7 +2220,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             ty,
         } => {
             let size = ty.size().unwrap_or(1).max(1);
-            let base = operand_ptr(e, *ptr, tag);
+            let base = operand_ptr(e, *ptr, &tag);
             let _ = writeln!(e.out, "  %soff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,
@@ -2221,7 +2260,26 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             if let Some(dst) = dst {
                 e.types.insert(dst, ty.clone());
             }
-            let size = ty.size().unwrap_or(8).max(1);
+            // The block *is* the aggregate's storage, so it has to cover the
+            // fields that are about to be stored into it. `ty` is normally the
+            // aggregate, but when the constructor's result is taken by
+            // reference the erasure keeps the reference type here, whose
+            // `size()` is one word — and the fields were then written past the
+            // end of the block. That is UB, and the optimiser acted on it: at
+            // `-O2` the derived-`cmp` fixture folded to `poison` and answered
+            // 96 where the VM answers 15 (`scripts/native-check.sh`, "vm ==
+            // llvm (derive)"), while `-O0` — everything this backend used to
+            // emit — happened to keep the extra word on the stack. The storage
+            // is the larger of the declared type and the end of the last field;
+            // a block that is too large is harmless, one that is too small is
+            // not.
+            let fields_end = args
+                .iter()
+                .zip(fields.iter())
+                .map(|(_, field)| u64::from(field.offset) + u64::from(field.ty.size().unwrap_or(8)))
+                .max()
+                .unwrap_or(0);
+            let size = u64::from(ty.size().unwrap_or(8)).max(1).max(fields_end);
             e.spill(format!(
                 "{v} = alloca i8, i64 {size}, align 64 ; nargs {nargs}"
             ));
@@ -2269,7 +2327,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 );
             }
             let size = elem.size().unwrap_or(1).max(1);
-            let from = operand_ptr(e, *base, tag);
+            let from = operand_ptr(e, *base, &tag);
             let _ = writeln!(e.out, "  %sbeg{tag} = mul i64 %v{begin}, {size}");
             let _ = writeln!(
                 e.out,
@@ -2302,7 +2360,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             // A typed `gep` scales the index by the element size exactly as the
             // VM's `Offset` does.
-            let from = operand_ptr(e, *base, tag);
+            let from = operand_ptr(e, *base, &tag);
             let _ = writeln!(
                 e.out,
                 "  {v} = getelementptr inbounds {}, ptr {from}, i64 %v{index}",
@@ -2379,7 +2437,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, result.clone());
             }
             let size = ty.size().unwrap_or(1).max(1);
-            let from = operand_ptr(e, *ptr, tag);
+            let from = operand_ptr(e, *ptr, &tag);
             let _ = writeln!(e.out, "  %usoff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,
@@ -3230,7 +3288,7 @@ mod tests {
     use super::*;
     use crate::verify::verify_ir;
     use lattice_ast::Hash;
-    use lattice_lir::lir::LirRegion;
+    use lattice_lir::lir::{LirField, LirRegion};
 
     fn emit_for_test(program: &LirProgram, opts: &EmitOptions) -> String {
         super::emit_module(program, opts).expect("test emission")
@@ -3263,6 +3321,7 @@ mod tests {
             }],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 
@@ -3382,6 +3441,51 @@ mod tests {
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("alloca i8, i64 16, align 64"));
+    }
+
+    /// A constructor whose declared type is a *reference* to the aggregate —
+    /// which is what erasure keeps when the temporary is taken by `&` — still
+    /// stores its fields at their layout offsets, so its block has to be as
+    /// large as the aggregate, not as large as a pointer. It was not: the second
+    /// field was written one word past the end of an 8-byte block. That is UB,
+    /// and `-O2` folded the answer of the derived-`cmp` fixture to `poison`
+    /// (DEVIATIONS D-94); `-O0` only survived because the extra stack word
+    /// happened to be there.
+    #[test]
+    fn an_aggregate_block_covers_every_field_it_stores() {
+        let mut p = program(
+            vec![
+                LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty()),
+                LirInstr::Const(lattice_ast::core::LitVal::Int(2), ty()),
+                LirInstr::Construct {
+                    ty: LirTy::Ptr {
+                        to: Box::new(ty()),
+                        mutable: false,
+                    },
+                    variant: None,
+                    nargs: 2,
+                    args: vec![0, 1],
+                    fields: vec![
+                        LirField {
+                            offset: 0,
+                            ty: ty(),
+                        },
+                        LirField {
+                            offset: 8,
+                            ty: ty(),
+                        },
+                    ],
+                },
+            ],
+            vec![None, None, Some(2)],
+            LirTerm::Ret(vec![2], Vec::new()),
+        );
+        p.functions[0].regions[0].label = "construct".into();
+        let ir = emit_for_test(&p, &EmitOptions::default());
+        assert!(
+            ir.contains("alloca i8, i64 16, align 64 ; nargs 2"),
+            "the block must cover the field at offset 8:\n{ir}"
+        );
     }
 
     #[test]

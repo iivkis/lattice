@@ -362,6 +362,7 @@ impl Native {
                 .collect(),
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         };
         let ir = emit_module(
             &program,

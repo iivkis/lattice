@@ -7,10 +7,17 @@ use crate::verify::verify_ir;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::lir::LirProgram;
-use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The optimiser level this backend asks clang for.
+///
+/// One place, because it is a property of the toolchain and not of a target:
+/// every compiled artefact (executable, shared library, static archive,
+/// freestanding object) is the same IR, so it deserves the same treatment.
+/// `LlvmIr` never reaches clang and has no level of its own.
+const OPT_LEVEL: &str = "-O2";
 
 /// What to build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -720,11 +727,10 @@ impl HostedRuntime {
     }
 }
 
-impl Drop for HostedRuntime {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
+// No `Drop`: the file is keyed by the digest of its own content, so deleting it
+// would only make the next build pay for the compiler's cache miss again (see
+// `write_hosted_runtime`). It is one small file in the temporary directory, and
+// the operating system reclaims that directory on its own schedule.
 
 /// Whether the module calls into the hosted runtime.
 ///
@@ -761,40 +767,56 @@ pub fn hosted_runtime_for(ir: &str) -> Result<Option<HostedRuntime>, Diagnostic>
     write_hosted_runtime().map(Some)
 }
 
+/// Write the hosted runtime to a **content-addressed** file and keep it there.
+///
+/// The name used to be unique per build (`<pid>-<instance>`), which looks like
+/// good hygiene and is in fact expensive: a C compiler keys its cache by the
+/// *path* of its inputs, so every build re-compiled this file from scratch.
+/// Measured on `hello.lat`, `clang -O2 hello.ll <runtime> -o out`: **211-216 ms**
+/// with a fresh path against **45 ms** with a stable one, on a `lat build
+/// --target llvm` total of 244 ms — that is, ~170 ms of every build was a
+/// self-inflicted cache miss. Naming the file after the digest of its own source
+/// fixes it without introducing staleness: different source, different name, so a
+/// hit is always a hit. The file is deliberately left in place (it is a cache
+/// entry, not a temporary); a build that finds it reuses it.
 fn write_hosted_runtime() -> Result<HostedRuntime, Diagnostic> {
-    for _ in 0..128 {
-        let id = RUNTIME_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "lattice-hosted-runtime-{}-{id}.c",
-            std::process::id()
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(HOSTED_RUNTIME_C.as_bytes()) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(backend_error(format!(
-                        "cannot write hosted runtime `{}`: {error}",
-                        path.display()
-                    )));
-                }
-                return Ok(HostedRuntime { path });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(backend_error(format!(
-                    "cannot create hosted runtime `{}`: {error}",
-                    path.display()
-                )))
-            }
-        }
+    let digest = lattice_ast::hash::hash_str(HOSTED_RUNTIME_C);
+    let path = std::env::temp_dir().join(format!("lattice-hosted-runtime-{}.c", &digest.hex[..16]));
+    // The name carries the guarantee; the length is a cheap second check that
+    // the file was not truncated by an interrupted writer.
+    let complete = std::fs::metadata(&path)
+        .map(|meta| meta.len() == HOSTED_RUNTIME_C.len() as u64)
+        .unwrap_or(false);
+    if complete {
+        return Ok(HostedRuntime { path });
     }
-    Err(backend_error(
-        "cannot allocate a unique hosted runtime source path",
-    ))
+    // Write through a unique staging name and rename: the cache entry appears
+    // atomically, so a concurrent build never sees a half-written source, and a
+    // build that loses the race simply uses the winner's file.
+    let id = RUNTIME_SOURCE_ID.fetch_add(1, Ordering::Relaxed);
+    let staging = std::env::temp_dir().join(format!(
+        "lattice-hosted-runtime-{}-{id}.part",
+        std::process::id()
+    ));
+    let written =
+        std::fs::write(&staging, HOSTED_RUNTIME_C.as_bytes()).and_then(|()| match std::fs::rename(
+            &staging, &path,
+        ) {
+            Ok(()) => Ok(()),
+            Err(error) if path.exists() => {
+                let _ = error;
+                Ok(())
+            }
+            Err(error) => Err(error),
+        });
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&staging);
+        return Err(backend_error(format!(
+            "cannot write hosted runtime `{}`: {error}",
+            path.display()
+        )));
+    }
+    Ok(HostedRuntime { path })
 }
 
 impl Artifacts {
@@ -889,6 +911,17 @@ pub fn build(
     };
     let object_path = format!("{out}.o");
     let mut cmd = Command::new(clang);
+    // Optimise what we emit. Without a flag clang compiles at `-O0`, so every
+    // native artefact this backend produced was unoptimised code: the measured
+    // price was 1.6-2.9x on `arith`, `structure` and `vec` (`docs/BENCH.md` §3,
+    // item 4), which is the difference between "native is the fast path" and
+    // "native is a different slow path". The reason `-O` was absent was never a
+    // decision, and the one defect that lived here - D-91, an `alloca` inside a
+    // loop that only `-O0` made fatal - was an IR defect fixed in `emit.rs`
+    // (aggregate slots now live in the entry block), not a reason to keep the
+    // optimiser off. `-O2` is what the `native -O2` column in `BENCH.md` has
+    // been measuring all along.
+    cmd.arg(OPT_LEVEL);
     match target {
         BuildTarget::Exe => {
             cmd.arg(&ll_path);
@@ -987,6 +1020,7 @@ mod tests {
             }],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 
@@ -995,7 +1029,6 @@ mod tests {
             clang: None,
             opt: None,
             llc: None,
-            triple: None,
         }
     }
 
@@ -1176,6 +1209,7 @@ mod hosted_runtime_tests {
             }],
             exports,
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 
@@ -1371,6 +1405,7 @@ mod static_archive_tests {
             }],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 

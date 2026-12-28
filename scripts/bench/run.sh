@@ -20,12 +20,13 @@
 #                  `./f N`; its printed answer must equal the VM's, byte for byte.
 #   native work    the same minus `./f 1`.
 #   native -O2     the same program relinked from the emitted `.ll` with
-#                  `clang -O2`. It is a separate column because `lat build`
-#                  passes clang **no** `-O` flag (`crates/lattice-llvm/src/
-#                  driver.rs`, the `BuildTarget::Exe` arm), so the shipped
-#                  native executable is clang's `-O0` output. The column answers
-#                  "how much of the gap is the missing optimizer"; it is not
-#                  what `lat build` currently produces.
+#                  `clang -O2`. `lat build` did not pass clang any `-O` flag
+#                  until 2026-12-28, so the shipped executable used to be
+#                  clang's `-O0` output and this column answered "how much of the
+#                  gap is the missing optimizer" (`docs/BENCH.md` §2.12). The
+#                  driver now passes `-O2` (DEVIATIONS D-94), so this column and
+#                  the shipped one should agree: the column is a cheap guard that
+#                  the flag stays, and the `-O0` numbers in the docs are history.
 #
 # Every command is run `--repeat` times and the **minimum** wall clock is kept:
 # a minimum is the least noisy estimator on a shared machine (the maximum is an
@@ -111,6 +112,8 @@ BENCHES=(
     "deque:40000:40000:push_front (O(len)) then pop_back"
     "string:30000:30000:push_str of 8 bytes per step"
     "structure:700000:700000:a Copy struct rebuilt every step"
+    "call:200000:200000:a loop that calls a function every step"
+    "dom:20000:20000:walk a document of nodes twice"
 )
 
 if [[ -n $only ]]; then

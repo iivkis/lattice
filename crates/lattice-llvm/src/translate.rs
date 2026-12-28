@@ -106,12 +106,14 @@ pub fn float_compare(predicate: &str) -> Option<Expected> {
 /// `div`, `mod` and the right shift depend on signedness; `add`, `sub`, `mul`,
 /// `shl` and the bitwise operations do not. The `*Checked`/`*Wrap` spellings are
 /// the same machine instruction — overflow is excluded by a discharged
-/// certificate or defined as wrapping, not by the opcode.
+/// certificate or defined as wrapping, not by the opcode. `*Nocheck` is the
+/// certified spelling: the receipt excluded the overflow, so the operation is
+/// the plain machine instruction and no trap path exists for it.
 pub fn integer_binop(op: &str, signed: bool) -> Option<Expected> {
     let mnemonic = match op {
-        "add" | "addChecked" | "addWrap" => "add",
-        "sub" | "subChecked" | "subWrap" => "sub",
-        "mul" | "mulChecked" | "mulWrap" => "mul",
+        "add" | "addChecked" | "addWrap" | "addNocheck" => "add",
+        "sub" | "subChecked" | "subWrap" | "subNocheck" => "sub",
+        "mul" | "mulChecked" | "mulWrap" | "mulNocheck" => "mul",
         "div" => {
             if signed {
                 "sdiv"

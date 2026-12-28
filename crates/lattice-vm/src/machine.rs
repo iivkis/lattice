@@ -6,8 +6,10 @@
 //! value, a double free or an exhausted budget all become a [`Trap`], which the
 //! caller turns into a diagnostic.
 
+use crate::fast::{Cmp, FastOp, FastTerm, IntOp};
 use crate::value::{canonicalize_nan, Value};
 use crate::ARENA_ALIGN;
+use lattice_ast::core::RegionId;
 use lattice_ast::core::{CmpPred, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
@@ -15,6 +17,7 @@ use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, Lir
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// What stopped execution.
@@ -284,6 +287,506 @@ pub struct RunOutcome {
     pub pending: Option<u32>,
 }
 
+/// How an unboxed integer chain (`crate::fast`) hands control back.
+enum FastExit {
+    /// The chain left the region it was planned for; the region is already bound
+    /// and the interpreter continues from it.
+    Next(u32),
+    /// The chain reached a return, with the values the interpreter would return.
+    Return(Vec<Value>, Vec<(usize, Value)>),
+}
+
+/// One `u64` operation of a chain, on 64-bit lanes.
+///
+/// The values of a chain are `u64` by construction (`crate::fast` plans nothing
+/// else), so the operation is a single-register one, and the 128-bit form only
+/// appears on the trap path, where the interpreter's `bin_u64` also reports the
+/// un-truncated number. The semantics are `bin_u64`'s, written out because the
+/// point of a chain is not to call a function that matches an opcode name per
+/// execution; `crates/lattice-vm/src/fast.rs` holds the two together with a
+/// differential test over the boundary values of `u64`.
+#[inline]
+pub(crate) fn fast_int(kind: IntOp, x: u64, y: u64) -> Result<u64, Trap> {
+    let overflow = |value: i128| {
+        Err(Trap::Overflow {
+            value,
+            bits: 64,
+            signed: false,
+        })
+    };
+    match kind {
+        IntOp::AddTrap => match x.checked_add(y) {
+            Some(v) => Ok(v),
+            None => overflow(x as i128 + y as i128),
+        },
+        IntOp::AddWrap => Ok(x.wrapping_add(y)),
+        IntOp::SubTrap => match x.checked_sub(y) {
+            Some(v) => Ok(v),
+            None => overflow(x as i128 - y as i128),
+        },
+        IntOp::SubWrap => Ok(x.wrapping_sub(y)),
+        IntOp::MulTrap => match x.checked_mul(y) {
+            Some(v) => Ok(v),
+            // The reported value is the *true* product: `bin_u64` takes it in
+            // `i128`, where two 64-bit operands wrap into a wider lane rather
+            // than into zero. `2 * 2^63` therefore traps with `2^64`, not `0`.
+            None => overflow(i128::wrapping_mul(x as i128, y as i128)),
+        },
+        IntOp::MulWrap => Ok(x.wrapping_mul(y)),
+        IntOp::And => Ok(x & y),
+        IntOp::Or => Ok(x | y),
+        IntOp::Xor => Ok(x ^ y),
+        // A shift amount of 64 or more shifts every bit out, which is what the
+        // interpreter computes (`wrap_to` after a 128-bit shift); 128 or more is
+        // the trap the general path reports.
+        IntOp::Shl => {
+            if y >= 128 {
+                return Err(Trap::Unsupported("shift out of range".into()));
+            }
+            Ok(if y >= 64 { 0 } else { x.wrapping_shl(y as u32) })
+        }
+        IntOp::Shr => {
+            if y >= 128 {
+                return Err(Trap::Unsupported("shift out of range".into()));
+            }
+            Ok(if y >= 64 { 0 } else { x.wrapping_shr(y as u32) })
+        }
+    }
+}
+
+/// What `LAT_JIT_STATS` measures: the second executor's own bookkeeping.
+///
+/// `LAT_STATS` counts what the interpreter did and must not see a compiled
+/// region, so the JIT has its own counters and its own switch. The interesting
+/// number is `steps`: it says how much of the program actually ran in machine
+/// code, which is what tells a slow benchmark apart from a refused region.
+#[derive(Clone, Debug, Default)]
+pub struct JitStats {
+    /// Regions entered in machine code.
+    pub entries: u64,
+    /// Steps executed inside machine code (each matches one interpreter step).
+    pub steps: u64,
+    /// Edges taken out of a compiled region into another region.
+    pub edges: u64,
+    /// Returns out of a compiled region.
+    pub returns: u64,
+    /// Traps raised by machine code (overflow, shift range, budget).
+    pub traps: u64,
+    /// Plans refused at compile time, and the reasons, by `compile`'s message.
+    pub refusals: BTreeMap<String, u64>,
+    /// Regions compiled, and regions answered by the process-wide cache (J4).
+    pub compiled: u64,
+    pub reused: u64,
+    /// Bytes of machine code the cache is holding, and the ones it turned away
+    /// because the budget was full.
+    pub bytes: usize,
+    pub uncached: u64,
+}
+
+impl JitStats {
+    /// The report `LAT_JIT_STATS=1` prints, in the shape `LAT_STATS` uses.
+    pub fn report(&self) -> String {
+        let mut out = String::new();
+        out.push_str("forced jit (LAT_JIT_STATS)\n");
+        out.push_str(&format!(
+            "  entries {} steps {} edges {} returns {} traps {}\n",
+            self.entries, self.steps, self.edges, self.returns, self.traps
+        ));
+        out.push_str(&format!(
+            "  compiled {} reused {} refused {} bytes {} uncached {}\n",
+            self.compiled,
+            self.reused,
+            self.refusals.values().sum::<u64>(),
+            self.bytes,
+            self.uncached
+        ));
+        for (reason, n) in &self.refusals {
+            out.push_str(&format!("  refused {n} x {reason}\n"));
+        }
+        out
+    }
+}
+
+/// What `LAT_STATS` measures (`docs/DEBUGGING.md`), and nothing else.
+///
+/// The counters are a developer aid, not part of the language or of the CLI
+/// contract: they are silent unless the switch is set, and the report says which
+/// mode produced it, because the timed mode measures the interpreter with a
+/// clock in the hot loop and that is not the same program.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    /// Instructions executed per `LirInstr::family()` (§15.1 opcode families).
+    pub families: BTreeMap<&'static str, u64>,
+    /// `Runtime` builtins by primitive name: `__lat_vec_push` and friends are
+    /// where a container-heavy program actually spends its time.
+    pub runtime: BTreeMap<String, u64>,
+    /// `Call` targets by symbol, for the same reason.
+    pub callees: BTreeMap<String, u64>,
+    /// Entries into a region, i.e. the transitions `docs/EXECUTION.md` §2
+    /// prices separately from instructions.
+    pub region_entries: u64,
+    /// `Machine::call`s, i.e. how many frames were built.
+    pub calls: u64,
+    /// The largest number of bound value slots any one frame reached.
+    pub max_frame_slots: usize,
+    /// Nanoseconds inside `exec` per family; only filled in timed mode.
+    pub nanos: BTreeMap<&'static str, u64>,
+    /// Whether `exec` was timed, i.e. whether `nanos` means anything.
+    pub timed: bool,
+    /// Wall clock of the whole `run`, filled by the caller.
+    pub elapsed: std::time::Duration,
+}
+
+impl Stats {
+    /// The report, one line per family ordered by count, then the builtins.
+    pub fn report(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let total: u64 = self.families.values().sum();
+        let _ = writeln!(
+            out,
+            "lat stats: {total} instructions, {} region entries, {} calls, max frame {} slots, \
+             {} steps{}",
+            self.region_entries,
+            self.calls,
+            self.max_frame_slots,
+            total,
+            if self.timed {
+                format!(" (timed, {} ms)", self.elapsed.as_millis())
+            } else {
+                format!(" ({} ms)", self.elapsed.as_millis())
+            }
+        );
+        let mut rows: Vec<(&str, u64, u64)> = self
+            .families
+            .iter()
+            .map(|(family, count)| {
+                (
+                    *family,
+                    *count,
+                    self.nanos.get(family).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let _ = writeln!(
+            out,
+            "{:<14} {:>12} {:>10} {:>8}",
+            "family", "count", "ns", "ns/op"
+        );
+        for (family, count, nanos) in rows {
+            let per = if count > 0 && self.timed {
+                format!("{:.1}", nanos as f64 / count as f64)
+            } else {
+                "-".to_string()
+            };
+            let total_ns = if self.timed {
+                nanos.to_string()
+            } else {
+                "-".to_string()
+            };
+            let _ = writeln!(out, "{family:<14} {count:>12} {total_ns:>10} {per:>8}");
+        }
+        for (label, map) in [("callees", &self.callees), ("runtime", &self.runtime)] {
+            if map.is_empty() {
+                continue;
+            }
+            let mut rows: Vec<(&String, &u64)> = map.iter().collect();
+            rows.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let _ = writeln!(out, "{label}:");
+            for (name, count) in rows {
+                let _ = writeln!(out, "  {name:<30} {count:>12}");
+            }
+        }
+        out
+    }
+}
+
+/// One call's place in the machine's slot array.
+///
+/// The ids are dense SSA names (`%0, %1, …`) that are function-scoped, so a
+/// frame is a **range** of one array: `Machine::slots[base + id]`. A slot that
+/// was never written is `None` (reading it is the same `UnboundValue` trap a
+/// missing map entry was).
+///
+/// A frame used to own its own `Vec`, drawn from a pool on the way in and
+/// returned on the way out. The array is one contiguous run of the stack instead,
+/// so the pool is gone, a frame costs no allocation at all, and the slots of
+/// neighbouring frames share cache lines instead of being scattered over the
+/// heap. The width is known before the call — see `frame_width` — so the frame is
+/// sized in one `resize` and no slot write has to ask whether the frame is long
+/// enough.
+#[derive(Clone, Copy, Debug, Default)]
+struct Frame {
+    base: usize,
+    width: usize,
+}
+
+/// The number of slots a function's frame needs: one past the largest value id
+/// the function names, in its parameters, its instructions, its terminators or
+/// its results.
+///
+/// Computed once, in `Machine::new`. A frame is sized from it at call entry, so
+/// the interpreter's slot access is an index and not a "is the frame long
+/// enough" decision per store (`docs/BENCH.md` §2.9).
+fn frame_width(f: &LirFn) -> usize {
+    let mut top: LirValue = 0;
+    let mut note = |v: LirValue| top = top.max(v);
+    let mut reads: Vec<LirValue> = Vec::new();
+    for (v, _) in &f.params {
+        note(*v);
+    }
+    for region in &f.regions {
+        for (v, _) in &region.params {
+            note(*v);
+        }
+        for i in 0..region.instrs.len() {
+            if let Some(v) = region.result_of(i) {
+                note(v);
+            }
+            reads.clear();
+            region.instrs[i].reads_into(&mut reads);
+            for v in &reads {
+                note(*v);
+            }
+        }
+        for v in term_reads_of(&region.term) {
+            note(*v);
+        }
+    }
+    top as usize + 1
+}
+
+/// Which exit arguments of one region may be **moved** out of their slot rather
+/// than copied into the next region's parameters.
+///
+/// Bit `i` is position `i` of the corresponding argument list; a list longer
+/// than [`EDGE_ARGS`] is never moved.
+#[derive(Clone, Copy, Debug, Default)]
+struct EdgeMoves {
+    jmp: u64,
+    then_arm: u64,
+    else_arm: u64,
+}
+
+/// A region together with the plan for its own exit.
+///
+/// The two are always wanted at the same moment — the interpreter enters a
+/// region and then leaves it by that region's terminator — so they are stored
+/// side by side: one table lookup per region entry, not two (`fib`, which is
+/// nothing but entries, is where a second lookup was measurable).
+#[derive(Clone, Copy)]
+struct RegionSlot<'p> {
+    region: &'p lattice_lir::lir::LirRegion,
+    moves: EdgeMoves,
+    /// Where this region's call plans start in `Machine::plans`: one entry per
+    /// call site, in the order the region reaches them, so a plan is an index
+    /// the machine can hold itself rather than a per-region vector it would
+    /// have to borrow from inside the interpreter loop.
+    plans: u32,
+}
+
+/// What a `Call` instruction's target turned out to be.
+///
+/// Every call used to test its target against each builtin family in turn — the
+/// `cap:` prefix, two runtime prefixes, the one `print!` name, the derived
+/// prefix — and then look the callee up in a `BTreeMap` by name. The answer is
+/// the same for the same instruction on every call, so it is a property of the
+/// program and is computed once, when the machine is built.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallPlan {
+    /// A target the machine did not classify. The tests run at call time, in
+    /// the order they always ran, so a name that is not a function still fails
+    /// with the error that chain produced.
+    Chain,
+    /// `cap:<name>`: a runtime grant check. Reads no arguments.
+    Cap,
+    /// The vector runtime (`__lat_vec_…`).
+    Vec,
+    /// `__lat_io_write`, the one write a `print!`/`println!` ends in.
+    Io,
+    /// The string runtime (`__lat_str_…`).
+    Str,
+    /// A schema-driven `__lat_derive_…` operation.
+    Derive,
+    /// A program function, already resolved to its index.
+    User(u32),
+}
+
+/// The plan for one call site, decided in the order the runtime used to decide.
+fn call_plan(target: &str, by_name: &BTreeMap<&str, usize>) -> CallPlan {
+    if target.starts_with("cap:") {
+        return CallPlan::Cap;
+    }
+    if crate::vecbuf::is_builtin(target) {
+        return CallPlan::Vec;
+    }
+    if target == "__lat_io_write" {
+        return CallPlan::Io;
+    }
+    if crate::strbuf::is_builtin(target) {
+        return CallPlan::Str;
+    }
+    if target.starts_with("__lat_derive_") {
+        return CallPlan::Derive;
+    }
+    match by_name.get(target) {
+        Some(index) => CallPlan::User(*index as u32),
+        None => CallPlan::Chain,
+    }
+}
+
+/// The arity up to which a call's arguments stay on the stack. Four covers every
+/// call site in the benchmarks and in the standard library's hot paths; a wider
+/// call takes the heap path it always took.
+const SMALL_ARGS: usize = 4;
+
+/// The longest edge argument list that is moved instead of copied: a bitmask is
+/// the whole plan, and a call with more arguments simply copies.
+const EDGE_ARGS: usize = 64;
+
+/// Whether position `i` of an arm whose plan is `mask` is a move.
+fn takes(mask: u64, i: usize) -> bool {
+    i < EDGE_ARGS && mask & (1 << i) != 0
+}
+
+/// Whether a `Value` of this type owns a `Vec` (or a `String`/byte buffer) that a
+/// clone has to duplicate. Only those are worth moving: for an `Int` a move and
+/// a copy cost the same, and `fib` — which moves nothing but scalars — got
+/// slower when the plan moved everything (`docs/EXECUTION.md` §3).
+fn copies_an_allocation(ty: &LirTy) -> bool {
+    matches!(ty, LirTy::Struct { .. } | LirTy::Arr { .. })
+}
+
+/// Compute, per region, which of its exit arguments are the **last read** of
+/// that value and can therefore be moved out of the slot instead of cloned.
+///
+/// A region's exit is a read like any other: `jmp R [v]` reads `v`. Copying it
+/// is what the SSA form makes unnecessary — the value is dead unless something
+/// else reads it — and for an aggregate a copy is an allocation, which is where
+/// `structure` and `vec` spend their time (`docs/EXECUTION.md` §3).
+///
+/// The rule is deliberately local and conservative. A value may be moved on an
+/// exit argument when *all* of the following hold:
+///
+/// * copying it allocates — the target parameter is an aggregate
+///   ([`copies_an_allocation`]). A scalar is a 32-byte `Value` either way, and
+///   moving it would trade a copy for the same copy plus a store that empties
+///   the slot, so the plan leaves scalars alone;
+/// * no instruction in the whole function reads it (`LirInstr::reads_into`),
+///   so nothing after the transition needs it;
+/// * no terminator of a *different* region reads it, so a successor cannot
+///   expect the slot to still hold it;
+/// * it is not a function parameter — `Ret` reads every parameter to build the
+///   `&mut` writebacks (D-79), which no instruction mentions;
+/// * the taken arm mentions it exactly once, so two arguments of the same edge
+///   cannot both claim it.
+///
+/// Termination is instant because the transition is the terminator: once the
+/// edge is taken the region is done, and only the taken arm's arguments are
+/// still to be read. Reads in the *other* arm therefore do not block a move.
+fn edge_moves(f: &LirFn) -> Vec<EdgeMoves> {
+    let top = f.regions.iter().map(|r| r.id).max().unwrap_or(0) as usize;
+    let mut plans = vec![EdgeMoves::default(); top + 1];
+    let params: std::collections::BTreeSet<LirValue> =
+        f.params.iter().map(|(value, _)| *value).collect();
+
+    let mut read_anywhere: std::collections::BTreeSet<LirValue> = Default::default();
+    let mut term_reads: BTreeMap<LirValue, u32> = BTreeMap::new();
+    let mut reads = Vec::new();
+    for r in &f.regions {
+        for ins in &r.instrs {
+            reads.clear();
+            ins.reads_into(&mut reads);
+            read_anywhere.extend(reads.iter().copied());
+        }
+        for value in term_reads_of(&r.term) {
+            *term_reads.entry(*value).or_insert(0) += 1;
+        }
+    }
+
+    for r in &f.regions {
+        // Reads of this region's own terminator: equal to `term_reads` exactly
+        // when this region is the value's only terminator reader.
+        let mut here: BTreeMap<LirValue, u32> = BTreeMap::new();
+        for value in term_reads_of(&r.term) {
+            *here.entry(*value).or_insert(0) += 1;
+        }
+        let movable = |value: LirValue| -> bool {
+            !params.contains(&value)
+                && !read_anywhere.contains(&value)
+                && here.get(&value) == term_reads.get(&value)
+        };
+        // The parameter type at position `i` is the type of the value the edge
+        // hands over, so it is also the type that says whether a copy allocates.
+        let arm = |args: &[LirValue], target: RegionId| -> u64 {
+            let Some(next) = f.region(target) else {
+                return 0;
+            };
+            if args.len() > EDGE_ARGS {
+                return 0;
+            }
+            let mut counts: BTreeMap<LirValue, u32> = BTreeMap::new();
+            for value in args {
+                *counts.entry(*value).or_insert(0) += 1;
+            }
+            let mut mask = 0u64;
+            for (i, value) in args.iter().enumerate() {
+                let allocates = next
+                    .params
+                    .get(i)
+                    .is_some_and(|(_, ty)| copies_an_allocation(ty));
+                if allocates && counts[value] == 1 && movable(*value) {
+                    mask |= 1 << i;
+                }
+            }
+            mask
+        };
+        let mut plan = EdgeMoves::default();
+        match &r.term {
+            LirTerm::Jmp { target, args } => plan.jmp = arm(args, *target),
+            LirTerm::Br {
+                then_args,
+                then_region,
+                else_args,
+                else_region,
+                ..
+            } => {
+                plan.then_arm = arm(then_args, *then_region);
+                plan.else_arm = arm(else_args, *else_region);
+            }
+            _ => {}
+        }
+        plans[r.id as usize] = plan;
+    }
+    plans
+}
+
+/// Every value a terminator reads: the branch condition, the edge arguments,
+/// and `Ret`'s returned values and writebacks.
+fn term_reads_of(term: &LirTerm) -> Vec<&LirValue> {
+    let mut out = Vec::new();
+    match term {
+        LirTerm::Br {
+            cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            out.push(cond);
+            out.extend(then_args.iter());
+            out.extend(else_args.iter());
+        }
+        LirTerm::Jmp { args, .. } => out.extend(args.iter()),
+        LirTerm::Ret(values, writebacks) => {
+            out.extend(values.iter());
+            out.extend(writebacks.iter().map(|(_, value)| value));
+        }
+        LirTerm::PollPending(_) | LirTerm::Unreachable => {}
+    }
+    out
+}
+
 /// The interpreter.
 pub struct Machine<'p> {
     program: &'p LirProgram,
@@ -295,6 +798,36 @@ pub struct Machine<'p> {
     caps: Vec<String>,
     /// The trace sink (§12.6): capability checks are recorded when present.
     trace: Option<Arc<Recorder>>,
+    /// `LAT_STATS` counters (`docs/DEBUGGING.md`). `None` means the switch is
+    /// off, which is the only difference the hot loop can see.
+    stats: Option<Stats>,
+    /// The debug switches the loop reads, resolved once in `Machine::new`
+    /// (`lattice_ast::debug::switches`): reading them is a `getenv`, and doing
+    /// that per region entry cost 41 % of `fib` (`docs/BENCH.md` §2.8).
+    trace_vm: bool,
+    derive_values: bool,
+    /// Every function's region table and resolved name: built once, in
+    /// `Machine::new`, so the hot loop never searches either. Each entry is the
+    /// region plus the move plan for its own exit (`edge_moves`).
+    tables: Vec<Vec<Option<RegionSlot<'p>>>>,
+    exec: Vec<&'p LirFn>,
+    by_name: BTreeMap<&'p str, usize>,
+    /// The plan of every call site, region by region, in the order the region
+    /// reaches them.
+    plans: Vec<CallPlan>,
+    /// How far into `plans` the running region has got. It is set when a region
+    /// is entered and advanced by the `Call` arm, so a region that makes no
+    /// calls — `arith` makes none at all — reads nothing per instruction.
+    cursor: usize,
+    /// The call stack: `frames.last()` is the frame `exec` is running in.
+    frames: Vec<Frame>,
+    /// Every live frame's slots, in one array: frame `i` owns
+    /// `slots[frames[i].base .. frames[i].base + frames[i].width]`. What was a
+    /// `Vec` per frame plus a pool of reused frames is now a stack pointer —
+    /// the array's length.
+    slots: Vec<Option<Value>>,
+    /// The slot count each function's frame needs, by function index.
+    widths: Vec<usize>,
     /// Element values of live owned vectors, keyed by the object's pointer
     /// (§12.2 `Vec[T]`). The object header carries the length; the values live
     /// here because an aggregate element has no byte encoding of its own.
@@ -310,6 +843,36 @@ pub struct Machine<'p> {
     /// address; one block per literal means a literal in a loop does not leak a
     /// block per iteration (D-01.5).
     text: std::collections::BTreeMap<Vec<u8>, u32>,
+    /// Per function, per region: the unboxed integer chain plan (`crate::fast`),
+    /// absent when the region is not all `u64` arithmetic. Decision made once,
+    /// in `new`, from the LIR itself.
+    fast: Vec<Vec<Option<Rc<crate::fast::FastPlan>>>>,
+    /// The `u64` function parameters a chain seeds from slots when it starts.
+    fast_params: Vec<Vec<u32>>,
+    /// Per function, per region: whether a chain there is worth the hand-over
+    /// from the interpreter (it loops, or it is long). One array lookup decides
+    /// it at region entry, before any plan is looked at.
+    fast_enter: Vec<Vec<bool>>,
+    /// Per region, the regions one compiled body holds when it is entered.
+    fast_cycles: Vec<Vec<Vec<u32>>>,
+    /// Compiled regions (`lattice-jit`), by function and region. `None` is "not
+    /// tried yet", `Some(None)` is "the generator refused this region", and
+    /// `Some(Some(_))` is machine code. Machine code is only produced when
+    /// `LAT_JIT` asks for it (`Machine::new`), so a default run is the
+    /// interpreter of `docs/JIT.md` §7.
+    jit: Vec<Vec<Option<Option<Rc<lattice_jit::Program>>>>>,
+    /// The register file and counters generated code works on, kept across calls
+    /// so a compiled region costs no allocation.
+    jit_state: Box<lattice_jit::JitState>,
+    /// The trap a compiled region's callee raised, waiting to be returned to the
+    /// interpreter that called it.
+    jit_pending: Option<Trap>,
+    /// Whether `LAT_JIT` enabled machine code for this machine.
+    jit_on: bool,
+    /// `LAT_JIT_STATS`: regions run, edges taken, steps executed in machine
+    /// code, and how many plans were refused. Counted only when the variable is
+    /// set; `LAT_STATS` deliberately does not see the second executor.
+    jit_stats: Option<JitStats>,
 }
 
 impl crate::derive::DerivedHost for Machine<'_> {
@@ -330,18 +893,11 @@ impl crate::derive::DerivedHost for Machine<'_> {
     }
 
     fn call_default(&mut self, type_name: &str) -> Result<Value, Trap> {
-        let program = self.program;
         let short = format!("{type_name}::default");
-        let function = program
-            .by_name(&short)
-            .or_else(|| {
-                program.functions.iter().find(|function| {
-                    let base = function.name.split('@').next().unwrap_or(&function.name);
-                    base == short || base.ends_with(&format!("::{short}"))
-                })
-            })
+        let index = self
+            .index_of(&short)
             .ok_or_else(|| Trap::NoSuchFunction(short.clone()))?;
-        let outcome = self.call(function, Vec::new())?;
+        let outcome = self.call(index, &[])?;
         if outcome.pending.is_some() {
             return Err(Trap::Unsupported(format!(
                 "default for `{type_name}` suspended"
@@ -366,7 +922,41 @@ fn record_par_schedule(trace: &Option<Arc<Recorder>>, lanes: u32) {
 
 impl<'p> Machine<'p> {
     pub fn new(program: &'p LirProgram) -> Machine<'p> {
-        Machine {
+        // The region tables outlive the machine: they are slices of the program
+        // itself, materialised once so `LirFn::region`'s linear scan is gone.
+        let mut by_name = BTreeMap::new();
+        for (index, f) in program.functions.iter().enumerate() {
+            by_name.entry(f.name.as_str()).or_insert(index);
+        }
+        // Call plans are built with the name table in hand, one per call site.
+        let mut plans: Vec<CallPlan> = Vec::new();
+        let tables: Vec<Vec<Option<RegionSlot<'p>>>> = program
+            .functions
+            .iter()
+            .map(|f| {
+                // The move plan is computed once per function, next to the
+                // regions whose exits it describes.
+                let moves = edge_moves(f);
+                let top = f.regions.iter().map(|r| r.id).max().unwrap_or(0) as usize;
+                let mut regions = vec![None; top + 1];
+                for region in &f.regions {
+                    let exit = moves.get(region.id as usize).copied().unwrap_or_default();
+                    let base = plans.len() as u32;
+                    for ins in &region.instrs {
+                        if let LirInstr::Call { target, .. } = ins {
+                            plans.push(call_plan(target, &by_name));
+                        }
+                    }
+                    regions[region.id as usize] = Some(RegionSlot {
+                        region,
+                        moves: exit,
+                        plans: base,
+                    });
+                }
+                regions
+            })
+            .collect();
+        let mut machine = Machine {
             program,
             arena: Arena::new(crate::ARENA_BYTES),
             budget: 10_000_000,
@@ -375,11 +965,148 @@ impl<'p> Machine<'p> {
             runtime: Box::new(NoRuntime),
             caps: Vec::new(),
             trace: None,
+            stats: None,
+            trace_vm: lattice_ast::debug::switches().trace_vm,
+            derive_values: lattice_ast::debug::switches().derive_values,
+            tables: Vec::new(),
+            exec: Vec::new(),
+            by_name: BTreeMap::new(),
+            plans: Vec::new(),
+            cursor: 0,
+            frames: Vec::new(),
+            slots: Vec::new(),
+            widths: Vec::new(),
             vectors: std::collections::BTreeMap::new(),
             out: Vec::new(),
             err: Vec::new(),
             text: std::collections::BTreeMap::new(),
+            fast: Vec::new(),
+            fast_params: Vec::new(),
+            fast_enter: Vec::new(),
+            fast_cycles: Vec::new(),
+            jit: Vec::new(),
+            jit_state: Box::new(lattice_jit::JitState::default()),
+            jit_pending: None,
+
+            jit_on: std::env::var_os("LAT_JIT").is_some_and(|v| v != "0"),
+            jit_stats: std::env::var_os("LAT_JIT_STATS").map(|_| JitStats::default()),
+        };
+        machine.tables = tables;
+        machine.widths = program.functions.iter().map(frame_width).collect();
+        // The chain plans are built from the same functions the machine will
+        // run, so `fast[i]` and `exec[i]` are the same function by construction.
+        for (f, width) in program.functions.iter().zip(machine.widths.clone()) {
+            let crate::fast::Planned {
+                plans,
+                params,
+                enter,
+                cycles,
+            } = crate::fast::plan_function(f, width);
+            let plans_len = plans.len();
+            machine.fast.push(plans);
+            machine.fast_params.push(params);
+            machine.fast_enter.push(enter);
+            machine.fast_cycles.push(cycles);
+            machine.jit.push((0..plans_len).map(|_| None).collect());
         }
+        machine.exec = program.functions.iter().collect();
+        machine.by_name = by_name;
+        machine.plans = plans;
+        machine
+    }
+
+    /// The index of the function `name` names, including the `T::default`
+    /// spelling a derived default is called by.
+    fn index_of(&self, name: &str) -> Option<usize> {
+        if let Some(index) = self.by_name.get(name) {
+            return Some(*index);
+        }
+        // A derived `T::default` is emitted under a module- or `@`-suffixed
+        // name; the suffix is what the old scan matched, kept here once.
+        self.exec.iter().position(|f| {
+            let base = f.name.split('@').next().unwrap_or(&f.name);
+            base == name || base.ends_with(&format!("::{name}"))
+        })
+    }
+
+    /// The frame `exec` is running in. Every instruction runs inside a call, so
+    /// a missing frame is a broken interpreter invariant rather than a program
+    /// error.
+    fn frame(&self) -> Frame {
+        *self.frames.last().expect("a frame is pushed by `call`")
+    }
+
+    /// The absolute index of slot `v` of the current frame.
+    fn at(&self, v: LirValue) -> usize {
+        self.frame().base + v as usize
+    }
+
+    fn get_slot(&self, v: LirValue) -> Result<&Value, Trap> {
+        match self.slots.get(self.at(v)) {
+            Some(Some(Value::Poison)) | Some(None) | None => Err(Trap::UnboundValue(v)),
+            Some(Some(value)) => Ok(value),
+        }
+    }
+
+    fn set_slot(&mut self, v: LirValue, value: Value) {
+        let at = self.at(v);
+        debug_assert!(
+            at < self.frame().base + self.frame().width,
+            "slot {v} is outside the frame `frame_width` sized"
+        );
+        if let Some(slot) = self.slots.get_mut(at) {
+            *slot = Some(value);
+        }
+    }
+
+    /// Move the value of slot `v` out, leaving the slot unbound.
+    ///
+    /// Only a read that is the value's *last* one takes — see `edge_moves`,
+    /// which decides that per edge argument. `get_slot` stays a borrow and
+    /// `value` a clone; this is the one place a slot is emptied, so a program
+    /// that read it afterwards would read an unbound slot, i.e. an
+    /// `UnboundValue` trap rather than a wrong answer.
+    fn take_slot(&mut self, v: LirValue) -> Result<Value, Trap> {
+        let at = self.at(v);
+        let slot = self.slots.get_mut(at).ok_or(Trap::UnboundValue(v))?;
+        match slot.take() {
+            Some(Value::Poison) | None => Err(Trap::UnboundValue(v)),
+            Some(value) => Ok(value),
+        }
+    }
+
+    /// The region `id` of function `index` and the plan for its exit, through
+    /// the pre-built table.
+    fn region_of(&self, index: usize, id: u32) -> Option<RegionSlot<'p>> {
+        self.tables.get(index)?.get(id as usize).copied().flatten()
+    }
+
+    /// Bind a region's parameters into the current frame by evaluating the edge's
+    /// arguments *into place*.
+    ///
+    /// The values are read from the same frame they are written to (SSA ids are
+    /// distinct), so a transition does not build a temporary `Vec` per edge —
+    /// that allocation, once per edge, was most of what a transition cost.
+    ///
+    /// `moves` says which arguments are the value's last read (`edge_moves`):
+    /// those are moved out of their slot, the rest are cloned. For an aggregate
+    /// that is the difference between a handover and an allocation per
+    /// transition, which is what `structure` and `vec` measure.
+    fn bind_region_from(
+        &mut self,
+        region: &'p lattice_lir::lir::LirRegion,
+        args: &[LirValue],
+        moves: u64,
+    ) -> Result<(), Trap> {
+        for (i, (p, _)) in region.params.iter().enumerate() {
+            let value = match args.get(i) {
+                Some(v) if takes(moves, i) => self.take_slot(*v)?,
+                Some(v) => self.value(*v)?,
+                None => Value::Unit,
+            };
+            self.set_slot(*p, value);
+        }
+        Ok(())
     }
 
     /// The bytes of a slice value, borrowed from the arena.
@@ -471,14 +1198,78 @@ impl<'p> Machine<'p> {
         self
     }
 
+    /// Count instructions, region entries and calls (`LAT_STATS`); `timed` also
+    /// puts a clock around every `exec`, which is why it is a separate mode.
+    pub fn with_stats(mut self, timed: bool) -> Machine<'p> {
+        self.stats = Some(Stats {
+            timed,
+            ..Stats::default()
+        });
+        self
+    }
+
+    /// The counters, when `with_stats` asked for them.
+    pub fn stats(&self) -> Option<&Stats> {
+        self.stats.as_ref()
+    }
+
+    /// Finish the second executor's measurement: fold in what the code cache did,
+    /// which is per thread and therefore not the machine's to count.
+    pub fn finish_jit_stats(&mut self) {
+        if self.jit_stats.is_none() {
+            return;
+        }
+        let cache = lattice_jit::cache_stats();
+        if let Some(stats) = &mut self.jit_stats {
+            stats.compiled += cache.compiled;
+            stats.reused += cache.reused;
+            stats.bytes = cache.bytes;
+            stats.uncached += cache.uncached;
+        }
+    }
+
+    /// The second executor's counters, when `LAT_JIT_STATS` asked for them.
+    pub fn jit_stats(&self) -> Option<&JitStats> {
+        self.jit_stats.as_ref()
+    }
+
+    /// Whether machine code is on for this machine (`LAT_JIT`, or `enable_jit`).
+    pub fn jit_on(&self) -> bool {
+        self.jit_on
+    }
+
+    /// Turn machine code on without an environment variable, and start counting.
+    ///
+    /// `LAT_JIT` is the switch a run uses, but a test cannot set a process-wide
+    /// variable without racing every other test in the binary, and the two
+    /// executors of `docs/JIT.md` §7 have to be compared inside one process: the
+    /// same program, interpreted and compiled, is the only thing that proves a
+    /// body computes what the interpreter computes.
+    pub fn enable_jit(&mut self) {
+        self.jit_on = true;
+        self.jit_stats = Some(JitStats::default());
+    }
+
+    /// Finish the measurement: stamp the wall clock of the run into the counters.
+    pub fn finish_stats(&mut self, elapsed: std::time::Duration) {
+        if let Some(stats) = &mut self.stats {
+            stats.elapsed = elapsed;
+        }
+    }
+
     /// Run `entry` with the given arguments.
     pub fn run(&mut self, entry: &str, args: Vec<Value>) -> Result<RunOutcome, Diagnostic> {
         // Copying the program reference out of `self` keeps the borrow of `*program`
         // (lifetime `'p`) separate from the `&mut self` the interpreter needs.
-        let program = self.program;
-        let f = program
-            .by_name(entry)
+        // A previous run that trapped may have left frames on the stack; the
+        // machine is reusable, so start from a clean one.
+        self.frames.clear();
+        self.slots.clear();
+        self.depth = 0;
+        let index = self
+            .index_of(entry)
             .ok_or_else(|| Trap::NoSuchFunction(entry.to_string()).diagnostic())?;
+        let f = self.exec[index];
         if args.len() != f.params.len() {
             return Err(Trap::Unsupported(format!(
                 "function `{entry}` expects {} argument(s), got {}",
@@ -487,13 +1278,21 @@ impl<'p> Machine<'p> {
             ))
             .diagnostic());
         }
-        self.call(f, args).map_err(|t| t.diagnostic())
+        self.call(index, &args).map_err(|t| t.diagnostic())
     }
 
-    fn call(&mut self, f: &'p LirFn, args: Vec<Value>) -> Result<RunOutcome, Trap> {
+    /// A call takes its arguments by slice: the caller already has them in
+    /// hand (on the stack for the arities that exist in practice), and an
+    /// allocating `Vec` per call was the last thing a call did that a native
+    /// call does not do at all.
+    fn call(&mut self, index: usize, args: &[Value]) -> Result<RunOutcome, Trap> {
+        // The caller's region goes on from its own plan position when this call
+        // returns; the callee's region entries set the cursor for themselves.
+        let resume = self.cursor;
         if self.depth >= MAX_DEPTH {
             return Err(Trap::CallDepth);
         }
+        let f = self.exec[index];
         if args.len() != f.params.len() {
             return Err(Trap::Unsupported(format!(
                 "function `{}` expects {} argument(s), got {}",
@@ -503,42 +1302,172 @@ impl<'p> Machine<'p> {
             )));
         }
         self.depth += 1;
-        let mut env: BTreeMap<LirValue, Value> = BTreeMap::new();
+        // The frame is a range of the slot array, sized from the function's own
+        // value ids before any instruction runs: every slot starts unbound and
+        // no store has to grow it afterwards.
+        let base = self.slots.len();
+        let width = self.widths[index];
+        self.slots.resize(base + width, None);
+        self.frames.push(Frame { base, width });
         for ((v, _ty), val) in f.params.iter().zip(args) {
-            env.insert(*v, val);
+            self.set_slot(*v, val.clone());
         }
+        if let Some(stats) = &mut self.stats {
+            stats.calls += 1;
+        }
+        // The loop itself is generic over whether the instrumentation exists, so
+        // the plain interpreter has no `LAT_STATS` code in it at all: branching
+        // over `self.stats` on every instruction and every region entry measured
+        // 4 % on `arith` and 8 % on the call-heavy benchmarks
+        // (`docs/BENCH.md` §2.6). Two instantiations of one source, which is the
+        // same trade the docs already make for the timed mode: the instrumented
+        // interpreter is a different program.
+        // Three instantiations, not four: the instrumented one never runs a chain
+        // (`LAT_STATS` must count exactly what the interpreter counts), and a
+        // function with no enterable region gets a loop with the chain code
+        // compiled out entirely — that is what keeps a program whose regions are
+        // not chains from paying for the feature at all (`fib` and `structure`:
+        // 4–5% before this split, `docs/BENCH.md` §2.19).
+        let chains = self
+            .fast_enter
+            .get(index)
+            .is_some_and(|enter| enter.iter().any(|worth| *worth))
+            && !self.trace_vm;
+        let outcome = match (self.stats.is_some(), chains) {
+            (true, _) => self.run_body::<true, false>(index),
+            (false, true) => self.run_body::<false, true>(index),
+            (false, false) => self.run_body::<false, false>(index),
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(trap) => {
+                // The frame leaves the stack either way; a trap must not leave
+                // the stack one frame deep.
+                if let Some(frame) = self.frames.pop() {
+                    self.slots.truncate(frame.base);
+                }
+                self.depth -= 1;
+                self.cursor = resume;
+                return Err(trap);
+            }
+        };
+        // Truncating drops the frame's slots, which is where an `own` that
+        // outlived the frame is released — the same moment the frame's own
+        // `Vec` used to be cleared.
+        if let Some(frame) = self.frames.pop() {
+            self.slots.truncate(frame.base);
+        }
+        self.depth -= 1;
+        self.cursor = resume;
+        Ok(outcome)
+    }
+
+    /// The instruction loop of one call, generic over the instrumentation.
+    fn run_body<const STATS: bool, const FAST: bool>(
+        &mut self,
+        index: usize,
+    ) -> Result<RunOutcome, Trap> {
+        let f = self.exec[index];
         let mut region_id = f.entry;
         let mut zeroized = 0usize;
         let outcome = loop {
-            let Some(r) = f.region(region_id) else {
+            if FAST
+                && self
+                    .fast_enter
+                    .get(index)
+                    .and_then(|enter| enter.get(region_id as usize))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                if let Some(exit) = self.try_fast(index, region_id)? {
+                    match exit {
+                        FastExit::Next(next) => {
+                            region_id = next;
+                            continue;
+                        }
+                        FastExit::Return(rets, updates) => {
+                            break Ok(RunOutcome {
+                                rets,
+                                updates,
+                                steps: self.steps,
+                                zeroized,
+                                pending: None,
+                            });
+                        }
+                    }
+                }
+            }
+            let Some(r) = self.region_of(index, region_id) else {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
-            if lattice_ast::debug::trace_vm() {
-                let bound: Vec<String> = r
+            if STATS {
+                let width = self.frame().width;
+                if let Some(stats) = &mut self.stats {
+                    stats.region_entries += 1;
+                    stats.max_frame_slots = stats.max_frame_slots.max(width);
+                }
+            }
+            let region = r.region;
+            if self.trace_vm {
+                let bound: Vec<String> = region
                     .params
                     .iter()
-                    .map(|(p, _)| match env.get(p) {
-                        Some(Value::Int(i)) => format!("{p}={i}"),
-                        Some(Value::Bool(b)) => format!("{p}={b}"),
-                        Some(Value::Unit) => format!("{p}=()"),
-                        Some(_) => format!("{p}=<other>"),
-                        None => format!("{p}=<unbound>"),
+                    .map(|(p, _)| match self.slots.get(self.at(*p)) {
+                        Some(Some(Value::Int(i))) => format!("{p}={i}"),
+                        Some(Some(Value::Bool(b))) => format!("{p}={b}"),
+                        Some(Some(Value::Unit)) => format!("{p}=()"),
+                        Some(Some(_)) => format!("{p}=<other>"),
+                        _ => format!("{p}=<unbound>"),
                     })
                     .collect();
-                eprintln!("R{region_id} [{}] {:?}", bound.join(" "), r.term);
+                eprintln!("R{region_id} [{}] {:?}", bound.join(" "), region.term);
             }
+            self.cursor = r.plans as usize;
             let mut failed = None;
-            for (i, ins) in r.instrs.iter().enumerate() {
+            for (i, ins) in region.instrs.iter().enumerate() {
                 self.steps += 1;
                 if self.steps > self.budget {
                     failed = Some(Trap::Budget);
                     break;
                 }
-                let res = self.exec(ins, &mut env);
+                // Compiled out when the machine is not reporting: a `const`
+                // generic leaves the plain interpreter with no counter, no clock
+                // and no branch (`docs/BENCH.md` §2.6).
+                let family = if STATS {
+                    self.stats.as_ref().map(|_| ins.family())
+                } else {
+                    None
+                };
+                let started = if STATS && self.stats.as_ref().is_some_and(|stats| stats.timed) {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                let res = self.exec(ins);
+                if STATS {
+                    if let Some(stats) = &mut self.stats {
+                        if let Some(family) = family {
+                            *stats.families.entry(family).or_insert(0) += 1;
+                            if let Some(started) = started {
+                                *stats.nanos.entry(family).or_insert(0) +=
+                                    started.elapsed().as_nanos() as u64;
+                            }
+                            match ins {
+                                LirInstr::Runtime { primitive, .. } => {
+                                    *stats.runtime.entry(primitive.clone()).or_insert(0) += 1;
+                                }
+                                LirInstr::Call { target, .. } => {
+                                    *stats.callees.entry(target.clone()).or_insert(0) += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
                 match res {
                     Ok(Some(v)) => {
-                        if let Some(dst) = r.result_of(i) {
-                            env.insert(dst, v);
+                        if let Some(dst) = region.result_of(i) {
+                            self.set_slot(dst, v);
                         }
                     }
                     Ok(None) => {
@@ -555,25 +1484,29 @@ impl<'p> Machine<'p> {
             if let Some(e) = failed {
                 break Err(e);
             }
-            match &r.term {
+            match &region.term {
                 LirTerm::Ret(vs, writebacks) => {
                     let mut rets = Vec::new();
                     for v in vs {
-                        rets.push(self.value(&env, *v)?);
+                        rets.push(self.value(*v)?);
                     }
+                    // Only a `&mut` parameter travels back (DEVIATIONS D-79): a
+                    // `&mut` parameter is a copy in this frame, a store rebinds
+                    // the binding to a new value id, and the exit terminator
+                    // names the value the binding holds *here*. That list is the
+                    // whole write-back — the caller writes those values into its
+                    // own operands.
+                    //
+                    // Copying every other parameter back as well was pure waste:
+                    // it costs a clone, a `Value` in a `Vec` and a slot store per
+                    // parameter on every return, and it measured **96 ns per
+                    // parameter** (`docs/BENCH.md` §2.5). A parameter that is not
+                    // `&mut` cannot be observed by the caller at all, so writing
+                    // its incoming value back into the slot it came from changes
+                    // nothing.
                     let mut updates = Vec::new();
-                    for (index, (param, _)) in f.params.iter().enumerate() {
-                        // A `&mut` aggregate parameter is a copy in this frame,
-                        // and a store rebinds the binding to a new value id, so
-                        // the parameter's own id still holds the *incoming*
-                        // value. The exit names the final one, and the caller
-                        // writes it back into its operand (DEVIATIONS D-79).
-                        let final_value =
-                            match writebacks.iter().find(|(slot, _)| *slot as usize == index) {
-                                Some((_, id)) => self.value(&env, *id)?,
-                                None => self.value(&env, *param)?,
-                            };
-                        updates.push((index, final_value));
+                    for (index, id) in writebacks {
+                        updates.push((*index as usize, self.value(*id)?));
                     }
                     break Ok(RunOutcome {
                         rets,
@@ -586,7 +1519,7 @@ impl<'p> Machine<'p> {
                 LirTerm::PollPending(state) => {
                     let mut updates = Vec::new();
                     for (index, (param, _)) in f.params.iter().enumerate() {
-                        updates.push((index, self.value(&env, *param)?));
+                        updates.push((index, self.value(*param)?));
                     }
                     break Ok(RunOutcome {
                         rets: Vec::new(),
@@ -597,13 +1530,10 @@ impl<'p> Machine<'p> {
                     });
                 }
                 LirTerm::Jmp { target, args } => {
-                    let vals: Result<Vec<Value>, Trap> =
-                        args.iter().map(|v| self.value(&env, *v)).collect();
-                    let vals = vals?;
-                    let Some(next) = f.region(*target) else {
+                    let Some(next) = self.region_of(index, *target) else {
                         break Err(Trap::Unsupported(format!("region {target} missing")));
                     };
-                    bind_params(&mut env, next, &vals);
+                    self.bind_region_from(next.region, args, r.moves.jmp)?;
                     region_id = *target;
                 }
                 LirTerm::Br {
@@ -613,27 +1543,23 @@ impl<'p> Machine<'p> {
                     else_args,
                     else_region,
                 } => {
-                    let c = self.value(&env, *cond)?;
+                    let c = self.value(*cond)?;
                     let take = matches!(c, Value::Bool(true))
                         || c.as_int().map(|i| i != 0).unwrap_or(false);
-                    let (target, argvals) = if take {
-                        (*then_region, then_args)
+                    let (target, argvals, moves) = if take {
+                        (*then_region, then_args, r.moves.then_arm)
                     } else {
-                        (*else_region, else_args)
+                        (*else_region, else_args, r.moves.else_arm)
                     };
-                    let vals: Result<Vec<Value>, Trap> =
-                        argvals.iter().map(|v| self.value(&env, *v)).collect();
-                    let vals = vals?;
-                    let Some(next) = f.region(target) else {
+                    let Some(next) = self.region_of(index, target) else {
                         break Err(Trap::Unsupported(format!("region {target} missing")));
                     };
-                    bind_params(&mut env, next, &vals);
+                    self.bind_region_from(next.region, argvals, moves)?;
                     region_id = target;
                 }
                 LirTerm::Unreachable => break Err(Trap::Unsupported("reached unreachable".into())),
             }
         };
-        self.depth -= 1;
         outcome
     }
 
@@ -667,10 +1593,9 @@ impl<'p> Machine<'p> {
             return false;
         }
         self.program
-            .layouts
-            .structs
+            .aggregates
             .get(name)
-            .map(|(repr, _)| *repr == lattice_lir::layout::Repr::C)
+            .map(|agg| agg.repr_c)
             .unwrap_or(false)
     }
 
@@ -679,48 +1604,46 @@ impl<'p> Machine<'p> {
     /// as the handle the slot holds, not as a nested value: its own image is what
     /// `Field` addresses.
     fn image_values(&self, addr: u32, name: &str) -> Result<Vec<Value>, Trap> {
-        let layouts = &self.program.layouts;
-        let Some((_, fields)) = layouts.structs.get(name) else {
+        // The offsets come from the program's resolved aggregate table, so this
+        // reads a table instead of recomputing a C11 layout per read (the table is
+        // derived from the same `LayoutEnv`, `LirProgram::resolve_aggregates`).
+        let Some(agg) = self.program.aggregates.get(name) else {
             return Ok(Vec::new());
         };
-        let mut sizes = Vec::with_capacity(fields.len());
-        for field in fields {
-            match layouts.layout(field) {
-                Some(l) => sizes.push(l),
-                None => return Ok(Vec::new()),
-            }
-        }
-        let mut out = Vec::with_capacity(fields.len());
-        for (index, field) in fields.iter().enumerate() {
-            let Some(offset) = lattice_lir::layout::Layout::field_offset(&sizes, index) else {
-                break;
-            };
-            let Some(ty) = lattice_lir::erase::stored_lir_ty(field, layouts) else {
-                continue;
-            };
-            if handle_slot(&ty) {
-                let bytes = self.arena.read(addr, offset as usize, 4)?;
+        let mut out = Vec::with_capacity(agg.fields.len());
+        for (offset, ty) in &agg.fields {
+            if handle_slot(ty) {
+                let bytes = self.arena.read(addr, *offset as usize, 4)?;
                 out.push(get_handle(bytes)?);
             } else if let Some(size) = ty.size().filter(|s| *s > 0) {
-                let bytes = self.arena.read(addr, offset as usize, size as usize)?;
-                out.push(read_scalar(bytes, &ty)?);
+                let bytes = self.arena.read(addr, *offset as usize, size as usize)?;
+                out.push(read_scalar(bytes, ty)?);
             }
         }
         Ok(out)
     }
 
-    fn value(&self, env: &BTreeMap<LirValue, Value>, v: LirValue) -> Result<Value, Trap> {
-        match env.get(&v) {
-            Some(Value::Poison) | None => Err(Trap::UnboundValue(v)),
-            Some(x) => Ok(x.clone()),
-        }
+    /// The value of slot `v` in the frame `exec` is running in.
+    ///
+    /// The slot is read by index (the ids are dense SSA names) and cloned: every
+    /// caller is an instruction arm, which needs the value after the frame is
+    /// borrowed mutably for its own result.
+    fn value(&self, v: LirValue) -> Result<Value, Trap> {
+        self.get_slot(v).cloned()
     }
 
-    fn exec(
-        &mut self,
-        ins: &LirInstr,
-        env: &mut BTreeMap<LirValue, Value>,
-    ) -> Result<Option<Value>, Trap> {
+    /// A borrowed operand.
+    ///
+    /// Reading a slot out of the frame is a `clone`, and for an aggregate that
+    /// clone is an allocation — `structure` and `vec` paid one per operand read
+    /// (`docs/EXECUTION.md` §3.2, P1 lever 1). An instruction that only *looks*
+    /// at a value borrows it instead and lets the value it produces own what it
+    /// needs.
+    fn value_ref(&self, v: LirValue) -> Result<&Value, Trap> {
+        self.get_slot(v)
+    }
+
+    fn exec(&mut self, ins: &LirInstr) -> Result<Option<Value>, Trap> {
         Ok(match ins {
             LirInstr::Const(lit, ty) => {
                 // Text and bytes are views on their literal bytes, and the type
@@ -735,19 +1658,35 @@ impl<'p> Machine<'p> {
                     Some(round_to_width(lit_value(lit), ty))
                 }
             }
-            LirInstr::Copy(v) => Some(self.value(env, *v)?),
+            LirInstr::Copy(v) => Some(self.value(*v)?),
+            // The literal travels inside the instruction (S1): the operand is
+            // produced exactly as the `Const` it replaced would have produced
+            // it, from its own declared type, so the answer cannot depend on
+            // whether erasure folded it.
+            LirInstr::BinK {
+                op,
+                lhs,
+                k,
+                lit_ty,
+                ty,
+            } => {
+                let a = self.value_ref(*lhs)?;
+                let b = round_to_width(lit_value(k), lit_ty);
+                Some(bin(op, ty, a, &b)?)
+            }
             LirInstr::Bin { op, lhs, rhs, ty } => {
-                let a = self.value(env, *lhs)?;
-                let b = self.value(env, *rhs)?;
+                let a = self.value_ref(*lhs)?;
+                let b = self.value_ref(*rhs)?;
                 // Two views compare by their bytes: `s.as_str() == "abc"` is a
                 // question about the text, not about where the text starts
                 // (D-01.5).
-                if let (Value::Slice { .. }, Value::Slice { .. }) = (&a, &b) {
+                if let (Value::Slice { .. }, Value::Slice { .. }) = (a, b) {
                     if let Some(pred) = op.strip_prefix("cmp:") {
-                        return Ok(Some(Value::Bool(self.slice_cmp(pred, &a, &b)?)));
+                        let answer = self.slice_cmp(pred, a, b)?;
+                        return Ok(Some(Value::Bool(answer)));
                     }
                 }
-                Some(bin(op, ty, &a, &b)?)
+                Some(bin(op, ty, a, b)?)
             }
             LirInstr::Tern {
                 op,
@@ -756,18 +1695,30 @@ impl<'p> Machine<'p> {
                 addend,
                 ty,
             } => {
-                let x = self.value(env, *lhs)?;
-                let y = self.value(env, *rhs)?;
-                let z = self.value(env, *addend)?;
-                Some(tern(op, ty, &x, &y, &z)?)
+                let x = self.value_ref(*lhs)?;
+                let y = self.value_ref(*rhs)?;
+                let z = self.value_ref(*addend)?;
+                Some(tern(op, ty, x, y, z)?)
             }
             LirInstr::Un { op, operand, ty } => {
-                let a = self.value(env, *operand)?;
-                Some(round_to_width(un(op, ty, &a)?, ty))
+                let a = self.value_ref(*operand)?;
+                Some(round_to_width(un(op, ty, a)?, ty))
             }
             LirInstr::Cast { from, to, value } => {
-                let v = self.value(env, *value)?;
-                Some(cast(from, to, &v)?)
+                let v = self.value_ref(*value)?;
+                Some(cast(from, to, v)?)
+            }
+            LirInstr::Len(v) => {
+                // Borrowing is enough: the length is a number, not a copy.
+                let p = self.value_ref(*v)?;
+                match p {
+                    Value::Ptr(p) => Some(Value::Int(self.arena.len_at(*p)? as i128)),
+                    Value::Slice { len, .. } => Some(Value::Int(*len as i128)),
+                    Value::Str(s) => Some(Value::Int(s.len() as i128)),
+                    Value::Bytes(b) => Some(Value::Int(b.len() as i128)),
+                    Value::Agg(values) => Some(Value::Int(values.len() as i128)),
+                    _ => Some(Value::Int(0)),
+                }
             }
             LirInstr::Alloca { ty, .. } | LirInstr::Alloc { ty, count: _ } => {
                 let size = ty.size().unwrap_or(0) as usize;
@@ -778,7 +1729,7 @@ impl<'p> Machine<'p> {
                 Some(Value::Ptr(self.arena.alloc(size.saturating_mul(n).max(1))?))
             }
             LirInstr::Free(v) => {
-                let value = self.value(env, *v)?;
+                let value = self.value(*v)?;
                 self.free_value(value)?;
                 None
             }
@@ -786,8 +1737,8 @@ impl<'p> Machine<'p> {
                 // `base + index * sizeof(elem)`: the address a slice view starts
                 // at. The element type is explicit, so the VM and LLVM scale the
                 // index by the same number (DEVIATIONS D-82).
-                let p = self.value(env, *base)?;
-                let i = self.value(env, *index)?.as_int().unwrap_or(0);
+                let p = self.value(*base)?;
+                let i = self.value(*index)?.as_int().unwrap_or(0);
                 let size = i128::from(ty.size().unwrap_or(1));
                 let p = match p {
                     Value::Ptr(p) | Value::Slice { ptr: p, .. } => Value::Ptr(p),
@@ -822,13 +1773,13 @@ impl<'p> Machine<'p> {
                 // `MakeSlice` counts `end - begin` elements; `SliceAt` is handed
                 // the count directly. Both put the address and the count into one
                 // value.
-                let p = self.value(env, *base)?;
+                let p = self.value(*base)?;
                 let ptr = match p {
                     Value::Ptr(p) => p,
                     Value::Slice { ptr, .. } => ptr,
                     _ => return Err(Trap::Unsupported("slice of a non-pointer".into())),
                 };
-                let begin = self.value(env, *begin)?.as_int().unwrap_or(0);
+                let begin = self.value(*begin)?.as_int().unwrap_or(0);
                 let size = i128::from(elem.size().unwrap_or(1));
                 let moved = i128::from(ptr).checked_add(
                     begin
@@ -838,7 +1789,7 @@ impl<'p> Machine<'p> {
                 let moved = moved
                     .filter(|v| (0..=u32::MAX as i128).contains(v))
                     .ok_or_else(|| Trap::Unsupported("slice address out of the arena".into()))?;
-                let other = self.value(env, *end)?.as_int().unwrap_or(0);
+                let other = self.value(*end)?.as_int().unwrap_or(0);
                 let len = match ins {
                     LirInstr::MakeSlice { .. } => other.saturating_sub(begin),
                     _ => other,
@@ -851,8 +1802,8 @@ impl<'p> Machine<'p> {
                 })
             }
             LirInstr::Load { ptr, index, ty } => {
-                let p = self.value(env, *ptr)?;
-                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
+                let p = self.value(*ptr)?;
+                let i = self.value(*index)?.as_int().unwrap_or(0) as usize;
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
                 match p {
@@ -890,9 +1841,9 @@ impl<'p> Machine<'p> {
                 value,
                 ty,
             } => {
-                let p = self.value(env, *ptr)?;
-                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
-                let v = self.value(env, *value)?;
+                let p = self.value(*ptr)?;
+                let i = self.value(*index)?.as_int().unwrap_or(0) as usize;
+                let v = self.value(*value)?;
                 let p = match p {
                     Value::Ptr(p) | Value::Slice { ptr: p, .. } => p,
                     _ => return Err(Trap::Unsupported("store through a non-pointer".into())),
@@ -907,17 +1858,6 @@ impl<'p> Machine<'p> {
                 self.arena.write(p, off, &bytes)?;
                 None
             }
-            LirInstr::Len(v) => {
-                let p = self.value(env, *v)?;
-                match p {
-                    Value::Ptr(p) => Some(Value::Int(self.arena.len_at(p)? as i128)),
-                    Value::Slice { len, .. } => Some(Value::Int(len as i128)),
-                    Value::Str(s) => Some(Value::Int(s.len() as i128)),
-                    Value::Bytes(b) => Some(Value::Int(b.len() as i128)),
-                    Value::Agg(values) => Some(Value::Int(values.len() as i128)),
-                    _ => Some(Value::Int(0)),
-                }
-            }
             LirInstr::Construct {
                 ty,
                 fields,
@@ -927,7 +1867,7 @@ impl<'p> Machine<'p> {
             } => {
                 let mut vals = Vec::with_capacity(*nargs as usize);
                 for a in args.iter().take(*nargs as usize) {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 // A `repr(C)` aggregate is materialised at its L4 layout in the
                 // arena, so it has an address — which is what `&mut` into a
@@ -956,13 +1896,18 @@ impl<'p> Machine<'p> {
                 ty,
                 offset,
             } => {
-                let b = self.value(env, *base)?;
-                match b {
-                    Value::Agg(vs) => vs
+                // The aggregate is read by reference: cloning the whole value to
+                // read one field is an allocation per access, and `structure`
+                // does 2.8M of them (`docs/EXECUTION.md` §3.2).
+                if let Value::Agg(vs) = self.value_ref(*base)? {
+                    return vs
                         .get(*index as usize)
                         .cloned()
                         .ok_or(Trap::Unsupported("field index out of range".into()))
-                        .map(Some)?,
+                        .map(Some);
+                }
+                let b = self.value(*base)?;
+                match b {
                     Value::Ptr(p) => {
                         if handle_slot(ty) {
                             let bytes = self.arena.read(p, *offset as usize, 4)?;
@@ -988,8 +1933,8 @@ impl<'p> Machine<'p> {
                 // arena) is written through at the field's L4 offset. The
                 // result is the updated aggregate, which is how the lowering
                 // rebinds the place's root.
-                let b = self.value(env, *base)?;
-                let v = self.value(env, *value)?;
+                let b = self.value(*base)?;
+                let v = self.value(*value)?;
                 match b {
                     Value::Agg(mut values) => {
                         let slot = values.get_mut(*index as usize).ok_or_else(|| {
@@ -1019,9 +1964,9 @@ impl<'p> Machine<'p> {
                 ty,
                 ..
             } => {
-                let base = self.value(env, *ptr)?;
-                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
-                let v = self.value(env, *value)?;
+                let base = self.value(*ptr)?;
+                let i = self.value(*index)?.as_int().unwrap_or(0) as usize;
+                let v = self.value(*value)?;
                 match base {
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
@@ -1094,163 +2039,198 @@ impl<'p> Machine<'p> {
                     }
                     return Ok(Some(Value::Unit));
                 }
-                let mut vals = Vec::with_capacity(args.len());
-                for (a, _) in args {
-                    vals.push(self.value(env, *a)?);
-                }
-                if crate::vecbuf::is_builtin(target) {
-                    let executed = crate::vecbuf::execute(target, &vals, self)?;
-                    for (index, replacement) in executed.updates {
-                        let Some((operand, _)) = args.get(index) else {
-                            return Err(Trap::Runtime(
-                                "vector runtime update operand is out of range".into(),
-                            ));
-                        };
-                        env.insert(*operand, replacement);
+                // The classification was made when the machine was built; a
+                // target it could not classify is classified here, once, and
+                // written back so the next call through this site is planned.
+                let site = self.cursor;
+                self.cursor += 1;
+                let plan = match self.plans[site] {
+                    CallPlan::Chain => {
+                        let resolved = call_plan(target, &self.by_name);
+                        self.plans[site] = resolved;
+                        resolved
                     }
-                    return Ok(Some(executed.value));
-                }
-                if target == "__lat_io_write" {
-                    // §12.2: `print!`/`println!` end in exactly one write of
-                    // the finished string. `fd` 1 is stdout, 2 is stderr; the
-                    // capability itself is checked by the effect certificate at
-                    // compile time (`eff(stdio)` + reachable `&Cap[stdio]`,
-                    // E3005), and the runtime grant by `--caps` (E8002).
-                    let mut vals = Vec::with_capacity(args.len());
-                    for (a, _) in args {
-                        vals.push(self.value(env, *a)?);
-                    }
-                    let Some(bytes) = vals.first() else {
-                        return Err(Trap::Runtime("`print!` write has no string".into()));
-                    };
-                    let fd = vals.get(1).and_then(|v| v.as_int()).unwrap_or(1);
-                    let rendered = crate::strbuf::execute(
-                        "__lat_str_as_str",
-                        std::slice::from_ref(bytes),
-                        self,
-                    )?;
-                    let text = match rendered.value {
-                        Value::Str(text) => text.into_bytes(),
-                        Value::Bytes(bytes) => bytes,
-                        // A view of the assembled text: its own bytes are what
-                        // the program asked for. A byte view is refused rather
-                        // than written out as text (D-01.5).
-                        Value::Slice { ptr, len, text } => {
-                            if !text {
-                                return Err(Trap::Runtime(
-                                    "`print!` would write bytes as text".into(),
-                                ));
-                            }
-                            if len == 0 {
-                                Vec::new()
-                            } else {
-                                self.arena.read(ptr, 0, len as usize)?.to_vec()
-                            }
-                        }
-                        other => {
-                            return Err(Trap::Runtime(format!("`print!` cannot write {other:?}")))
-                        }
-                    };
-                    match fd {
-                        2 => self.err.extend_from_slice(&text),
-                        1 => self.out.extend_from_slice(&text),
-                        other => {
-                            return Err(Trap::Runtime(format!(
-                                "`print!` writes to stdout or stderr, not to descriptor {other}"
-                            )))
-                        }
-                    }
-                    return Ok(None);
-                }
-                if crate::strbuf::is_builtin(target) {
-                    let executed = crate::strbuf::execute(target, &vals, self)?;
-                    for (index, replacement) in executed.updates {
-                        let Some((operand, _)) = args.get(index) else {
-                            return Err(Trap::Runtime(
-                                "string runtime update operand is out of range".into(),
-                            ));
-                        };
-                        env.insert(*operand, replacement);
-                    }
-                    return Ok(Some(executed.value));
-                }
-                if target.starts_with("__lat_derive_") {
-                    // A derived operation reads an aggregate by its fields, so the
-                    // root image is taken apart here: the schema-driven
-                    // materialiser inside `derive` then sees the same value shape
-                    // it saw when aggregates were carried by value.
-                    let mut decoded = Vec::with_capacity(args.len());
-                    for (operand, ty) in args {
-                        let value = self.value(env, *operand)?;
-                        let value = match (&value, ty) {
-                            (Value::Ptr(p), LirTy::Struct { name, .. }) if self.has_image(ty) => {
-                                Value::Agg(self.image_values(*p, name)?)
-                            }
-                            _ => value,
-                        };
-                        decoded.push(value);
-                    }
-                    let vals = decoded;
-                    let derived = crate::derive::execute(target, &vals, self)?;
-                    if lattice_ast::debug::dump("DERIVE_VALUES") {
-                        eprintln!("derived {target} returned {value:?}", value = derived.value);
-                    }
-                    for (index, value) in derived.updates {
-                        let Some((operand, _)) = args.get(index) else {
-                            return Err(Trap::Runtime(
-                                "derived update operand is out of range".into(),
-                            ));
-                        };
-                        env.insert(*operand, value);
-                    }
-                    return Ok(Some(derived.value));
-                }
-                let program = self.program;
-                let Some(callee) = program.by_name(target) else {
-                    return Err(Trap::NoSuchFunction(target.clone()));
+                    other => other,
                 };
-                let out = self.call(callee, vals)?;
-                for (index, value) in &out.updates {
-                    let Some((operand, ty)) = args.get(*index) else {
-                        continue;
-                    };
-                    // The exit names the final value of a `&mut` parameter; when
-                    // the callee changed nothing this is the value it was given,
-                    // so applying it unconditionally is safe. Filtering by the
-                    // argument's LIR type would miss a receiver passed as a bare
-                    // aggregate (`&mut self`), whose type carries no pointer
-                    // (DEVIATIONS D-79).
-                    let _ = ty;
-                    env.insert(*operand, value.clone());
-                }
-                let return_count = out.rets.len();
-                if lattice_ast::debug::dump("DERIVE_VALUES") {
-                    eprintln!("call {target} returned {:?}", out.rets);
-                }
-                let value = match return_count {
-                    0 => Value::Unit,
-                    1 => out.rets.first().cloned().unwrap_or(Value::Unit),
-                    // Core calls have one SSA result even when their ABI has
-                    // several returns. Preserve that aggregate instead of
-                    // silently dropping every return after the first.
-                    _ => Value::Agg(out.rets),
-                };
-                // Erasure may reduce a flattened multi-return call to zero or
-                // one LIR result. Its Core result is still an aggregate, so
-                // field projections must see a singleton (or empty) Agg rather
-                // than a scalar or unit value.
-                if *aggregate && return_count <= 1 {
-                    Some(match value {
-                        Value::Agg(_) => value,
-                        Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
-                        other => Value::Agg(vec![other]),
-                    })
+                // Arguments live on the stack up to `SMALL_ARGS`: an allocating
+                // `Vec` per call was the one thing left in a call that a native
+                // call does not do at all, and `fib` and `vec` make a million
+                // calls each. A wider argument list keeps the heap path.
+                let mut small = [Value::Unit, Value::Unit, Value::Unit, Value::Unit];
+                let grown;
+                let vals: &[Value] = if args.len() <= SMALL_ARGS {
+                    for (i, (a, _)) in args.iter().enumerate() {
+                        small[i] = self.value(*a)?;
+                    }
+                    &small[..args.len()]
                 } else {
-                    Some(value)
+                    let mut v = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        v.push(self.value(*a)?);
+                    }
+                    grown = v;
+                    &grown[..]
+                };
+                match plan {
+                    CallPlan::Vec => {
+                        let executed = crate::vecbuf::execute(target, vals, self)?;
+                        if let Some((index, replacement)) = executed.update {
+                            let Some((operand, _)) = args.get(index) else {
+                                return Err(Trap::Runtime(
+                                    "vector runtime update operand is out of range".into(),
+                                ));
+                            };
+                            self.set_slot(*operand, replacement);
+                        }
+                        return Ok(Some(executed.value));
+                    }
+                    CallPlan::Io => {
+                        // §12.2: `print!`/`println!` end in exactly one write
+                        // of the finished string. `fd` 1 is stdout, 2 is
+                        // stderr; the capability itself is checked by the effect
+                        // certificate at compile time (`eff(stdio)` + reachable
+                        // `&Cap[stdio]`, E3005), and the runtime grant by
+                        // `--caps` (E8002).
+                        let Some(bytes) = vals.first() else {
+                            return Err(Trap::Runtime("`print!` write has no string".into()));
+                        };
+                        let fd = vals.get(1).and_then(|v| v.as_int()).unwrap_or(1);
+                        let rendered = crate::strbuf::execute(
+                            "__lat_str_as_str",
+                            std::slice::from_ref(bytes),
+                            self,
+                        )?;
+                        let text = match rendered.value {
+                            Value::Str(text) => text.into_bytes(),
+                            Value::Bytes(bytes) => bytes,
+                            // A view of the assembled text: its own bytes are
+                            // what the program asked for. A byte view is refused
+                            // rather than written out as text (D-01.5).
+                            Value::Slice { ptr, len, text } => {
+                                if !text {
+                                    return Err(Trap::Runtime(
+                                        "`print!` would write bytes as text".into(),
+                                    ));
+                                }
+                                if len == 0 {
+                                    Vec::new()
+                                } else {
+                                    self.arena.read(ptr, 0, len as usize)?.to_vec()
+                                }
+                            }
+                            other => {
+                                return Err(Trap::Runtime(format!(
+                                    "`print!` cannot write {other:?}"
+                                )))
+                            }
+                        };
+                        match fd {
+                            2 => self.err.extend_from_slice(&text),
+                            1 => self.out.extend_from_slice(&text),
+                            other => {
+                                return Err(Trap::Runtime(format!(
+                                    "`print!` writes to stdout or stderr, not to descriptor {other}"
+                                )))
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    CallPlan::Str => {
+                        let executed = crate::strbuf::execute(target, vals, self)?;
+                        if let Some((index, replacement)) = executed.update {
+                            let Some((operand, _)) = args.get(index) else {
+                                return Err(Trap::Runtime(
+                                    "string runtime update operand is out of range".into(),
+                                ));
+                            };
+                            self.set_slot(*operand, replacement);
+                        }
+                        return Ok(Some(executed.value));
+                    }
+                    CallPlan::Derive => {
+                        // A derived operation reads an aggregate by its fields,
+                        // so the root image is taken apart here: the
+                        // schema-driven materialiser inside `derive` then sees
+                        // the same value shape it saw when aggregates were
+                        // carried by value.
+                        let mut decoded = Vec::with_capacity(args.len());
+                        for (operand, ty) in args {
+                            let value = self.value(*operand)?;
+                            let value = match (&value, ty) {
+                                (Value::Ptr(p), LirTy::Struct { name, .. })
+                                    if self.has_image(ty) =>
+                                {
+                                    Value::Agg(self.image_values(*p, name)?)
+                                }
+                                _ => value,
+                            };
+                            decoded.push(value);
+                        }
+                        let vals = decoded;
+                        let derived = crate::derive::execute(target, &vals, self)?;
+                        if self.derive_values {
+                            eprintln!("derived {target} returned {value:?}", value = derived.value);
+                        }
+                        if let Some((index, value)) = derived.update {
+                            let Some((operand, _)) = args.get(index) else {
+                                return Err(Trap::Runtime(
+                                    "derived update operand is out of range".into(),
+                                ));
+                            };
+                            self.set_slot(*operand, value);
+                        }
+                        return Ok(Some(derived.value));
+                    }
+                    CallPlan::User(index) => {
+                        let out = self.call(index as usize, vals)?;
+                        for (index, value) in &out.updates {
+                            let Some((operand, ty)) = args.get(*index) else {
+                                continue;
+                            };
+                            // The exit names the final value of a `&mut`
+                            // parameter; when the callee changed nothing this is
+                            // the value it was given, so applying it
+                            // unconditionally is safe. Filtering by the
+                            // argument's LIR type would miss a receiver passed
+                            // as a bare aggregate (`&mut self`), whose type
+                            // carries no pointer (DEVIATIONS D-79).
+                            let _ = ty;
+                            self.set_slot(*operand, value.clone());
+                        }
+                        let return_count = out.rets.len();
+                        if self.derive_values {
+                            eprintln!("call {target} returned {:?}", out.rets);
+                        }
+                        let value = match return_count {
+                            0 => Value::Unit,
+                            1 => out.rets.first().cloned().unwrap_or(Value::Unit),
+                            // Core calls have one SSA result even when their ABI
+                            // has several returns. Preserve that aggregate
+                            // instead of silently dropping every return after
+                            // the first.
+                            _ => Value::Agg(out.rets),
+                        };
+                        // Erasure may reduce a flattened multi-return call to
+                        // zero or one LIR result. Its Core result is still an
+                        // aggregate, so field projections must see a singleton
+                        // (or empty) Agg rather than a scalar or unit value.
+                        if *aggregate && return_count <= 1 {
+                            Some(match value {
+                                Value::Agg(_) => value,
+                                Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
+                                other => Value::Agg(vec![other]),
+                            })
+                        } else {
+                            Some(value)
+                        }
+                    }
+                    // `Cap` returned above; a `Chain` that the classification
+                    // above could not resolve is a program error.
+                    _ => return Err(Trap::NoSuchFunction(target.clone())),
                 }
             }
             LirInstr::Zeroize(v) => {
-                let p = self.value(env, *v)?;
+                let p = self.value(*v)?;
                 if let Value::Ptr(p) = p {
                     self.arena.zeroize(p)?;
                 }
@@ -1264,14 +2244,14 @@ impl<'p> Machine<'p> {
             } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 Some(reduce_op(op, ty, &vals, *order)?)
             }
             LirInstr::Runtime { primitive, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 Some(self.runtime.call(primitive, &vals)?)
             }
@@ -1293,7 +2273,7 @@ impl<'p> Machine<'p> {
             LirInstr::ValuedParJoin { lanes, args, .. } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 record_par_schedule(&self.trace, *lanes);
                 if *lanes == 1 {
@@ -1308,6 +2288,685 @@ impl<'p> Machine<'p> {
             }
         })
     }
+
+    /// Compile (once) and run the machine-code form of one chain region.
+    ///
+    /// `Ok(None)` means the generator refused this region — it has a shift, or an
+    /// edge the code unit cannot express — and the interpreted chain runs it
+    /// instead. The compiled path is otherwise the same contract as the
+    /// interpreted one: seed the register file from the slots, run, then put the
+    /// frame back the way the interpreter would have left it and let
+    /// `bind_region_from` do the edge.
+    /// A lane of the register file as the `Value` the interpreter would hold for
+    /// it. A pointer lane is an arena offset, not an integer: turning it into an
+    /// `Int` would make a vector handle stop being a handle the moment the region
+    /// leaves.
+    fn lane(plan: &crate::fast::FastPlan, id: u32, lane: u64) -> Value {
+        let kind = plan
+            .kinds
+            .binary_search_by_key(&id, |(id, _)| *id)
+            .ok()
+            .map(|at| plan.kinds[at].1);
+        match kind {
+            Some(crate::fast::Lane::Ptr) => Value::Ptr(lane as u32),
+            Some(crate::fast::Lane::Bool) => Value::Bool(lane != 0),
+            Some(crate::fast::Lane::Unit) => Value::Unit,
+            _ => Value::Int(i128::from(lane)),
+        }
+    }
+
+    /// The callback generated code reaches for a `Call`: run the interpreter's own
+    /// arm for the instruction the site names.
+    ///
+    /// This is the whole of J3, and it is deliberately not a second call path: the
+    /// compiled region publishes the arguments into their slots (where the
+    /// interpreter keeps them), hands over the site's ordinal, and gets back
+    /// whatever that instruction answers. A user function, a runtime primitive and
+    /// a capability check therefore keep exactly the semantics they had — the same
+    /// frame, the same traps, the same effects, the same step counter.
+    ///
+    /// The ordinal matters: `Machine::cursor` is the interpreter's call-site
+    /// position, a region entry resets it to the region's base, and each executed
+    /// call takes the next slot of the plan cache. Setting it here is what keeps a
+    /// compiled region's call from reading another site's cached plan — which it
+    /// did, once, and the trap it produced named a string primitive that the
+    /// program never called.
+    fn jit_call(
+        &mut self,
+        index: usize,
+        region_id: u32,
+        sites: &[usize],
+        state: &mut lattice_jit::JitState,
+        token: u32,
+    ) -> u64 {
+        self.steps = state.steps;
+        self.budget = state.budget;
+        let Some(slot) = self.region_of(index, region_id) else {
+            self.jit_pending = Some(Trap::Unsupported(format!(
+                "a compiled region called from region {region_id}, which is not there"
+            )));
+            return 1;
+        };
+        let Some(at) = sites.get(token as usize).copied() else {
+            self.jit_pending = Some(Trap::Unsupported(
+                "a compiled region called a site its plan does not have".into(),
+            ));
+            return 1;
+        };
+        self.cursor = slot.plans as usize + token as usize;
+        // The instruction is borrowed from the program, whose regions outlive the
+        // machine (`&'p`): no clone, and in particular no `Vec` of arguments built
+        // per call, which is what a cloned `LirInstr::Call` would cost.
+        let Some(instruction) = slot.region.instrs.get(at) else {
+            self.jit_pending = Some(Trap::Unsupported(
+                "a compiled region called an instruction that is not there".into(),
+            ));
+            return 1;
+        };
+        // The vector builtins are what a walk calls per node per vector, and the
+        // generic path below charges each of them a `Vec` of arguments, a string
+        // dispatch and a `Value` round trip for a site that is already known: the
+        // instruction names the builtin and its arguments are lanes in the
+        // register file. Answer the two that a loop calls (`len`, `at`) straight
+        // from those lanes, through the same functions the interpreter's arms use
+        // — one bound, one trap, not two.
+        if let LirInstr::Call { target, args, .. } = instruction {
+            let arg = |at: usize| state.regs.get(args[at].0 as usize).copied().unwrap_or(0);
+            let answer = match (target.as_str(), args.len()) {
+                ("__lat_vec_at", 2) => Some(crate::vecbuf::element_at(
+                    self,
+                    arg(0) as u32,
+                    arg(1) as i128,
+                )),
+                ("__lat_vec_len", 1) => Some(crate::vecbuf::element_len(self, arg(0) as u32)),
+                _ => None,
+            };
+            if let Some(answer) = answer {
+                self.cursor = slot.plans as usize + token as usize;
+                return match answer {
+                    Ok(Value::Int(i)) => {
+                        state.value = i as u64;
+                        0
+                    }
+                    Ok(other) => {
+                        self.jit_pending = Some(Trap::Unsupported(format!(
+                            "a compiled vector read answered `{other:?}`"
+                        )));
+                        1
+                    }
+                    Err(trap) => {
+                        self.jit_pending = Some(trap);
+                        1
+                    }
+                };
+            }
+        }
+        if let LirInstr::Call { args, .. } = instruction {
+            // The compiled region keeps its values in the register file, which is
+            // this crate's slot area for the run; the interpreter's call arm reads
+            // the frame. Publishing the arguments here is the join between the two,
+            // and it is the same place the values already are — the code wrote them
+            // into their lanes on the way out.
+            for (arg, ty) in args {
+                let lane = state.regs.get(*arg as usize).copied().unwrap_or(0);
+                let value = match ty {
+                    lattice_lir::lir::LirTy::Ptr { .. } => Value::Ptr(lane as u32),
+                    lattice_lir::lir::LirTy::Bool => Value::Bool(lane != 0),
+                    lattice_lir::lir::LirTy::Unit => Value::Unit,
+                    _ => Value::Int(i128::from(lane)),
+                };
+                self.set_slot(*arg, value);
+            }
+        }
+        let answer = self.exec(instruction);
+        state.steps = self.steps;
+        match answer {
+            Ok(Some(Value::Int(value))) => {
+                state.value = value as u64;
+                0
+            }
+            Ok(_) => {
+                self.jit_pending = Some(Trap::Unsupported(
+                    "a compiled call did not answer a `u64`".into(),
+                ));
+                1
+            }
+            Err(trap) => {
+                self.jit_pending = Some(trap);
+                1
+            }
+        }
+    }
+
+    /// The instruction a call site names, checked once, when the region is
+    /// compiled: it has to be the `Call` the plan recorded, or the callback would
+    /// run something else.
+    fn resolve_calls(
+        &self,
+        region: lattice_jit::Region,
+        index: usize,
+        id: u32,
+        plan: &crate::fast::FastPlan,
+    ) -> Option<lattice_jit::Region> {
+        if plan.calls.is_empty() {
+            return Some(region);
+        }
+        let lir = self
+            .exec
+            .get(index)?
+            .region(id as lattice_ast::core::RegionId)?;
+        for at in &plan.calls {
+            match lir.instrs.get(*at) {
+                Some(LirInstr::Call { .. }) => {}
+                _ => return None,
+            }
+        }
+        Some(region)
+    }
+
+    /// The body compiled for a region: the whole strongly connected component the
+    /// region belongs to (`fast.rs`), so a loop spread over several regions runs in
+    /// one buffer. `None` when a member is not planned or cannot be handed a call,
+    /// in which case the region is interpreted.
+    fn chain_regions(
+        &self,
+        index: usize,
+        region_id: u32,
+    ) -> Option<Vec<Option<lattice_jit::Region>>> {
+        let members = self.fast_cycles.get(index)?.get(region_id as usize)?;
+        if members.is_empty() {
+            return None;
+        }
+        let plans = self.fast.get(index)?;
+        Some(
+            members
+                .iter()
+                .map(|id| {
+                    let plan = plans.get(*id as usize)?.as_ref()?;
+                    let region = plan.jit_region(*id)?;
+                    self.resolve_calls(region, index, *id, plan)
+                })
+                .collect(),
+        )
+    }
+
+    /// The lane a value id of this body leaves the region file as, found in the
+    /// plans of the body's regions. `None` when no member names it, which would
+    /// mean the body wrote a slot for a value it has no type for.
+    fn body_lane(
+        members: &[Option<Rc<crate::fast::FastPlan>>],
+        id: u32,
+    ) -> Option<crate::fast::Lane> {
+        members
+            .iter()
+            .flatten()
+            .find_map(|plan| plan.kinds.iter().find(|(at, _)| *at == id).map(|(_, l)| *l))
+    }
+
+    fn try_jit(
+        &mut self,
+        index: usize,
+        region_id: u32,
+        plan: &crate::fast::FastPlan,
+    ) -> Result<Option<FastExit>, Trap> {
+        let slot = match self
+            .jit
+            .get(index)
+            .and_then(|regions| regions.get(region_id as usize))
+        {
+            Some(Some(Some(program))) => program.clone(),
+            Some(Some(None)) => return Ok(None),
+            _ => {
+                // First time through: compile, or remember the refusal.
+                // `compile_cached` remembers the answer (including a refusal)
+                // for this thread, so a program that runs the same region from a
+                // second `Machine` — `lat test` does that once per suite — does
+                // not encode the same bytes twice (J4).
+                let compiled = self
+                    .chain_regions(index, region_id)
+                    .and_then(|regions| regions.into_iter().collect::<Option<Vec<_>>>())
+                    .and_then(|regions| lattice_jit::compile_cached_chain(&regions));
+                if let Some(regions) = self.jit.get_mut(index) {
+                    if let Some(entry) = regions.get_mut(region_id as usize) {
+                        *entry = Some(compiled.clone());
+                    }
+                }
+                match compiled {
+                    Some(program) => program,
+                    None => {
+                        if let Some(stats) = &mut self.jit_stats {
+                            let why = plan
+                                .jit_region(region_id)
+                                .map_or("the plan has no region", |_| "compile refused");
+                            *stats.refusals.entry(why.to_string()).or_insert(0) += 1;
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        // The register file starts with what the interpreter would have had in
+        // slots: the `u64` function parameters, then this region's parameters.
+        for &p in self
+            .fast_params
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            match self.get_slot(p)? {
+                Value::Int(i) => self.jit_state.regs[p as usize] = *i as u64,
+                Value::Ptr(a) => self.jit_state.regs[p as usize] = u64::from(*a),
+                Value::Bool(b) => self.jit_state.regs[p as usize] = u64::from(*b),
+                Value::Unit => self.jit_state.regs[p as usize] = 0,
+                _ => return Ok(None),
+            }
+        }
+        for &param in &plan.params {
+            match self.get_slot(param)? {
+                Value::Int(i) => self.jit_state.regs[param as usize] = *i as u64,
+                Value::Ptr(a) => self.jit_state.regs[param as usize] = u64::from(*a),
+                Value::Bool(b) => self.jit_state.regs[param as usize] = u64::from(*b),
+                Value::Unit => self.jit_state.regs[param as usize] = 0,
+                _ => return Ok(None),
+            }
+        }
+        // The state is moved out of `self` for the duration of the run: the
+        // callback below needs `&mut self`, and holding a borrow of
+        // `self.jit_state` across it would be two mutable borrows of one object.
+        let mut state = std::mem::take(&mut *self.jit_state);
+        state.steps = self.steps;
+        state.budget = self.budget;
+        state.target = 0;
+        state.trap = 0;
+        state.value = 0;
+        // The plans of the body's regions: an exit — a return, an edge, a trap, a
+        // call — belongs to the region that took it, and `JitState::from` names it.
+        let members: Vec<Option<Rc<crate::fast::FastPlan>>> = match self.fast_cycles.get(index) {
+            Some(cycles) => match cycles.get(region_id as usize) {
+                Some(ids) if !ids.is_empty() => {
+                    let plans = &self.fast[index];
+                    let mut table: Vec<Option<Rc<crate::fast::FastPlan>>> = vec![None; plans.len()];
+                    for id in ids {
+                        table[*id as usize] = plans[*id as usize].clone();
+                    }
+                    table
+                }
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let before = state.steps;
+        let exit = {
+            let machine = &mut *self;
+            let members = &members;
+            let mut call = |state: &mut lattice_jit::JitState, token: u32| -> u64 {
+                let from = state.from as u32;
+                let sites: &[usize] = members
+                    .get(from as usize)
+                    .and_then(|p| p.as_ref())
+                    .map(|p| &p.calls[..])
+                    .unwrap_or(&[]);
+                machine.jit_call(index, from, sites, state, token)
+            };
+            slot.run_with(&mut state, &mut call)
+        };
+        let steps_after = state.steps;
+        let from = state.from as u32;
+        *self.jit_state = state;
+        self.steps = steps_after;
+        // The exit's meaning is the plan of the region that took it, and the body
+        // may hold several. A slot written by an edge *inside* the body holds a raw
+        // lane (the target region's parameter), so it is published too, converted
+        // back into the value its kind says.
+        let exited: Option<Rc<crate::fast::FastPlan>> =
+            members.get(from as usize).and_then(Option::clone);
+        let plan: &crate::fast::FastPlan = match exited.as_deref() {
+            Some(exit_plan) => exit_plan,
+            None if from == region_id => plan,
+            None => {
+                return Err(Trap::Unsupported(format!(
+                    "a compiled body left region {from}, which its body does not hold"
+                )))
+            }
+        };
+        if let Some(stats) = &mut self.jit_stats {
+            stats.entries += 1;
+            stats.steps += steps_after - before;
+            match exit {
+                lattice_jit::EXIT_EDGE => stats.edges += 1,
+                lattice_jit::EXIT_RETURN => stats.returns += 1,
+                lattice_jit::EXIT_TRAP => stats.traps += 1,
+                _ => {}
+            }
+        }
+        match exit {
+            lattice_jit::EXIT_RETURN => {
+                let crate::fast::FastTerm::Ret { rets, writebacks } = &plan.term else {
+                    return Err(Trap::Unsupported("a compiled region returned early".into()));
+                };
+                let mut values = Vec::with_capacity(rets.len());
+                for v in rets {
+                    let lane = self.jit_state.regs[*v as usize];
+                    values.push(Self::lane(plan, *v, lane));
+                }
+                let mut updates = Vec::with_capacity(writebacks.len());
+                for (i, v) in writebacks {
+                    let lane = self.jit_state.regs[*v as usize];
+                    updates.push((*i as usize, Self::lane(plan, *v, lane)));
+                }
+                Ok(Some(FastExit::Return(values, updates)))
+            }
+            lattice_jit::EXIT_EDGE => {
+                let target = self.jit_state.target as u32;
+                let Some(next) = self.region_of(index, target) else {
+                    return Err(Trap::Unsupported(format!("region {target} missing")));
+                };
+                let args = match &plan.term {
+                    crate::fast::FastTerm::Jmp { target: to, args } if *to == target => {
+                        args.clone()
+                    }
+                    crate::fast::FastTerm::Br {
+                        then_args,
+                        then_region,
+                        else_args,
+                        ..
+                    } if *then_region == target => then_args.clone(),
+                    crate::fast::FastTerm::Br { else_args, .. } => else_args.clone(),
+                    _ => {
+                        return Err(Trap::Unsupported(
+                            "a compiled region left somewhere its plan does not name".into(),
+                        ))
+                    }
+                };
+                for id in &plan.writes {
+                    let lane = self.jit_state.regs[*id as usize];
+                    self.set_slot(*id, Self::lane(plan, *id, lane));
+                }
+                // `bind_region_from` reads slots, not this executor's register
+                // file, so every argument the edge carries has to be visible as
+                // a slot first.
+                for id in &args {
+                    let lane = self.jit_state.regs[*id as usize];
+                    self.set_slot(*id, Self::lane(plan, *id, lane));
+                }
+                // Slots an edge inside the body wrote: they hold the target's
+                // lane, and the interpreter expects a value there.
+                for id in slot.written_params() {
+                    let lane = self.jit_state.regs[*id as usize];
+                    let value = match Self::body_lane(&members, *id) {
+                        Some(crate::fast::Lane::Ptr) => Value::Ptr(lane as u32),
+                        Some(crate::fast::Lane::Bool) => Value::Bool(lane != 0),
+                        Some(crate::fast::Lane::Unit) => Value::Unit,
+                        _ => Value::Int(i128::from(lane)),
+                    };
+                    self.set_slot(*id, value);
+                }
+                let moves = if matches!(plan.term, crate::fast::FastTerm::Jmp { .. }) {
+                    next.moves.jmp
+                } else if matches!(
+                    &plan.term,
+                    crate::fast::FastTerm::Br { then_region, .. } if *then_region == target
+                ) {
+                    next.moves.then_arm
+                } else {
+                    next.moves.else_arm
+                };
+                self.bind_region_from(next.region, &args, moves)?;
+                Ok(Some(FastExit::Next(target)))
+            }
+            lattice_jit::EXIT_TRAP => match self.jit_state.trap {
+                lattice_jit::TRAP_BUDGET => Err(Trap::Budget),
+                // A callee trapped. The trap is the interpreter's own value, so it
+                // is handed back unchanged rather than rebuilt.
+                lattice_jit::TRAP_CALL => Err(self.jit_pending.take().unwrap_or_else(|| {
+                    Trap::Unsupported("a compiled call trapped without a trap".into())
+                })),
+                // The code detected the overflow but did not build the trap: the
+                // same `fast_int` the interpreted chain calls produces it, so the
+                // reported value is the interpreter's value bit for bit.
+                lattice_jit::TRAP_OVERFLOW => {
+                    let at = self.jit_state.value as usize;
+                    match plan.ops.get(at) {
+                        Some(crate::fast::FastOp::BinK { a, k, kind, .. }) => {
+                            let x = self.jit_state.regs[*a as usize];
+                            crate::machine::fast_int(*kind, x, *k).map(|_| None::<FastExit>)?;
+                        }
+                        Some(crate::fast::FastOp::Bin { a, b, kind, .. }) => {
+                            let x = self.jit_state.regs[*a as usize];
+                            let y = self.jit_state.regs[*b as usize];
+                            crate::machine::fast_int(*kind, x, y).map(|_| None::<FastExit>)?;
+                        }
+                        _ => {}
+                    }
+                    Err(Trap::Unsupported(
+                        "a compiled guard fired without an operation".into(),
+                    ))
+                }
+                other => Err(Trap::Unsupported(format!(
+                    "a compiled region reported trap {other}"
+                ))),
+            },
+            other => Err(Trap::Unsupported(format!(
+                "a compiled region reported exit {other}"
+            ))),
+        }
+    }
+
+    /// Run the unboxed integer chain that starts at `region_id`, if one exists.
+    ///
+    /// `Ok(None)` means "no plan": the region is not all `u64` arithmetic and the
+    /// usual loop interprets it. Otherwise the chain runs across as many planned
+    /// regions as its terminators reach, keeping every value in an `i128` array
+    /// instead of in a `Value` slot, and hands the frame back to the interpreter
+    /// in exactly the state the interpreter could have left it in — every value
+    /// the chain defined is written to its slot before control leaves.
+    ///
+    /// `LAT_STATS` and `LAT_TRACE_VM` never come here: the instrumented
+    /// interpreter is a different program by design (`docs/BENCH.md` §2.6), and
+    /// the trace observes every region entry.
+    fn try_fast(&mut self, index: usize, region_id: u32) -> Result<Option<FastExit>, Trap> {
+        let Some(entry) = self
+            .fast
+            .get(index)
+            .and_then(|plans| plans.get(region_id as usize))
+            .cloned()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        // Machine code first, when `LAT_JIT` asked for it: the same region, the
+        // same register file, the same semantics — one dispatch instead of one
+        // per instruction.
+        if self.jit_on {
+            if let Some(exit) = self.try_jit(index, region_id, &entry)? {
+                return Ok(Some(exit));
+            }
+        }
+        // A plan with a call is the second executor's: the interpreted chain has
+        // no call path, so without the JIT the region is interpreted normally.
+        // A plan with a pointer lane is the second executor's for the same
+        // reason: the chain keeps values in `i128` and would hand a handle back
+        // as an integer.
+        if !entry.calls.is_empty() {
+            return Ok(None);
+        }
+        // The chain's dirty set is a `u128` bitmask over value ids, so it owns
+        // the 128-id budget even though a plan may be wider (the JIT's register
+        // file is `MAX_REGS`). A wider function is planned and left to the
+        // interpreter by the chain.
+        if self.frame().width > crate::fast::CHAIN_LOCALS {
+            return Ok(None);
+        }
+        let mut locals = [0u64; crate::fast::MAX_LOCALS];
+        // The ids this chain defined, as a bit per value id: the write-back on
+        // exit is exactly this set, and a loop iteration must not grow it.
+        let mut dirty: u128 = 0;
+        // A chain may read a `u64` function parameter without it being passed as
+        // an edge argument (the environment is function-wide), and the entry
+        // region's own parameters were bound by the caller: both are read from
+        // their slots once, here.
+        for &p in self
+            .fast_params
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            match self.get_slot(p)? {
+                Value::Int(i) => locals[p as usize] = *i as u64,
+                Value::Ptr(a) => locals[p as usize] = u64::from(*a),
+                Value::Bool(b) => locals[p as usize] = u64::from(*b),
+                Value::Unit => locals[p as usize] = 0,
+                _ => return Ok(None),
+            }
+        }
+        for &param in &entry.params {
+            match self.get_slot(param)? {
+                Value::Int(i) => locals[param as usize] = *i as u64,
+                Value::Ptr(a) => locals[param as usize] = u64::from(*a),
+                Value::Bool(b) => locals[param as usize] = u64::from(*b),
+                Value::Unit => locals[param as usize] = 0,
+                _ => return Ok(None),
+            }
+        }
+        let mut current = entry;
+        loop {
+            for op in &current.ops {
+                self.steps += 1;
+                if self.steps > self.budget {
+                    return Err(Trap::Budget);
+                }
+                match op {
+                    // The interpreted chain has no call path: a plan with a call
+                    // is the second executor's, and `try_fast` returns before
+                    // this loop when it has one.
+                    FastOp::Call { .. } => {
+                        return Err(Trap::Unsupported(
+                            "a chain with a call ran in the interpreter".into(),
+                        ))
+                    }
+                    FastOp::Const { dst, v } => {
+                        locals[*dst as usize] = *v;
+                    }
+                    FastOp::Copy { dst, src } => {
+                        locals[*dst as usize] = locals[*src as usize];
+                    }
+                    FastOp::Bin { dst, a, b, kind } => {
+                        let (x, y) = (locals[*a as usize], locals[*b as usize]);
+                        locals[*dst as usize] = fast_int(*kind, x, y)?;
+                    }
+                    FastOp::BinK { dst, a, k, kind } => {
+                        let x = locals[*a as usize];
+                        locals[*dst as usize] = fast_int(*kind, x, *k)?;
+                    }
+                    FastOp::CmpK { dst, a, k, pred } => {
+                        let (x, y) = (locals[*a as usize], *k);
+                        locals[*dst as usize] = u64::from(match pred {
+                            Cmp::Eq => x == y,
+                            Cmp::Ne => x != y,
+                            Cmp::Lt => x < y,
+                            Cmp::Le => x <= y,
+                            Cmp::Gt => x > y,
+                            Cmp::Ge => x >= y,
+                        });
+                    }
+                    FastOp::Cmp { dst, a, b, pred } => {
+                        let (x, y) = (locals[*a as usize], locals[*b as usize]);
+                        locals[*dst as usize] = u64::from(match pred {
+                            Cmp::Eq => x == y,
+                            Cmp::Ne => x != y,
+                            Cmp::Lt => x < y,
+                            Cmp::Le => x <= y,
+                            Cmp::Gt => x > y,
+                            Cmp::Ge => x >= y,
+                        });
+                    }
+                }
+            }
+            for w in &current.writes {
+                dirty |= 1u128 << w;
+            }
+            let (target, args, moves) = match &current.term {
+                FastTerm::Ret { rets, writebacks } => {
+                    let mut values = Vec::with_capacity(rets.len());
+                    for v in rets {
+                        values.push(Value::Int(i128::from(locals[*v as usize])));
+                    }
+                    let mut updates = Vec::with_capacity(writebacks.len());
+                    for (i, v) in writebacks {
+                        updates.push((*i as usize, Value::Int(i128::from(locals[*v as usize]))));
+                    }
+                    return Ok(Some(FastExit::Return(values, updates)));
+                }
+                FastTerm::Jmp { target, args } => (
+                    *target,
+                    args.as_slice(),
+                    self.region_of(index, *target).map_or(0, |r| r.moves.jmp),
+                ),
+                FastTerm::Br {
+                    cond,
+                    then_args,
+                    then_region,
+                    else_args,
+                    else_region,
+                } => {
+                    let taken = locals[*cond as usize] != 0;
+                    let (target, args) = if taken {
+                        (then_region, then_args)
+                    } else {
+                        (else_region, else_args)
+                    };
+                    let moves = self.region_of(index, *target).map_or(0, |r| {
+                        if taken {
+                            r.moves.then_arm
+                        } else {
+                            r.moves.else_arm
+                        }
+                    });
+                    (*target, args.as_slice(), moves)
+                }
+            };
+            let Some(next) = self.region_of(index, target) else {
+                return Err(Trap::Unsupported(format!("region {target} missing")));
+            };
+            let planned = self
+                .fast
+                .get(index)
+                .and_then(|plans| plans.get(target as usize))
+                .cloned()
+                .flatten();
+            match planned {
+                Some(plan) if plan.calls.is_empty() => {
+                    // The next region is planned too: its parameters are fresh SSA
+                    // ids, so they are filled from the array directly and no slot
+                    // is touched until the chain leaves.
+                    for (i, (param, _)) in next.region.params.iter().enumerate() {
+                        let value = match args.get(i) {
+                            Some(arg) => locals[*arg as usize],
+                            None => 0,
+                        };
+                        locals[*param as usize] = value;
+                        dirty |= 1u128 << param;
+                    }
+                    current = plan;
+                }
+                Some(_) | None => {
+                    // Leaving the chain: the next region is not planned for the
+                    // interpreted chain — it is not planned at all, or it holds a
+                    // call, which only the JIT's callback path executes. The frame
+                    // goes back to the shape the interpreter would have left it in,
+                    // then the edge binds as usual.
+                    while dirty != 0 {
+                        let id = dirty.trailing_zeros();
+                        dirty &= dirty - 1;
+                        let value = Self::lane(&current, id, locals[id as usize]);
+                        self.set_slot(id, value);
+                    }
+                    self.bind_region_from(next.region, args, moves)?;
+                    return Ok(Some(FastExit::Next(target)));
+                }
+            }
+        }
+    }
 }
 
 /// Bind a region's parameters from a jump's arguments.
@@ -1318,16 +2977,6 @@ impl<'p> Machine<'p> {
 /// used to do — made every branch and every loop unexecutable with
 /// `LIR value … is undefined`: `if c { x + 1 } else { x - 1 }` could not read
 /// `x`, and no `fold` could read its own head parameters.
-fn bind_params(
-    env: &mut BTreeMap<LirValue, Value>,
-    region: &lattice_lir::lir::LirRegion,
-    vals: &[Value],
-) {
-    for (i, (p, _)) in region.params.iter().enumerate() {
-        env.insert(*p, vals.get(i).cloned().unwrap_or(Value::Unit));
-    }
-}
-
 fn lit_value(lit: &LitVal) -> Value {
     match lit {
         LitVal::Int(i) => Value::Int(*i),
@@ -1346,6 +2995,37 @@ fn bits_of(ty: &LirTy) -> Option<(u8, bool)> {
         LirTy::Int { bits, signed } => Some((*bits, *signed)),
         _ => None,
     }
+}
+
+/// Whether an integer `add`/`sub`/`mul` computes the machine result without
+/// asking about overflow: `*Wrap` by definition, `*Nocheck` because a discharged
+/// certificate excluded the case (§3.3, §11.2, P3 of `docs/EXECUTION.md`).
+///
+/// The mode is a *suffix*, so it is read with `ends_with` and stays inlined: a
+/// substring search for `Wrap` on every arithmetic instruction, and outlining a
+/// helper for the certified case, were both measurable (P1 lever 2 — a pre-decided
+/// opcode is the real fix; this is the cheap part of it).
+///
+/// A receipt that lies is a TCB bug, not a program's overflow, so a debug build
+/// asserts that the value fits instead of trapping: the interpreter the
+/// benchmarks measure is the release one, where the assertion does not exist.
+#[inline]
+fn certified_or_wrapping_neg(wide: i128, ty: &LirTy) -> i128 {
+    debug_assert!(
+        fit(wide, ty).is_ok(),
+        "a discharged certificate does not hold at `negNocheck`: {wide} does not fit {ty:?}"
+    );
+    wrap_to(wide, ty)
+}
+
+#[inline]
+fn certified_or_wrapping(op: &str, wide: i128, ty: &LirTy) -> bool {
+    let submitted = op.ends_with("Nocheck");
+    debug_assert!(
+        !submitted || fit(wide, ty).is_ok(),
+        "a discharged certificate does not hold at `{op}`: {wide} does not fit {ty:?}"
+    );
+    submitted || op.ends_with("Wrap")
 }
 
 /// Truncate/sign-extend an integer to the width of `ty`, and trap a checked
@@ -1482,6 +3162,19 @@ pub(crate) fn reduce_op(
         .ok_or_else(|| Trap::Runtime("empty reduction".into()))
 }
 
+/// The integer a `Const`/`BinK` literal denotes, rounded exactly as the
+/// instruction would round it. Used by the unboxed chain planner
+/// (`crate::fast`), so a chain never re-derives a literal differently.
+pub(crate) fn round_lit(lit: &LitVal, ty: &LirTy) -> i128 {
+    round_to_width(lit_value(lit), ty).as_int().unwrap_or(0)
+}
+
+/// Whether `bin_u64` answers `op` for `u64`. The chain planner asks this once
+/// per instruction rather than trusting a list that could drift from `bin`.
+pub(crate) fn u64_op_supported(op: &str) -> bool {
+    bin_u64(op, 1, 1).is_some()
+}
+
 fn round_to_width(v: Value, ty: &LirTy) -> Value {
     if let (Value::Float(_), LirTy::Float { bits: 32 }) = (&v, ty) {
         return Value::float(v.as_float().unwrap_or(0.0) as f32 as f64);
@@ -1489,7 +3182,102 @@ fn round_to_width(v: Value, ty: &LirTy) -> Value {
     v
 }
 
+/// Width-64 unsigned integers: the fast path `bin` takes for counters, indices
+/// and lengths, which is most of what a checked loop does.
+///
+/// The general path below answers identically; what this skips is the *decoding*
+/// of the opcode string and the widening to `i128` on an operation whose width
+/// is already the machine's (`docs/SPECIALISATION.md` §3: a `Const` dispatch
+/// costs ~4 ns, so a `Bin` spending tens of nanoseconds on `strip_prefix` and
+/// `ends_with` before it adds two numbers is where the loop's time went).
+#[inline]
+pub(crate) fn bin_u64(op: &str, x: i128, y: i128) -> Option<Result<Value, Trap>> {
+    const MASK: i128 = u64::MAX as i128;
+    let trap = |width: i128| {
+        Err(Trap::Overflow {
+            value: width,
+            bits: 64,
+            signed: false,
+        })
+    };
+    Some(match op {
+        // `wrap_*` are exact in `i128`: two 64-bit operands cannot overflow it
+        // on add or subtract, and `mul` wraps exactly as the general path does
+        // (`i128::wrapping_mul`), so the reported trap value is the same number.
+        "addTrap" | "addChecked" => {
+            let wide = x + y;
+            if wide > MASK {
+                trap(wide)
+            } else {
+                Ok(Value::Int(wide))
+            }
+        }
+        "addWrap" | "addNocheck" => {
+            let wide = x + y;
+            debug_assert!(
+                op == "addWrap" || wide <= MASK,
+                "a certificate holds at addNocheck"
+            );
+            Ok(Value::Int(wide & MASK))
+        }
+        "subTrap" | "subChecked" => {
+            let wide = x - y;
+            if wide < 0 {
+                trap(wide)
+            } else {
+                Ok(Value::Int(wide))
+            }
+        }
+        "subWrap" | "subNocheck" => {
+            let wide = x - y;
+            debug_assert!(
+                op == "subWrap" || wide >= 0,
+                "a certificate holds at subNocheck"
+            );
+            Ok(Value::Int(wide & MASK))
+        }
+        "mulTrap" | "mulChecked" => {
+            // `(2^64-1)^2` does not fit `i128`, so the product is taken with the
+            // same wrap the general path uses and the *fit* question is asked of
+            // that number. A division-based overflow test would answer a
+            // different question once the intermediate wrapped.
+            let wide = x.wrapping_mul(y);
+            if !(0..=MASK).contains(&wide) {
+                trap(wide)
+            } else {
+                Ok(Value::Int(wide))
+            }
+        }
+        "mulWrap" | "mulNocheck" => Ok(Value::Int(x.wrapping_mul(y) & MASK)),
+        "cmp:Eq" => Ok(Value::Bool(x == y)),
+        "cmp:Ne" => Ok(Value::Bool(x != y)),
+        "cmp:Lt" => Ok(Value::Bool(x < y)),
+        "cmp:Le" => Ok(Value::Bool(x <= y)),
+        "cmp:Gt" => Ok(Value::Bool(x > y)),
+        "cmp:Ge" => Ok(Value::Bool(x >= y)),
+        "bit:And" => Ok(Value::Int(x & y)),
+        "bit:Or" => Ok(Value::Int(x | y)),
+        "bit:Xor" => Ok(Value::Int(x ^ y)),
+        "bit:Shl" if (0..128).contains(&y) => Ok(Value::Int(x.wrapping_shl(y as u32) & MASK)),
+        "bit:Shr" if (0..128).contains(&y) => Ok(Value::Int(x >> y)),
+        _ => return None,
+    })
+}
+
 fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
+    if let (
+        Value::Int(x),
+        Value::Int(y),
+        LirTy::Int {
+            bits: 64,
+            signed: false,
+        },
+    ) = (a, b, ty)
+    {
+        if let Some(answer) = bin_u64(op, *x, *y) {
+            return answer;
+        }
+    }
     if let (Some(x), Some(y)) = (a.as_float(), b.as_float()) {
         if op.starts_with('f') || ty_is_float(ty) {
             return Ok(round_to_width(fbin(op, x, y)?, ty));
@@ -1549,21 +3337,23 @@ fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
             other => return Err(Trap::Unsupported(format!("bit:{other}"))),
         }
     } else if op.starts_with("add") {
-        // `addWrap` wraps at the type width, `addChecked` traps.
+        // `addWrap` wraps by definition, `addNocheck` wraps because a discharged
+        // certificate excluded the overflow (§3.3, §11.2), `addChecked`/`addTrap`
+        // ask the question at run time.
         let wide = x.wrapping_add(y);
-        if op.contains("Wrap") {
+        if certified_or_wrapping(op, wide, ty) {
             return Ok(Value::Int(wrap_to(wide, ty)));
         }
         wide
     } else if op.starts_with("sub") {
         let wide = x.wrapping_sub(y);
-        if op.contains("Wrap") {
+        if certified_or_wrapping(op, wide, ty) {
             return Ok(Value::Int(wrap_to(wide, ty)));
         }
         wide
     } else if op.starts_with("mul") {
         let wide = x.wrapping_mul(y);
-        if op.contains("Wrap") {
+        if certified_or_wrapping(op, wide, ty) {
             return Ok(Value::Int(wrap_to(wide, ty)));
         }
         wide
@@ -1709,6 +3499,13 @@ fn fmax_ieee(x: f64, y: f64) -> f64 {
 
 fn un(op: &str, ty: &LirTy, a: &Value) -> Result<Value, Trap> {
     match op {
+        "negNocheck" => match a {
+            Value::Float(_) => Ok(Value::float(-a.as_float().unwrap_or(0.0))),
+            _ => Ok(Value::Int(certified_or_wrapping_neg(
+                -a.as_int().unwrap_or(0),
+                ty,
+            ))),
+        },
         "neg" | "negTrap" => match a {
             Value::Float(_) => {
                 let f = a.as_float().unwrap_or(0.0);
@@ -2007,7 +3804,160 @@ mod tests {
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
+    }
+
+    /// A `Copy` aggregate type: the one whose clone allocates.
+    fn agg() -> LirTy {
+        LirTy::Struct {
+            name: "Point".into(),
+            size: 16,
+            align: 8,
+        }
+    }
+
+    /// A function whose two regions are written out, for the move analysis: R0
+    /// builds an aggregate `%10` and jumps to R1, which holds it as `%11`.
+    fn two_regions(
+        params: Vec<(LirValue, LirTy)>,
+        body: Vec<LirInstr>,
+        term: LirTerm,
+    ) -> LirProgram {
+        let f = LirFn {
+            name: "main".into(),
+            core_hash: Hash::zero(),
+            hash: Hash::zero(),
+            params,
+            rets: vec![agg()],
+            entry: 0,
+            regions: vec![
+                LirRegion {
+                    id: 0,
+                    label: "entry".into(),
+                    params: Vec::new(),
+                    instrs: vec![LirInstr::Construct {
+                        ty: agg(),
+                        variant: None,
+                        nargs: 0,
+                        args: Vec::new(),
+                        fields: Vec::new(),
+                    }],
+                    results: vec![Some(10)],
+                    term: LirTerm::Jmp {
+                        target: 1,
+                        args: vec![10],
+                    },
+                },
+                LirRegion {
+                    id: 1,
+                    label: "next".into(),
+                    params: vec![(11, agg())],
+                    instrs: body,
+                    results: vec![Some(12)],
+                    term,
+                },
+            ],
+            is_poll: false,
+            state_slots: Vec::new(),
+            calls: Vec::new(),
+        };
+        LirProgram {
+            functions: vec![f],
+            exports: Default::default(),
+            layouts: Default::default(),
+            aggregates: Default::default(),
+        }
+    }
+
+    #[test]
+    fn an_aggregate_read_only_by_the_edge_is_moved() {
+        // `%10` is read by the jump into R1 and nowhere else, so the transition
+        // hands it over instead of cloning it. The emptied slot is not
+        // observable: nothing reads it again.
+        let prog = two_regions(vec![], vec![], LirTerm::Ret(vec![11], Vec::new()));
+        let moves = edge_moves(&prog.functions[0]);
+        assert_eq!(moves[0].jmp, 0b1, "the only argument is the last read");
+
+        let out = Machine::new(&prog).run("main", vec![]).expect("run");
+        assert_eq!(out.rets, vec![Value::Agg(Vec::new())]);
+    }
+
+    #[test]
+    fn a_scalar_is_never_moved() {
+        // R1 takes an `u64`: a copy and a move cost the same there, so the plan
+        // leaves the slot alone (`fib` measured the difference).
+        let mut prog = two_regions(vec![], vec![], LirTerm::Ret(vec![11], Vec::new()));
+        let f = &mut prog.functions[0];
+        f.regions[1].params = vec![(11, ty())];
+        f.regions[0].instrs = vec![LirInstr::Const(LitVal::Int(7), ty())];
+        f.regions[0].results = vec![Some(10)];
+        assert_eq!(edge_moves(&prog.functions[0])[0].jmp, 0);
+    }
+
+    #[test]
+    fn a_value_a_later_region_reads_is_copied() {
+        // R1's own terminator reads `%10` too: the value is still wanted after
+        // the transition, so neither edge may move it.
+        let mut prog = two_regions(vec![], vec![], LirTerm::Ret(vec![11], Vec::new()));
+        prog.functions[0].regions[1].term = LirTerm::Jmp {
+            target: 1,
+            args: vec![10],
+        };
+        let moves = edge_moves(&prog.functions[0]);
+        assert_eq!(moves[0].jmp, 0, "R1's terminator reads it too");
+        assert_eq!(moves[1].jmp, 0, "so does R0's");
+    }
+
+    #[test]
+    fn a_value_an_instruction_reads_is_copied() {
+        // `%10` is read by the successor's instruction, which runs after the
+        // transition: the slot must still hold it.
+        let prog = two_regions(
+            vec![],
+            vec![LirInstr::Field {
+                base: 10,
+                index: 0,
+                ty: ty(),
+                offset: 0,
+            }],
+            LirTerm::Ret(vec![12], Vec::new()),
+        );
+        let moves = edge_moves(&prog.functions[0]);
+        assert_eq!(moves[0].jmp, 0, "an instruction in the successor reads it");
+    }
+
+    #[test]
+    fn a_parameter_is_never_moved() {
+        // `Ret` reads every function parameter to build the `&mut` writebacks
+        // (D-79), so no instruction or edge mentions the last read of one.
+        let mut prog = two_regions(
+            vec![],
+            vec![],
+            LirTerm::Jmp {
+                target: 1,
+                args: vec![11],
+            },
+        );
+        prog.functions[0].params = vec![(11, agg())];
+        assert_eq!(edge_moves(&prog.functions[0])[1].jmp, 0);
+    }
+
+    #[test]
+    fn both_arms_may_move_the_same_value() {
+        // Only one arm runs, and the region is over when it does, so a value
+        // read by both arms of one branch is still dead on each of them.
+        let mut prog = two_regions(vec![], vec![], LirTerm::Ret(vec![11], Vec::new()));
+        prog.functions[0].regions[1].term = LirTerm::Br {
+            cond: 11,
+            then_args: vec![11],
+            then_region: 1,
+            else_args: vec![11],
+            else_region: 1,
+        };
+        let moves = edge_moves(&prog.functions[0]);
+        assert_eq!(moves[1].then_arm, 0b1);
+        assert_eq!(moves[1].else_arm, 0b1);
     }
 
     #[test]
@@ -2028,6 +3978,164 @@ mod tests {
         let mut m = Machine::new(&prog);
         let out = m.run("main", vec![Value::Int(40)]).expect("run");
         assert_eq!(out.rets, vec![Value::Int(42)]);
+    }
+
+    /// P3: an opcode whose overflow obligation a certificate discharged runs the
+    /// plain operation, and its answer is the exact one (`fit` would have passed
+    /// anyway). The neighbouring `*Trap` spelling is the one that asks at run time.
+    /// The width-64 fast path is a second implementation of the arithmetic, so
+    /// it is checked against the first instead of trusted (the spirit of D-71):
+    /// for every operation it claims to answer, and every pair of boundary
+    /// values, the answer and the trap must be the general path's.
+    #[test]
+    fn the_u64_fast_path_answers_what_the_general_path_answers() {
+        let ty = LirTy::Int {
+            bits: 64,
+            signed: false,
+        };
+        let values = [
+            0i128,
+            1,
+            2,
+            3,
+            7,
+            31,
+            64,
+            127,
+            u32::MAX as i128,
+            u64::MAX as i128 - 1,
+            u64::MAX as i128,
+        ];
+        // `*Nocheck` is deliberately absent: both paths `debug_assert!` that the
+        // certificate holds, so feeding them an overflowing pair is asking the
+        // TCB to lie, not comparing two answers. The conformance matrix covers
+        // those opcodes with pairs a receipt does discharge.
+        let ops = [
+            "addTrap",
+            "addChecked",
+            "addWrap",
+            "subTrap",
+            "subChecked",
+            "subWrap",
+            "mulTrap",
+            "mulChecked",
+            "mulWrap",
+            "cmp:Eq",
+            "cmp:Ne",
+            "cmp:Lt",
+            "cmp:Le",
+            "cmp:Gt",
+            "cmp:Ge",
+            "bit:And",
+            "bit:Or",
+            "bit:Xor",
+            "bit:Shl",
+            "bit:Shr",
+        ];
+        for op in ops {
+            for x in values {
+                for y in values {
+                    let Some(fast) = bin_u64(op, x, y) else {
+                        continue;
+                    };
+                    let general = bin(op, &ty, &Value::Int(x), &Value::Int(y));
+                    assert_eq!(
+                        format!("{fast:?}"),
+                        format!("{general:?}"),
+                        "`{op}` on {x} and {y}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_certified_site_computes_the_exact_value_without_a_runtime_check() {
+        let ty = LirTy::Int {
+            bits: 64,
+            signed: false,
+        };
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(20), ty.clone()),
+                LirInstr::Const(LitVal::Int(22), ty.clone()),
+                LirInstr::Bin {
+                    op: "addNocheck".into(),
+                    lhs: 1,
+                    rhs: 2,
+                    ty: ty.clone(),
+                },
+            ],
+            vec![Some(1), Some(2), Some(3)],
+            LirTerm::Ret(vec![3], Vec::new()),
+        );
+        let mut m = Machine::new(&prog);
+        let out = m.run("main", vec![Value::Int(0)]).expect("run");
+        assert_eq!(out.rets, vec![Value::Int(42)]);
+
+        // The same operands through the trapping spelling must also answer 42
+        // (there is nothing to check here), so the two opcodes differ only in
+        // whether the question is asked, never in the value they return.
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(20), ty.clone()),
+                LirInstr::Const(LitVal::Int(22), ty.clone()),
+                LirInstr::Bin {
+                    op: "addTrap".into(),
+                    lhs: 1,
+                    rhs: 2,
+                    ty,
+                },
+            ],
+            vec![Some(1), Some(2), Some(3)],
+            LirTerm::Ret(vec![3], Vec::new()),
+        );
+        let mut m = Machine::new(&prog);
+        let out = m.run("main", vec![Value::Int(0)]).expect("run");
+        assert_eq!(out.rets, vec![Value::Int(42)]);
+    }
+
+    /// `LAT_STATS` measures the interpreter, so the interpreter must be able to
+    /// say what it counted: one entry region, one instruction, no calls beyond
+    /// the entry, and the clock only when the second level asked for it.
+    #[test]
+    fn stats_count_what_the_interpreter_did() {
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(2), ty()),
+                LirInstr::Bin {
+                    op: "addWrap".into(),
+                    lhs: 0,
+                    rhs: 1,
+                    ty: ty(),
+                },
+            ],
+            vec![Some(1), Some(2)],
+            LirTerm::Ret(vec![2], Vec::new()),
+        );
+        let mut counted = Machine::new(&prog).with_stats(false);
+        counted.run("main", vec![Value::Int(40)]).expect("run");
+        let stats = counted.stats().expect("stats");
+        assert_eq!(stats.calls, 1, "one frame for the entry call");
+        assert_eq!(stats.region_entries, 1);
+        assert_eq!(stats.families.get("move"), Some(&1), "the Const");
+        assert_eq!(stats.families.get("arith"), Some(&1), "the Bin");
+        assert_eq!(stats.families.values().sum::<u64>(), 2);
+        assert!(stats.nanos.is_empty(), "timing is the second level only");
+        // headline + column header + one row per family, and no empty sections
+        assert_eq!(stats.report().lines().count(), 4, "{}", stats.report());
+
+        let mut timed = Machine::new(&prog).with_stats(true);
+        timed.run("main", vec![Value::Int(40)]).expect("run");
+        let stats = timed.stats().expect("stats");
+        assert!(stats.timed);
+        assert!(stats.nanos.values().sum::<u64>() > 0, "a clock ran");
+
+        // Off means off: no counters, and the same answer.
+        let mut plain = Machine::new(&prog);
+        let out = plain.run("main", vec![Value::Int(40)]).expect("run");
+        assert_eq!(out.rets, vec![Value::Int(42)]);
+        assert!(plain.stats().is_none());
     }
 
     #[test]
@@ -2061,6 +4169,7 @@ mod tests {
                 }],
                 exports: Default::default(),
                 layouts: Default::default(),
+                aggregates: Default::default(),
             };
             let values = [10.0, 3.0, 2.0, 1.0]
                 .into_iter()
@@ -2165,6 +4274,7 @@ mod tests {
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         };
         let mut m = Machine::new(&prog);
         assert_eq!(
@@ -2456,6 +4566,7 @@ mod tests {
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         };
         let mut m = Machine::new(&prog).with_budget(1000);
         let d = m.run("spin", vec![]).expect_err("budget");
@@ -2488,21 +4599,21 @@ mod tests {
     #[test]
     fn overflow_beyond_the_type_width_is_rejected() {
         let t8 = LirTy::int(8, true);
-        let mut env = BTreeMap::new();
-        env.insert(0u32, Value::Int(100));
-        env.insert(1u32, Value::Int(100));
         let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![], Vec::new()));
         let mut m = Machine::new(&prog);
+        // `exec` reads the frame `call` pushed; this test drives one instruction
+        // directly, so it pushes a frame the same way.
+        // The frame is a range of the machine's slots (`docs/BENCH.md` §2.9), so
+        // the slots are pushed the same way `call` pushes them.
+        m.slots = vec![Some(Value::Int(100)), Some(Value::Int(100))];
+        m.frames.push(Frame { base: 0, width: 2 });
         let err = m
-            .exec(
-                &LirInstr::Bin {
-                    op: "addChecked".into(),
-                    lhs: 0,
-                    rhs: 1,
-                    ty: t8,
-                },
-                &mut env,
-            )
+            .exec(&LirInstr::Bin {
+                op: "addChecked".into(),
+                lhs: 0,
+                rhs: 1,
+                ty: t8,
+            })
             .expect_err("overflow");
         // A dedicated trap, not an "unsupported opcode": the instruction is
         // supported, the value does not fit.

@@ -12,8 +12,8 @@ use std::process::Command;
 /// reduction cells. The numbers are pinned because "the matrix is green" means
 /// nothing if the matrix shrank: a cell that quietly disappears is a check that
 /// stopped happening.
-const CELLS_STRICT: usize = 13950;
-const CELLS_FAST: usize = 14412;
+const CELLS_STRICT: usize = 14161;
+const CELLS_FAST: usize = 14623;
 
 fn lat(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lat"))

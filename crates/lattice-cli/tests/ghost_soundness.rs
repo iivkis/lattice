@@ -400,7 +400,7 @@ pub fn ordered[const n: Nat](a: &Arr[u8, n]) -> ret: u64
 pub fn g() -> u64
   eff() cost(time <= 100, work <= 100, mem = 0)
 {
-  let a = &Arr::from_static("ba");
+  let mut a = &Arr::from_static("ba");
   let b = &Arr::from_static("ab");
   let r = for i in 0..0 with (acc = 0) {
     a = b;
@@ -423,7 +423,7 @@ pub fn spin(n: u64) -> u64
   eff() cost(time <= 16 * (n + 1), work <= 16 * (n + 1), mem = 0)
 {
   while (k > 1) with (k = n) meas(k, LINEAR) inv(true) {
-    let k = k + 1;
+    let mut k = k + 1;
     k = k - 2;
   }
   0

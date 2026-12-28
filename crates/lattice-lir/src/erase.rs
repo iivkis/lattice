@@ -1216,6 +1216,11 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
                 term
             );
         }
+        // Specialisation is part of erasure, not a separate stage after it:
+        // `erase(core) == lir` (§11.4) must hold for the program the executors
+        // actually run, so the shorter spelling is what leaves this function.
+        // `matches` and the `.latb` claim are computed from this result.
+        let (instrs, results) = crate::specialise::fold_literals(instrs, results, &term);
         regions.push(LirRegion {
             id: r.id,
             label: r.label.clone(),
@@ -1249,6 +1254,11 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         state_slots: Vec::new(),
         calls,
     };
+    // S2: a header region whose body is the comparison stops being a region, so
+    // a loop pays one entry per iteration instead of two
+    // (`docs/SPECIALISATION.md`). This is still erasure: the program the
+    // executors run and the `.latb` claim describes is the shorter one.
+    crate::specialise::inline_single_instruction_regions(&mut f);
     f.compute_hash();
     ctx.promoted += crate::promote::promote(&mut f, &|ty| ty.size().unwrap_or(8));
     report.functions += 1;
@@ -1501,8 +1511,16 @@ fn translate(
     let (instr, has_result) = match &ins.op {
         Arith { kind, ty, mode } => {
             let (x, y) = (a(ctx, 0)?, a(ctx, 1)?);
+            // Three answers, and they are three different instructions (§3.3,
+            // §11.2): the obligation was discharged by a certificate, it stayed
+            // undischarged and must trap, or it was never represented. `Nocheck`
+            // says the overflow case is excluded *by the receipt*, so the runtime
+            // does not ask the question again — the receipt is what makes the
+            // difference observable, in the opcode name and in the program's #H.
             let mode = if ins.trap {
                 "Trap".to_string()
+            } else if ins.cert.is_some() {
+                "Nocheck".to_string()
             } else {
                 format!("{mode:?}")
             };
@@ -1534,9 +1552,16 @@ fn translate(
         }
         Neg { ty } => {
             let ty_l = prim_ty(*ty);
+            let name = if ins.trap {
+                "negTrap"
+            } else if ins.cert.is_some() {
+                "negNocheck"
+            } else {
+                "neg"
+            };
             (
                 LirInstr::Un {
-                    op: if ins.trap { "negTrap" } else { "neg" }.into(),
+                    op: name.into(),
                     operand: a(ctx, 0)?,
                     ty: ty_l,
                 },
@@ -2510,18 +2535,20 @@ pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, Er
         functions.push(erase_fn(f, opts, &mut report));
     }
     let exports = crate::exports::ExportTable::build(&functions, opts);
-    (
-        LirProgram {
-            functions,
-            exports,
-            // The layout the erasure already computed for every aggregate, kept
-            // on the program: a `LirTy::Struct` carries only a size and an
-            // alignment, and the VM needs the field types to take an aggregate
-            // image apart (Debug, equality, hashing).
-            layouts: opts.layout.clone(),
-        },
-        report,
-    )
+    let mut program = LirProgram {
+        functions,
+        exports,
+        // The layout the erasure already computed for every aggregate, kept
+        // on the program: a `LirTy::Struct` carries only a size and an
+        // alignment, and the VM needs the field types to take an aggregate
+        // image apart (Debug, equality, hashing).
+        layouts: opts.layout.clone(),
+        aggregates: Default::default(),
+    };
+    // The same information in the form an executor reads, so that a bundle can
+    // carry a program without carrying the frontend (`lattice_lir::payload`).
+    program.resolve_aggregates();
+    (program, report)
 }
 
 fn erasure_diagnostic(function: &str, message: impl Into<String>) -> Diagnostic {
@@ -2678,6 +2705,10 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
         // Check edges while walking the graph as well as in the region pass
         // below. The latter also covers malformed code in an unreachable
         // region, which must not be hidden by reachability filtering.
+        //
+        // One buffer, cleared per instruction: an instruction's reads are asked
+        // of the instruction itself, never re-enumerated here.
+        let mut reads = Vec::new();
         for r in &f.regions {
             let check_edge =
                 |target: u32, args: &[LirValue], site: &str| -> Result<(), Diagnostic> {
@@ -2692,79 +2723,13 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
 
             for (index, ins) in r.instrs.iter().enumerate() {
                 let site = format!("instruction {index}");
-                match ins {
-                    LirInstr::Const(..)
-                    | LirInstr::Alloca { .. }
-                    | LirInstr::Alloc { .. }
-                    | LirInstr::FoldBegin { .. }
-                    | LirInstr::FoldNext { .. }
-                    | LirInstr::ParJoin { .. } => {}
-                    LirInstr::Copy(value)
-                    | LirInstr::Free(value)
-                    | LirInstr::Len(value)
-                    | LirInstr::Zeroize(value) => {
-                        check_lir_value(defined, &f.name, r.id, *value, &site)?;
-                    }
-                    LirInstr::Offset { base, index, .. } => {
-                        check_lir_values(defined, &f.name, r.id, [*base, *index], &site)?;
-                    }
-                    LirInstr::MakeSlice {
-                        base, begin, end, ..
-                    } => {
-                        check_lir_values(defined, &f.name, r.id, [*base, *begin, *end], &site)?;
-                    }
-                    LirInstr::SliceAt {
-                        base,
-                        begin,
-                        length,
-                        ..
-                    } => {
-                        check_lir_values(defined, &f.name, r.id, [*base, *begin, *length], &site)?;
-                    }
-                    LirInstr::Bin { lhs, rhs, .. } => {
-                        check_lir_values(defined, &f.name, r.id, [*lhs, *rhs], &site)?;
-                    }
-                    LirInstr::Tern {
-                        lhs, rhs, addend, ..
-                    } => {
-                        check_lir_values(defined, &f.name, r.id, [*lhs, *rhs, *addend], &site)?;
-                    }
-                    LirInstr::Un { operand, .. } | LirInstr::Cast { value: operand, .. } => {
-                        check_lir_value(defined, &f.name, r.id, *operand, &site)?;
-                    }
-                    LirInstr::Load { ptr, index, .. } => {
-                        check_lir_values(defined, &f.name, r.id, [*ptr, *index], &site)?;
-                    }
-                    LirInstr::Store {
-                        ptr, index, value, ..
-                    }
-                    | LirInstr::Update {
-                        ptr, index, value, ..
-                    } => {
-                        check_lir_values(defined, &f.name, r.id, [*ptr, *index, *value], &site)?;
-                    }
-                    LirInstr::Construct { args, .. } | LirInstr::ValuedParJoin { args, .. } => {
-                        check_lir_values(defined, &f.name, r.id, args.iter().copied(), &site)?;
-                    }
-                    LirInstr::Field { base, .. } => {
-                        check_lir_value(defined, &f.name, r.id, *base, &site)?;
-                    }
-                    LirInstr::FieldStore { base, value, .. } => {
-                        check_lir_values(defined, &f.name, r.id, [*base, *value], &site)?;
-                    }
-                    LirInstr::Call { args, .. } => {
-                        check_lir_values(
-                            defined,
-                            &f.name,
-                            r.id,
-                            args.iter().map(|(value, _)| *value),
-                            &site,
-                        )?;
-                    }
-                    LirInstr::Reduce { args, .. } | LirInstr::Runtime { args, .. } => {
-                        check_lir_values(defined, &f.name, r.id, args.iter().copied(), &site)?;
-                    }
-                }
+                // What an instruction reads is `LirInstr::reads_into`'s answer,
+                // not a second match here: the VM moves a value out of its slot
+                // on the last read, so the two enumerations disagreeing would be
+                // a miscompile (`lattice_vm::machine`).
+                reads.clear();
+                ins.reads_into(&mut reads);
+                check_lir_values(defined, &f.name, r.id, reads.iter().copied(), &site)?;
             }
 
             match &r.term {
@@ -3249,6 +3214,7 @@ mod tests {
             functions: vec![lir.clone()],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         })
         .expect("all fma and unary rounding operands are defined");
 
@@ -3264,6 +3230,7 @@ mod tests {
             functions: vec![invalid],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         })
         .expect_err("an undefined fma addend must be rejected");
         assert!(
@@ -3280,6 +3247,7 @@ mod tests {
             functions: vec![valid.clone()],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         })
         .expect("a well-formed erased function");
 
@@ -3289,6 +3257,7 @@ mod tests {
             functions: vec![invalid],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         })
         .expect_err("a missing value must not become ret void");
         assert_eq!(error.code, ErrorCode::Erasure);
@@ -3314,6 +3283,7 @@ mod tests {
             functions: vec![valid.clone()],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         })
         .expect_err("an undefined arithmetic operand");
         assert!(
@@ -3330,6 +3300,7 @@ mod tests {
             functions: vec![missing_edge],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         })
         .expect_err("an edge to a missing region");
         assert!(error.message.contains("missing region R99"), "{error:?}");

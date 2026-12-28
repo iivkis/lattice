@@ -25,6 +25,15 @@ pub struct Analyzed {
     pub core: CoreProgram,
     /// Present only when the file parsed and expanded.
     pub expansion: Option<Expansion>,
+    /// The capability mask a `.latb` container claims (§11.4), when the input was
+    /// one. `run` narrows the runtime grant to it: a bundle was built for a
+    /// program that declared these caps, so it cannot be run with more.
+    pub bundle_caps: Option<Vec<String>>,
+    /// The program a `.latb` carried, when the payload was the LIR form: already
+    /// decoded and linearly verified by `lattice_lir::payload::verify`, so the
+    /// frontend does not run at all. `core` is empty for such an input, and the
+    /// commands that read source refuse it rather than print an empty program.
+    pub artifact: Option<lattice_lir::LirProgram>,
 }
 
 impl Analyzed {
@@ -257,6 +266,8 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
                 functions: Vec::new(),
             },
             expansion: None,
+            bundle_caps: None,
+            artifact: None,
         };
     }
     let facts = opts
@@ -426,6 +437,8 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
         diagnostics,
         core,
         expansion: Some(ex),
+        bundle_caps: None,
+        artifact: None,
     }
 }
 

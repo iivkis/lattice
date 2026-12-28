@@ -11,21 +11,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub struct DerivedResult {
     pub value: Value,
-    /// `(argument index, replacement)` for mutable sink/source/hasher operands.
-    pub updates: Vec<(usize, Value)>,
+    /// `(argument index, replacement)` for the one mutable sink/source/hasher
+    /// operand a builtin updates, when it updates one.
+    ///
+    /// This was a `Vec` and cost a heap allocation on **every** updating call —
+    /// and every `push`, `pop`, `insert` and `clear` updates its receiver, which
+    /// made three of the four calls in the vector benchmark's drain loop
+    /// allocate. A builtin never has more than one mutable operand: the receiver
+    /// it writes through. `None` costs nothing to build and nothing to drop.
+    pub update: Option<(usize, Value)>,
 }
 
 impl DerivedResult {
     pub fn plain(value: Value) -> Self {
         Self {
             value,
-            updates: Vec::new(),
+            update: None,
         }
     }
     pub fn updated(index: usize, value: Value, result: Value) -> Self {
         Self {
             value: result,
-            updates: vec![(index, value)],
+            update: Some((index, value)),
         }
     }
 }
@@ -502,7 +509,7 @@ fn format_outcome(result: Result<Value, Trap>) -> Result<Value, Trap> {
     match result {
         Ok(value) => Ok(value),
         Err(Trap::Runtime(message)) => {
-            if lattice_ast::debug::dump("DERIVE_VALUES") {
+            if lattice_ast::debug::derive_values() {
                 eprintln!("derived format error: {message}");
             }
             let kind = format_error_kind(&message);
@@ -840,7 +847,7 @@ fn sink_format(value: &Value) -> Result<Format, Trap> {
     if !matches!(value, Value::Agg(_) | Value::Sym(_)) {
         return Err(Trap::Runtime("serializer is not a runtime sink".into()));
     }
-    if lattice_ast::debug::dump("DERIVE_VALUES") {
+    if lattice_ast::debug::derive_values() {
         eprintln!("derived sink value: {value:?}");
     }
     format_from_value(value)
