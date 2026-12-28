@@ -176,6 +176,16 @@ pub(crate) enum FastOp {
         vec: u32,
         index: u32,
     },
+    /// `push(vec, value)`: append one packed lane where it lives. The JIT writes
+    /// it inline while the block has room and calls the runtime when it does not
+    /// (`site` is that call's site, so the slow path runs the interpreter's arm).
+    VecPush {
+        /// The vector handle: a `Ptr` lane.
+        vec: u32,
+        value: u32,
+        /// Index into `FastPlan::calls`.
+        site: u32,
+    },
     /// A plain function call whose arguments and result are `u64`. Only the
     /// second executor runs a region with one of these: the interpreted chain has
     /// no call path, so such a plan is left to the interpreter unless `LAT_JIT`
@@ -278,6 +288,11 @@ impl FastPlan {
                     dst: *dst,
                     vec: *vec,
                     index: *index,
+                },
+                FastOp::VecPush { vec, value, site } => j::Op::VecPush {
+                    vec: *vec,
+                    value: *value,
+                    site: *site,
                 },
                 FastOp::Call { dst, site, args } => {
                     let mut fixed = [0u32; lattice_jit::CALL_ARGS];
@@ -627,7 +642,7 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
         // interpreted while the walk next to it ran in machine code
         // (`docs/BENCH.md` §2.23).
         if let LirInstr::Call {
-            target: _,
+            target,
             args: call_args,
             rets,
             aggregate,
@@ -646,6 +661,22 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
                 }
                 let site = calls.len() as u32;
                 calls.push(i);
+                // A push of one packed lane is a store and an increment, not a
+                // call: the same argument shape as `VecAt` — a `Ptr` handle and a
+                // `u64` the region knows. The runtime keeps what only it can do
+                // (grow the block), and the JIT calls it exactly when the block is
+                // full.
+                if target == "__lat_vec_push" && ids.len() == 2 {
+                    let handle = lane_of(&call_args[0].1) == Some(Lane::Ptr);
+                    if handle && is_u64(&call_args[1].1) {
+                        ops.push(FastOp::VecPush {
+                            vec: ids[0],
+                            value: ids[1],
+                            site,
+                        });
+                        continue;
+                    }
+                }
                 ops.push(FastOp::Call {
                     dst: lattice_jit::NO_VALUE,
                     site,
