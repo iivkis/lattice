@@ -1659,7 +1659,7 @@ impl NativeSide {
         }
         let archive = dir.join("libcross.a");
         let emit = EmitOptions {
-            triple: toolchain.triple.clone(),
+            triple: toolchain.host_triple(),
             strict_fp: true,
             emit_main: false,
             native_results: native_result_metadata(a),

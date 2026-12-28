@@ -108,7 +108,6 @@ fn the_driver_refuses_native_targets_without_llvm() {
         clang: None,
         opt: None,
         llc: None,
-        triple: None,
     };
     let dir = std::env::temp_dir().join("lat_emit_core");
     std::fs::create_dir_all(&dir).expect("temp");

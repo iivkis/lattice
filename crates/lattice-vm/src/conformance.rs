@@ -1542,7 +1542,6 @@ mod tests {
             clang: None,
             opt: None,
             llc: None,
-            triple: None,
         };
         let r = run_with_toolchain("all", FpMode::Strict, &toolchain).expect("runs");
         assert!(r.native_skipped.is_some());
