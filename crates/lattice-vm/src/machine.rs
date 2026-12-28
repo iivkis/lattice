@@ -1045,13 +1045,51 @@ impl<'p> Machine<'p> {
         if let Some(stats) = &mut self.stats {
             stats.calls += 1;
         }
+        // The loop itself is generic over whether the instrumentation exists, so
+        // the plain interpreter has no `LAT_STATS` code in it at all: branching
+        // over `self.stats` on every instruction and every region entry measured
+        // 4 % on `arith` and 8 % on the call-heavy benchmarks
+        // (`docs/BENCH.md` §2.6). Two instantiations of one source, which is the
+        // same trade the docs already make for the timed mode: the instrumented
+        // interpreter is a different program.
+        let outcome = if self.stats.is_some() {
+            self.run_body::<true>(index)
+        } else {
+            self.run_body::<false>(index)
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(trap) => {
+                // The frame goes back to the pool either way; a trap must not
+                // leave the stack one frame deep.
+                if let Some(mut frame) = self.frames.pop() {
+                    frame.slots.clear();
+                    self.pool.push(frame);
+                }
+                self.depth -= 1;
+                self.cursor = resume;
+                return Err(trap);
+            }
+        };
+        if let Some(mut frame) = self.frames.pop() {
+            frame.slots.clear();
+            self.pool.push(frame);
+        }
+        self.depth -= 1;
+        self.cursor = resume;
+        Ok(outcome)
+    }
+
+    /// The instruction loop of one call, generic over the instrumentation.
+    fn run_body<const STATS: bool>(&mut self, index: usize) -> Result<RunOutcome, Trap> {
+        let f = self.exec[index];
         let mut region_id = f.entry;
         let mut zeroized = 0usize;
         let outcome = loop {
             let Some(r) = self.region_of(index, region_id) else {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
-            if self.stats.is_some() {
+            if STATS {
                 let width = self.frame().width();
                 if let Some(stats) = &mut self.stats {
                     stats.region_entries += 1;
@@ -1081,28 +1119,37 @@ impl<'p> Machine<'p> {
                     failed = Some(Trap::Budget);
                     break;
                 }
-                let family = self.stats.as_ref().map(|_| ins.family());
-                let started = if self.stats.as_ref().is_some_and(|stats| stats.timed) {
+                // Compiled out when the machine is not reporting: a `const`
+                // generic leaves the plain interpreter with no counter, no clock
+                // and no branch (`docs/BENCH.md` §2.6).
+                let family = if STATS {
+                    self.stats.as_ref().map(|_| ins.family())
+                } else {
+                    None
+                };
+                let started = if STATS && self.stats.as_ref().is_some_and(|stats| stats.timed) {
                     Some(std::time::Instant::now())
                 } else {
                     None
                 };
                 let res = self.exec(ins);
-                if let Some(stats) = &mut self.stats {
-                    if let Some(family) = family {
-                        *stats.families.entry(family).or_insert(0) += 1;
-                        if let Some(started) = started {
-                            *stats.nanos.entry(family).or_insert(0) +=
-                                started.elapsed().as_nanos() as u64;
-                        }
-                        match ins {
-                            LirInstr::Runtime { primitive, .. } => {
-                                *stats.runtime.entry(primitive.clone()).or_insert(0) += 1;
+                if STATS {
+                    if let Some(stats) = &mut self.stats {
+                        if let Some(family) = family {
+                            *stats.families.entry(family).or_insert(0) += 1;
+                            if let Some(started) = started {
+                                *stats.nanos.entry(family).or_insert(0) +=
+                                    started.elapsed().as_nanos() as u64;
                             }
-                            LirInstr::Call { target, .. } => {
-                                *stats.callees.entry(target.clone()).or_insert(0) += 1;
+                            match ins {
+                                LirInstr::Runtime { primitive, .. } => {
+                                    *stats.runtime.entry(primitive.clone()).or_insert(0) += 1;
+                                }
+                                LirInstr::Call { target, .. } => {
+                                    *stats.callees.entry(target.clone()).or_insert(0) += 1;
+                                }
+                                _ => {}
                             }
-                            _ => {}
                         }
                     }
                 }
@@ -1202,15 +1249,6 @@ impl<'p> Machine<'p> {
                 LirTerm::Unreachable => break Err(Trap::Unsupported("reached unreachable".into())),
             }
         };
-        // Return the frame to the pool with its capacity and no values: an `own`
-        // that outlived the frame is dropped here, exactly when it used to be
-        // dropped with the map.
-        if let Some(mut frame) = self.frames.pop() {
-            frame.slots.clear();
-            self.pool.push(frame);
-        }
-        self.depth -= 1;
-        self.cursor = resume;
         outcome
     }
 
