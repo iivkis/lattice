@@ -109,7 +109,7 @@ What made it fast, measured rather than assumed:
 
 | Choice | Effect |
 |---|---|
-| one job, no matrix | the 14 dependency-free crates compile once; a matrix would pay setup per job |
+| one job, no matrix | the 15 dependency-free crates compile once; a matrix would pay setup per job |
 | no toolchain action | the runner already has current stable Rust; installing another cost 12 s of a 58 s job |
 | no `target/` cache | cargo freshness is mtime-based and a fresh checkout is newer than anything restored — the cache stored 936 bytes, i.e. nothing |
 | `CARGO_PROFILE_*_DEBUG=0` | build 21 s → 13 s, `target/` 508 MB → 96 MB (benchmarked on the runner itself) |
@@ -186,7 +186,6 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`STATUS.md`](STATUS.md) — what works and on what evidence, claim by claim.
 - [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated;
   the index at the top is checked against the entries by `tests/deviations.rs`.
-- [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.
 - [`docs/cli-inventory.md`](docs/cli-inventory.md) — the §15.2 contract row by
   row: every command and flag, marked present / partial / stub / absent, with
   the command that shows it (pinned by `tests/cli_inventory.rs`).
@@ -198,8 +197,8 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
   enforces and the move that satisfies it (generated from
   `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
-- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the nine `LAT_DUMP_*`/
-  `LAT_TRACE_VM`/`LAT_STATS` switches and exactly what each prints.
+- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the eleven `LAT_*` switches
+  and exactly what each prints.
 - [`docs/BENCH.md`](docs/BENCH.md) — VM against native and against a JavaScript
   engine, measured: the six programs in `scripts/bench/`, the harnesses
   (`scripts/bench/run.sh`, `scripts/bench/js.sh`), the numbers, and the three
