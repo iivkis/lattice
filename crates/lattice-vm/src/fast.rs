@@ -161,6 +161,21 @@ pub(crate) enum FastOp {
         b: u32,
         pred: Cmp,
     },
+    /// `dst = len(vec)`: the element count of a packed-lane vector, read from the
+    /// first word of its object (DEVIATIONS D-98 step 3).
+    VecLen {
+        dst: u32,
+        /// The vector handle: a `Ptr` lane.
+        vec: u32,
+    },
+    /// `dst = vec[index]`: one element of a packed-lane vector, a load from
+    /// `data + index * 8` in the arena rather than a call into the runtime.
+    VecAt {
+        dst: u32,
+        /// The vector handle: a `Ptr` lane.
+        vec: u32,
+        index: u32,
+    },
     /// A plain function call whose arguments and result are `u64`. Only the
     /// second executor runs a region with one of these: the interpreted chain has
     /// no call path, so such a plan is left to the interpreter unless `LAT_JIT`
@@ -254,6 +269,15 @@ impl FastPlan {
                     a: *a,
                     k: *k,
                     kind: jit_kind(*kind)?,
+                },
+                FastOp::VecLen { dst, vec } => j::Op::VecLen {
+                    dst: *dst,
+                    vec: *vec,
+                },
+                FastOp::VecAt { dst, vec, index } => j::Op::VecAt {
+                    dst: *dst,
+                    vec: *vec,
+                    index: *index,
                 },
                 FastOp::Call { dst, site, args } => {
                     let mut fixed = [0u32; lattice_jit::CALL_ARGS];
@@ -511,6 +535,41 @@ fn lane_of(ty: &LirTy) -> Option<Lane> {
     }
 }
 
+/// A packed-lane element read as a plan op.
+///
+/// `__lat_vec_at(handle, i)` becomes [`FastOp::VecAt`] when the handle is a `Ptr`
+/// lane and the index a `u64` the region knows; `__lat_vec_len(handle)` becomes
+/// [`FastOp::VecLen`]. `None` means "leave it a call": the callback path answers
+/// every other shape (a `Vec[u8]`'s `Value::Bytes`, an element that is not one
+/// word), and that path is the interpreter's own arm, so nothing is lost by
+/// keeping it.
+fn packed_lane_read(
+    target: &str,
+    args: &[(u32, LirTy)],
+    dst: u32,
+    known: &BTreeSet<u32>,
+) -> Option<FastOp> {
+    let handle = |at: usize| {
+        let (v, ty) = args.get(at)?;
+        (lane_of(ty) == Some(Lane::Ptr) && known.contains(v)).then_some(*v)
+    };
+    match (target, args.len()) {
+        ("__lat_vec_at", 2) => {
+            let (vec, index) = (handle(0)?, args.get(1)?);
+            (is_u64(&index.1) && known.contains(&index.0)).then_some(FastOp::VecAt {
+                dst,
+                vec,
+                index: index.0,
+            })
+        }
+        ("__lat_vec_len", 1) => Some(FastOp::VecLen {
+            dst,
+            vec: handle(0)?,
+        }),
+        _ => None,
+    }
+}
+
 pub(crate) fn is_u64(ty: &LirTy) -> bool {
     matches!(
         ty,
@@ -686,6 +745,20 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
                 rets,
                 aggregate,
             } => {
+                // A packed-lane read is a load, not a call: with the element in
+                // the arena (`docs/BENCH.md` §2.24) `at` and `len` are two words
+                // at known offsets, so they become ops the generator emits as
+                // machine instructions. Every other call keeps the callback, and
+                // so does a read whose handle is not a `Ptr` lane (a `Vec[u8]`,
+                // whose elements are a `Value::Bytes`).
+                if !*aggregate && rets.len() == 1 && is_u64(&rets[0]) {
+                    if let Some(op) = packed_lane_read(target, call_args, dst, &known) {
+                        known.insert(dst);
+                        writes.push(dst);
+                        ops.push(op);
+                        continue;
+                    }
+                }
                 // A call is a plan op only when nothing about it has to be
                 // guessed: one `u64` result, every argument a `u64` the region
                 // already knows, no aggregate return, and a target that is a
