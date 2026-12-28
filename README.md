@@ -230,6 +230,9 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   specification.
 - [`AGENTS.md`](AGENTS.md) — how to build and test in a fresh sandbox, and the
   rules a change is reviewed against.
+- [`docs/JIT.md`](docs/JIT.md) — which kind of JIT this architecture can
+  actually use (regional template JIT with registers, not copy-and-patch), what
+  the literature says in numbers, and the staged plan with kill criteria.
 
 The historical stage-by-stage review log lived in `REVIEW.md`, and the pre-fix
 review evidence in `REVIEW-FINDINGS.md`; both were removed once every defect in
