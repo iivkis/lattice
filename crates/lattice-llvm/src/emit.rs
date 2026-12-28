@@ -933,6 +933,32 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        // `set(i, v)` — the element write (`xs[i] = e`, DEVIATIONS D-98). The
+        // runtime checks the bound and copies the element in, so the value may be
+        // a stack slot or a field; nothing here has to know the element's shape
+        // beyond its width.
+        "set" => match (arg(0), arg(1), arg(2)) {
+            (Some((vector, _)), Some((index, _)), Some((element, ty))) => {
+                let size = ty.size().unwrap_or(8).max(1);
+                let Some(pointer) = element_address(e, element, &ty, size) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_vec_set", "void", &["ptr", "i64", "ptr", "i64"]),
+                    "void",
+                    vec![
+                        format!("ptr %v{vector}"),
+                        format!("i64 %v{index}"),
+                        pointer,
+                        format!("i64 {size}"),
+                    ],
+                )
+            }
+            _ => {
+                e.fail("`Vec::set` needs the vector, an index and one element");
+                return;
+            }
+        },
         // Element access is emitted inline: the object carries the element
         // block, so element `i` lives at `data + i * elem_size`. A scalar is
         // loaded at its own width; an aggregate's LIR value *is* its address, so
@@ -1066,6 +1092,22 @@ fn emit_vector_runtime(
             }
             _ => {
                 e.fail("`Vec::remove` needs the vector and an index");
+                return;
+            }
+        },
+        // The element width of a packed vector (`u64` lanes today), written once,
+        // right after `new`. Native already carries the width on every element
+        // call (`lat_vec_push(v, &e, elem_size)`), so this is a checked no-op
+        // there: it records the width the way the first `push` would, and aborts
+        // if a later call disagrees — the same fail-stop the C runtime keeps.
+        "lane" => match (arg(0), arg(1)) {
+            (Some((vector, _)), Some((width, _))) => (
+                e.need_intrinsic("lat_vec_lane", "void", &["ptr", "i64"]),
+                "void",
+                vec![format!("ptr %v{vector}"), format!("i64 %v{width}")],
+            ),
+            _ => {
+                e.fail("`Vec::lane` needs the vector and the element width");
                 return;
             }
         },

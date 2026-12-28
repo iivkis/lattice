@@ -214,6 +214,34 @@ impl Arena {
         Ok(&self.data[start..start + len])
     }
 
+    /// Move `len` bytes inside the block `ptr`, from `from` to `to`.
+    ///
+    /// This is `memmove`, not a copy: the ranges may overlap, and moving a tail up
+    /// or down inside one block is the whole of `Vec::insert` and `Vec::remove`.
+    /// Doing it here instead of read-into-a-`Vec`-and-write-back is what keeps a
+    /// deque push from allocating: `vecbuf` has no buffer of its own and must not
+    /// grow one.
+    pub fn move_within(
+        &mut self,
+        ptr: u32,
+        from: usize,
+        to: usize,
+        len: usize,
+    ) -> Result<(), Trap> {
+        let (start, b) = self.block_at(ptr)?;
+        let rel = (ptr - start) as usize;
+        if rel + from + len > b.len || rel + to + len > b.len {
+            return Err(Trap::OutOfBounds {
+                offset: rel + from.max(to),
+                len: b.len,
+            });
+        }
+        let base = ptr as usize;
+        self.data
+            .copy_within(base + from..base + from + len, base + to);
+        Ok(())
+    }
+
     pub fn write(&mut self, ptr: u32, offset: usize, bytes: &[u8]) -> Result<(), Trap> {
         let (start, b) = self.block_at(ptr)?;
         let rel = (ptr - start) as usize;
@@ -2342,6 +2370,25 @@ impl<'p> Machine<'p> {
     /// compiled region's call from reading another site's cached plan — which it
     /// did, once, and the trap it produced named a string primitive that the
     /// program never called.
+    /// Publish the arena's address for inline element reads.
+    ///
+    /// `JitState::arena`/`arena_last` are what `Op::VecAt` loads through, and the
+    /// arena's buffer moves when it grows — which a callback may do (`push`
+    /// allocates the block, and the growth chain reallocates). So the VM rewrites
+    /// them before every run and after every call back into the interpreter; the
+    /// emitted code re-reads the address at each element instead of holding it in
+    /// a register across a call, which is what makes the refresh sufficient.
+    fn sync_arena(&self, state: &mut lattice_jit::JitState) {
+        let base = self.arena.data.as_ptr() as usize;
+        state.arena = base;
+        // The last address a lane may start at. A read that misses it does not
+        // mean the program is wrong — it means the handle is not a live vector —
+        // and the stub re-answers through the runtime, which traps as the
+        // interpreter does.
+        state.arena_last =
+            (base + self.arena.data.len()).saturating_sub(crate::vecbuf::LANE_BYTES as usize);
+    }
+
     fn jit_call(
         &mut self,
         index: usize,
@@ -2613,6 +2660,7 @@ impl<'p> Machine<'p> {
         state.target = 0;
         state.trap = 0;
         state.value = 0;
+        self.sync_arena(&mut state);
         // The plans of the body's regions: an exit — a return, an edge, a trap, a
         // call — belongs to the region that took it, and `JitState::from` names it.
         let members: Vec<Option<Rc<crate::fast::FastPlan>>> = match self.fast_cycles.get(index) {
@@ -2640,7 +2688,13 @@ impl<'p> Machine<'p> {
                     .and_then(|p| p.as_ref())
                     .map(|p| &p.calls[..])
                     .unwrap_or(&[]);
-                machine.jit_call(index, from, sites, state, token)
+                let answer = machine.jit_call(index, from, sites, state, token);
+                // The callback ran in the interpreter, so it may have grown the
+                // arena — `push` does, and a growth moves the buffer. Every
+                // inline element read re-reads the address from the state, so
+                // refreshing it here is what keeps the next load honest.
+                machine.sync_arena(state);
+                answer
             };
             slot.run_with(&mut state, &mut call)
         };
@@ -2761,6 +2815,30 @@ impl<'p> Machine<'p> {
                 // The guard fired on a zero divisor. The trap is the interpreter's
                 // own value and needs nothing rebuilt from the operands.
                 lattice_jit::TRAP_DIV_ZERO => Err(Trap::DivisionByZero),
+                // An inline element read failed its guard. The stub published
+                // the handle and the index into their slots, so the answer is the
+                // runtime's own: `element_at` either traps (the interpreter's
+                // `OutOfBounds`, with the length it would have reported) or — for
+                // a handle the bound refused but the runtime accepts — the guard
+                // was wrong, and a wrong guard is a refusal, never a value.
+                lattice_jit::TRAP_VEC_RANGE => {
+                    let at = self.jit_state.value as usize;
+                    match plan.ops.get(at) {
+                        Some(crate::fast::FastOp::VecAt { vec, index, .. }) => {
+                            let handle = self.jit_state.regs[*vec as usize] as u32;
+                            let i = i128::from(self.jit_state.regs[*index as usize]);
+                            crate::vecbuf::element_at(self, handle, i).map(|_| None::<FastExit>)?;
+                        }
+                        Some(crate::fast::FastOp::VecLen { vec, .. }) => {
+                            let handle = self.jit_state.regs[*vec as usize] as u32;
+                            crate::vecbuf::element_len(self, handle).map(|_| None::<FastExit>)?;
+                        }
+                        _ => {}
+                    }
+                    Err(Trap::Unsupported(
+                        "a compiled element read failed its bound but the runtime answered".into(),
+                    ))
+                }
                 lattice_jit::TRAP_OVERFLOW => {
                     let at = self.jit_state.value as usize;
                     match plan.ops.get(at) {
@@ -2880,6 +2958,44 @@ impl<'p> Machine<'p> {
                         return Err(Trap::Unsupported(
                             "a chain with a call ran in the interpreter".into(),
                         ))
+                    }
+                    // A push has a call site too (the JIT's slow path uses it), so
+                    // `try_fast` refuses the region before this loop — the same
+                    // way it refuses a plan with a `Call`.
+                    FastOp::VecPush { .. } => {
+                        return Err(Trap::Unsupported(
+                            "a chain with a push ran in the interpreter".into(),
+                        ))
+                    }
+                    // A packed-lane read answers through `vecbuf`, the same
+                    // functions the interpreter's own arms and the compiled
+                    // region use: one bound, one trap, three executors.
+                    FastOp::VecLen { dst, vec } => {
+                        let answer =
+                            crate::vecbuf::element_len(self, locals[*vec as usize] as u32)?;
+                        match answer {
+                            Value::Int(len) => locals[*dst as usize] = len as u64,
+                            other => {
+                                return Err(Trap::Unsupported(format!(
+                                    "`Vec::len` answered `{other:?}` in a chain"
+                                )))
+                            }
+                        }
+                    }
+                    FastOp::VecAt { dst, vec, index } => {
+                        let answer = crate::vecbuf::element_at(
+                            self,
+                            locals[*vec as usize] as u32,
+                            i128::from(locals[*index as usize]),
+                        )?;
+                        match answer {
+                            Value::Int(lane) => locals[*dst as usize] = lane as u64,
+                            other => {
+                                return Err(Trap::Unsupported(format!(
+                                    "a vector read answered `{other:?}` in a chain"
+                                )))
+                            }
+                        }
                     }
                     FastOp::Const { dst, v } => {
                         locals[*dst as usize] = *v;

@@ -531,6 +531,9 @@ void lat_str_free(void *s) {
    below release it first. A nominal element with its own `Free` impl is still
    refused by the front end: its drop glue would have to run in the program. */
 #define LAT_VECTOR_OBJECT 64u
+/* What the elements own, from the static element type: the same three values
+   `lattice-vm`'s `vecbuf` uses (`KIND_COPY`, `KIND_STRING`, `KIND_VEC`). */
+#define LAT_VECTOR_KIND_COPY 0u
 #define LAT_VECTOR_MIN_CAPACITY 8u
 
 static uint64_t *lat_vec_fields(void *v) { return (uint64_t *)v; }
@@ -544,6 +547,22 @@ void *lat_vec_new(void) {
   f[3] = 0;
   f[4] = 0;
   return v;
+}
+
+/* The element width of a packed vector (`u64` lanes), written once, right after
+   `lat_vec_new`. Every element call carries its own width, so this records it the
+   way the first push would and refuses a later disagreement: one vector, one
+   element type, on both executors. */
+void lat_vec_lane(void *v, uint64_t width) {
+  uint64_t *f = lat_vec_fields(v);
+  if (width == 0) abort();
+  /* Nothing is recorded: the first push records the width *and* allocates the
+     block, so writing `f[3]` here without `f[1]`/`f[2]` would leave a vector that
+     believes its width is known and its capacity zero — the next push then grows a
+     zero-capacity block and writes past it (a segfault, which this is the fix
+     for). The call is a check: a vector that already holds elements cannot be
+     told a different width. */
+  if (f[3] != 0 && f[3] != width) abort(); /* one vector, one element type */
 }
 
 /* What the elements own, from the static element type: `0` `Copy`, `1` owned
@@ -609,6 +628,20 @@ void lat_vec_insert(void *v, uint64_t index, const void *element,
   memcpy(data + (size_t)(index * elem_size), copy, (size_t)elem_size);
   lat_free(copy);
   f[0] += 1;
+}
+
+/* The element write `xs[i] = e` (DEVIATIONS D-98). The front end only reaches
+   here with `index < len` and an element that owns nothing; both checks are the
+   fail-stop for a hand-written LIR, the same way `lat_vec_remove` refuses an index
+   at the length. The element is copied in, so the source may be a stack slot or a
+   field of an aggregate. */
+void lat_vec_set(void *v, uint64_t index, const void *element, uint64_t elem_size) {
+  uint64_t *f = lat_vec_fields(v);
+  uint64_t size = f[3];
+  if (size == 0 || elem_size != size) abort(); /* one vector, one element type */
+  if (index >= f[0]) abort();
+  if (f[4] != LAT_VECTOR_KIND_COPY) abort(); /* an owning element has glue */
+  memcpy((char *)(uintptr_t)f[2] + (size_t)(index * size), element, (size_t)size);
 }
 
 uint64_t lat_vec_len(void *v) { return lat_vec_fields(v)[0]; }

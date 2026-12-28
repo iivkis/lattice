@@ -3259,21 +3259,29 @@ fn block_text(block: &Block) -> String {
     parts.join("; ")
 }
 
-fn assigned_names(block: &Block, out: &mut BTreeSet<String>) {
+/// The root of a `Stmt::AssignPlace` is an assignment *unless* the store lands
+/// inside the value the root handles rather than in the binding itself: a
+/// vector's element write keeps the handle (D-98). The caller supplies that
+/// judgement because it is a property of the types, not of the syntax.
+type LeavesRoot<'a> = &'a dyn Fn(&lattice_ast::surface::Place) -> bool;
+
+fn assigned_names(block: &Block, leaves_root: LeavesRoot<'_>, out: &mut BTreeSet<String>) {
     for stmt in &block.stmts {
         match stmt {
             Stmt::Assign { name, value, .. } => {
                 out.insert(name.name.clone());
-                assigned_names_in_expr(value, out);
+                assigned_names_in_expr(value, leaves_root, out);
             }
             Stmt::AssignPlace { place, value, .. } => {
-                out.insert(place.root.name.clone());
+                if !leaves_root(place) {
+                    out.insert(place.root.name.clone());
+                }
                 for step in &place.steps {
                     if let lattice_ast::surface::PlaceStep::Index(index) = step {
-                        assigned_names_in_expr(index, out);
+                        assigned_names_in_expr(index, leaves_root, out);
                     }
                 }
-                assigned_names_in_expr(value, out);
+                assigned_names_in_expr(value, leaves_root, out);
             }
             Stmt::Let { value, .. }
             | Stmt::Expr(value)
@@ -3281,82 +3289,84 @@ fn assigned_names(block: &Block, out: &mut BTreeSet<String>) {
             | Stmt::Done { value, .. }
             | Stmt::Yield { value, .. }
             | Stmt::Stop { value, .. }
-            | Stmt::Assert { cond: value, .. } => assigned_names_in_expr(value, out),
+            | Stmt::Assert { cond: value, .. } => assigned_names_in_expr(value, leaves_root, out),
             Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
                 for value in values {
-                    assigned_names_in_expr(value, out);
+                    assigned_names_in_expr(value, leaves_root, out);
                 }
             }
             Stmt::Next { assigns, .. } => {
                 for assign in assigns {
-                    assigned_names_in_expr(&assign.value, out);
+                    assigned_names_in_expr(&assign.value, leaves_root, out);
                 }
             }
             Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
         }
     }
     if let Some(tail) = &block.tail {
-        assigned_names_in_expr(tail, out);
+        assigned_names_in_expr(tail, leaves_root, out);
     }
 }
 
-fn assigned_names_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
+fn assigned_names_in_expr(e: &Expr, leaves_root: LeavesRoot<'_>, out: &mut BTreeSet<String>) {
     match &e.kind {
         ExprKind::Array { elems } => {
             for elem in elems {
-                assigned_names_in_expr(elem, out);
+                assigned_names_in_expr(elem, leaves_root, out);
             }
         }
-        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => assigned_names(block, out),
+        ExprKind::Block(block) | ExprKind::UnsafeBlock(block) => {
+            assigned_names(block, leaves_root, out)
+        }
         ExprKind::If {
             cond,
             then_block,
             else_block,
         } => {
-            assigned_names_in_expr(cond, out);
-            assigned_names(then_block, out);
+            assigned_names_in_expr(cond, leaves_root, out);
+            assigned_names(then_block, leaves_root, out);
             if let Some(other) = else_block {
-                assigned_names_in_expr(other, out);
+                assigned_names_in_expr(other, leaves_root, out);
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            assigned_names_in_expr(scrutinee, out);
+            assigned_names_in_expr(scrutinee, leaves_root, out);
             for arm in arms {
-                assigned_names(&arm.body, out);
+                assigned_names(&arm.body, leaves_root, out);
             }
         }
         ExprKind::For { body, .. } | ExprKind::While { body, .. } | ExprKind::Fold { body, .. } => {
-            assigned_names(body, out)
+            assigned_names(body, leaves_root, out)
         }
         ExprKind::Tuple(items) => {
             for item in items {
-                assigned_names_in_expr(item, out);
+                assigned_names_in_expr(item, leaves_root, out);
             }
         }
         ExprKind::Unary { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Propagate(expr)
-        | ExprKind::Await(expr) => assigned_names_in_expr(expr, out),
+        | ExprKind::Await(expr) => assigned_names_in_expr(expr, leaves_root, out),
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Implies { lhs, rhs, .. } => {
-            assigned_names_in_expr(lhs, out);
-            assigned_names_in_expr(rhs, out);
+            assigned_names_in_expr(lhs, leaves_root, out);
+            assigned_names_in_expr(rhs, leaves_root, out);
         }
         ExprKind::Call { callee, args } => {
-            assigned_names_in_expr(callee, out);
+            assigned_names_in_expr(callee, leaves_root, out);
             for arg in args {
-                assigned_names_in_expr(arg, out);
+                assigned_names_in_expr(arg, leaves_root, out);
             }
         }
         ExprKind::MethodCall {
             recv, call_args, ..
         } => {
-            assigned_names_in_expr(recv, out);
+            assigned_names_in_expr(recv, leaves_root, out);
             for arg in call_args {
-                assigned_names_in_expr(arg, out);
+                assigned_names_in_expr(arg, leaves_root, out);
             }
         }
         ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
-            assigned_names_in_expr(recv, out)
+            assigned_names_in_expr(recv, leaves_root, out)
         }
         ExprKind::Index {
             recv,
@@ -3364,23 +3374,23 @@ fn assigned_names_in_expr(e: &Expr, out: &mut BTreeSet<String>) {
             range_end,
             ..
         } => {
-            assigned_names_in_expr(recv, out);
-            assigned_names_in_expr(index, out);
+            assigned_names_in_expr(recv, leaves_root, out);
+            assigned_names_in_expr(index, leaves_root, out);
             if let Some(Some(end)) = range_end {
-                assigned_names_in_expr(end, out);
+                assigned_names_in_expr(end, leaves_root, out);
             }
         }
         ExprKind::StructLit { fields, base, .. } => {
             for field in fields {
-                assigned_names_in_expr(&field.value, out);
+                assigned_names_in_expr(&field.value, leaves_root, out);
             }
             if let Some(base) = base {
-                assigned_names_in_expr(base, out);
+                assigned_names_in_expr(base, leaves_root, out);
             }
         }
         ExprKind::TryElse { expr, handler, .. } => {
-            assigned_names_in_expr(expr, out);
-            assigned_names(handler, out);
+            assigned_names_in_expr(expr, leaves_root, out);
+            assigned_names(handler, leaves_root, out);
         }
         // A closure body, a quantifier body and a `par` lane have their own
         // binders and their own scope: they are not this loop's state.
@@ -7250,6 +7260,30 @@ impl<'a> Lowerer<'a> {
         });
         self.ranges
             .retain(|key, _| !ghost_mentions(key, &ghost_name(name)));
+        self.contract_defs.retain(|key, value| {
+            key != name && !expr_mentions_any(value, &BTreeSet::from([name.to_string()]))
+        });
+    }
+
+    /// Drop what an element store changes, and keep what it does not (D-98).
+    ///
+    /// `v[i] = e` rewrites one element inside the block: the handle is the same
+    /// value, the capacity is the same and the *length* is untouched, so a fact
+    /// about the length stays true — and it is exactly the fact that proves the
+    /// next `v[j]`. Everything else phrased about the vector described the
+    /// elements as they were before the store, so it goes.
+    fn invalidate_element_facts(&mut self, name: &str) {
+        let len = format!("#len({name})");
+        let root = ghost_name(name);
+        self.hyps.retain(|h| {
+            !h.coeffs
+                .keys()
+                .any(|key| key != &len && ghost_mentions(key, &root))
+        });
+        self.ranges
+            .retain(|key, _| key == &len || !ghost_mentions(key, &root));
+        // A definition of the length is the same length; a definition phrased
+        // over the old contents is not.
         self.contract_defs.retain(|key, value| {
             key != name && !expr_mentions_any(value, &BTreeSet::from([name.to_string()]))
         });
@@ -11727,6 +11761,134 @@ impl<'a> Lowerer<'a> {
     /// the aggregate outwards — `Op::FieldSet` for a field, `Op::Write` for an
     /// index — and the root binding is rebound to the outermost result, which is
     /// what makes the update visible to the rest of the function.
+    ///
+    /// `xs[i] = e` on a vector is the exception: one call into the runtime, no
+    /// rebinding (`lower_vector_element_assign`).
+    ///
+    /// Whether this assignment lands inside a vector instead of in the binding.
+    ///
+    /// `v[i] = e` on a `Vec` is the runtime element store: the handle is the same
+    /// value afterwards, so the root binding is not rebound (D-98). Every other
+    /// place does rebind it — a plain `v = e`, `s.f = e`, and `a[i] = e` on an
+    /// array, which is rebuilt out of its parts — so this is exactly the fast path
+    /// `lower_place_assign` takes, and nothing else.
+    fn is_vector_element_store(&self, place: &lattice_ast::surface::Place) -> bool {
+        let Some(binding) = self.lookup(&place.root.name) else {
+            return false;
+        };
+        let shape = match &binding.ty.kind {
+            TypeKind::Borrow {
+                mutable: true,
+                inner,
+                ..
+            } => (**inner).clone(),
+            _ => binding.ty.clone(),
+        };
+        vec_element(&shape).is_some()
+            && matches!(
+                place.steps.as_slice(),
+                [lattice_ast::surface::PlaceStep::Index(_)]
+            )
+    }
+
+    /// Lower `xs[i] = e` on a `Vec[T]` (DEVIATIONS D-98 point 2).
+    ///
+    /// The element write is a store into the object the handle already names, so
+    /// nothing is rebuilt and the binding keeps its value — which is exactly why
+    /// this is not the generic place path: that one ends by rebinding the root to
+    /// a reassembled aggregate (§3.4), and a vector has no reassembly. The store
+    /// seen through a `&mut Vec[T]` parameter therefore reaches the caller, which
+    /// a rebound handle would not.
+    ///
+    /// An element that owns a value is refused: replacing it would have to run
+    /// the element's `Free` first, and the runtime cannot call a program's glue
+    /// (`docs/BENCH.md` §2.24 records the same boundary for `Vec`'s `drop`).
+    fn lower_vector_element_assign(
+        &mut self,
+        root: &str,
+        root_span: Span,
+        elem_ty: &Type,
+        index: &Expr,
+        value: &Expr,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        // The element is overwritten in place, so whatever the old one owned is
+        // released by the same store — and the runtime cannot run that release for
+        // a `String`, a `Vec` or a nominal type with its own `Free`, exactly as it
+        // cannot for an element of a freed vector (§2.24, D-01.2). Only a `Copy`
+        // element owns nothing, so only a `Copy` element may be replaced.
+        if self.element_kind(elem_ty) != Some(0) {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`{root}[i] = e` cannot replace an element that owns a value (`{}`): the \
+                     store would have to release the old one, and the runtime has no `Free` \
+                     glue for an element. `remove` the old element and `insert`/`push` the new \
+                     one instead (§12.2, DEVIATIONS D-98)",
+                    elem_ty.describe()
+                ),
+            )
+            .with_subcode("VEC_ELEMENT"));
+        }
+        // §3.4: "`e` is evaluated first" — before the place's projections, so a
+        // printing value and a printing index keep that order.
+        let written = self.lower_expr_expected(value, Some(elem_ty))?;
+        let written = self.materialise(&written);
+        let base = self.use_binding(root, root_span, false)?;
+        let prefix = Expr::new(
+            ExprKind::Path {
+                path: Path::new(
+                    vec![lattice_ast::surface::Ident {
+                        name: root.to_string(),
+                        span: root_span,
+                    }],
+                    root_span,
+                ),
+                args: Vec::new(),
+            },
+            root_span,
+        );
+        let parts = self.lower_index_parts(&prefix, Some(base), index, &None, &None, span)?;
+        let IndexPlace::Element {
+            base,
+            index: index_value,
+            elem_ty: placed,
+            vec,
+            ..
+        } = parts
+        else {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                index.span,
+                "a slice view is not an assignable place: `p[lo..hi] = e` has no element to \
+                 store into",
+            )
+            .with_subcode("NOT_ASSIGNABLE"));
+        };
+        if !vec {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{root}` is not a vector, so `{root}[i] = e` has no runtime store"),
+            )
+            .with_subcode("VEC_ELEMENT"));
+        }
+        let _ = placed;
+        self.emit_void(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_vec_set".to_string()),
+                nargs: 3,
+            },
+            vec![base, index_value, written],
+            vec![],
+        );
+        // The handle and the length are the same; what the elements answer is
+        // not, so only the length facts survive the store.
+        self.invalidate_element_facts(root);
+        Ok(Typed::unit(span))
+    }
+
     fn lower_place_assign(
         &mut self,
         place: &lattice_ast::surface::Place,
@@ -11800,6 +11962,52 @@ impl<'a> Lowerer<'a> {
             )
             .with_subcode("TYPE_MISMATCH")
         })?;
+        // `xs[i] = e` on a `Vec` writes *through the handle*: the runtime has the
+        // accessor, the object is the same one, and nothing is rebuilt — so the
+        // binding is not rebound and no value moves (DEVIATIONS D-98 step 2). The
+        // generic path below rebuilds an aggregate out of its parts, which a
+        // vector neither needs nor can express: its elements are not in the
+        // handle. Only a single index step is taken here; `a.b[i] = e` falls
+        // through to the generic path, where the field above it is rebuilt and
+        // the innermost store is the same call.
+        let root_shape = mutably_borrowed
+            .clone()
+            .unwrap_or_else(|| binding.ty.clone());
+        if vec_element(&root_shape).is_some() {
+            if let [lattice_ast::surface::PlaceStep::Index(index_expr)] = place.steps.as_slice() {
+                if !matches!(op, lattice_ast::surface::AssignOp::Assign) {
+                    // The generic path would rebuild the vector out of its parts,
+                    // and a vector's elements are not in its handle. The rewrite is
+                    // the read the runtime already answers plus this store.
+                    let symbol = match op {
+                        lattice_ast::surface::AssignOp::Add => "+",
+                        lattice_ast::surface::AssignOp::Sub => "-",
+                        lattice_ast::surface::AssignOp::Mul => "*",
+                        lattice_ast::surface::AssignOp::Div => "/",
+                        lattice_ast::surface::AssignOp::Rem => "%",
+                        lattice_ast::surface::AssignOp::Assign => "",
+                    };
+                    let at = expr_text(index_expr);
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{root}[{at}] {symbol}= e` is not supported for a vector element; \
+                             write `{root}[{at}] = {root}[{at}] {symbol} e` instead"
+                        ),
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                }
+                return self.lower_vector_element_assign(
+                    &root,
+                    place.root.span,
+                    &place_ty,
+                    index_expr,
+                    value,
+                    span,
+                );
+            }
+        }
         // §3.4: the old value of the place must already have been consumed — a
         // live `own` slot is a leak, and Copy values may be overwritten freely.
         if self.table.is_linear(&place_ty) {
@@ -11902,17 +12110,21 @@ impl<'a> Lowerer<'a> {
                             vec,
                         } => {
                             if vec {
-                                // The vector runtime has no element-write
-                                // accessor: `xs[i] = e` would write the handle's
-                                // header. Refused rather than silently wrong
-                                // (DEVIATIONS D-98).
+                                // A vector element reached through a field path
+                                // (`a.b[i] = e`): this path rebuilds the aggregate
+                                // above the element and would store the element into
+                                // the *handle*, which is the object's header and not
+                                // its elements. The runtime does have the element
+                                // write — `v[i] = e` on the vector itself takes the
+                                // path in `lower_vector_element_assign` (DEVIATIONS
+                                // D-98) — so the way out is that form, not `push`.
                                 return Err(Diagnostic::new(
                                     ErrorCode::Type,
                                     span,
-                                    "assigning into a `Vec` element is not supported: the \
-                                     vector runtime exposes no element write, so `xs[i] = e` \
-                                     would overwrite the handle's header; rebuild the vector \
-                                     with `push`/`insert`/`remove`/`pop` instead",
+                                    "assigning into a `Vec` element through a field path is not \
+                                     supported: this path rebuilds the enclosing value and \
+                                     would store into the vector's header. Write through the \
+                                     vector itself instead (`v[i] = e`, DEVIATIONS D-98)",
                                 )
                                 .with_subcode("VEC_ELEMENT"));
                             }
@@ -13196,6 +13408,43 @@ impl<'a> Lowerer<'a> {
     /// operations — so the constructor is the same call with the same element
     /// gate: the element size is recorded on the first push, and what the
     /// elements own is written once here from the static element type.
+    /// Write the element shape into a fresh vector or boxed value: what the
+    /// elements own (`kind`, only when it is not `Copy`) and, for a `u64`
+    /// element, that the elements are packed eight-byte lanes.
+    ///
+    /// Both are properties of the static element type, so both are written once,
+    /// at `Vec::new`, instead of being guessed per operation: the runtime cannot
+    /// see the bytes of a `Value` and must not guess a width from them. Packing is
+    /// DEVIATIONS D-98 step 3 — a `u64` element is one eight-byte lane in the
+    /// element block, so a read is one `load` instead of a lookup in the runtime's
+    /// table of `Value`s, which machine code cannot reach at all.
+    fn mark_element_shape(&mut self, object: ValueId, element: &Type, kind: i64, span: Span) {
+        if kind != 0 {
+            // What the elements own is a property of the static element type, so
+            // it is written once here instead of being guessed per operation.
+            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
+            self.emit_void(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
+                    nargs: 2,
+                },
+                vec![object, kind_value],
+                vec![],
+            );
+        }
+        if head_name(element.strip_mode()) == "u64" {
+            let width = self.const_operand(8, path_type("u64", span));
+            self.emit_void(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_lane".to_string()),
+                    nargs: 2,
+                },
+                vec![object, width],
+                vec![],
+            );
+        }
+    }
+
     fn lower_vec_ctor(
         &mut self,
         callee: &Expr,
@@ -13313,19 +13562,7 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
-        if kind != 0 {
-            // What the elements own is a property of the static element type, so
-            // it is written once here instead of being guessed per operation.
-            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
-            self.emit_void(
-                Op::Call {
-                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
-                    nargs: 2,
-                },
-                vec![value, kind_value],
-                vec![],
-            );
-        }
+        self.mark_element_shape(value, &element, kind, span);
         Ok(Some(Typed {
             op: Operand::Value(value),
             ty,
@@ -14305,17 +14542,7 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         self.annotate_call(object, vec![], vec![ty.clone()], BTreeMap::new());
-        if kind != 0 {
-            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
-            self.emit_void(
-                Op::Call {
-                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
-                    nargs: 2,
-                },
-                vec![object, kind_value],
-                vec![],
-            );
-        }
+        self.mark_element_shape(object, &element, kind, span);
         let payload = self.materialise(&value);
         self.emit_void(
             Op::Call {
@@ -19457,7 +19684,16 @@ impl<'a> Lowerer<'a> {
     /// iteration-local.
     fn loop_carried_locals(&self, body: &Block) -> Vec<(String, Type)> {
         let mut assigned = BTreeSet::new();
-        assigned_names(body, &mut assigned);
+        // A body that writes an element of a vector has not assigned the vector:
+        // the store goes through the handle and the binding keeps its value
+        // (D-98). Carrying it anyway would thread a parameter through the loop
+        // head for a local that never changed, and the head's `declare` then reads
+        // as a shadowed `own` binding.
+        assigned_names(
+            body,
+            &|place| self.is_vector_element_store(place),
+            &mut assigned,
+        );
         let mut declared = BTreeSet::new();
         declared_names(body, &mut declared);
         assigned

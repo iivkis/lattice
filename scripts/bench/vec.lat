@@ -3,8 +3,9 @@
 // copy cost on both sides rather than arithmetic.
 //
 // 200 000 elements sits under the two ceilings that still bind, both on the VM
-// side (docs/BENCH.md §4): its 1 MiB bump arena, which the cumulative capacity of
-// the growth chain exhausts at 262 144 elements, and its step budget.
+// side (docs/BENCH.md §4): its 8 MiB bump arena, which the cumulative capacity of
+// the growth chain exhausts at 262 144 elements (2 MiB live, 2 MiB of churn for
+// the last doubling), and its step budget.
 //
 //   scripts/bench/run.sh --only vec
 pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
