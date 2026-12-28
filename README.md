@@ -49,7 +49,8 @@ symmetry between affordances, diagnostics that name the fix), treats module
 architecture as a checked property rather than a review habit, and describes one
 language for both ends: validated C-ABI binds at the bottom, and — instead of a
 new syntax for HTML/CSS — a typed UI library whose layout invariants are
-obligations, shipped to a browser as `.latb` with an IDL-checked host ABI.
+obligations, delivered to a browser as `.latb` with an IDL-checked host ABI (the
+direction, not shipped: today the executor is the native one, D-49).
 See [`docs/DIRECTION.md`](docs/DIRECTION.md) (Russian, like `STATUS.md`).
 
 ## Quick start
@@ -109,7 +110,7 @@ What made it fast, measured rather than assumed:
 
 | Choice | Effect |
 |---|---|
-| one job, no matrix | the 14 dependency-free crates compile once; a matrix would pay setup per job |
+| one job, no matrix | the 15 dependency-free crates compile once; a matrix would pay setup per job |
 | no toolchain action | the runner already has current stable Rust; installing another cost 12 s of a 58 s job |
 | no `target/` cache | cargo freshness is mtime-based and a fresh checkout is newer than anything restored — the cache stored 936 bytes, i.e. nothing |
 | `CARGO_PROFILE_*_DEBUG=0` | build 21 s → 13 s, `target/` 508 MB → 96 MB (benchmarked on the runner itself) |
@@ -186,7 +187,6 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`STATUS.md`](STATUS.md) — what works and on what evidence, claim by claim.
 - [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated;
   the index at the top is checked against the entries by `tests/deviations.rs`.
-- [`PLAN.md`](PLAN.md) — the implementation plan and its current follow-up scope.
 - [`docs/cli-inventory.md`](docs/cli-inventory.md) — the §15.2 contract row by
   row: every command and flag, marked present / partial / stub / absent, with
   the command that shows it (pinned by `tests/cli_inventory.rs`).
@@ -198,30 +198,33 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
   enforces and the move that satisfies it (generated from
   `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
-- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the nine `LAT_DUMP_*`/
-  `LAT_TRACE_VM`/`LAT_STATS` switches and exactly what each prints.
+- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the eleven `LAT_*` switches
+  and exactly what each prints.
 - [`docs/BENCH.md`](docs/BENCH.md) — VM against native and against a JavaScript
-  engine, measured: the six programs in `scripts/bench/`, the harnesses
+  engine, measured: the nine programs in `scripts/bench/`, the harnesses
   (`scripts/bench/run.sh`, `scripts/bench/js.sh`), the numbers, and the three
   ceilings that set their sizes (step budget, arena, the native stack at `-O0`).
 - [`docs/SPECIALISATION.md`](docs/SPECIALISATION.md) — what the interpreter
   literature says about the order of magnitude this VM is missing (Ertl & Gregg,
   Casey et al., Piumarta & Riccardi, and a 2026 static-types/bytecode paper with
   its cost model), measured against our own counters: a fifth to two fifths of
-  every instruction the VM executes is a literal load, so the next lever is the
-  instruction count at erasure (S1) rather than another nanosecond inside the
-  dispatch loop.
+  every instruction the VM executes is a literal load, so the lever was the
+  instruction count at erasure (S1, −34.7 % on `arith`) rather than another
+  nanosecond inside the dispatch loop — and S3/S4 are not built because their
+  effect is below the noise band.
 - [`docs/PIPELINE.md`](docs/PIPELINE.md) — the layers one program passes through
   (surface → Core SSMF → LIR → LLVM IR), what each one holds and drops, and the
-  `.latb` envelope byte for byte: which hash promises what, and why the payload
-  is the verified source rather than a bytecode.
+  `.latb` envelope byte for byte: which hash promises what, what the two payload
+  forms are (`FORMAT_VERSION=3` + source, and `LATTICE_LIR=2` + code, which is
+  what `build --target lbc` writes), and which of them the loader can check
+  without a frontend.
 - [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
   answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
   interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per
-  instruction), and the order of work that would close one order of magnitude:
-  the flat frame, borrowed operands, an aggregate moved across a region edge
-  rather than copied, `.latb` as an artifact, certificates — and a closed JIT
-  last, only when the profile blames dispatch rather than memory.
+  instruction), and what each speed lever bought: the flat frame, borrowed
+  operands, an aggregate moved across a region edge rather than copied, the
+  pre-computed payload, certificates — and the closed JIT last, plus the
+  measurement that rejected each of the eight things that did not work.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
