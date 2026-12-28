@@ -1020,6 +1020,7 @@ mod tests {
             }],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 
@@ -1208,6 +1209,7 @@ mod hosted_runtime_tests {
             }],
             exports,
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 
@@ -1403,6 +1405,7 @@ mod static_archive_tests {
             }],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 

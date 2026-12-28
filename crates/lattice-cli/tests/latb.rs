@@ -1,11 +1,13 @@
 //! `lat build --target lbc` and `lat run x.latb` (§11.4, §15.2): the producer and
 //! the consumer of the VM's own artifact.
 //!
-//! The bundle carries checked source, so the trust step re-derives every claim
-//! from the program in hand: the checked Core (`canonical_hash`), the erased LIR
-//! (`lir_hash`, the `erase(core) == lir` obligation), and the build authority
-//! (`manifest_hash`). These tests build a bundle in a real project directory and
-//! then break one thing at a time, because "it runs" is only half the claim.
+//! The payload is the executable LIR program (`docs/BENCH.md` §2.16), so the trust
+//! step is linear: the container decodes it, re-encodes it to prove the bytes are
+//! canonical, recomputes each function's content address, and validates SSA, edges,
+//! types and the aggregate table (`lattice_lir::payload::verify`). The `lir_hash`
+//! claim is then compared with the program in hand, and the mask with the manifest
+//! it is run under. These tests build a bundle in a real project directory and then
+//! break one thing at a time, because "it runs" is only half the claim.
 
 use lattice_vm::container::Container;
 use std::path::{Path, PathBuf};
@@ -77,11 +79,17 @@ fn a_built_bundle_runs_the_program_it_carries() {
     assert!(text.contains("lir #"), "{text}");
 
     // The container is a container: the file starts with the envelope, and the
-    // payload begins with the version the format reserves (§11.4).
+    // payload begins with the version the format reserves (§11.4) followed by the
+    // kind line of the LIR form — the same container either way (`D-95`).
     let bytes = std::fs::read(dir.join("add.latb")).unwrap();
     assert!(bytes.starts_with(b"LATB 3\n"), "envelope magic");
     let container = Container::parse(&bytes).expect("parse");
-    assert!(container.payload.starts_with(b"FORMAT_VERSION=3\n"));
+    assert!(
+        container
+            .payload
+            .starts_with(b"FORMAT_VERSION=3\nLATTICE_LIR=1\n"),
+        "payload kind"
+    );
     assert!(container.sig.is_none());
 
     let (code, text) = code_and_text(&lat(&dir, &["run", "add.latb"]));
@@ -94,23 +102,100 @@ fn a_built_bundle_runs_the_program_it_carries() {
 }
 
 #[test]
-fn an_edited_payload_is_refused_by_the_core_hash() {
+fn an_edited_payload_is_refused_rather_than_run() {
+    // The bundle carries a program, not source, so "edited" means an edited
+    // encoding. Whatever the edit lands on — a tag, a length, a body byte — the
+    // loader must refuse instead of running something nobody checked: a body byte
+    // fails the content address, a structural byte fails the validator, a length
+    // fails the canonical re-encoding.
     let dir = project("tamper", &[]);
     lat(
         &dir,
         &["build", "--target", "lbc", "-o", "add.latb", "add.lat"],
     );
-    let mut bytes = std::fs::read(dir.join("add.latb")).unwrap();
-    let at = bytes
-        .windows(5)
-        .position(|w| w == b"20u64")
-        .expect("the literal is in the payload");
-    bytes[at + 1] = b'1'; // 20 -> 21: same length, different program
-    std::fs::write(dir.join("add.latb"), &bytes).unwrap();
-
-    let (code, text) = code_and_text(&lat(&dir, &["run", "add.latb"]));
+    let bytes = std::fs::read(dir.join("add.latb")).unwrap();
+    let kind = b"LATTICE_LIR=1\n";
+    let body = bytes
+        .windows(kind.len())
+        .position(|w| w == kind)
+        .expect("kind line")
+        + kind.len();
+    // The function name starts at body+2. Flipping a bit of it keeps the encoding
+    // readable and changes the program, so only the content address can catch it.
+    let mut broken = bytes.clone();
+    broken[body + 2] ^= 0x01;
+    std::fs::write(dir.join("add.latb"), &broken).unwrap();
+    let (code, text) = code_and_text(&lat(&dir, &["check", "add.latb"]));
     assert_eq!(code, 1, "{text}");
-    assert!(text.contains("E8001/CORE_MISMATCH"), "{text}");
+    assert!(text.contains("E8001/PAYLOAD_HASH"), "{text}");
+
+    // Deeper in the body a flipped bit is usually a tag or a length instead, and
+    // the refusal comes from the decoder: either way it is refused, never run.
+    let mut broken = bytes.clone();
+    broken[body + 72] ^= 0x01;
+    std::fs::write(dir.join("add.latb"), &broken).unwrap();
+    let (code, text) = code_and_text(&lat(&dir, &["check", "add.latb"]));
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("E8001/PAYLOAD"), "{text}");
+    // A byte appended to the payload is not a second program either: the decoder
+    // refuses trailing bytes, so one program has exactly one spelling.
+    let mut container = Container::parse(&bytes).expect("parse");
+    container.payload.push(0);
+    std::fs::write(dir.join("add.latb"), container.encode()).unwrap();
+    let (code, text) = code_and_text(&lat(&dir, &["check", "add.latb"]));
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("E8001/PAYLOAD_CANON"), "{text}");
+}
+
+#[test]
+fn a_source_payload_from_an_older_producer_still_runs() {
+    // The payload kind is a property of the payload, not of the container: a
+    // bundle written before this form existed must still load, and then the old
+    // trust step (re-derive both hashes from source) is what runs.
+    let dir = project("legacy", &[]);
+    lat(
+        &dir,
+        &["build", "--target", "lbc", "-o", "add.latb", "add.lat"],
+    );
+    let bytes = std::fs::read(dir.join("add.latb")).unwrap();
+    let mut container = Container::parse(&bytes).expect("parse");
+    container.payload = lattice_vm::container::payload_of_source(PROGRAM);
+    std::fs::write(dir.join("add.latb"), container.encode()).unwrap();
+    let (code, text) = code_and_text(&lat(&dir, &["run", "add.latb"]));
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(text.trim(), "42", "{text}");
+}
+
+#[test]
+fn view_lir_reads_the_program_a_bundle_carries() {
+    let dir = project("view", &[]);
+    lat(
+        &dir,
+        &["build", "--target", "lbc", "-o", "add.latb", "add.lat"],
+    );
+    let (code, text) = code_and_text(&lat(&dir, &["view", "--lir", "add.latb"]));
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("fn main"), "{text}");
+    let (code, source) = code_and_text(&lat(&dir, &["view", "--lir", "add.lat"]));
+    assert_eq!(code, 0, "{source}");
+    assert_eq!(text, source, "the payload's view is the source's view");
+}
+
+#[test]
+fn a_command_that_reads_source_refuses_a_lir_bundle() {
+    // `build` needs Core (the export table, the native shims) and a bundle has
+    // none: it says so instead of emitting an artifact for an empty program.
+    let dir = project("sourceonly", &[]);
+    lat(
+        &dir,
+        &["build", "--target", "lbc", "-o", "add.latb", "add.lat"],
+    );
+    let (code, text) = code_and_text(&lat(
+        &dir,
+        &["build", "--target", "llvm-ir", "-o", "add.ll", "add.latb"],
+    ));
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("E8001/LATB_LIR"), "{text}");
 }
 
 #[test]

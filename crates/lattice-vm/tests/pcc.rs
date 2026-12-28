@@ -200,6 +200,7 @@ fn the_vm_refuses_a_capability_call_it_was_not_granted() {
         functions: vec![f],
         exports: Default::default(),
         layouts: Default::default(),
+        aggregates: Default::default(),
     };
     let mut machine = Machine::new(&program);
     let d = machine.run("query", vec![]).expect_err("denied");
@@ -246,6 +247,7 @@ fn primitives_go_through_the_runtime() {
         functions: vec![f],
         exports: Default::default(),
         layouts: Default::default(),
+        aggregates: Default::default(),
     };
     let mut machine = Machine::new(&program).with_runtime(Box::new(RecordingRuntime::default()));
     let out = machine.run("spawner", vec![]).expect("run");

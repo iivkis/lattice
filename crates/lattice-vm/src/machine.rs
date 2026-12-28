@@ -1338,10 +1338,9 @@ impl<'p> Machine<'p> {
             return false;
         }
         self.program
-            .layouts
-            .structs
+            .aggregates
             .get(name)
-            .map(|(repr, _)| *repr == lattice_lir::layout::Repr::C)
+            .map(|agg| agg.repr_c)
             .unwrap_or(false)
     }
 
@@ -1350,31 +1349,20 @@ impl<'p> Machine<'p> {
     /// as the handle the slot holds, not as a nested value: its own image is what
     /// `Field` addresses.
     fn image_values(&self, addr: u32, name: &str) -> Result<Vec<Value>, Trap> {
-        let layouts = &self.program.layouts;
-        let Some((_, fields)) = layouts.structs.get(name) else {
+        // The offsets come from the program's resolved aggregate table, so this
+        // reads a table instead of recomputing a C11 layout per read (the table is
+        // derived from the same `LayoutEnv`, `LirProgram::resolve_aggregates`).
+        let Some(agg) = self.program.aggregates.get(name) else {
             return Ok(Vec::new());
         };
-        let mut sizes = Vec::with_capacity(fields.len());
-        for field in fields {
-            match layouts.layout(field) {
-                Some(l) => sizes.push(l),
-                None => return Ok(Vec::new()),
-            }
-        }
-        let mut out = Vec::with_capacity(fields.len());
-        for (index, field) in fields.iter().enumerate() {
-            let Some(offset) = lattice_lir::layout::Layout::field_offset(&sizes, index) else {
-                break;
-            };
-            let Some(ty) = lattice_lir::erase::stored_lir_ty(field, layouts) else {
-                continue;
-            };
-            if handle_slot(&ty) {
-                let bytes = self.arena.read(addr, offset as usize, 4)?;
+        let mut out = Vec::with_capacity(agg.fields.len());
+        for (offset, ty) in &agg.fields {
+            if handle_slot(ty) {
+                let bytes = self.arena.read(addr, *offset as usize, 4)?;
                 out.push(get_handle(bytes)?);
             } else if let Some(size) = ty.size().filter(|s| *s > 0) {
-                let bytes = self.arena.read(addr, offset as usize, size as usize)?;
-                out.push(read_scalar(bytes, &ty)?);
+                let bytes = self.arena.read(addr, *offset as usize, size as usize)?;
+                out.push(read_scalar(bytes, ty)?);
             }
         }
         Ok(out)
@@ -2869,6 +2857,7 @@ mod tests {
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 
@@ -2930,6 +2919,7 @@ mod tests {
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 
@@ -3232,6 +3222,7 @@ mod tests {
                 }],
                 exports: Default::default(),
                 layouts: Default::default(),
+                aggregates: Default::default(),
             };
             let values = [10.0, 3.0, 2.0, 1.0]
                 .into_iter()
@@ -3336,6 +3327,7 @@ mod tests {
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         };
         let mut m = Machine::new(&prog);
         assert_eq!(
@@ -3627,6 +3619,7 @@ mod tests {
             functions: vec![f],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         };
         let mut m = Machine::new(&prog).with_budget(1000);
         let d = m.run("spin", vec![]).expect_err("budget");

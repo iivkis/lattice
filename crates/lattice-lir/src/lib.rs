@@ -19,6 +19,7 @@ pub mod erase;
 pub mod exports;
 pub mod layout;
 pub mod lir;
+pub mod payload;
 pub mod promote;
 pub mod specialise;
 

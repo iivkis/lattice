@@ -227,6 +227,7 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 },
                 expansion: None,
                 bundle_caps: None,
+                artifact: None,
             });
         }
     };
@@ -258,6 +259,7 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 },
                 expansion: None,
                 bundle_caps: None,
+                artifact: None,
             });
         }
     }
@@ -286,6 +288,7 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 },
                 expansion: None,
                 bundle_caps: None,
+                artifact: None,
             });
         }
     }
@@ -309,12 +312,19 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
             Ok(c) => c,
             Err(d) => return Ok(broken(path, d)),
         };
-        let src = match lattice_vm::container::source_of_payload(&container.payload) {
-            Ok(src) => src,
-            Err(d) => return Ok(broken(path, d)),
+        // The payload decides whether the frontend runs at all: a LIR payload was
+        // decoded and linearly verified by the container, so there is nothing to
+        // analyse and nothing to re-derive (`docs/BENCH.md` §2.16).
+        return match lattice_vm::container::payload_of(&container.payload) {
+            Ok(lattice_vm::container::Payload::Source(src)) => {
+                let a = pipeline::analyze(path, src, &opts);
+                Ok(attach_bundle(a, &container, args, &st))
+            }
+            Ok(lattice_vm::container::Payload::Lir(program)) => {
+                Ok(attach_artifact(path, *program, &container, args))
+            }
+            Err(d) => Ok(broken(path, d)),
         };
-        let a = pipeline::analyze(path, src, &opts);
-        return Ok(attach_bundle(a, &container, args, &st));
     }
     Ok(analyze_file(path, &opts).unwrap_or_else(|e| {
         // A file that cannot be read is a lexical-level rejection, not a crash.
@@ -335,6 +345,7 @@ fn broken(path: &str, d: Diagnostic) -> pipeline::Analyzed {
         },
         expansion: None,
         bundle_caps: None,
+        artifact: None,
     }
 }
 
@@ -349,6 +360,83 @@ fn read_container(path: &str) -> Result<lattice_vm::container::Container, Diagno
         )
     })?;
     lattice_vm::container::Container::parse(&bytes)
+}
+
+/// The trust step of a `.latb` whose payload is the LIR form.
+///
+/// The container already decoded and validated the program linearly
+/// (`lattice_lir::payload::verify`): canonical bytes, per-function content
+/// addresses, SSA and control flow, sized types, aggregate table. What is left is
+/// what belongs to the container: `lir_hash` against the program in hand, and the
+/// mask against the manifest and `--caps`. `canonical_hash` is carried, not
+/// compared — there is no Core here to compare it with, and pretending otherwise
+/// would be a claim without a check.
+fn attach_artifact(
+    path: &str,
+    program: lattice_lir::LirProgram,
+    container: &lattice_vm::container::Container,
+    args: &Args,
+) -> pipeline::Analyzed {
+    let mut a = pipeline::Analyzed {
+        path: path.into(),
+        src: String::new(),
+        diagnostics: Vec::new(),
+        core: lattice_ast::core::CoreProgram {
+            functions: Vec::new(),
+        },
+        expansion: None,
+        bundle_caps: None,
+        artifact: Some(program),
+    };
+    // Commands that answer about a *source* program (doc, format, stats, and the
+    // native backends) have nothing to read here. `check`, `run` and `view` do,
+    // so they are the ones that accept this form.
+    if !matches!(args.command.as_str(), "check" | "run" | "view") {
+        a.diagnostics.push(
+            bundle_diagnostic(&format!(
+                "`{}` reads source, and this bundle carries the LIR payload; `check`, `run` and `view` accept it",
+                args.command
+            ))
+            .with_subcode("LATB_LIR"),
+        );
+        return a;
+    }
+    let Some(program) = &a.artifact else {
+        return a;
+    };
+    let lir_hash = program.hash().hex;
+    let claim = &container.claim;
+    if claim.lir_hash != lir_hash {
+        a.diagnostics.push(
+            bundle_diagnostic(&format!(
+                "bundle lir_hash {} does not match the program in its payload {lir_hash}",
+                claim.lir_hash
+            ))
+            .with_subcode("LIR_MISMATCH"),
+        );
+        return a;
+    }
+    // The mask must fit the manifest the bundle is run under, and any `--caps`
+    // grant must fit the mask (§11.4 `E8002`). Same rule for both payload forms.
+    let check = |_claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> { Ok(()) };
+    let trust = lattice_vm::container::Trust::Tcb(&check);
+    let st = match settings_for(args) {
+        Ok(st) => st,
+        Err(d) => {
+            a.diagnostics.push(d);
+            return a;
+        }
+    };
+    match lattice_vm::container::verify(container, trust, &st.manifest, &args.values("caps")) {
+        Ok(v) => {
+            a.bundle_caps = Some(v.caps);
+            a
+        }
+        Err(d) => {
+            a.diagnostics.push(d);
+            a
+        }
+    }
 }
 
 /// The trust step of a `.latb` input, run where the analysed program exists
@@ -637,10 +725,15 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
         // re-derives from the payload itself.
         has_bundle: false,
     };
-    let container = lattice_vm::container::Container::new(
-        claim,
-        lattice_vm::container::payload_of_source(&a.src),
-    );
+    // The payload is the executable program, not the source it was derived from:
+    // a reader then decodes and validates linearly instead of running the frontend
+    // (`docs/BENCH.md` §2.16). The container, the claims and the mask are the same
+    // for both forms (`docs/DIRECTION.md` §11).
+    let payload = match lattice_vm::container::payload_of_lir(&lir) {
+        Ok(p) => p,
+        Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
+    };
+    let container = lattice_vm::container::Container::new(claim, payload);
     let bytes = container.encode();
     if let Err(e) = std::fs::write(&out, &bytes) {
         return Err(io_error(&out, "write", &e));
@@ -1038,7 +1131,10 @@ fn cmd_run(args: &Args) -> Result<i32, CliError> {
 }
 
 fn default_entry(a: &pipeline::Analyzed) -> Result<String, CliError> {
-    let names = a.function_names();
+    let names = match &a.artifact {
+        Some(program) => program.functions.iter().map(|f| f.name.clone()).collect(),
+        None => a.function_names(),
+    };
     if names.iter().any(|n| n == "main") {
         return Ok("main".into());
     }
@@ -1160,6 +1256,10 @@ fn erase_checked_with_core(
 /// (D-30). That check runs on both cores, so an unresolved template cannot hide
 /// behind the fact that no instance needed it.
 fn erase_for_view(a: &pipeline::Analyzed) -> Result<(LirProgram, Vec<String>), Diagnostic> {
+    // A bundle that carries the LIR payload *is* the layer this view prints.
+    if let Some(program) = &a.artifact {
+        return Ok((program.clone(), Vec::new()));
+    }
     let (core, validation) = a.execution_cores();
     for template_core in [&validation, &a.core] {
         let (_, report) = erase_program(template_core, &erase_options_for_core(a, template_core));
@@ -1205,6 +1305,11 @@ fn erase_for_view(a: &pipeline::Analyzed) -> Result<(LirProgram, Vec<String>), D
 fn erase_checked_for_execution(
     a: &pipeline::Analyzed,
 ) -> Result<(LirProgram, EraseReport), Diagnostic> {
+    // A bundle that carried the LIR payload already holds the executable program;
+    // re-deriving it from source is what this form exists to avoid.
+    if let Some(program) = &a.artifact {
+        return Ok((program.clone(), EraseReport::default()));
+    }
     let (core, enum_layout_validation) = a.execution_cores();
     let (_, report) = erase_program(
         &enum_layout_validation,

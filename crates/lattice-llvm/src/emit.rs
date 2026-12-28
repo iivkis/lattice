@@ -3321,6 +3321,7 @@ mod tests {
             }],
             exports: Default::default(),
             layouts: Default::default(),
+            aggregates: Default::default(),
         }
     }
 

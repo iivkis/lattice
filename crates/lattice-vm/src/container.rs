@@ -42,18 +42,61 @@ pub const MAGIC: &[u8; 4] = b"LATB";
 /// producer `lat build --target lbc` writes uses [`payload_of_source`].
 pub const PAYLOAD_VERSION: &[u8] = b"FORMAT_VERSION=3\n";
 
-/// A payload carrying a program's checked source, which is the form this
-/// toolchain can verify end to end: `lat run x.latb` re-derives the Core and the
-/// LIR from it and compares both hashes with the claims (the §11.4 TCB step
-/// `lir == erase(core)`), so an edited payload is refused rather than run.
-///
-/// The decoded-LIR payload of `docs/EXECUTION.md` P2 is the next step: it needs
-/// a serialiser for every `LirInstr`/`LirTy` variant and removes the re-erasure,
-/// which is measurable (`docs/EXECUTION.md` §1) but not yet written.
+/// A payload carrying a program's checked source. `lat run x.latb` re-derives the
+/// Core and the LIR from it and compares both hashes with the claims (the §11.4
+/// TCB step `lir == erase(core)`), so an edited payload is refused rather than
+/// run. This is the historical form and stays readable.
 pub fn payload_of_source(source: &str) -> Vec<u8> {
     let mut out = PAYLOAD_VERSION.to_vec();
     out.extend_from_slice(source.as_bytes());
     out
+}
+
+/// A payload carrying a decode-ready LIR program (`lattice_lir::payload`).
+///
+/// It is the same container, the same claims and the same mask: only the kind of
+/// payload changes (`docs/DIRECTION.md` §11, D-95). The kind line sits inside the
+/// `FORMAT_VERSION=3` payload that §11.4 reserves, and it cannot collide with a
+/// source payload: no program's first line is `LATTICE_LIR=1`, because that is not
+/// Lattice syntax.
+pub fn payload_of_lir(program: &LirProgram) -> Result<Vec<u8>, Diagnostic> {
+    let mut out = PAYLOAD_VERSION.to_vec();
+    out.extend_from_slice(lattice_lir::payload::MAGIC);
+    out.extend_from_slice(&lattice_lir::payload::encode(program)?);
+    Ok(out)
+}
+
+/// What a payload turned out to be.
+pub enum Payload<'a> {
+    /// Checked source, to be re-derived and verified by the reader.
+    Source(&'a str),
+    /// A decoded and linearly verified LIR program. Boxed: a program is a heap
+    /// structure, and the other variant is a borrowed slice.
+    Lir(Box<LirProgram>),
+}
+
+/// Read a payload of either form.
+///
+/// The LIR form is decoded and *verified* here, because the decode alone answers
+/// "can these bytes be read", not "is this a program": `lattice_lir::payload::verify`
+/// is the trust step for this form, and a caller that ran a program without it
+/// would be trusting the sender (`docs/BENCH.md` §2.16).
+pub fn payload_of(bytes: &[u8]) -> Result<Payload<'_>, Diagnostic> {
+    let Some(rest) = bytes.strip_prefix(PAYLOAD_VERSION) else {
+        return Err(bundle_error(
+            "bundle payload is not `FORMAT_VERSION=3` + source or LIR; refusing to guess its form",
+        )
+        .with_subcode("LATB_VERSION"));
+    };
+    if let Some(body) = rest.strip_prefix(lattice_lir::payload::MAGIC) {
+        let program = lattice_lir::payload::decode(body)?;
+        lattice_lir::payload::verify(body, &program)?;
+        return Ok(Payload::Lir(Box::new(program)));
+    }
+    let src = std::str::from_utf8(rest).map_err(|_| {
+        bundle_error("bundle payload is not valid UTF-8 source").with_subcode("LATB")
+    })?;
+    Ok(Payload::Source(src))
 }
 
 /// The source a payload carries, or a diagnostic when the payload is not one this

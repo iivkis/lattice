@@ -592,6 +592,25 @@ impl LirFn {
     }
 }
 
+/// A `#[repr("C")]` aggregate resolved to what an executor actually reads.
+///
+/// `LirTy::Struct` carries a name, a size and an alignment, and `LayoutEnv`
+/// explains it with *surface* types and layout rules. Those are frontend data: an
+/// executor needs the answer, not the derivation — the byte offset and the stored
+/// type of every field. Keeping the answer on the program is also what lets a
+/// bundle carry a program without carrying the frontend (`lattice_lir::payload`,
+/// `docs/DIRECTION.md` §11).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Agg {
+    /// Whether the aggregate has an L4 layout at all. Only a `repr(C)` aggregate
+    /// has an image in the arena; an enum or a bare struct is a value
+    /// (DEVIATIONS D-79).
+    pub repr_c: bool,
+    /// `(byte offset, stored type)` of each retained field, in declaration order.
+    /// An erased field has no offset and is absent.
+    pub fields: Vec<(u32, LirTy)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LirProgram {
     pub functions: Vec<LirFn>,
@@ -602,9 +621,75 @@ pub struct LirProgram {
     /// apart — which is exactly what an aggregate materialised in the arena
     /// (D-79 step 4) needs for `Debug`, equality and hashing.
     pub layouts: crate::layout::LayoutEnv,
+    /// `layouts` resolved into what the executor reads. Derived, never a second
+    /// opinion: [`LirProgram::resolve_aggregates`] is the only writer, and it
+    /// computes from `layouts` alone.
+    pub aggregates: std::collections::BTreeMap<String, Agg>,
 }
 
 impl LirProgram {
+    /// Resolve `layouts` into `aggregates`.
+    ///
+    /// This is a cache of a computation, not a second source of truth: the field
+    /// types, the C11 offsets and the erased-field skipping are the same rules
+    /// `lattice_vm::machine` used to apply per read. A struct whose field types
+    /// have no layout resolves to an empty field list, which is what the executor
+    /// did with it before (`image_values` returned no values).
+    pub fn resolve_aggregates(&mut self) {
+        use crate::layout::{Layout, Repr};
+        let mut out = std::collections::BTreeMap::new();
+        for (name, (repr, fields)) in &self.layouts.structs {
+            let mut sizes = Vec::with_capacity(fields.len());
+            let mut laid_out = true;
+            for field in fields {
+                match self.layouts.layout(field) {
+                    Some(l) => sizes.push(l),
+                    None => {
+                        laid_out = false;
+                        break;
+                    }
+                }
+            }
+            let mut resolved = Vec::new();
+            if laid_out {
+                for (index, field) in fields.iter().enumerate() {
+                    let Some(offset) = Layout::field_offset(&sizes, index) else {
+                        break;
+                    };
+                    let Some(ty) = crate::erase::stored_lir_ty(field, &self.layouts) else {
+                        continue;
+                    };
+                    resolved.push((offset, ty));
+                }
+            }
+            out.insert(
+                name.clone(),
+                Agg {
+                    repr_c: *repr == Repr::C,
+                    fields: resolved,
+                },
+            );
+        }
+        // An aggregate with no L4 layout — an enum, or a struct without
+        // `repr(C)` — has no fields to address, and the payload must still be able
+        // to answer for the name a value carries. Same for any name the program
+        // mentions that the environment does not define: the answer is "no image,
+        // no fields", which is what the executor did with it before.
+        for name in &self.layouts.aggregates {
+            out.entry(name.clone()).or_insert(Agg {
+                repr_c: false,
+                fields: Vec::new(),
+            });
+        }
+        for name in crate::payload::struct_names(self) {
+            out.entry(name).or_insert(Agg {
+                repr_c: false,
+                fields: Vec::new(),
+            });
+        }
+        self.aggregates = out;
+    }
+
     pub fn find(&self, hash: &str) -> Option<&LirFn> {
         self.functions.iter().find(|f| f.hash.hex == hash)
     }
