@@ -933,6 +933,32 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        // `set(i, v)` — the element write (`xs[i] = e`, DEVIATIONS D-98). The
+        // runtime checks the bound and copies the element in, so the value may be
+        // a stack slot or a field; nothing here has to know the element's shape
+        // beyond its width.
+        "set" => match (arg(0), arg(1), arg(2)) {
+            (Some((vector, _)), Some((index, _)), Some((element, ty))) => {
+                let size = ty.size().unwrap_or(8).max(1);
+                let Some(pointer) = element_address(e, element, &ty, size) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_vec_set", "void", &["ptr", "i64", "ptr", "i64"]),
+                    "void",
+                    vec![
+                        format!("ptr %v{vector}"),
+                        format!("i64 %v{index}"),
+                        pointer,
+                        format!("i64 {size}"),
+                    ],
+                )
+            }
+            _ => {
+                e.fail("`Vec::set` needs the vector, an index and one element");
+                return;
+            }
+        },
         // Element access is emitted inline: the object carries the element
         // block, so element `i` lives at `data + i * elem_size`. A scalar is
         // loaded at its own width; an aggregate's LIR value *is* its address, so
@@ -940,7 +966,23 @@ fn emit_vector_runtime(
         // SSA type is exactly what the element type erased to.
         "at" | "at_last" => match arg(0) {
             Some((vector, _)) => {
-                let element = rets.first().cloned().unwrap_or_else(LirTy::u64);
+                let declared = rets.first().cloned().unwrap_or_else(LirTy::u64);
+                // What is *stored* per element, which is not always what the call
+                // answers. `Vec::get`/`pop` hand out the element, so the declared
+                // type is the element and its size is the stride. `Box::get` hands
+                // out a borrow of it, so the declared type is `&T`, the pointee is
+                // the element, and the answer is the element's address — which is
+                // what a `&T` *is* in LIR. Reading the declared `Ptr` as the element
+                // (stride 8, `load ptr`) read the first eight bytes of a `Pair` as
+                // an address and segfaulted native while the VM answered 5
+                // (DEVIATIONS D-01.3).
+                let (element, borrowed) = match &declared {
+                    LirTy::Ptr { to, .. } => match **to {
+                        LirTy::Struct { .. } | LirTy::Arr { .. } => ((**to).clone(), true),
+                        _ => (declared.clone(), false),
+                    },
+                    _ => (declared.clone(), false),
+                };
                 let size = element.size().unwrap_or(8).max(1);
                 let Some(out) = dst.or_else(|| e.fresh_value()) else {
                     e.fail("no fresh SSA id for a vector element");
@@ -991,11 +1033,24 @@ fn emit_vector_runtime(
                 };
                 let _ = writeln!(e.out, "  %v{pointer} = inttoptr i64 %v{base} to ptr");
                 match &element {
-                    LirTy::Struct { .. } => {
+                    // An aggregate's LIR value *is* its address, borrowed or not, so
+                    // the element's address is the whole answer.
+                    LirTy::Struct { .. } | LirTy::Arr { .. } => {
                         let _ = writeln!(
                             e.out,
                             "  %v{out} = getelementptr inbounds i8, ptr %v{pointer}, i64 %v{offset}"
                         );
+                    }
+                    // A borrow of a scalar would have to answer the value while its
+                    // declared type says pointer: that is a shape this backend has
+                    // no representation for, so it is refused rather than guessed.
+                    _ if borrowed => {
+                        e.fail(format!(
+                            "a borrow of a scalar vector element (`{element:?}`) has no value \
+                             in the native backend: read the element (`get`) instead of \
+                             borrowing it"
+                        ));
+                        return;
                     }
                     scalar => {
                         let Some(address) = e.fresh_value() else {
@@ -2125,6 +2180,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     let op = if *signed { "sitofp" } else { "uitofp" };
                     format!("{op} {fi} %v{value} to {ti}")
                 }
+                // `bool as u8..u64` is a widen from the one-bit value: `true` is
+                // 1, `false` is 0, and the interpreter answers the same. The table
+                // used to stop at integers of the same family, so a legal program
+                // (`true as u64`) was refused by the native backend alone with
+                // `E5006/UNSUPPORTED_OP` while the VM answered 1.
+                (LirTy::Bool, LirTy::Int { bits, .. }) => {
+                    format!("zext i1 %v{value} to i{bits}")
+                }
+                // The other direction is `!= 0`, which is what the interpreter
+                // does (2 → true), not a truncation to the low bit.
+                (LirTy::Int { .. }, LirTy::Bool) => {
+                    format!("icmp ne {fi} %v{value}, 0")
+                }
                 (LirTy::Ptr { .. }, LirTy::Int { .. }) => {
                     format!("ptrtoint {fi} %v{value} to {ti}")
                 }
@@ -2159,6 +2227,16 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 (LirTy::Int { .. }, LirTy::Ptr { .. }) => {
                     Some(crate::translate::Expected::new("inttoptr").with_to(ti.clone()))
                 }
+                (LirTy::Bool, LirTy::Int { .. }) => Some(
+                    crate::translate::Expected::new("zext")
+                        .with_ty("i1")
+                        .with_to(ti.clone()),
+                ),
+                (LirTy::Int { .. }, LirTy::Bool) => Some(
+                    crate::translate::Expected::new("icmp")
+                        .with_predicate("ne")
+                        .with_ty(fi.clone()),
+                ),
                 // Float→int is a saturating intrinsic call, and the cast table
                 // describes instructions, not calls: `None` refuses it here.
                 _ => None,

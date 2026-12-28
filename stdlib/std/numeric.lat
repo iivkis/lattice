@@ -8,6 +8,14 @@
 /// `10^n` for `n <= 19` (the range where `u64` does not overflow).
 /// The exhaustive table is deliberate: every valid input has an exact,
 /// checkable result without a nonlinear loop invariant.
+#[example(r#"use std::numeric::pow10;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if pow10(3u32) == 1000u64 { 0 } else { 1 }
+}
+"#)]
 pub fn pow10(n: u32) -> u64
   requires n <= 19
   eff() cost(time <= 2 * (n + 1), work <= 2 * (n + 1), mem = 0)
@@ -42,6 +50,14 @@ pub fn pow10(n: u32) -> u64
 // cannot be stated for it yet (see stdlib/README.md).
 
 /// `0 + 1 + … + n`, as the running example of a counting loop's invariant.
+#[example(r#"use std::numeric::sum_to;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if sum_to(4u32) == 10u64 { 0 } else { 1 }
+}
+"#)]
 pub fn sum_to(n: u32) -> u64
   eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
 {
@@ -81,6 +97,14 @@ pub fn gcd(x: u64, y: u64) -> u64
 /// `n!` for `n <= 12`.  Like `pow10`, this uses an exhaustive table so the
 /// public function remains inside the verified fragment without weakening its
 /// checked-arithmetic obligations.
+#[example(r#"use std::numeric::factorial;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if factorial(5u32) == 120u64 { 0 } else { 1 }
+}
+"#)]
 pub fn factorial(n: u32) -> u64
   requires n <= 12
   eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)

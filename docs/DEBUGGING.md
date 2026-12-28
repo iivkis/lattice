@@ -1,13 +1,14 @@
 # Debug switches
 
-The compiler has nine environment switches. They print to **stderr**, are off
+The compiler has eleven environment switches. They print to **stderr**, are off
 unless set, and nothing in the repository machine-reads their output: they are
 for a person reading a transcript, not part of the CLI, JSON or §16 surface. No
 diagnostic, exit code or gate result depends on them.
 
 Set the variable to any non-empty value; `LAT_DUMP_CORE=` (empty) counts as off.
-The switches live in one place — `lattice_ast::debug::dump("…")` and
-`lattice_ast::debug::switches()` — so this table is the whole set.
+The switches are read where they act — `lattice_ast::debug::dump("…")`,
+`lattice_ast::debug::switches()` and `stats()`, plus `LAT_JIT`/`LAT_JIT_STATS`
+in `lattice-vm` — and this table is the whole set.
 
 **The environment is read once.** A switch is process configuration, not a
 property of an instruction, and reading one is `std::env::var_os` — on Unix a

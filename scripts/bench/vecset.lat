@@ -1,0 +1,42 @@
+// Benchmark: writing an element through the handle — `v[i] = e` (D-98).
+//
+// The write is the runtime's element store, so it costs what a read costs plus a
+// store: the handle is dereferenced, the bound is the one the front end handed
+// the runtime, and the element is copied into the block. What it must *not* cost
+// is a rebuild of the vector — an aggregate would be reassembled out of its parts
+// and rebound, and a vector has no parts in its handle.
+//
+// Three passes so the row is the same shape as `dom`: build, write, read back.
+// The answer is a sum over the written elements, so a store that landed on the
+// wrong lane shows up as a wrong number rather than as a fast one.
+//
+// 200 000 elements is the same ceiling as `vec` (docs/BENCH.md §4): the VM's
+// 8 MiB bump arena and its step budget.
+//
+//   scripts/bench/run.sh --only vecset
+//   scripts/bench/jit.sh --only vecset
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    let mut v: own Vec[u64] = Vec::new();
+    let mut i = 0u64;
+    while i < n {
+        v.push(i);
+        i = i + 1u64;
+    }
+    let mut k = 0u64;
+    while k < n {
+        if k < v.len() {
+            v[k] = v[k] * 3u64 + 1u64;
+        }
+        k = k + 1u64;
+    }
+    let mut sum = 0u64;
+    let mut j = 0u64;
+    while j < n {
+        if j < v.len() {
+            sum = sum + v[j];
+        }
+        j = j + 1u64;
+    }
+    v.free();
+    println!("{}", sum);
+}

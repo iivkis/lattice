@@ -451,6 +451,18 @@ pub fn execute(
                         write_lane(host, h.data, index as u64, lane)?;
                         return Ok(DerivedResult::plain(Value::Ptr(object)));
                     }
+                    if read_u64(host, object, KIND_OFFSET)? != KIND_COPY {
+                        // Replacing an element that owns a value has to release
+                        // the old one first, and the runtime cannot call the
+                        // program's `Free` glue. The front end refuses this in
+                        // lowering; the check keeps a hand-written LIR from
+                        // leaking silently.
+                        return Err(Trap::Unsupported(
+                            "an element that owns a value cannot be replaced through an index \
+                             write: the runtime has no `Free` glue for it"
+                                .into(),
+                        ));
+                    }
                     let element = args[2].clone();
                     let elements = host.vector_elements(object);
                     let Some(slot) = elements.get_mut(index as usize) else {
@@ -1162,6 +1174,26 @@ mod tests {
         ));
         // A refused write leaves the block as it was.
         assert_eq!(at(&mut h, object, 1).unwrap(), Value::Int(22));
+    }
+
+    /// Replacing an element that owns a value is refused, not leaked (D-98).
+    ///
+    /// The store would have to release the element it overwrites, and that release
+    /// is the *program's* for a nominal type — the runtime cannot call it. The
+    /// front end refuses the program first; this is what keeps a hand-written LIR
+    /// from writing over an owning element silently.
+    #[test]
+    fn element_write_refuses_an_owning_element() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        kind(&mut h, object, KIND_STRING);
+        push(&mut h, object, 11);
+        assert!(matches!(
+            set(&mut h, object, 0, Value::Int(9)),
+            Err(Trap::Unsupported(_))
+        ));
+        // The refused store left the element alone.
+        assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(11));
     }
 
     /// `at_last` reads the last live element and `shrink` drops the length,

@@ -109,6 +109,7 @@ BENCHES=(
     "arith:2000000:2000000:checked u64 add + compare per step"
     "fib:28:635621:recursive calls (2·fib(n)−1)"
     "vec:200000:200000:push to growth, then pop to empty"
+    "vecset:200000:200000:write every element in place, then read them back"
     "deque:40000:40000:push_front (O(len)) then pop_back"
     "string:30000:30000:push_str of 8 bytes per step"
     "structure:700000:700000:a Copy struct rebuilt every step"

@@ -261,6 +261,17 @@ pub struct TypeTable {
     /// the qualified item name; the vector is the declared clause order used
     /// by `AxiomApp` certificates.
     pub diff_laws: BTreeMap<String, Vec<lattice_core::MonoidProp>>,
+    /// Every `core`/`std` signature this pass *consulted*, by key
+    /// (`core::numeric::is_even`).
+    ///
+    /// A standard declaration is a signature without a body: the call type
+    /// checks and then names a function that no executor has. Saying so is the
+    /// linking pass's job (`stdlib_link`), so the resolution itself has to be
+    /// visible. Recording the key rather than the module keeps the decision
+    /// exact — a program links the functions it names, not the library it
+    /// touched — and it is a `RefCell` because resolution happens behind `&self`
+    /// in lowering, where the callee's type is already in hand.
+    pub resolved_standard: std::cell::RefCell<BTreeSet<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1048,7 +1059,22 @@ impl TypeTable {
     /// Resolve core/std signatures from the actual library files, rather than
     /// guessing a callee's type or maintaining an exception list in lowering.
     pub fn standard(&self, path: &Path) -> Option<&'static FnSignature> {
-        standard_signatures().get(&path.text())
+        self.standard_key(path.text())
+    }
+
+    /// A standard signature lookup that also records what was resolved: the
+    /// caller's program needs that function's *body* to run (`stdlib_link`).
+    ///
+    /// The recorded name is the signature's *symbol*, not the key that was
+    /// looked up. `core::*` functions are reachable under a bare name as well
+    /// (`is_even`), and a bare name says nothing about which file holds the
+    /// body; the symbol always names the whole path.
+    fn standard_key(&self, key: String) -> Option<&'static FnSignature> {
+        let sig = standard_signatures().get(&key)?;
+        self.resolved_standard
+            .borrow_mut()
+            .insert(sig.symbol.clone());
+        Some(sig)
     }
 
     pub fn standard_in(&self, module: &[String], path: &Path) -> Option<&'static FnSignature> {
@@ -1070,7 +1096,7 @@ impl TypeTable {
             let last = p.segments.last().map(|i| i.name.as_str()).unwrap_or("");
             let alias = u.alias.as_ref().map(|i| i.name.as_str()).unwrap_or(last);
             if segs.len() == 1 && u.group.iter().any(|i| &i.name == first) {
-                if let Some(sig) = standard_signatures().get(&format!("{}::{first}", p.text())) {
+                if let Some(sig) = self.standard_key(format!("{}::{first}", p.text())) {
                     return Some(sig);
                 }
             }
@@ -1081,7 +1107,7 @@ impl TypeTable {
                     .map(|i| i.name.clone())
                     .collect::<Vec<_>>();
                 parts.extend(segs.iter().skip(1).cloned());
-                if let Some(sig) = standard_signatures().get(&parts.join("::")) {
+                if let Some(sig) = self.standard_key(parts.join("::")) {
                     return Some(sig);
                 }
             }
@@ -1090,7 +1116,15 @@ impl TypeTable {
     }
 
     pub fn standard_trait(&self, owner: &str, name: &str) -> Option<&'static FnSignature> {
+        // A trait method is a declaration the impl supplies, not a linked body.
         standard_signatures().get(&format!("{owner}::{name}"))
+    }
+
+    /// The keys of every standard declaration available to a program, in key
+    /// order. Linking is checked against this list rather than against a
+    /// second hand-maintained one.
+    pub fn standard_keys() -> Vec<String> {
+        standard_signatures().keys().cloned().collect()
     }
 
     /// Resolve a nominal type or alias for a constructor call.

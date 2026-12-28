@@ -41,6 +41,12 @@ pub struct Entry {
     pub methods: Vec<String>,
     /// The string of an `#[example("…")]` attribute, when present.
     pub example: Option<String>,
+    /// The caps of the declared `eff(...)` clause; `None` when the item has no
+    /// `eff` clause at all (which is different from `eff()`: no effects).
+    pub eff: Option<Vec<String>>,
+    /// The declared `cost(...)` bounds as `(dimension, source text)`, in source
+    /// order, e.g. `("time", "2")`. Empty when the item declares no cost.
+    pub cost: Vec<(String, String)>,
 }
 
 impl Entry {
@@ -129,6 +135,7 @@ fn index_items(src: &str, module: &str, layer: &str, items: &[Item], index: &mut
 }
 
 fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
+    let (eff, cost) = clauses_of(src, item);
     let entry = |container: Option<String>,
                  kind: &'static str,
                  name: String,
@@ -142,6 +149,8 @@ fn index_item(src: &str, module: &str, item: &Item, index: &mut Index) {
         signature,
         methods,
         example,
+        eff: eff.clone(),
+        cost: cost.clone(),
     };
     match &item.kind {
         // The header starts at the item, not at the `fn` keyword: `pub` is part
@@ -277,7 +286,64 @@ fn signature_at(src: &str, span: lattice_ast::Span) -> String {
     rest[..end].split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `#[example("…")]`: the first string argument of the attribute.
+/// The declared `eff`/`cost` clauses of an item, as `(eff, cost)`.
+///
+/// Only a function has them: a type, a const or a trait header may not declare
+/// a cost, so the answer for those is `(None, [])` rather than an error. The
+/// cost expressions are sliced out of the source by span, so the index reports
+/// what the file says instead of a re-rendering of it.
+fn clauses_of(src: &str, item: &Item) -> (Option<Vec<String>>, Vec<(String, String)>) {
+    let clauses = match &item.kind {
+        ItemKind::Fn(f) => &f.clauses,
+        ItemKind::Impl(i) => {
+            return (None, {
+                let mut out = Vec::new();
+                for inner in &i.items {
+                    if let ImplItem::Fn(f) = inner {
+                        for b in &f.clauses.cost {
+                            out.push((cost_dim(&b.dim), text_at(src, b.expr.span)));
+                        }
+                    }
+                }
+                out
+            })
+        }
+        _ => return (None, Vec::new()),
+    };
+    let eff = clauses
+        .eff
+        .as_ref()
+        .map(|e| e.caps.iter().map(|c| c.name.clone()).collect::<Vec<_>>());
+    let cost = clauses
+        .cost
+        .iter()
+        .map(|b| (cost_dim(&b.dim), text_at(src, b.expr.span)))
+        .collect();
+    (eff, cost)
+}
+
+/// The §4.7 dimension spelled the way the clause writes it.
+fn cost_dim(dim: &lattice_ast::surface::CostDim) -> String {
+    match dim {
+        lattice_ast::surface::CostDim::Time => "time",
+        lattice_ast::surface::CostDim::Work => "work",
+        lattice_ast::surface::CostDim::Mem => "mem",
+        lattice_ast::surface::CostDim::Model => "model",
+    }
+    .to_string()
+}
+
+/// The source text of a span, whitespace-collapsed.
+fn text_at(src: &str, span: lattice_ast::Span) -> String {
+    let start = (span.start as usize).min(src.len());
+    let end = (span.end as usize).min(src.len()).max(start);
+    src[start..end]
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `#[example("…)]`: the first string argument of the attribute.
 fn example_of(item: &Item) -> Option<String> {
     item.attrs.iter().find_map(|a| {
         if a.name() != "example" {

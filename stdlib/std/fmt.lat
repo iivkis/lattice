@@ -2,6 +2,25 @@
 
 pub enum FmtErr { OutOfMemory, InvalidValue }
 
+#[example(r#"use std::fmt::to_string;
+
+#[derive(Debug)]
+pub struct Pair { a: u64, b: u64 }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 64)
+{
+  let pair = Pair { a: 1u64, b: 2u64 };
+  match to_string(&pair) {
+    Ok(text) => {
+      let n = text.len();
+      text.free();
+      if n > 0u64 { 0 } else { 1 }
+    }
+    Err(_e) => 1,
+  }
+}
+"#)]
 pub fn to_string[T: Debug](value: &T) -> Result[own String, FmtErr]
     eff() cost(time <= 1, work <= 1, mem = 0)
 {
