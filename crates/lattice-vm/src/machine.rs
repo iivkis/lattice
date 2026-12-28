@@ -296,15 +296,17 @@ enum FastExit {
     Return(Vec<Value>, Vec<(usize, Value)>),
 }
 
-/// One `u64` operation of a chain.
+/// One `u64` operation of a chain, on 64-bit lanes.
 ///
-/// The semantics are `bin_u64`'s, written out because the point of a chain is
-/// not to call a function that matches an opcode name per execution. The two are
-/// held together by `crates/lattice-vm/src/fast.rs`'s differential test, which
-/// runs both over the boundary values of `u64` for every `IntOp`.
+/// The values of a chain are `u64` by construction (`crate::fast` plans nothing
+/// else), so the operation is a single-register one, and the 128-bit form only
+/// appears on the trap path, where the interpreter's `bin_u64` also reports the
+/// un-truncated number. The semantics are `bin_u64`'s, written out because the
+/// point of a chain is not to call a function that matches an opcode name per
+/// execution; `crates/lattice-vm/src/fast.rs` holds the two together with a
+/// differential test over the boundary values of `u64`.
 #[inline]
-pub(crate) fn fast_int(kind: IntOp, x: i128, y: i128) -> Result<i128, Trap> {
-    const MASK: i128 = u64::MAX as i128;
+pub(crate) fn fast_int(kind: IntOp, x: u64, y: u64) -> Result<u64, Trap> {
     let overflow = |value: i128| {
         Err(Trap::Overflow {
             value,
@@ -313,49 +315,80 @@ pub(crate) fn fast_int(kind: IntOp, x: i128, y: i128) -> Result<i128, Trap> {
         })
     };
     match kind {
-        IntOp::AddTrap => {
-            let wide = x + y;
-            if wide > MASK {
-                overflow(wide)
-            } else {
-                Ok(wide)
-            }
-        }
-        IntOp::AddWrap => Ok((x + y) & MASK),
-        IntOp::SubTrap => {
-            let wide = x - y;
-            if wide < 0 {
-                overflow(wide)
-            } else {
-                Ok(wide)
-            }
-        }
-        IntOp::SubWrap => Ok((x - y) & MASK),
-        IntOp::MulTrap => {
-            let wide = x.wrapping_mul(y);
-            if (0..=MASK).contains(&wide) {
-                Ok(wide)
-            } else {
-                overflow(wide)
-            }
-        }
-        IntOp::MulWrap => Ok(x.wrapping_mul(y) & MASK),
+        IntOp::AddTrap => match x.checked_add(y) {
+            Some(v) => Ok(v),
+            None => overflow(x as i128 + y as i128),
+        },
+        IntOp::AddWrap => Ok(x.wrapping_add(y)),
+        IntOp::SubTrap => match x.checked_sub(y) {
+            Some(v) => Ok(v),
+            None => overflow(x as i128 - y as i128),
+        },
+        IntOp::SubWrap => Ok(x.wrapping_sub(y)),
+        IntOp::MulTrap => match x.checked_mul(y) {
+            Some(v) => Ok(v),
+            // The reported value is the *true* product: `bin_u64` takes it in
+            // `i128`, where two 64-bit operands wrap into a wider lane rather
+            // than into zero. `2 * 2^63` therefore traps with `2^64`, not `0`.
+            None => overflow(i128::wrapping_mul(x as i128, y as i128)),
+        },
+        IntOp::MulWrap => Ok(x.wrapping_mul(y)),
         IntOp::And => Ok(x & y),
         IntOp::Or => Ok(x | y),
         IntOp::Xor => Ok(x ^ y),
+        // A shift amount of 64 or more shifts every bit out, which is what the
+        // interpreter computes (`wrap_to` after a 128-bit shift); 128 or more is
+        // the trap the general path reports.
         IntOp::Shl => {
-            if !(0..128).contains(&y) {
-                // `bin_u64` declines and the general path traps with this text.
+            if y >= 128 {
                 return Err(Trap::Unsupported("shift out of range".into()));
             }
-            Ok(x.wrapping_shl(y as u32) & MASK)
+            Ok(if y >= 64 { 0 } else { x.wrapping_shl(y as u32) })
         }
         IntOp::Shr => {
-            if !(0..128).contains(&y) {
+            if y >= 128 {
                 return Err(Trap::Unsupported("shift out of range".into()));
             }
-            Ok(x >> y)
+            Ok(if y >= 64 { 0 } else { x.wrapping_shr(y as u32) })
         }
+    }
+}
+
+/// What `LAT_JIT_STATS` measures: the second executor's own bookkeeping.
+///
+/// `LAT_STATS` counts what the interpreter did and must not see a compiled
+/// region, so the JIT has its own counters and its own switch. The interesting
+/// number is `steps`: it says how much of the program actually ran in machine
+/// code, which is what tells a slow benchmark apart from a refused region.
+#[derive(Clone, Debug, Default)]
+pub struct JitStats {
+    /// Regions entered in machine code.
+    pub entries: u64,
+    /// Steps executed inside machine code (each matches one interpreter step).
+    pub steps: u64,
+    /// Edges taken out of a compiled region into another region.
+    pub edges: u64,
+    /// Returns out of a compiled region.
+    pub returns: u64,
+    /// Traps raised by machine code (overflow, shift range, budget).
+    pub traps: u64,
+    /// Plans refused at compile time, and the reasons, by `compile`'s message.
+    pub refusals: BTreeMap<String, u64>,
+}
+
+impl JitStats {
+    /// The report `LAT_JIT_STATS=1` prints, in the shape `LAT_STATS` uses.
+    pub fn report(&self) -> String {
+        let mut out = String::new();
+        out.push_str("forced jit (LAT_JIT_STATS)\n");
+        out.push_str(&format!(
+            "  entries {} steps {} edges {} returns {} traps {}\n",
+            self.entries, self.steps, self.edges, self.returns, self.traps
+        ));
+        for (reason, n) in &self.refusals {
+            out.push_str(&format!("  refused {n} x {reason}\n"));
+        }
+        out
     }
 }
 
@@ -805,6 +838,21 @@ pub struct Machine<'p> {
     /// from the interpreter (it loops, or it is long). One array lookup decides
     /// it at region entry, before any plan is looked at.
     fast_enter: Vec<Vec<bool>>,
+    /// Compiled regions (`lattice-jit`), by function and region. `None` is "not
+    /// tried yet", `Some(None)` is "the generator refused this region", and
+    /// `Some(Some(_))` is machine code. Machine code is only produced when
+    /// `LAT_JIT` asks for it (`Machine::new`), so a default run is the
+    /// interpreter of `docs/JIT.md` §7.
+    jit: Vec<Vec<Option<Option<Rc<lattice_jit::Program>>>>>,
+    /// The register file and counters generated code works on, kept across calls
+    /// so a compiled region costs no allocation.
+    jit_state: Box<lattice_jit::JitState>,
+    /// Whether `LAT_JIT` enabled machine code for this machine.
+    jit_on: bool,
+    /// `LAT_JIT_STATS`: regions run, edges taken, steps executed in machine
+    /// code, and how many plans were refused. Counted only when the variable is
+    /// set; `LAT_STATS` deliberately does not see the second executor.
+    jit_stats: Option<JitStats>,
 }
 
 impl crate::derive::DerivedHost for Machine<'_> {
@@ -915,6 +963,18 @@ impl<'p> Machine<'p> {
             fast: Vec::new(),
             fast_params: Vec::new(),
             fast_enter: Vec::new(),
+            jit: Vec::new(),
+            jit_state: Box::new(lattice_jit::JitState {
+                regs: [0; lattice_jit::MAX_REGS],
+                steps: 0,
+                budget: 0,
+                exit: 0,
+                target: 0,
+                trap: 0,
+                value: 0,
+            }),
+            jit_on: std::env::var_os("LAT_JIT").is_some_and(|v| v != "0"),
+            jit_stats: std::env::var_os("LAT_JIT_STATS").map(|_| JitStats::default()),
         };
         machine.tables = tables;
         machine.widths = program.functions.iter().map(frame_width).collect();
@@ -922,9 +982,11 @@ impl<'p> Machine<'p> {
         // run, so `fast[i]` and `exec[i]` are the same function by construction.
         for (f, width) in program.functions.iter().zip(machine.widths.clone()) {
             let (plans, params, enter) = crate::fast::plan_function(f, width);
+            let plans_len = plans.len();
             machine.fast.push(plans);
             machine.fast_params.push(params);
             machine.fast_enter.push(enter);
+            machine.jit.push((0..plans_len).map(|_| None).collect());
         }
         machine.exec = program.functions.iter().collect();
         machine.by_name = by_name;
@@ -1128,6 +1190,11 @@ impl<'p> Machine<'p> {
     /// The counters, when `with_stats` asked for them.
     pub fn stats(&self) -> Option<&Stats> {
         self.stats.as_ref()
+    }
+
+    /// The second executor's counters, when `LAT_JIT_STATS` asked for them.
+    pub fn jit_stats(&self) -> Option<&JitStats> {
+        self.jit_stats.as_ref()
     }
 
     /// Finish the measurement: stamp the wall clock of the run into the counters.
@@ -2169,6 +2236,191 @@ impl<'p> Machine<'p> {
         })
     }
 
+    /// Compile (once) and run the machine-code form of one chain region.
+    ///
+    /// `Ok(None)` means the generator refused this region — it has a shift, or an
+    /// edge the code unit cannot express — and the interpreted chain runs it
+    /// instead. The compiled path is otherwise the same contract as the
+    /// interpreted one: seed the register file from the slots, run, then put the
+    /// frame back the way the interpreter would have left it and let
+    /// `bind_region_from` do the edge.
+    fn try_jit(
+        &mut self,
+        index: usize,
+        region_id: u32,
+        plan: &crate::fast::FastPlan,
+    ) -> Result<Option<FastExit>, Trap> {
+        let slot = match self
+            .jit
+            .get(index)
+            .and_then(|regions| regions.get(region_id as usize))
+        {
+            Some(Some(Some(program))) => program.clone(),
+            Some(Some(None)) => return Ok(None),
+            _ => {
+                // First time through: compile, or remember the refusal.
+                let compiled = plan
+                    .jit_region(region_id)
+                    .and_then(|region| lattice_jit::Program::compile(&region))
+                    .map(Rc::new);
+                if let Some(regions) = self.jit.get_mut(index) {
+                    if let Some(entry) = regions.get_mut(region_id as usize) {
+                        *entry = Some(compiled.clone());
+                    }
+                }
+                match compiled {
+                    Some(program) => program,
+                    None => {
+                        if let Some(stats) = &mut self.jit_stats {
+                            let why = plan
+                                .jit_region(region_id)
+                                .map_or("the plan has no region", |_| "compile refused");
+                            *stats.refusals.entry(why.to_string()).or_insert(0) += 1;
+                        }
+                        return Ok(None);
+                    }
+                }
+            }
+        };
+        // The register file starts with what the interpreter would have had in
+        // slots: the `u64` function parameters, then this region's parameters.
+        for &p in self
+            .fast_params
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            match self.get_slot(p)? {
+                Value::Int(i) => self.jit_state.regs[p as usize] = *i as u64,
+                _ => return Ok(None),
+            }
+        }
+        for &param in &plan.params {
+            match self.get_slot(param)? {
+                Value::Int(i) => self.jit_state.regs[param as usize] = *i as u64,
+                _ => return Ok(None),
+            }
+        }
+        let state = &mut self.jit_state;
+        state.steps = self.steps;
+        state.budget = self.budget;
+        state.target = 0;
+        state.trap = 0;
+        state.value = 0;
+        let before = state.steps;
+        let exit = slot.run(state);
+        self.steps = state.steps;
+        if let Some(stats) = &mut self.jit_stats {
+            stats.entries += 1;
+            stats.steps += state.steps - before;
+            match exit {
+                lattice_jit::EXIT_EDGE => stats.edges += 1,
+                lattice_jit::EXIT_RETURN => stats.returns += 1,
+                lattice_jit::EXIT_TRAP => stats.traps += 1,
+                _ => {}
+            }
+        }
+        match exit {
+            lattice_jit::EXIT_RETURN => {
+                let crate::fast::FastTerm::Ret { rets, writebacks } = &plan.term else {
+                    return Err(Trap::Unsupported("a compiled region returned early".into()));
+                };
+                let mut values = Vec::with_capacity(rets.len());
+                for v in rets {
+                    values.push(Value::Int(i128::from(self.jit_state.regs[*v as usize])));
+                }
+                let mut updates = Vec::with_capacity(writebacks.len());
+                for (i, v) in writebacks {
+                    updates.push((
+                        *i as usize,
+                        Value::Int(i128::from(self.jit_state.regs[*v as usize])),
+                    ));
+                }
+                Ok(Some(FastExit::Return(values, updates)))
+            }
+            lattice_jit::EXIT_EDGE => {
+                let target = self.jit_state.target as u32;
+                let Some(next) = self.region_of(index, target) else {
+                    return Err(Trap::Unsupported(format!("region {target} missing")));
+                };
+                let args = match &plan.term {
+                    crate::fast::FastTerm::Jmp { target: to, args } if *to == target => {
+                        args.clone()
+                    }
+                    crate::fast::FastTerm::Br {
+                        then_args,
+                        then_region,
+                        else_args,
+                        ..
+                    } if *then_region == target => then_args.clone(),
+                    crate::fast::FastTerm::Br { else_args, .. } => else_args.clone(),
+                    _ => {
+                        return Err(Trap::Unsupported(
+                            "a compiled region left somewhere its plan does not name".into(),
+                        ))
+                    }
+                };
+                for id in &plan.writes {
+                    self.set_slot(
+                        *id,
+                        Value::Int(i128::from(self.jit_state.regs[*id as usize])),
+                    );
+                }
+                // `bind_region_from` reads slots, not this executor's register
+                // file, so every argument the edge carries has to be visible as
+                // a slot first.
+                for id in &args {
+                    self.set_slot(
+                        *id,
+                        Value::Int(i128::from(self.jit_state.regs[*id as usize])),
+                    );
+                }
+                let moves = if matches!(plan.term, crate::fast::FastTerm::Jmp { .. }) {
+                    next.moves.jmp
+                } else if matches!(
+                    &plan.term,
+                    crate::fast::FastTerm::Br { then_region, .. } if *then_region == target
+                ) {
+                    next.moves.then_arm
+                } else {
+                    next.moves.else_arm
+                };
+                self.bind_region_from(next.region, &args, moves)?;
+                Ok(Some(FastExit::Next(target)))
+            }
+            lattice_jit::EXIT_TRAP => match self.jit_state.trap {
+                lattice_jit::TRAP_BUDGET => Err(Trap::Budget),
+                // The code detected the overflow but did not build the trap: the
+                // same `fast_int` the interpreted chain calls produces it, so the
+                // reported value is the interpreter's value bit for bit.
+                lattice_jit::TRAP_OVERFLOW => {
+                    let at = self.jit_state.value as usize;
+                    match plan.ops.get(at) {
+                        Some(crate::fast::FastOp::BinK { a, k, kind, .. }) => {
+                            let x = self.jit_state.regs[*a as usize];
+                            crate::machine::fast_int(*kind, x, *k).map(|_| None::<FastExit>)?;
+                        }
+                        Some(crate::fast::FastOp::Bin { a, b, kind, .. }) => {
+                            let x = self.jit_state.regs[*a as usize];
+                            let y = self.jit_state.regs[*b as usize];
+                            crate::machine::fast_int(*kind, x, y).map(|_| None::<FastExit>)?;
+                        }
+                        _ => {}
+                    }
+                    Err(Trap::Unsupported(
+                        "a compiled guard fired without an operation".into(),
+                    ))
+                }
+                other => Err(Trap::Unsupported(format!(
+                    "a compiled region reported trap {other}"
+                ))),
+            },
+            other => Err(Trap::Unsupported(format!(
+                "a compiled region reported exit {other}"
+            ))),
+        }
+    }
+
     /// Run the unboxed integer chain that starts at `region_id`, if one exists.
     ///
     /// `Ok(None)` means "no plan": the region is not all `u64` arithmetic and the
@@ -2191,7 +2443,15 @@ impl<'p> Machine<'p> {
         else {
             return Ok(None);
         };
-        let mut locals = [0i128; crate::fast::MAX_LOCALS];
+        // Machine code first, when `LAT_JIT` asked for it: the same region, the
+        // same register file, the same semantics — one dispatch instead of one
+        // per instruction.
+        if self.jit_on {
+            if let Some(exit) = self.try_jit(index, region_id, &entry)? {
+                return Ok(Some(exit));
+            }
+        }
+        let mut locals = [0u64; crate::fast::MAX_LOCALS];
         // The ids this chain defined, as a bit per value id: the write-back on
         // exit is exactly this set, and a loop iteration must not grow it.
         let mut dirty: u128 = 0;
@@ -2206,13 +2466,13 @@ impl<'p> Machine<'p> {
             .unwrap_or(&[])
         {
             match self.get_slot(p)? {
-                Value::Int(i) => locals[p as usize] = *i,
+                Value::Int(i) => locals[p as usize] = *i as u64,
                 _ => return Ok(None),
             }
         }
         for &param in &entry.params {
             match self.get_slot(param)? {
-                Value::Int(i) => locals[param as usize] = *i,
+                Value::Int(i) => locals[param as usize] = *i as u64,
                 _ => return Ok(None),
             }
         }
@@ -2240,7 +2500,7 @@ impl<'p> Machine<'p> {
                     }
                     FastOp::Cmp { dst, a, b, pred } => {
                         let (x, y) = (locals[*a as usize], locals[*b as usize]);
-                        locals[*dst as usize] = i128::from(match pred {
+                        locals[*dst as usize] = u64::from(match pred {
                             Cmp::Eq => x == y,
                             Cmp::Ne => x != y,
                             Cmp::Lt => x < y,
@@ -2258,11 +2518,11 @@ impl<'p> Machine<'p> {
                 FastTerm::Ret { rets, writebacks } => {
                     let mut values = Vec::with_capacity(rets.len());
                     for v in rets {
-                        values.push(Value::Int(locals[*v as usize]));
+                        values.push(Value::Int(i128::from(locals[*v as usize])));
                     }
                     let mut updates = Vec::with_capacity(writebacks.len());
                     for (i, v) in writebacks {
-                        updates.push((*i as usize, Value::Int(locals[*v as usize])));
+                        updates.push((*i as usize, Value::Int(i128::from(locals[*v as usize]))));
                     }
                     return Ok(Some(FastExit::Return(values, updates)));
                 }
@@ -2325,7 +2585,7 @@ impl<'p> Machine<'p> {
                     while dirty != 0 {
                         let id = dirty.trailing_zeros();
                         dirty &= dirty - 1;
-                        self.set_slot(id, Value::Int(locals[id as usize]));
+                        self.set_slot(id, Value::Int(i128::from(locals[id as usize])));
                     }
                     self.bind_region_from(next.region, args, moves)?;
                     return Ok(Some(FastExit::Next(target)));

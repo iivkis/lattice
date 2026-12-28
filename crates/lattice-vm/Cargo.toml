@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lattice-jit.workspace = true
 lattice-ast.workspace = true
 lattice-lir.workspace = true
 lattice-core.workspace = true

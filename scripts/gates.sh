@@ -7,26 +7,34 @@
 # single `cargo test -p … --test …` / one `lat run`), and run this once before a
 # commit.
 #
-#   scripts/gates.sh            all gates (~6-7 minutes)
-#   scripts/gates.sh --quick    the cheap subset (~30 s): build, fmt, clippy,
+#   scripts/gates.sh            all gates (~2.5 minutes warm)
+#   scripts/gates.sh --quick    the cheap subset (~15 s): build, fmt, clippy,
 #                               VM unit tests, audit-repo, native-check
 #
-# The profile of the full run on this machine (2 cores), so the cost is not a
-# surprise. After the suite runner was deduplicated and parallelised:
+# The profile of the full run on this machine (2 cores, warm target directory),
+# so the cost is not a surprise. After the suite runner was deduplicated and
+# parallelised:
 #
-#   workspace tests   ~165 s   every CLI test spawns a `lat` process; the test
+#   workspace tests    ~93 s   every CLI test spawns a `lat` process; the test
 #                              binaries already run two at a time (`cargo test`
 #                              defaults to one thread per core, which measures at
 #                              the floor here: `--test-threads=1/2/4/8` on
 #                              `--test derive` is 20.0/9.7/10.9/10.4 s)
-#   semantic suites    ~103 s  was ~190 s: the 33 suites name 67 checks over 38
+#   semantic suites    ~23 s   was ~190 s before the runner deduplicated the
+#                              targets: the 33 suites name 67 checks over 38
 #                              distinct targets, so each target now runs once
 #                              and the checks run on a pool of `LAT_SUITE_JOBS`
 #                              workers (default: one per core, `1` = serial)
-#   native-check         ~14 s
-#   vm unit tests         ~5 s
-#   cli-inventory         ~5 s
-#   build/fmt/clippy/audit/conformance   < 3 s each
+#   vm unit tests        ~7 s
+#   cli-inventory        ~6 s
+#   build                ~4 s
+#   audit/native/cross/conformance/fmt   ≤ 2 s each
+#
+# A cold target directory adds the build: ~2 min for the workspace in debug.
+# A run that is much slower than this is not the gate set — check for leftovers
+# first (`ps -eo pid,etimes,pcpu,args --sort=-pcpu | head`). Two orphaned test
+# binaries from a killed run have been observed holding both cores at 80 % and
+# turning this script into a half-hour job with no failing row to show for it.
 #
 # What is *not* free: the two heavy steps run the same targets twice by design
 # (`cargo test --workspace` for every target, then the §16 suites for their own
@@ -42,8 +50,18 @@
 #   LAT_SUITE_JOBS=1 lat test --suite all                  # suites strictly in order
 #   lat run /tmp/x.lat ; lat build /tmp/x.lat --target llvm -o /tmp/x.bin
 #
-# Exit status is 0 only if every step passed. The table is printed even when a
-# step fails, so one run shows every failure instead of the first one.
+# Exit status is 0 only if every step passed. Each step's row is printed as soon
+# as the step ends, and the table is printed again at the end, so one run shows
+# every failure instead of the first one — and a run in progress shows which step
+# it is on.
+#
+# Every step runs under `timeout $GATE_TIMEOUT` (default 900 s). A step that
+# exceeds it is a FAILED row that says so, because the alternative is what this
+# script used to do: a hung test binary pins a core for half an hour, every later
+# step measures the scheduler instead of the code, and the run looks slow rather
+# than stuck. If a step does time out, look for its binary with
+# `ps -eo pid,etimes,pcpu,args | sort -k3 -nr | head` before re-running: a killed
+# runner can leave test processes behind, and they keep the cores busy.
 set -u
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -70,24 +88,32 @@ run() {
     shift
     local log
     log=$(mktemp)
-    local start end status rc
+    local start end status rc row
+    local limit=${GATE_TIMEOUT:-900}
     start=$(date +%s)
-    if "$@" >"$log" 2>&1; then
+    timeout "$limit" "$@" >"$log" 2>&1
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
         status=ok
         pass=$((pass + 1))
+    elif [ "$rc" -eq 3 ]; then
+        status=skipped
+        skip=$((skip + 1))
+    elif [ "$rc" -eq 124 ]; then
+        status="TIMEOUT"
+        fail=$((fail + 1))
+        echo "--- $name exceeded ${limit}s and was killed ---" >&2
     else
-        rc=$?
-        if [ "$rc" -eq 3 ]; then
-            status=skipped
-            skip=$((skip + 1))
-        else
-            status=FAILED
-            fail=$((fail + 1))
-        fi
+        status=FAILED
+        fail=$((fail + 1))
     fi
     end=$(date +%s)
-    rows+=("$(printf '%-34s %-7s %4ss' "$name" "$status" "$((end - start))")")
-    if [ "$status" = FAILED ]; then
+    row=$(printf '%-34s %-7s %4ss' "$name" "$status" "$((end - start))")
+    rows+=("$row")
+    # Print as it happens: a run that is going to take six minutes should say
+    # which minute it is in.
+    echo "$row"
+    if [ "$status" = FAILED ] || [ "$status" = TIMEOUT ]; then
         echo "--- $name failed; tail of $log ---" >&2
         tail -25 "$log" >&2
         # A missing linker flag looks like a code failure in every step at once,

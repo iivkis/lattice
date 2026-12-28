@@ -30,6 +30,8 @@ cached switch cannot disagree with the environment it was read from.
 | `LAT_DUMP_IR` | the emitted LLVM IR text before it is verified and written | `lattice-llvm` |
 | `LAT_TRACE_VM` | each VM step with its bound parameters | `lattice-vm` |
 | `LAT_STATS` | instruction counts per §15.1 opcode family, region entries, calls, frame width, and the runtime builtins by name; `LAT_STATS=2` also times each family | `lattice-vm`, printed by `lat run` |
+| `LAT_JIT` | nothing; switches `lattice-vm` to the second executor for the regions it has a plan for. Unset (or `0`) means the interpreter, which is the default until the two agree everywhere | `lattice-vm` |
+| `LAT_JIT_STATS` | regions entered in machine code, steps executed there, edges, returns, traps, and the plans `compile` refused | `lattice-vm`, printed by `lat run` |
 
 A dump is a debugging aid, not evidence: §16 conformance is measured by
 `lat conformance`, and these switches cannot change its verdict.
@@ -39,6 +41,24 @@ LAT_DUMP_CORE=1 lat check corpus/min/arr_len_axiom.lat 2> core.txt
 LAT_TRACE_VM=1 lat run program.lat 2> trace.txt
 LAT_STATS=1 lat run scripts/bench/arith.lat --arg 200000 2>&1 | head -8
 ```
+
+`LAT_JIT` and `LAT_JIT_STATS` are a second pair, for the second executor
+(`docs/JIT.md`). `LAT_STATS` deliberately does not see it: those counters are the
+interpreter's, and a compiled region must not be able to change them, or the
+"both executors count the same steps" check would be comparing a number with
+itself. `LAT_JIT_STATS` therefore has its own switch and its own report, printed
+with the same shape:
+
+```bash
+LAT_JIT=1 LAT_JIT_STATS=1 lat run scripts/bench/arith.lat --arg 2000000
+# forced jit (LAT_JIT_STATS)
+#   entries 1 steps 6000000 edges 1 returns 0 traps 0
+```
+
+`entries 0` is the honest answer for a program whose hot loop the planner could
+not compile (a call, an aggregate, a shift): it says the row measured the same
+interpreter twice, which is exactly what `scripts/bench/jit.sh` prints next to the
+ratio.
 
 `LAT_STATS` is the measurement `docs/EXECUTION.md` §6 asks for at every step of
 the speed plan, so its two levels are kept apart. Level 1 counts: the counters are

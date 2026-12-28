@@ -1070,6 +1070,9 @@ fn cmd_run(args: &Args) -> Result<i32, CliError> {
             eprint!("{}", stats.report());
         }
     }
+    if let Some(stats) = machine.jit_stats() {
+        eprint!("{}", stats.report());
+    }
     if let (Some(path), Some(recorder)) = (trace_path, &trace) {
         recorder.close();
         if let Err(error) = std::fs::write(path, recorder.encode()) {

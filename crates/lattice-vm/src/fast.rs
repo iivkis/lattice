@@ -107,7 +107,7 @@ impl IntOp {
 pub(crate) enum FastOp {
     Const {
         dst: u32,
-        v: i128,
+        v: u64,
     },
     Copy {
         dst: u32,
@@ -124,7 +124,7 @@ pub(crate) enum FastOp {
     BinK {
         dst: u32,
         a: u32,
-        k: i128,
+        k: u64,
         kind: IntOp,
     },
     Cmp {
@@ -172,6 +172,94 @@ pub(crate) struct FastPlan {
     /// these back so the interpreter sees a frame it could have produced.
     pub writes: Vec<u32>,
     pub term: FastTerm,
+}
+
+impl FastPlan {
+    /// The same region in the form the code generator takes, or `None` when it
+    /// uses something the generator does not emit (shifts today). Every op is a
+    /// translation, not a decision: the plan is already resolved, typed and
+    /// checked, which is why the JIT does not look at LIR at all
+    /// (`docs/JIT.md` §5).
+    pub(crate) fn jit_region(&self, id: u32) -> Option<lattice_jit::Region> {
+        use lattice_jit as j;
+        let mut ops = Vec::with_capacity(self.ops.len());
+        for op in &self.ops {
+            ops.push(match *op {
+                FastOp::Const { dst, v } => j::Op::Const { dst, v },
+                FastOp::Copy { dst, src } => j::Op::Copy { dst, src },
+                FastOp::Bin { dst, a, b, kind } => j::Op::Bin {
+                    dst,
+                    a,
+                    b,
+                    kind: jit_kind(kind)?,
+                },
+                FastOp::BinK { dst, a, k, kind } => j::Op::BinK {
+                    dst,
+                    a,
+                    k,
+                    kind: jit_kind(kind)?,
+                },
+                FastOp::Cmp { dst, a, b, pred } => j::Op::Cmp {
+                    dst,
+                    a,
+                    b,
+                    pred: match pred {
+                        Cmp::Eq => j::CmpPred::Eq,
+                        Cmp::Ne => j::CmpPred::Ne,
+                        Cmp::Lt => j::CmpPred::Lt,
+                        Cmp::Le => j::CmpPred::Le,
+                        Cmp::Gt => j::CmpPred::Gt,
+                        Cmp::Ge => j::CmpPred::Ge,
+                    },
+                },
+            });
+        }
+        let term = match &self.term {
+            FastTerm::Ret { .. } => j::Term::Ret,
+            FastTerm::Jmp { target, args } => j::Term::Jmp {
+                target: *target,
+                args: args.clone(),
+            },
+            FastTerm::Br {
+                cond,
+                then_region,
+                then_args,
+                else_region,
+                else_args,
+            } => j::Term::Br {
+                cond: *cond,
+                then_region: *then_region,
+                then_args: then_args.clone(),
+                else_region: *else_region,
+                else_args: else_args.clone(),
+            },
+        };
+        Some(j::Region {
+            id,
+            params: self.params.clone(),
+            ops,
+            term,
+        })
+    }
+}
+
+/// The generator's spelling of an operation. Shifts answer `None`: their three
+/// cases (in range, past the width, past 128) are not emitted yet, so a region
+/// with one is interpreted.
+fn jit_kind(kind: IntOp) -> Option<lattice_jit::BinKind> {
+    use lattice_jit::BinKind;
+    Some(match kind {
+        IntOp::AddTrap => BinKind::AddTrap,
+        IntOp::AddWrap => BinKind::AddWrap,
+        IntOp::SubTrap => BinKind::SubTrap,
+        IntOp::SubWrap => BinKind::SubWrap,
+        IntOp::MulTrap => BinKind::MulTrap,
+        IntOp::MulWrap => BinKind::MulWrap,
+        IntOp::And => BinKind::And,
+        IntOp::Or => BinKind::Or,
+        IntOp::Xor => BinKind::Xor,
+        IntOp::Shl | IntOp::Shr => return None,
+    })
 }
 
 /// The plans of one function, indexed by region id, plus the `u64` function
@@ -289,7 +377,7 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
         let op = match ins {
             LirInstr::Const(LitVal::Int(v), ty) if is_u64(ty) => FastOp::Const {
                 dst,
-                v: crate::machine::round_lit(&LitVal::Int(*v), ty),
+                v: crate::machine::round_lit(&LitVal::Int(*v), ty) as u64,
             },
             LirInstr::Copy(src) => {
                 if !known.contains(src) {
@@ -336,7 +424,7 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
                 FastOp::BinK {
                     dst,
                     a: *lhs,
-                    k: crate::machine::round_lit(k, lit_ty),
+                    k: crate::machine::round_lit(k, lit_ty) as u64,
                     kind: IntOp::of(op)?,
                 }
             }
@@ -457,11 +545,11 @@ mod tests {
         for (name, kind) in names {
             for x in values {
                 for y in values {
-                    let fast = crate::machine::fast_int(kind, x, y);
+                    let fast = crate::machine::fast_int(kind, x as u64, y as u64);
                     let Some(slow) = crate::machine::bin_u64(name, x, y) else {
                         // `bin_u64` declines an out-of-range shift; the general
                         // path traps with that text, and so must the chain.
-                        let fast = crate::machine::fast_int(kind, x, y);
+                        let fast = crate::machine::fast_int(kind, x as u64, y as u64);
                         assert_eq!(
                             format!("{fast:?}"),
                             format!(
@@ -476,7 +564,8 @@ mod tests {
                     };
                     match (fast, slow) {
                         (Ok(a), Ok(Value::Int(b))) => assert_eq!(
-                            a, b,
+                            i128::from(a),
+                            b,
                             "`{name}` disagree on {x}, {y}: chain {a}, bin_u64 {b}"
                         ),
                         (Ok(a), Ok(other)) => {
