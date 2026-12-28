@@ -53,12 +53,18 @@ fn shifted(ty: &str, amount: &str, op: &str) -> String {
 }
 
 /// `x << width` is the amount LLVM leaves undefined; it is a rejection now.
+///
+/// The file names are distinct per test on purpose: tests in one binary run on
+/// several threads, and both boundary tests originally wrote `left-{ty}.lat`
+/// into the same directory, so `clean` sometimes read the rejecting program and
+/// the suite failed about one run in three — a race in the fixture, not in the
+/// checker.
 #[test]
 fn a_shift_by_the_full_width_is_rejected() {
     for (ty, width) in [("u64", 64), ("u32", 32), ("u8", 8)] {
         let src = shifted(ty, &width.to_string(), "<<");
         rejected(
-            &format!("left-{ty}"),
+            &format!("full-{ty}"),
             &src,
             &format!("shift amount below {width}"),
         );
@@ -71,7 +77,7 @@ fn a_shift_by_the_full_width_is_rejected() {
 fn a_shift_by_one_less_than_the_width_is_accepted() {
     for (ty, width) in [("u64", 64), ("u32", 32), ("u8", 8)] {
         let src = shifted(ty, &(width - 1).to_string(), "<<");
-        clean(&format!("left-{ty}"), &src);
+        clean(&format!("last-{ty}"), &src);
     }
 }
 

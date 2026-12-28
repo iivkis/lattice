@@ -1,9 +1,8 @@
 // Benchmark: an aggregate carried through a loop. `Point` is a `Copy` struct, so
 // every iteration reads both fields, does two checked additions and builds the
-// next value — the shape a data-oriented loop has. The native side spills the
-// temporary into an `alloca` per iteration (D-91), which is why 100 000 is the
-// size and 200 000 aborts on the native stack; the VM runs both, and 1 000 000
-// exceeds its step budget instead.
+// next value — the shape a data-oriented loop has. 700 000 is under the VM's step
+// budget (1 000 000 is refused with `E4005/VM`) and just over the size at which a
+// per-iteration `alloca` used to kill the native build (D-91, closed).
 //
 // The loop *rebinds* the whole struct instead of assigning `p.x` inside the
 // body: a field assignment there is refused today with `E2007/IMMUTABLE_PLACE`

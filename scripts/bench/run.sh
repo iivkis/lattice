@@ -107,10 +107,10 @@ fi
 BENCHES=(
     "arith:2000000:2000000:checked u64 add + compare per step"
     "fib:28:635621:recursive calls (2·fib(n)−1)"
-    "vec:100000:100000:push to growth, then pop to empty"
+    "vec:200000:200000:push to growth, then pop to empty"
     "deque:40000:40000:push_front (O(len)) then pop_back"
     "string:30000:30000:push_str of 8 bytes per step"
-    "structure:100000:100000:a Copy struct rebuilt every step"
+    "structure:700000:700000:a Copy struct rebuilt every step"
 )
 
 if [[ -n $only ]]; then
