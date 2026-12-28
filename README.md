@@ -204,6 +204,13 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   programs in `scripts/bench/`, the harness (`scripts/bench/run.sh`), the
   numbers, and the three ceilings that set their sizes (step budget, arena,
   the native stack at `-O0`).
+- [`docs/SPECIALISATION.md`](docs/SPECIALISATION.md) — what the interpreter
+  literature says about the order of magnitude this VM is missing (Ertl & Gregg,
+  Casey et al., Piumarta & Riccardi, and a 2026 static-types/bytecode paper with
+  its cost model), measured against our own counters: a fifth to two fifths of
+  every instruction the VM executes is a literal load, so the next lever is the
+  instruction count at erasure (S1) rather than another nanosecond inside the
+  dispatch loop.
 - [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
   answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
   interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per
