@@ -245,3 +245,79 @@ pub fn twos(a: f64) -> f64
         "the comparison is a float one:\n{ir}"
     );
 }
+
+/// A cast of a *borrow* of a `Copy` scalar casts the value the borrow stands
+/// for, at its own width (§3.1 has no dereference: the borrow is the scalar).
+///
+/// The cast's source type used to be the borrow's own key (`&u8`), which no LIR
+/// scalar answers to, so the erased cast claimed 64 bits while its operand was an
+/// `i8`: the identity cast emitted `add i64 %v0, 0`, clang refused the module
+/// (`E5005/CLANG`) and only the VM could run the program. The float case was
+/// wrong twice — the borrow also picked the *kind* of the cast, so `&f32 as f64`
+/// was lowered as an integer cast.
+#[test]
+fn a_cast_through_a_borrow_uses_the_scalars_width() {
+    let src = r#"
+pub fn main() -> i64 {
+  let a: u8 = 200u8;
+  let ap: &u8 = &a;
+  let b: u32 = 70000u32;
+  let bp: &u32 = &b;
+  let c: i8 = 5i8;
+  let cp: &i8 = &c;
+  let d: f32 = 2.5f32;
+  let dp: &f32 = &d;
+  let n = (ap as u64) + (bp as u64) + (cp as i64) as u64;
+  let f = (dp as f64) * 4.0;
+  (n as i64) + (f as i64)
+}
+"#;
+    // 200 + 70000 + 5, plus 2.5 * 4.
+    assert_eq!(run("borrow_cast", src, "main", &[]), "70215");
+    let ir = emits_ir("borrow_cast_ir", src);
+    // Each cast names the width of the *value* it reads through the borrow, and
+    // the float one is a float cast rather than an integer one.
+    for (op, target) in [
+        ("zext i8 ", " to i64"),
+        ("zext i32 ", " to i64"),
+        ("sext i8 ", " to i64"),
+        ("fpext float ", " to double"),
+    ] {
+        assert!(
+            ir.contains(&format!("{op}%v")) && ir.contains(target),
+            "the borrow casts at the scalar's width (`{op}`):\n{ir}"
+        );
+    }
+}
+
+/// `bool` is a one-bit integer for a cast: `true as u64` is 1 and `x as bool` is
+/// `x != 0`, which is what the interpreter answers (2 is true).
+///
+/// Neither direction was in the backend's cast table, so a legal program was
+/// refused by the native backend alone with `E5006/UNSUPPORTED_OP`.
+#[test]
+fn a_bool_casts_to_and_from_an_integer() {
+    let src = r#"
+pub fn main() -> i64 {
+  let t = true as u64;
+  let f = false as u64;
+  let z = 0u64 as bool;
+  let two = 2u64 as bool;
+  let mut n = (t * 100u64 + f) as i64;
+  if two { n = n + 10; }
+  if z { n = n + 1000; }
+  n
+}
+"#;
+    // 100 + 0, plus ten for `2 != 0`, nothing for `0`.
+    assert_eq!(run("bool_cast", src, "main", &[]), "110");
+    let ir = emits_ir("bool_cast_ir", src);
+    assert!(
+        ir.contains("zext i1 ") && ir.contains(" to i64"),
+        "`true as u64` widens the one-bit value:\n{ir}"
+    );
+    assert!(
+        ir.contains("icmp ne i64 "),
+        "`x as bool` is a `!= 0`, not a truncation:\n{ir}"
+    );
+}

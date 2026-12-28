@@ -33,6 +33,21 @@ fn run(name: &str, src: &str) -> String {
     stdout(&o).trim().to_string()
 }
 
+fn ir(name: &str, src: &str) -> String {
+    let p = scratch(name, src);
+    let out = p.with_extension("ll");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        out.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    std::fs::read_to_string(out).expect("read IR")
+}
+
 fn check(name: &str, src: &str) -> String {
     let p = scratch(name, src);
     let o = lat(&["check", p.to_str().unwrap()]);
@@ -97,9 +112,42 @@ pub fn main() -> i64 {
 }
 "#;
     assert_eq!(run("borrow", src), "5");
-    // Native crashes on this shape today (DEVIATIONS D-01.3): the assertion is
-    // the VM's answer only, so the gap is visible rather than asserted away.
-    let _ = native;
+    // The whole shape in the native backend too: `at_last` answers the element's
+    // address for a borrowed aggregate, and it used to answer the first eight
+    // bytes of the `Pair` read as a pointer — a segfault, with the VM right
+    // (DEVIATIONS D-01.3).
+    assert_eq!(native("borrow", src), 5, "native agrees on the borrow");
+}
+
+/// A borrow of the element is `&T`, and the answer is the element's address:
+/// the stride comes from the pointee, not from the declared `Ptr`. A `Pair` is 16
+/// bytes, so a stride of 8 would point into the middle of the element — this pins
+/// the address itself, not just an answer that happens to be readable.
+#[test]
+fn a_borrowed_aggregate_is_addressed_at_its_own_size() {
+    let src = r#"
+pub struct Pair { a: u64, b: u64 }
+
+fn second(p: &Pair) -> u64 { p.b }
+
+pub fn main() -> i64 {
+  let boxed: own Box[Pair] = Box::new(Pair { a: 40, b: 2 });
+  let n = second(boxed.get());
+  boxed.free();
+  n as i64
+}
+"#;
+    assert_eq!(run("borrow-last", src), "2");
+    assert_eq!(
+        native("borrow-last", src),
+        2,
+        "the field at offset 8, natively"
+    );
+    let text = ir("borrow-ir", src);
+    assert!(
+        text.contains("mul i64 %v") && text.contains(", 16"),
+        "the stride is the element's own size: {text}"
+    );
 }
 
 /// A view outlives its owner only until the owner is freed: using it afterwards

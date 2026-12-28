@@ -84,6 +84,113 @@ fn run_jit_args(name: &str, src: &str, extra: &[&str]) -> (String, u64, u64) {
     )
 }
 
+/// The stack slot a scalar element is copied through is allocated **once**, in
+/// the function's entry region (DEVIATIONS D-91).
+///
+/// Emitted at its own site, the `alloca` would be re-executed on every iteration
+/// of a loop, so the stack would grow by the element size per element and a long
+/// loop would die by SIGSEGV — the shape that killed `-O0` builds. Both slots a
+/// vector element travels through are pinned here: `push`/`v[i] = e` spill the
+/// value to be copied in, `remove` spills to be copied out.
+#[test]
+fn the_element_slots_are_allocated_once() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(1u64);
+  v.push(2u64);
+  if 0u64 < v.len() {
+    v[0] = 9u64;
+  }
+  let mut out = 0u64;
+  if 0u64 < v.len() {
+    out = match v.remove(0) {
+      Some(x) => x,
+      None => 0u64,
+    };
+  }
+  v.free();
+  out as i64
+}
+"#;
+    let text = ir("element-slot", src);
+    let body = text
+        .split("define ")
+        .find(|f| f.starts_with("i64 @lat_main"))
+        .expect("main is emitted");
+    let at = |needle: &str| {
+        body.lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no `{needle}` in {body}"))
+    };
+    let entry = body
+        .lines()
+        .position(|line| line.trim_start().starts_with("br "))
+        .expect("the entry region branches");
+    assert!(
+        at("; element address") < entry,
+        "the element slot is defined in the entry region, not in a loop: {body}"
+    );
+    assert!(
+        at("; removed element") < entry,
+        "the removed-element slot is defined in the entry region: {body}"
+    );
+    assert_eq!(run("element-slot", src), "9", "the removed element");
+}
+
+/// A long loop of element writes does not grow the stack: a million writes under a
+/// half-megabyte stack answer the same thing as the VM (DEVIATIONS D-91).
+#[test]
+fn a_long_write_loop_does_not_grow_the_stack() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  let mut i = 0u64;
+  while i < 1000u64 {
+    v.push(i);
+    i = i + 1u64;
+  }
+  let mut k = 0u64;
+  while k < 1000000u64 {
+    if 0u64 < v.len() {
+      v[0] = k;
+    }
+    k = k + 1u64;
+  }
+  let mut out = 0u64;
+  if 0u64 < v.len() {
+    out = v[0];
+  }
+  v.free();
+  out as i64
+}
+"#;
+    let p = scratch("element-slot-long", src);
+    let exe = p.with_extension("native");
+    let o = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    // A per-iteration slot would need eight megabytes of stack for this loop; a
+    // half-megabyte limit turns that into a segfault instead of a slow test.
+    let run = Command::new("sh")
+        .arg("-c")
+        .arg(format!("ulimit -s 512; exec '{}'", exe.display()))
+        .output()
+        .expect("run the native program under a small stack");
+    assert_eq!(
+        run.status.code(),
+        Some(999_999 % 256),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
 /// An element read in compiled code answers what the interpreter answers.
 ///
 /// A walk calls `__lat_vec_at` (and `__lat_vec_len` for the bound) once per

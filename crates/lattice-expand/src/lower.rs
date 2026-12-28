@@ -10289,6 +10289,16 @@ impl<'a> Lowerer<'a> {
             ExprKind::Binary { op, lhs, rhs } => self.lower_binary(op, lhs, rhs, e.span),
             ExprKind::Cast { expr, ty } => {
                 let t = self.lower_expr(expr)?;
+                // `p as u64` with `p: &u8` casts the *value* the borrow stands
+                // for: §3.1 has no dereference, and a borrow of a `Copy` scalar
+                // is the scalar (`read_through`). Without this the cast's source
+                // was the borrow's own key (`&u8`), which no LIR scalar answers
+                // to, so the erased cast claimed 64 bits while its operand was an
+                // `i8`: the identity cast emitted `add i64 %v0, 0` and clang
+                // rejected the module (E5005), and the float/integer *kind* of the
+                // cast was picked from the borrow too (`&f32 as f64` read as an
+                // integer cast).
+                let t = read_through(&t);
                 let from = type_key(&t.ty);
                 let to = type_key(ty);
                 let kind = if is_float(&t.ty) && is_float(ty) {
