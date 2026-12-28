@@ -374,6 +374,13 @@ pub struct JitStats {
     pub traps: u64,
     /// Plans refused at compile time, and the reasons, by `compile`'s message.
     pub refusals: BTreeMap<String, u64>,
+    /// Regions compiled, and regions answered by the process-wide cache (J4).
+    pub compiled: u64,
+    pub reused: u64,
+    /// Bytes of machine code the cache is holding, and the ones it turned away
+    /// because the budget was full.
+    pub bytes: usize,
+    pub uncached: u64,
 }
 
 impl JitStats {
@@ -384,6 +391,14 @@ impl JitStats {
         out.push_str(&format!(
             "  entries {} steps {} edges {} returns {} traps {}\n",
             self.entries, self.steps, self.edges, self.returns, self.traps
+        ));
+        out.push_str(&format!(
+            "  compiled {} reused {} refused {} bytes {} uncached {}\n",
+            self.compiled,
+            self.reused,
+            self.refusals.values().sum::<u64>(),
+            self.bytes,
+            self.uncached
         ));
         for (reason, n) in &self.refusals {
             out.push_str(&format!("  refused {n} x {reason}\n"));
@@ -1190,6 +1205,21 @@ impl<'p> Machine<'p> {
     /// The counters, when `with_stats` asked for them.
     pub fn stats(&self) -> Option<&Stats> {
         self.stats.as_ref()
+    }
+
+    /// Finish the second executor's measurement: fold in what the code cache did,
+    /// which is per thread and therefore not the machine's to count.
+    pub fn finish_jit_stats(&mut self) {
+        if self.jit_stats.is_none() {
+            return;
+        }
+        let cache = lattice_jit::cache_stats();
+        if let Some(stats) = &mut self.jit_stats {
+            stats.compiled += cache.compiled;
+            stats.reused += cache.reused;
+            stats.bytes = cache.bytes;
+            stats.uncached += cache.uncached;
+        }
     }
 
     /// The second executor's counters, when `LAT_JIT_STATS` asked for them.
@@ -2259,10 +2289,13 @@ impl<'p> Machine<'p> {
             Some(Some(None)) => return Ok(None),
             _ => {
                 // First time through: compile, or remember the refusal.
+                // `compile_cached` remembers the answer (including a refusal)
+                // for this thread, so a program that runs the same region from a
+                // second `Machine` — `lat test` does that once per suite — does
+                // not encode the same bytes twice (J4).
                 let compiled = plan
                     .jit_region(region_id)
-                    .and_then(|region| lattice_jit::Program::compile(&region))
-                    .map(Rc::new);
+                    .and_then(|region| lattice_jit::compile_cached(&region));
                 if let Some(regions) = self.jit.get_mut(index) {
                     if let Some(entry) = regions.get_mut(region_id as usize) {
                         *entry = Some(compiled.clone());

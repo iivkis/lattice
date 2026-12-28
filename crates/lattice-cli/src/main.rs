@@ -1070,6 +1070,7 @@ fn cmd_run(args: &Args) -> Result<i32, CliError> {
             eprint!("{}", stats.report());
         }
     }
+    machine.finish_jit_stats();
     if let Some(stats) = machine.jit_stats() {
         eprint!("{}", stats.report());
     }

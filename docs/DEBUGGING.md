@@ -53,6 +53,7 @@ with the same shape:
 LAT_JIT=1 LAT_JIT_STATS=1 lat run scripts/bench/arith.lat --arg 2000000
 # forced jit (LAT_JIT_STATS)
 #   entries 1 steps 6000000 edges 1 returns 0 traps 0
+#   compiled 1 reused 0 refused 0 bytes 4096 uncached 0
 ```
 
 `entries 0` is the honest answer for a program whose hot loop the planner could

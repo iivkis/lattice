@@ -226,12 +226,374 @@ pub struct Program {
     exits: bool,
 }
 
+/// Where one value of a region lives.
+///
+/// `Slot` is the state's register file — where the interpreter keeps every value
+/// and where anything that leaves the region has to end up. `Reg` is a machine
+/// register, which is what J2 is for: a value that is defined and consumed inside
+/// the region never has to touch memory at all, and a loop-carried value stays in
+/// its register across the loop edge.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Loc {
+    Reg(u8),
+    Slot,
+}
+
+/// Where a value starts and ends, in `[usize; MAX_REGS]` form: the index of the
+/// last instruction that reads it, and whether anything reads it at all.
+///
+/// A region body is a straight line of SSA definitions with no branches, so a live
+/// range is just `[def, last use]`. That is what makes linear scan sufficient
+/// here: no interference graph, and the only spill decision is "no register was
+/// free, so keep it in its slot".
+fn live_ranges(region: &Region) -> (Vec<usize>, Vec<bool>) {
+    let mut last = vec![0usize; MAX_REGS];
+    let mut used = vec![false; MAX_REGS];
+    for (i, op) in region.ops.iter().enumerate() {
+        for id in reads(op) {
+            last[id as usize] = i;
+            used[id as usize] = true;
+        }
+    }
+    let end = region.ops.len();
+    for id in term_reads(&region.term) {
+        last[id as usize] = end;
+        used[id as usize] = true;
+    }
+    (last, used)
+}
+
+/// The values an instruction reads.
+fn reads(op: &Op) -> Vec<u32> {
+    match *op {
+        Op::Const { .. } => Vec::new(),
+        Op::Copy { src, .. } => vec![src],
+        Op::Bin { a, b, .. } => vec![a, b],
+        Op::BinK { a, .. } => vec![a],
+        Op::Cmp { a, b, .. } => vec![a, b],
+    }
+}
+
+/// The value an instruction defines.
+fn defined(op: &Op) -> u32 {
+    match *op {
+        Op::Const { dst, .. }
+        | Op::Copy { dst, .. }
+        | Op::Bin { dst, .. }
+        | Op::BinK { dst, .. } => dst,
+        Op::Cmp { dst, .. } => dst,
+    }
+}
+
+/// Whether the instruction has a guard, i.e. a path that jumps to a trap stub.
+/// A guarded instruction may not write its result over an operand: the stub reads
+/// the operands back from their slots, and `machine.rs` reproduces the interpreter's
+/// trap from them.
+fn guarded(op: &Op) -> bool {
+    matches!(
+        *op,
+        Op::Bin {
+            kind: BinKind::AddTrap | BinKind::SubTrap | BinKind::MulTrap,
+            ..
+        } | Op::BinK {
+            kind: BinKind::AddTrap | BinKind::SubTrap | BinKind::MulTrap,
+            ..
+        }
+    )
+}
+
+/// The values the terminator reads, including the ones only Rust reads (edge
+/// arguments, returned values), because those have to be in their slots.
+fn term_reads(term: &Term) -> Vec<u32> {
+    match term {
+        Term::Ret => Vec::new(),
+        Term::Jmp { args, .. } => args.clone(),
+        Term::Br {
+            cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            let mut ids = vec![*cond];
+            ids.extend(then_args.iter().copied());
+            ids.extend(else_args.iter().copied());
+            ids
+        }
+    }
+}
+
+/// The result of allocation: where each value lives, and which values a trap stub
+/// has to publish before it reports.
+struct Alloc {
+    homes: Vec<Loc>,
+    spilled: Vec<(u32, u8)>,
+}
+
+/// The second operand of an arithmetic instruction: another value, or a literal.
+#[derive(Clone, Copy)]
+enum Second {
+    Value(u32, Loc),
+    Const(u64),
+}
+
+/// Assign every value a home: a register when one is free for its whole live
+/// range, its slot otherwise.
+///
+/// Returns the homes and the (value, register) pairs — the latter is what a trap
+/// stub spills, so that the Rust side sees exactly what the machine code had.
+///
+/// Region parameters are pinned: they are the loop's carried state, the edge
+/// writes them, and a register freed after its last use inside one pass would be
+/// the wrong home for the next pass.
+fn allocate(region: &Region) -> Alloc {
+    let (last, used) = live_ranges(region);
+    let mut loc = vec![Loc::Slot; MAX_REGS];
+    let mut free: Vec<u8> = POOL.to_vec();
+    let mut live: Vec<(u32, u8)> = Vec::new();
+
+    for &p in &region.params {
+        if used[p as usize] {
+            if let Some(reg) = free.pop() {
+                loc[p as usize] = Loc::Reg(reg);
+                live.push((p, reg));
+            }
+        }
+    }
+    for i in 0..region.ops.len() {
+        // Release what died before this instruction; a parameter never dies.
+        let mut k = 0;
+        while k < live.len() {
+            let (id, reg) = live[k];
+            let is_param = region.params.contains(&id);
+            if !is_param && (last[id as usize]) < i {
+                free.push(reg);
+                live.swap_remove(k);
+            } else {
+                k += 1;
+            }
+        }
+        let op = &region.ops[i];
+        let dst = defined(op);
+        // A dying operand's register can become the destination (that is what
+        // turns `dst = a op b` into one instruction on `a`), but only when the
+        // instruction has no guard to reproduce from the slots.
+        if !guarded(op) {
+            // A parameter never hands its register over: it is the loop's carried
+            // state, the edge writes into it, and its slot is what the caller
+            // reads back. `region.params.contains` is the same test the release
+            // step above uses.
+            let dead_operand = live.iter().position(|(id, _)| {
+                last[*id as usize] == i && reads(op).contains(id) && !region.params.contains(id)
+            });
+            if let Some(pos) = dead_operand {
+                let (_, reg) = live[pos];
+                live[pos].0 = dst;
+                loc[dst as usize] = Loc::Reg(reg);
+                continue;
+            }
+        }
+        if let Some(reg) = free.pop() {
+            loc[dst as usize] = Loc::Reg(reg);
+            live.push((dst, reg));
+        }
+    }
+    Alloc {
+        homes: loc,
+        spilled: live,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cache (J4)
+// ---------------------------------------------------------------------------
+
+/// A stable fingerprint of a region: everything `compile` reads, hashed.
+///
+/// Two regions with the same fingerprint compile to the same bytes, which is what
+/// makes a process-wide cache sound. The hash is FNV-1a over the fields in a fixed
+/// order; it is a cache key, not a security boundary — a collision costs a
+/// recompile that returns the wrong code, so the fingerprint also carries the
+/// complete contents of every field rather than a summary of them (there is no
+/// "signature" that could agree while the region differs).
+pub fn fingerprint(region: &Region) -> u64 {
+    fn byte(h: &mut u64, b: u8) {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    /// The opcode, its kind and its predicate all change the emitted bytes, so
+    /// all three are in the fingerprint: the tags below are disjoint per form, and
+    /// the arithmetic kind and comparison predicate are added into the tag.
+    fn op_tag(op: &Op) -> u64 {
+        match op {
+            Op::Const { .. } => 0x10,
+            Op::Copy { .. } => 0x20,
+            Op::Bin { kind, .. } => 0x30 + (*kind as u64),
+            Op::BinK { kind, .. } => 0x40 + (*kind as u64),
+            Op::Cmp { pred, .. } => 0x50 + (*pred as u64),
+        }
+    }
+    fn term_tag(term: &Term) -> u64 {
+        match term {
+            Term::Ret => 0x60,
+            Term::Jmp { .. } => 0x70,
+            Term::Br { .. } => 0x80,
+        }
+    }
+    fn word(h: &mut u64, w: u64) {
+        for b in w.to_le_bytes() {
+            byte(h, b);
+        }
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    word(&mut h, u64::from(region.id));
+    word(&mut h, region.params.len() as u64);
+    for p in &region.params {
+        word(&mut h, u64::from(*p));
+    }
+    word(&mut h, region.ops.len() as u64);
+    for op in &region.ops {
+        word(&mut h, op_tag(op));
+        match *op {
+            Op::Const { dst, v } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, v);
+            }
+            Op::Copy { dst, src } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(src));
+            }
+            Op::Bin { dst, a, b, .. } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(a));
+                word(&mut h, u64::from(b));
+            }
+            Op::BinK { dst, a, k, .. } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(a));
+                word(&mut h, k);
+            }
+            Op::Cmp { dst, a, b, .. } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(a));
+                word(&mut h, u64::from(b));
+            }
+        }
+    }
+    word(&mut h, term_tag(&region.term));
+    match &region.term {
+        Term::Ret => {}
+        Term::Jmp { target, args } => {
+            word(&mut h, u64::from(*target));
+            for a in args {
+                word(&mut h, u64::from(*a));
+            }
+        }
+        Term::Br {
+            cond,
+            then_region,
+            then_args,
+            else_region,
+            else_args,
+        } => {
+            word(&mut h, u64::from(*cond));
+            word(&mut h, u64::from(*then_region));
+            for a in then_args {
+                word(&mut h, u64::from(*a));
+            }
+            word(&mut h, u64::from(*else_region));
+            for a in else_args {
+                word(&mut h, u64::from(*a));
+            }
+        }
+    }
+    h
+}
+
+/// How much executable memory the process may pin. Past this, regions are still
+/// compiled but not kept: the run stays correct, and the memory does not grow with
+/// the number of programs a long-lived process has seen.
+const CACHE_BUDGET: usize = 4 << 20;
+
+/// What the cache did, for `LAT_JIT_STATS`: compiled, reused from another machine
+/// in this process, refused (and remembered as refused), and bytes pinned.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct CacheStats {
+    /// Regions compiled (a cache miss).
+    pub compiled: u64,
+    /// Regions answered from the cache.
+    pub reused: u64,
+    /// Regions refused, now or earlier (`compile` answered `None`).
+    pub refused: u64,
+    /// Bytes of executable memory pinned by the cache.
+    pub bytes: usize,
+    /// Compilations that were not cached because the budget was full.
+    pub uncached: u64,
+}
+
+thread_local! {
+    /// Executable code is per-thread: `Program` owns a raw pointer into a page it
+    /// mapped, so it is not `Sync`, and a shared static would have to be. A thread
+    /// compiles for itself and reuses its own code — which is where the reuse is:
+    /// one process running many programs, each with its own `Machine`.
+    static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache::default());
+}
+
+#[derive(Default)]
+struct Cache {
+    entries: std::collections::HashMap<u64, Option<std::rc::Rc<Program>>>,
+    stats: CacheStats,
+}
+
+/// Compile a region, reusing the code another machine in this thread already
+/// produced for the same region. `None` means the region is interpreted, and that
+/// answer is remembered too — a refused region is not retried on every entry.
+pub fn compile_cached(region: &Region) -> Option<std::rc::Rc<Program>> {
+    let key = fingerprint(region);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        match cache.entries.get(&key) {
+            Some(Some(program)) => {
+                let program = std::rc::Rc::clone(program);
+                cache.stats.reused += 1;
+                return Some(program);
+            }
+            Some(None) => {
+                cache.stats.refused += 1;
+                return None;
+            }
+            None => {}
+        }
+        let compiled = Program::compile(region).map(std::rc::Rc::new);
+        match &compiled {
+            Some(program) => {
+                cache.stats.compiled += 1;
+                if cache.stats.bytes + program.len() <= CACHE_BUDGET {
+                    cache.stats.bytes += program.len();
+                    cache.entries.insert(key, Some(std::rc::Rc::clone(program)));
+                } else {
+                    cache.stats.uncached += 1;
+                }
+            }
+            None => {
+                cache.stats.refused += 1;
+                cache.entries.insert(key, None);
+            }
+        }
+        compiled
+    })
+}
+
+/// What the cache has done in this thread.
+pub fn cache_stats() -> CacheStats {
+    CACHE.with(|cache| cache.borrow().stats)
+}
+
 impl Program {
     /// Compile one region, or answer `None` when the region uses something this
     /// generator does not emit. `None` is not an error: the VM interprets that
     /// region, as it did before this crate existed.
     pub fn compile(region: &Region) -> Option<Program> {
-        let mut r = Region::clone(region);
+        let r = Region::clone(region);
         // Ids outside the register file would be an out-of-bounds access in
         // generated code, so they are refused here rather than trusted.
         let fits = |id: u32| (id as usize) < MAX_REGS;
@@ -267,46 +629,32 @@ impl Program {
         if !ok_ops || !ok_term {
             return None;
         }
+        let alloc = allocate(region);
+        let homes = &alloc.homes;
         let mut asm = Asm::new();
         asm.prologue();
+        // Where an edge with a memory end re-enters: before the parameter loads,
+        // so the loads themselves perform the move.
+        let entry = asm.point();
+        // Region parameters start in their slots — that is where an edge or the
+        // caller left them — and are loaded once, before the body's entry label.
+        // A loop edge jumps *past* these loads, because by then the parameters are
+        // already in their registers and reloading would undo the edge's moves.
+        for &p in &region.params {
+            if let Loc::Reg(reg) = homes[p as usize] {
+                asm.mov_r_mem(reg, RBX, REGS_OFF + 8 * p as i32);
+            }
+        }
         // The label of the body's first instruction: a self-edge patched to this
         // label is the loop. It must be taken *before* the body is emitted —
         // taking it afterwards produced a jump straight to the terminator, i.e. a
         // machine-code loop that never ran its body (found by the self-loop test).
         let start = asm.start_label();
-        r.ops.clear();
         for (index, op) in region.ops.iter().enumerate() {
             asm.step();
-            match *op {
-                Op::Const { dst, v } => {
-                    if v <= i32::MAX as u64 {
-                        asm.mov_mem_imm32(RBX, REGS_OFF + 8 * dst as i32, v as i32);
-                    } else {
-                        asm.mov_r_imm64(RCX, v);
-                        asm.mov_mem_r(RBX, REGS_OFF + 8 * dst as i32, RCX);
-                    }
-                }
-                Op::Copy { dst, src } => {
-                    asm.mov_r_mem(RCX, RBX, REGS_OFF + 8 * src as i32);
-                    asm.mov_mem_r(RBX, REGS_OFF + 8 * dst as i32, RCX);
-                }
-                Op::Bin { dst, a, b, kind } => {
-                    asm.bin_op(kind, dst, a, Some(b), None, index as u64);
-                }
-                Op::BinK { dst, a, k, kind } => {
-                    asm.bin_op(kind, dst, a, None, Some(k), index as u64);
-                }
-                Op::Cmp { dst, a, b, pred } => {
-                    asm.mov_r_mem(RCX, RBX, REGS_OFF + 8 * a as i32);
-                    asm.mov_r_mem(RDX, RBX, REGS_OFF + 8 * b as i32);
-                    asm.cmp_r_r(RCX, RDX);
-                    asm.setcc_r(cc_of(pred), AL);
-                    asm.movzx_r_r8(RAX, AL);
-                    asm.mov_mem_r(RBX, REGS_OFF + 8 * dst as i32, RAX);
-                }
-            }
+            asm.op(*op, index as u64, &alloc);
         }
-        asm.term(region, start);
+        asm.term(region, start, entry, &alloc);
         asm.finish()
     }
 
@@ -323,11 +671,27 @@ impl Program {
         entry(state as *mut JitState)
     }
 
+    /// How many bytes of machine code this region occupies. The cache counts
+    /// these: the budget is about memory a program can pin, not about time.
+    pub fn len(&self) -> usize {
+        self.code.len
+    }
+
+    /// Whether the region is empty, for the lint that pairs with `len`.
+    pub fn is_empty(&self) -> bool {
+        self.code.len == 0
+    }
+
     /// Whether the region's terminator always leaves it (no self-edge), which is
     /// what the caller uses to decide whether a return is final.
     pub fn always_exits(&self) -> bool {
         self.exits
     }
+}
+
+/// The displacement of a value's slot in the state's register file.
+fn slot(id: u32) -> i32 {
+    REGS_OFF + 8 * id as i32
 }
 
 fn cc_of(pred: CmpPred) -> u8 {
@@ -352,8 +716,24 @@ const RDX: u8 = 2;
 const RBX: u8 = 3;
 const RBP: u8 = 5;
 const RDI: u8 = 7;
+const RSI: u8 = 6;
+const R8: u8 = 8;
+const R9: u8 = 9;
+const R10: u8 = 10;
+const R11: u8 = 11;
 const R12: u8 = 12;
 const R13: u8 = 13;
+const R14: u8 = 14;
+const R15: u8 = 15;
+
+/// The registers a region value may live in. `rax`, `rcx` and `rdx` are the
+/// encoder's work registers (`mul` clobbers `rax` and `rdx`), and `rbx`, `r12`,
+/// `r13` hold the state pointer, the step count and the budget.
+const POOL: [u8; 8] = [RSI, RDI, R8, R9, R10, R11, R14, R15];
+
+/// Scratch for breaking a cycle of register moves on a loop edge. `rbp` is saved
+/// by the prologue and used for nothing else.
+const SCRATCH: u8 = RBP;
 const AL: u8 = 0;
 
 /// A label whose relative target is patched once its position is known.
@@ -370,12 +750,17 @@ struct Asm {
     blocks: Vec<Block>,
 }
 
-/// An out-of-line loop edge: copy the arguments into the parameters, then jump
-/// back to the body. This is what a self-edge needs and a plain `jmp` cannot do.
+/// An out-of-line edge. A loop edge moves the arguments into the parameters and
+/// jumps back into the body; an exit edge publishes the arguments in their slots
+/// and jumps to the stub that leaves the region. Both are out of line so the
+/// fall-through path stays a branch, not a copy.
 struct Block {
     label: usize,
-    moves: Vec<(u32, u32)>,
-    /// The label of the body's first instruction.
+    /// `(destination, source)` pairs; a self-edge's parameter moves.
+    moves: Vec<(Loc, Loc)>,
+    /// `(slot displacement, register)` pairs an exit edge publishes first.
+    spill: Vec<(i32, u8)>,
+    /// The label to jump to: the body for a loop, the stub for an exit.
     target: usize,
 }
 
@@ -386,6 +771,9 @@ struct Stub {
     target: u64,
     trap: u64,
     value: u64,
+    /// Registers a trap stub publishes before it reports, so that `machine.rs`
+    /// rebuilds the interpreter's trap from the values the machine code had.
+    spill: Vec<(u32, u8)>,
 }
 
 impl Asm {
@@ -412,11 +800,22 @@ impl Asm {
         label
     }
 
+    /// A label already bound to the current position, without emitting a jump.
+    fn point(&mut self) -> usize {
+        let label = self.labels.len();
+        self.labels.push(Some(self.code.len()));
+        label
+    }
+
     fn prologue(&mut self) {
-        // rbx: state pointer. r12: steps. r13: budget. r14 is not used.
+        // rbx: state pointer. r12: steps. r13: budget. rbp: scratch for a cycle
+        // of register moves on a loop edge. r14/r15 are callee-saved and may hold
+        // values, so they are saved with the rest.
         self.push_r(RBX);
         self.push_r(R12);
         self.push_r(R13);
+        self.push_r(R14);
+        self.push_r(R15);
         self.push_r(RBP);
         self.mov_r_r(RBX, RDI);
         self.mov_r_mem(R12, RBX, STEPS_OFF);
@@ -428,109 +827,226 @@ impl Asm {
     fn step(&mut self) {
         self.inc_r(R12);
         self.cmp_r_r(R12, R13);
-        let budget = self.stub(EXIT_TRAP, 0, TRAP_BUDGET, 0);
+        let budget = self.stub(EXIT_TRAP, 0, TRAP_BUDGET, 0, Vec::new());
         self.jcc(7, budget); // ja
     }
 
-    fn bin_op(
-        &mut self,
-        kind: BinKind,
-        dst: u32,
-        a: u32,
-        b: Option<u32>,
-        k: Option<u64>,
-        index: u64,
-    ) {
-        let dst_off = REGS_OFF + 8 * dst as i32;
-        let a_off = REGS_OFF + 8 * a as i32;
-        self.mov_r_mem(RCX, RBX, a_off);
-        if let Some(b) = b {
-            self.mov_r_mem(RDX, RBX, REGS_OFF + 8 * b as i32);
-        } else if let Some(k) = k {
-            self.mov_r_imm64(RDX, k);
-        }
-        match kind {
-            BinKind::AddWrap => {
-                self.add_r_r(RCX, RDX);
-                self.mov_mem_r(RBX, dst_off, RCX);
+    /// One instruction, with its operands and its result where the allocator put
+    /// them. Every memory reference here is a spill the allocator chose, not the
+    /// default: a value that fits in a register never leaves it.
+    fn op(&mut self, op: Op, index: u64, alloc: &Alloc) {
+        let homes = &alloc.homes[..];
+        match op {
+            Op::Const { dst, v } => match homes[dst as usize] {
+                Loc::Reg(reg) => {
+                    if v <= i32::MAX as u64 {
+                        // `mov r32, imm32` zero-extends into the full register.
+                        self.mov_r_imm32(reg, v as u32);
+                    } else {
+                        self.mov_r_imm64(reg, v);
+                    }
+                }
+                Loc::Slot => {
+                    if v <= i32::MAX as u64 {
+                        self.mov_mem_imm32(RBX, slot(dst), v as i32);
+                    } else {
+                        self.mov_r_imm64(RCX, v);
+                        self.mov_mem_r(RBX, slot(dst), RCX);
+                    }
+                }
+            },
+            Op::Copy { dst, src } => match (homes[dst as usize], homes[src as usize]) {
+                (Loc::Reg(d), Loc::Reg(s)) => {
+                    if d != s {
+                        self.mov_r_r(d, s);
+                    }
+                }
+                (Loc::Reg(d), Loc::Slot) => self.mov_r_mem(d, RBX, slot(src)),
+                (Loc::Slot, Loc::Reg(s)) => self.mov_mem_r(RBX, slot(dst), s),
+                (Loc::Slot, Loc::Slot) => {
+                    self.mov_r_mem(RCX, RBX, slot(src));
+                    self.mov_mem_r(RBX, slot(dst), RCX);
+                }
+            },
+            Op::Bin { dst, a, b, kind } => {
+                let second = Second::Value(b, homes[b as usize]);
+                self.bin(kind, dst, a, second, index, alloc);
             }
-            BinKind::AddTrap => {
-                self.add_r_r(RCX, RDX);
-                let overflow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index);
-                self.jcc(2, overflow); // jb (carry out = past u64::MAX)
-                self.mov_mem_r(RBX, dst_off, RCX);
+            Op::BinK { dst, a, k, kind } => {
+                self.bin(kind, dst, a, Second::Const(k), index, alloc);
             }
-            BinKind::SubWrap => {
-                self.sub_r_r(RCX, RDX);
-                self.mov_mem_r(RBX, dst_off, RCX);
-            }
-            BinKind::SubTrap => {
-                self.sub_r_r(RCX, RDX);
-                let borrow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index);
-                self.jcc(2, borrow);
-                self.mov_mem_r(RBX, dst_off, RCX);
-            }
-            BinKind::MulWrap => {
-                self.imul_r_r(RCX, RDX);
-                self.mov_mem_r(RBX, dst_off, RCX);
-            }
-            BinKind::MulTrap => {
-                // rdx:rax = rax * rdx; the product fits `u64` exactly when the
-                // high half is zero.
-                self.mov_r_r(RAX, RCX);
-                self.mul_r(RDX);
-                let wide = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index);
-                self.test_r_r(RDX, RDX);
-                self.jcc(5, wide); // jne
-                self.mov_mem_r(RBX, dst_off, RAX);
-            }
-            BinKind::And => {
-                self.and_r_r(RCX, RDX);
-                self.mov_mem_r(RBX, dst_off, RCX);
-            }
-            BinKind::Or => {
-                self.or_r_r(RCX, RDX);
-                self.mov_mem_r(RBX, dst_off, RCX);
-            }
-            BinKind::Xor => {
-                self.xor_r_r(RCX, RDX);
-                self.mov_mem_r(RBX, dst_off, RCX);
+            Op::Cmp { dst, a, b, pred } => {
+                // `cmp` reads one operand from memory in x86-64, but the encoder
+                // has only the register form; two work registers are cheaper than
+                // a new encoding here.
+                match homes[a as usize] {
+                    Loc::Reg(r) => self.mov_r_r(RCX, r),
+                    Loc::Slot => self.mov_r_mem(RCX, RBX, slot(a)),
+                }
+                match homes[b as usize] {
+                    Loc::Reg(r) => self.mov_r_r(RDX, r),
+                    Loc::Slot => self.mov_r_mem(RDX, RBX, slot(b)),
+                }
+                self.cmp_r_r(RCX, RDX);
+                self.setcc_r(cc_of(pred), AL);
+                self.movzx_r_r8(RAX, AL);
+                match homes[dst as usize] {
+                    Loc::Reg(d) => self.mov_r_r(d, RAX),
+                    Loc::Slot => self.mov_mem_r(RBX, slot(dst), RAX),
+                }
             }
         }
     }
 
-    /// Jump to `target`, emitting the edge's moves when the edge is a self-edge
-    /// (a loop). Returns the label the caller's jump should use.
-    fn edge(&mut self, region: &Region, target: u32, args: &[u32], start: usize) -> usize {
+    /// `dst = a op b`, `dst = a op k`, computing in `a`'s own register when the
+    /// allocator gave `dst` that register and the operation cannot trap.
+    fn bin(&mut self, kind: BinKind, dst: u32, a: u32, second: Second, index: u64, alloc: &Alloc) {
+        let homes = &alloc.homes[..];
+        let spilled = &alloc.spilled[..];
+        let dloc = homes[dst as usize];
+        let acc = match dloc {
+            Loc::Reg(r) => r,
+            Loc::Slot => RCX,
+        };
+        match homes[a as usize] {
+            Loc::Reg(r) if r == acc && dloc != Loc::Slot => {}
+            Loc::Reg(r) => self.mov_r_r(acc, r),
+            Loc::Slot => self.mov_r_mem(acc, RBX, slot(a)),
+        }
+        match second {
+            Second::Value(_, Loc::Reg(r)) => self.apply(kind, acc, r, index, spilled),
+            Second::Value(id, Loc::Slot) => {
+                self.mov_r_mem(RDX, RBX, slot(id));
+                self.apply(kind, acc, RDX, index, spilled);
+            }
+            Second::Const(k) => {
+                if k <= u32::MAX as u64 {
+                    // A literal in a work register: `rdx` is never a home.
+                    self.mov_r_imm32(RDX, k as u32);
+                } else {
+                    self.mov_r_imm64(RDX, k);
+                }
+                self.apply(kind, acc, RDX, index, spilled);
+            }
+        }
+        if let Loc::Slot = dloc {
+            self.mov_mem_r(RBX, slot(dst), acc);
+        }
+    }
+
+    /// The arithmetic itself, `acc op= src`, with the guard a trapping operation
+    /// needs. A guard jumps to a stub that first publishes the operands, so the
+    /// Rust side can rebuild the interpreter's trap from them.
+    fn apply(&mut self, kind: BinKind, acc: u8, src: u8, index: u64, spilled: &[(u32, u8)]) {
+        match kind {
+            BinKind::AddWrap => self.add_r_r(acc, src),
+            BinKind::AddTrap => {
+                self.add_r_r(acc, src);
+                let overflow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, spilled.to_vec());
+                self.jcc(2, overflow); // jb: carry out of the top bit
+            }
+            BinKind::SubWrap => self.sub_r_r(acc, src),
+            BinKind::SubTrap => {
+                self.sub_r_r(acc, src);
+                let borrow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, spilled.to_vec());
+                self.jcc(2, borrow);
+            }
+            BinKind::MulWrap => self.imul_r_r(acc, src),
+            BinKind::MulTrap => {
+                // rdx:rax = rax * src; the product fits `u64` exactly when the
+                // high half is zero. `rax` and `rdx` are not homes.
+                self.mov_r_r(RAX, acc);
+                self.mul_r(src);
+                let wide = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, spilled.to_vec());
+                self.test_r_r(RDX, RDX);
+                self.jcc(5, wide); // jne
+                self.mov_r_r(acc, RAX);
+            }
+            BinKind::And => self.and_r_r(acc, src),
+            BinKind::Or => self.or_r_r(acc, src),
+            BinKind::Xor => self.xor_r_r(acc, src),
+        }
+    }
+
+    /// Jump to `target`, emitting the edge's work out of line. Returns the label
+    /// the caller's jump should use.
+    fn edge(
+        &mut self,
+        region: &Region,
+        target: u32,
+        args: &[u32],
+        start: usize,
+        entry: usize,
+        alloc: &Alloc,
+    ) -> usize {
+        let _ = args;
+        let homes = &alloc.homes[..];
+        let spilled = &alloc.spilled[..];
         if target != region.id {
-            return self.stub(EXIT_EDGE, u64::from(target), 0, 0);
+            // An exit: the caller binds the next region's parameters from slots,
+            // so every argument is published before the stub runs.
+            // Every allocated value is published, not only the arguments: the
+            // caller writes back the plan's defined values, and it reads them
+            // from these slots.
+            let spill: Vec<(i32, u8)> = spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
+            let stub = self.stub(EXIT_EDGE, u64::from(target), 0, 0, Vec::new());
+            let label = self.label();
+            self.blocks.push(Block {
+                label,
+                moves: Vec::new(),
+                spill,
+                target: stub,
+            });
+            return label;
         }
         if args.is_empty() {
             return start;
         }
-        let label = self.label();
-        let moves = region
+        let moves: Vec<(Loc, Loc)> = region
             .params
             .iter()
             .copied()
             .zip(args.iter().copied())
+            .map(|(param, arg)| (homes[param as usize], homes[arg as usize]))
             .collect();
+        // A move with a memory end cannot be resolved register-to-register, so
+        // the edge publishes every value into its slot and re-enters through the
+        // parameter loads — the same shape J1 had, and correct by construction,
+        // because after the spill the parameter loads are the only reader.
+        let (moves, spill, target) = if moves
+            .iter()
+            .all(|(d, s)| matches!(d, Loc::Reg(_)) && matches!(s, Loc::Reg(_)))
+        {
+            (moves, Vec::new(), start)
+        } else {
+            let spill = spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
+            (Vec::new(), spill, entry)
+        };
+        let label = self.label();
         self.blocks.push(Block {
             label,
             moves,
-            target: start,
+            spill,
+            target,
         });
         label
     }
 
-    fn term(&mut self, region: &Region, start: usize) {
+    fn term(&mut self, region: &Region, start: usize, entry: usize, alloc: &Alloc) {
+        let homes = &alloc.homes[..];
+        let spilled = &alloc.spilled[..];
         match &region.term {
             Term::Ret => {
-                let exit = self.stub(EXIT_RETURN, 0, 0, 0);
+                // The caller reads the returned values and the write-backs from
+                // the register file, so a return publishes every allocated value.
+                for (id, reg) in spilled {
+                    self.mov_mem_r(RBX, slot(*id), *reg);
+                }
+                let exit = self.stub(EXIT_RETURN, 0, 0, 0, Vec::new());
                 self.jmp(exit);
             }
             Term::Jmp { target, args } => {
-                let to = self.edge(region, *target, args, start);
+                let to = self.edge(region, *target, args, start, entry, alloc);
                 self.jmp(to);
             }
             Term::Br {
@@ -540,10 +1056,15 @@ impl Asm {
                 else_region,
                 else_args,
             } => {
-                self.mov_r_mem(RCX, RBX, REGS_OFF + 8 * *cond as i32);
-                self.test_r_r(RCX, RCX);
-                let then_label = self.edge(region, *then_region, then_args, start);
-                let else_label = self.edge(region, *else_region, else_args, start);
+                match homes[*cond as usize] {
+                    Loc::Reg(r) => self.test_r_r(r, r),
+                    Loc::Slot => {
+                        self.mov_r_mem(RCX, RBX, slot(*cond));
+                        self.test_r_r(RCX, RCX);
+                    }
+                }
+                let then_label = self.edge(region, *then_region, then_args, start, entry, alloc);
+                let else_label = self.edge(region, *else_region, else_args, start, entry, alloc);
                 self.jcc(5, then_label); // jne
                 self.jmp(else_label);
             }
@@ -557,20 +1078,27 @@ impl Asm {
         self.mov_mem_r(RBX, STEPS_OFF, R12);
         self.mov_r_mem(RAX, RBX, EXIT_OFF);
         self.pop_r(RBP);
+        self.pop_r(R15);
+        self.pop_r(R14);
         self.pop_r(R13);
         self.pop_r(R12);
         self.pop_r(RBX);
         self.ret();
-        // Loop edges: moves then jump back to the body.
+        // Edges: publish what memory needs, move what registers can, then jump.
         for i in 0..self.blocks.len() {
             let at = self.code.len();
             let label = self.blocks[i].label;
             self.labels[label] = Some(at);
             let moves = self.blocks[i].moves.clone();
+            let spill = self.blocks[i].spill.clone();
             let target = self.blocks[i].target;
-            for (param, arg) in moves {
-                self.mov_r_mem(RCX, RBX, REGS_OFF + 8 * arg as i32);
-                self.mov_mem_r(RBX, REGS_OFF + 8 * param as i32, RCX);
+            for (disp, reg) in spill {
+                self.mov_mem_r(RBX, disp, reg);
+            }
+            if !self.emit_moves(&moves) {
+                // A cycle of register moves that the scratch registers could not
+                // resolve: the region is interpreted instead of guessed at.
+                return None;
             }
             // `target` is a *label*, not an offset: resolving it here and jumping
             // to the resolved number was the bug that sent the loop to address -5
@@ -588,6 +1116,11 @@ impl Asm {
                 self.stubs[i].trap,
                 self.stubs[i].value,
             );
+            // A trap stub publishes the values the machine code had, so `machine.rs`
+            // can rebuild the interpreter's trap from them.
+            for (id, reg) in self.stubs[i].spill.clone() {
+                self.mov_mem_r(RBX, slot(id), reg);
+            }
             // `exit` is not set for TRAP/RETURN/EDGE alike: the code writes the
             // kind, and the trap stub also writes which guard fired.
             self.mov_mem_imm32(RBX, EXIT_OFF, kind as i32);
@@ -605,7 +1138,60 @@ impl Asm {
         Some(Program { code, exits: true })
     }
 
-    fn stub(&mut self, kind: u32, target: u64, trap: u64, value: u64) -> usize {
+    /// Move the arguments of a loop edge into the parameters.
+    ///
+    /// Register-to-register moves are a parallel assignment, so a move may not
+    /// clobber a source another pending move still needs. Emit the moves whose
+    /// destination nothing else reads; when none is left, the remainder is a cycle
+    /// and one source is parked in a scratch register (`rbp`, then `rax`/`rdx`/`rcx`,
+    /// which hold nothing between two instructions). Only register moves get here:
+    /// an edge with a memory end re-enters through the parameter loads instead.
+    fn emit_moves(&mut self, moves: &[(Loc, Loc)]) -> bool {
+        let mut pending: Vec<(u8, u8)> = Vec::new();
+        for (dst, src) in moves {
+            if let (Loc::Reg(d), Loc::Reg(s)) = (dst, src) {
+                if d != s {
+                    pending.push((*d, *s));
+                }
+            }
+        }
+        let mut scratch: Vec<u8> = vec![SCRATCH, RAX, RDX, RCX];
+        while !pending.is_empty() {
+            let ready = pending
+                .iter()
+                .position(|(d, _)| !pending.iter().any(|(_, src)| src == d));
+            match ready {
+                Some(at) => {
+                    let (d, src) = pending.remove(at);
+                    self.mov_r_r(d, src);
+                }
+                None => {
+                    let Some(park) = scratch.pop() else {
+                        // More cycles than scratch registers: refuse the region
+                        // rather than emit a move that loses a value.
+                        return false;
+                    };
+                    let src = pending[0].1;
+                    self.mov_r_r(park, src);
+                    for (_, s) in pending.iter_mut() {
+                        if *s == src {
+                            *s = park;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn stub(
+        &mut self,
+        kind: u32,
+        target: u64,
+        trap: u64,
+        value: u64,
+        spill: Vec<(u32, u8)>,
+    ) -> usize {
         let label = self.label();
         self.stubs.push(Stub {
             label,
@@ -613,6 +1199,7 @@ impl Asm {
             target,
             trap,
             value,
+            spill,
         });
         label
     }
@@ -653,6 +1240,14 @@ impl Asm {
 
     fn mov_r_imm64(&mut self, r: u8, imm: u64) {
         self.rex(true, r, r);
+        self.code.push(0xB8 + (r & 7));
+        self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    fn mov_r_imm32(&mut self, r: u8, imm: u32) {
+        // No REX.W: a 32-bit write zero-extends into the 64-bit register, which is
+        // the same value for an immediate that fits in 32 bits.
+        self.rex(false, 0, r);
         self.code.push(0xB8 + (r & 7));
         self.code.extend_from_slice(&imm.to_le_bytes());
     }
@@ -1037,6 +1632,80 @@ mod tests {
             s.steps, 2,
             "the interpreter also increments before it checks"
         );
+    }
+
+    /// The cache is sound only if two regions that emit different bytes get
+    /// different fingerprints, so the fields that decide the bytes are checked one
+    /// at a time: a predicate, a literal, an argument, a target.
+    #[test]
+    fn the_fingerprint_separates_regions_that_differ() {
+        let base = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![Op::Cmp {
+                dst: 1,
+                a: 0,
+                b: 0,
+                pred: CmpPred::Lt,
+            }],
+            term: Term::Ret,
+        };
+        assert_eq!(fingerprint(&base), fingerprint(&base.clone()));
+
+        let mut other = base.clone();
+        other.ops[0] = Op::Cmp {
+            dst: 1,
+            a: 0,
+            b: 0,
+            pred: CmpPred::Le,
+        };
+        assert_ne!(fingerprint(&base), fingerprint(&other), "a predicate");
+
+        let mut other = base.clone();
+        other.ops[0] = Op::Cmp {
+            dst: 1,
+            a: 0,
+            b: 0,
+            pred: CmpPred::Lt,
+        };
+        other.ops.push(Op::Const { dst: 2, v: 7 });
+        assert_ne!(fingerprint(&base), fingerprint(&other), "a literal");
+
+        let mut other = base.clone();
+        other.params = vec![3];
+        assert_ne!(fingerprint(&base), fingerprint(&other), "a parameter");
+
+        let mut other = base.clone();
+        other.term = Term::Jmp {
+            target: 4,
+            args: vec![1],
+        };
+        assert_ne!(fingerprint(&base), fingerprint(&other), "a target");
+    }
+
+    /// Compiling the same region twice must not encode it twice: the second call
+    /// is a cache hit that returns the very same code.
+    #[test]
+    fn a_second_compile_is_a_cache_hit() {
+        let region = Region {
+            id: 7,
+            params: vec![0, 1],
+            ops: vec![Op::Bin {
+                dst: 2,
+                a: 0,
+                b: 1,
+                kind: BinKind::AddWrap,
+            }],
+            term: Term::Ret,
+        };
+        let before = cache_stats();
+        let first = compile_cached(&region).expect("the region compiles");
+        let second = compile_cached(&region).expect("and is cached");
+        assert!(std::rc::Rc::ptr_eq(&first, &second), "the same program");
+        let after = cache_stats();
+        assert_eq!(after.compiled - before.compiled, 1, "compiled once");
+        assert_eq!(after.reused - before.reused, 1, "reused once");
+        assert!(after.bytes >= first.len(), "the bytes are counted");
     }
 
     #[test]
