@@ -206,9 +206,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   the native stack at `-O0`).
 - [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
   answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
-  interpreter's nanoseconds go (≈210 ns per region entry against ≈47 ns per
+  interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per
   instruction), and the order of work that would close one order of magnitude:
-  flat frame first, `.latb` as an artifact, certificates, a closed JIT last.
+  the flat frame, borrowed operands, `.latb` as an artifact, certificates — and
+  a closed JIT last, only when the profile blames dispatch rather than memory.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the

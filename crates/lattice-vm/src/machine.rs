@@ -997,6 +997,17 @@ impl<'p> Machine<'p> {
         self.frame().get(v).cloned()
     }
 
+    /// A borrowed operand.
+    ///
+    /// Reading a slot out of the frame is a `clone`, and for an aggregate that
+    /// clone is an allocation — `structure` and `vec` paid one per operand read
+    /// (`docs/EXECUTION.md` §3.2, P1 lever 1). An instruction that only *looks*
+    /// at a value borrows it instead and lets the value it produces own what it
+    /// needs.
+    fn value_ref(&self, v: LirValue) -> Result<&Value, Trap> {
+        self.frame().get(v)
+    }
+
     fn exec(&mut self, ins: &LirInstr) -> Result<Option<Value>, Trap> {
         Ok(match ins {
             LirInstr::Const(lit, ty) => {
@@ -1014,17 +1025,18 @@ impl<'p> Machine<'p> {
             }
             LirInstr::Copy(v) => Some(self.value(*v)?),
             LirInstr::Bin { op, lhs, rhs, ty } => {
-                let a = self.value(*lhs)?;
-                let b = self.value(*rhs)?;
+                let a = self.value_ref(*lhs)?;
+                let b = self.value_ref(*rhs)?;
                 // Two views compare by their bytes: `s.as_str() == "abc"` is a
                 // question about the text, not about where the text starts
                 // (D-01.5).
-                if let (Value::Slice { .. }, Value::Slice { .. }) = (&a, &b) {
+                if let (Value::Slice { .. }, Value::Slice { .. }) = (a, b) {
                     if let Some(pred) = op.strip_prefix("cmp:") {
-                        return Ok(Some(Value::Bool(self.slice_cmp(pred, &a, &b)?)));
+                        let answer = self.slice_cmp(pred, a, b)?;
+                        return Ok(Some(Value::Bool(answer)));
                     }
                 }
-                Some(bin(op, ty, &a, &b)?)
+                Some(bin(op, ty, a, b)?)
             }
             LirInstr::Tern {
                 op,
@@ -1033,18 +1045,30 @@ impl<'p> Machine<'p> {
                 addend,
                 ty,
             } => {
-                let x = self.value(*lhs)?;
-                let y = self.value(*rhs)?;
-                let z = self.value(*addend)?;
-                Some(tern(op, ty, &x, &y, &z)?)
+                let x = self.value_ref(*lhs)?;
+                let y = self.value_ref(*rhs)?;
+                let z = self.value_ref(*addend)?;
+                Some(tern(op, ty, x, y, z)?)
             }
             LirInstr::Un { op, operand, ty } => {
-                let a = self.value(*operand)?;
-                Some(round_to_width(un(op, ty, &a)?, ty))
+                let a = self.value_ref(*operand)?;
+                Some(round_to_width(un(op, ty, a)?, ty))
             }
             LirInstr::Cast { from, to, value } => {
-                let v = self.value(*value)?;
-                Some(cast(from, to, &v)?)
+                let v = self.value_ref(*value)?;
+                Some(cast(from, to, v)?)
+            }
+            LirInstr::Len(v) => {
+                // Borrowing is enough: the length is a number, not a copy.
+                let p = self.value_ref(*v)?;
+                match p {
+                    Value::Ptr(p) => Some(Value::Int(self.arena.len_at(*p)? as i128)),
+                    Value::Slice { len, .. } => Some(Value::Int(*len as i128)),
+                    Value::Str(s) => Some(Value::Int(s.len() as i128)),
+                    Value::Bytes(b) => Some(Value::Int(b.len() as i128)),
+                    Value::Agg(values) => Some(Value::Int(values.len() as i128)),
+                    _ => Some(Value::Int(0)),
+                }
             }
             LirInstr::Alloca { ty, .. } | LirInstr::Alloc { ty, count: _ } => {
                 let size = ty.size().unwrap_or(0) as usize;
@@ -1184,17 +1208,6 @@ impl<'p> Machine<'p> {
                 self.arena.write(p, off, &bytes)?;
                 None
             }
-            LirInstr::Len(v) => {
-                let p = self.value(*v)?;
-                match p {
-                    Value::Ptr(p) => Some(Value::Int(self.arena.len_at(p)? as i128)),
-                    Value::Slice { len, .. } => Some(Value::Int(len as i128)),
-                    Value::Str(s) => Some(Value::Int(s.len() as i128)),
-                    Value::Bytes(b) => Some(Value::Int(b.len() as i128)),
-                    Value::Agg(values) => Some(Value::Int(values.len() as i128)),
-                    _ => Some(Value::Int(0)),
-                }
-            }
             LirInstr::Construct {
                 ty,
                 fields,
@@ -1233,13 +1246,18 @@ impl<'p> Machine<'p> {
                 ty,
                 offset,
             } => {
-                let b = self.value(*base)?;
-                match b {
-                    Value::Agg(vs) => vs
+                // The aggregate is read by reference: cloning the whole value to
+                // read one field is an allocation per access, and `structure`
+                // does 2.8M of them (`docs/EXECUTION.md` §3.2).
+                if let Value::Agg(vs) = self.value_ref(*base)? {
+                    return vs
                         .get(*index as usize)
                         .cloned()
                         .ok_or(Trap::Unsupported("field index out of range".into()))
-                        .map(Some)?,
+                        .map(Some);
+                }
+                let b = self.value(*base)?;
+                match b {
                     Value::Ptr(p) => {
                         if handle_slot(ty) {
                             let bytes = self.arena.read(p, *offset as usize, 4)?;
