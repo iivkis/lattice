@@ -146,8 +146,8 @@ impl LayoutEnv {
                     "u64" | "i64" | "f64" | "c_long" | "c_ulong" | "c_size_t" | "c_ssize_t"
                     | "usize" | "isize" => Some(Layout::new(8, 8)),
                     "u128" | "i128" => Some(Layout::new(16, 16)),
-                    "CStr" | "Ptr" | "Str" | "str" | "String" | "Vec" | "DynVec" | "Box"
-                    | "StringBuf" | "ByteBuf" => Some(Layout::new(8, 8)),
+                    "CStr" | "Ptr" | "Str" | "str" | "String" | "Vec" | "VecDeque" | "DynVec"
+                    | "Box" | "StringBuf" | "ByteBuf" => Some(Layout::new(8, 8)),
                     "Arr" => None,
                     "Nat" | "Fin" => None,
                     "Cap" | "LockLevel" | "Region" | "CellTicket" | "Escrow" | "Mmio" => None,

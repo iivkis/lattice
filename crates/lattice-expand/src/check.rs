@@ -140,13 +140,26 @@ fn drop_glue_items() -> Vec<Item> {
     // then has no layout for `Option[T]`), while a generic function is
     // substituted correctly — measured, and the reason this is a free function.
     // `#[allow_dead]`: the call sites are emitted by the lowering, not written
-    // in the program, so reachability cannot see the edge.
+    // in the program, so reachability cannot see the edge. `take_last` keeps the
+    // vector drain free of an `Option` (see the note below); the deque drains
+    // through `pop_front`, whose `Option` is fine because an unused helper is
+    // pruned before the layout check ever sees it.
     const SOURCE: &str = r#"
 #[allow_dead]
 pub fn __lat_drop_vec[T: Free](v: &mut Vec[T]) {
   while !v.is_empty() {
     let last = v.take_last();
     last.free();
+  }
+}
+
+#[allow_dead]
+pub fn __lat_drop_deque[T: Free](q: &mut VecDeque[T]) {
+  while !q.is_empty() {
+    match q.pop_front() {
+      Some(x) => x.free(),
+      None => {}
+    }
   }
 }
 "#;

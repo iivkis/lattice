@@ -314,6 +314,30 @@ else
     fi
 fi
 
+# 4f1. `VecDeque[T]` (§12.2, D-01.3): the same object as `Vec` with the front
+#      operations, so the order after a front push past the first block is the
+#      observable that matters — plus the owning-element drain, which is program
+#      code (`__lat_drop_deque`), not a runtime kind.
+vecdeque_vm=$("$LAT" run "$root/scripts/vecdeque.lat" 2>/dev/null)
+if [ -z "$CC" ] || ! command -v clang >/dev/null 2>&1; then
+    say "vm == llvm (deque)" "skipped (needs clang and c-lib support)"
+elif ! "$LAT" build "$root/scripts/vecdeque.lat" --target llvm -o "$tmp/vecdeque" >"$tmp/vecdeque.log" 2>&1; then
+    say "vm == llvm (deque)" "FAILED — see $tmp/vecdeque.log"
+    fail=1
+else
+    "$tmp/vecdeque" >/dev/null 2>&1
+    vecdeque_native=$?
+    if [ -z "$vecdeque_vm" ]; then
+        say "vm == llvm (deque)" "FAILED — the VM rejected the program"
+        fail=1
+    elif [ "$vecdeque_native" -eq "$vecdeque_vm" ]; then
+        say "vm == llvm (deque)" "ok ($vecdeque_vm from both)"
+    else
+        say "vm == llvm (deque)" "MISMATCH — vm=$vecdeque_vm native=$vecdeque_native"
+        fail=1
+    fi
+fi
+
 # 4f. The `format!`/`print!` expansion (§3.4, §12.2; D-35) is the one place where
 #     a *value* is produced by two independent runtime implementations — Rust in
 #     the VM, C natively — so the interesting question is not whether both run,

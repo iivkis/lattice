@@ -12588,7 +12588,8 @@ fn associated_constructor(
         // `Vec::new() -> own Self`: the element type comes from the declared
         // result type or the explicit path arguments; there is no element to
         // infer it from, so an unannotated `Vec::new` is reported, not guessed.
-        ("Vec", "new") => {
+        // `VecDeque::new` is the same object (§12.2, D-01.3).
+        ("Vec" | "VecDeque", "new") => {
             let inner = expected
                 .as_ref()
                 .map(|t| t.strip_mode())
@@ -13132,13 +13133,13 @@ impl<'a> Lowerer<'a> {
         )?))
     }
 
-    /// Lower `Vec::new()` to the owned-vector runtime (§12.2).
+    /// Lower `Vec::new()`/`VecDeque::new()` to the owned-vector runtime
+    /// (§12.2, D-01.2/D-01.3).
     ///
-    /// The object records the element size on its first push, so the constructor
-    /// needs only the element *type* — from the declared result type. A `Vec` in
-    /// this slice holds `Copy` elements: element drop glue (freeing each `own T`
-    /// on `clear`/`free`) does not exist yet, and silently leaking them would be
-    /// worse than refusing.
+    /// A deque is the same object — the runtime family carries the front
+    /// operations — so the constructor is the same call with the same element
+    /// gate: the element size is recorded on the first push, and what the
+    /// elements own is written once here from the static element type.
     fn lower_vec_ctor(
         &mut self,
         callee: &Expr,
@@ -13152,46 +13153,71 @@ impl<'a> Lowerer<'a> {
         else {
             return Ok(None);
         };
-        if path.segments.len() != 2 || path.segments[0].name != "Vec" {
+        if path.segments.len() != 2 {
             return Ok(None);
         }
+        let owner = match path.segments[0].name.as_str() {
+            "Vec" => "Vec",
+            "VecDeque" => "VecDeque",
+            _ => return Ok(None),
+        };
         if path.segments[1].name != "new" {
             return Ok(None);
         }
         if !args.is_empty() {
-            return Err(
-                Diagnostic::new(ErrorCode::Type, span, "`Vec::new` expects no arguments")
-                    .with_subcode("TYPE_MISMATCH"),
-            );
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{owner}::new` expects no arguments"),
+            )
+            .with_subcode("TYPE_MISMATCH"));
         }
         let ty = associated_constructor(path, explicit, &self.expected, span).ok_or_else(|| {
             Diagnostic::new(
                 ErrorCode::Backend,
                 span,
-                "cannot determine the element type of `Vec::new`; annotate the binding as \
-                 `own Vec[T]` or write `Vec[T]::new()`",
+                format!(
+                    "cannot determine the element type of `{owner}::new`; annotate the \
+                     binding as `own {owner}[T]` or write `{owner}[T]::new()`"
+                ),
             )
-            .with_subcode("VEC_ELEMENT")
+            .with_subcode(if owner == "VecDeque" {
+                "DEQUE_ELEMENT"
+            } else {
+                "VEC_ELEMENT"
+            })
         })?;
         let element = elem_of(ty.strip_mode()).ok_or_else(|| {
             Diagnostic::new(
                 ErrorCode::Backend,
                 span,
-                "cannot determine the element type of `Vec::new`; annotate the binding as \
-                 `own Vec[T]` or write `Vec[T]::new()`",
+                format!(
+                    "cannot determine the element type of `{owner}::new`; annotate the \
+                     binding as `own {owner}[T]` or write `{owner}[T]::new()`"
+                ),
             )
-            .with_subcode("VEC_ELEMENT")
+            .with_subcode(if owner == "VecDeque" {
+                "DEQUE_ELEMENT"
+            } else {
+                "VEC_ELEMENT"
+            })
         })?;
         if head_name(&element) == "?" {
             return Err(Diagnostic::new(
                 ErrorCode::Backend,
                 span,
-                "cannot determine the element type of `Vec::new`; annotate the binding as \
-                 `own Vec[T]` or write `Vec[T]::new()`",
+                format!(
+                    "cannot determine the element type of `{owner}::new`; annotate the \
+                     binding as `own {owner}[T]` or write `{owner}[T]::new()`"
+                ),
             )
-            .with_subcode("VEC_ELEMENT"));
+            .with_subcode(if owner == "VecDeque" {
+                "DEQUE_ELEMENT"
+            } else {
+                "VEC_ELEMENT"
+            }));
         }
-        self.refuse_nested_owned_container(&element, "Vec", "Vec", span)?;
+        self.refuse_nested_owned_container(&element, "Vec", &ty.describe(), span)?;
         // A nominal element is admitted when its `Free` impl is resolvable: the
         // runtime owns nothing for it (kind 0) and the injected `__lat_drop_vec`
         // drains the vector and frees each element with `T::free` (D-01.2).
@@ -13208,15 +13234,19 @@ impl<'a> Lowerer<'a> {
                 ErrorCode::Backend,
                 span,
                 format!(
-                    "`Vec[{}]` needs element drop glue, and `{}` has no `Free` impl \
+                    "`{owner}[{}]` needs element drop glue, and `{}` has no `Free` impl \
                      (DEVIATIONS D-01.2): write `#[derive(Free)]` or `impl Free for {}` so \
-                     the vector can release its elements",
+                     the container can release its elements",
                     element.describe(),
                     element.describe(),
                     element.strip_mode().describe()
                 ),
             )
-            .with_subcode("VEC_ELEMENT"));
+            .with_subcode(if owner == "VecDeque" {
+                "DEQUE_ELEMENT"
+            } else {
+                "VEC_ELEMENT"
+            }));
         };
         let value = self.emit(
             Op::Call {
@@ -14326,8 +14356,28 @@ impl<'a> Lowerer<'a> {
         ops: &[u32],
         span: Span,
     ) -> Result<Option<Typed>, Diagnostic> {
-        if head_name(receiver) != "Vec" {
+        // §12.2: `Vec[T]` and `VecDeque[T]` are one object and one runtime — the
+        // deque adds the front operations (`push_front`/`pop_front`, D-01.3).
+        // Keeping them in one place keeps the element rules (what a `clear` may
+        // release, what `get` may copy) identical for both by construction.
+        let head = head_name(receiver);
+        if head != "Vec" && head != "VecDeque" {
             return Ok(None);
+        }
+        let is_deque = head == "VecDeque";
+        // A deque declares the §12.2 surface and nothing else: falling through
+        // to the generic method path for a vector-only name produced a type
+        // error about a match, not a name error about the method (D-01.3).
+        if is_deque && matches!(name, "remove" | "take_last") {
+            return Err(Diagnostic::new(
+                ErrorCode::Name,
+                span,
+                format!(
+                    "unknown method `VecDeque::{name}`: §12.2 gives a deque `push_front`/\
+                     `pop_front`, and `pop_front` is the removal it has"
+                ),
+            )
+            .with_subcode("UNKNOWN_NAME"));
         }
         let u64_ty = || path_type("u64", span);
         let element = elem_of(receiver.strip_mode());
@@ -14343,14 +14393,14 @@ impl<'a> Lowerer<'a> {
         if matches!(name, "clear" | "free" | "close" | "drop") {
             if let Some(element) = element.as_ref() {
                 let region = receiver.describe();
-                self.refuse_nested_owned_container(element, "Vec", &region, span)?;
+                self.refuse_nested_owned_container(element, &head, &region, span)?;
                 if self.element_needs_program_free(element) {
                     if self.method_signature(element, "free").is_none() {
                         return Err(Diagnostic::new(
                             ErrorCode::Backend,
                             span,
                             format!(
-                                "`Vec[{}]` cannot be released: `{}` has no `Free` impl, so \
+                                "`{head}[{}]` cannot be released: `{}` has no `Free` impl, so \
                                  nothing would free its elements (DEVIATIONS D-01.2). Write \
                                  `#[derive(Free)]` or `impl Free for {}`",
                                 element.describe(),
@@ -14358,24 +14408,44 @@ impl<'a> Lowerer<'a> {
                                 element.strip_mode().describe()
                             ),
                         )
-                        .with_subcode("VEC_ELEMENT"));
+                        .with_subcode(if is_deque {
+                            "DEQUE_ELEMENT"
+                        } else {
+                            "VEC_ELEMENT"
+                        }));
                     }
                     element_glue = true;
                 }
             }
         }
-        // Draining the elements is a program: `__lat_drop_vec` walks the vector
-        // and calls `T::free` on each element before the runtime releases the
-        // block. Emitted here, ahead of the runtime call below, so both
-        // executors see the same two steps in the same order (D-01.2).
+        // Draining the elements is a program: `__lat_drop_vec`/`__lat_drop_deque`
+        // walks the container and calls `T::free` on each element before the
+        // runtime releases the block. Emitted here, ahead of the runtime call
+        // below, so both executors see the same two steps in the same order
+        // (D-01.2).
         if element_glue {
-            self.emit_injected_drop("__lat_drop_vec", ops[0], receiver, span)?;
+            let helper = if is_deque {
+                "__lat_drop_deque"
+            } else {
+                "__lat_drop_vec"
+            };
+            self.emit_injected_drop(helper, ops[0], receiver, span)?;
         }
+        // The deque is the same block with the same two ends: its back is the
+        // vector's `push`/`pop`, and its front is element 0 (D-01.3).
+        let name = match (is_deque, name) {
+            (true, "push_back") => "push",
+            (true, "pop_back") => "pop",
+            (_, other) => other,
+        };
         // Read before the `builtin` closure borrows `self`: `get` copies the
         // element, and only a `Copy` element survives that (D-01.2).
         let element_copies = element
             .as_ref()
             .is_some_and(|element| self.table.holds(element, "Copy"));
+        // Index 0 is both the front element and the insertion point of
+        // `push_front`; it is created before the closure below borrows `self`.
+        let zero_index = self.const_operand(0, u64_ty());
         let mut builtin = |target: &str, operands: Vec<u32>, ty: Type| {
             let value = self.emit(
                 Op::Call {
@@ -14437,14 +14507,19 @@ impl<'a> Lowerer<'a> {
                             ErrorCode::Backend,
                             span,
                             format!(
-                                "`Vec[{}]::get` would copy the element, and `{}` owns a \
+                                "`{head}[{}]::get` would copy the element, and `{}` owns a \
                                  resource that the copy does not get (DEVIATIONS D-01.2); \
-                                 take the element with `pop`/`remove`, which move it",
+                                 take the element with `pop`/`pop_front`/`remove`, which \
+                                 move it",
                                 element.describe(),
                                 element.describe()
                             ),
                         )
-                        .with_subcode("VEC_ELEMENT"));
+                        .with_subcode(if is_deque {
+                            "DEQUE_ELEMENT"
+                        } else {
+                            "VEC_ELEMENT"
+                        }));
                     }
                 }
                 if ops.len() != 2 {
@@ -14499,7 +14574,9 @@ impl<'a> Lowerer<'a> {
             // §12.2 `remove(&mut self, i) -> Option[T]`: the value form, so it
             // needs no view either. The element is read before the tail moves,
             // which is what `__lat_vec_remove` guarantees on both sides.
-            "remove" => {
+            // `VecDeque` does not declare `remove`, and its front is what the
+            // deque's own `pop_front` uses, so the name falls through there.
+            "remove" if !is_deque => {
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
@@ -14610,12 +14687,91 @@ impl<'a> Lowerer<'a> {
                     .lower_option_branch(filled, &element, span, &mut take)
                     .map(Some);
             }
+            // §12.2 `push_front(&mut self, v: own T)`: element 0 is the front, so
+            // this is an insertion at the head of the block, one `memmove` up.
+            "push_front" if is_deque => {
+                if ops.len() != 2 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`VecDeque::push_front` expects one element",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                builtin(
+                    "__lat_vec_insert",
+                    vec![ops[0], zero_index, ops[1]],
+                    Type::unit(span),
+                )
+            }
+            // §12.2 `pop_front(&mut self) -> Option[T]`: the front value leaves
+            // and the tail shifts down — `remove(0)`, in the `Option` shape
+            // `pop` already has.
+            "pop_front" if is_deque => {
+                if !ops.is_empty() && ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`VecDeque::pop_front` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `VecDeque::pop_front`",
+                    )
+                    .with_subcode(if is_deque {
+                        "DEQUE_ELEMENT"
+                    } else {
+                        "VEC_ELEMENT"
+                    }));
+                };
+                let length = builtin("__lat_vec_len", vec![ops[0]], u64_ty());
+                let length_value = match length.op {
+                    Operand::Value(value) => value,
+                    Operand::Lit(_) => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            "`VecDeque::pop_front` produced a literal length",
+                        )
+                        .with_subcode(if is_deque {
+                            "DEQUE_ELEMENT"
+                        } else {
+                            "VEC_ELEMENT"
+                        }))
+                    }
+                };
+                let zero = self.const_operand(0, u64_ty());
+                let filled = self.emit(
+                    Op::Cmp(lattice_ast::core::CmpPred::Ne),
+                    vec![length_value, zero],
+                    vec![],
+                );
+                let mut take = |this: &mut Self| {
+                    let value = this.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_remove".to_string()),
+                            nargs: 2,
+                        },
+                        vec![ops[0], zero_index],
+                        vec![],
+                    );
+                    this.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                    Ok(value)
+                };
+                return self
+                    .lower_option_branch(filled, &element, span, &mut take)
+                    .map(Some);
+            }
             "push" => {
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
                         span,
-                        "`Vec::push` expects one element",
+                        format!("`{head}::push` expects one element"),
                     )
                     .with_subcode("TYPE_MISMATCH"));
                 }
@@ -14626,7 +14782,7 @@ impl<'a> Lowerer<'a> {
             // the injected drop helpers, which must not construct an enum in a
             // generic template (D-01.2), and it is the honest primitive behind
             // `pop`.
-            "take_last" => {
+            "take_last" if !is_deque => {
                 if !ops.is_empty() && ops.len() != 1 {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
@@ -17214,12 +17370,23 @@ impl<'a> Lowerer<'a> {
         // the same reason: appending to an `own Vec` must not consume it.
         // `get` takes `&self`, `pop`/`push`/`clear` take `&mut self`: none of
         // them consumes the `own Vec` binding, which is still freed once.
+        // `VecDeque` is the same object, so it borrows the same way — including
+        // the front pair, which is the deque's whole point (D-01.3).
         let vector_borrow = matches!(
             name,
-            "push" | "clear" | "is_empty" | "get" | "pop" | "remove"
+            "push"
+                | "clear"
+                | "is_empty"
+                | "get"
+                | "pop"
+                | "remove"
+                | "push_front"
+                | "push_back"
+                | "pop_front"
+                | "pop_back"
         ) && self
             .receiver_type(recv)
-            .is_some_and(|ty| head_name(&ty) == "Vec");
+            .is_some_and(|ty| matches!(head_name(&ty).as_str(), "Vec" | "VecDeque"));
         // `StringBuf`/`ByteBuf`/`DynVec` are fixed-capacity objects of the same
         // runtime family as `String`/`Vec`: `clear`/`try_push` take `&mut self`,
         // `is_empty`/`as_str`/`as_bytes`/`as_slice` take `&self`. None of them
@@ -17297,6 +17464,7 @@ impl<'a> Lowerer<'a> {
                         | "StringBuf"
                         | "ByteBuf"
                         | "Vec"
+                        | "VecDeque"
                         | "DynVec"
                         | "Ptr"
                         | "Mmio"
