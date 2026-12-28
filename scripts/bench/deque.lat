@@ -1,0 +1,25 @@
+// Benchmark: `VecDeque::push_front` moves the tail, so this is the one shape
+// where the native `memmove` and the VM's element-table insert are directly
+// comparable. The cost is quadratic in the length (D-01.3: the deque is the
+// vector object, front = element 0), which is why 40 000 is already ~0.7 s of
+// VM work while the vector bench needs 100 000 for less.
+//
+//   scripts/bench/run.sh --only deque
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    let mut q: own VecDeque[u64] = VecDeque::new();
+    let mut i = 0u64;
+    while i < n {
+        q.push_front(i);
+        i = i + 1u64;
+    }
+    let mut sum = 0u64;
+    while !q.is_empty() {
+        let x = match q.pop_back() {
+            Some(y) => y,
+            None => 0u64,
+        };
+        sum = sum + x;
+    }
+    q.free();
+    println!("{}", sum);
+}
