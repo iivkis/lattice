@@ -9,6 +9,12 @@
 //! them instead of leaking: `Copy` elements own nothing, `String` and `Vec`
 //! elements own an object (and a `Vec` recurses). An element of a nominal type is
 //! refused — its `Free` impl lives in the program, which the runtime cannot call.
+//!
+//! Reading (`v[i]`) and writing (`v[i] = e`) an element both go through the same
+//! runtime entry the methods use, `__lat_vec_at`/`__lat_vec_set`, because the
+//! elements live in the block the handle names and not in the handle itself
+//! (DEVIATIONS D-98). A write stores into the block and leaves the handle alone,
+//! so it is not a rebuild of the vector and not a rebinding of the variable.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -42,9 +48,18 @@ fn run(name: &str, src: &str) -> String {
 /// from `LAT_JIT_STATS=1` — a differential test whose right-hand side never
 /// entered a compiled body would compare the interpreter with itself.
 fn run_jit(name: &str, src: &str) -> (String, u64, u64) {
+    run_jit_args(name, src, &["--arg", "5"])
+}
+
+/// The same run, with the entry arguments spelled out: a program whose `main`
+/// takes no parameter cannot be handed one (`lat run` answers with a usage
+/// error), and that is the form a native binary needs too.
+fn run_jit_args(name: &str, src: &str, extra: &[&str]) -> (String, u64, u64) {
     let p = scratch(name, src);
     let o = Command::new(BIN)
-        .args(["run", p.to_str().unwrap(), "--arg", "5"])
+        .arg("run")
+        .arg(p.to_str().unwrap())
+        .args(extra)
         .env("LAT_JIT", "1")
         .env("LAT_JIT_STATS", "1")
         .output()
@@ -559,26 +574,196 @@ pub fn main(n: u64) -> i64 {
     );
 }
 
-/// `v[i] = e` is refused rather than silently writing the handle's header: the
-/// vector runtime has no element-write accessor (DEVIATIONS D-98).
+/// `v[i] = e` stores through the handle (DEVIATIONS D-98 step 2).
+///
+/// The write is the runtime's element store, not a rebuild of an aggregate: the
+/// object keeps its address, the binding is not rebound, and a store made through
+/// a `&mut Vec[u64]` parameter is what the caller reads afterwards. That last part
+/// is what separates the two designs — a rebuild-and-rebind write would have
+/// updated the callee's copy of the handle and dropped the element.
+///
+/// The three executors must agree. The store is a `Call`, so the compiled path
+/// reaches the same runtime entry the interpreter does; the counters say a body
+/// was really entered, or the compiled side would be the interpreter twice.
 #[test]
-fn index_assignment_into_a_vector_is_refused() {
+fn index_assignment_stores_through_the_handle() {
+    let src = r#"
+fn fill(v: &mut Vec[u64], n: u64) {
+  let mut i = 0u64;
+  while i < n {
+    v.push(i * 10u64);
+    i = i + 1u64;
+  }
+}
+
+fn bump_first(v: &mut Vec[u64]) {
+  if 0u64 < v.len() {
+    v[0] = v[0] + 1000u64;
+  }
+}
+
+pub fn main() -> i64 {
+  let n = 5u64;
+  let mut v: own Vec[u64] = Vec::new();
+  fill(&mut v, n);
+  bump_first(&mut v);
+  let mut k = 0u64;
+  while k < n {
+    if k < v.len() {
+      v[k] = v[k] + 100u64;
+    }
+    k = k + 1u64;
+  }
+  let mut acc = 0u64;
+  let mut j = 0u64;
+  while j < n {
+    if j < v.len() {
+      acc = acc + v[j];
+    }
+    j = j + 1u64;
+  }
+  v.free();
+  acc as i64
+}
+"#;
+    let p = scratch("set-lir", src);
+    let o = lat(&["view", "--lir", p.to_str().unwrap()]);
+    let lir = stdout(&o);
+    assert!(
+        lir.contains("__lat_vec_set"),
+        "the element write is the runtime's: {lir}"
+    );
+    assert_eq!(
+        lir.matches("__lat_vec_set").count(),
+        2,
+        "one store per assignment, and no rebuild around it: {lir}"
+    );
+    // A scalar element is spilled to a slot: `set` copies bytes, so the operand
+    // is an address rather than the number itself.
+    let text = ir("set-ir", src);
+    assert!(
+        text.contains("call void @lat_vec_set(ptr"),
+        "the runtime entry is called: {text}"
+    );
+    assert!(text.contains("element address"), "{text}");
+
+    // 0,10,20,30,40 → the first becomes 1000, then all five take +100.
+    let answer = "1600";
+    assert_eq!(run("set-vm", src), answer, "interpreted");
+    let (compiled, entries, regions) = run_jit_args("set-jit", src, &[]);
+    assert!(
+        entries > 0 && regions > 0,
+        "no machine code ran, so this test compared nothing: {compiled:?}"
+    );
+    assert_eq!(compiled, answer, "compiled and interpreted writes disagree");
+    assert_eq!(native("set", src), 1600 % 256, "native agrees");
+}
+
+/// An aggregate `Copy` element is written in place too.
+///
+/// An aggregate's LIR value *is* its memory, so the store hands the runtime the
+/// address it already has — no spill, unlike a scalar element. The element is
+/// copied as bytes, which is what "`Copy` element" means on both executors.
+#[test]
+fn an_aggregate_element_is_written_in_place() {
+    let src = r#"
+pub struct Pair { a: u64, b: u64 }
+
+pub fn main() -> i64 {
+  let mut v: own Vec[Pair] = Vec::new();
+  v.push(Pair { a: 1, b: 2 });
+  v.push(Pair { a: 3, b: 4 });
+  if 0u64 < v.len() {
+    v[0] = Pair { a: 10, b: 20 };
+  }
+  let mut out = 0u64;
+  if 0u64 < v.len() {
+    let p = v[0];
+    out = p.a * 100u64 + p.b;
+  }
+  v.free();
+  out as i64
+}
+"#;
+    let text = ir("set-pair", src);
+    assert!(
+        text.contains("call void @lat_vec_set(ptr"),
+        "the aggregate is stored through the runtime: {text}"
+    );
+    // 16 bytes per `Pair`: the width comes from the static element type.
+    assert!(text.contains("i64 16)"), "{text}");
+    assert_eq!(run("set-pair", src), "1020");
+    assert_eq!(native("set-pair", src), 1020 % 256, "native agrees");
+}
+
+/// A write carries the same bounds obligation a read does (DEVIATIONS D-98).
+///
+/// The obligation is discharged by the enclosing guard, exactly as for `v[i]`:
+/// the runtime's check is a fail-stop for a hand-written LIR, and the program is
+/// the one that has to know the index is inside the element block.
+#[test]
+fn an_element_write_carries_the_bounds_obligation() {
     let src = r#"
 pub fn main(n: u64) -> i64 {
   let mut v: own Vec[u64] = Vec::new();
-  v.push(n);
-  if 0u64 < v.len() {
-    v[0] = n + 1u64;
-  }
+  v.push(1u64);
+  v[n] = 9u64;
   v.free();
-  n as i64
+  0
 }
 "#;
-    let out = check("index-store", src);
+    let out = check("set-unproved", src);
+    assert!(out.contains("UNPROVABLE"), "{out}");
+    assert!(
+        out.contains("index into v"),
+        "the obligation names the index: {out}"
+    );
+}
+
+/// Replacing an element that owns a value is refused (DEVIATIONS D-98).
+///
+/// The store would have to release the old element first, and the runtime can
+/// only release `String`/`Vec` elements of a vector it is freeing — not an
+/// element whose replacement the program decided on. Refused at lowering, with
+/// the way out: `remove`, then `insert`/`push`.
+#[test]
+fn replacing_an_owning_element_is_refused() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[String] = Vec::new();
+  v.push("a");
+  v[0] = "b";
+  v.free();
+  0
+}
+"#;
+    let out = check("set-owning", src);
     assert!(out.contains("VEC_ELEMENT"), "{out}");
     assert!(
-        out.contains("no element write"),
+        out.contains("owns a value"),
         "the refusal names the reason: {out}"
+    );
+}
+
+/// `v[i] op= e` is not lowered through the generic place path, which would
+/// rebuild the vector: the refusal names the rewrite.
+#[test]
+fn a_compound_element_assignment_is_refused() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(1u64);
+  v[0] += 2u64;
+  v.free();
+  0
+}
+"#;
+    let out = check("set-compound", src);
+    assert!(out.contains("VEC_ELEMENT"), "{out}");
+    assert!(out.contains("`v[0] += e`"), "the operator is named: {out}");
+    assert!(
+        out.contains("write `v[0] = v[0] + e` instead"),
+        "the rewrite is named: {out}"
     );
 }
 

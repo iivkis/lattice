@@ -933,6 +933,32 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        // `set(i, v)` — the element write (`xs[i] = e`, DEVIATIONS D-98). The
+        // runtime checks the bound and copies the element in, so the value may be
+        // a stack slot or a field; nothing here has to know the element's shape
+        // beyond its width.
+        "set" => match (arg(0), arg(1), arg(2)) {
+            (Some((vector, _)), Some((index, _)), Some((element, ty))) => {
+                let size = ty.size().unwrap_or(8).max(1);
+                let Some(pointer) = element_address(e, element, &ty, size) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_vec_set", "void", &["ptr", "i64", "ptr", "i64"]),
+                    "void",
+                    vec![
+                        format!("ptr %v{vector}"),
+                        format!("i64 %v{index}"),
+                        pointer,
+                        format!("i64 {size}"),
+                    ],
+                )
+            }
+            _ => {
+                e.fail("`Vec::set` needs the vector, an index and one element");
+                return;
+            }
+        },
         // Element access is emitted inline: the object carries the element
         // block, so element `i` lives at `data + i * elem_size`. A scalar is
         // loaded at its own width; an aggregate's LIR value *is* its address, so
