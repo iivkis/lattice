@@ -7,7 +7,17 @@ diagnostic, exit code or gate result depends on them.
 
 Set the variable to any non-empty value; `LAT_DUMP_CORE=` (empty) counts as off.
 The switches live in one place — `lattice_ast::debug::dump("…")` and
-`lattice_ast::debug::trace_vm()` — so this table is the whole set.
+`lattice_ast::debug::switches()` — so this table is the whole set.
+
+**The environment is read once.** A switch is process configuration, not a
+property of an instruction, and reading one is `std::env::var_os` — on Unix a
+lock, a key `CString` and a value `OsString` per call. The interpreter used to ask
+on every region entry and every derived call, which cost 41 % of `fib`
+(`docs/BENCH.md` §2.8). `lattice_ast::debug::switches()` reads the whole set on
+first use and everything after that reads a field; the VM resolves its two flags
+once in `Machine::new`. Nothing in the tree changes the environment after
+start-up — a caller that needs different switches runs a different process — so a
+cached switch cannot disagree with the environment it was read from.
 
 | Variable | Prints | Where |
 |---|---|---|

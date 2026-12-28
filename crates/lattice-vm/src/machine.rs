@@ -675,6 +675,11 @@ pub struct Machine<'p> {
     /// `LAT_STATS` counters (`docs/DEBUGGING.md`). `None` means the switch is
     /// off, which is the only difference the hot loop can see.
     stats: Option<Stats>,
+    /// The debug switches the loop reads, resolved once in `Machine::new`
+    /// (`lattice_ast::debug::switches`): reading them is a `getenv`, and doing
+    /// that per region entry cost 41 % of `fib` (`docs/BENCH.md` §2.8).
+    trace_vm: bool,
+    derive_values: bool,
     /// Every function's region table and resolved name: built once, in
     /// `Machine::new`, so the hot loop never searches either. Each entry is the
     /// region plus the move plan for its own exit (`edge_moves`).
@@ -802,6 +807,8 @@ impl<'p> Machine<'p> {
             caps: Vec::new(),
             trace: None,
             stats: None,
+            trace_vm: lattice_ast::debug::switches().trace_vm,
+            derive_values: lattice_ast::debug::switches().derive_values,
             tables: Vec::new(),
             exec: Vec::new(),
             by_name: BTreeMap::new(),
@@ -1097,7 +1104,7 @@ impl<'p> Machine<'p> {
                 }
             }
             let region = r.region;
-            if lattice_ast::debug::trace_vm() {
+            if self.trace_vm {
                 let bound: Vec<String> = region
                     .params
                     .iter()
@@ -1869,7 +1876,7 @@ impl<'p> Machine<'p> {
                         }
                         let vals = decoded;
                         let derived = crate::derive::execute(target, &vals, self)?;
-                        if lattice_ast::debug::dump("DERIVE_VALUES") {
+                        if self.derive_values {
                             eprintln!("derived {target} returned {value:?}", value = derived.value);
                         }
                         if let Some((index, value)) = derived.update {
@@ -1899,7 +1906,7 @@ impl<'p> Machine<'p> {
                             self.frame_mut().set(*operand, value.clone());
                         }
                         let return_count = out.rets.len();
-                        if lattice_ast::debug::dump("DERIVE_VALUES") {
+                        if self.derive_values {
                             eprintln!("call {target} returned {:?}", out.rets);
                         }
                         let value = match return_count {
