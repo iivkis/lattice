@@ -20,6 +20,7 @@ pub mod exports;
 pub mod layout;
 pub mod lir;
 pub mod promote;
+pub mod specialise;
 
 pub use erase::{erase_fn, erase_program, validate_program, EraseOptions, EraseReport};
 pub use exports::{ExportEntry, ExportTable, Trampoline};

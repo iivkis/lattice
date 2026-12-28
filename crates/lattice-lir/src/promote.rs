@@ -149,6 +149,7 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                     mark(*lhs);
                     mark(*rhs);
                 }
+                LirInstr::BinK { lhs, .. } => mark(*lhs),
                 LirInstr::Tern {
                     lhs, rhs, addend, ..
                 } => {

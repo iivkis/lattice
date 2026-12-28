@@ -1230,6 +1230,21 @@ impl<'p> Machine<'p> {
                 }
             }
             LirInstr::Copy(v) => Some(self.value(*v)?),
+            // The literal travels inside the instruction (S1): the operand is
+            // produced exactly as the `Const` it replaced would have produced
+            // it, from its own declared type, so the answer cannot depend on
+            // whether erasure folded it.
+            LirInstr::BinK {
+                op,
+                lhs,
+                k,
+                lit_ty,
+                ty,
+            } => {
+                let a = self.value_ref(*lhs)?;
+                let b = round_to_width(lit_value(k), lit_ty);
+                Some(bin(op, ty, a, &b)?)
+            }
             LirInstr::Bin { op, lhs, rhs, ty } => {
                 let a = self.value_ref(*lhs)?;
                 let b = self.value_ref(*rhs)?;
@@ -2010,7 +2025,102 @@ fn round_to_width(v: Value, ty: &LirTy) -> Value {
     v
 }
 
+/// Width-64 unsigned integers: the fast path `bin` takes for counters, indices
+/// and lengths, which is most of what a checked loop does.
+///
+/// The general path below answers identically; what this skips is the *decoding*
+/// of the opcode string and the widening to `i128` on an operation whose width
+/// is already the machine's (`docs/SPECIALISATION.md` §3: a `Const` dispatch
+/// costs ~4 ns, so a `Bin` spending tens of nanoseconds on `strip_prefix` and
+/// `ends_with` before it adds two numbers is where the loop's time went).
+#[inline]
+fn bin_u64(op: &str, x: i128, y: i128) -> Option<Result<Value, Trap>> {
+    const MASK: i128 = u64::MAX as i128;
+    let trap = |width: i128| {
+        Err(Trap::Overflow {
+            value: width,
+            bits: 64,
+            signed: false,
+        })
+    };
+    Some(match op {
+        // `wrap_*` are exact in `i128`: two 64-bit operands cannot overflow it
+        // on add or subtract, and `mul` wraps exactly as the general path does
+        // (`i128::wrapping_mul`), so the reported trap value is the same number.
+        "addTrap" | "addChecked" => {
+            let wide = x + y;
+            if wide > MASK {
+                trap(wide)
+            } else {
+                Ok(Value::Int(wide))
+            }
+        }
+        "addWrap" | "addNocheck" => {
+            let wide = x + y;
+            debug_assert!(
+                op == "addWrap" || wide <= MASK,
+                "a certificate holds at addNocheck"
+            );
+            Ok(Value::Int(wide & MASK))
+        }
+        "subTrap" | "subChecked" => {
+            let wide = x - y;
+            if wide < 0 {
+                trap(wide)
+            } else {
+                Ok(Value::Int(wide))
+            }
+        }
+        "subWrap" | "subNocheck" => {
+            let wide = x - y;
+            debug_assert!(
+                op == "subWrap" || wide >= 0,
+                "a certificate holds at subNocheck"
+            );
+            Ok(Value::Int(wide & MASK))
+        }
+        "mulTrap" | "mulChecked" => {
+            // `(2^64-1)^2` does not fit `i128`, so the product is taken with the
+            // same wrap the general path uses and the *fit* question is asked of
+            // that number. A division-based overflow test would answer a
+            // different question once the intermediate wrapped.
+            let wide = x.wrapping_mul(y);
+            if !(0..=MASK).contains(&wide) {
+                trap(wide)
+            } else {
+                Ok(Value::Int(wide))
+            }
+        }
+        "mulWrap" | "mulNocheck" => Ok(Value::Int(x.wrapping_mul(y) & MASK)),
+        "cmp:Eq" => Ok(Value::Bool(x == y)),
+        "cmp:Ne" => Ok(Value::Bool(x != y)),
+        "cmp:Lt" => Ok(Value::Bool(x < y)),
+        "cmp:Le" => Ok(Value::Bool(x <= y)),
+        "cmp:Gt" => Ok(Value::Bool(x > y)),
+        "cmp:Ge" => Ok(Value::Bool(x >= y)),
+        "bit:And" => Ok(Value::Int(x & y)),
+        "bit:Or" => Ok(Value::Int(x | y)),
+        "bit:Xor" => Ok(Value::Int(x ^ y)),
+        "bit:Shl" if (0..128).contains(&y) => Ok(Value::Int(x.wrapping_shl(y as u32) & MASK)),
+        "bit:Shr" if (0..128).contains(&y) => Ok(Value::Int(x >> y)),
+        _ => return None,
+    })
+}
+
 fn bin(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
+    if let (
+        Value::Int(x),
+        Value::Int(y),
+        LirTy::Int {
+            bits: 64,
+            signed: false,
+        },
+    ) = (a, b, ty)
+    {
+        if let Some(answer) = bin_u64(op, *x, *y) {
+            return answer;
+        }
+    }
     if let (Some(x), Some(y)) = (a.as_float(), b.as_float()) {
         if op.starts_with('f') || ty_is_float(ty) {
             return Ok(round_to_width(fbin(op, x, y)?, ty));
@@ -2714,6 +2824,72 @@ mod tests {
     /// P3: an opcode whose overflow obligation a certificate discharged runs the
     /// plain operation, and its answer is the exact one (`fit` would have passed
     /// anyway). The neighbouring `*Trap` spelling is the one that asks at run time.
+    /// The width-64 fast path is a second implementation of the arithmetic, so
+    /// it is checked against the first instead of trusted (the spirit of D-71):
+    /// for every operation it claims to answer, and every pair of boundary
+    /// values, the answer and the trap must be the general path's.
+    #[test]
+    fn the_u64_fast_path_answers_what_the_general_path_answers() {
+        let ty = LirTy::Int {
+            bits: 64,
+            signed: false,
+        };
+        let values = [
+            0i128,
+            1,
+            2,
+            3,
+            7,
+            31,
+            64,
+            127,
+            u32::MAX as i128,
+            u64::MAX as i128 - 1,
+            u64::MAX as i128,
+        ];
+        // `*Nocheck` is deliberately absent: both paths `debug_assert!` that the
+        // certificate holds, so feeding them an overflowing pair is asking the
+        // TCB to lie, not comparing two answers. The conformance matrix covers
+        // those opcodes with pairs a receipt does discharge.
+        let ops = [
+            "addTrap",
+            "addChecked",
+            "addWrap",
+            "subTrap",
+            "subChecked",
+            "subWrap",
+            "mulTrap",
+            "mulChecked",
+            "mulWrap",
+            "cmp:Eq",
+            "cmp:Ne",
+            "cmp:Lt",
+            "cmp:Le",
+            "cmp:Gt",
+            "cmp:Ge",
+            "bit:And",
+            "bit:Or",
+            "bit:Xor",
+            "bit:Shl",
+            "bit:Shr",
+        ];
+        for op in ops {
+            for x in values {
+                for y in values {
+                    let Some(fast) = bin_u64(op, x, y) else {
+                        continue;
+                    };
+                    let general = bin(op, &ty, &Value::Int(x), &Value::Int(y));
+                    assert_eq!(
+                        format!("{fast:?}"),
+                        format!("{general:?}"),
+                        "`{op}` on {x} and {y}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_certified_site_computes_the_exact_value_without_a_runtime_check() {
         let ty = LirTy::Int {

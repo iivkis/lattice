@@ -189,6 +189,27 @@ pub enum LirInstr {
         rhs: LirValue,
         ty: LirTy,
     },
+    /// `lhs op k`: a binary operation whose right operand is a literal.
+    ///
+    /// Erasure emits `Const` + `Bin` for `i + 1u64`, and the interpreter pays two
+    /// dispatches, two region-slot writes and two reads for what is one
+    /// operation. A literal is data, not a value: it has no address, nothing to
+    /// take ownership of, and nothing to move across an edge, so it can travel
+    /// inside the instruction instead of being materialised in a slot first
+    /// (`docs/SPECIALISATION.md`, S1 — the class called "operand from the
+    /// instruction" in the literature).
+    ///
+    /// This is not a peephole that two backends may spell differently: both
+    /// lower *this* instruction, and `lit_ty` is the type the folded `Const`
+    /// declared, so the VM rounds the operand exactly as the `Const` would have
+    /// and the emitter types it identically.
+    BinK {
+        op: String,
+        lhs: LirValue,
+        k: LitVal,
+        lit_ty: LirTy,
+        ty: LirTy,
+    },
     /// A three-operand arithmetic operation. In particular, `ffma` must keep
     /// its addend; lowering it to `Bin` silently changes the operation.
     Tern {
@@ -363,7 +384,10 @@ impl LirInstr {
     pub fn family(&self) -> &'static str {
         match self {
             LirInstr::Const(..) | LirInstr::Copy(_) => "move",
-            LirInstr::Bin { .. } | LirInstr::Tern { .. } | LirInstr::Un { .. } => "arith",
+            LirInstr::Bin { .. }
+            | LirInstr::BinK { .. }
+            | LirInstr::Tern { .. }
+            | LirInstr::Un { .. } => "arith",
             LirInstr::Cast { .. } => "cast",
             LirInstr::Alloca { .. } | LirInstr::Alloc { .. } | LirInstr::Free(_) => "alloc",
             LirInstr::Load { .. }
@@ -441,6 +465,7 @@ impl LirInstr {
                 out.push(*lhs);
                 out.push(*rhs);
             }
+            LirInstr::BinK { lhs, .. } => out.push(*lhs),
             LirInstr::Tern {
                 lhs, rhs, addend, ..
             } => {

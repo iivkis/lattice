@@ -1462,7 +1462,7 @@ fn emit_io_write(e: &mut Emitter, args: &[(u32, LirTy)], dst: Option<u32>) {
 /// The address an operand denotes. A slice is a `{ ptr, i64 }` value whose
 /// first field is the address, so every consumer of the address extracts it —
 /// the length rides in the value instead of beside it (DEVIATIONS D-01.4).
-fn operand_ptr(e: &mut Emitter, value: u32, tag: u32) -> String {
+fn operand_ptr(e: &mut Emitter, value: u32, tag: &str) -> String {
     if matches!(e.types.get(&value), Some(LirTy::Slice { .. })) {
         let _ = writeln!(
             e.out,
@@ -1505,8 +1505,15 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
         return;
     };
     // Keep the established result-based spelling for valued instructions;
-    // only void instructions need the independent temporary counter.
-    let tag = dst.unwrap_or(temporary);
+    // only void instructions need the independent temporary counter — and that
+    // counter must not be spelled like a value id. It used to be: `%saddr34`
+    // named both a valued `MakeSlice` whose result is value 34 and a void
+    // `SliceAt` whose temporary happened to be 34, and clang answered with
+    // "multiple definition of local value". Two namespaces, two spellings.
+    let tag = match dst {
+        Some(v) => v.to_string(),
+        None => format!("t{temporary}"),
+    };
     let d = |n: &str| match dst {
         Some(v) => format!("%v{v}"),
         None => format!("%{n}_tmp{temporary}"),
@@ -1622,6 +1629,36 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 _ => format!("add {} %v{v}, 0", ir_ty(&t)),
             };
             let _ = writeln!(e.out, "  {} = {body}", d("copy"));
+        }
+        // A literal erasure folded into its operation (S1). The lowering is the
+        // one for the pair it replaces — materialise the constant, then run the
+        // ordinary binary emitter — so neither the emitted code nor the native
+        // answer can depend on whether the fold happened, and there is no second
+        // implementation of `add`/`cmp`/trap helpers to keep in step. LLVM folds
+        // an immediate back into the instruction by itself.
+        LirInstr::BinK {
+            op,
+            lhs,
+            k,
+            lit_ty,
+            ty,
+        } => {
+            let Some(literal) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a folded literal");
+                return;
+            };
+            emit_instr(
+                e,
+                &LirInstr::Const(k.clone(), lit_ty.clone()),
+                Some(literal),
+            );
+            let pair = LirInstr::Bin {
+                op: op.clone(),
+                lhs: *lhs,
+                rhs: literal,
+                ty: ty.clone(),
+            };
+            emit_instr(e, &pair, dst);
         }
         LirInstr::Bin { op, lhs, rhs, ty } => {
             let v = d("bin");
@@ -2162,7 +2199,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, ty.clone());
             }
             let size = ty.size().unwrap_or(1).max(1);
-            let base = operand_ptr(e, *ptr, tag);
+            let base = operand_ptr(e, *ptr, &tag);
             let _ = writeln!(e.out, "  %off{d} = mul i64 %v{index}, {size}", d = tag);
             let _ = writeln!(
                 e.out,
@@ -2183,7 +2220,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             ty,
         } => {
             let size = ty.size().unwrap_or(1).max(1);
-            let base = operand_ptr(e, *ptr, tag);
+            let base = operand_ptr(e, *ptr, &tag);
             let _ = writeln!(e.out, "  %soff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,
@@ -2271,7 +2308,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 );
             }
             let size = elem.size().unwrap_or(1).max(1);
-            let from = operand_ptr(e, *base, tag);
+            let from = operand_ptr(e, *base, &tag);
             let _ = writeln!(e.out, "  %sbeg{tag} = mul i64 %v{begin}, {size}");
             let _ = writeln!(
                 e.out,
@@ -2304,7 +2341,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             }
             // A typed `gep` scales the index by the element size exactly as the
             // VM's `Offset` does.
-            let from = operand_ptr(e, *base, tag);
+            let from = operand_ptr(e, *base, &tag);
             let _ = writeln!(
                 e.out,
                 "  {v} = getelementptr inbounds {}, ptr {from}, i64 %v{index}",
@@ -2381,7 +2418,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, result.clone());
             }
             let size = ty.size().unwrap_or(1).max(1);
-            let from = operand_ptr(e, *ptr, tag);
+            let from = operand_ptr(e, *ptr, &tag);
             let _ = writeln!(e.out, "  %usoff{tag} = mul i64 %v{index}, {size}");
             let _ = writeln!(
                 e.out,

@@ -1216,6 +1216,11 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
                 term
             );
         }
+        // Specialisation is part of erasure, not a separate stage after it:
+        // `erase(core) == lir` (§11.4) must hold for the program the executors
+        // actually run, so the shorter spelling is what leaves this function.
+        // `matches` and the `.latb` claim are computed from this result.
+        let (instrs, results) = crate::specialise::fold_literals(instrs, results, &term);
         regions.push(LirRegion {
             id: r.id,
             label: r.label.clone(),
@@ -1249,6 +1254,11 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
         state_slots: Vec::new(),
         calls,
     };
+    // S2: a header region whose body is the comparison stops being a region, so
+    // a loop pays one entry per iteration instead of two
+    // (`docs/SPECIALISATION.md`). This is still erasure: the program the
+    // executors run and the `.latb` claim describes is the shorter one.
+    crate::specialise::inline_single_instruction_regions(&mut f);
     f.compute_hash();
     ctx.promoted += crate::promote::promote(&mut f, &|ty| ty.size().unwrap_or(8));
     report.functions += 1;
