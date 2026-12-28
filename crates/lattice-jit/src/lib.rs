@@ -35,7 +35,7 @@
 #![warn(missing_docs)]
 
 /// How many value ids a compiled region may address.
-pub const MAX_REGS: usize = 128;
+pub const MAX_REGS: usize = 1024;
 
 /// What a compiled region's values are: `u64` lanes, the only kind a chain has.
 pub type Regs = [u64; MAX_REGS];
@@ -92,6 +92,12 @@ pub struct JitState {
     /// them into their slots first, which is where the interpreter's own call
     /// path reads them. One source of truth for the values, not two.
     pub call: usize,
+    /// The region that is executing: written on entry to every region of the
+    /// body, so an exit reports which region it left. A body may hold several
+    /// regions (`Program::compile_chain`), and the exit's meaning — which values
+    /// are returned, which edge was taken, which operation trapped — is the plan
+    /// of *that* region, not of the one the body was entered through.
+    pub from: u64,
 }
 
 impl Default for JitState {
@@ -106,6 +112,7 @@ impl Default for JitState {
             value: 0,
             ctx: std::ptr::null_mut(),
             call: 0,
+            from: 0,
         }
     }
 }
@@ -119,6 +126,7 @@ const TRAP_OFF: i32 = TARGET_OFF + 8;
 const VALUE_OFF: i32 = TRAP_OFF + 8;
 const CTX_OFF: i32 = VALUE_OFF + 8;
 const CALL_OFF: i32 = CTX_OFF + 8;
+const FROM_OFF: i32 = CALL_OFF + 8;
 
 /// A `u64` operation, the code generator's half of the VM's `IntOp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -198,6 +206,18 @@ pub enum Op {
         k: u64,
         /// The operation.
         kind: BinKind,
+    },
+    /// `regs[dst] = cmp(regs[a], k)` — the right operand is a literal, which is
+    /// what a tag comparison (`t == 2`) lowers to.
+    CmpK {
+        /// Destination value id.
+        dst: u32,
+        /// Left operand.
+        a: u32,
+        /// The literal.
+        k: u64,
+        /// The comparison.
+        pred: CmpPred,
     },
     /// `regs[dst] = cmp(regs[a], regs[b])`
     Cmp {
@@ -321,6 +341,7 @@ fn reads(op: &Op) -> Vec<u32> {
         Op::Copy { src, .. } => vec![src],
         Op::Bin { a, b, .. } => vec![a, b],
         Op::BinK { a, .. } => vec![a],
+        Op::CmpK { a, .. } => vec![a],
         Op::Cmp { a, b, .. } => vec![a, b],
         Op::Call { args, argc, .. } => args[..argc as usize].to_vec(),
     }
@@ -333,7 +354,7 @@ fn defined(op: &Op) -> u32 {
         | Op::Copy { dst, .. }
         | Op::Bin { dst, .. }
         | Op::BinK { dst, .. } => dst,
-        Op::Cmp { dst, .. } | Op::Call { dst, .. } => dst,
+        Op::CmpK { dst, .. } | Op::Cmp { dst, .. } | Op::Call { dst, .. } => dst,
     }
 }
 
@@ -481,6 +502,7 @@ pub fn fingerprint(region: &Region) -> u64 {
             Op::Copy { .. } => 0x20,
             Op::Bin { kind, .. } => 0x30 + (*kind as u64),
             Op::BinK { kind, .. } => 0x40 + (*kind as u64),
+            Op::CmpK { pred, .. } => 0x58 + (*pred as u64),
             Op::Cmp { pred, .. } => 0x50 + (*pred as u64),
             Op::Call { token, .. } => 0x60 + u64::from(*token),
         }
@@ -521,6 +543,11 @@ pub fn fingerprint(region: &Region) -> u64 {
                 word(&mut h, u64::from(b));
             }
             Op::BinK { dst, a, k, .. } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(a));
+                word(&mut h, k);
+            }
+            Op::CmpK { dst, a, k, .. } => {
                 word(&mut h, u64::from(dst));
                 word(&mut h, u64::from(a));
                 word(&mut h, k);
@@ -575,6 +602,22 @@ pub fn fingerprint(region: &Region) -> u64 {
     h
 }
 
+/// The fingerprint of a chain: the fingerprint of each region, mixed in order.
+/// A chain shares one key space with single regions, so a chain of one region
+/// has exactly the key that region had before chains existed.
+pub fn fingerprint_chain(regions: &[Region]) -> u64 {
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    h ^= regions.len() as u64;
+    for region in regions {
+        let one = fingerprint(region);
+        for b in one.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// How much executable memory the process may pin. Past this, regions are still
 /// compiled but not kept: the run stays correct, and the memory does not grow with
 /// the number of programs a long-lived process has seen.
@@ -614,7 +657,20 @@ struct Cache {
 /// produced for the same region. `None` means the region is interpreted, and that
 /// answer is remembered too — a refused region is not retried on every entry.
 pub fn compile_cached(region: &Region) -> Option<std::rc::Rc<Program>> {
-    let key = fingerprint(region);
+    compile_cached_chain(std::slice::from_ref(region))
+}
+
+/// Compile a chain of regions into one executable body, reusing the code another
+/// machine in this thread already produced for the same chain.
+///
+/// A chain is what makes an applied loop pay: a loop spread over several regions
+/// is otherwise one entry and one exit per region per iteration, and the
+/// hand-over (seed the parameters, publish every value, build the `Value`s, look
+/// the next region up) costs more than interpreting the three instructions in
+/// between. Inside one body the hand-over is a store of the arguments into the
+/// target's parameter slots and a jump.
+pub fn compile_cached_chain(regions: &[Region]) -> Option<std::rc::Rc<Program>> {
+    let key = fingerprint_chain(regions);
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         match cache.entries.get(&key) {
@@ -629,7 +685,7 @@ pub fn compile_cached(region: &Region) -> Option<std::rc::Rc<Program>> {
             }
             None => {}
         }
-        let compiled = Program::compile(region).map(std::rc::Rc::new);
+        let compiled = Program::compile_chain(regions).map(std::rc::Rc::new);
         match &compiled {
             Some(program) => {
                 cache.stats.compiled += 1;
@@ -654,82 +710,175 @@ pub fn cache_stats() -> CacheStats {
     CACHE.with(|cache| cache.borrow().stats)
 }
 
+/// Whether a value id is inside the register file. An id outside it would be an
+/// out-of-bounds access in generated code, so it is refused rather than trusted.
+fn fits_in(id: u32) -> bool {
+    (id as usize) < MAX_REGS
+}
+
+/// Whether a region may be compiled, given which regions are inside the chain.
+/// `None` means it uses something this generator does not emit, and the VM
+/// interprets that region as it did before this crate existed.
+fn check_region(region: &Region, inside: &dyn Fn(u32) -> bool) -> Option<()> {
+    let ok_ops = region.ops.iter().all(|op| match *op {
+        Op::Const { dst, .. } => fits_in(dst),
+        Op::Copy { dst, src } => fits_in(dst) && fits_in(src),
+        Op::Bin { dst, a, b, .. } => fits_in(dst) && fits_in(a) && fits_in(b),
+        Op::BinK { dst, a, .. } => fits_in(dst) && fits_in(a),
+        Op::CmpK { dst, a, .. } => fits_in(dst) && fits_in(a),
+        Op::Cmp { dst, a, b, .. } => fits_in(dst) && fits_in(a) && fits_in(b),
+        Op::Call {
+            dst, argc, args, ..
+        } => {
+            fits_in(dst)
+                && (argc as usize) <= CALL_ARGS
+                && args[..argc as usize].iter().all(|a| fits_in(*a))
+        }
+    });
+    // An edge inside the chain is checked for arity by the caller; an edge that
+    // leaves carries its target in the exit code, so the target must fit the
+    // immediate the stub writes.
+    let out = |t: u32| inside(t) || fits_in(t);
+    let ok_term = match &region.term {
+        Term::Ret => true,
+        Term::Jmp { target, args } => {
+            (*target == region.id
+                && args.len() == region.params.len()
+                && args.iter().all(|a| fits_in(*a)))
+                || (*target != region.id && fits_in(*target))
+                || inside(*target)
+        }
+        Term::Br {
+            cond,
+            then_region,
+            then_args,
+            else_region,
+            else_args,
+        } => {
+            fits_in(*cond)
+                && (*then_region != region.id
+                    || (then_args.len() == region.params.len()
+                        && then_args.iter().all(|a| fits_in(*a))))
+                && (*else_region != region.id
+                    || (else_args.len() == region.params.len()
+                        && else_args.iter().all(|a| fits_in(*a))))
+                && out(*then_region)
+                && out(*else_region)
+        }
+    };
+    if ok_ops && ok_term {
+        Some(())
+    } else {
+        None
+    }
+}
+
 impl Program {
     /// Compile one region, or answer `None` when the region uses something this
     /// generator does not emit. `None` is not an error: the VM interprets that
     /// region, as it did before this crate existed.
     pub fn compile(region: &Region) -> Option<Program> {
-        let r = Region::clone(region);
-        // Ids outside the register file would be an out-of-bounds access in
-        // generated code, so they are refused here rather than trusted.
-        let fits = |id: u32| (id as usize) < MAX_REGS;
-        let ok_ops = r.ops.iter().all(|op| match *op {
-            Op::Const { dst, .. } => fits(dst),
-            Op::Copy { dst, src } => fits(dst) && fits(src),
-            Op::Bin { dst, a, b, .. } => fits(dst) && fits(a) && fits(b),
-            Op::BinK { dst, a, .. } => fits(dst) && fits(a),
-            Op::Cmp { dst, a, b, .. } => fits(dst) && fits(a) && fits(b),
-            Op::Call {
-                dst, argc, args, ..
-            } => {
-                fits(dst)
-                    && (argc as usize) <= CALL_ARGS
-                    && args[..argc as usize].iter().all(|a| fits(*a))
-            }
-        });
-        let ok_term = match &r.term {
-            Term::Ret => true,
-            Term::Jmp { target, args } => {
-                (*target == r.id && args.len() == r.params.len() && args.iter().all(|a| fits(*a)))
-                    || (*target != r.id && fits(*target))
-            }
-            Term::Br {
-                cond,
-                then_region,
-                then_args,
-                else_region,
-                else_args,
-            } => {
-                fits(*cond)
-                    && (*then_region != r.id
-                        || (then_args.len() == r.params.len()
-                            && then_args.iter().all(|a| fits(*a))))
-                    && (*else_region != r.id
-                        || (else_args.len() == r.params.len()
-                            && else_args.iter().all(|a| fits(*a))))
-            }
-        };
-        if !ok_ops || !ok_term {
+        Program::compile_chain(std::slice::from_ref(region))
+    }
+
+    /// Compile a chain of regions into one body.
+    ///
+    /// The regions share the state's register file, so an edge whose target is in
+    /// the chain is not an exit: the arguments are stored into the target's
+    /// parameter slots (the target's entry loads them back), every value this
+    /// region holds in a register is published first, and control jumps to the
+    /// target's entry. An edge out of the chain is an exit, exactly as before.
+    pub fn compile_chain(regions: &[Region]) -> Option<Program> {
+        if regions.is_empty() {
             return None;
         }
-        let alloc = allocate(region);
-        let homes = &alloc.homes;
-        let calls = region.ops.iter().any(|op| matches!(op, Op::Call { .. }));
-        let mut asm = Asm::new();
-        asm.stack = calls;
-        asm.prologue(calls);
-        // Where an edge with a memory end re-enters: before the parameter loads,
-        // so the loads themselves perform the move.
-        let entry = asm.point();
-        // Region parameters start in their slots — that is where an edge or the
-        // caller left them — and are loaded once, before the body's entry label.
-        // A loop edge jumps *past* these loads, because by then the parameters are
-        // already in their registers and reloading would undo the edge's moves.
-        for &p in &region.params {
-            if let Loc::Reg(reg) = homes[p as usize] {
-                asm.mov_r_mem(reg, RBX, REGS_OFF + 8 * p as i32);
+        let ids: Vec<u32> = regions.iter().map(|r| r.id).collect();
+        for (i, id) in ids.iter().enumerate() {
+            if ids[..i].contains(id) {
+                // Two regions with one id: the label map would silently pick one.
+                return None;
             }
         }
-        // The label of the body's first instruction: a self-edge patched to this
-        // label is the loop. It must be taken *before* the body is emitted —
-        // taking it afterwards produced a jump straight to the terminator, i.e. a
-        // machine-code loop that never ran its body (found by the self-loop test).
-        let start = asm.start_label();
-        for (index, op) in region.ops.iter().enumerate() {
-            asm.step();
-            asm.op(*op, index as u64, &alloc);
+        let inside = |id: u32| ids.contains(&id);
+        // Every in-chain edge must pass exactly the target's parameters: that is
+        // what the store-to-slot hand-off does, and a mismatch would leave a
+        // parameter holding whatever the last iteration left there.
+        let arity_ok = regions.iter().all(|r| {
+            let ok = |t: u32, args: &[u32]| {
+                let Some(to) = regions.iter().find(|x| x.id == t) else {
+                    return true;
+                };
+                args.len() == to.params.len() && args.iter().all(|a| fits_in(*a))
+            };
+            match &r.term {
+                Term::Ret => true,
+                Term::Jmp { target, args } => ok(*target, args),
+                Term::Br {
+                    then_region,
+                    then_args,
+                    else_region,
+                    else_args,
+                    ..
+                } => ok(*then_region, then_args) && ok(*else_region, else_args),
+            }
+        });
+        if !arity_ok {
+            return None;
         }
-        asm.term(region, start, entry, &alloc);
+        let mut asm = Asm::new();
+        let calls = regions
+            .iter()
+            .any(|r| r.ops.iter().any(|op| matches!(op, Op::Call { .. })));
+        asm.stack = calls;
+        asm.prologue(calls);
+        // Every region is allocated before any body is emitted: an edge may hand
+        // values to a region whose body comes later, and the hand-off needs that
+        // region's homes.
+        let allocs: Vec<Alloc> = regions.iter().map(allocate).collect();
+        // One entry label per region, reserved up front: an edge from the first
+        // region may target the last one, whose position is not known yet.
+        let entries: Vec<usize> = regions.iter().map(|_| asm.label()).collect();
+        let starts: Vec<usize> = regions.iter().map(|_| asm.label()).collect();
+        let entry_of: Vec<(u32, usize, usize)> = ids
+            .iter()
+            .copied()
+            .zip(entries.iter().copied())
+            .zip(starts.iter().copied())
+            .map(|((id, entry), start)| (id, entry, start))
+            .collect();
+        for (k, region) in regions.iter().enumerate() {
+            check_region(region, &inside)?;
+            asm.labels[entries[k]] = Some(asm.code.len());
+            let alloc = &allocs[k];
+            let homes = &alloc.homes;
+            // The entry loads the parameters from their slots. A hand-off from
+            // another region jumps past these — the inline edge already placed the
+            // values — but not past the region marker: an exit's meaning is the
+            // plan of the region that took it.
+            for &p in &region.params {
+                if let Loc::Reg(reg) = homes[p as usize] {
+                    asm.mov_r_mem(reg, RBX, REGS_OFF + 8 * p as i32);
+                }
+            }
+            asm.labels[starts[k]] = Some(asm.code.len());
+            asm.mov_mem_imm32(RBX, FROM_OFF, region.id as i32);
+            for (index, op) in region.ops.iter().enumerate() {
+                asm.step();
+                asm.op(*op, index as u64, alloc);
+            }
+            let sib = Siblings {
+                labels: &entry_of,
+                regions,
+                allocs: &allocs,
+            };
+            let here = Emitting {
+                region,
+                alloc,
+                start: starts[k],
+                entry: entries[k],
+            };
+            asm.term(&here, &sib)?;
+        }
         asm.finish()
     }
 
@@ -894,8 +1043,31 @@ struct Block {
     moves: Vec<(Loc, Loc)>,
     /// `(slot displacement, register)` pairs an exit edge publishes first.
     spill: Vec<(i32, u8)>,
+    /// `(slot displacement, location)` pairs an in-chain edge stores after the
+    /// spill: the target region's parameters, taken from where this region holds
+    /// the arguments.
+    stores: Vec<(i32, Loc, u32)>,
     /// The label to jump to: the body for a loop, the stub for an exit.
     target: usize,
+}
+
+/// The region being emitted: its body, where its values live, and the two labels
+/// an edge may jump to — the body (a loop edge has already placed the values) and
+/// the entry (an edge through memory re-enters through the parameter loads).
+struct Emitting<'a> {
+    region: &'a Region,
+    alloc: &'a Alloc,
+    start: usize,
+    entry: usize,
+}
+
+/// The rest of the body an edge may hand off to: each region's entry and body
+/// labels (the body label skips the parameter loads the hand-off already did),
+/// the regions themselves, and where each region's values live.
+struct Siblings<'a> {
+    labels: &'a [(u32, usize, usize)],
+    regions: &'a [Region],
+    allocs: &'a [Alloc],
 }
 
 /// An out-of-line exit: what it reports, and where its code starts once patched.
@@ -922,23 +1094,9 @@ impl Asm {
         }
     }
 
-    /// The label for the top of the body, so a self-edge patches to it.
-    fn start_label(&mut self) -> usize {
-        let label = self.labels.len();
-        self.labels.push(Some(self.code.len()));
-        label
-    }
-
     fn label(&mut self) -> usize {
         let label = self.labels.len();
         self.labels.push(None);
-        label
-    }
-
-    /// A label already bound to the current position, without emitting a jump.
-    fn point(&mut self) -> usize {
-        let label = self.labels.len();
-        self.labels.push(Some(self.code.len()));
         label
     }
 
@@ -1023,6 +1181,21 @@ impl Asm {
             } => {
                 let args = args[..argc as usize].to_vec();
                 self.call(dst, token, &args, index, alloc);
+            }
+            Op::CmpK { dst, a, k, pred } => {
+                match homes[a as usize] {
+                    Loc::Reg(r) => self.cmp_r_r_imm(RCX, r, k),
+                    Loc::Slot => {
+                        self.mov_r_mem(RCX, RBX, slot(a));
+                        self.cmp_r_r_imm(RCX, RCX, k);
+                    }
+                }
+                self.setcc_r(cc_of(pred), AL);
+                self.movzx_r_r8(RAX, AL);
+                match homes[dst as usize] {
+                    Loc::Reg(d) => self.mov_r_r(d, RAX),
+                    Loc::Slot => self.mov_mem_r(RBX, slot(dst), RAX),
+                }
             }
             Op::Cmp { dst, a, b, pred } => {
                 // `cmp` reads one operand from memory in x86-64, but the encoder
@@ -1181,24 +1354,69 @@ impl Asm {
 
     /// Jump to `target`, emitting the edge's work out of line. Returns the label
     /// the caller's jump should use.
+    /// The control-transfer for one edge, out of line: either a hand-off to
+    /// another region of this body, an exit, or a loop back into this region.
+    /// `None` when the hand-off cannot be emitted safely; the whole body is then
+    /// refused and the VM interprets those regions.
     fn edge(
         &mut self,
-        region: &Region,
+        here: &Emitting<'_>,
         target: u32,
         args: &[u32],
-        start: usize,
-        entry: usize,
-        alloc: &Alloc,
-    ) -> usize {
-        let _ = args;
-        let homes = &alloc.homes[..];
-        let spilled = &alloc.spilled[..];
+        sib: &Siblings<'_>,
+    ) -> Option<usize> {
+        let region = here.region;
+        let homes = &here.alloc.homes[..];
+        let spilled = &here.alloc.spilled[..];
         if target != region.id {
+            if let Some(at) = sib.labels.iter().position(|(id, _, _)| *id == target) {
+                // An in-chain edge is one parallel assignment: every parameter of
+                // the target receives its argument at once. Register-to-register
+                // pairs go through the cycle-safe mover the loop edge has always
+                // used; a parameter that lives in memory is stored, which is only
+                // safe when no other pair still has to *read* that slot — a
+                // permutation of the region's own parameters (`f(a, b) -> f(b, a)`)
+                // would otherwise lose a value. That case is refused.
+                let to = &sib.allocs[at];
+                let mut moves: Vec<(Loc, Loc)> = Vec::new();
+                let mut stores: Vec<(i32, Loc, u32)> = Vec::new();
+                for (param, arg) in sib.regions[at]
+                    .params
+                    .iter()
+                    .copied()
+                    .zip(args.iter().copied())
+                {
+                    match (to.homes[param as usize], homes[arg as usize]) {
+                        (Loc::Reg(d), Loc::Reg(s)) => moves.push((Loc::Reg(d), Loc::Reg(s))),
+                        (_, src) => stores.push((slot(param), src, arg)),
+                    }
+                }
+                let written: Vec<i32> = stores.iter().map(|(d, _, _)| *d).collect();
+                if stores
+                    .iter()
+                    .any(|(_, src, arg)| matches!(src, Loc::Slot) && written.contains(&slot(*arg)))
+                {
+                    return None;
+                }
+                // A value this region holds in a register has to be in its slot
+                // before control leaves it: a later region may read an id this one
+                // defined, and reads come from the slots.
+                let spill: Vec<(i32, u8)> =
+                    spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
+                let label = self.label();
+                self.blocks.push(Block {
+                    label,
+                    moves,
+                    spill,
+                    stores,
+                    target: sib.labels[at].2,
+                });
+                return Some(label);
+            }
             // An exit: the caller binds the next region's parameters from slots,
-            // so every argument is published before the stub runs.
-            // Every allocated value is published, not only the arguments: the
-            // caller writes back the plan's defined values, and it reads them
-            // from these slots.
+            // so every argument is published before the stub runs. Every allocated
+            // value is published, not only the arguments: the caller writes back
+            // the plan's defined values, and it reads them from these slots.
             let spill: Vec<(i32, u8)> = spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
             let stub = self.stub(EXIT_EDGE, u64::from(target), 0, 0, Vec::new());
             let label = self.label();
@@ -1206,12 +1424,13 @@ impl Asm {
                 label,
                 moves: Vec::new(),
                 spill,
+                stores: Vec::new(),
                 target: stub,
             });
-            return label;
+            return Some(label);
         }
         if args.is_empty() {
-            return start;
+            return Some(here.start);
         }
         let moves: Vec<(Loc, Loc)> = region
             .params
@@ -1228,24 +1447,26 @@ impl Asm {
             .iter()
             .all(|(d, s)| matches!(d, Loc::Reg(_)) && matches!(s, Loc::Reg(_)))
         {
-            (moves, Vec::new(), start)
+            (moves, Vec::new(), here.start)
         } else {
             let spill = spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
-            (Vec::new(), spill, entry)
+            (Vec::new(), spill, here.entry)
         };
         let label = self.label();
         self.blocks.push(Block {
             label,
             moves,
             spill,
+            stores: Vec::new(),
             target,
         });
-        label
+        Some(label)
     }
 
-    fn term(&mut self, region: &Region, start: usize, entry: usize, alloc: &Alloc) {
-        let homes = &alloc.homes[..];
-        let spilled = &alloc.spilled[..];
+    fn term(&mut self, here: &Emitting<'_>, sib: &Siblings<'_>) -> Option<()> {
+        let region = here.region;
+        let homes = &here.alloc.homes[..];
+        let spilled = &here.alloc.spilled[..];
         match &region.term {
             Term::Ret => {
                 // The caller reads the returned values and the write-backs from
@@ -1257,7 +1478,7 @@ impl Asm {
                 self.jmp(exit);
             }
             Term::Jmp { target, args } => {
-                let to = self.edge(region, *target, args, start, entry, alloc);
+                let to = self.edge(here, *target, args, sib)?;
                 self.jmp(to);
             }
             Term::Br {
@@ -1274,12 +1495,13 @@ impl Asm {
                         self.test_r_r(RCX, RCX);
                     }
                 }
-                let then_label = self.edge(region, *then_region, then_args, start, entry, alloc);
-                let else_label = self.edge(region, *else_region, else_args, start, entry, alloc);
+                let then_label = self.edge(here, *then_region, then_args, sib)?;
+                let else_label = self.edge(here, *else_region, else_args, sib)?;
                 self.jcc(5, then_label); // jne
                 self.jmp(else_label);
             }
         }
+        Some(())
     }
 
     fn finish(mut self) -> Option<Program> {
@@ -1305,9 +1527,21 @@ impl Asm {
             self.labels[label] = Some(at);
             let moves = self.blocks[i].moves.clone();
             let spill = self.blocks[i].spill.clone();
+            let stores = self.blocks[i].stores.clone();
             let target = self.blocks[i].target;
             for (disp, reg) in spill {
                 self.mov_mem_r(RBX, disp, reg);
+            }
+            // An in-chain hand-off: the arguments into the target's parameter
+            // slots. A source in memory goes through the scratch register.
+            for (disp, loc, src) in stores {
+                match loc {
+                    Loc::Reg(r) => self.mov_mem_r(RBX, disp, r),
+                    Loc::Slot => {
+                        self.mov_r_mem(SCRATCH, RBX, slot(src));
+                        self.mov_mem_r(RBX, disp, SCRATCH);
+                    }
+                }
             }
             if !self.emit_moves(&moves) {
                 // A cycle of register moves that the scratch registers could not
@@ -1558,6 +1792,28 @@ impl Asm {
         self.code.push(0xC0 | (4 << 3) | (src & 7));
     }
 
+    /// `cmp dst, k` where `dst` already holds the left operand.
+    ///
+    /// `cmp r/m64, imm32` sign-extends the literal, so a value above `i32::MAX`
+    /// would compare against a negative number; those go through `rdx` instead,
+    /// which is a work register and free here.
+    fn cmp_r_r_imm(&mut self, dst: u8, src: u8, k: u64) {
+        if dst != src {
+            self.mov_r_r(dst, src);
+        }
+        if k <= i32::MAX as u64 {
+            // REX.W 81 /7 id
+            let rex = 0x48 | u8::from(dst >= 8);
+            self.code.push(rex);
+            self.code.push(0x81);
+            self.code.push(0xF8 | (dst & 7));
+            self.code.extend_from_slice(&(k as i32).to_le_bytes());
+        } else {
+            self.mov_r_imm64(RDX, k);
+            self.cmp_r_r(dst, RDX);
+        }
+    }
+
     fn cmp_r_r(&mut self, a: u8, b: u8) {
         self.rex(true, b, a);
         self.code.push(0x39);
@@ -1747,6 +2003,7 @@ mod tests {
             value: 0,
             ctx: std::ptr::null_mut(),
             call: 0,
+            from: 0,
         });
         s.regs[0] = 7;
         s.regs[1] = 5;
@@ -2156,5 +2413,69 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A body of two regions: the loop is spread over a counter region and a
+    /// test region, so the loop edge leaves one region and comes back through
+    /// another. The hand-off stores the argument into the target's parameter
+    /// slot and jumps into its body, and the loop runs without leaving the body.
+    #[test]
+    fn a_body_holds_a_loop_spread_over_two_regions() {
+        let counter = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![Op::BinK {
+                dst: 1,
+                a: 0,
+                k: 1,
+                kind: BinKind::AddWrap,
+            }],
+            term: Term::Jmp {
+                target: 2,
+                args: vec![1],
+            },
+        };
+        let test = Region {
+            id: 2,
+            params: vec![2],
+            ops: vec![Op::CmpK {
+                dst: 3,
+                a: 2,
+                k: 5,
+                pred: CmpPred::Lt,
+            }],
+            term: Term::Br {
+                cond: 3,
+                then_region: 1,
+                then_args: vec![2],
+                else_region: 9,
+                else_args: vec![2],
+            },
+        };
+        let program = Program::compile_chain(&[counter, test]).expect("the chain compiles");
+        let mut s = state();
+        s.regs[0] = 0;
+        assert_eq!(program.run(&mut s), EXIT_EDGE);
+        assert_eq!(s.target, 9, "the test region left through its else arm");
+        assert_eq!(s.regs[2], 5, "the counter reached the bound");
+        assert_eq!(s.steps, 10, "five iterations, two steps each");
+        assert_eq!(s.from, 2, "the exit names the region that took it");
+    }
+
+    /// A body of one region is the shape the VM enters today; it must behave
+    /// exactly like the single-region compile it replaced.
+    #[test]
+    fn a_chain_of_one_region_is_a_region() {
+        let region = Region {
+            id: 4,
+            params: vec![0],
+            ops: vec![Op::Const { dst: 1, v: 5 }],
+            term: Term::Ret,
+        };
+        let program = Program::compile_chain(&[region]).expect("one region compiles");
+        let mut s = state();
+        assert_eq!(program.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[1], 5);
+        assert_eq!(s.from, 4);
     }
 }

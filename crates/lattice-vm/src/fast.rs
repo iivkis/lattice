@@ -37,7 +37,11 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 /// How many value ids a chain may address with an unboxed `[i128; N]`.
-pub(crate) const MAX_LOCALS: usize = 128;
+pub(crate) const MAX_LOCALS: usize = lattice_jit::MAX_REGS;
+
+/// The widest frame the interpreted chain can carry: its dirty set is a `u128`
+/// bitmask over value ids.
+pub(crate) const CHAIN_LOCALS: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Cmp {
@@ -127,6 +131,14 @@ pub(crate) enum FastOp {
         k: u64,
         kind: IntOp,
     },
+    /// `a <pred> k`: a comparison against a literal, which is what a tag query
+    /// over a document (`t == 2u64`) lowers to.
+    CmpK {
+        dst: u32,
+        a: u32,
+        k: u64,
+        pred: Cmp,
+    },
     Cmp {
         dst: u32,
         a: u32,
@@ -176,6 +188,12 @@ pub(crate) struct Body {
     /// own arm for that instruction — the same trap, the same effects, the same
     /// runtime primitives.
     pub calls: Vec<usize>,
+    /// The value ids whose lane is *not* a plain `u64`, sorted by id: a bool or
+    /// a pointer. The register file holds all three as one 64-bit word, but a
+    /// value leaving the region has to come back as the `Value` it was — a
+    /// `Value::Ptr` for a handle, a `Value::Bool` for a predicate — or a vector
+    /// handle would stop being a handle and a `bool` would become an integer.
+    pub kinds: Vec<(u32, Lane)>,
 }
 
 #[derive(Debug)]
@@ -189,6 +207,8 @@ pub(crate) struct FastPlan {
     pub term: FastTerm,
     /// The instruction indices of this region's `Call` ops (see `Body::calls`).
     pub calls: Vec<usize>,
+    /// The non-plain lanes (see `Body::kinds`).
+    pub kinds: Vec<(u32, Lane)>,
 }
 
 impl FastPlan {
@@ -231,6 +251,19 @@ impl FastPlan {
                         args: fixed,
                     }
                 }
+                FastOp::CmpK { dst, a, k, pred } => j::Op::CmpK {
+                    dst: *dst,
+                    a: *a,
+                    k: *k,
+                    pred: match pred {
+                        Cmp::Eq => j::CmpPred::Eq,
+                        Cmp::Ne => j::CmpPred::Ne,
+                        Cmp::Lt => j::CmpPred::Lt,
+                        Cmp::Le => j::CmpPred::Le,
+                        Cmp::Gt => j::CmpPred::Gt,
+                        Cmp::Ge => j::CmpPred::Ge,
+                    },
+                },
                 FastOp::Cmp { dst, a, b, pred } => j::Op::Cmp {
                     dst: *dst,
                     a: *a,
@@ -305,7 +338,7 @@ pub(crate) fn plan_function(
     let params: Vec<u32> = f
         .params
         .iter()
-        .filter(|(_, ty)| is_u64(ty))
+        .filter(|(_, ty)| is_lane(ty))
         .map(|(v, _)| *v)
         .collect();
     if width > MAX_LOCALS {
@@ -347,12 +380,27 @@ pub(crate) fn plan_function(
     // every iteration. A region that cannot loop is planned but never entered:
     // `fib` is one short compare region per call, and entering it regressed the
     // benchmark 17%.
+    // A region is entered when its own terminator comes back to it: then the whole
+    // loop runs unboxed inside one body, and one hand-over covers every
+    // iteration. A region that cannot loop is planned but never entered: `fib` is
+    // one short compare region per call, and entering it regressed the benchmark
+    // 17%.
+    //
+    // A loop *spread over several regions* is entered only when the regions of the
+    // cycle are compiled into one body: one entry per region costs more than
+    // interpreting the three instructions in between — the document walk went
+    // 66 → 168 ms, `docs/BENCH.md` §2.23. `lattice_jit::Program::compile_chain`
+    // holds such a body and its own test executes one (`a_body_holds_a_loop_...`),
+    // but the VM does not build one yet: the exit contract (`JitState::from`, the
+    // plan of the region that left) needs a parity suite over multi-region bodies,
+    // and a half-proved body spent the walk's whole step budget instead. Until
+    // then a region of a spread cycle is planned, not entered.
     let mut enter = vec![false; top + 1];
     for (id, body) in bodies.into_iter().enumerate() {
         if let Some(body) = body {
-            let worth = long[id];
-            enter[id] = worth;
+            enter[id] = long[id] && successors(&body.term).contains(&(id as u32));
             plans[id] = Some(Rc::new(FastPlan {
+                kinds: body.kinds,
                 params: body.params,
                 ops: body.ops,
                 writes: body.writes,
@@ -362,6 +410,47 @@ pub(crate) fn plan_function(
         }
     }
     (plans, params, enter)
+}
+
+/// What a lane means when it leaves the register file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// A `u64`.
+    Int,
+    /// A `bool`, held as `0`/`1`.
+    Bool,
+    /// An arena offset.
+    Ptr,
+    /// `()`. It is a lane only so that a region which materialises the unit value
+    /// and moves on can be planned at all: the loop bodies of a query pass
+    /// contain such regions, and an unplannable region breaks the cycle the entry
+    /// decision looks for.
+    Unit,
+}
+
+/// Whether a value of this type is one 64-bit lane the register file can hold.
+///
+/// A pointer is: it is an arena offset, and the code never dereferences it — a
+/// memory access is a call into the runtime (`docs/JIT.md` §6.1), so the lane is
+/// opaque until the value leaves the region, where it is turned back into a
+/// `Value::Ptr`.
+pub(crate) fn is_lane(ty: &LirTy) -> bool {
+    is_u64(ty) || matches!(ty, LirTy::Ptr { .. } | LirTy::Bool | LirTy::Unit)
+}
+
+/// The lane a value of this type occupies, or `None` when it is not one word.
+fn lane_of(ty: &LirTy) -> Option<Lane> {
+    if is_u64(ty) {
+        Some(Lane::Int)
+    } else if matches!(ty, LirTy::Ptr { .. }) {
+        Some(Lane::Ptr)
+    } else if matches!(ty, LirTy::Bool) {
+        Some(Lane::Bool)
+    } else if matches!(ty, LirTy::Unit) {
+        Some(Lane::Unit)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn is_u64(ty: &LirTy) -> bool {
@@ -393,8 +482,19 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
     // seeded into it when the chain starts.
     let mut known: BTreeSet<u32> = r.params.iter().map(|(v, _)| *v).collect();
     known.extend(seeds.iter().copied());
-    if !r.params.iter().all(|(_, ty)| is_u64(ty)) {
+    if !r.params.iter().all(|(_, ty)| is_lane(ty)) {
         return None;
+    }
+    let mut kinds: Vec<(u32, Lane)> = Vec::new();
+    let note_kind = |v: u32, ty: &LirTy, kinds: &mut Vec<(u32, Lane)>| {
+        if let Some(kind) = lane_of(ty) {
+            if kind != Lane::Int && !kinds.iter().any(|(id, _)| *id == v) {
+                kinds.push((v, kind));
+            }
+        }
+    };
+    for (v, ty) in &r.params {
+        note_kind(*v, ty, &mut kinds);
     }
     let mut ops = Vec::new();
     let mut writes = Vec::new();
@@ -409,6 +509,11 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
             _ => r.result_of(i)?,
         };
         let op = match ins {
+            LirInstr::Const(LitVal::Unit, LirTy::Unit) => FastOp::Const { dst, v: 0 },
+            LirInstr::Const(LitVal::Bool(b), LirTy::Bool) => FastOp::Const {
+                dst,
+                v: u64::from(*b),
+            },
             LirInstr::Const(LitVal::Int(v), ty) if is_u64(ty) => FastOp::Const {
                 dst,
                 v: crate::machine::round_lit(&LitVal::Int(*v), ty) as u64,
@@ -451,6 +556,24 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
                 k,
                 lit_ty,
                 ty,
+            } if *ty == LirTy::Bool => {
+                let pred = Cmp::of(op)?;
+                if !known.contains(lhs) {
+                    return None;
+                }
+                FastOp::CmpK {
+                    dst,
+                    a: *lhs,
+                    k: crate::machine::round_lit(k, lit_ty) as u64,
+                    pred,
+                }
+            }
+            LirInstr::BinK {
+                op,
+                lhs,
+                k,
+                lit_ty,
+                ty,
             } if is_u64(ty) && is_u64(lit_ty) => {
                 if !known.contains(lhs) || !crate::machine::u64_op_supported(op) {
                     return None;
@@ -480,14 +603,14 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
                 // user function all keep exactly the semantics they had.
                 if *aggregate
                     || rets.len() != 1
-                    || !is_u64(&rets[0])
+                    || !matches!(lane_of(&rets[0]), Some(Lane::Int | Lane::Ptr | Lane::Bool))
                     || call_args.len() > lattice_jit::CALL_ARGS
                 {
                     return None;
                 }
                 let mut ids = Vec::with_capacity(call_args.len());
                 for (v, ty) in call_args {
-                    if !is_u64(ty) || !known.contains(v) {
+                    if !is_lane(ty) || !known.contains(v) {
                         return None;
                     }
                     ids.push(*v);
@@ -507,6 +630,19 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
         writes.push(dst);
         ops.push(op);
     }
+    for (i, ins) in r.instrs.iter().enumerate() {
+        let ty = match ins {
+            LirInstr::Const(_, ty) => Some(ty),
+            LirInstr::Bin { ty, .. } => Some(ty),
+            LirInstr::BinK { ty, .. } => Some(ty),
+            LirInstr::Call { rets, .. } => rets.first(),
+            _ => None,
+        };
+        if let (Some(ty), Some(dst)) = (ty, r.result_of(i)) {
+            note_kind(dst, ty, &mut kinds);
+        }
+    }
+    kinds.sort_by_key(|(id, _)| *id);
     let term = match &r.term {
         LirTerm::Ret(vals, writebacks) => {
             if !vals.iter().all(|v| known.contains(v)) {
@@ -557,6 +693,7 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
         _ => return None,
     };
     Some(Body {
+        kinds,
         params: r.params.iter().map(|(v, _)| *v).collect(),
         ops,
         writes,
@@ -754,5 +891,77 @@ mod tests {
                 "a call whose answer is not exactly one u64 is not planned"
             );
         }
+    }
+
+    /// A lane is a value one machine word wide whose meaning survives outside the
+    /// body: a `u64`, a `bool` (0/1) and an arena pointer. A region over a
+    /// vector's handle and a tag therefore plans, and the plan records what each
+    /// non-plain id is, so the value that leaves the body is a handle again and
+    /// not an integer.
+    #[test]
+    fn a_region_over_a_pointer_and_a_predicate_is_planned() {
+        use lattice_ast::core::{LitVal, RegionId};
+        let ptr = LirTy::Ptr {
+            to: Box::new(LirTy::int(8, false)),
+            mutable: false,
+        };
+        let region = LirRegion {
+            id: 1 as RegionId,
+            label: "y1".into(),
+            params: vec![(1, ptr.clone()), (2, LirTy::u64())],
+            instrs: vec![
+                // `t == 2u64`: the tag query a node walk is made of.
+                LirInstr::BinK {
+                    op: "cmp:Eq".into(),
+                    lhs: 2,
+                    k: LitVal::Int(2),
+                    lit_ty: LirTy::u64(),
+                    ty: LirTy::Bool,
+                },
+                LirInstr::Const(LitVal::Unit, LirTy::Unit),
+            ],
+            results: vec![Some(3), Some(4)],
+            term: LirTerm::Ret(vec![1, 3], Vec::new()),
+        };
+        let f = LirFn {
+            name: "f".into(),
+            core_hash: lattice_ast::Hash::zero(),
+            hash: lattice_ast::Hash::zero(),
+            params: vec![(0, ptr.clone())],
+            rets: vec![ptr.clone(), LirTy::Bool],
+            entry: 1,
+            regions: vec![region],
+            is_poll: false,
+            state_slots: Vec::new(),
+            calls: Vec::new(),
+        };
+        let (plans, params, enter) = plan_function(&f, 8);
+        let plan = plans[1].as_ref().expect("a pointer region is planned");
+        assert_eq!(
+            plan.kinds,
+            vec![(1, Lane::Ptr), (3, Lane::Bool), (4, Lane::Unit)],
+            "the handle, the predicate and the unit keep their meaning"
+        );
+        assert_eq!(plan.params, vec![1, 2], "both parameters are lanes");
+        assert!(
+            matches!(
+                plan.ops[0],
+                FastOp::CmpK {
+                    pred: Cmp::Eq,
+                    k: 2,
+                    ..
+                }
+            ),
+            "a tag query is a compare against a literal, not a materialised one"
+        );
+        assert_eq!(
+            params,
+            vec![0],
+            "the pointer parameter is a function parameter"
+        );
+        assert!(
+            !enter[1],
+            "a region with no loop in it is planned but not entered"
+        );
     }
 }

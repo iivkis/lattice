@@ -2271,6 +2271,24 @@ impl<'p> Machine<'p> {
     /// interpreted one: seed the register file from the slots, run, then put the
     /// frame back the way the interpreter would have left it and let
     /// `bind_region_from` do the edge.
+    /// A lane of the register file as the `Value` the interpreter would hold for
+    /// it. A pointer lane is an arena offset, not an integer: turning it into an
+    /// `Int` would make a vector handle stop being a handle the moment the region
+    /// leaves.
+    fn lane(plan: &crate::fast::FastPlan, id: u32, lane: u64) -> Value {
+        let kind = plan
+            .kinds
+            .binary_search_by_key(&id, |(id, _)| *id)
+            .ok()
+            .map(|at| plan.kinds[at].1);
+        match kind {
+            Some(crate::fast::Lane::Ptr) => Value::Ptr(lane as u32),
+            Some(crate::fast::Lane::Bool) => Value::Bool(lane != 0),
+            Some(crate::fast::Lane::Unit) => Value::Unit,
+            _ => Value::Int(i128::from(lane)),
+        }
+    }
+
     /// The callback generated code reaches for a `Call`: run the interpreter's own
     /// arm for the instruction the site names.
     ///
@@ -2325,10 +2343,15 @@ impl<'p> Machine<'p> {
             // the frame. Publishing the arguments here is the join between the two,
             // and it is the same place the values already are — the code wrote them
             // into their lanes on the way out.
-            for (arg, _) in args {
-                let lane = *arg as usize;
-                let value = state.regs.get(lane).copied().unwrap_or(0);
-                self.set_slot(*arg, Value::Int(i128::from(value)));
+            for (arg, ty) in args {
+                let lane = state.regs.get(*arg as usize).copied().unwrap_or(0);
+                let value = match ty {
+                    lattice_lir::lir::LirTy::Ptr { .. } => Value::Ptr(lane as u32),
+                    lattice_lir::lir::LirTy::Bool => Value::Bool(lane != 0),
+                    lattice_lir::lir::LirTy::Unit => Value::Unit,
+                    _ => Value::Int(i128::from(lane)),
+                };
+                self.set_slot(*arg, value);
             }
         }
         let answer = self.exec(instruction);
@@ -2377,6 +2400,23 @@ impl<'p> Machine<'p> {
         Some(region)
     }
 
+    /// The body compiled for a region.
+    ///
+    /// It is one region today. `lattice_jit::Program::compile_chain` holds a body
+    /// of several regions and its own tests execute one, but the VM does not build
+    /// one yet: the exit contract (`JitState::from`) needs a parity suite over
+    /// multi-region bodies first, and a half-proved body spent the document walk's
+    /// whole step budget instead of finishing it (`docs/BENCH.md` §2.23).
+    fn chain_regions(
+        &self,
+        index: usize,
+        region_id: u32,
+    ) -> Option<Vec<Option<lattice_jit::Region>>> {
+        let plan = self.fast.get(index)?.get(region_id as usize)?.as_ref()?;
+        let region = plan.jit_region(region_id)?;
+        Some(vec![self.resolve_calls(region, index, region_id, plan)])
+    }
+
     fn try_jit(
         &mut self,
         index: usize,
@@ -2396,10 +2436,10 @@ impl<'p> Machine<'p> {
                 // for this thread, so a program that runs the same region from a
                 // second `Machine` — `lat test` does that once per suite — does
                 // not encode the same bytes twice (J4).
-                let compiled = plan
-                    .jit_region(region_id)
-                    .and_then(|region| self.resolve_calls(region, index, region_id, plan))
-                    .and_then(|region| lattice_jit::compile_cached(&region));
+                let compiled = self
+                    .chain_regions(index, region_id)
+                    .and_then(|regions| regions.into_iter().collect::<Option<Vec<_>>>())
+                    .and_then(|regions| lattice_jit::compile_cached_chain(&regions));
                 if let Some(regions) = self.jit.get_mut(index) {
                     if let Some(entry) = regions.get_mut(region_id as usize) {
                         *entry = Some(compiled.clone());
@@ -2429,12 +2469,18 @@ impl<'p> Machine<'p> {
         {
             match self.get_slot(p)? {
                 Value::Int(i) => self.jit_state.regs[p as usize] = *i as u64,
+                Value::Ptr(a) => self.jit_state.regs[p as usize] = u64::from(*a),
+                Value::Bool(b) => self.jit_state.regs[p as usize] = u64::from(*b),
+                Value::Unit => self.jit_state.regs[p as usize] = 0,
                 _ => return Ok(None),
             }
         }
         for &param in &plan.params {
             match self.get_slot(param)? {
                 Value::Int(i) => self.jit_state.regs[param as usize] = *i as u64,
+                Value::Ptr(a) => self.jit_state.regs[param as usize] = u64::from(*a),
+                Value::Bool(b) => self.jit_state.regs[param as usize] = u64::from(*b),
+                Value::Unit => self.jit_state.regs[param as usize] = 0,
                 _ => return Ok(None),
             }
         }
@@ -2476,14 +2522,13 @@ impl<'p> Machine<'p> {
                 };
                 let mut values = Vec::with_capacity(rets.len());
                 for v in rets {
-                    values.push(Value::Int(i128::from(self.jit_state.regs[*v as usize])));
+                    let lane = self.jit_state.regs[*v as usize];
+                    values.push(Self::lane(plan, *v, lane));
                 }
                 let mut updates = Vec::with_capacity(writebacks.len());
                 for (i, v) in writebacks {
-                    updates.push((
-                        *i as usize,
-                        Value::Int(i128::from(self.jit_state.regs[*v as usize])),
-                    ));
+                    let lane = self.jit_state.regs[*v as usize];
+                    updates.push((*i as usize, Self::lane(plan, *v, lane)));
                 }
                 Ok(Some(FastExit::Return(values, updates)))
             }
@@ -2510,19 +2555,15 @@ impl<'p> Machine<'p> {
                     }
                 };
                 for id in &plan.writes {
-                    self.set_slot(
-                        *id,
-                        Value::Int(i128::from(self.jit_state.regs[*id as usize])),
-                    );
+                    let lane = self.jit_state.regs[*id as usize];
+                    self.set_slot(*id, Self::lane(plan, *id, lane));
                 }
                 // `bind_region_from` reads slots, not this executor's register
                 // file, so every argument the edge carries has to be visible as
                 // a slot first.
                 for id in &args {
-                    self.set_slot(
-                        *id,
-                        Value::Int(i128::from(self.jit_state.regs[*id as usize])),
-                    );
+                    let lane = self.jit_state.regs[*id as usize];
+                    self.set_slot(*id, Self::lane(plan, *id, lane));
                 }
                 let moves = if matches!(plan.term, crate::fast::FastTerm::Jmp { .. }) {
                     next.moves.jmp
@@ -2607,7 +2648,17 @@ impl<'p> Machine<'p> {
         }
         // A plan with a call is the second executor's: the interpreted chain has
         // no call path, so without the JIT the region is interpreted normally.
+        // A plan with a pointer lane is the second executor's for the same
+        // reason: the chain keeps values in `i128` and would hand a handle back
+        // as an integer.
         if !entry.calls.is_empty() {
+            return Ok(None);
+        }
+        // The chain's dirty set is a `u128` bitmask over value ids, so it owns
+        // the 128-id budget even though a plan may be wider (the JIT's register
+        // file is `MAX_REGS`). A wider function is planned and left to the
+        // interpreter by the chain.
+        if self.frame().width > crate::fast::CHAIN_LOCALS {
             return Ok(None);
         }
         let mut locals = [0u64; crate::fast::MAX_LOCALS];
@@ -2626,12 +2677,18 @@ impl<'p> Machine<'p> {
         {
             match self.get_slot(p)? {
                 Value::Int(i) => locals[p as usize] = *i as u64,
+                Value::Ptr(a) => locals[p as usize] = u64::from(*a),
+                Value::Bool(b) => locals[p as usize] = u64::from(*b),
+                Value::Unit => locals[p as usize] = 0,
                 _ => return Ok(None),
             }
         }
         for &param in &entry.params {
             match self.get_slot(param)? {
                 Value::Int(i) => locals[param as usize] = *i as u64,
+                Value::Ptr(a) => locals[param as usize] = u64::from(*a),
+                Value::Bool(b) => locals[param as usize] = u64::from(*b),
+                Value::Unit => locals[param as usize] = 0,
                 _ => return Ok(None),
             }
         }
@@ -2664,6 +2721,17 @@ impl<'p> Machine<'p> {
                     FastOp::BinK { dst, a, k, kind } => {
                         let x = locals[*a as usize];
                         locals[*dst as usize] = fast_int(*kind, x, *k)?;
+                    }
+                    FastOp::CmpK { dst, a, k, pred } => {
+                        let (x, y) = (locals[*a as usize], *k);
+                        locals[*dst as usize] = u64::from(match pred {
+                            Cmp::Eq => x == y,
+                            Cmp::Ne => x != y,
+                            Cmp::Lt => x < y,
+                            Cmp::Le => x <= y,
+                            Cmp::Gt => x > y,
+                            Cmp::Ge => x >= y,
+                        });
                     }
                     FastOp::Cmp { dst, a, b, pred } => {
                         let (x, y) = (locals[*a as usize], locals[*b as usize]);
@@ -2752,7 +2820,8 @@ impl<'p> Machine<'p> {
                     while dirty != 0 {
                         let id = dirty.trailing_zeros();
                         dirty &= dirty - 1;
-                        self.set_slot(id, Value::Int(i128::from(locals[id as usize])));
+                        let value = Self::lane(&current, id, locals[id as usize]);
+                        self.set_slot(id, value);
                     }
                     self.bind_region_from(next.region, args, moves)?;
                     return Ok(Some(FastExit::Next(target)));
