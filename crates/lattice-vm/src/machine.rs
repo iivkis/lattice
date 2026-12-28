@@ -6,6 +6,7 @@
 //! value, a double free or an exhausted budget all become a [`Trap`], which the
 //! caller turns into a diagnostic.
 
+use crate::fast::{Cmp, FastOp, FastTerm, IntOp};
 use crate::value::{canonicalize_nan, Value};
 use crate::ARENA_ALIGN;
 use lattice_ast::core::RegionId;
@@ -16,6 +17,7 @@ use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, Lir
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// What stopped execution.
@@ -283,6 +285,78 @@ pub struct RunOutcome {
     pub zeroized: usize,
     /// True when the function suspended instead of returning (async `$poll`).
     pub pending: Option<u32>,
+}
+
+/// How an unboxed integer chain (`crate::fast`) hands control back.
+enum FastExit {
+    /// The chain left the region it was planned for; the region is already bound
+    /// and the interpreter continues from it.
+    Next(u32),
+    /// The chain reached a return, with the values the interpreter would return.
+    Return(Vec<Value>, Vec<(usize, Value)>),
+}
+
+/// One `u64` operation of a chain.
+///
+/// The semantics are `bin_u64`'s, written out because the point of a chain is
+/// not to call a function that matches an opcode name per execution. The two are
+/// held together by `crates/lattice-vm/src/fast.rs`'s differential test, which
+/// runs both over the boundary values of `u64` for every `IntOp`.
+#[inline]
+pub(crate) fn fast_int(kind: IntOp, x: i128, y: i128) -> Result<i128, Trap> {
+    const MASK: i128 = u64::MAX as i128;
+    let overflow = |value: i128| {
+        Err(Trap::Overflow {
+            value,
+            bits: 64,
+            signed: false,
+        })
+    };
+    match kind {
+        IntOp::AddTrap => {
+            let wide = x + y;
+            if wide > MASK {
+                overflow(wide)
+            } else {
+                Ok(wide)
+            }
+        }
+        IntOp::AddWrap => Ok((x + y) & MASK),
+        IntOp::SubTrap => {
+            let wide = x - y;
+            if wide < 0 {
+                overflow(wide)
+            } else {
+                Ok(wide)
+            }
+        }
+        IntOp::SubWrap => Ok((x - y) & MASK),
+        IntOp::MulTrap => {
+            let wide = x.wrapping_mul(y);
+            if (0..=MASK).contains(&wide) {
+                Ok(wide)
+            } else {
+                overflow(wide)
+            }
+        }
+        IntOp::MulWrap => Ok(x.wrapping_mul(y) & MASK),
+        IntOp::And => Ok(x & y),
+        IntOp::Or => Ok(x | y),
+        IntOp::Xor => Ok(x ^ y),
+        IntOp::Shl => {
+            if !(0..128).contains(&y) {
+                // `bin_u64` declines and the general path traps with this text.
+                return Err(Trap::Unsupported("shift out of range".into()));
+            }
+            Ok(x.wrapping_shl(y as u32) & MASK)
+        }
+        IntOp::Shr => {
+            if !(0..128).contains(&y) {
+                return Err(Trap::Unsupported("shift out of range".into()));
+            }
+            Ok(x >> y)
+        }
+    }
 }
 
 /// What `LAT_STATS` measures (`docs/DEBUGGING.md`), and nothing else.
@@ -721,6 +795,16 @@ pub struct Machine<'p> {
     /// address; one block per literal means a literal in a loop does not leak a
     /// block per iteration (D-01.5).
     text: std::collections::BTreeMap<Vec<u8>, u32>,
+    /// Per function, per region: the unboxed integer chain plan (`crate::fast`),
+    /// absent when the region is not all `u64` arithmetic. Decision made once,
+    /// in `new`, from the LIR itself.
+    fast: Vec<Vec<Option<Rc<crate::fast::FastPlan>>>>,
+    /// The `u64` function parameters a chain seeds from slots when it starts.
+    fast_params: Vec<Vec<u32>>,
+    /// Per function, per region: whether a chain there is worth the hand-over
+    /// from the interpreter (it loops, or it is long). One array lookup decides
+    /// it at region entry, before any plan is looked at.
+    fast_enter: Vec<Vec<bool>>,
 }
 
 impl crate::derive::DerivedHost for Machine<'_> {
@@ -828,9 +912,20 @@ impl<'p> Machine<'p> {
             out: Vec::new(),
             err: Vec::new(),
             text: std::collections::BTreeMap::new(),
+            fast: Vec::new(),
+            fast_params: Vec::new(),
+            fast_enter: Vec::new(),
         };
         machine.tables = tables;
         machine.widths = program.functions.iter().map(frame_width).collect();
+        // The chain plans are built from the same functions the machine will
+        // run, so `fast[i]` and `exec[i]` are the same function by construction.
+        for (f, width) in program.functions.iter().zip(machine.widths.clone()) {
+            let (plans, params, enter) = crate::fast::plan_function(f, width);
+            machine.fast.push(plans);
+            machine.fast_params.push(params);
+            machine.fast_enter.push(enter);
+        }
         machine.exec = program.functions.iter().collect();
         machine.by_name = by_name;
         machine.plans = plans;
@@ -1107,10 +1202,21 @@ impl<'p> Machine<'p> {
         // (`docs/BENCH.md` §2.6). Two instantiations of one source, which is the
         // same trade the docs already make for the timed mode: the instrumented
         // interpreter is a different program.
-        let outcome = if self.stats.is_some() {
-            self.run_body::<true>(index)
-        } else {
-            self.run_body::<false>(index)
+        // Three instantiations, not four: the instrumented one never runs a chain
+        // (`LAT_STATS` must count exactly what the interpreter counts), and a
+        // function with no enterable region gets a loop with the chain code
+        // compiled out entirely — that is what keeps a program whose regions are
+        // not chains from paying for the feature at all (`fib` and `structure`:
+        // 4–5% before this split, `docs/BENCH.md` §2.19).
+        let chains = self
+            .fast_enter
+            .get(index)
+            .is_some_and(|enter| enter.iter().any(|worth| *worth))
+            && !self.trace_vm;
+        let outcome = match (self.stats.is_some(), chains) {
+            (true, _) => self.run_body::<true, false>(index),
+            (false, true) => self.run_body::<false, true>(index),
+            (false, false) => self.run_body::<false, false>(index),
         };
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -1137,11 +1243,40 @@ impl<'p> Machine<'p> {
     }
 
     /// The instruction loop of one call, generic over the instrumentation.
-    fn run_body<const STATS: bool>(&mut self, index: usize) -> Result<RunOutcome, Trap> {
+    fn run_body<const STATS: bool, const FAST: bool>(
+        &mut self,
+        index: usize,
+    ) -> Result<RunOutcome, Trap> {
         let f = self.exec[index];
         let mut region_id = f.entry;
         let mut zeroized = 0usize;
         let outcome = loop {
+            if FAST
+                && self
+                    .fast_enter
+                    .get(index)
+                    .and_then(|enter| enter.get(region_id as usize))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                if let Some(exit) = self.try_fast(index, region_id)? {
+                    match exit {
+                        FastExit::Next(next) => {
+                            region_id = next;
+                            continue;
+                        }
+                        FastExit::Return(rets, updates) => {
+                            break Ok(RunOutcome {
+                                rets,
+                                updates,
+                                steps: self.steps,
+                                zeroized,
+                                pending: None,
+                            });
+                        }
+                    }
+                }
+            }
             let Some(r) = self.region_of(index, region_id) else {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
@@ -2033,6 +2168,171 @@ impl<'p> Machine<'p> {
             }
         })
     }
+
+    /// Run the unboxed integer chain that starts at `region_id`, if one exists.
+    ///
+    /// `Ok(None)` means "no plan": the region is not all `u64` arithmetic and the
+    /// usual loop interprets it. Otherwise the chain runs across as many planned
+    /// regions as its terminators reach, keeping every value in an `i128` array
+    /// instead of in a `Value` slot, and hands the frame back to the interpreter
+    /// in exactly the state the interpreter could have left it in — every value
+    /// the chain defined is written to its slot before control leaves.
+    ///
+    /// `LAT_STATS` and `LAT_TRACE_VM` never come here: the instrumented
+    /// interpreter is a different program by design (`docs/BENCH.md` §2.6), and
+    /// the trace observes every region entry.
+    fn try_fast(&mut self, index: usize, region_id: u32) -> Result<Option<FastExit>, Trap> {
+        let Some(entry) = self
+            .fast
+            .get(index)
+            .and_then(|plans| plans.get(region_id as usize))
+            .cloned()
+            .flatten()
+        else {
+            return Ok(None);
+        };
+        let mut locals = [0i128; crate::fast::MAX_LOCALS];
+        // The ids this chain defined, as a bit per value id: the write-back on
+        // exit is exactly this set, and a loop iteration must not grow it.
+        let mut dirty: u128 = 0;
+        // A chain may read a `u64` function parameter without it being passed as
+        // an edge argument (the environment is function-wide), and the entry
+        // region's own parameters were bound by the caller: both are read from
+        // their slots once, here.
+        for &p in self
+            .fast_params
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            match self.get_slot(p)? {
+                Value::Int(i) => locals[p as usize] = *i,
+                _ => return Ok(None),
+            }
+        }
+        for &param in &entry.params {
+            match self.get_slot(param)? {
+                Value::Int(i) => locals[param as usize] = *i,
+                _ => return Ok(None),
+            }
+        }
+        let mut current = entry;
+        loop {
+            for op in &current.ops {
+                self.steps += 1;
+                if self.steps > self.budget {
+                    return Err(Trap::Budget);
+                }
+                match op {
+                    FastOp::Const { dst, v } => {
+                        locals[*dst as usize] = *v;
+                    }
+                    FastOp::Copy { dst, src } => {
+                        locals[*dst as usize] = locals[*src as usize];
+                    }
+                    FastOp::Bin { dst, a, b, kind } => {
+                        let (x, y) = (locals[*a as usize], locals[*b as usize]);
+                        locals[*dst as usize] = fast_int(*kind, x, y)?;
+                    }
+                    FastOp::BinK { dst, a, k, kind } => {
+                        let x = locals[*a as usize];
+                        locals[*dst as usize] = fast_int(*kind, x, *k)?;
+                    }
+                    FastOp::Cmp { dst, a, b, pred } => {
+                        let (x, y) = (locals[*a as usize], locals[*b as usize]);
+                        locals[*dst as usize] = i128::from(match pred {
+                            Cmp::Eq => x == y,
+                            Cmp::Ne => x != y,
+                            Cmp::Lt => x < y,
+                            Cmp::Le => x <= y,
+                            Cmp::Gt => x > y,
+                            Cmp::Ge => x >= y,
+                        });
+                    }
+                }
+            }
+            for w in &current.writes {
+                dirty |= 1u128 << w;
+            }
+            let (target, args, moves) = match &current.term {
+                FastTerm::Ret { rets, writebacks } => {
+                    let mut values = Vec::with_capacity(rets.len());
+                    for v in rets {
+                        values.push(Value::Int(locals[*v as usize]));
+                    }
+                    let mut updates = Vec::with_capacity(writebacks.len());
+                    for (i, v) in writebacks {
+                        updates.push((*i as usize, Value::Int(locals[*v as usize])));
+                    }
+                    return Ok(Some(FastExit::Return(values, updates)));
+                }
+                FastTerm::Jmp { target, args } => (
+                    *target,
+                    args.as_slice(),
+                    self.region_of(index, *target).map_or(0, |r| r.moves.jmp),
+                ),
+                FastTerm::Br {
+                    cond,
+                    then_args,
+                    then_region,
+                    else_args,
+                    else_region,
+                } => {
+                    let taken = locals[*cond as usize] != 0;
+                    let (target, args) = if taken {
+                        (then_region, then_args)
+                    } else {
+                        (else_region, else_args)
+                    };
+                    let moves = self.region_of(index, *target).map_or(0, |r| {
+                        if taken {
+                            r.moves.then_arm
+                        } else {
+                            r.moves.else_arm
+                        }
+                    });
+                    (*target, args.as_slice(), moves)
+                }
+            };
+            let Some(next) = self.region_of(index, target) else {
+                return Err(Trap::Unsupported(format!("region {target} missing")));
+            };
+            let planned = self
+                .fast
+                .get(index)
+                .and_then(|plans| plans.get(target as usize))
+                .cloned()
+                .flatten();
+            match planned {
+                Some(plan) => {
+                    // The next region is planned too: its parameters are fresh SSA
+                    // ids, so they are filled from the array directly and no slot
+                    // is touched until the chain leaves.
+                    for (i, (param, _)) in next.region.params.iter().enumerate() {
+                        let value = match args.get(i) {
+                            Some(arg) => locals[*arg as usize],
+                            None => 0,
+                        };
+                        locals[*param as usize] = value;
+                        dirty |= 1u128 << param;
+                    }
+                    current = plan;
+                }
+                None => {
+                    // Leaving the chain: the frame goes back to the shape the
+                    // interpreter would have left it in, then the edge binds as
+                    // usual.
+                    while dirty != 0 {
+                        let id = dirty.trailing_zeros();
+                        dirty &= dirty - 1;
+                        self.set_slot(id, Value::Int(locals[id as usize]));
+                    }
+                    self.bind_region_from(next.region, args, moves)?;
+                    return Ok(Some(FastExit::Next(target)));
+                }
+            }
+        }
+    }
 }
 
 /// Bind a region's parameters from a jump's arguments.
@@ -2228,6 +2528,19 @@ pub(crate) fn reduce_op(
         .ok_or_else(|| Trap::Runtime("empty reduction".into()))
 }
 
+/// The integer a `Const`/`BinK` literal denotes, rounded exactly as the
+/// instruction would round it. Used by the unboxed chain planner
+/// (`crate::fast`), so a chain never re-derives a literal differently.
+pub(crate) fn round_lit(lit: &LitVal, ty: &LirTy) -> i128 {
+    round_to_width(lit_value(lit), ty).as_int().unwrap_or(0)
+}
+
+/// Whether `bin_u64` answers `op` for `u64`. The chain planner asks this once
+/// per instruction rather than trusting a list that could drift from `bin`.
+pub(crate) fn u64_op_supported(op: &str) -> bool {
+    bin_u64(op, 1, 1).is_some()
+}
+
 fn round_to_width(v: Value, ty: &LirTy) -> Value {
     if let (Value::Float(_), LirTy::Float { bits: 32 }) = (&v, ty) {
         return Value::float(v.as_float().unwrap_or(0.0) as f32 as f64);
@@ -2244,7 +2557,7 @@ fn round_to_width(v: Value, ty: &LirTy) -> Value {
 /// costs ~4 ns, so a `Bin` spending tens of nanoseconds on `strip_prefix` and
 /// `ends_with` before it adds two numbers is where the loop's time went).
 #[inline]
-fn bin_u64(op: &str, x: i128, y: i128) -> Option<Result<Value, Trap>> {
+pub(crate) fn bin_u64(op: &str, x: i128, y: i128) -> Option<Result<Value, Trap>> {
     const MASK: i128 = u64::MAX as i128;
     let trap = |width: i128| {
         Err(Trap::Overflow {

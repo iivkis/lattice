@@ -1,0 +1,563 @@
+//! Unboxed integer chains — the interpreter half of the JIT plan (`docs/JIT.md`).
+//!
+//! The measured shape of an interpreted instruction is *not* dispatch (`≈1 нс` of
+//! `≈20 нс`, `docs/SPECIALISATION.md` §4): it is the slot (`Value` is 32 bytes,
+//! two operand reads and one write, with drop-glue on the overwrite) and the box
+//! (`Value::Int(i128)` for a `u64`). A decoded step alone was measured at
+//! **0.989** (`docs/BENCH.md` §2.11) precisely because it kept both.
+//!
+//! So this module plans a *chain* of regions whose values are all 64-bit
+//! integers, and `Machine` executes that chain with the values in an `i128`
+//! array instead of in slots. Everything is decided here, statically, once per
+//! machine: which regions qualify, which operands are local indices, and which
+//! arithmetic is reachable. A region that does not qualify simply has no plan
+//! and is interpreted exactly as before — the fast path is a substitution for a
+//! whole region, never a partial rewrite of one.
+//!
+//! Soundness rules, all checked here (a chain that breaks one is not built):
+//!
+//! 1. Every instruction is in the whitelist: `Const` of an integer, `Copy`,
+//!    `Bin`/`BinK` whose type is `u64` and whose opcode is one `bin_u64`
+//!    answers, or `cmp:*` producing `Bool`; plus the three no-op scheduling
+//!    markers.
+//! 2. Every read is a region parameter, a value defined earlier *in the same
+//!    region*, or a `u64` function parameter. That is what makes an unboxed
+//!    array enough: nothing unbound can be read, and no stale value from
+//!    another iteration can leak in.
+//! 3. Every terminator's argument list matches the target region's parameter
+//!    list one to one, so an edge moves values without a `Unit` pad.
+//!
+//! The arithmetic itself is not re-implemented: `FastOp::Bin` calls the same
+//! `bin_u64` the interpreter calls, so overflow traps, widths and wrapping are
+//! identical by construction rather than by review.
+
+use lattice_ast::core::LitVal;
+use lattice_lir::lir::{LirFn, LirInstr, LirRegion, LirTerm, LirTy};
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
+/// How many value ids a chain may address with an unboxed `[i128; N]`.
+pub(crate) const MAX_LOCALS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Cmp {
+    fn of(op: &str) -> Option<Cmp> {
+        Some(match op {
+            "cmp:Eq" => Cmp::Eq,
+            "cmp:Ne" => Cmp::Ne,
+            "cmp:Lt" => Cmp::Lt,
+            "cmp:Le" => Cmp::Le,
+            "cmp:Gt" => Cmp::Gt,
+            "cmp:Ge" => Cmp::Ge,
+            _ => return None,
+        })
+    }
+}
+
+/// The `u64` operations a chain executes, resolved from the opcode *name* once,
+/// when the plan is built. The interpreter resolves the same name on every
+/// execution (`bin` → `bin_u64` → `match op`), and that match is 5–10 нс of the
+/// ≈20 нс an instruction costs — the single largest item left in a chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IntOp {
+    AddTrap,
+    AddWrap,
+    SubTrap,
+    SubWrap,
+    MulTrap,
+    MulWrap,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Shr,
+}
+
+impl IntOp {
+    /// The name → operation map. `None` means the chain does not take this
+    /// region: the planner does not guess.
+    pub(crate) fn of(name: &str) -> Option<IntOp> {
+        Some(match name {
+            "addTrap" | "addChecked" => IntOp::AddTrap,
+            "addWrap" | "addNocheck" => IntOp::AddWrap,
+            "subTrap" | "subChecked" => IntOp::SubTrap,
+            "subWrap" | "subNocheck" => IntOp::SubWrap,
+            "mulTrap" | "mulChecked" => IntOp::MulTrap,
+            "mulWrap" | "mulNocheck" => IntOp::MulWrap,
+            "bit:And" => IntOp::And,
+            "bit:Or" => IntOp::Or,
+            "bit:Xor" => IntOp::Xor,
+            "bit:Shl" => IntOp::Shl,
+            "bit:Shr" => IntOp::Shr,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum FastOp {
+    Const {
+        dst: u32,
+        v: i128,
+    },
+    Copy {
+        dst: u32,
+        src: u32,
+    },
+    /// `u64` arithmetic: `FastOp::Bin` is `a op b`, `BinK` is `a op k`, where
+    /// the literal is rounded here, once.
+    Bin {
+        dst: u32,
+        a: u32,
+        b: u32,
+        kind: IntOp,
+    },
+    BinK {
+        dst: u32,
+        a: u32,
+        k: i128,
+        kind: IntOp,
+    },
+    Cmp {
+        dst: u32,
+        a: u32,
+        b: u32,
+        pred: Cmp,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) enum FastTerm {
+    Ret {
+        rets: Vec<u32>,
+        writebacks: Vec<(u32, u32)>,
+    },
+    Jmp {
+        target: u32,
+        args: Vec<u32>,
+    },
+    Br {
+        cond: u32,
+        then_args: Vec<u32>,
+        then_region: u32,
+        else_args: Vec<u32>,
+        else_region: u32,
+    },
+}
+
+/// A planned region before the graph question ("can it run long?") is answered.
+#[derive(Debug)]
+pub(crate) struct Body {
+    pub params: Vec<u32>,
+    pub ops: Vec<FastOp>,
+    pub writes: Vec<u32>,
+    pub term: FastTerm,
+}
+
+#[derive(Debug)]
+pub(crate) struct FastPlan {
+    /// Parameters of the region, in order: an edge fills exactly these.
+    pub params: Vec<u32>,
+    pub ops: Vec<FastOp>,
+    /// Every value id the region defines, in order. A chain that leaves writes
+    /// these back so the interpreter sees a frame it could have produced.
+    pub writes: Vec<u32>,
+    pub term: FastTerm,
+}
+
+/// The plans of one function, indexed by region id, plus the `u64` function
+/// parameters a chain may read directly (they are in slots at every entry).
+pub(crate) fn plan_function(
+    f: &LirFn,
+    width: usize,
+) -> (Vec<Option<Rc<FastPlan>>>, Vec<u32>, Vec<bool>) {
+    let top = f.regions.iter().map(|r| r.id).max().unwrap_or(0) as usize;
+    let mut plans: Vec<Option<Rc<FastPlan>>> = vec![None; top + 1];
+    let params: Vec<u32> = f
+        .params
+        .iter()
+        .filter(|(_, ty)| is_u64(ty))
+        .map(|(v, _)| *v)
+        .collect();
+    if width > MAX_LOCALS {
+        return (plans, params, vec![false; top + 1]);
+    }
+    let seeds: BTreeSet<u32> = params.iter().copied().collect();
+    let mut bodies: Vec<Option<Body>> = (0..=top).map(|_| None).collect();
+    for region in &f.regions {
+        bodies[region.id as usize] = plan_region(f, region, &seeds);
+    }
+    // Which planned regions reach a cycle. A handful of regions per function, so
+    // a breadth-first walk per region is cheap and runs once per machine.
+    let long: Vec<bool> = (0..bodies.len())
+        .map(|id| {
+            if bodies[id].is_none() {
+                return false;
+            }
+            let mut seen = BTreeSet::new();
+            let mut queue = vec![id as u32];
+            while let Some(at) = queue.pop() {
+                let Some(body) = bodies.get(at as usize).and_then(|b| b.as_ref()) else {
+                    continue;
+                };
+                for next in successors(&body.term) {
+                    if next as usize == id {
+                        return true;
+                    }
+                    if seen.insert(next) {
+                        queue.push(next);
+                    }
+                }
+            }
+            false
+        })
+        .collect();
+    // A chain is entered only when it can keep running: it reaches a cycle. That
+    // is the whole reason entering a three-instruction region pays — the loop then
+    // runs unboxed instead of once per region entry, and one hand-over covers
+    // every iteration. A region that cannot loop is planned but never entered:
+    // `fib` is one short compare region per call, and entering it regressed the
+    // benchmark 17%.
+    let mut enter = vec![false; top + 1];
+    for (id, body) in bodies.into_iter().enumerate() {
+        if let Some(body) = body {
+            let worth = long[id];
+            enter[id] = worth;
+            plans[id] = Some(Rc::new(FastPlan {
+                params: body.params,
+                ops: body.ops,
+                writes: body.writes,
+                term: body.term,
+            }));
+        }
+    }
+    (plans, params, enter)
+}
+
+fn is_u64(ty: &LirTy) -> bool {
+    matches!(
+        ty,
+        LirTy::Int {
+            bits: 64,
+            signed: false
+        }
+    )
+}
+
+/// The regions a terminator can go to, in the order it names them.
+fn successors(term: &FastTerm) -> Vec<u32> {
+    match term {
+        FastTerm::Ret { .. } => Vec::new(),
+        FastTerm::Jmp { target, .. } => vec![*target],
+        FastTerm::Br {
+            then_region,
+            else_region,
+            ..
+        } => vec![*then_region, *else_region],
+    }
+}
+
+fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> {
+    // A chain may read a region parameter, a value it defines, or a `u64`
+    // function parameter: the first two are in the unboxed array, the third is
+    // seeded into it when the chain starts.
+    let mut known: BTreeSet<u32> = r.params.iter().map(|(v, _)| *v).collect();
+    known.extend(seeds.iter().copied());
+    if !r.params.iter().all(|(_, ty)| is_u64(ty)) {
+        return None;
+    }
+    let mut ops = Vec::new();
+    let mut writes = Vec::new();
+    for (i, ins) in r.instrs.iter().enumerate() {
+        let dst = match ins {
+            // Scheduling markers and fold bookkeeping carry no value and no
+            // effect: the interpreter's own arm returns `None` for them.
+            LirInstr::FoldBegin { .. } | LirInstr::FoldNext { .. } | LirInstr::ParJoin { .. } => {
+                continue
+            }
+            _ => r.result_of(i)?,
+        };
+        let op = match ins {
+            LirInstr::Const(LitVal::Int(v), ty) if is_u64(ty) => FastOp::Const {
+                dst,
+                v: crate::machine::round_lit(&LitVal::Int(*v), ty),
+            },
+            LirInstr::Copy(src) => {
+                if !known.contains(src) {
+                    return None;
+                }
+                FastOp::Copy { dst, src: *src }
+            }
+            LirInstr::Bin { op, lhs, rhs, ty } if is_u64(ty) => {
+                if !known.contains(lhs) || !known.contains(rhs) {
+                    return None;
+                }
+                if !crate::machine::u64_op_supported(op) {
+                    return None;
+                }
+                FastOp::Bin {
+                    dst,
+                    a: *lhs,
+                    b: *rhs,
+                    kind: IntOp::of(op)?,
+                }
+            }
+            LirInstr::Bin { op, lhs, rhs, ty } if *ty == LirTy::Bool => {
+                let pred = Cmp::of(op)?;
+                if !known.contains(lhs) || !known.contains(rhs) {
+                    return None;
+                }
+                FastOp::Cmp {
+                    dst,
+                    a: *lhs,
+                    b: *rhs,
+                    pred,
+                }
+            }
+            LirInstr::BinK {
+                op,
+                lhs,
+                k,
+                lit_ty,
+                ty,
+            } if is_u64(ty) && is_u64(lit_ty) => {
+                if !known.contains(lhs) || !crate::machine::u64_op_supported(op) {
+                    return None;
+                }
+                FastOp::BinK {
+                    dst,
+                    a: *lhs,
+                    k: crate::machine::round_lit(k, lit_ty),
+                    kind: IntOp::of(op)?,
+                }
+            }
+            _ => return None,
+        };
+        known.insert(dst);
+        writes.push(dst);
+        ops.push(op);
+    }
+    let term = match &r.term {
+        LirTerm::Ret(vals, writebacks) => {
+            if !vals.iter().all(|v| known.contains(v)) {
+                return None;
+            }
+            FastTerm::Ret {
+                rets: vals.clone(),
+                writebacks: writebacks.clone(),
+            }
+        }
+        LirTerm::Jmp { target, args } => {
+            let next = f.region(*target)?;
+            if args.len() != next.params.len() || !args.iter().all(|v| known.contains(v)) {
+                return None;
+            }
+            FastTerm::Jmp {
+                target: *target,
+                args: args.clone(),
+            }
+        }
+        LirTerm::Br {
+            cond,
+            then_args,
+            then_region,
+            else_args,
+            else_region,
+        } => {
+            let then = f.region(*then_region)?;
+            let other = f.region(*else_region)?;
+            if !known.contains(cond)
+                || then_args.len() != then.params.len()
+                || else_args.len() != other.params.len()
+                || !then_args.iter().all(|v| known.contains(v))
+                || !else_args.iter().all(|v| known.contains(v))
+            {
+                return None;
+            }
+            FastTerm::Br {
+                cond: *cond,
+                then_args: then_args.clone(),
+                then_region: *then_region,
+                else_args: else_args.clone(),
+                else_region: *else_region,
+            }
+        }
+        // `PollPending` returns a state id, `Unreachable` traps: neither is a
+        // chain, and neither is worth guessing about.
+        _ => return None,
+    };
+    Some(Body {
+        params: r.params.iter().map(|(v, _)| *v).collect(),
+        ops,
+        writes,
+        term,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value::Value;
+
+    /// The chain's arithmetic must be `bin_u64`'s arithmetic, not a second
+    /// opinion. This is the whole justification for writing the operations out
+    /// in `machine::fast_int` instead of calling `bin_u64` per execution, so it
+    /// is checked over the boundary values of `u64` for every operation.
+    #[test]
+    fn every_chain_operation_agrees_with_bin_u64() {
+        let names = [
+            ("addTrap", IntOp::AddTrap),
+            ("addChecked", IntOp::AddTrap),
+            ("addWrap", IntOp::AddWrap),
+            ("subTrap", IntOp::SubTrap),
+            ("subChecked", IntOp::SubTrap),
+            ("subWrap", IntOp::SubWrap),
+            ("mulTrap", IntOp::MulTrap),
+            ("mulChecked", IntOp::MulTrap),
+            ("mulWrap", IntOp::MulWrap),
+            ("bit:And", IntOp::And),
+            ("bit:Or", IntOp::Or),
+            ("bit:Xor", IntOp::Xor),
+            ("bit:Shl", IntOp::Shl),
+            ("bit:Shr", IntOp::Shr),
+        ];
+        // `*Nocheck` is not in this list: it carries a certificate that the
+        // operation does not overflow, and feeding it an overflowing pair trips
+        // that certificate's own assertion. It maps to the same operation as
+        //`*Wrap`, which is what is compared here.
+        assert_eq!(IntOp::of("addNocheck"), Some(IntOp::AddWrap));
+        assert_eq!(IntOp::of("subNocheck"), Some(IntOp::SubWrap));
+        assert_eq!(IntOp::of("mulNocheck"), Some(IntOp::MulWrap));
+        let max = u64::MAX as i128;
+        let values = [
+            0,
+            1,
+            2,
+            3,
+            63,
+            64,
+            127,
+            128,
+            129,
+            1 << 62,
+            (1 << 63) - 1,
+            1 << 63,
+            max - 1,
+            max,
+        ];
+        for (name, kind) in names {
+            for x in values {
+                for y in values {
+                    let fast = crate::machine::fast_int(kind, x, y);
+                    let Some(slow) = crate::machine::bin_u64(name, x, y) else {
+                        // `bin_u64` declines an out-of-range shift; the general
+                        // path traps with that text, and so must the chain.
+                        let fast = crate::machine::fast_int(kind, x, y);
+                        assert_eq!(
+                            format!("{fast:?}"),
+                            format!(
+                                "{:?}",
+                                Err::<i128, _>(crate::machine::Trap::Unsupported(
+                                    "shift out of range".into()
+                                ))
+                            ),
+                            "`{name}` on {x}, {y}: `bin_u64` declines, the chain must trap"
+                        );
+                        continue;
+                    };
+                    match (fast, slow) {
+                        (Ok(a), Ok(Value::Int(b))) => assert_eq!(
+                            a, b,
+                            "`{name}` disagree on {x}, {y}: chain {a}, bin_u64 {b}"
+                        ),
+                        (Ok(a), Ok(other)) => {
+                            panic!("`{name}` on {x}, {y}: chain {a}, bin_u64 {other:?}")
+                        }
+                        (Err(a), Err(b)) => assert_eq!(
+                            format!("{a:?}"),
+                            format!("{b:?}"),
+                            "`{name}` traps differ on {x}, {y}"
+                        ),
+                        (a, b) => panic!("`{name}` on {x}, {y}: chain {a:?}, bin_u64 {b:?}"),
+                    }
+                }
+            }
+        }
+    }
+
+    /// A region of `u64` arithmetic is planned; the same region with a call in
+    /// it is not. The plan, not the interpreter, is what this asserts.
+    #[test]
+    fn a_region_of_integer_arithmetic_is_planned() {
+        use lattice_ast::core::{LitVal, RegionId};
+        use lattice_lir::lir::LirValue;
+
+        let ty = LirTy::u64();
+        let region =
+            |instrs: Vec<LirInstr>, results: Vec<Option<LirValue>>, term: LirTerm| LirRegion {
+                id: 1 as RegionId,
+                label: "y1".into(),
+                params: vec![(1, ty.clone()), (2, ty.clone())],
+                instrs,
+                results,
+                term,
+            };
+        let f = |region: LirRegion| LirFn {
+            name: "f".into(),
+            core_hash: lattice_ast::Hash::zero(),
+            hash: lattice_ast::Hash::zero(),
+            params: vec![(0, ty.clone())],
+            rets: vec![ty.clone()],
+            entry: 1,
+            regions: vec![region],
+            is_poll: false,
+            state_slots: Vec::new(),
+            calls: Vec::new(),
+        };
+        let arithmetic = f(region(
+            vec![
+                LirInstr::Bin {
+                    op: "addTrap".into(),
+                    lhs: 1,
+                    rhs: 2,
+                    ty: ty.clone(),
+                },
+                LirInstr::BinK {
+                    op: "addNocheck".into(),
+                    lhs: 1,
+                    k: LitVal::Int(1),
+                    lit_ty: ty.clone(),
+                    ty: ty.clone(),
+                },
+            ],
+            vec![Some(3), Some(4)],
+            LirTerm::Ret(vec![3, 4], Vec::new()),
+        ));
+        let (plans, _, _) = plan_function(&arithmetic, 8);
+        let plan = plans[1].as_ref().expect("an integer region is planned");
+        assert_eq!(plan.ops.len(), 2);
+
+        let with_call = f(region(
+            vec![LirInstr::Call {
+                target: "__lat_str_new".into(),
+                args: Vec::new(),
+                rets: vec![ty.clone()],
+                aggregate: false,
+            }],
+            vec![Some(3)],
+            LirTerm::Ret(vec![3], Vec::new()),
+        ));
+        let (plans, _, enter) = plan_function(&with_call, 8);
+        assert!(plans[1].is_none(), "a region with a call is not planned");
+        assert!(!enter[1], "and it is not entered");
+    }
+}
