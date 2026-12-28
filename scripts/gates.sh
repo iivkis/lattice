@@ -203,10 +203,15 @@ run "native-check (vm == llvm)" bash scripts/native-check.sh
 # cheap next to the workspace tests, and it is the step that would have caught D-69
 # and does catch D-67 today.
 run "cross (vm == native)" bash scripts/cross-check.sh
-# Три исполнителя на девяти бенчмарках: интерпретатор, машинный код и нативный
-# бинарник на одном входе, плюс программа, которая обязана упасть — ловушка в
-# машинном коде должна сообщать то же, что интерпретатор (D-100).
-run "tri (vm == jit == native)" bash scripts/tri-check.sh
+# Девять бенчмарков тремя способами — это **выборка**, и здесь она так и названа.
+# Улика «на каждой форме» — матрица по операциям в `workspace tests`
+# (`crates/lattice-vm/tests/op_semantics.rs`, `docs/JIT.md` §7.2): 13 операций и 6
+# предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
+# со сравнением текста ловушки и числа шагов. Выборка ловит то, чего матрица не
+# видит по построению, — соединения: рёбра, кадры, арену, границы `Vec` — и
+# программу, которая обязана упасть (ловушка в машинном коде должна сообщать то же,
+# что интерпретатор).
+run "tri sample (vm == jit == native)" bash scripts/tri-check.sh
 
 if [ "$quick" -eq 0 ]; then
     run "semantic suites" "$lat" test --suite all

@@ -211,6 +211,11 @@ audit 3, native 2, cross 0, suites 26, inventory 7, conformance 1+0). Если �
 - `cargo test --offline -p <crate> --lib <фильтр>` — один модуль (например
   `-p lattice-vm --lib strbuf`);
 - `cargo test --offline -p lattice-cli --test <файл>` — один файл тестов;
+- `cargo test --offline -p lattice-vm --test op_semantics` — **матрица по
+  операциям** (0.5 с): доказательство формы «один шаг машинного кода = один шаг
+  интерпретатора» по всем 13 операциям и 6 предикатам на решётке операндов
+  (`docs/JIT.md` §7.2). Это не выборка: если правка задела кодогенерацию, дешевле
+  начать отсюда, чем с `gates.sh`;
 - `lat test --suite <1..33>` — один приёмочный сьют;
 - `lat run prog.lat` и `lat build prog.lat --target llvm -o prog.bin` — одна
   программа в двух исполнителях; `LAT_JIT=0` убирает третий;

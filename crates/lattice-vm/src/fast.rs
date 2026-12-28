@@ -97,6 +97,50 @@ pub(crate) enum IntOp {
 }
 
 impl IntOp {
+    /// Every operation the chain and the machine code can execute, in the order
+    /// `ordinal` below numbers them.
+    ///
+    /// This is the table the equivalence claim is quantified over: `vm == jit` is a
+    /// lemma per row (`docs/JIT.md` §7.3), not a property of whole programs. The
+    /// table is complete *by construction* — `ordinal` matches `IntOp` with no `_`
+    /// arm, so a new operation does not compile until it is numbered there, and the
+    /// test `all_names_every_operation` then fails until it is listed here.
+    pub const ALL: [IntOp; 13] = [
+        IntOp::AddTrap,
+        IntOp::AddWrap,
+        IntOp::SubTrap,
+        IntOp::SubWrap,
+        IntOp::MulTrap,
+        IntOp::MulWrap,
+        IntOp::Div,
+        IntOp::Mod,
+        IntOp::And,
+        IntOp::Or,
+        IntOp::Xor,
+        IntOp::Shl,
+        IntOp::Shr,
+    ];
+
+    /// This operation's canonical LIR name — the one the planner accepts and the
+    /// emitter has a template for. Exhaustive on purpose (see `ALL`).
+    pub fn name(self) -> &'static str {
+        match self {
+            IntOp::AddTrap => "addTrap",
+            IntOp::AddWrap => "addWrap",
+            IntOp::SubTrap => "subTrap",
+            IntOp::SubWrap => "subWrap",
+            IntOp::MulTrap => "mulTrap",
+            IntOp::MulWrap => "mulWrap",
+            IntOp::Div => "div",
+            IntOp::Mod => "mod",
+            IntOp::And => "bit:And",
+            IntOp::Or => "bit:Or",
+            IntOp::Xor => "bit:Xor",
+            IntOp::Shl => "bit:Shl",
+            IntOp::Shr => "bit:Shr",
+        }
+    }
+
     /// The name → operation map. `None` means the chain does not take this
     /// region: the planner does not guess.
     pub(crate) fn of(name: &str) -> Option<IntOp> {
@@ -946,10 +990,54 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
     })
 }
 
+/// The canonical LIR names of every operation the chain and the machine code
+/// execute — one per `IntOp`, no duplicates (`IntOp::ALL`).
+///
+/// `tests/op_semantics.rs` runs the per-operation matrix over exactly this list,
+/// so the matrix cannot quietly cover a subset: the list comes from the enum, and
+/// the enum is closed by an exhaustive `match` (`IntOp::name`).
+pub fn op_table() -> Vec<&'static str> {
+    IntOp::ALL.iter().map(|op| op.name()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::value::Value;
+
+    /// The table lists every operation, once, in the order the compiler numbers
+    /// them. `ordinal` has no `_` arm: adding an `IntOp` stops the build here, and
+    /// then this test stops matching until the new operation joins `ALL`.
+    #[test]
+    fn all_names_every_operation() {
+        fn ordinal(op: IntOp) -> usize {
+            match op {
+                IntOp::AddTrap => 0,
+                IntOp::AddWrap => 1,
+                IntOp::SubTrap => 2,
+                IntOp::SubWrap => 3,
+                IntOp::MulTrap => 4,
+                IntOp::MulWrap => 5,
+                IntOp::Div => 6,
+                IntOp::Mod => 7,
+                IntOp::And => 8,
+                IntOp::Or => 9,
+                IntOp::Xor => 10,
+                IntOp::Shl => 11,
+                IntOp::Shr => 12,
+            }
+        }
+        for (at, op) in IntOp::ALL.into_iter().enumerate() {
+            assert_eq!(ordinal(op), at, "`ALL` must list every operation, in order");
+            assert_eq!(
+                IntOp::of(op.name()),
+                Some(op),
+                "`{}` does not round-trip through the planner's name map",
+                op.name()
+            );
+        }
+        assert_eq!(op_table().len(), IntOp::ALL.len(), "a name is listed twice");
+    }
 
     /// The chain's arithmetic must be `bin_u64`'s arithmetic, not a second
     /// opinion. This is the whole justification for writing the operations out

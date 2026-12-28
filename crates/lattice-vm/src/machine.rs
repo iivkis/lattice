@@ -1267,6 +1267,17 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// How many instructions this machine has executed.
+    ///
+    /// The equivalence claim counts on this number: a compiled region must charge
+    /// exactly one step per instruction it stands in for, so the same program run
+    /// by the interpreter and by machine code must report the same count
+    /// (`tests/op_semantics.rs`, `docs/JIT.md` §7.3). `LAT_STATS` prints it; this is
+    /// the same counter, for the gate.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
     /// The second executor's counters, when `LAT_JIT_STATS` asked for them.
     pub fn jit_stats(&self) -> Option<&JitStats> {
         self.jit_stats.as_ref()
@@ -3051,13 +3062,20 @@ impl<'p> Machine<'p> {
             }
             let (target, args, moves) = match &current.term {
                 FastTerm::Ret { rets, writebacks } => {
+                    // The same materialisation the compiled exit does: a lane is a
+                    // `u64`, and what it *is* — an integer, a pointer, a `bool` —
+                    // is the plan's `kinds`. Answering `Value::Int` here was the one
+                    // place the chain and machine code disagreed on a value's kind:
+                    // `pub fn main(n: u64) -> bool` with a loop in it printed `0`
+                    // under `LAT_JIT=0` and `false` under `LAT_JIT=1` (found by
+                    // `tests/op_semantics.rs`, `docs/JIT.md` §7.3).
                     let mut values = Vec::with_capacity(rets.len());
                     for v in rets {
-                        values.push(Value::Int(i128::from(locals[*v as usize])));
+                        values.push(Self::lane(&current, *v, locals[*v as usize]));
                     }
                     let mut updates = Vec::with_capacity(writebacks.len());
                     for (i, v) in writebacks {
-                        updates.push((*i as usize, Value::Int(i128::from(locals[*v as usize]))));
+                        updates.push((*i as usize, Self::lane(&current, *v, locals[*v as usize])));
                     }
                     return Ok(Some(FastExit::Return(values, updates)));
                 }
