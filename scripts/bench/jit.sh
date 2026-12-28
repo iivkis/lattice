@@ -82,6 +82,7 @@ BENCHES=(
     "string:30000:30000"
     "structure:700000:700000"
     "call:200000:200000"
+    "dom:20000:20000"
 )
 
 if [[ -n $only ]]; then

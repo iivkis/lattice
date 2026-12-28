@@ -113,6 +113,7 @@ BENCHES=(
     "string:30000:30000:push_str of 8 bytes per step"
     "structure:700000:700000:a Copy struct rebuilt every step"
     "call:200000:200000:a loop that calls a function every step"
+    "dom:20000:20000:walk a document of nodes twice"
 )
 
 if [[ -n $only ]]; then

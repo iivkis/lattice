@@ -370,6 +370,85 @@ pub fn main() -> i64 {
     assert_eq!(native("get", src), vm, "the two executors agree");
 }
 
+/// `v[i]` reads an element where the bounds obligation was discharged by the
+/// enclosing guard (DEVIATIONS D-98).
+///
+/// Until D-98 the read lowered to a raw `Op::Read` at the *handle*, which is the
+/// object `{len, cap, data, elem_size, kind}` — so `v[8]` read the header, `v[9]`
+/// left the object's 64 bytes and trapped, and both executors were wrong in the
+/// same way, which is why no differential test saw it. The read is now the same
+/// runtime builtin `Vec::get` answers with, and the two executors agree on the
+/// elements, the trap and the answer.
+#[test]
+fn index_reads_an_element_through_the_runtime() {
+    let src = r#"
+pub fn main(n: u64) -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  let mut i = 0u64;
+  while i < n {
+    v.push(i * 10u64);
+    i = i + 1u64;
+  }
+  let mut k = 0u64;
+  let mut acc = 0u64;
+  while k < n {
+    if k < v.len() {
+      acc = acc + v[k];
+    }
+    k = k + 1u64;
+  }
+  v.free();
+  acc as i64
+}
+"#;
+    let p = scratch("index_lir", src);
+    let o = lat(&["view", "--lir", p.to_str().unwrap()]);
+    let lir = stdout(&o);
+    assert!(
+        lir.contains("__lat_vec_at"),
+        "the element read is the runtime's: {lir}"
+    );
+    assert!(
+        !lir.contains("Load {"),
+        "and it is not a raw load at the handle: {lir}"
+    );
+    let p = scratch("index10", src);
+    let o = lat(&["run", p.to_str().unwrap(), "--arg", "10"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "450", "0+10+…+90");
+    let q = scratch("index9", src);
+    let o = lat(&["run", q.to_str().unwrap(), "--arg", "9"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(
+        stdout(&o).trim(),
+        "360",
+        "nine elements, and the block grew twice"
+    );
+}
+
+/// `v[i] = e` is refused rather than silently writing the handle's header: the
+/// vector runtime has no element-write accessor (DEVIATIONS D-98).
+#[test]
+fn index_assignment_into_a_vector_is_refused() {
+    let src = r#"
+pub fn main(n: u64) -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  v.push(n);
+  if 0u64 < v.len() {
+    v[0] = n + 1u64;
+  }
+  v.free();
+  n as i64
+}
+"#;
+    let out = check("index-store", src);
+    assert!(out.contains("VEC_ELEMENT"), "{out}");
+    assert!(
+        out.contains("no element write"),
+        "the refusal names the reason: {out}"
+    );
+}
+
 /// `pop(&mut self) -> Option[T]` takes the last element, in order, and reports
 /// `None` once the vector is empty — not a trap.
 #[test]

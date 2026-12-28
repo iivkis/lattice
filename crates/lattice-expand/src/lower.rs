@@ -224,6 +224,12 @@ enum IndexPlace {
         index: u32,
         elem_ty: Type,
         label: Label,
+        /// Whether the receiver is a runtime vector (`Vec`/`VecDeque`) rather
+        /// than an array. Their elements live in the vector runtime's own table,
+        /// not in the arena block behind the handle, so an element read is a
+        /// call into that runtime — a raw `Op::Read` at the handle would read
+        /// the header (DEVIATIONS D-98).
+        vec: bool,
     },
 }
 
@@ -11893,7 +11899,25 @@ impl<'a> Lowerer<'a> {
                             index,
                             elem_ty,
                             label,
-                        } => (base, index, elem_ty, label),
+                            vec,
+                        } => {
+                            if vec {
+                                // The vector runtime has no element-write
+                                // accessor: `xs[i] = e` would write the handle's
+                                // header. Refused rather than silently wrong
+                                // (DEVIATIONS D-98).
+                                return Err(Diagnostic::new(
+                                    ErrorCode::Type,
+                                    span,
+                                    "assigning into a `Vec` element is not supported: the \
+                                     vector runtime exposes no element write, so `xs[i] = e` \
+                                     would overwrite the handle's header; rebuild the vector \
+                                     with `push`/`insert`/`remove`/`pop` instead",
+                                )
+                                .with_subcode("VEC_ELEMENT"));
+                            }
+                            (base, index, elem_ty, label)
+                        }
                         IndexPlace::Slice(_) => {
                             return Err(Diagnostic::new(
                                 ErrorCode::Type,
@@ -18017,7 +18041,28 @@ impl<'a> Lowerer<'a> {
                 index,
                 elem_ty,
                 label,
+                vec,
             } => {
+                if vec {
+                    // A vector's elements are the runtime's, not the handle's:
+                    // `xs[i]` asks the same builtin `Vec::get` answers with, so
+                    // the trap for a hand-written out-of-range index is the same
+                    // one and the two executors read the same element.
+                    let v = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at".to_string()),
+                            nargs: 2,
+                        },
+                        vec![base, index],
+                        vec![],
+                    );
+                    self.annotate_call(v, vec![], vec![elem_ty.clone()], BTreeMap::new());
+                    return Ok(Typed {
+                        op: Operand::Value(v),
+                        ty: elem_ty,
+                        label,
+                    });
+                }
                 let v = self.emit_typed(
                     Op::Read {
                         ty: type_key(&elem_ty),
@@ -18180,6 +18225,7 @@ impl<'a> Lowerer<'a> {
         Ok(IndexPlace::Element {
             base,
             index: idx_op,
+            vec: vec_element(&r.ty).is_some(),
             elem_ty,
             label: r.label,
         })
@@ -21103,6 +21149,17 @@ fn buffer_capacity(ty: &Type) -> Option<lattice_ast::surface::Expr> {
 /// Element type of `DynVec[T, cap]`, through `own` and `&`.
 fn dynvec_element(ty: &Type) -> Option<Type> {
     if head_name(ty) != "DynVec" {
+        return None;
+    }
+    match type_args(ty).first()? {
+        TypeArg::Type(ty) => Some(ty.clone()),
+        _ => None,
+    }
+}
+
+/// Element type of `Vec[T]`/`VecDeque[T]`, through `own` and `&`.
+fn vec_element(ty: &Type) -> Option<Type> {
+    if !matches!(head_name(ty).as_str(), "Vec" | "VecDeque") {
         return None;
     }
     match type_args(ty).first()? {
