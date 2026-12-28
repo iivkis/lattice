@@ -49,7 +49,8 @@ symmetry between affordances, diagnostics that name the fix), treats module
 architecture as a checked property rather than a review habit, and describes one
 language for both ends: validated C-ABI binds at the bottom, and — instead of a
 new syntax for HTML/CSS — a typed UI library whose layout invariants are
-obligations, shipped to a browser as `.latb` with an IDL-checked host ABI.
+obligations, delivered to a browser as `.latb` with an IDL-checked host ABI (the
+direction, not shipped: today the executor is the native one, D-49).
 See [`docs/DIRECTION.md`](docs/DIRECTION.md) (Russian, like `STATUS.md`).
 
 ## Quick start
@@ -207,20 +208,23 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   literature says about the order of magnitude this VM is missing (Ertl & Gregg,
   Casey et al., Piumarta & Riccardi, and a 2026 static-types/bytecode paper with
   its cost model), measured against our own counters: a fifth to two fifths of
-  every instruction the VM executes is a literal load, so the next lever is the
-  instruction count at erasure (S1) rather than another nanosecond inside the
-  dispatch loop.
+  every instruction the VM executes is a literal load, so the lever was the
+  instruction count at erasure (S1, −34.7 % on `arith`) rather than another
+  nanosecond inside the dispatch loop — and S3/S4 are not built because their
+  effect is below the noise band.
 - [`docs/PIPELINE.md`](docs/PIPELINE.md) — the layers one program passes through
   (surface → Core SSMF → LIR → LLVM IR), what each one holds and drops, and the
-  `.latb` envelope byte for byte: which hash promises what, and why the payload
-  is the verified source rather than a bytecode.
+  `.latb` envelope byte for byte: which hash promises what, what the two payload
+  forms are (`FORMAT_VERSION=3` + source, and `LATTICE_LIR=2` + code, which is
+  what `build --target lbc` writes), and which of them the loader can check
+  without a frontend.
 - [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
   answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
   interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per
-  instruction), and the order of work that would close one order of magnitude:
-  the flat frame, borrowed operands, an aggregate moved across a region edge
-  rather than copied, `.latb` as an artifact, certificates — and a closed JIT
-  last, only when the profile blames dispatch rather than memory.
+  instruction), and what each speed lever bought: the flat frame, borrowed
+  operands, an aggregate moved across a region edge rather than copied, the
+  pre-computed payload, certificates — and the closed JIT last, plus the
+  measurement that rejected each of the eight things that did not work.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
