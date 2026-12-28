@@ -4,7 +4,7 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 47 записей `DEVIATIONS.md` (9 «не сделано», 32 «частично», 6 «осознанно»)
+> 49 записей `DEVIATIONS.md` (11 «не сделано», 32 «частично», 6 «осознанно»)
 > при 46 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
@@ -200,6 +200,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
 - [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the eight `LAT_DUMP_*`/`LAT_TRACE_VM`
   switches and exactly what each prints.
+- [`docs/BENCH.md`](docs/BENCH.md) — VM against native, measured: the six
+  programs in `scripts/bench/`, the harness (`scripts/bench/run.sh`), the
+  numbers, and the three ceilings that set their sizes (step budget, arena,
+  the native stack at `-O0`).
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
