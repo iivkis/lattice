@@ -78,6 +78,20 @@ cd "$root" || exit 1
 
 export PATH="$HOME/.local/bin:$PATH"
 
+# One run at a time in one checkout. A second `gates.sh` does not fail loudly: it
+# blocks on Cargo's target-directory lock with no output at all, which is
+# indistinguishable from a hang — and that is exactly what an interrupted run
+# leaves behind (the runner dies, its `cargo test` children keep the lock). The
+# lock is held by an open descriptor, so it is released when this process dies.
+lock="${TMPDIR:-/tmp}/lattice-gates-$(printf '%s' "$root" | cksum | cut -d' ' -f1).lock"
+exec 9>"$lock" || exit 4
+if ! flock -n 9; then
+    echo "gates: another run in this checkout holds $lock" >&2
+    echo "gates: wait for it, or stop it — a longer timeout does not help:" >&2
+    echo "gates:   ps -eo pid,etimes,args | grep -E 'gates.sh|cargo' | grep -v grep" >&2
+    exit 4
+fi
+
 quick=0
 [ "${1:-}" = "--quick" ] && quick=1
 
@@ -99,9 +113,17 @@ run() {
     local log
     log=$(mktemp)
     local start end status rc row
-    # 240 s is ~25x the slowest step measured here (workspace tests, ~95 s), so a
-    # step that reaches it is stuck, not slow. `GATE_TIMEOUT` raises it.
-    local limit=${GATE_TIMEOUT:-240}
+    # 240 s is ~25x the slowest *measured* step (workspace tests, ~95 s on a warm
+    # target directory), so a step that reaches it is stuck, not slow. The steps
+    # that compile the tree are the exception: on a cold `target/` the same test
+    # step spends minutes in `rustc` before it runs anything, and a 240 s limit
+    # kills it while it is working. Those steps pass `LIMIT=`, which is
+    # `GATE_SLOW_TIMEOUT` (default 900 s) — and they print that they are compiling,
+    # so a run that is waiting is distinguishable from a run that has hung.
+    local limit=${LIMIT:-${GATE_TIMEOUT:-240}}
+    if [ -n "${LIMIT:-}" ]; then
+        echo "... $name: compiling, limit ${limit}s (a cold target directory is minutes)"
+    fi
     start=$(date +%s)
     timeout "$limit" "$@" >"$log" 2>&1
     rc=$?
@@ -151,8 +173,14 @@ run() {
     fi
 }
 
+# The steps that compile the tree: cold `target/` is minutes of `rustc`, not a
+# hang, so they get `GATE_SLOW_TIMEOUT` (default 900 s) instead of `GATE_TIMEOUT`.
+run_slow() {
+    LIMIT=${GATE_SLOW_TIMEOUT:-900} run "$@"
+}
+
 # The CLI binary is shared by every step below, so build it once.
-run "build (workspace)" cargo build --offline --workspace
+run_slow "build (workspace)" cargo build --offline --workspace
 
 # `cargo fmt` and `cargo clippy` are not in the PyPI wheel; these two scripts
 # assemble the same components from npm (`scripts/rust-toolchain.sh`) and run
@@ -162,11 +190,11 @@ run "clippy -D warnings" bash scripts/clippy-check.sh
 # The VM unit tests are one of the workspace targets, so the full profile runs
 # them once, inside `workspace tests`; the quick profile needs them on their own.
 if [ "$quick" -eq 1 ]; then
-    run "vm unit tests" cargo test --offline -p lattice-vm --lib
+    run_slow "vm unit tests" cargo test --offline -p lattice-vm --lib
 fi
 
 if [ "$quick" -eq 0 ]; then
-    run "workspace tests" cargo test --workspace --offline --all-targets
+    run_slow "workspace tests" cargo test --workspace --offline --all-targets
 fi
 
 run "audit-repo" "$lat" audit-repo
