@@ -900,6 +900,11 @@ impl Program {
                 entry: entries[k],
             };
             asm.term(&here, &sib)?;
+            // The edges this region's terminator made land right here, between it
+            // and the next region's body, so a loop reads in the order it runs.
+            if !asm.emit_blocks() {
+                return None;
+            }
         }
         asm.finish()
     }
@@ -1409,22 +1414,28 @@ impl Asm {
                     .copied()
                     .zip(args.iter().copied())
                     .collect();
+                // The hand-off goes through memory: the arguments are published
+                // into the target region's parameter slots and control re-enters at
+                // the entry label, so the parameter loads run and the target reads
+                // its parameters from its own allocation.
+                //
+                // A register-to-register hand-off was measured against this one and
+                // is not faster here: the walk's regions carry seven to nine
+                // parameters, the pool is eight registers, so most edges could not
+                // take it anyway — and the walk is now a sixth of what the same
+                // loop costs out of machine code, so there is nothing to buy
+                // (`docs/BENCH.md` §2.23). One shape, proven by the parity tests,
+                // is worth more than a second one nobody measured.
                 for (param, _) in &pairs {
                     if !self.written_params.contains(param) {
                         self.written_params.push(*param);
                     }
                 }
-                let spill: Vec<(i32, u8)> =
-                    spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
-                // The hand-off goes through memory, always: the arguments are
+                // Otherwise the hand-off goes through memory: the arguments are
                 // published into the target region's parameter slots and control
                 // re-enters at the entry label, so the parameter loads run and the
-                // target reads its parameters from its own allocation. Moving
-                // registers straight into the target's homes across two
-                // allocations looked cheaper, but it is a parallel assignment
-                // between two independent allocations — and it silently dropped
-                // the loop counter of `scripts/bench/dom.lat`'s walk, whose value
-                // then never advanced. One shape, provable by construction.
+                // target reads its parameters from its own allocation.
+                let spill: Vec<(i32, u8)> = Vec::new();
                 let stores: Vec<(i32, Loc, u32)> = pairs
                     .iter()
                     .map(|(param, arg)| (slot(*param), homes[*arg as usize], *arg))
@@ -1439,14 +1450,13 @@ impl Asm {
                 {
                     return None;
                 }
-                let (moves, target) = (Vec::new(), sib.labels[at].1);
                 let label = self.label();
                 self.blocks.push(Block {
                     label,
-                    moves,
+                    moves: Vec::new(),
                     spill,
                     stores,
-                    target,
+                    target: sib.labels[at].1,
                 });
                 return Some(label);
             }
@@ -1557,38 +1567,10 @@ impl Asm {
         self.pop_r(R12);
         self.pop_r(RBX);
         self.ret();
-        // Edges: publish what memory needs, move what registers can, then jump.
-        for i in 0..self.blocks.len() {
-            let at = self.code.len();
-            let label = self.blocks[i].label;
-            self.labels[label] = Some(at);
-            let moves = self.blocks[i].moves.clone();
-            let spill = self.blocks[i].spill.clone();
-            let stores = self.blocks[i].stores.clone();
-            let target = self.blocks[i].target;
-            for (disp, reg) in spill {
-                self.mov_mem_r(RBX, disp, reg);
-            }
-            // An in-chain hand-off: the arguments into the target's parameter
-            // slots. A source in memory goes through the scratch register.
-            for (disp, loc, src) in stores {
-                match loc {
-                    Loc::Reg(r) => self.mov_mem_r(RBX, disp, r),
-                    Loc::Slot => {
-                        self.mov_r_mem(SCRATCH, RBX, slot(src));
-                        self.mov_mem_r(RBX, disp, SCRATCH);
-                    }
-                }
-            }
-            if !self.emit_moves(&moves) {
-                // A cycle of register moves that the scratch registers could not
-                // resolve: the region is interpreted instead of guessed at.
-                return None;
-            }
-            // `target` is a *label*, not an offset: resolving it here and jumping
-            // to the resolved number was the bug that sent the loop to address -5
-            // (before the buffer) and overflowed the stack.
-            self.jmp(target);
+        // Edges left over: `compile_chain` drains them next to the body that made
+        // them; the single-region path pushes one and leaves it here.
+        if !self.emit_blocks() {
+            return None;
         }
         // Stubs.
         for i in 0..self.stubs.len() {
@@ -1625,6 +1607,47 @@ impl Asm {
             exits: true,
             written_params: self.written_params,
         })
+    }
+
+    /// Emit the pending edge blocks where they stand: right after the region that
+    /// made them.
+    ///
+    /// Not at the end of the buffer, which is where they used to go. A body of a
+    /// walk is a dozen small regions; every edge was a jump to the end of the code,
+    /// a jump back to a region in the middle, and the same again next iteration —
+    /// two taken branches and two runs through ~12 KB of instruction cache per
+    /// edge, per element. Emitted in place, an edge falls through into the region
+    /// after it and the loop reads as the loop it is.
+    fn emit_blocks(&mut self) -> bool {
+        let blocks = std::mem::take(&mut self.blocks);
+        for block in blocks {
+            let at = self.code.len();
+            self.labels[block.label] = Some(at);
+            for (disp, reg) in block.spill {
+                self.mov_mem_r(RBX, disp, reg);
+            }
+            // An in-chain hand-off: the arguments into the target's parameter
+            // slots. A source in memory goes through the scratch register.
+            for (disp, loc, src) in block.stores {
+                match loc {
+                    Loc::Reg(r) => self.mov_mem_r(RBX, disp, r),
+                    Loc::Slot => {
+                        self.mov_r_mem(SCRATCH, RBX, slot(src));
+                        self.mov_mem_r(RBX, disp, SCRATCH);
+                    }
+                }
+            }
+            if !self.emit_moves(&block.moves) {
+                // A cycle of register moves that the scratch registers could not
+                // resolve: the region is interpreted instead of guessed at.
+                return false;
+            }
+            // `target` is a *label*, not an offset: resolving it here and jumping
+            // to the resolved number was the bug that sent the loop to address -5
+            // (before the buffer) and overflowed the stack.
+            self.jmp(block.target);
+        }
+        true
     }
 
     /// Move the arguments of a loop edge into the parameters.
