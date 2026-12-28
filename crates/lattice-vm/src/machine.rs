@@ -2363,6 +2363,44 @@ impl<'p> Machine<'p> {
             ));
             return 1;
         };
+        // The vector builtins are what a walk calls per node per vector, and the
+        // generic path below charges each of them a `Vec` of arguments, a string
+        // dispatch and a `Value` round trip for a site that is already known: the
+        // instruction names the builtin and its arguments are lanes in the
+        // register file. Answer the two that a loop calls (`len`, `at`) straight
+        // from those lanes, through the same functions the interpreter's arms use
+        // — one bound, one trap, not two.
+        if let LirInstr::Call { target, args, .. } = instruction {
+            let arg = |at: usize| state.regs.get(args[at].0 as usize).copied().unwrap_or(0);
+            let answer = match (target.as_str(), args.len()) {
+                ("__lat_vec_at", 2) => Some(crate::vecbuf::element_at(
+                    self,
+                    arg(0) as u32,
+                    arg(1) as i128,
+                )),
+                ("__lat_vec_len", 1) => Some(crate::vecbuf::element_len(self, arg(0) as u32)),
+                _ => None,
+            };
+            if let Some(answer) = answer {
+                self.cursor = slot.plans as usize + token as usize;
+                return match answer {
+                    Ok(Value::Int(i)) => {
+                        state.value = i as u64;
+                        0
+                    }
+                    Ok(other) => {
+                        self.jit_pending = Some(Trap::Unsupported(format!(
+                            "a compiled vector read answered `{other:?}`"
+                        )));
+                        1
+                    }
+                    Err(trap) => {
+                        self.jit_pending = Some(trap);
+                        1
+                    }
+                };
+            }
+        }
         if let LirInstr::Call { args, .. } = instruction {
             // The compiled region keeps its values in the register file, which is
             // this crate's slot area for the run; the interpreter's call arm reads

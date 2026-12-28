@@ -172,6 +172,35 @@ fn reserve_one(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
     Ok(())
 }
 
+/// The live length of the arena vector `object`: the `len` builtin's answer.
+pub fn element_len(host: &dyn DerivedHost, object: u32) -> Result<Value, Trap> {
+    let len = read_u64(host, object, LEN_OFFSET)?;
+    Ok(Value::Int(i128::from(len)))
+}
+
+/// The element at `index` of the arena vector `object`.
+///
+/// One function, two callers: the interpreter's `at` and the machine code's
+/// inline read of the same builtin (`Machine::jit_call`). A second copy of the
+/// bound would be a second answer for a read past the end, so there is one.
+pub fn element_at(host: &mut dyn DerivedHost, object: u32, index: i128) -> Result<Value, Trap> {
+    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+    if index < 0 || index >= len {
+        return Err(Trap::OutOfBounds {
+            offset: index as usize,
+            len: len as usize,
+        });
+    }
+    let elements = host.vector_elements(object);
+    elements
+        .get(index as usize)
+        .cloned()
+        .ok_or(Trap::OutOfBounds {
+            offset: index as usize,
+            len: elements.len(),
+        })
+}
+
 /// Execute one `__lat_vec_*` builtin.
 pub fn execute(
     target: &str,
@@ -298,24 +327,7 @@ pub fn execute(
                 .as_int()
                 .ok_or_else(|| Trap::Runtime("`at` needs an integer index".into()))?;
             match &args[0] {
-                Value::Ptr(object) => {
-                    let len = read_u64(host, *object, LEN_OFFSET)? as i128;
-                    if index < 0 || index >= len {
-                        return Err(Trap::OutOfBounds {
-                            offset: index as usize,
-                            len: len as usize,
-                        });
-                    }
-                    let elements = host.vector_elements(*object);
-                    let value = elements
-                        .get(index as usize)
-                        .cloned()
-                        .ok_or(Trap::OutOfBounds {
-                            offset: index as usize,
-                            len: elements.len(),
-                        })?;
-                    Ok(DerivedResult::plain(value))
-                }
+                Value::Ptr(object) => Ok(DerivedResult::plain(element_at(host, *object, index)?)),
                 Value::Bytes(bytes) => {
                     // A negative index cannot select a byte, and `max(0)` keeps
                     // the offset reported by the trap non-negative.
@@ -449,8 +461,10 @@ pub fn execute(
         }
         "len" => {
             require(args, 1, operation)?;
+            if let Value::Ptr(object) = &args[0] {
+                return Ok(DerivedResult::plain(element_len(host, *object)?));
+            }
             let len = match &args[0] {
-                Value::Ptr(object) => read_u64(host, *object, LEN_OFFSET)?,
                 Value::Bytes(bytes) => bytes.len() as u64,
                 other => {
                     return Err(Trap::Unsupported(format!(

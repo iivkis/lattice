@@ -38,6 +38,78 @@ fn run(name: &str, src: &str) -> String {
     stdout(&o).trim().to_string()
 }
 
+/// The same program with machine code on: `LAT_JIT=1`, and the JIT's counters
+/// from `LAT_JIT_STATS=1` — a differential test whose right-hand side never
+/// entered a compiled body would compare the interpreter with itself.
+fn run_jit(name: &str, src: &str) -> (String, u64) {
+    let p = scratch(name, src);
+    let o = Command::new(BIN)
+        .args(["run", p.to_str().unwrap(), "--arg", "5"])
+        .env("LAT_JIT", "1")
+        .env("LAT_JIT_STATS", "1")
+        .output()
+        .expect("run lat");
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let err = String::from_utf8_lossy(&o.stderr).to_string();
+    let entries = err
+        .split_whitespace()
+        .position(|w| w == "entries")
+        .and_then(|at| err.split_whitespace().nth(at + 1))
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    (stdout(&o).trim().to_string(), entries)
+}
+
+/// An element read in compiled code answers what the interpreter answers.
+///
+/// A walk calls `__lat_vec_at` (and `__lat_vec_len` for the bound) once per
+/// element per vector, so the compiled path answers both straight from the
+/// register file instead of dispatching through the interpreter's `Call` arm
+/// (`Machine::jit_call`). That shortcut is only safe if it is the *same* read:
+/// the bound, the trap and the value all come from `vecbuf::element_at`. This
+/// test is what says so, on a program whose loop is a body — the counters must
+/// show the body was entered, or the two sides would be the same executor twice.
+#[test]
+fn a_compiled_walk_reads_what_the_interpreter_reads() {
+    let src = r#"
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    let mut xs: own Vec[u64] = Vec::new();
+    let mut i = 0u64;
+    while i < n {
+        xs.push(i * 3u64);
+        i = i + 1u64;
+    }
+    let mut sum = 0u64;
+    let mut hits = 0u64;
+    let mut k = 0u64;
+    while k < n {
+        if k < xs.len() {
+            let v = xs[k];
+            if v == k * 3u64 {
+                sum = sum + v;
+                hits = hits + 1u64;
+            }
+        }
+        k = k + 1u64;
+    }
+    xs.free();
+    println!("{} {} {}", sum, hits, n);
+}
+"#;
+    let plain = {
+        let p = scratch("walk-vm", src);
+        let o = lat(&["run", p.to_str().unwrap(), "--arg", "5"]);
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        stdout(&o).trim().to_string()
+    };
+    let (compiled, entries) = run_jit("walk-jit", src);
+    assert!(
+        entries > 0,
+        "no body was entered, so this test compared nothing: {compiled:?} vs {plain:?}"
+    );
+    assert_eq!(compiled, plain, "compiled and interpreted walks disagree");
+}
+
 fn check(name: &str, src: &str) -> String {
     let p = scratch(name, src);
     let o = lat(&["check", p.to_str().unwrap()]);
