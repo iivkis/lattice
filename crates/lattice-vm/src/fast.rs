@@ -186,6 +186,20 @@ pub(crate) enum FastOp {
         /// Index into `FastPlan::calls`.
         site: u32,
     },
+    /// `vec[index] = value`: store one packed lane where it lives. The JIT stores
+    /// inline while the index is inside the length and inside the arena; both
+    /// failures leave for the same runtime call `VecPush`'s slow path makes, so an
+    /// index past the length traps with the interpreter's `OutOfBounds`.
+    VecSet {
+        /// The vector handle: a `Ptr` lane.
+        vec: u32,
+        /// The element index: a `u64` lane.
+        index: u32,
+        /// The lane to store: a `u64` lane.
+        value: u32,
+        /// Index into `FastPlan::calls`.
+        site: u32,
+    },
     /// A plain function call whose arguments and result are `u64`. Only the
     /// second executor runs a region with one of these: the interpreted chain has
     /// no call path, so such a plan is left to the interpreter unless `LAT_JIT`
@@ -288,6 +302,17 @@ impl FastPlan {
                     dst: *dst,
                     vec: *vec,
                     index: *index,
+                },
+                FastOp::VecSet {
+                    vec,
+                    index,
+                    value,
+                    site,
+                } => j::Op::VecSet {
+                    vec: *vec,
+                    index: *index,
+                    value: *value,
+                    site: *site,
                 },
                 FastOp::VecPush { vec, value, site } => j::Op::VecPush {
                     vec: *vec,
@@ -666,6 +691,26 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
                 // `u64` the region knows. The runtime keeps what only it can do
                 // (grow the block), and the JIT calls it exactly when the block is
                 // full.
+                // A store of one packed lane is the same shape: a `Ptr` handle,
+                // a `u64` index the region knows and a `u64` value. The bound the
+                // front end discharged for the read is discharged for the write
+                // too, so the common path here is a store with two guards, and the
+                // runtime keeps what only it can answer (an index past the length,
+                // a handle that is not a live vector).
+                if target == "__lat_vec_set" && ids.len() == 3 {
+                    let handle = lane_of(&call_args[0].1) == Some(Lane::Ptr);
+                    let lane_index = is_u64(&call_args[1].1);
+                    let lane_value = is_u64(&call_args[2].1);
+                    if handle && lane_index && lane_value {
+                        ops.push(FastOp::VecSet {
+                            vec: ids[0],
+                            index: ids[1],
+                            value: ids[2],
+                            site,
+                        });
+                        continue;
+                    }
+                }
                 if target == "__lat_vec_push" && ids.len() == 2 {
                     let handle = lane_of(&call_args[0].1) == Some(Lane::Ptr);
                     if handle && is_u64(&call_args[1].1) {
