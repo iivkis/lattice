@@ -333,6 +333,17 @@ pub(crate) fn fast_int(kind: IntOp, x: u64, y: u64) -> Result<u64, Trap> {
             None => overflow(i128::wrapping_mul(x as i128, y as i128)),
         },
         IntOp::MulWrap => Ok(x.wrapping_mul(y)),
+        // Unsigned lanes only (`plan_region` refuses a signed region): a zero
+        // divisor is the interpreter's `DivisionByZero`, and every quotient fits
+        // because the operands are 64 bits wide.
+        IntOp::Div => match x.checked_div(y) {
+            Some(v) => Ok(v),
+            None => Err(Trap::DivisionByZero),
+        },
+        IntOp::Mod => match x.checked_rem(y) {
+            Some(v) => Ok(v),
+            None => Err(Trap::DivisionByZero),
+        },
         IntOp::And => Ok(x & y),
         IntOp::Or => Ok(x | y),
         IntOp::Xor => Ok(x ^ y),
@@ -2420,7 +2431,34 @@ impl<'p> Machine<'p> {
         }
         let answer = self.exec(instruction);
         state.steps = self.steps;
+        // Which instruction this is decides whether the answer has a lane to go
+        // to: a `Call` with `rets: []` answers `()`, and the region emitted no
+        // store for it (`lattice_jit::NO_VALUE`).
+        let void = self
+            .exec
+            .get(index)
+            .and_then(|f| f.region(region_id as lattice_ast::core::RegionId))
+            .and_then(|lir| {
+                let at = *sites.get(token as usize)?;
+                lir.instrs.get(at)
+            })
+            .is_some_and(|ins| matches!(ins, LirInstr::Call { rets, .. } if rets.is_empty()));
         match answer {
+            // A trap comes first: a call that answers `()` still traps, and the
+            // trap is the whole answer then.
+            Err(trap) => {
+                self.jit_pending = Some(trap);
+                1
+            }
+            // A call that answers `()` — `Vec::push` and the other runtime
+            // primitives with no result — publishes nothing: the region emitted
+            // no store for it (`lattice_jit::NO_VALUE`). The instruction itself
+            // still ran above, so its effects, its step charge and its traps are
+            // the interpreter's; what it answers is simply not read.
+            _ if void => {
+                state.value = 0;
+                0
+            }
             Ok(Some(Value::Int(value))) => {
                 state.value = value as u64;
                 0
@@ -2429,10 +2467,6 @@ impl<'p> Machine<'p> {
                 self.jit_pending = Some(Trap::Unsupported(
                     "a compiled call did not answer a `u64`".into(),
                 ));
-                1
-            }
-            Err(trap) => {
-                self.jit_pending = Some(trap);
                 1
             }
         }
@@ -2724,6 +2758,9 @@ impl<'p> Machine<'p> {
                 // The code detected the overflow but did not build the trap: the
                 // same `fast_int` the interpreted chain calls produces it, so the
                 // reported value is the interpreter's value bit for bit.
+                // The guard fired on a zero divisor. The trap is the interpreter's
+                // own value and needs nothing rebuilt from the operands.
+                lattice_jit::TRAP_DIV_ZERO => Err(Trap::DivisionByZero),
                 lattice_jit::TRAP_OVERFLOW => {
                     let at = self.jit_state.value as usize;
                     match plan.ops.get(at) {
@@ -3249,6 +3286,13 @@ pub(crate) fn bin_u64(op: &str, x: i128, y: i128) -> Option<Result<Value, Trap>>
             }
         }
         "mulWrap" | "mulNocheck" => Ok(Value::Int(x.wrapping_mul(y) & MASK)),
+        // Unsigned division and remainder, exact in `i128`: both operands are
+        // 64-bit, so the quotient fits and `y == 0` is the only edge. That edge
+        // is *not* answered here: a zero divisor is `Trap::DivisionByZero`, which
+        // this path cannot build (it only knows `Overflow`), so it returns `None`
+        // and the general path below raises the interpreter's own trap.
+        "div" if y != 0 => Ok(Value::Int(x / y)),
+        "mod" if y != 0 => Ok(Value::Int(x % y)),
         "cmp:Eq" => Ok(Value::Bool(x == y)),
         "cmp:Ne" => Ok(Value::Bool(x != y)),
         "cmp:Lt" => Ok(Value::Bool(x < y)),

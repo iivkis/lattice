@@ -176,32 +176,8 @@ fn a_compiled_loop_answers_what_the_interpreter_answers() {
     );
 }
 
-/// `fn sink(n: u64) -> ()`: a call that answers nothing, which is what makes
-/// region 1 unplannable — and what used to let a body be entered that could not
-/// hold the loop.
-fn sink() -> LirFn {
-    LirFn {
-        name: "sink".into(),
-        core_hash: Hash::zero(),
-        hash: Hash::zero(),
-        params: vec![(0, u64ty())],
-        rets: Vec::new(),
-        entry: 0,
-        regions: vec![region(
-            0,
-            vec![(0, u64ty())],
-            Vec::new(),
-            Vec::new(),
-            LirTerm::Ret(Vec::new(), Vec::new()),
-        )],
-        is_poll: false,
-        state_slots: Vec::new(),
-        calls: Vec::new(),
-    }
-}
-
 /// The same loop, with a region the planner cannot compile *inside* it:
-/// `while k < 1000 { sink(k); k = k + 1; }`.
+/// `while k < 1000 { <a float literal>; k = k + 1; }`.
 ///
 /// The compare and the increment still reach each other, so the planned regions
 /// alone look like a cycle — and that cycle was a body once. Every iteration then
@@ -210,6 +186,10 @@ fn sink() -> LirFn {
 /// same line for ever. A body that does not hold the whole loop is not entered at
 /// all (`fast::plan_function`), so this must answer exactly what the interpreter
 /// answers, with no region compiled.
+///
+/// The refused value used to be a call answering `()`; that is a plan op now, so
+/// the region holds a `f64` instead — a value that is not one 64-bit lane
+/// (`fast::lane_of`), which the planner will not guess about.
 #[test]
 fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
     let f = LirFn {
@@ -242,13 +222,11 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
             region(
                 1,
                 vec![(2, u64ty())],
-                vec![LirInstr::Call {
-                    target: "sink".into(),
-                    args: vec![(2, u64ty())],
-                    rets: Vec::new(),
-                    aggregate: false,
-                }],
-                vec![None],
+                vec![LirInstr::Const(
+                    lattice_ast::core::LitVal::Float(2.5),
+                    LirTy::Float { bits: 64 },
+                )],
+                vec![Some(9)],
                 LirTerm::Jmp {
                     target: 3,
                     args: vec![2],
@@ -283,7 +261,7 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
         calls: Vec::new(),
     };
     let program = LirProgram {
-        functions: vec![sink(), f],
+        functions: vec![f],
         ..LirProgram::default()
     };
     let interpreted = {

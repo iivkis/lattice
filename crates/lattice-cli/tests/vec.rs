@@ -41,7 +41,7 @@ fn run(name: &str, src: &str) -> String {
 /// The same program with machine code on: `LAT_JIT=1`, and the JIT's counters
 /// from `LAT_JIT_STATS=1` — a differential test whose right-hand side never
 /// entered a compiled body would compare the interpreter with itself.
-fn run_jit(name: &str, src: &str) -> (String, u64) {
+fn run_jit(name: &str, src: &str) -> (String, u64, u64) {
     let p = scratch(name, src);
     let o = Command::new(BIN)
         .args(["run", p.to_str().unwrap(), "--arg", "5"])
@@ -51,13 +51,22 @@ fn run_jit(name: &str, src: &str) -> (String, u64) {
         .expect("run lat");
     assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
     let err = String::from_utf8_lossy(&o.stderr).to_string();
-    let entries = err
-        .split_whitespace()
-        .position(|w| w == "entries")
-        .and_then(|at| err.split_whitespace().nth(at + 1))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0);
-    (stdout(&o).trim().to_string(), entries)
+    // `entries` counts body entries in the chain; `compiled` counts the regions
+    // the generator actually emitted machine code for. A region the generator
+    // refuses still runs in the interpreted chain, so a test that means "machine
+    // code ran" has to look at both.
+    let count = |word: &str| {
+        err.split_whitespace()
+            .position(|w| w == word)
+            .and_then(|at| err.split_whitespace().nth(at + 1))
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0)
+    };
+    (
+        stdout(&o).trim().to_string(),
+        count("entries"),
+        count("compiled"),
+    )
 }
 
 /// An element read in compiled code answers what the interpreter answers.
@@ -102,12 +111,64 @@ pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
         assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
         stdout(&o).trim().to_string()
     };
-    let (compiled, entries) = run_jit("walk-jit", src);
+    let (compiled, entries, regions) = run_jit("walk-jit", src);
     assert!(
-        entries > 0,
-        "no body was entered, so this test compared nothing: {compiled:?} vs {plain:?}"
+        entries > 0 && regions > 0,
+        "no machine code ran, so this test compared nothing: {compiled:?} vs {plain:?}"
     );
     assert_eq!(compiled, plain, "compiled and interpreted walks disagree");
+}
+
+/// A compiled build loop appends what the interpreted one appends.
+///
+/// `push` answers `()`, and for a long time that was enough for the planner to
+/// refuse every region of the builder: a loop whose body ends in a call with no
+/// result could not be a body, so the document was built in the interpreter while
+/// the walk over it ran in machine code (`docs/BENCH.md` §2.23). A void call is
+/// now a plan op with no destination (`lattice_jit::NO_VALUE`), and the arithmetic
+/// next to it — `%` and `/` — is emitted as `div`, guarded on a zero divisor. This
+/// test is the two executors on one build-and-walk program: the same elements, in
+/// the same order, and a body that was really entered.
+#[test]
+fn a_compiled_build_loop_pushes_what_the_interpreter_pushes() {
+    let src = r#"
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    let mut tag: own Vec[u64] = Vec::new();
+    let mut parent: own Vec[u64] = Vec::new();
+    let mut depth: own Vec[u64] = Vec::new();
+    let mut i = 0u64;
+    while i < n {
+        tag.push(i % 5u64);
+        parent.push(i / 4u64);
+        depth.push(i % 8u64);
+        i = i + 1u64;
+    }
+    let mut acc = 0u64;
+    let mut k = 0u64;
+    while k < n {
+        if k < tag.len() && k < parent.len() && k < depth.len() {
+            acc = acc + tag[k] * 100u64 + parent[k] * 10u64 + depth[k];
+        }
+        k = k + 1u64;
+    }
+    tag.free();
+    parent.free();
+    depth.free();
+    println!("{} {}", acc, n);
+}
+"#;
+    let plain = {
+        let p = scratch("build-vm", src);
+        let o = lat(&["run", p.to_str().unwrap(), "--arg", "5"]);
+        assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+        stdout(&o).trim().to_string()
+    };
+    let (compiled, entries, regions) = run_jit("build-jit", src);
+    assert!(
+        entries > 0 && regions > 0,
+        "no machine code ran, so this test compared nothing: {compiled:?} vs {plain:?}"
+    );
+    assert_eq!(compiled, plain, "compiled and interpreted builds disagree");
 }
 
 fn check(name: &str, src: &str) -> String {

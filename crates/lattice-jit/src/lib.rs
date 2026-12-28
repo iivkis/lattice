@@ -51,6 +51,12 @@ pub const EXIT_TRAP: u32 = 2;
 pub const TRAP_OVERFLOW: u64 = 1;
 /// The step budget ran out.
 pub const TRAP_BUDGET: u64 = 2;
+/// The divisor was zero: `TRAP_OVERFLOW`'s sibling, rebuilt by the caller.
+pub const TRAP_DIV_ZERO: u64 = 4;
+/// The destination of an instruction that defines no value: a call whose result
+/// is `()`. The region runs it for its effects and stores nothing, so the id is a
+/// marker the allocator and the emitter skip rather than a slot.
+pub const NO_VALUE: u32 = u32::MAX;
 /// A call's callee trapped. The trap itself is the VM's to name: it came from the
 /// interpreter, not from a guard this crate emitted.
 pub const TRAP_CALL: u64 = 3;
@@ -143,6 +149,12 @@ pub enum BinKind {
     MulTrap,
     /// `x * y`, wrapping.
     MulWrap,
+    /// `x / y` on unsigned lanes. A zero divisor is the interpreter's
+    /// `DivisionByZero`, not a machine fault: `div` raises `#DE`, so the guard
+    /// fires first and the trap is rebuilt on the Rust side.
+    Div,
+    /// `x % y` on unsigned lanes, same guard.
+    Mod,
     /// `x & y`.
     And,
     /// `x | y`.
@@ -346,8 +358,12 @@ fn live_ranges(region: &Region, keep_defined: bool) -> (Vec<usize>, Vec<bool>) {
     // the slot — which is how the document walk stopped advancing its counter.
     if keep_defined {
         for op in &region.ops {
-            last[defined(op) as usize] = end;
-            used[defined(op) as usize] = true;
+            let dst = defined(op);
+            if dst == NO_VALUE {
+                continue;
+            }
+            last[dst as usize] = end;
+            used[dst as usize] = true;
         }
     }
     (last, used)
@@ -466,6 +482,11 @@ fn allocate(region: &Region, keep_defined: bool) -> Alloc {
         }
         let op = &region.ops[i];
         let dst = defined(op);
+        if dst == NO_VALUE {
+            // A call whose answer is `()`: it has no home to give, and it has no
+            // register to hand over either.
+            continue;
+        }
         // A dying operand's register can become the destination (that is what
         // turns `dst = a op b` into one instruction on `a`), but only when the
         // instruction has no guard to reproduce from the slots.
@@ -749,7 +770,8 @@ fn check_region(region: &Region, inside: &dyn Fn(u32) -> bool) -> Option<()> {
         Op::Call {
             dst, argc, args, ..
         } => {
-            fits_in(dst)
+            // `NO_VALUE` is the call that answers `()`: there is no slot to bound.
+            (dst == NO_VALUE || fits_in(dst))
                 && (argc as usize) <= CALL_ARGS
                 && args[..argc as usize].iter().all(|a| fits_in(*a))
         }
@@ -1323,6 +1345,36 @@ impl Asm {
                 self.jcc(5, wide); // jne
                 self.mov_r_r(acc, RAX);
             }
+            BinKind::Div | BinKind::Mod => {
+                // `div` takes its dividend in rdx:rax and faults on a zero
+                // divisor, which would be a signal rather than the interpreter's
+                // `DivisionByZero` trap. The guard fires first, and the stub
+                // rebuilds the interpreter's trap; the dividend is zero-extended
+                // into rdx:rax, so no quotient can overflow the 64-bit result.
+                let zero = self.stub(EXIT_TRAP, 0, TRAP_DIV_ZERO, index, Vec::new());
+                self.test_r_r(src, src);
+                self.jcc(4, zero); // je
+                                   // The divisor cannot stay where it is: `div` reads rdx:rax, so
+                                   // rdx must be zeroed, and `src` is rdx whenever the second
+                                   // operand is a literal or a spilled value (`bin` loads both into
+                                   // it). It moves to rcx — a work register, never a home — and the
+                                   // dividend to rax. When `acc` *is* rcx (the destination spilled),
+                                   // the two moves swap order so the dividend is read first.
+                if acc == RCX {
+                    self.mov_r_r(RAX, RCX);
+                    self.mov_r_r(RCX, src);
+                } else {
+                    self.mov_r_r(RCX, src);
+                    self.mov_r_r(RAX, acc);
+                }
+                self.xor_r_r(RDX, RDX);
+                self.div_r(RCX);
+                // rdx holds the remainder and rax the quotient; neither is a home.
+                match kind {
+                    BinKind::Div => self.mov_r_r(acc, RAX),
+                    _ => self.mov_r_r(acc, RDX),
+                }
+            }
             BinKind::And => self.and_r_r(acc, src),
             BinKind::Or => self.or_r_r(acc, src),
             BinKind::Xor => self.xor_r_r(acc, src),
@@ -1379,11 +1431,13 @@ impl Asm {
         self.test_r_r(RAX, RAX);
         let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
         self.jcc(5, trapped); // jne
-        match homes[dst as usize] {
-            Loc::Reg(r) => self.mov_r_mem(r, RBX, VALUE_OFF),
-            Loc::Slot => {
-                self.mov_r_mem(RAX, RBX, VALUE_OFF);
-                self.mov_mem_r(RBX, slot(dst), RAX);
+        if dst != NO_VALUE {
+            match homes[dst as usize] {
+                Loc::Reg(r) => self.mov_r_mem(r, RBX, VALUE_OFF),
+                Loc::Slot => {
+                    self.mov_r_mem(RAX, RBX, VALUE_OFF);
+                    self.mov_mem_r(RBX, slot(dst), RAX);
+                }
             }
         }
     }
@@ -1856,6 +1910,13 @@ impl Asm {
         self.code.push(0xC0 | (4 << 3) | (src & 7));
     }
 
+    /// `div src`: rdx:rax / src, quotient in rax, remainder in rdx (`F7 /6`).
+    fn div_r(&mut self, src: u8) {
+        self.rex(true, 0, src);
+        self.code.push(0xF7);
+        self.code.push(0xC0 | (6 << 3) | (src & 7));
+    }
+
     /// `cmp dst, k` where `dst` already holds the left operand.
     ///
     /// `cmp r/m64, imm32` sign-extends the literal, so a value above `i32::MAX`
@@ -2260,6 +2321,79 @@ mod tests {
         assert_eq!(s.regs[2], 0, "the op after a trapped call never ran");
     }
 
+    /// A call whose answer is `()` — `Vec::push` — has no lane: the region runs
+    /// it for its effects and stores nothing, and the ops after it carry on.
+    #[test]
+    fn a_call_that_answers_nothing_stores_nothing() {
+        let region = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![
+                Op::Call {
+                    dst: NO_VALUE,
+                    token: 2,
+                    argc: 1,
+                    args: [0; CALL_ARGS],
+                },
+                Op::BinK {
+                    dst: 1,
+                    a: 0,
+                    k: 2,
+                    kind: BinKind::AddWrap,
+                },
+            ],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("a void call compiles");
+        let mut s = state();
+        s.regs[0] = 7;
+        let mut seen = None;
+        let mut call = |state: &mut JitState, token: u32| -> u64 {
+            seen = Some((token, state.regs[0]));
+            // A void call's answer is `()`, which the VM renders as "no value";
+            // putting something in `value` anyway must change nothing.
+            state.value = 41;
+            0
+        };
+        assert_eq!(program.run_with(&mut s, &mut call), EXIT_RETURN);
+        assert_eq!(seen, Some((2, 7)), "the argument was in its lane");
+        assert_eq!(s.regs[1], 9, "7 from the region, plus 2 after the call");
+    }
+
+    /// A call that answers `()` and traps still traps: the trap is the whole
+    /// answer, not something a missing destination can swallow.
+    #[test]
+    fn a_void_call_that_traps_leaves_through_the_trap_stub() {
+        let region = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![
+                Op::Call {
+                    dst: NO_VALUE,
+                    token: 1,
+                    argc: 0,
+                    args: [0; CALL_ARGS],
+                },
+                Op::BinK {
+                    dst: 3,
+                    a: 0,
+                    k: 1,
+                    kind: BinKind::AddWrap,
+                },
+            ],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("compiles");
+        let mut s = state();
+        let mut call = |state: &mut JitState, _token: u32| -> u64 {
+            state.value = 41;
+            1
+        };
+        assert_eq!(program.run_with(&mut s, &mut call), EXIT_TRAP);
+        assert_eq!(s.trap, TRAP_CALL);
+        assert_eq!(s.regs[3], 0, "the op after a trapped void call never ran");
+    }
+
     /// The step counter crosses the boundary in both directions: the callee sees
     /// what the region has charged, and what the callee charges survives the
     /// region's own cached copy. Without the flush the budget leaks; a leaked
@@ -2434,7 +2568,7 @@ mod tests {
             u64::MAX,
             u64::MAX - 3,
         ];
-        let cases: [(BinKind, BinFn); 9] = [
+        let cases: [(BinKind, BinFn); 11] = [
             (BinKind::AddTrap, |x: u64, y: u64| x.checked_add(y)),
             (BinKind::AddWrap, |x: u64, y: u64| Some(x.wrapping_add(y))),
             (BinKind::SubTrap, |x: u64, y: u64| x.checked_sub(y)),
@@ -2444,6 +2578,11 @@ mod tests {
             (BinKind::And, |x: u64, y: u64| Some(x & y)),
             (BinKind::Or, |x: u64, y: u64| Some(x | y)),
             (BinKind::Xor, |x: u64, y: u64| Some(x ^ y)),
+            // Division and remainder trap on a zero divisor, which is the
+            // interpreter's `DivisionByZero` rather than an overflow: the guard
+            // fires before `div` could raise a machine fault.
+            (BinKind::Div, |x: u64, y: u64| x.checked_div(y)),
+            (BinKind::Mod, |x: u64, y: u64| x.checked_rem(y)),
         ];
         for (kind, f) in cases {
             let region = Region {
@@ -2471,7 +2610,12 @@ mod tests {
                         }
                         None => {
                             assert_eq!(exit, EXIT_TRAP, "{kind:?} on {x}, {y} did not trap");
-                            assert_eq!(s.trap, TRAP_OVERFLOW);
+                            let want = if matches!(kind, BinKind::Div | BinKind::Mod) {
+                                TRAP_DIV_ZERO
+                            } else {
+                                TRAP_OVERFLOW
+                            };
+                            assert_eq!(s.trap, want, "{kind:?} on {x}, {y}");
                         }
                     }
                 }
