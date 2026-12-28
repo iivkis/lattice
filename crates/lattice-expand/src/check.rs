@@ -121,6 +121,58 @@ impl Expansion {
 }
 
 /// Expand and lower one module.
+/// The owned containers' `Free` impls, as source (§12.2; DEVIATIONS D-01.2).
+///
+/// A `Vec[T]` of elements the runtime cannot drop (`String`, `Vec` and `Copy`
+/// have runtime kinds; a nominal type does not) is released by draining it and
+/// freeing each element with `T::free`. That is a program, not a runtime entry
+/// point, so it is written here in the language it belongs to and lowers like
+/// any other item. `Copy` and `String`/`Vec` elements keep the runtime fast
+/// path; only a nominal element reaches these helpers.
+///
+/// The drain uses `take_last` rather than `pop` on purpose: `pop` builds an
+/// `Option[T]`, and an *uninstantiated* generic template that constructs an enum
+/// is refused by the layout check (`E5006`) — which would make every program
+/// that never needs drop glue fail.
+fn drop_glue_items() -> Vec<Item> {
+    // The parameter is on the *function*, not on an impl: a monomorphised
+    // `impl[T: Free] Free for Vec[T]` keeps `T` in its body (the erasure stage
+    // then has no layout for `Option[T]`), while a generic function is
+    // substituted correctly — measured, and the reason this is a free function.
+    // `#[allow_dead]`: the call sites are emitted by the lowering, not written
+    // in the program, so reachability cannot see the edge.
+    const SOURCE: &str = r#"
+#[allow_dead]
+pub fn __lat_drop_vec[T: Free](v: &mut Vec[T]) {
+  while !v.is_empty() {
+    let last = v.take_last();
+    last.free();
+  }
+}
+"#;
+    lattice_parser::parse_program(0, SOURCE).program.items
+}
+
+/// Drop the injected container helpers that no function calls (D-01.2).
+fn prune_unused_drop_helpers(funcs: &mut Vec<lattice_ast::core::CoreFn>) {
+    use lattice_ast::core::{CallTarget, Op};
+    let called: std::collections::BTreeSet<String> = funcs
+        .iter()
+        .flat_map(|function| function.regions.iter())
+        .flat_map(|region| region.instrs.iter())
+        .filter_map(|ins| match &ins.op {
+            Op::Call {
+                target: CallTarget::Builtin(name),
+                ..
+            } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    funcs.retain(|function| {
+        !function.name.starts_with("__lat_drop_") || called.contains(&function.name)
+    });
+}
+
 pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     let mut ex = Expansion::default();
 
@@ -163,6 +215,16 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
     name::check_coherence(&tree, &mut name_diags);
     name::check_glob_imports(&tree, &mut name_diags);
     ex.diagnostics.append(&mut name_diags);
+
+    // 3b. Element drop glue (§12.2, DEVIATIONS D-01.2). A container's element is
+    // released by the element type's own `Free` impl, which lives in the
+    // program — the runtime cannot call back into it — so the walk is a program
+    // too: `__lat_drop_vec` is written here, in the language, and monomorphised
+    // per element type. It joins the item list *after* the name tree is built:
+    // it is support code, not an item the program declares, so module rules
+    // about public items and anchors do not apply to it, and an unused helper is
+    // pruned below rather than reported as dead code.
+    expanded.extend(drop_glue_items());
 
     // 4. Types, predicates and layout.
     let types = TypeTable::build(&expanded);
@@ -354,6 +416,11 @@ pub fn expand_module(items: &[Item], config: &ExpandConfig) -> Expansion {
                 .then(a.message.cmp(&b.message))
         });
     }
+    // A drop helper nothing calls is not part of this program: `lat view` shows
+    // the program and not its support code, and an uninstantiated template that
+    // constructs an enum is refused by the layout check — an unused helper must
+    // not be able to fail a program it never touches (D-01.2).
+    prune_unused_drop_helpers(&mut lowered.funcs);
     ex.lowered = lowered;
     ex.items = expanded;
     ex.tree = tree;

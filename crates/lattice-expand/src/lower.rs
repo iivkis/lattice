@@ -12790,6 +12790,34 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Call the injected container helper (`__lat_drop_vec`) with the receiver's
+    /// own type as the instantiation (DEVIATIONS D-01.2).
+    fn emit_injected_drop(
+        &mut self,
+        name: &str,
+        receiver: u32,
+        receiver_ty: &Type,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let path = Path::new(vec![Ident::new(name, span)], span);
+        let Some(sig) = self.table.function(&self.module, &path).cloned() else {
+            return Err(Diagnostic::new(
+                ErrorCode::Erasure,
+                span,
+                format!("the drop helper `{name}` is missing from the expanded program"),
+            )
+            .with_subcode("VEC_ELEMENT"));
+        };
+        self.emit_function_call(
+            &sig.symbol,
+            &sig,
+            vec![receiver],
+            vec![receiver_ty.clone()],
+            span,
+        );
+        Ok(())
+    }
+
     fn emit_function_call(
         &mut self,
         symbol: &str,
@@ -13163,19 +13191,29 @@ impl<'a> Lowerer<'a> {
             )
             .with_subcode("VEC_ELEMENT"));
         }
+        self.refuse_nested_owned_container(&element, "Vec", "Vec", span)?;
+        // A nominal element is admitted when its `Free` impl is resolvable: the
+        // runtime owns nothing for it (kind 0) and the injected `__lat_drop_vec`
+        // drains the vector and frees each element with `T::free` (D-01.2).
         let Some(kind) = self
             .element_kind(&element)
             .or_else(|| self.element_copy_or_parameter(&element).then_some(0))
+            .or_else(|| {
+                self.method_signature(&element, "free")
+                    .is_some()
+                    .then_some(0)
+            })
         else {
             return Err(Diagnostic::new(
                 ErrorCode::Backend,
                 span,
                 format!(
-                    "`Vec[{}]` needs element drop glue, and this build has it only for \
-                     `String`, `Vec` and `Copy` elements (DEVIATIONS D-01.2): the elements of \
-                     a nominal type are released by that type's `Free` impl, which the vector \
-                     runtime cannot call",
-                    element.describe()
+                    "`Vec[{}]` needs element drop glue, and `{}` has no `Free` impl \
+                     (DEVIATIONS D-01.2): write `#[derive(Free)]` or `impl Free for {}` so \
+                     the vector can release its elements",
+                    element.describe(),
+                    element.describe(),
+                    element.strip_mode().describe()
                 ),
             )
             .with_subcode("VEC_ELEMENT"));
@@ -14013,8 +14051,62 @@ impl<'a> Lowerer<'a> {
                 }))
             }
             // `free(own self)` releases the element by its kind — the same path
-            // `Vec` uses, so `Box[String]` does not leak.
+            // `Vec` uses, so `Box[String]` does not leak. A nominal element has
+            // no runtime kind, so the element's own `Free` releases it here and
+            // kind 0 leaves the runtime nothing to do.
             "free" | "close" | "drop" => {
+                let region = receiver.describe();
+                self.refuse_nested_owned_container(&element, "Box", &region, span)?;
+                if self.element_needs_program_free(&element) {
+                    let Some(sig) = self.method_signature(&element, "free") else {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            format!(
+                                "`Box[{}]` cannot be released: `{}` has no `Free` impl, so \
+                                 nothing would free its element (DEVIATIONS D-01.2). Write \
+                                 `#[derive(Free)]` or `impl Free for {}`",
+                                element.describe(),
+                                element.describe(),
+                                element.strip_mode().describe()
+                            ),
+                        )
+                        .with_subcode("BOX_ELEMENT"));
+                    };
+                    // The element is released *through the live block* and the
+                    // block goes after it: `take` hands back an address into the
+                    // block it has just freed, which for an aggregate is a
+                    // dangling pointer (D-01.3 records the same defect on
+                    // `Box[aggregate]::take` in native). `at_last` keeps the
+                    // block alive for the element's own `Free`, which frees what
+                    // the element owns; `__lat_vec_free` then frees the block.
+                    let address = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("__lat_vec_at_last".to_string()),
+                            nargs: 1,
+                        },
+                        vec![ops[0]],
+                        vec![],
+                    );
+                    self.annotate_call(address, vec![], vec![element.clone()], BTreeMap::new());
+                    // A void call, annotated as one: the trait signature carries
+                    // `Self` as its result type, and passing that through would
+                    // type the call as returning the element.
+                    let freed = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin(sig.symbol.clone()),
+                            nargs: 1,
+                        },
+                        vec![address],
+                        vec![],
+                    );
+                    self.annotate_call(
+                        freed,
+                        vec![element.clone()],
+                        vec![Type::unit(span)],
+                        BTreeMap::new(),
+                    );
+                }
                 self.emit_void(
                     Op::Call {
                         target: CallTarget::Builtin("__lat_vec_free".to_string()),
@@ -14093,17 +14185,25 @@ impl<'a> Lowerer<'a> {
             })?,
             _ => value.ty.strip_mode().clone(),
         };
+        self.refuse_nested_owned_container(&element, "Box", "Box", span)?;
         let Some(kind) = self
             .element_kind(&element)
             .or_else(|| self.element_copy_or_parameter(&element).then_some(0))
+            .or_else(|| {
+                self.method_signature(&element, "free")
+                    .is_some()
+                    .then_some(0)
+            })
         else {
             return Err(Diagnostic::new(
                 ErrorCode::Backend,
                 span,
                 format!(
-                    "`Box[{}]` needs element drop glue, and this build has it only for \
-                     `String`, `Vec` and `Copy` elements (DEVIATIONS D-01.2)",
-                    element.describe()
+                    "`Box[{}]` needs element drop glue, and `{}` has no `Free` impl \
+                     (DEVIATIONS D-01.2): write `#[derive(Free)]` or `impl Free for {}`",
+                    element.describe(),
+                    element.describe(),
+                    element.strip_mode().describe()
                 ),
             )
             .with_subcode("BOX_ELEMENT"));
@@ -14146,6 +14246,60 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// Whether releasing the element needs the *program*: a nominal type whose
+    /// `Free` impl is ordinary code, which the runtime cannot call (D-01.2).
+    ///
+    /// `Copy` elements own nothing and `String`/`Vec` elements have a runtime
+    /// kind, so neither of them is this case.
+    fn element_needs_program_free(&self, element: &Type) -> bool {
+        // A container element inherits the question: the runtime frees a nested
+        // vector's block but cannot reach *its* elements, so `Vec[Vec[Bag]]`
+        // needs the program just as `Vec[Bag]` does (D-01.2).
+        if matches!(head_name(element).as_str(), "Vec" | "Box") {
+            if let Some(inner) = elem_of(element.strip_mode()) {
+                return self.element_needs_program_free(&inner);
+            }
+        }
+        self.element_kind(element).is_none() && !self.element_copy_or_parameter(element)
+    }
+
+    /// Whether the element is a container that itself needs program glue
+    /// (`Vec[Vec[Bag]]`, `Box[Vec[Bag]]`). Releasing such an element would need
+    /// `Free for Vec[T]`, and a monomorphised impl keeps `T` in its body, so the
+    /// erasure stage has no layout for it (D-01.2). Refused, not leaked.
+    fn element_is_nested_owned_container(&self, element: &Type) -> bool {
+        matches!(head_name(element).as_str(), "Vec" | "Box")
+            && elem_of(element.strip_mode())
+                .is_some_and(|inner| self.element_needs_program_free(&inner))
+    }
+
+    /// The one diagnostic for the nested case, so all three gates say the same
+    /// thing about the same program (D-01.2).
+    fn refuse_nested_owned_container(
+        &self,
+        element: &Type,
+        container: &str,
+        region: &str,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if !self.element_is_nested_owned_container(element) {
+            return Ok(());
+        }
+        Err(Diagnostic::new(
+            ErrorCode::Backend,
+            span,
+            format!(
+                "`{region}` holds `{}`, whose own elements are released by the program: a \
+                 container of containers that each own a resource needs `Free` on the inner \
+                 container, and this build cannot instantiate that (DEVIATIONS D-01.2). \
+                 Free the inner `{container}` yourself, or put it in a struct with \
+                 `#[derive(Free)]`",
+                element.describe()
+            ),
+        )
+        .with_subcode("VEC_ELEMENT"))
+    }
+
     /// What a vector element owns, as the runtime's element kind (D-01.2).
     ///
     /// `String` and `Vec` are heap objects of one shape, so releasing one is a
@@ -14180,23 +14334,42 @@ impl<'a> Lowerer<'a> {
         // `push` is a move, so it is sound for any element the front end let in.
         // `clear`/`free` have to release what the elements own, so they need an
         // element kind (D-01.2).
+        // `free`/`clear` reach the runtime only when the runtime knows how to
+        // release the element. A nominal element is released by the program's
+        // `Free` impl (the injected `Free for Vec[T]`), so the call falls through
+        // to the ordinary method path instead of the intrinsic below; an element
+        // with no `Free` at all is refused rather than leaked.
+        let mut element_glue = false;
         if matches!(name, "clear" | "free" | "close" | "drop") {
             if let Some(element) = element.as_ref() {
-                if self.element_kind(element).is_none() && !self.table.holds(element, "Copy") {
-                    return Err(Diagnostic::new(
-                        ErrorCode::Backend,
-                        span,
-                        format!(
-                            "`Vec[{}]` cannot be released: this build has element drop glue \
-                             for `String`, `Vec` and `Copy` elements only (DEVIATIONS \
-                             D-01.2), and a nominal element's own `Free` impl cannot be \
-                             called from the vector runtime",
-                            element.describe()
-                        ),
-                    )
-                    .with_subcode("VEC_ELEMENT"));
+                let region = receiver.describe();
+                self.refuse_nested_owned_container(element, "Vec", &region, span)?;
+                if self.element_needs_program_free(element) {
+                    if self.method_signature(element, "free").is_none() {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Backend,
+                            span,
+                            format!(
+                                "`Vec[{}]` cannot be released: `{}` has no `Free` impl, so \
+                                 nothing would free its elements (DEVIATIONS D-01.2). Write \
+                                 `#[derive(Free)]` or `impl Free for {}`",
+                                element.describe(),
+                                element.describe(),
+                                element.strip_mode().describe()
+                            ),
+                        )
+                        .with_subcode("VEC_ELEMENT"));
+                    }
+                    element_glue = true;
                 }
             }
+        }
+        // Draining the elements is a program: `__lat_drop_vec` walks the vector
+        // and calls `T::free` on each element before the runtime releases the
+        // block. Emitted here, ahead of the runtime call below, so both
+        // executors see the same two steps in the same order (D-01.2).
+        if element_glue {
+            self.emit_injected_drop("__lat_drop_vec", ops[0], receiver, span)?;
         }
         // Read before the `builtin` closure borrows `self`: `get` copies the
         // element, and only a `Copy` element survives that (D-01.2).
@@ -14447,6 +14620,51 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("TYPE_MISMATCH"));
                 }
                 builtin("__lat_vec_push", vec![ops[0], ops[1]], Type::unit(span))
+            }
+            // `take_last(&mut self) -> T`: the last element, moved out, with no
+            // `Option` wrapper — what `pop` does minus the branch. It exists for
+            // the injected drop helpers, which must not construct an enum in a
+            // generic template (D-01.2), and it is the honest primitive behind
+            // `pop`.
+            "take_last" => {
+                if !ops.is_empty() && ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Vec::take_last` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let Some(element) = element.clone() else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Backend,
+                        span,
+                        "cannot determine the element type of `Vec::take_last`",
+                    )
+                    .with_subcode("VEC_ELEMENT"));
+                };
+                let value = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_at_last".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                self.annotate_call(value, vec![], vec![element.clone()], BTreeMap::new());
+                self.emit_void(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_vec_shrink".to_string()),
+                        nargs: 1,
+                    },
+                    vec![ops[0]],
+                    vec![],
+                );
+                Typed {
+                    op: Operand::Value(value),
+                    ty: element,
+                    label: Label::Public,
+                }
             }
             "clear" => builtin("__lat_vec_clear", vec![ops[0]], Type::unit(span)),
             "free" | "close" | "drop" => builtin("__lat_vec_free", vec![ops[0]], Type::unit(span)),
