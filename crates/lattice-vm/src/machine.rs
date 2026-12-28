@@ -853,6 +853,8 @@ pub struct Machine<'p> {
     /// from the interpreter (it loops, or it is long). One array lookup decides
     /// it at region entry, before any plan is looked at.
     fast_enter: Vec<Vec<bool>>,
+    /// Per region, the regions one compiled body holds when it is entered.
+    fast_cycles: Vec<Vec<Vec<u32>>>,
     /// Compiled regions (`lattice-jit`), by function and region. `None` is "not
     /// tried yet", `Some(None)` is "the generator refused this region", and
     /// `Some(Some(_))` is machine code. Machine code is only produced when
@@ -981,6 +983,7 @@ impl<'p> Machine<'p> {
             fast: Vec::new(),
             fast_params: Vec::new(),
             fast_enter: Vec::new(),
+            fast_cycles: Vec::new(),
             jit: Vec::new(),
             jit_state: Box::new(lattice_jit::JitState::default()),
             jit_pending: None,
@@ -993,11 +996,17 @@ impl<'p> Machine<'p> {
         // The chain plans are built from the same functions the machine will
         // run, so `fast[i]` and `exec[i]` are the same function by construction.
         for (f, width) in program.functions.iter().zip(machine.widths.clone()) {
-            let (plans, params, enter) = crate::fast::plan_function(f, width);
+            let crate::fast::Planned {
+                plans,
+                params,
+                enter,
+                cycles,
+            } = crate::fast::plan_function(f, width);
             let plans_len = plans.len();
             machine.fast.push(plans);
             machine.fast_params.push(params);
             machine.fast_enter.push(enter);
+            machine.fast_cycles.push(cycles);
             machine.jit.push((0..plans_len).map(|_| None).collect());
         }
         machine.exec = program.functions.iter().collect();
@@ -1222,6 +1231,23 @@ impl<'p> Machine<'p> {
     /// The second executor's counters, when `LAT_JIT_STATS` asked for them.
     pub fn jit_stats(&self) -> Option<&JitStats> {
         self.jit_stats.as_ref()
+    }
+
+    /// Whether machine code is on for this machine (`LAT_JIT`, or `enable_jit`).
+    pub fn jit_on(&self) -> bool {
+        self.jit_on
+    }
+
+    /// Turn machine code on without an environment variable, and start counting.
+    ///
+    /// `LAT_JIT` is the switch a run uses, but a test cannot set a process-wide
+    /// variable without racing every other test in the binary, and the two
+    /// executors of `docs/JIT.md` §7 have to be compared inside one process: the
+    /// same program, interpreted and compiled, is the only thing that proves a
+    /// body computes what the interpreter computes.
+    pub fn enable_jit(&mut self) {
+        self.jit_on = true;
+        self.jit_stats = Some(JitStats::default());
     }
 
     /// Finish the measurement: stamp the wall clock of the run into the counters.
@@ -2400,21 +2426,43 @@ impl<'p> Machine<'p> {
         Some(region)
     }
 
-    /// The body compiled for a region.
-    ///
-    /// It is one region today. `lattice_jit::Program::compile_chain` holds a body
-    /// of several regions and its own tests execute one, but the VM does not build
-    /// one yet: the exit contract (`JitState::from`) needs a parity suite over
-    /// multi-region bodies first, and a half-proved body spent the document walk's
-    /// whole step budget instead of finishing it (`docs/BENCH.md` §2.23).
+    /// The body compiled for a region: the whole strongly connected component the
+    /// region belongs to (`fast.rs`), so a loop spread over several regions runs in
+    /// one buffer. `None` when a member is not planned or cannot be handed a call,
+    /// in which case the region is interpreted.
     fn chain_regions(
         &self,
         index: usize,
         region_id: u32,
     ) -> Option<Vec<Option<lattice_jit::Region>>> {
-        let plan = self.fast.get(index)?.get(region_id as usize)?.as_ref()?;
-        let region = plan.jit_region(region_id)?;
-        Some(vec![self.resolve_calls(region, index, region_id, plan)])
+        let members = self.fast_cycles.get(index)?.get(region_id as usize)?;
+        if members.is_empty() {
+            return None;
+        }
+        let plans = self.fast.get(index)?;
+        Some(
+            members
+                .iter()
+                .map(|id| {
+                    let plan = plans.get(*id as usize)?.as_ref()?;
+                    let region = plan.jit_region(*id)?;
+                    self.resolve_calls(region, index, *id, plan)
+                })
+                .collect(),
+        )
+    }
+
+    /// The lane a value id of this body leaves the region file as, found in the
+    /// plans of the body's regions. `None` when no member names it, which would
+    /// mean the body wrote a slot for a value it has no type for.
+    fn body_lane(
+        members: &[Option<Rc<crate::fast::FastPlan>>],
+        id: u32,
+    ) -> Option<crate::fast::Lane> {
+        members
+            .iter()
+            .flatten()
+            .find_map(|plan| plan.kinds.iter().find(|(at, _)| *at == id).map(|(_, l)| *l))
     }
 
     fn try_jit(
@@ -2493,18 +2541,56 @@ impl<'p> Machine<'p> {
         state.target = 0;
         state.trap = 0;
         state.value = 0;
+        // The plans of the body's regions: an exit — a return, an edge, a trap, a
+        // call — belongs to the region that took it, and `JitState::from` names it.
+        let members: Vec<Option<Rc<crate::fast::FastPlan>>> = match self.fast_cycles.get(index) {
+            Some(cycles) => match cycles.get(region_id as usize) {
+                Some(ids) if !ids.is_empty() => {
+                    let plans = &self.fast[index];
+                    let mut table: Vec<Option<Rc<crate::fast::FastPlan>>> = vec![None; plans.len()];
+                    for id in ids {
+                        table[*id as usize] = plans[*id as usize].clone();
+                    }
+                    table
+                }
+                _ => Vec::new(),
+            },
+            None => Vec::new(),
+        };
         let before = state.steps;
         let exit = {
             let machine = &mut *self;
-            let sites = &plan.calls[..];
+            let members = &members;
             let mut call = |state: &mut lattice_jit::JitState, token: u32| -> u64 {
-                machine.jit_call(index, region_id, sites, state, token)
+                let from = state.from as u32;
+                let sites: &[usize] = members
+                    .get(from as usize)
+                    .and_then(|p| p.as_ref())
+                    .map(|p| &p.calls[..])
+                    .unwrap_or(&[]);
+                machine.jit_call(index, from, sites, state, token)
             };
             slot.run_with(&mut state, &mut call)
         };
         let steps_after = state.steps;
+        let from = state.from as u32;
         *self.jit_state = state;
         self.steps = steps_after;
+        // The exit's meaning is the plan of the region that took it, and the body
+        // may hold several. A slot written by an edge *inside* the body holds a raw
+        // lane (the target region's parameter), so it is published too, converted
+        // back into the value its kind says.
+        let exited: Option<Rc<crate::fast::FastPlan>> =
+            members.get(from as usize).and_then(Option::clone);
+        let plan: &crate::fast::FastPlan = match exited.as_deref() {
+            Some(exit_plan) => exit_plan,
+            None if from == region_id => plan,
+            None => {
+                return Err(Trap::Unsupported(format!(
+                    "a compiled body left region {from}, which its body does not hold"
+                )))
+            }
+        };
         if let Some(stats) = &mut self.jit_stats {
             stats.entries += 1;
             stats.steps += steps_after - before;
@@ -2564,6 +2650,18 @@ impl<'p> Machine<'p> {
                 for id in &args {
                     let lane = self.jit_state.regs[*id as usize];
                     self.set_slot(*id, Self::lane(plan, *id, lane));
+                }
+                // Slots an edge inside the body wrote: they hold the target's
+                // lane, and the interpreter expects a value there.
+                for id in slot.written_params() {
+                    let lane = self.jit_state.regs[*id as usize];
+                    let value = match Self::body_lane(&members, *id) {
+                        Some(crate::fast::Lane::Ptr) => Value::Ptr(lane as u32),
+                        Some(crate::fast::Lane::Bool) => Value::Bool(lane != 0),
+                        Some(crate::fast::Lane::Unit) => Value::Unit,
+                        _ => Value::Int(i128::from(lane)),
+                    };
+                    self.set_slot(*id, value);
                 }
                 let moves = if matches!(plan.term, crate::fast::FastTerm::Jmp { .. }) {
                     next.moves.jmp
@@ -2799,7 +2897,7 @@ impl<'p> Machine<'p> {
                 .cloned()
                 .flatten();
             match planned {
-                Some(plan) => {
+                Some(plan) if plan.calls.is_empty() => {
                     // The next region is planned too: its parameters are fresh SSA
                     // ids, so they are filled from the array directly and no slot
                     // is touched until the chain leaves.
@@ -2813,10 +2911,12 @@ impl<'p> Machine<'p> {
                     }
                     current = plan;
                 }
-                None => {
-                    // Leaving the chain: the frame goes back to the shape the
-                    // interpreter would have left it in, then the edge binds as
-                    // usual.
+                Some(_) | None => {
+                    // Leaving the chain: the next region is not planned for the
+                    // interpreted chain — it is not planned at all, or it holds a
+                    // call, which only the JIT's callback path executes. The frame
+                    // goes back to the shape the interpreter would have left it in,
+                    // then the edge binds as usual.
                     while dirty != 0 {
                         let id = dirty.trailing_zeros();
                         dirty &= dirty - 1;

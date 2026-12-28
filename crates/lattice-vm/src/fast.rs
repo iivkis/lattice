@@ -39,6 +39,12 @@ use std::rc::Rc;
 /// How many value ids a chain may address with an unboxed `[i128; N]`.
 pub(crate) const MAX_LOCALS: usize = lattice_jit::MAX_REGS;
 
+/// The most regions one compiled body holds. A whole loop of a realistic pass is
+/// ten to twenty regions of three to six instructions each, which is a body of a
+/// couple of kilobytes; the cap is here so a pathological graph cannot turn one
+/// compile into a megabyte of code.
+pub(crate) const CHAIN_MAX: usize = 32;
+
 /// The widest frame the interpreted chain can carry: its dirty set is a `u128`
 /// bitmask over value ids.
 pub(crate) const CHAIN_LOCALS: usize = 128;
@@ -327,12 +333,27 @@ fn jit_kind(kind: IntOp) -> Option<lattice_jit::BinKind> {
     })
 }
 
+/// What `plan_function` decides about one function.
+///
+/// Four answers, all indexed by region id: the plan of each region, the `u64`
+/// function parameters a body may read straight from their slots, the regions
+/// worth entering, and — per entry region — the regions the body holds.
+#[derive(Debug, Default)]
+pub(crate) struct Planned {
+    /// The plan of each region, or `None` when the planner refuses it.
+    pub plans: Vec<Option<Rc<FastPlan>>>,
+    /// `u64` function parameters a body may read directly (they are in slots at
+    /// every entry).
+    pub params: Vec<u32>,
+    /// Regions worth entering in machine code.
+    pub enter: Vec<bool>,
+    /// Per entry region, the regions the body holds; empty when it is not entered.
+    pub cycles: Vec<Vec<u32>>,
+}
+
 /// The plans of one function, indexed by region id, plus the `u64` function
 /// parameters a chain may read directly (they are in slots at every entry).
-pub(crate) fn plan_function(
-    f: &LirFn,
-    width: usize,
-) -> (Vec<Option<Rc<FastPlan>>>, Vec<u32>, Vec<bool>) {
+pub(crate) fn plan_function(f: &LirFn, width: usize) -> Planned {
     let top = f.regions.iter().map(|r| r.id).max().unwrap_or(0) as usize;
     let mut plans: Vec<Option<Rc<FastPlan>>> = vec![None; top + 1];
     let params: Vec<u32> = f
@@ -342,63 +363,83 @@ pub(crate) fn plan_function(
         .map(|(v, _)| *v)
         .collect();
     if width > MAX_LOCALS {
-        return (plans, params, vec![false; top + 1]);
+        return Planned {
+            plans,
+            params,
+            enter: vec![false; top + 1],
+            cycles: vec![Vec::new(); top + 1],
+        };
     }
     let seeds: BTreeSet<u32> = params.iter().copied().collect();
     let mut bodies: Vec<Option<Body>> = (0..=top).map(|_| None).collect();
     for region in &f.regions {
         bodies[region.id as usize] = plan_region(f, region, &seeds);
     }
-    // Which planned regions reach a cycle. A handful of regions per function, so
-    // a breadth-first walk per region is cheap and runs once per machine.
-    let long: Vec<bool> = (0..bodies.len())
-        .map(|id| {
-            if bodies[id].is_none() {
-                return false;
-            }
-            let mut seen = BTreeSet::new();
-            let mut queue = vec![id as u32];
-            while let Some(at) = queue.pop() {
-                let Some(body) = bodies.get(at as usize).and_then(|b| b.as_ref()) else {
-                    continue;
-                };
-                for next in successors(&body.term) {
-                    if next as usize == id {
-                        return true;
-                    }
-                    if seen.insert(next) {
-                        queue.push(next);
-                    }
-                }
-            }
-            false
-        })
-        .collect();
     // A chain is entered only when it can keep running: it reaches a cycle. That
     // is the whole reason entering a three-instruction region pays — the loop then
     // runs unboxed instead of once per region entry, and one hand-over covers
     // every iteration. A region that cannot loop is planned but never entered:
     // `fib` is one short compare region per call, and entering it regressed the
     // benchmark 17%.
-    // A region is entered when its own terminator comes back to it: then the whole
-    // loop runs unboxed inside one body, and one hand-over covers every
-    // iteration. A region that cannot loop is planned but never entered: `fib` is
-    // one short compare region per call, and entering it regressed the benchmark
-    // 17%.
+    // Which regions a body holds, per entry region: the regions the loop can go
+    // through, over *all* regions of the function, planned or not.
     //
-    // A loop *spread over several regions* is entered only when the regions of the
-    // cycle are compiled into one body: one entry per region costs more than
-    // interpreting the three instructions in between — the document walk went
-    // 66 → 168 ms, `docs/BENCH.md` §2.23. `lattice_jit::Program::compile_chain`
-    // holds such a body and its own test executes one (`a_body_holds_a_loop_...`),
-    // but the VM does not build one yet: the exit contract (`JitState::from`, the
-    // plan of the region that left) needs a parity suite over multi-region bodies,
-    // and a half-proved body spent the walk's whole step budget instead. Until
-    // then a region of a spread cycle is planned, not entered.
+    // The condition is the whole point. A body is entered only when it holds the
+    // entire loop; a loop that leaks into a region this planner does not compile
+    // (a print, a call whose answer is not one word) cannot be a body, because
+    // then every iteration leaves it and comes back through the interpreter — one
+    // entry per iteration, which costs more than interpreting (`docs/BENCH.md`
+    // §2.23) and, worse, means every value the loop carries crosses the boundary
+    // twice per iteration. That is not a shape to guess at: with it the walk
+    // stopped advancing its own counter. So: the component over all regions, and
+    // it must be all planned.
+    let ids: Vec<u32> = f.regions.iter().map(|r| r.id).collect();
+    let succ_all: Vec<Vec<u32>> = f.regions.iter().map(|r| lir_successors(&r.term)).collect();
+    let reach_all: Vec<Vec<u64>> = (0..f.regions.len())
+        .map(|start| {
+            let mut bits = vec![0u64; f.regions.len().div_ceil(64)];
+            let mut queue = vec![start];
+            while let Some(at) = queue.pop() {
+                for next in &succ_all[at] {
+                    let Some(at) = ids.iter().position(|id| id == next) else {
+                        continue;
+                    };
+                    if bits[at / 64] & (1u64 << (at % 64)) == 0 {
+                        bits[at / 64] |= 1u64 << (at % 64);
+                        queue.push(at);
+                    }
+                }
+            }
+            bits
+        })
+        .collect();
+    let reaches_all = |a: usize, b: usize| reach_all[a][b / 64] & (1u64 << (b % 64)) != 0;
+    let planned: Vec<bool> = bodies.iter().map(|b| b.is_some()).collect();
+    let mut cycles: Vec<Vec<u32>> = vec![Vec::new(); top + 1];
     let mut enter = vec![false; top + 1];
     for (id, body) in bodies.into_iter().enumerate() {
         if let Some(body) = body {
-            enter[id] = long[id] && successors(&body.term).contains(&(id as u32));
+            let Some(at) = ids.iter().position(|r| *r as usize == id) else {
+                continue;
+            };
+            // A region with no way back to itself has no loop to stay in.
+            let long = reaches_all(at, at);
+            if long {
+                let mut members: Vec<u32> = (0..ids.len())
+                    .filter(|k| reaches_all(at, *k) && reaches_all(*k, at))
+                    .map(|k| ids[k])
+                    .collect();
+                members.sort_unstable();
+                members.dedup();
+                let whole = members.len() <= CHAIN_MAX
+                    && members
+                        .iter()
+                        .all(|m| planned.get(*m as usize).copied().unwrap_or(false));
+                if whole {
+                    cycles[id] = members;
+                    enter[id] = true;
+                }
+            }
             plans[id] = Some(Rc::new(FastPlan {
                 kinds: body.kinds,
                 params: body.params,
@@ -409,7 +450,12 @@ pub(crate) fn plan_function(
             }));
         }
     }
-    (plans, params, enter)
+    Planned {
+        plans,
+        params,
+        enter,
+        cycles,
+    }
 }
 
 /// What a lane means when it leaves the register file.
@@ -464,15 +510,16 @@ pub(crate) fn is_u64(ty: &LirTy) -> bool {
 }
 
 /// The regions a terminator can go to, in the order it names them.
-fn successors(term: &FastTerm) -> Vec<u32> {
+/// The regions a terminator of the *generator* goes to, planned or not.
+fn lir_successors(term: &LirTerm) -> Vec<u32> {
     match term {
-        FastTerm::Ret { .. } => Vec::new(),
-        FastTerm::Jmp { target, .. } => vec![*target],
-        FastTerm::Br {
+        LirTerm::Br {
             then_region,
             else_region,
             ..
         } => vec![*then_region, *else_region],
+        LirTerm::Jmp { target, .. } => vec![*target],
+        LirTerm::Ret(..) | LirTerm::PollPending(..) | LirTerm::Unreachable => Vec::new(),
     }
 }
 
@@ -842,7 +889,7 @@ mod tests {
             vec![Some(3), Some(4)],
             LirTerm::Ret(vec![3, 4], Vec::new()),
         ));
-        let (plans, _, _) = plan_function(&arithmetic, 8);
+        let Planned { plans, .. } = plan_function(&arithmetic, 8);
         let plan = plans[1].as_ref().expect("an integer region is planned");
         assert_eq!(plan.ops.len(), 2);
 
@@ -860,7 +907,7 @@ mod tests {
         // carries it in a register and the callback runs the interpreter's own arm
         // for the instruction, so the semantics are the interpreter's by
         // construction (`docs/JIT.md` §9).
-        let (plans, _, enter) = plan_function(&with_call, 8);
+        let Planned { plans, enter, .. } = plan_function(&with_call, 8);
         let plan = plans[1]
             .as_ref()
             .expect("a call answering one u64 is planned");
@@ -885,7 +932,7 @@ mod tests {
                 vec![Some(3)],
                 LirTerm::Ret(vec![3], Vec::new()),
             ));
-            let (plans, _, _) = plan_function(&refused, 8);
+            let Planned { plans, .. } = plan_function(&refused, 8);
             assert!(
                 plans[1].is_none(),
                 "a call whose answer is not exactly one u64 is not planned"
@@ -935,7 +982,12 @@ mod tests {
             state_slots: Vec::new(),
             calls: Vec::new(),
         };
-        let (plans, params, enter) = plan_function(&f, 8);
+        let Planned {
+            plans,
+            params,
+            enter,
+            cycles,
+        } = plan_function(&f, 8);
         let plan = plans[1].as_ref().expect("a pointer region is planned");
         assert_eq!(
             plan.kinds,
@@ -963,5 +1015,6 @@ mod tests {
             !enter[1],
             "a region with no loop in it is planned but not entered"
         );
+        assert!(cycles[1].is_empty(), "and no body is built for it");
     }
 }

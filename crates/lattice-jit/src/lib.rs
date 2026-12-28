@@ -295,6 +295,12 @@ pub struct Program {
     /// `true` when the terminator always leaves or returns (no internal branch),
     /// which the caller does not care about but the tests assert.
     exits: bool,
+    /// Value ids whose slot holds a raw lane because an edge *inside* the body
+    /// stored it there: the target region's parameters. A slot normally holds a
+    /// `Value`, which is what the interpreter reads; these slots hold the 64-bit
+    /// lane, and the caller has to turn them back into values on the way out
+    /// (they are parameters of a region, so their kind is known).
+    written_params: Vec<u32>,
 }
 
 /// Where one value of a region lives.
@@ -317,7 +323,7 @@ enum Loc {
 /// range is just `[def, last use]`. That is what makes linear scan sufficient
 /// here: no interference graph, and the only spill decision is "no register was
 /// free, so keep it in its slot".
-fn live_ranges(region: &Region) -> (Vec<usize>, Vec<bool>) {
+fn live_ranges(region: &Region, keep_defined: bool) -> (Vec<usize>, Vec<bool>) {
     let mut last = vec![0usize; MAX_REGS];
     let mut used = vec![false; MAX_REGS];
     for (i, op) in region.ops.iter().enumerate() {
@@ -330,6 +336,19 @@ fn live_ranges(region: &Region) -> (Vec<usize>, Vec<bool>) {
     for id in term_reads(&region.term) {
         last[id as usize] = end;
         used[id as usize] = true;
+    }
+    // Inside a body of several regions a value this one defines may be read by a
+    // later region *by id*, without being passed as an edge argument (the planner
+    // knows every id of the function, not only the ones an edge carries). Such a
+    // value has to survive to the terminator, where the hand-off publishes it into
+    // its slot: left to the region's own liveness it would die, its register would
+    // be handed to another value, and the later region would read whatever was in
+    // the slot — which is how the document walk stopped advancing its counter.
+    if keep_defined {
+        for op in &region.ops {
+            last[defined(op) as usize] = end;
+            used[defined(op) as usize] = true;
+        }
     }
     (last, used)
 }
@@ -418,8 +437,8 @@ enum Second {
 /// Region parameters are pinned: they are the loop's carried state, the edge
 /// writes them, and a register freed after its last use inside one pass would be
 /// the wrong home for the next pass.
-fn allocate(region: &Region) -> Alloc {
-    let (last, used) = live_ranges(region);
+fn allocate(region: &Region, keep_defined: bool) -> Alloc {
+    let (last, used) = live_ranges(region, keep_defined);
     let mut loc = vec![Loc::Slot; MAX_REGS];
     let mut free: Vec<u8> = POOL.to_vec();
     let mut live: Vec<(u32, u8)> = Vec::new();
@@ -834,7 +853,11 @@ impl Program {
         // Every region is allocated before any body is emitted: an edge may hand
         // values to a region whose body comes later, and the hand-off needs that
         // region's homes.
-        let allocs: Vec<Alloc> = regions.iter().map(allocate).collect();
+        // A body of one region is the old shape exactly. A body of several keeps
+        // every value each of its regions defines alive to the region's
+        // terminator: a later region may read it by id (`live_ranges`).
+        let keep = regions.len() > 1;
+        let allocs: Vec<Alloc> = regions.iter().map(|r| allocate(r, keep)).collect();
         // One entry label per region, reserved up front: an edge from the first
         // region may target the last one, whose position is not known yet.
         let entries: Vec<usize> = regions.iter().map(|_| asm.label()).collect();
@@ -869,7 +892,6 @@ impl Program {
             let sib = Siblings {
                 labels: &entry_of,
                 regions,
-                allocs: &allocs,
             };
             let here = Emitting {
                 region,
@@ -923,6 +945,13 @@ impl Program {
 
     /// How many bytes of machine code this region occupies. The cache counts
     /// these: the budget is about memory a program can pin, not about time.
+    /// Value ids whose slot holds a raw lane because an edge inside the body
+    /// stored it there (see `written_params`). Empty for a body of one region.
+    pub fn written_params(&self) -> &[u32] {
+        &self.written_params
+    }
+
+    /// The number of machine-code bytes this body owns.
     pub fn len(&self) -> usize {
         self.code.len
     }
@@ -1025,6 +1054,8 @@ struct Fixup {
 
 struct Asm {
     code: Vec<u8>,
+    /// Targets of in-body edges: their slots hold lanes, not `Value`s.
+    written_params: Vec<u32>,
     labels: Vec<Option<usize>>,
     fixups: Vec<Fixup>,
     stubs: Vec<Stub>,
@@ -1067,7 +1098,6 @@ struct Emitting<'a> {
 struct Siblings<'a> {
     labels: &'a [(u32, usize, usize)],
     regions: &'a [Region],
-    allocs: &'a [Alloc],
 }
 
 /// An out-of-line exit: what it reports, and where its code starts once patched.
@@ -1086,6 +1116,7 @@ impl Asm {
     fn new() -> Asm {
         Asm {
             code: Vec::new(),
+            written_params: Vec::new(),
             labels: vec![None],
             fixups: Vec::new(),
             stubs: Vec::new(),
@@ -1371,26 +1402,36 @@ impl Asm {
         if target != region.id {
             if let Some(at) = sib.labels.iter().position(|(id, _, _)| *id == target) {
                 // An in-chain edge is one parallel assignment: every parameter of
-                // the target receives its argument at once. Register-to-register
-                // pairs go through the cycle-safe mover the loop edge has always
-                // used; a parameter that lives in memory is stored, which is only
-                // safe when no other pair still has to *read* that slot — a
-                // permutation of the region's own parameters (`f(a, b) -> f(b, a)`)
-                // would otherwise lose a value. That case is refused.
-                let to = &sib.allocs[at];
-                let mut moves: Vec<(Loc, Loc)> = Vec::new();
-                let mut stores: Vec<(i32, Loc, u32)> = Vec::new();
-                for (param, arg) in sib.regions[at]
+                // the target receives its argument at once.
+                let pairs: Vec<(u32, u32)> = sib.regions[at]
                     .params
                     .iter()
                     .copied()
                     .zip(args.iter().copied())
-                {
-                    match (to.homes[param as usize], homes[arg as usize]) {
-                        (Loc::Reg(d), Loc::Reg(s)) => moves.push((Loc::Reg(d), Loc::Reg(s))),
-                        (_, src) => stores.push((slot(param), src, arg)),
+                    .collect();
+                for (param, _) in &pairs {
+                    if !self.written_params.contains(param) {
+                        self.written_params.push(*param);
                     }
                 }
+                let spill: Vec<(i32, u8)> =
+                    spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
+                // The hand-off goes through memory, always: the arguments are
+                // published into the target region's parameter slots and control
+                // re-enters at the entry label, so the parameter loads run and the
+                // target reads its parameters from its own allocation. Moving
+                // registers straight into the target's homes across two
+                // allocations looked cheaper, but it is a parallel assignment
+                // between two independent allocations — and it silently dropped
+                // the loop counter of `scripts/bench/dom.lat`'s walk, whose value
+                // then never advanced. One shape, provable by construction.
+                let stores: Vec<(i32, Loc, u32)> = pairs
+                    .iter()
+                    .map(|(param, arg)| (slot(*param), homes[*arg as usize], *arg))
+                    .collect();
+                // A slot this edge writes may not be one it still has to read: a
+                // permutation of the target's parameters would lose a value. That
+                // is not a body to guess at.
                 let written: Vec<i32> = stores.iter().map(|(d, _, _)| *d).collect();
                 if stores
                     .iter()
@@ -1398,18 +1439,14 @@ impl Asm {
                 {
                     return None;
                 }
-                // A value this region holds in a register has to be in its slot
-                // before control leaves it: a later region may read an id this one
-                // defined, and reads come from the slots.
-                let spill: Vec<(i32, u8)> =
-                    spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
+                let (moves, target) = (Vec::new(), sib.labels[at].1);
                 let label = self.label();
                 self.blocks.push(Block {
                     label,
                     moves,
                     spill,
                     stores,
-                    target: sib.labels[at].2,
+                    target,
                 });
                 return Some(label);
             }
@@ -1583,7 +1620,11 @@ impl Asm {
         }
         self.patch();
         let code = Executable::new(&self.code).ok()?;
-        Some(Program { code, exits: true })
+        Some(Program {
+            code,
+            exits: true,
+            written_params: self.written_params,
+        })
     }
 
     /// Move the arguments of a loop edge into the parameters.
