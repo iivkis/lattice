@@ -2020,6 +2020,29 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
                 if rs.is_empty() { "()".to_string() } else { rs },
                 f.regions.len()
             );
+            // The bodies, which is the half of this layer that the executor
+            // runs: a region's parameters, its instructions in order (each with
+            // the value it defines, when it defines one) and its terminator.
+            // Printing only the signatures made this switch a duplicate of the
+            // human view for everything the reader actually wants to see -
+            // which operand an instruction folds, and where a region hands its
+            // values on.
+            for region in &f.regions {
+                let rp = region
+                    .params
+                    .iter()
+                    .map(|(v, t)| format!("v{v}: {}", lir_text(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("  y{}({rp}):", region.id);
+                for (index, instr) in region.instrs.iter().enumerate() {
+                    match region.results.get(index).copied().flatten() {
+                        Some(dst) => println!("    v{dst} = {instr:?}"),
+                        None => println!("    {instr:?}"),
+                    }
+                }
+                println!("    -> {:?}", region.term);
+            }
         }
         // A template that nothing reached: there is no erased body to show, so
         // its declared signature is the honest answer (D-81). A template *with*

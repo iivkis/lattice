@@ -211,6 +211,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   every instruction the VM executes is a literal load, so the next lever is the
   instruction count at erasure (S1) rather than another nanosecond inside the
   dispatch loop.
+- [`docs/PIPELINE.md`](docs/PIPELINE.md) — the layers one program passes through
+  (surface → Core SSMF → LIR → LLVM IR), what each one holds and drops, and the
+  `.latb` envelope byte for byte: which hash promises what, and why the payload
+  is the verified source rather than a bytecode.
 - [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
   answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
   interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per
