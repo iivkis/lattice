@@ -10,7 +10,7 @@
 cargo build --release -p lattice-cli     # debug-сборка `lat` замедляет VM ~30x
 scripts/bench/run.sh                     # все бенчмарки, 5 повторов
 scripts/bench/run.sh --only vec --repeat 3
-scripts/bench/stats.sh                   # чем занята VM: LAT_STATS по всем шести
+scripts/bench/stats.sh                   # чем занята VM: LAT_STATS по всем бенчмаркам
 ```
 
 `scripts/bench/stats.sh` отвечает на другой вопрос, чем `run.sh`: не «насколько
@@ -2050,7 +2050,7 @@ mov  rax, <value> ; mov [rdx], rax
    регионами перестал копировать агрегат и стал его переносить (`−16%`). Остаток
    той же статьи — сам `Value`: агрегат всё ещё владеет `Vec<Value>`, и
    `Construct` строит его заново на каждом шаге, а `Call`/`Ret` копируют.
-3. **`deque` — 4.6x, и это самый интересный случай.** `push_front` — это
+3. **`deque` — 4.4x, и это самый интересный случай.** `push_front` — это
    `O(len)` сдвиг хвоста (D-01.3: deque — это объект вектора, front = элемент 0),
    поэтому обе стороны тратят время в `memmove`: native двигает 8 байт на
    элемент, VM — 16 байт `Value`. При 40 000 элементах это ~6.4 ГБ против

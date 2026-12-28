@@ -200,7 +200,7 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the eleven `LAT_*` switches
   and exactly what each prints.
 - [`docs/BENCH.md`](docs/BENCH.md) — VM against native and against a JavaScript
-  engine, measured: the six programs in `scripts/bench/`, the harnesses
+  engine, measured: the nine programs in `scripts/bench/`, the harnesses
   (`scripts/bench/run.sh`, `scripts/bench/js.sh`), the numbers, and the three
   ceilings that set their sizes (step budget, arena, the native stack at `-O0`).
 - [`docs/SPECIALISATION.md`](docs/SPECIALISATION.md) — what the interpreter

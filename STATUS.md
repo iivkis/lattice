@@ -173,9 +173,11 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 7. `lsp` частичен: framing, initialize, full-sync и diagnostics есть;
    hover/completion и остальные LSP-возможности не анонсируются.
 8. `build --target lbc` пишет контейнер `.latb`, а `lat run x.latb` его
-   исполняет (`canonical_hash`, `erase(core) == lir`, `caps ⊆ манифест`;
-   D-07 закрыта), но payload — проверенный исходник, а не предрешённая форма,
-   поэтому понижение на старте остаётся (`docs/EXECUTION.md`, P2);
+   исполняет: payload — предвычисленный LIR, проверяемый линейным валидатором
+   (`canonical_hash`, `lir_hash`, `caps ⊆ манифест`; D-07 закрыт, D-95/D-96),
+   поэтому понижение на старте не повторяется: 2.8–15.5 мс вместо 302.8 мс
+   фронтенда (`docs/BENCH.md` §2.17). Открыто другое — payload не доказывается
+   как результат стирания объявленной Core-программы, это сделка D-96;
    `run --fp-mode`,
    `run --trusted-pubkey` и `build --sign-key` отвергаются с usage error
    (exit 2), а не принимаются без эффекта; `build --fp-mode` удалён, настройка
