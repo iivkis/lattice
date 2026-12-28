@@ -54,6 +54,49 @@ const WRAPPING_SHIFT: &str = "#[test]\npub fn overflowing_shift() -> bool\n  eff
 /// executor runs this program; the other refuses it with its own diagnostic.
 const VM_ONLY: &str = "use std::fmt;\n\n#[derive(Debug)]\npub struct Outer { a: i64 }\n\n#[test]\npub fn formats_a_derived_debug() -> bool\n  eff() cost(time <= 8, work <= 8, mem <= 64)\n{\n  let text = try fmt::to_string(&Outer { a: 1 }) else |e| { return false; };\n  let ok = text.as_str() == \"Outer { a: 1 }\";\n  text.free();\n  ok\n}\n";
 
+/// A loop that builds an aggregate per iteration used to emit its `alloca`
+/// inside the loop body, so a `-O0` build — exactly what `lat build` produces —
+/// grew the stack by the slot size per iteration and died by SIGSEGV at about
+/// 131 000 iterations, where the VM kept counting (DEVIATIONS D-91). The slots
+/// now live at the top of the entry block, once per function.
+#[test]
+fn a_long_loop_with_an_aggregate_keeps_its_stack() {
+    const SRC: &str = "pub fn main(n: u64) -> i64 {\n  let mut i = 0u64;\n  let mut acc = 0u64;\n  while i < n {\n    let o = Some(i);\n    let x = match o { Some(y) => y, None => 0u64 };\n    acc = acc + 1u64;\n    let _ = x;\n    i = i + 1u64;\n  }\n  acc as i64\n}\n";
+    let p = file("long-loop.lat", SRC);
+    let exe = p.with_extension("native");
+    let out = lat(&[
+        "build",
+        p.to_str().unwrap(),
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+    ]);
+    if out.status.code() != Some(0) {
+        let text = stdout(&out);
+        assert!(
+            text.contains("no C compiler"),
+            "build failed for a reason other than a missing toolchain: {text}"
+        );
+        eprintln!("native: skipped: no C compiler on PATH");
+        return;
+    }
+    // 300 000 iterations is past the size that used to crash; the answer comes
+    // back as the exit status's low byte, 300 000 % 256 = 224.
+    let run = Command::new(&exe)
+        .arg("300000")
+        .status()
+        .expect("run the native program");
+    assert_eq!(run.code(), Some(224), "native exit status");
+    let vm = lat(&["run", p.to_str().unwrap(), "--arg", "300000"]);
+    assert_eq!(vm.status.code(), Some(0), "{}", stdout(&vm));
+    assert_eq!(
+        String::from_utf8_lossy(&vm.stdout).trim(),
+        "300000",
+        "the VM counts the same iterations"
+    );
+}
+
 #[test]
 fn both_executors_run_by_default() {
     let p = file("default.lat", AGREEING);

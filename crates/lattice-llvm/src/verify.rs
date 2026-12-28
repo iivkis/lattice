@@ -305,11 +305,21 @@ pub fn verify_ir(ir: &str) -> Result<(), Vec<IrError>> {
                     ));
                     continue;
                 }
+                // A definition in the *entry* block is also a definition the
+                // predecessor can hand over: the entry block dominates every
+                // other block, which is exactly why the emitter puts its stack
+                // slots and scalar spills there (DEVIATIONS D-91) instead of
+                // inside the region that addresses them.
                 let known = f
                     .defs
                     .get(&label)
                     .map(|d| d.contains(&value))
                     .unwrap_or(false)
+                    || f.blocks
+                        .first()
+                        .and_then(|entry| f.defs.get(entry))
+                        .map(|d| d.contains(&value))
+                        .unwrap_or(false)
                     || f.params.contains(&value);
                 if !known {
                     errors.push(IrError::new(

@@ -2,11 +2,9 @@
 // drain through `pop`. The element block moves, so this measures allocation and
 // copy cost on both sides rather than arithmetic.
 //
-// 100 000 elements is a compromise between three ceilings, all of which are
-// noted in docs/BENCH.md: the native stack (a loop that builds an `Option` per
-// iteration leaks an `alloca` at `-O0` and dies at ~131 000 iterations —
-// DEVIATIONS D-91), the VM's 1 MiB bump arena (262 144 elements), and the VM's
-// step budget.
+// 200 000 elements sits under the two ceilings that still bind, both on the VM
+// side (docs/BENCH.md §4): its 1 MiB bump arena, which the cumulative capacity of
+// the growth chain exhausts at 262 144 elements, and its step budget.
 //
 //   scripts/bench/run.sh --only vec
 pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
