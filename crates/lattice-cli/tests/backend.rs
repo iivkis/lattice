@@ -306,3 +306,33 @@ fn native_without_a_compiler_is_a_rejection() {
     assert_eq!(out.status.code(), Some(1), "{text}");
     assert!(text.contains("native execution is not available"), "{text}");
 }
+
+/// One red test in a batch is red on its own: the batch's `V:0` marker is a
+/// verdict, not a broken comparison, so the other test in the same process still
+/// passes.
+#[test]
+fn a_batched_failure_belongs_to_the_test_that_failed() {
+    const SRC: &str = "#[test]\npub fn right() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  1u64 + 1u64 == 2u64\n}\n\n#[test]\npub fn wrong() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  1u64 + 1u64 == 3u64\n}\n";
+    let p = file("batch-fail.lat", SRC);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "all"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("ok      right (vm+jit+native"), "{text}");
+    assert!(text.contains("FAILED  wrong"), "{text}");
+    assert!(!text.contains("DIVERGED"), "{text}");
+}
+
+/// A test that dies takes the rest of the batch with it, so the tests behind it
+/// are linked and run one by one instead of being reported as "no observation".
+/// The trapped test still says what the interpreter said about the trap.
+#[test]
+fn a_batch_that_dies_falls_back_to_one_process_per_test() {
+    const SRC: &str = "#[test]\npub fn before() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  true\n}\n\n#[test]\npub fn boom() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  18446744073709551615u64 + 1u64 == 0u64\n}\n\n#[test]\npub fn after() -> bool\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  true\n}\n";
+    let p = file("batch-dies.lat", SRC);
+    let out = lat(&["test", p.to_str().unwrap()]);
+    let text = stdout(&out);
+    assert_ne!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("ok      before (vm+jit+native"), "{text}");
+    assert!(text.contains("ok      after (vm+jit+native"), "{text}");
+    assert!(text.contains("checked arithmetic"), "{text}");
+}

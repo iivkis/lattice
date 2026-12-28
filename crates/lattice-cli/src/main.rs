@@ -1944,6 +1944,10 @@ struct NativeSide {
     dir: PathBuf,
     clang: PathBuf,
     archive: PathBuf,
+    /// The archive's cache key: a digest of the emitted IR and the compiler, so
+    /// everything derived from the archive (the batch driver) can be cached under
+    /// it too.
+    key: String,
     /// Held for as long as the driver may need it: the source deletes itself when
     /// dropped, and a static archive never carries the runtime.
     runtime: Option<lattice_llvm::HostedRuntime>,
@@ -1966,10 +1970,60 @@ enum NativeRun {
     },
 }
 
+/// `needle` at or after `from`.
+fn batch_find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    hay.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|at| at + from)
+}
+
+/// One stream of a batch run, split by the driver's markers: the bytes each test
+/// wrote, and the verdict it announced (`None` — the batch never reached it).
+fn batch_stream(
+    stream: &[u8],
+    tests: &[(String, bool)],
+) -> std::collections::BTreeMap<String, (Vec<u8>, Option<bool>)> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut at = 0usize;
+    while let Some(open) = batch_find(stream, b"<<<T:", at) {
+        let head = open + 5;
+        let Some(end) = batch_find(stream, b">>>\n", head) else {
+            break;
+        };
+        let name = String::from_utf8_lossy(&stream[head..end]).to_string();
+        let body = end + 4;
+        let Some(verdict) = batch_find(stream, b"<<<V:", body) else {
+            break;
+        };
+        // `<<<V:` is five bytes, so the digit is the one after it.
+        let said = stream.get(verdict + 5) == Some(&b'1');
+        out.insert(name, (stream[body..verdict].to_vec(), Some(said)));
+        match batch_find(stream, b">>>\n", verdict) {
+            Some(next) => at = next + 4,
+            None => break,
+        }
+    }
+    for (name, _) in tests {
+        out.entry(name.clone())
+            .or_insert_with(|| (Vec::new(), None));
+    }
+    out
+}
+
 impl NativeSide {
     /// Build the archive. `None` means "there is no second executor", and the note
     /// says why — a machine without a C compiler is not a failing test, it is a
     /// comparison that did not happen.
+    ///
+    /// The archive is cached by the emitted IR, because that text is a pure
+    /// function of the program, the triple and the FP contract: the third executor
+    /// is the expensive one (≈285 ms of a 305 ms `lat test`, all of it clang), and
+    /// paying it once per distinct program instead of once per run is a cost fix,
+    /// not a weaker comparison (`docs/JIT.md` §7.2).
     fn prepare(
         a: &pipeline::Analyzed,
         lir: &LirProgram,
@@ -2006,23 +2060,73 @@ impl NativeSide {
             emit_main: false,
             native_results: native_result_metadata(a),
         };
-        let out = archive.to_string_lossy().to_string();
-        match build(lir, &emit, BuildTarget::StaticLib, &toolchain, &out) {
-            Ok(artifacts) => match lattice_llvm::hosted_runtime_for(&artifacts.ir) {
-                Ok(runtime) => (
+        let ir = match lattice_llvm::emit_module(lir, &emit) {
+            Ok(ir) => ir,
+            Err(d) => {
+                return (
+                    None,
+                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
+                )
+            }
+        };
+        let runtime = match lattice_llvm::hosted_runtime_for(&ir) {
+            Ok(runtime) => runtime,
+            Err(d) => {
+                return (
+                    None,
+                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
+                )
+            }
+        };
+        let key =
+            lattice_ast::hash::hash_bytes(format!("{}\0{}", clang.display(), ir).as_bytes()).hex;
+        let cached = std::env::temp_dir().join("lat-cross-cache").join(&key);
+        let hit = cached.join("libcross.a");
+        if hit.is_file() && std::fs::copy(&hit, &archive).is_ok() {
+            return (
+                Some(NativeSide {
+                    dir,
+                    clang,
+                    archive,
+                    key,
+                    runtime,
+                }),
+                None,
+            );
+        }
+        let staged = dir.join("stage").join("libcross.a");
+        if std::fs::create_dir_all(dir.join("stage")).is_err() {
+            return (None, Some("skipped: cannot stage the archive".to_string()));
+        }
+        match build(
+            lir,
+            &emit,
+            BuildTarget::StaticLib,
+            &toolchain,
+            &staged.to_string_lossy(),
+        ) {
+            Ok(_) => {
+                // The cache is shared between processes: publish a copy, and a
+                // loser of the race keeps its own — the bytes are the same.
+                let _ = std::fs::create_dir_all(&cached);
+                let _ = std::fs::copy(&staged, &hit);
+                if std::fs::copy(&staged, &archive).is_err() {
+                    return (
+                        None,
+                        Some(format!("skipped: cannot stage `{}`", archive.display())),
+                    );
+                }
+                (
                     Some(NativeSide {
                         dir,
                         clang,
                         archive,
+                        key,
                         runtime,
                     }),
                     None,
-                ),
-                Err(d) => (
-                    None,
-                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
-                ),
-            },
+                )
+            }
             Err(d) => (
                 None,
                 Some(format!("skipped: {} {}", d.code.code(), d.message)),
@@ -2057,6 +2161,7 @@ impl NativeSide {
             }
             Err(e) => return NativeRun::Unavailable(format!("clang failed: {e}")),
         }
+
         match Command::new(&exe).output() {
             Ok(out) => NativeRun::Observed {
                 passed: out.status.code() == Some(0),
@@ -2069,6 +2174,125 @@ impl NativeSide {
             },
             Err(e) => NativeRun::Unavailable(format!("cannot start `{}`: {e}", exe.display())),
         }
+    }
+
+    /// Run every selected test of one file in **one** process.
+    ///
+    /// `run` links a driver per test, so a file with ten `#[test]` functions paid
+    /// ten clang invocations. The tests are ordinary `extern "C"` symbols in the
+    /// archive, so one driver can call all of them and mark the boundaries — the
+    /// same shape `lat conformance` uses to compare 14 161 cases natively in 0.3 s
+    /// (`crates/lattice-vm/src/conformance.rs`).
+    ///
+    /// The markers are written with `write(2)` on both streams — the same
+    /// unbuffered call the §12.2 print path uses, so the interleaving is exact —
+    /// and nothing is injected *into* a test's own bytes: what a test printed is
+    /// the slice between the end of its opening marker and the start of its
+    /// verdict marker, byte for byte. A test that dies takes the rest of the batch
+    /// with it: those names come back `Unavailable`, and the caller falls back to
+    /// `run` for them, so a signal costs one extra link and never a wrong verdict.
+    ///
+    /// The markers are not escaped, so a test that prints `<<<V:1>>>` itself could
+    /// confuse the parser — the corpus is ours, and the single-test `run` remains
+    /// the fallback that says a comparison did not happen rather than guessing.
+    fn run_batch(&self, tests: &[(String, bool)]) -> std::collections::BTreeMap<String, NativeRun> {
+        use std::collections::BTreeMap;
+        let mut out = BTreeMap::new();
+        if tests.is_empty() {
+            return out;
+        }
+        let mut src = String::from(
+            "#include <unistd.h>\n\nstatic void w(int fd, const char *s, unsigned long n) {\n    while (n > 0) {\n        long k = write(fd, s, n);\n        if (k <= 0) return;\n        s += k;\n        n -= (unsigned long)k;\n    }\n}\n\n",
+        );
+        for (name, returns_bool) in tests {
+            if *returns_bool {
+                src.push_str(&format!("extern unsigned char lat_{name}(void);\n"));
+            } else {
+                src.push_str(&format!("extern void lat_{name}(void);\n"));
+            }
+        }
+        src.push_str("\nint main(void) {\n");
+        for (name, returns_bool) in tests {
+            // The marker's real bytes (a C string literal needs the newline
+            // escaped, the length is of the real thing).
+            let open = format!("<<<T:{name}>>>\n");
+            let literal = open.replace('\n', "\\n");
+            src.push_str(&format!(
+                "    w(1, \"{literal}\", {});\n    w(2, \"{literal}\", {});\n",
+                open.len(),
+                open.len()
+            ));
+            if *returns_bool {
+                src.push_str(&format!("    {{ int v = lat_{name}() ? 1 : 0;\n"));
+            } else {
+                src.push_str(&format!("    {{ int v = 1; lat_{name}();\n"));
+            }
+            src.push_str("    w(1, v ? \"<<<V:1>>>\\n\" : \"<<<V:0>>>\\n\", 10);\n");
+            src.push_str("    w(2, v ? \"<<<V:1>>>\\n\" : \"<<<V:0>>>\\n\", 10); }\n");
+        }
+        src.push_str("    return 0;\n}\n");
+        let driver = self.dir.join("drive_batch.c");
+        let exe = self.dir.join("drive_batch");
+        // The driver is a pure function of the archive and of the tests' names and
+        // signatures, so the *linked executable* is cacheable too. That is what
+        // makes the third executor free on a re-run: a gate that runs the same
+        // program twice pays clang once, and an unchanged test file pays it never
+        // (`docs/JIT.md` §7.2).
+        let key = lattice_ast::hash::hash_bytes(
+            format!("{}\0{}\0{}", self.clang.display(), self.key, src).as_bytes(),
+        )
+        .hex;
+        let cached = std::env::temp_dir()
+            .join("lat-cross-cache")
+            .join(&key)
+            .join("drive_batch");
+        if cached.is_file() && std::fs::copy(&cached, &exe).is_ok() {
+            // Nothing to compile.
+        } else {
+            if std::fs::write(&driver, &src).is_err() {
+                return out;
+            }
+            let mut link = Command::new(&self.clang);
+            link.arg("-O1").arg(&driver).arg(&self.archive);
+            if let Some(runtime) = &self.runtime {
+                link.arg(runtime.path());
+            }
+            match link.arg("-o").arg(&exe).output() {
+                Ok(o) if o.status.success() => {
+                    let _ = std::fs::create_dir_all(cached.parent().unwrap_or(&self.dir));
+                    let _ = std::fs::copy(&exe, &cached);
+                }
+                _ => return out,
+            }
+        }
+        let Ok(run) = Command::new(&exe).output() else {
+            return out;
+        };
+        let mut stdout = batch_stream(&run.stdout, tests);
+        let mut stderr = batch_stream(&run.stderr, tests);
+        for (name, _) in tests {
+            let (out_bytes, said_ok) = stdout.remove(name).unwrap_or_default();
+            let (err_bytes, said_ok_err) = stderr.remove(name).unwrap_or_default();
+            let observed = match (said_ok, said_ok_err) {
+                (Some(true), Some(true)) => NativeRun::Observed {
+                    passed: true,
+                    detail: "exit 0".to_string(),
+                    stdout: out_bytes,
+                    stderr: err_bytes,
+                },
+                (Some(false), Some(false)) => NativeRun::Observed {
+                    passed: false,
+                    detail: "exit 1".to_string(),
+                    stdout: out_bytes,
+                    stderr: err_bytes,
+                },
+                _ => NativeRun::Unavailable(
+                    "the batch process did not return from this test".to_string(),
+                ),
+            };
+            out.insert(name.clone(), observed);
+        }
+        out
     }
 }
 
@@ -2243,6 +2467,19 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     // asked for: `--backend both` on a host without a C compiler verified everything
     // in the VM, and saying otherwise would be the same lie as a silent skip.
     let mut native_observed = false;
+    // One process for the whole file, not one per test: the third executor is the
+    // expensive one (a clang invocation per driver), and the comparison is the
+    // same either way. A test the batch could not return from is linked and run on
+    // its own, so a signal degrades the cost of the gate, never its meaning.
+    let mut batched = match (&native_side, backend.runs_native(), selected.len()) {
+        (Some(side), true, n) if n > 1 => side.run_batch(
+            &selected
+                .iter()
+                .map(|(index, _)| (cases[*index].name.clone(), cases[*index].returns_bool))
+                .collect::<Vec<_>>(),
+        ),
+        _ => std::collections::BTreeMap::new(),
+    };
     for (index, name) in &selected {
         let returns_bool = cases[*index].returns_bool;
         let mut vm_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
@@ -2283,9 +2520,12 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
             None
         };
         let native = if backend.runs_native() {
-            native_side
-                .as_ref()
-                .map(|side| side.run(name, returns_bool))
+            match batched.remove(name) {
+                Some(NativeRun::Unavailable(_)) | None => native_side
+                    .as_ref()
+                    .map(|side| side.run(name, returns_bool)),
+                Some(run) => Some(run),
+            }
         } else {
             None
         };
@@ -3011,6 +3251,35 @@ mod tests {
     #[test]
     fn help_json_is_the_inventory_and_exits_zero() {
         assert_eq!(run(&argv("--help --json")), OK);
+    }
+
+    /// The batch driver marks which test's bytes follow, and the parser has to
+    /// believe the markers and nothing else: an off-by-one in the marker length
+    /// turned every test into "native did not pass" the first time this ran.
+    #[test]
+    fn a_batch_stream_is_split_at_its_own_markers() {
+        let tests = vec![
+            ("first".to_string(), true),
+            ("second".to_string(), true),
+            ("never".to_string(), true),
+        ];
+        // Two tests that printed different things, and a third the batch never
+        // reached because the process died inside the second.
+        let stream = b"<<<T:first>>>\none\n<<<V:1>>>\n<<<T:second>>>\ntwo\nlines\n<<<V:0>>>\n";
+        let split = batch_stream(stream, &tests);
+        assert_eq!(split["first"], (b"one\n".to_vec(), Some(true)));
+        assert_eq!(split["second"], (b"two\nlines\n".to_vec(), Some(false)));
+        assert_eq!(split["never"], (Vec::new(), None));
+    }
+
+    /// A marker at the very end of the stream, with no bytes between it and the
+    /// verdict: a test that printed nothing must come back empty, not missing.
+    #[test]
+    fn a_silent_test_is_an_empty_slice_not_a_missing_one() {
+        let tests = vec![("quiet".to_string(), false)];
+        let stream = b"<<<T:quiet>>>\n<<<V:1>>>\n";
+        let split = batch_stream(stream, &tests);
+        assert_eq!(split["quiet"], (Vec::new(), Some(true)));
     }
 
     #[test]
