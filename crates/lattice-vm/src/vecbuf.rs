@@ -640,12 +640,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            pushed.updates,
-            vec![(0, Value::Bytes(vec![1, 2]))],
+            pushed.update,
+            Some((0, Value::Bytes(vec![1, 2]))),
             "a byte element keeps its low eight bits"
         );
         let cleared = execute("__lat_vec_clear", &[Value::Bytes(vec![1, 2])], &mut h).unwrap();
-        assert_eq!(cleared.updates, vec![(0, Value::Bytes(Vec::new()))]);
+        assert_eq!(cleared.update, Some((0, Value::Bytes(Vec::new()))));
         // A copy-valued vector holds no allocation, so freeing it releases
         // nothing and must not trap.
         execute("__lat_vec_free", &[Value::Bytes(vec![1, 2])], &mut h).unwrap();

@@ -1132,19 +1132,23 @@ impl<'p> Machine<'p> {
                     for v in vs {
                         rets.push(self.value(*v)?);
                     }
+                    // Only a `&mut` parameter travels back (DEVIATIONS D-79): a
+                    // `&mut` parameter is a copy in this frame, a store rebinds
+                    // the binding to a new value id, and the exit terminator
+                    // names the value the binding holds *here*. That list is the
+                    // whole write-back — the caller writes those values into its
+                    // own operands.
+                    //
+                    // Copying every other parameter back as well was pure waste:
+                    // it costs a clone, a `Value` in a `Vec` and a slot store per
+                    // parameter on every return, and it measured **96 ns per
+                    // parameter** (`docs/BENCH.md` §2.5). A parameter that is not
+                    // `&mut` cannot be observed by the caller at all, so writing
+                    // its incoming value back into the slot it came from changes
+                    // nothing.
                     let mut updates = Vec::new();
-                    for (index, (param, _)) in f.params.iter().enumerate() {
-                        // A `&mut` aggregate parameter is a copy in this frame,
-                        // and a store rebinds the binding to a new value id, so
-                        // the parameter's own id still holds the *incoming*
-                        // value. The exit names the final one, and the caller
-                        // writes it back into its operand (DEVIATIONS D-79).
-                        let final_value =
-                            match writebacks.iter().find(|(slot, _)| *slot as usize == index) {
-                                Some((_, id)) => self.value(*id)?,
-                                None => self.value(*param)?,
-                            };
-                        updates.push((index, final_value));
+                    for (index, id) in writebacks {
+                        updates.push((*index as usize, self.value(*id)?));
                     }
                     break Ok(RunOutcome {
                         rets,
@@ -1733,7 +1737,7 @@ impl<'p> Machine<'p> {
                 match plan {
                     CallPlan::Vec => {
                         let executed = crate::vecbuf::execute(target, vals, self)?;
-                        for (index, replacement) in executed.updates {
+                        if let Some((index, replacement)) = executed.update {
                             let Some((operand, _)) = args.get(index) else {
                                 return Err(Trap::Runtime(
                                     "vector runtime update operand is out of range".into(),
@@ -1796,7 +1800,7 @@ impl<'p> Machine<'p> {
                     }
                     CallPlan::Str => {
                         let executed = crate::strbuf::execute(target, vals, self)?;
-                        for (index, replacement) in executed.updates {
+                        if let Some((index, replacement)) = executed.update {
                             let Some((operand, _)) = args.get(index) else {
                                 return Err(Trap::Runtime(
                                     "string runtime update operand is out of range".into(),
@@ -1830,7 +1834,7 @@ impl<'p> Machine<'p> {
                         if lattice_ast::debug::dump("DERIVE_VALUES") {
                             eprintln!("derived {target} returned {value:?}", value = derived.value);
                         }
-                        for (index, value) in derived.updates {
+                        if let Some((index, value)) = derived.update {
                             let Some((operand, _)) = args.get(index) else {
                                 return Err(Trap::Runtime(
                                     "derived update operand is out of range".into(),

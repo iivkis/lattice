@@ -11,21 +11,28 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub struct DerivedResult {
     pub value: Value,
-    /// `(argument index, replacement)` for mutable sink/source/hasher operands.
-    pub updates: Vec<(usize, Value)>,
+    /// `(argument index, replacement)` for the one mutable sink/source/hasher
+    /// operand a builtin updates, when it updates one.
+    ///
+    /// This was a `Vec` and cost a heap allocation on **every** updating call —
+    /// and every `push`, `pop`, `insert` and `clear` updates its receiver, which
+    /// made three of the four calls in the vector benchmark's drain loop
+    /// allocate. A builtin never has more than one mutable operand: the receiver
+    /// it writes through. `None` costs nothing to build and nothing to drop.
+    pub update: Option<(usize, Value)>,
 }
 
 impl DerivedResult {
     pub fn plain(value: Value) -> Self {
         Self {
             value,
-            updates: Vec::new(),
+            update: None,
         }
     }
     pub fn updated(index: usize, value: Value, result: Value) -> Self {
         Self {
             value: result,
-            updates: vec![(index, value)],
+            update: Some((index, value)),
         }
     }
 }
