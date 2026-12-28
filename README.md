@@ -204,6 +204,11 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   programs in `scripts/bench/`, the harness (`scripts/bench/run.sh`), the
   numbers, and the three ceilings that set their sizes (step budget, arena,
   the native stack at `-O0`).
+- [`docs/EXECUTION.md`](docs/EXECUTION.md) — how a program actually reaches an
+  answer (`.lat` → check → LIR → the interpreter; **not** `.latb`), where the
+  interpreter's nanoseconds go (≈210 ns per region entry against ≈47 ns per
+  instruction), and the order of work that would close one order of magnitude:
+  flat frame first, certificates, `.latb` as an artifact, a closed JIT last.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the
