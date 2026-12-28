@@ -1,0 +1,24 @@
+// Benchmark: a loop whose body calls a function. This is the shape J3 exists
+// for (`docs/JIT.md`): the loop reaches a cycle, so the second executor enters
+// it, but every iteration also has to leave the machine code for a call. What
+// that costs — and whether the interpreter's own call arm is the right thing to
+// delegate to — is the question `docs/BENCH.md` §2.22 answers.
+//
+// The callee is deliberately the cheapest possible one: one `u64` argument, one
+// `u64` result, one addition. A more expensive callee would only hide the cost
+// this benchmark is measuring underneath its own work.
+//
+//   LAT_JIT=1 LAT_JIT_STATS=1 lat run scripts/bench/call.lat --arg 200000
+pub fn step(x: u64) -> u64 {
+    x + 1u64
+}
+
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
+    let mut i = 0u64;
+    let mut acc = 0u64;
+    while i < n {
+        acc = step(acc) + i;
+        i = i + 1u64;
+    }
+    println!("{}", acc);
+}

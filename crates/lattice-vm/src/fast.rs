@@ -133,6 +133,16 @@ pub(crate) enum FastOp {
         b: u32,
         pred: Cmp,
     },
+    /// A plain function call whose arguments and result are `u64`. Only the
+    /// second executor runs a region with one of these: the interpreted chain has
+    /// no call path, so such a plan is left to the interpreter unless `LAT_JIT`
+    /// asked for it (`docs/JIT.md` J3).
+    Call {
+        dst: u32,
+        /// Index into `FastPlan::calls`.
+        site: u32,
+        args: Vec<u32>,
+    },
 }
 
 #[derive(Debug)]
@@ -161,6 +171,11 @@ pub(crate) struct Body {
     pub ops: Vec<FastOp>,
     pub writes: Vec<u32>,
     pub term: FastTerm,
+    /// The instruction indices of this region's `Call` ops, in the order those ops
+    /// index them. The JIT hands the index back, and the VM runs the interpreter's
+    /// own arm for that instruction — the same trap, the same effects, the same
+    /// runtime primitives.
+    pub calls: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -172,6 +187,8 @@ pub(crate) struct FastPlan {
     /// these back so the interpreter sees a frame it could have produced.
     pub writes: Vec<u32>,
     pub term: FastTerm,
+    /// The instruction indices of this region's `Call` ops (see `Body::calls`).
+    pub calls: Vec<usize>,
 }
 
 impl FastPlan {
@@ -184,25 +201,40 @@ impl FastPlan {
         use lattice_jit as j;
         let mut ops = Vec::with_capacity(self.ops.len());
         for op in &self.ops {
-            ops.push(match *op {
-                FastOp::Const { dst, v } => j::Op::Const { dst, v },
-                FastOp::Copy { dst, src } => j::Op::Copy { dst, src },
+            ops.push(match op {
+                FastOp::Const { dst, v } => j::Op::Const { dst: *dst, v: *v },
+                FastOp::Copy { dst, src } => j::Op::Copy {
+                    dst: *dst,
+                    src: *src,
+                },
                 FastOp::Bin { dst, a, b, kind } => j::Op::Bin {
-                    dst,
-                    a,
-                    b,
-                    kind: jit_kind(kind)?,
+                    dst: *dst,
+                    a: *a,
+                    b: *b,
+                    kind: jit_kind(*kind)?,
                 },
                 FastOp::BinK { dst, a, k, kind } => j::Op::BinK {
-                    dst,
-                    a,
-                    k,
-                    kind: jit_kind(kind)?,
+                    dst: *dst,
+                    a: *a,
+                    k: *k,
+                    kind: jit_kind(*kind)?,
                 },
+                FastOp::Call { dst, site, args } => {
+                    let mut fixed = [0u32; lattice_jit::CALL_ARGS];
+                    for (i, id) in args.iter().enumerate() {
+                        fixed[i] = *id;
+                    }
+                    j::Op::Call {
+                        dst: *dst,
+                        token: *site,
+                        argc: args.len() as u8,
+                        args: fixed,
+                    }
+                }
                 FastOp::Cmp { dst, a, b, pred } => j::Op::Cmp {
-                    dst,
-                    a,
-                    b,
+                    dst: *dst,
+                    a: *a,
+                    b: *b,
                     pred: match pred {
                         Cmp::Eq => j::CmpPred::Eq,
                         Cmp::Ne => j::CmpPred::Ne,
@@ -325,13 +357,14 @@ pub(crate) fn plan_function(
                 ops: body.ops,
                 writes: body.writes,
                 term: body.term,
+                calls: body.calls,
             }));
         }
     }
     (plans, params, enter)
 }
 
-fn is_u64(ty: &LirTy) -> bool {
+pub(crate) fn is_u64(ty: &LirTy) -> bool {
     matches!(
         ty,
         LirTy::Int {
@@ -365,6 +398,7 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
     }
     let mut ops = Vec::new();
     let mut writes = Vec::new();
+    let mut calls: Vec<usize> = Vec::new();
     for (i, ins) in r.instrs.iter().enumerate() {
         let dst = match ins {
             // Scheduling markers and fold bookkeeping carry no value and no
@@ -428,6 +462,45 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
                     kind: IntOp::of(op)?,
                 }
             }
+            LirInstr::Call {
+                target,
+                args: call_args,
+                rets,
+                aggregate,
+            } => {
+                // A call is a plan op only when nothing about it has to be
+                // guessed: one `u64` result, every argument a `u64` the region
+                // already knows, no aggregate return, and a target that is a
+                // function rather than a capability check or a runtime
+                // primitive (those are `cap:` and `__lat*`).
+                // A call is a plan op when its answer is a single `u64` the
+                // region can carry in a register. The target is *not* classified
+                // here: the callback runs the interpreter's own arm for this
+                // instruction, so a runtime primitive, a capability check and a
+                // user function all keep exactly the semantics they had.
+                if *aggregate
+                    || rets.len() != 1
+                    || !is_u64(&rets[0])
+                    || call_args.len() > lattice_jit::CALL_ARGS
+                {
+                    return None;
+                }
+                let mut ids = Vec::with_capacity(call_args.len());
+                for (v, ty) in call_args {
+                    if !is_u64(ty) || !known.contains(v) {
+                        return None;
+                    }
+                    ids.push(*v);
+                }
+                let site = calls.len() as u32;
+                calls.push(i);
+                let _ = target;
+                FastOp::Call {
+                    dst,
+                    site,
+                    args: ids,
+                }
+            }
             _ => return None,
         };
         known.insert(dst);
@@ -488,6 +561,7 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
         ops,
         writes,
         term,
+        calls,
     })
 }
 
@@ -645,8 +719,40 @@ mod tests {
             vec![Some(3)],
             LirTerm::Ret(vec![3], Vec::new()),
         ));
+        // J3: a call *is* planned when its answer is a single `u64` — the region
+        // carries it in a register and the callback runs the interpreter's own arm
+        // for the instruction, so the semantics are the interpreter's by
+        // construction (`docs/JIT.md` §9).
         let (plans, _, enter) = plan_function(&with_call, 8);
-        assert!(plans[1].is_none(), "a region with a call is not planned");
-        assert!(!enter[1], "and it is not entered");
+        let plan = plans[1]
+            .as_ref()
+            .expect("a call answering one u64 is planned");
+        assert_eq!(plan.calls, vec![0], "and the site names instruction 0");
+        assert!(matches!(plan.ops.last(), Some(FastOp::Call { .. })));
+        assert!(!enter[1], "but a region that cannot loop is not entered");
+
+        // What a call must not be: an answer the register file cannot hold (none,
+        // two, an aggregate) — or an argument list wider than the ABI.
+        for (rets, aggregate) in [
+            (Vec::new(), false),
+            (vec![ty.clone(), ty.clone()], false),
+            (vec![ty.clone()], true),
+        ] {
+            let refused = f(region(
+                vec![LirInstr::Call {
+                    target: "__lat_str_new".into(),
+                    args: Vec::new(),
+                    rets,
+                    aggregate,
+                }],
+                vec![Some(3)],
+                LirTerm::Ret(vec![3], Vec::new()),
+            ));
+            let (plans, _, _) = plan_function(&refused, 8);
+            assert!(
+                plans[1].is_none(),
+                "a call whose answer is not exactly one u64 is not planned"
+            );
+        }
     }
 }

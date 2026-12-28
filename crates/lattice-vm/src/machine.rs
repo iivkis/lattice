@@ -862,6 +862,9 @@ pub struct Machine<'p> {
     /// The register file and counters generated code works on, kept across calls
     /// so a compiled region costs no allocation.
     jit_state: Box<lattice_jit::JitState>,
+    /// The trap a compiled region's callee raised, waiting to be returned to the
+    /// interpreter that called it.
+    jit_pending: Option<Trap>,
     /// Whether `LAT_JIT` enabled machine code for this machine.
     jit_on: bool,
     /// `LAT_JIT_STATS`: regions run, edges taken, steps executed in machine
@@ -979,15 +982,9 @@ impl<'p> Machine<'p> {
             fast_params: Vec::new(),
             fast_enter: Vec::new(),
             jit: Vec::new(),
-            jit_state: Box::new(lattice_jit::JitState {
-                regs: [0; lattice_jit::MAX_REGS],
-                steps: 0,
-                budget: 0,
-                exit: 0,
-                target: 0,
-                trap: 0,
-                value: 0,
-            }),
+            jit_state: Box::new(lattice_jit::JitState::default()),
+            jit_pending: None,
+
             jit_on: std::env::var_os("LAT_JIT").is_some_and(|v| v != "0"),
             jit_stats: std::env::var_os("LAT_JIT_STATS").map(|_| JitStats::default()),
         };
@@ -2274,6 +2271,112 @@ impl<'p> Machine<'p> {
     /// interpreted one: seed the register file from the slots, run, then put the
     /// frame back the way the interpreter would have left it and let
     /// `bind_region_from` do the edge.
+    /// The callback generated code reaches for a `Call`: run the interpreter's own
+    /// arm for the instruction the site names.
+    ///
+    /// This is the whole of J3, and it is deliberately not a second call path: the
+    /// compiled region publishes the arguments into their slots (where the
+    /// interpreter keeps them), hands over the site's ordinal, and gets back
+    /// whatever that instruction answers. A user function, a runtime primitive and
+    /// a capability check therefore keep exactly the semantics they had — the same
+    /// frame, the same traps, the same effects, the same step counter.
+    ///
+    /// The ordinal matters: `Machine::cursor` is the interpreter's call-site
+    /// position, a region entry resets it to the region's base, and each executed
+    /// call takes the next slot of the plan cache. Setting it here is what keeps a
+    /// compiled region's call from reading another site's cached plan — which it
+    /// did, once, and the trap it produced named a string primitive that the
+    /// program never called.
+    fn jit_call(
+        &mut self,
+        index: usize,
+        region_id: u32,
+        sites: &[usize],
+        state: &mut lattice_jit::JitState,
+        token: u32,
+    ) -> u64 {
+        self.steps = state.steps;
+        self.budget = state.budget;
+        let Some(slot) = self.region_of(index, region_id) else {
+            self.jit_pending = Some(Trap::Unsupported(format!(
+                "a compiled region called from region {region_id}, which is not there"
+            )));
+            return 1;
+        };
+        let Some(at) = sites.get(token as usize).copied() else {
+            self.jit_pending = Some(Trap::Unsupported(
+                "a compiled region called a site its plan does not have".into(),
+            ));
+            return 1;
+        };
+        self.cursor = slot.plans as usize + token as usize;
+        // The instruction is borrowed from the program, whose regions outlive the
+        // machine (`&'p`): no clone, and in particular no `Vec` of arguments built
+        // per call, which is what a cloned `LirInstr::Call` would cost.
+        let Some(instruction) = slot.region.instrs.get(at) else {
+            self.jit_pending = Some(Trap::Unsupported(
+                "a compiled region called an instruction that is not there".into(),
+            ));
+            return 1;
+        };
+        if let LirInstr::Call { args, .. } = instruction {
+            // The compiled region keeps its values in the register file, which is
+            // this crate's slot area for the run; the interpreter's call arm reads
+            // the frame. Publishing the arguments here is the join between the two,
+            // and it is the same place the values already are — the code wrote them
+            // into their lanes on the way out.
+            for (arg, _) in args {
+                let lane = *arg as usize;
+                let value = state.regs.get(lane).copied().unwrap_or(0);
+                self.set_slot(*arg, Value::Int(i128::from(value)));
+            }
+        }
+        let answer = self.exec(instruction);
+        state.steps = self.steps;
+        match answer {
+            Ok(Some(Value::Int(value))) => {
+                state.value = value as u64;
+                0
+            }
+            Ok(_) => {
+                self.jit_pending = Some(Trap::Unsupported(
+                    "a compiled call did not answer a `u64`".into(),
+                ));
+                1
+            }
+            Err(trap) => {
+                self.jit_pending = Some(trap);
+                1
+            }
+        }
+    }
+
+    /// The instruction a call site names, checked once, when the region is
+    /// compiled: it has to be the `Call` the plan recorded, or the callback would
+    /// run something else.
+    fn resolve_calls(
+        &self,
+        region: lattice_jit::Region,
+        index: usize,
+        id: u32,
+        plan: &crate::fast::FastPlan,
+    ) -> Option<lattice_jit::Region> {
+        if plan.calls.is_empty() {
+            return Some(region);
+        }
+        let lir = self
+            .exec
+            .get(index)?
+            .region(id as lattice_ast::core::RegionId)?;
+        for at in &plan.calls {
+            match lir.instrs.get(*at) {
+                Some(LirInstr::Call { .. }) => {}
+                _ => return None,
+            }
+        }
+        Some(region)
+    }
+
     fn try_jit(
         &mut self,
         index: usize,
@@ -2295,6 +2398,7 @@ impl<'p> Machine<'p> {
                 // not encode the same bytes twice (J4).
                 let compiled = plan
                     .jit_region(region_id)
+                    .and_then(|region| self.resolve_calls(region, index, region_id, plan))
                     .and_then(|region| lattice_jit::compile_cached(&region));
                 if let Some(regions) = self.jit.get_mut(index) {
                     if let Some(entry) = regions.get_mut(region_id as usize) {
@@ -2334,18 +2438,30 @@ impl<'p> Machine<'p> {
                 _ => return Ok(None),
             }
         }
-        let state = &mut self.jit_state;
+        // The state is moved out of `self` for the duration of the run: the
+        // callback below needs `&mut self`, and holding a borrow of
+        // `self.jit_state` across it would be two mutable borrows of one object.
+        let mut state = std::mem::take(&mut *self.jit_state);
         state.steps = self.steps;
         state.budget = self.budget;
         state.target = 0;
         state.trap = 0;
         state.value = 0;
         let before = state.steps;
-        let exit = slot.run(state);
-        self.steps = state.steps;
+        let exit = {
+            let machine = &mut *self;
+            let sites = &plan.calls[..];
+            let mut call = |state: &mut lattice_jit::JitState, token: u32| -> u64 {
+                machine.jit_call(index, region_id, sites, state, token)
+            };
+            slot.run_with(&mut state, &mut call)
+        };
+        let steps_after = state.steps;
+        *self.jit_state = state;
+        self.steps = steps_after;
         if let Some(stats) = &mut self.jit_stats {
             stats.entries += 1;
-            stats.steps += state.steps - before;
+            stats.steps += steps_after - before;
             match exit {
                 lattice_jit::EXIT_EDGE => stats.edges += 1,
                 lattice_jit::EXIT_RETURN => stats.returns += 1,
@@ -2423,6 +2539,11 @@ impl<'p> Machine<'p> {
             }
             lattice_jit::EXIT_TRAP => match self.jit_state.trap {
                 lattice_jit::TRAP_BUDGET => Err(Trap::Budget),
+                // A callee trapped. The trap is the interpreter's own value, so it
+                // is handed back unchanged rather than rebuilt.
+                lattice_jit::TRAP_CALL => Err(self.jit_pending.take().unwrap_or_else(|| {
+                    Trap::Unsupported("a compiled call trapped without a trap".into())
+                })),
                 // The code detected the overflow but did not build the trap: the
                 // same `fast_int` the interpreted chain calls produces it, so the
                 // reported value is the interpreter's value bit for bit.
@@ -2484,6 +2605,11 @@ impl<'p> Machine<'p> {
                 return Ok(Some(exit));
             }
         }
+        // A plan with a call is the second executor's: the interpreted chain has
+        // no call path, so without the JIT the region is interpreted normally.
+        if !entry.calls.is_empty() {
+            return Ok(None);
+        }
         let mut locals = [0u64; crate::fast::MAX_LOCALS];
         // The ids this chain defined, as a bit per value id: the write-back on
         // exit is exactly this set, and a loop iteration must not grow it.
@@ -2517,6 +2643,14 @@ impl<'p> Machine<'p> {
                     return Err(Trap::Budget);
                 }
                 match op {
+                    // The interpreted chain has no call path: a plan with a call
+                    // is the second executor's, and `try_fast` returns before
+                    // this loop when it has one.
+                    FastOp::Call { .. } => {
+                        return Err(Trap::Unsupported(
+                            "a chain with a call ran in the interpreter".into(),
+                        ))
+                    }
                     FastOp::Const { dst, v } => {
                         locals[*dst as usize] = *v;
                     }

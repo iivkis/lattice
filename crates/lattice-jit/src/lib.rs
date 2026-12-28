@@ -51,6 +51,13 @@ pub const EXIT_TRAP: u32 = 2;
 pub const TRAP_OVERFLOW: u64 = 1;
 /// The step budget ran out.
 pub const TRAP_BUDGET: u64 = 2;
+/// A call's callee trapped. The trap itself is the VM's to name: it came from the
+/// interpreter, not from a guard this crate emitted.
+pub const TRAP_CALL: u64 = 3;
+
+/// How many arguments one call may pass through the state. A wider call site is
+/// refused when the region is compiled, so a region never runs out of room.
+pub const CALL_ARGS: usize = 8;
 
 /// The machine state generated code reads and writes.
 ///
@@ -73,6 +80,34 @@ pub struct JitState {
     pub trap: u64,
     /// The index of the operation that raised the trap.
     pub value: u64,
+    /// The VM's own context, opaque to this crate: it is handed back to `call`
+    /// unchanged. This is what lets generated code enter the interpreter for a
+    /// region's calls without this crate knowing what an interpreter is.
+    pub ctx: *mut (),
+    /// `extern "C" fn(ctx: *mut (), token: u32, state: *mut JitState) -> u64`, as
+    /// an address so the encoder can `call` through it. Zero means no call can be
+    /// made, and no region with a `Call` in it was compiled.
+    ///
+    /// The arguments do not travel through this structure: the code publishes
+    /// them into their slots first, which is where the interpreter's own call
+    /// path reads them. One source of truth for the values, not two.
+    pub call: usize,
+}
+
+impl Default for JitState {
+    fn default() -> JitState {
+        JitState {
+            regs: [0; MAX_REGS],
+            steps: 0,
+            budget: u64::MAX,
+            exit: 0,
+            target: 0,
+            trap: 0,
+            value: 0,
+            ctx: std::ptr::null_mut(),
+            call: 0,
+        }
+    }
 }
 
 const REGS_OFF: i32 = 0;
@@ -82,6 +117,8 @@ const EXIT_OFF: i32 = BUDGET_OFF + 8;
 const TARGET_OFF: i32 = EXIT_OFF + 8;
 const TRAP_OFF: i32 = TARGET_OFF + 8;
 const VALUE_OFF: i32 = TRAP_OFF + 8;
+const CTX_OFF: i32 = VALUE_OFF + 8;
+const CALL_OFF: i32 = CTX_OFF + 8;
 
 /// A `u64` operation, the code generator's half of the VM's `IntOp`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +209,20 @@ pub enum Op {
         b: u32,
         /// The comparison.
         pred: CmpPred,
+    },
+    /// A call to another function, whose body the VM executes. `token` is opaque
+    /// to this crate: the VM resolves it when it compiles the region and gets it
+    /// back unchanged in the callback.
+    Call {
+        /// Destination value id: the call's single `u64` result.
+        dst: u32,
+        /// The VM's handle for the callee.
+        token: u32,
+        /// How many of `args` are real.
+        argc: u8,
+        /// Argument value ids. A fixed array rather than a `Vec` so that `Op`
+        /// stays `Copy`; call sites wider than `CALL_ARGS` are refused.
+        args: [u32; CALL_ARGS],
     },
 }
 
@@ -271,6 +322,7 @@ fn reads(op: &Op) -> Vec<u32> {
         Op::Bin { a, b, .. } => vec![a, b],
         Op::BinK { a, .. } => vec![a],
         Op::Cmp { a, b, .. } => vec![a, b],
+        Op::Call { args, argc, .. } => args[..argc as usize].to_vec(),
     }
 }
 
@@ -281,7 +333,7 @@ fn defined(op: &Op) -> u32 {
         | Op::Copy { dst, .. }
         | Op::Bin { dst, .. }
         | Op::BinK { dst, .. } => dst,
-        Op::Cmp { dst, .. } => dst,
+        Op::Cmp { dst, .. } | Op::Call { dst, .. } => dst,
     }
 }
 
@@ -430,6 +482,7 @@ pub fn fingerprint(region: &Region) -> u64 {
             Op::Bin { kind, .. } => 0x30 + (*kind as u64),
             Op::BinK { kind, .. } => 0x40 + (*kind as u64),
             Op::Cmp { pred, .. } => 0x50 + (*pred as u64),
+            Op::Call { token, .. } => 0x60 + u64::from(*token),
         }
     }
     fn term_tag(term: &Term) -> u64 {
@@ -476,6 +529,19 @@ pub fn fingerprint(region: &Region) -> u64 {
                 word(&mut h, u64::from(dst));
                 word(&mut h, u64::from(a));
                 word(&mut h, u64::from(b));
+            }
+            Op::Call {
+                dst,
+                token,
+                argc,
+                args,
+            } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(token));
+                word(&mut h, u64::from(argc));
+                for a in &args[..argc as usize] {
+                    word(&mut h, u64::from(*a));
+                }
             }
         }
     }
@@ -603,6 +669,13 @@ impl Program {
             Op::Bin { dst, a, b, .. } => fits(dst) && fits(a) && fits(b),
             Op::BinK { dst, a, .. } => fits(dst) && fits(a),
             Op::Cmp { dst, a, b, .. } => fits(dst) && fits(a) && fits(b),
+            Op::Call {
+                dst, argc, args, ..
+            } => {
+                fits(dst)
+                    && (argc as usize) <= CALL_ARGS
+                    && args[..argc as usize].iter().all(|a| fits(*a))
+            }
         });
         let ok_term = match &r.term {
             Term::Ret => true,
@@ -631,8 +704,10 @@ impl Program {
         }
         let alloc = allocate(region);
         let homes = &alloc.homes;
+        let calls = region.ops.iter().any(|op| matches!(op, Op::Call { .. }));
         let mut asm = Asm::new();
-        asm.prologue();
+        asm.stack = calls;
+        asm.prologue(calls);
         // Where an edge with a memory end re-enters: before the parameter loads,
         // so the loads themselves perform the move.
         let entry = asm.point();
@@ -669,6 +744,32 @@ impl Program {
         let entry: extern "C" fn(*mut JitState) -> u32 = unsafe { self.code.entry() };
         state.exit = u64::from(EXIT_RETURN);
         entry(state as *mut JitState)
+    }
+
+    /// Run the region, letting it call out through `call`.
+    ///
+    /// The callback is the whole of J3: generated code cannot build an
+    /// interpreter frame, so a `Call` hands control back here with the arguments
+    /// in the state's argument block, and `call` does whatever the VM does for a
+    /// call. Everything unsafe stays in this crate — the VM passes an ordinary
+    /// closure, and this function is what turns it into the `extern "C"` entry
+    /// point the emitted `call` reaches.
+    ///
+    /// `call` returns 0 on success (having written the result to
+    /// [`JitState::value`] and the step count to [`JitState::steps`]) and 1 when
+    /// the callee trapped, in which case the region leaves through a
+    /// [`TRAP_CALL`] stub and the caller takes the trap from its own context.
+    pub fn run_with<F>(&self, state: &mut JitState, call: &mut F) -> u32
+    where
+        F: FnMut(&mut JitState, u32) -> u64,
+    {
+        let ctx = call as *mut F as *mut ();
+        state.ctx = ctx;
+        state.call = trampoline::<F> as *const () as usize;
+        let exit = self.run(state);
+        state.ctx = std::ptr::null_mut();
+        state.call = 0;
+        exit
     }
 
     /// How many bytes of machine code this region occupies. The cache counts
@@ -726,6 +827,37 @@ const R13: u8 = 13;
 const R14: u8 = 14;
 const R15: u8 = 15;
 
+/// The entry point emitted code reaches with `call [state.call]`.
+///
+/// It rebuilds the closure the VM handed to [`Program::run_with`] and calls it
+/// with the arguments the code published. `nargs` is passed as a `u64` because
+/// the emitted `mov ecx, imm32` zero-extends; the bound is [`CALL_ARGS`], checked
+/// when the region was compiled.
+extern "C" fn trampoline<F>(ctx: *mut (), token: u32, state: *mut JitState) -> u64
+where
+    F: FnMut(&mut JitState, u32) -> u64,
+{
+    // SAFETY: `run_with` set `ctx` to a `&mut F` that outlives the call, and the
+    // emitted code passes it back unchanged; `state` is the value `run_with` was
+    // given and is borrowed exclusively for the duration of the run.
+    unsafe {
+        let call = &mut *(ctx as *mut F);
+        let state = &mut *state;
+        call(state, token)
+    }
+}
+
+/// The register the callback's third argument travels in.
+fn rdx_reg() -> u8 {
+    RDX
+}
+
+/// Whether the platform's ABI lets a callee clobber the register. Values living
+/// in one of these have to be saved around a call; `r14`/`r15` are callee-saved.
+fn is_caller_saved(r: u8) -> bool {
+    matches!(r, RSI | RDI | R8 | R9 | R10 | R11)
+}
+
 /// The registers a region value may live in. `rax`, `rcx` and `rdx` are the
 /// encoder's work registers (`mul` clobbers `rax` and `rdx`), and `rbx`, `r12`,
 /// `r13` hold the state pointer, the step count and the budget.
@@ -748,6 +880,8 @@ struct Asm {
     fixups: Vec<Fixup>,
     stubs: Vec<Stub>,
     blocks: Vec<Block>,
+    /// The frame reserved the eight bytes that align a call site (see `prologue`).
+    stack: bool,
 }
 
 /// An out-of-line edge. A loop edge moves the arguments into the parameters and
@@ -784,6 +918,7 @@ impl Asm {
             fixups: Vec::new(),
             stubs: Vec::new(),
             blocks: Vec::new(),
+            stack: false,
         }
     }
 
@@ -807,7 +942,9 @@ impl Asm {
         label
     }
 
-    fn prologue(&mut self) {
+    /// `stack` reserves the eight bytes that keep `rsp` 16-byte aligned at a call
+    /// site (six pushes leave it at 8 mod 16, and the ABI wants 0 before `call`).
+    fn prologue(&mut self, stack: bool) {
         // rbx: state pointer. r12: steps. r13: budget. rbp: scratch for a cycle
         // of register moves on a loop edge. r14/r15 are callee-saved and may hold
         // values, so they are saved with the rest.
@@ -818,6 +955,9 @@ impl Asm {
         self.push_r(R15);
         self.push_r(RBP);
         self.mov_r_r(RBX, RDI);
+        if stack {
+            self.sub_rsp(8);
+        }
         self.mov_r_mem(R12, RBX, STEPS_OFF);
         self.mov_r_mem(R13, RBX, BUDGET_OFF);
     }
@@ -875,6 +1015,15 @@ impl Asm {
             Op::BinK { dst, a, k, kind } => {
                 self.bin(kind, dst, a, Second::Const(k), index, alloc);
             }
+            Op::Call {
+                dst,
+                token,
+                argc,
+                args,
+            } => {
+                let args = args[..argc as usize].to_vec();
+                self.call(dst, token, &args, index, alloc);
+            }
             Op::Cmp { dst, a, b, pred } => {
                 // `cmp` reads one operand from memory in x86-64, but the encoder
                 // has only the register form; two work registers are cheaper than
@@ -902,7 +1051,6 @@ impl Asm {
     /// allocator gave `dst` that register and the operation cannot trap.
     fn bin(&mut self, kind: BinKind, dst: u32, a: u32, second: Second, index: u64, alloc: &Alloc) {
         let homes = &alloc.homes[..];
-        let spilled = &alloc.spilled[..];
         let dloc = homes[dst as usize];
         let acc = match dloc {
             Loc::Reg(r) => r,
@@ -914,10 +1062,10 @@ impl Asm {
             Loc::Slot => self.mov_r_mem(acc, RBX, slot(a)),
         }
         match second {
-            Second::Value(_, Loc::Reg(r)) => self.apply(kind, acc, r, index, spilled),
+            Second::Value(_, Loc::Reg(r)) => self.apply(kind, acc, r, index),
             Second::Value(id, Loc::Slot) => {
                 self.mov_r_mem(RDX, RBX, slot(id));
-                self.apply(kind, acc, RDX, index, spilled);
+                self.apply(kind, acc, RDX, index);
             }
             Second::Const(k) => {
                 if k <= u32::MAX as u64 {
@@ -926,7 +1074,7 @@ impl Asm {
                 } else {
                     self.mov_r_imm64(RDX, k);
                 }
-                self.apply(kind, acc, RDX, index, spilled);
+                self.apply(kind, acc, RDX, index);
             }
         }
         if let Loc::Slot = dloc {
@@ -937,18 +1085,22 @@ impl Asm {
     /// The arithmetic itself, `acc op= src`, with the guard a trapping operation
     /// needs. A guard jumps to a stub that first publishes the operands, so the
     /// Rust side can rebuild the interpreter's trap from them.
-    fn apply(&mut self, kind: BinKind, acc: u8, src: u8, index: u64, spilled: &[(u32, u8)]) {
+    fn apply(&mut self, kind: BinKind, acc: u8, src: u8, index: u64) {
         match kind {
             BinKind::AddWrap => self.add_r_r(acc, src),
             BinKind::AddTrap => {
                 self.add_r_r(acc, src);
-                let overflow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, spilled.to_vec());
+                // A trap publishes nothing: it ends the region, and the caller
+                // takes the trap. Spilling here would write the lanes of
+                // operations that never ran, which is a garbage `u64` in the
+                // caller's register file — harmless only by luck.
+                let overflow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
                 self.jcc(2, overflow); // jb: carry out of the top bit
             }
             BinKind::SubWrap => self.sub_r_r(acc, src),
             BinKind::SubTrap => {
                 self.sub_r_r(acc, src);
-                let borrow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, spilled.to_vec());
+                let borrow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
                 self.jcc(2, borrow);
             }
             BinKind::MulWrap => self.imul_r_r(acc, src),
@@ -957,7 +1109,7 @@ impl Asm {
                 // high half is zero. `rax` and `rdx` are not homes.
                 self.mov_r_r(RAX, acc);
                 self.mul_r(src);
-                let wide = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, spilled.to_vec());
+                let wide = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
                 self.test_r_r(RDX, RDX);
                 self.jcc(5, wide); // jne
                 self.mov_r_r(acc, RAX);
@@ -965,6 +1117,65 @@ impl Asm {
             BinKind::And => self.and_r_r(acc, src),
             BinKind::Or => self.or_r_r(acc, src),
             BinKind::Xor => self.xor_r_r(acc, src),
+        }
+    }
+
+    /// A call to another function: publish the arguments, hand control to the
+    /// VM's callback, and take the result back.
+    ///
+    /// The callback is `extern "C"`, so it may clobber every caller-saved
+    /// register — including the ones values live in. They are pushed around the
+    /// call instead of being spilled to their slots, which keeps the region's
+    /// allocation intact and costs two instructions per live register per call.
+    fn call(&mut self, dst: u32, token: u32, args: &[u32], index: u64, alloc: &Alloc) {
+        let homes = &alloc.homes[..];
+        // The arguments go to their slots: that is where the interpreter's own
+        // call path reads them, and this crate never invents a second place for a
+        // value to live.
+        for id in args {
+            if let Loc::Reg(r) = homes[*id as usize] {
+                self.mov_mem_r(RBX, slot(*id), r);
+            }
+        }
+        // Caller-saved homes have to survive the call; callee-saved ones
+        // (r14, r15) do not. `rax`/`rcx`/`rdx` are work registers, never homes.
+        let saved: Vec<u8> = POOL
+            .iter()
+            .copied()
+            .filter(|r| is_caller_saved(*r) && alloc.spilled.iter().any(|(_, reg)| reg == r))
+            .collect();
+        let pad = saved.len() % 2 == 1;
+        if pad {
+            self.sub_rsp(8);
+        }
+        for r in &saved {
+            self.push_r(*r);
+        }
+        // The step count lives in `r12` for the length of a run and only reaches
+        // memory at an exit. The callee charges the same counter, so it has to see
+        // the region's own count — and the region has to keep what the callee added.
+        self.mov_mem_r(RBX, STEPS_OFF, R12);
+        self.mov_r_mem(RDI, RBX, CTX_OFF);
+        self.mov_r_imm32(RSI, token);
+        self.mov_r_r(rdx_reg(), RBX);
+        self.call_mem(RBX, CALL_OFF);
+        for r in saved.iter().rev() {
+            self.pop_r(*r);
+        }
+        if pad {
+            self.add_rsp(8);
+        }
+        // The callee ran in the interpreter and charged the same step counter.
+        self.mov_r_mem(R12, RBX, STEPS_OFF);
+        self.test_r_r(RAX, RAX);
+        let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
+        self.jcc(5, trapped); // jne
+        match homes[dst as usize] {
+            Loc::Reg(r) => self.mov_r_mem(r, RBX, VALUE_OFF),
+            Loc::Slot => {
+                self.mov_r_mem(RAX, RBX, VALUE_OFF);
+                self.mov_mem_r(RBX, slot(dst), RAX);
+            }
         }
     }
 
@@ -1075,6 +1286,9 @@ impl Asm {
         // Epilogue: publish the step count, restore what the ABI saved, return
         // the exit code the stub wrote.
         let epilogue = self.code.len();
+        if self.stack {
+            self.add_rsp(8);
+        }
         self.mov_mem_r(RBX, STEPS_OFF, R12);
         self.mov_r_mem(RAX, RBX, EXIT_OFF);
         self.pop_r(RBP);
@@ -1242,6 +1456,27 @@ impl Asm {
         self.rex(true, r, r);
         self.code.push(0xB8 + (r & 7));
         self.code.extend_from_slice(&imm.to_le_bytes());
+    }
+
+    fn sub_rsp(&mut self, n: i32) {
+        self.rex(true, 0, 4);
+        self.code.push(0x83);
+        self.code.push(0xEC);
+        self.code.push(n as u8);
+    }
+
+    fn add_rsp(&mut self, n: i32) {
+        self.rex(true, 0, 4);
+        self.code.push(0x83);
+        self.code.push(0xC4);
+        self.code.push(n as u8);
+    }
+
+    fn call_mem(&mut self, base: u8, disp: i32) {
+        self.rex(false, 0, base);
+        self.code.push(0xFF);
+        self.code.push(0x80 | (2 << 3) | (base & 7));
+        self.code.extend_from_slice(&disp.to_le_bytes());
     }
 
     fn mov_r_imm32(&mut self, r: u8, imm: u32) {
@@ -1510,6 +1745,8 @@ mod tests {
             target: 0,
             trap: 0,
             value: 0,
+            ctx: std::ptr::null_mut(),
+            call: 0,
         });
         s.regs[0] = 7;
         s.regs[1] = 5;
@@ -1632,6 +1869,113 @@ mod tests {
             s.steps, 2,
             "the interpreter also increments before it checks"
         );
+    }
+
+    /// J3's whole ABI in one region: a call site, the value the code published in
+    /// its lane, the answer coming back, and the region carrying on with it.
+    #[test]
+    fn a_call_reaches_the_callback_and_its_answer_comes_back() {
+        let region = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![
+                Op::Call {
+                    dst: 1,
+                    token: 0,
+                    argc: 1,
+                    args: [0; CALL_ARGS],
+                },
+                Op::Bin {
+                    dst: 2,
+                    a: 1,
+                    b: 0,
+                    kind: BinKind::AddWrap,
+                },
+            ],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("a region with a call compiles");
+        let mut s = state();
+        s.regs[0] = 7;
+        let mut seen = None;
+        // The contract: the callback answers whether it trapped, and the value
+        // travels in the state — the same shape as `TRAP_OVERFLOW`, where the
+        // failing op is in the state rather than in the register.
+        let mut call = |state: &mut JitState, token: u32| -> u64 {
+            seen = Some((token, state.regs[0]));
+            state.value = 41;
+            0
+        };
+        assert_eq!(program.run_with(&mut s, &mut call), EXIT_RETURN);
+        assert_eq!(seen, Some((0, 7)), "the argument was in its lane");
+        assert_eq!(s.regs[2], 48, "41 from the callback plus 7 in the region");
+        assert_eq!(s.call, 0, "and the callback is unhooked again");
+        assert!(s.ctx.is_null(), "as is the context pointer");
+    }
+
+    /// A callee that traps leaves through the trap stub, and the code after the
+    /// call does not run: the region is over, exactly as an overflow ends it.
+    #[test]
+    fn a_call_that_traps_leaves_through_the_trap_stub() {
+        let region = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![
+                Op::Call {
+                    dst: 1,
+                    token: 3,
+                    argc: 0,
+                    args: [0; CALL_ARGS],
+                },
+                Op::Const { dst: 2, v: 99 },
+            ],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("compiles");
+        let mut s = state();
+        let mut call = |_state: &mut JitState, _token: u32| -> u64 { 1 };
+        assert_eq!(program.run_with(&mut s, &mut call), EXIT_TRAP);
+        assert_eq!(s.trap, TRAP_CALL);
+        assert_eq!(s.regs[2], 0, "the op after a trapped call never ran");
+    }
+
+    /// The step counter crosses the boundary in both directions: the callee sees
+    /// what the region has charged, and what the callee charges survives the
+    /// region's own cached copy. Without the flush the budget leaks; a leaked
+    /// budget is a program that runs past its limit (`docs/JIT.md` §9).
+    #[test]
+    fn the_step_counter_crosses_the_call_boundary() {
+        let region = Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![
+                Op::Const { dst: 1, v: 1 },
+                Op::Call {
+                    dst: 2,
+                    token: 0,
+                    argc: 0,
+                    args: [0; CALL_ARGS],
+                },
+            ],
+            term: Term::Ret,
+        };
+        let program = Program::compile(&region).expect("compiles");
+        let mut s = state();
+        let mut at_call = None;
+        let mut call = |state: &mut JitState, _token: u32| -> u64 {
+            at_call = Some(state.steps);
+            state.steps += 100;
+            state.value = 5;
+            0
+        };
+        assert_eq!(program.run_with(&mut s, &mut call), EXIT_RETURN);
+        assert_eq!(
+            at_call,
+            Some(2),
+            "the region charged both ops before handing over"
+        );
+        assert_eq!(s.steps, 102, "and the callee's charge is kept");
+        assert_eq!(s.regs[2], 5);
     }
 
     /// The cache is sound only if two regions that emit different bytes get
