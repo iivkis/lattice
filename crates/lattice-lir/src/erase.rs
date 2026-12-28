@@ -2693,6 +2693,10 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
         // Check edges while walking the graph as well as in the region pass
         // below. The latter also covers malformed code in an unreachable
         // region, which must not be hidden by reachability filtering.
+        //
+        // One buffer, cleared per instruction: an instruction's reads are asked
+        // of the instruction itself, never re-enumerated here.
+        let mut reads = Vec::new();
         for r in &f.regions {
             let check_edge =
                 |target: u32, args: &[LirValue], site: &str| -> Result<(), Diagnostic> {
@@ -2707,79 +2711,13 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
 
             for (index, ins) in r.instrs.iter().enumerate() {
                 let site = format!("instruction {index}");
-                match ins {
-                    LirInstr::Const(..)
-                    | LirInstr::Alloca { .. }
-                    | LirInstr::Alloc { .. }
-                    | LirInstr::FoldBegin { .. }
-                    | LirInstr::FoldNext { .. }
-                    | LirInstr::ParJoin { .. } => {}
-                    LirInstr::Copy(value)
-                    | LirInstr::Free(value)
-                    | LirInstr::Len(value)
-                    | LirInstr::Zeroize(value) => {
-                        check_lir_value(defined, &f.name, r.id, *value, &site)?;
-                    }
-                    LirInstr::Offset { base, index, .. } => {
-                        check_lir_values(defined, &f.name, r.id, [*base, *index], &site)?;
-                    }
-                    LirInstr::MakeSlice {
-                        base, begin, end, ..
-                    } => {
-                        check_lir_values(defined, &f.name, r.id, [*base, *begin, *end], &site)?;
-                    }
-                    LirInstr::SliceAt {
-                        base,
-                        begin,
-                        length,
-                        ..
-                    } => {
-                        check_lir_values(defined, &f.name, r.id, [*base, *begin, *length], &site)?;
-                    }
-                    LirInstr::Bin { lhs, rhs, .. } => {
-                        check_lir_values(defined, &f.name, r.id, [*lhs, *rhs], &site)?;
-                    }
-                    LirInstr::Tern {
-                        lhs, rhs, addend, ..
-                    } => {
-                        check_lir_values(defined, &f.name, r.id, [*lhs, *rhs, *addend], &site)?;
-                    }
-                    LirInstr::Un { operand, .. } | LirInstr::Cast { value: operand, .. } => {
-                        check_lir_value(defined, &f.name, r.id, *operand, &site)?;
-                    }
-                    LirInstr::Load { ptr, index, .. } => {
-                        check_lir_values(defined, &f.name, r.id, [*ptr, *index], &site)?;
-                    }
-                    LirInstr::Store {
-                        ptr, index, value, ..
-                    }
-                    | LirInstr::Update {
-                        ptr, index, value, ..
-                    } => {
-                        check_lir_values(defined, &f.name, r.id, [*ptr, *index, *value], &site)?;
-                    }
-                    LirInstr::Construct { args, .. } | LirInstr::ValuedParJoin { args, .. } => {
-                        check_lir_values(defined, &f.name, r.id, args.iter().copied(), &site)?;
-                    }
-                    LirInstr::Field { base, .. } => {
-                        check_lir_value(defined, &f.name, r.id, *base, &site)?;
-                    }
-                    LirInstr::FieldStore { base, value, .. } => {
-                        check_lir_values(defined, &f.name, r.id, [*base, *value], &site)?;
-                    }
-                    LirInstr::Call { args, .. } => {
-                        check_lir_values(
-                            defined,
-                            &f.name,
-                            r.id,
-                            args.iter().map(|(value, _)| *value),
-                            &site,
-                        )?;
-                    }
-                    LirInstr::Reduce { args, .. } | LirInstr::Runtime { args, .. } => {
-                        check_lir_values(defined, &f.name, r.id, args.iter().copied(), &site)?;
-                    }
-                }
+                // What an instruction reads is `LirInstr::reads_into`'s answer,
+                // not a second match here: the VM moves a value out of its slot
+                // on the last read, so the two enumerations disagreeing would be
+                // a miscompile (`lattice_vm::machine`).
+                reads.clear();
+                ins.reads_into(&mut reads);
+                check_lir_values(defined, &f.name, r.id, reads.iter().copied(), &site)?;
             }
 
             match &r.term {

@@ -208,8 +208,9 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
   interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per
   instruction), and the order of work that would close one order of magnitude:
-  the flat frame, borrowed operands, `.latb` as an artifact, certificates — and
-  a closed JIT last, only when the profile blames dispatch rather than memory.
+  the flat frame, borrowed operands, an aggregate moved across a region edge
+  rather than copied, `.latb` as an artifact, certificates — and a closed JIT
+  last, only when the profile blames dispatch rather than memory.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the

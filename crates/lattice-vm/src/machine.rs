@@ -8,6 +8,7 @@
 
 use crate::value::{canonicalize_nan, Value};
 use crate::ARENA_ALIGN;
+use lattice_ast::core::RegionId;
 use lattice_ast::core::{CmpPred, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
@@ -406,10 +407,198 @@ impl Frame {
         self.slots[at] = Some(value);
     }
 
+    /// Move the value of slot `v` out, leaving the slot unbound.
+    ///
+    /// Only a read that is the value's *last* one takes — see `edge_moves`,
+    /// which decides that per edge argument. `get` stays a borrow and `value` a
+    /// clone; this is the one place a slot is emptied, so a program that read it
+    /// afterwards would read an unbound slot, i.e. an `UnboundValue` trap rather
+    /// than a wrong answer.
+    fn take(&mut self, v: LirValue) -> Result<Value, Trap> {
+        let slot = self
+            .slots
+            .get_mut(v as usize)
+            .ok_or(Trap::UnboundValue(v))?;
+        match slot.take() {
+            Some(Value::Poison) | None => Err(Trap::UnboundValue(v)),
+            Some(value) => Ok(value),
+        }
+    }
+
     /// The number of slots the frame has grown to (a `LAT_STATS` figure).
     fn width(&self) -> usize {
         self.slots.len()
     }
+}
+
+/// Which exit arguments of one region may be **moved** out of their slot rather
+/// than copied into the next region's parameters.
+///
+/// Bit `i` is position `i` of the corresponding argument list; a list longer
+/// than [`EDGE_ARGS`] is never moved.
+#[derive(Clone, Copy, Debug, Default)]
+struct EdgeMoves {
+    jmp: u64,
+    then_arm: u64,
+    else_arm: u64,
+}
+
+/// A region together with the plan for its own exit.
+///
+/// The two are always wanted at the same moment — the interpreter enters a
+/// region and then leaves it by that region's terminator — so they are stored
+/// side by side: one table lookup per region entry, not two (`fib`, which is
+/// nothing but entries, is where a second lookup was measurable).
+#[derive(Clone, Copy)]
+struct RegionSlot<'p> {
+    region: &'p lattice_lir::lir::LirRegion,
+    moves: EdgeMoves,
+}
+
+/// The longest edge argument list that is moved instead of copied: a bitmask is
+/// the whole plan, and a call with more arguments simply copies.
+const EDGE_ARGS: usize = 64;
+
+/// Whether position `i` of an arm whose plan is `mask` is a move.
+fn takes(mask: u64, i: usize) -> bool {
+    i < EDGE_ARGS && mask & (1 << i) != 0
+}
+
+/// Whether a `Value` of this type owns a `Vec` (or a `String`/byte buffer) that a
+/// clone has to duplicate. Only those are worth moving: for an `Int` a move and
+/// a copy cost the same, and `fib` — which moves nothing but scalars — got
+/// slower when the plan moved everything (`docs/EXECUTION.md` §3).
+fn copies_an_allocation(ty: &LirTy) -> bool {
+    matches!(ty, LirTy::Struct { .. } | LirTy::Arr { .. })
+}
+
+/// Compute, per region, which of its exit arguments are the **last read** of
+/// that value and can therefore be moved out of the slot instead of cloned.
+///
+/// A region's exit is a read like any other: `jmp R [v]` reads `v`. Copying it
+/// is what the SSA form makes unnecessary — the value is dead unless something
+/// else reads it — and for an aggregate a copy is an allocation, which is where
+/// `structure` and `vec` spend their time (`docs/EXECUTION.md` §3).
+///
+/// The rule is deliberately local and conservative. A value may be moved on an
+/// exit argument when *all* of the following hold:
+///
+/// * copying it allocates — the target parameter is an aggregate
+///   ([`copies_an_allocation`]). A scalar is a 32-byte `Value` either way, and
+///   moving it would trade a copy for the same copy plus a store that empties
+///   the slot, so the plan leaves scalars alone;
+/// * no instruction in the whole function reads it (`LirInstr::reads_into`),
+///   so nothing after the transition needs it;
+/// * no terminator of a *different* region reads it, so a successor cannot
+///   expect the slot to still hold it;
+/// * it is not a function parameter — `Ret` reads every parameter to build the
+///   `&mut` writebacks (D-79), which no instruction mentions;
+/// * the taken arm mentions it exactly once, so two arguments of the same edge
+///   cannot both claim it.
+///
+/// Termination is instant because the transition is the terminator: once the
+/// edge is taken the region is done, and only the taken arm's arguments are
+/// still to be read. Reads in the *other* arm therefore do not block a move.
+fn edge_moves(f: &LirFn) -> Vec<EdgeMoves> {
+    let top = f.regions.iter().map(|r| r.id).max().unwrap_or(0) as usize;
+    let mut plans = vec![EdgeMoves::default(); top + 1];
+    let params: std::collections::BTreeSet<LirValue> =
+        f.params.iter().map(|(value, _)| *value).collect();
+
+    let mut read_anywhere: std::collections::BTreeSet<LirValue> = Default::default();
+    let mut term_reads: BTreeMap<LirValue, u32> = BTreeMap::new();
+    let mut reads = Vec::new();
+    for r in &f.regions {
+        for ins in &r.instrs {
+            reads.clear();
+            ins.reads_into(&mut reads);
+            read_anywhere.extend(reads.iter().copied());
+        }
+        for value in term_reads_of(&r.term) {
+            *term_reads.entry(*value).or_insert(0) += 1;
+        }
+    }
+
+    for r in &f.regions {
+        // Reads of this region's own terminator: equal to `term_reads` exactly
+        // when this region is the value's only terminator reader.
+        let mut here: BTreeMap<LirValue, u32> = BTreeMap::new();
+        for value in term_reads_of(&r.term) {
+            *here.entry(*value).or_insert(0) += 1;
+        }
+        let movable = |value: LirValue| -> bool {
+            !params.contains(&value)
+                && !read_anywhere.contains(&value)
+                && here.get(&value) == term_reads.get(&value)
+        };
+        // The parameter type at position `i` is the type of the value the edge
+        // hands over, so it is also the type that says whether a copy allocates.
+        let arm = |args: &[LirValue], target: RegionId| -> u64 {
+            let Some(next) = f.region(target) else {
+                return 0;
+            };
+            if args.len() > EDGE_ARGS {
+                return 0;
+            }
+            let mut counts: BTreeMap<LirValue, u32> = BTreeMap::new();
+            for value in args {
+                *counts.entry(*value).or_insert(0) += 1;
+            }
+            let mut mask = 0u64;
+            for (i, value) in args.iter().enumerate() {
+                let allocates = next
+                    .params
+                    .get(i)
+                    .is_some_and(|(_, ty)| copies_an_allocation(ty));
+                if allocates && counts[value] == 1 && movable(*value) {
+                    mask |= 1 << i;
+                }
+            }
+            mask
+        };
+        let mut plan = EdgeMoves::default();
+        match &r.term {
+            LirTerm::Jmp { target, args } => plan.jmp = arm(args, *target),
+            LirTerm::Br {
+                then_args,
+                then_region,
+                else_args,
+                else_region,
+                ..
+            } => {
+                plan.then_arm = arm(then_args, *then_region);
+                plan.else_arm = arm(else_args, *else_region);
+            }
+            _ => {}
+        }
+        plans[r.id as usize] = plan;
+    }
+    plans
+}
+
+/// Every value a terminator reads: the branch condition, the edge arguments,
+/// and `Ret`'s returned values and writebacks.
+fn term_reads_of(term: &LirTerm) -> Vec<&LirValue> {
+    let mut out = Vec::new();
+    match term {
+        LirTerm::Br {
+            cond,
+            then_args,
+            else_args,
+            ..
+        } => {
+            out.push(cond);
+            out.extend(then_args.iter());
+            out.extend(else_args.iter());
+        }
+        LirTerm::Jmp { args, .. } => out.extend(args.iter()),
+        LirTerm::Ret(values, writebacks) => {
+            out.extend(values.iter());
+            out.extend(writebacks.iter().map(|(_, value)| value));
+        }
+        LirTerm::PollPending(_) | LirTerm::Unreachable => {}
+    }
+    out
 }
 
 /// The interpreter.
@@ -427,8 +616,9 @@ pub struct Machine<'p> {
     /// off, which is the only difference the hot loop can see.
     stats: Option<Stats>,
     /// Every function's region table and resolved name: built once, in
-    /// `Machine::new`, so the hot loop never searches either.
-    tables: Vec<Vec<Option<&'p lattice_lir::lir::LirRegion>>>,
+    /// `Machine::new`, so the hot loop never searches either. Each entry is the
+    /// region plus the move plan for its own exit (`edge_moves`).
+    tables: Vec<Vec<Option<RegionSlot<'p>>>>,
     exec: Vec<&'p LirFn>,
     by_name: BTreeMap<&'p str, usize>,
     /// The call stack: `frames.last()` is the frame `exec` is running in. Popped
@@ -503,14 +693,21 @@ impl<'p> Machine<'p> {
     pub fn new(program: &'p LirProgram) -> Machine<'p> {
         // The region tables outlive the machine: they are slices of the program
         // itself, materialised once so `LirFn::region`'s linear scan is gone.
-        let tables: Vec<Vec<Option<&'p lattice_lir::lir::LirRegion>>> = program
+        let tables: Vec<Vec<Option<RegionSlot<'p>>>> = program
             .functions
             .iter()
             .map(|f| {
+                // The move plan is computed once per function, next to the
+                // regions whose exits it describes.
+                let moves = edge_moves(f);
                 let top = f.regions.iter().map(|r| r.id).max().unwrap_or(0) as usize;
                 let mut regions = vec![None; top + 1];
                 for region in &f.regions {
-                    regions[region.id as usize] = Some(region);
+                    let plan = moves.get(region.id as usize).copied().unwrap_or_default();
+                    regions[region.id as usize] = Some(RegionSlot {
+                        region,
+                        moves: plan,
+                    });
                 }
                 regions
             })
@@ -570,8 +767,9 @@ impl<'p> Machine<'p> {
         self.frames.last_mut().expect("a frame is pushed by `call`")
     }
 
-    /// The region `id` of function `index`, through the pre-built table.
-    fn region_of(&self, index: usize, id: u32) -> Option<&'p lattice_lir::lir::LirRegion> {
+    /// The region `id` of function `index` and the plan for its exit, through
+    /// the pre-built table.
+    fn region_of(&self, index: usize, id: u32) -> Option<RegionSlot<'p>> {
         self.tables.get(index)?.get(id as usize).copied().flatten()
     }
 
@@ -581,13 +779,20 @@ impl<'p> Machine<'p> {
     /// The values are read from the same frame they are written to (SSA ids are
     /// distinct), so a transition does not build a temporary `Vec` per edge —
     /// that allocation, once per edge, was most of what a transition cost.
+    ///
+    /// `moves` says which arguments are the value's last read (`edge_moves`):
+    /// those are moved out of their slot, the rest are cloned. For an aggregate
+    /// that is the difference between a handover and an allocation per
+    /// transition, which is what `structure` and `vec` measure.
     fn bind_region_from(
         &mut self,
         region: &'p lattice_lir::lir::LirRegion,
         args: &[LirValue],
+        moves: u64,
     ) -> Result<(), Trap> {
         for (i, (p, _)) in region.params.iter().enumerate() {
             let value = match args.get(i) {
+                Some(v) if takes(moves, i) => self.frame_mut().take(*v)?,
                 Some(v) => self.value(*v)?,
                 None => Value::Unit,
             };
@@ -767,8 +972,9 @@ impl<'p> Machine<'p> {
                     stats.max_frame_slots = stats.max_frame_slots.max(width);
                 }
             }
+            let region = r.region;
             if lattice_ast::debug::trace_vm() {
-                let bound: Vec<String> = r
+                let bound: Vec<String> = region
                     .params
                     .iter()
                     .map(|(p, _)| match self.frame().slots.get(*p as usize) {
@@ -779,10 +985,10 @@ impl<'p> Machine<'p> {
                         _ => format!("{p}=<unbound>"),
                     })
                     .collect();
-                eprintln!("R{region_id} [{}] {:?}", bound.join(" "), r.term);
+                eprintln!("R{region_id} [{}] {:?}", bound.join(" "), region.term);
             }
             let mut failed = None;
-            for (i, ins) in r.instrs.iter().enumerate() {
+            for (i, ins) in region.instrs.iter().enumerate() {
                 self.steps += 1;
                 if self.steps > self.budget {
                     failed = Some(Trap::Budget);
@@ -815,7 +1021,7 @@ impl<'p> Machine<'p> {
                 }
                 match res {
                     Ok(Some(v)) => {
-                        if let Some(dst) = r.result_of(i) {
+                        if let Some(dst) = region.result_of(i) {
                             self.frame_mut().set(dst, v);
                         }
                     }
@@ -833,7 +1039,7 @@ impl<'p> Machine<'p> {
             if let Some(e) = failed {
                 break Err(e);
             }
-            match &r.term {
+            match &region.term {
                 LirTerm::Ret(vs, writebacks) => {
                     let mut rets = Vec::new();
                     for v in vs {
@@ -878,7 +1084,7 @@ impl<'p> Machine<'p> {
                     let Some(next) = self.region_of(index, *target) else {
                         break Err(Trap::Unsupported(format!("region {target} missing")));
                     };
-                    self.bind_region_from(next, args)?;
+                    self.bind_region_from(next.region, args, r.moves.jmp)?;
                     region_id = *target;
                 }
                 LirTerm::Br {
@@ -891,15 +1097,15 @@ impl<'p> Machine<'p> {
                     let c = self.value(*cond)?;
                     let take = matches!(c, Value::Bool(true))
                         || c.as_int().map(|i| i != 0).unwrap_or(false);
-                    let (target, argvals) = if take {
-                        (*then_region, then_args)
+                    let (target, argvals, moves) = if take {
+                        (*then_region, then_args, r.moves.then_arm)
                     } else {
-                        (*else_region, else_args)
+                        (*else_region, else_args, r.moves.else_arm)
                     };
                     let Some(next) = self.region_of(index, target) else {
                         break Err(Trap::Unsupported(format!("region {target} missing")));
                     };
-                    self.bind_region_from(next, argvals)?;
+                    self.bind_region_from(next.region, argvals, moves)?;
                     region_id = target;
                 }
                 LirTerm::Unreachable => break Err(Trap::Unsupported("reached unreachable".into())),
@@ -2332,6 +2538,157 @@ mod tests {
             exports: Default::default(),
             layouts: Default::default(),
         }
+    }
+
+    /// A `Copy` aggregate type: the one whose clone allocates.
+    fn agg() -> LirTy {
+        LirTy::Struct {
+            name: "Point".into(),
+            size: 16,
+            align: 8,
+        }
+    }
+
+    /// A function whose two regions are written out, for the move analysis: R0
+    /// builds an aggregate `%10` and jumps to R1, which holds it as `%11`.
+    fn two_regions(
+        params: Vec<(LirValue, LirTy)>,
+        body: Vec<LirInstr>,
+        term: LirTerm,
+    ) -> LirProgram {
+        let f = LirFn {
+            name: "main".into(),
+            core_hash: Hash::zero(),
+            hash: Hash::zero(),
+            params,
+            rets: vec![agg()],
+            entry: 0,
+            regions: vec![
+                LirRegion {
+                    id: 0,
+                    label: "entry".into(),
+                    params: Vec::new(),
+                    instrs: vec![LirInstr::Construct {
+                        ty: agg(),
+                        variant: None,
+                        nargs: 0,
+                        args: Vec::new(),
+                        fields: Vec::new(),
+                    }],
+                    results: vec![Some(10)],
+                    term: LirTerm::Jmp {
+                        target: 1,
+                        args: vec![10],
+                    },
+                },
+                LirRegion {
+                    id: 1,
+                    label: "next".into(),
+                    params: vec![(11, agg())],
+                    instrs: body,
+                    results: vec![Some(12)],
+                    term,
+                },
+            ],
+            is_poll: false,
+            state_slots: Vec::new(),
+            calls: Vec::new(),
+        };
+        LirProgram {
+            functions: vec![f],
+            exports: Default::default(),
+            layouts: Default::default(),
+        }
+    }
+
+    #[test]
+    fn an_aggregate_read_only_by_the_edge_is_moved() {
+        // `%10` is read by the jump into R1 and nowhere else, so the transition
+        // hands it over instead of cloning it. The emptied slot is not
+        // observable: nothing reads it again.
+        let prog = two_regions(vec![], vec![], LirTerm::Ret(vec![11], Vec::new()));
+        let moves = edge_moves(&prog.functions[0]);
+        assert_eq!(moves[0].jmp, 0b1, "the only argument is the last read");
+
+        let out = Machine::new(&prog).run("main", vec![]).expect("run");
+        assert_eq!(out.rets, vec![Value::Agg(Vec::new())]);
+    }
+
+    #[test]
+    fn a_scalar_is_never_moved() {
+        // R1 takes an `u64`: a copy and a move cost the same there, so the plan
+        // leaves the slot alone (`fib` measured the difference).
+        let mut prog = two_regions(vec![], vec![], LirTerm::Ret(vec![11], Vec::new()));
+        let f = &mut prog.functions[0];
+        f.regions[1].params = vec![(11, ty())];
+        f.regions[0].instrs = vec![LirInstr::Const(LitVal::Int(7), ty())];
+        f.regions[0].results = vec![Some(10)];
+        assert_eq!(edge_moves(&prog.functions[0])[0].jmp, 0);
+    }
+
+    #[test]
+    fn a_value_a_later_region_reads_is_copied() {
+        // R1's own terminator reads `%10` too: the value is still wanted after
+        // the transition, so neither edge may move it.
+        let mut prog = two_regions(vec![], vec![], LirTerm::Ret(vec![11], Vec::new()));
+        prog.functions[0].regions[1].term = LirTerm::Jmp {
+            target: 1,
+            args: vec![10],
+        };
+        let moves = edge_moves(&prog.functions[0]);
+        assert_eq!(moves[0].jmp, 0, "R1's terminator reads it too");
+        assert_eq!(moves[1].jmp, 0, "so does R0's");
+    }
+
+    #[test]
+    fn a_value_an_instruction_reads_is_copied() {
+        // `%10` is read by the successor's instruction, which runs after the
+        // transition: the slot must still hold it.
+        let prog = two_regions(
+            vec![],
+            vec![LirInstr::Field {
+                base: 10,
+                index: 0,
+                ty: ty(),
+                offset: 0,
+            }],
+            LirTerm::Ret(vec![12], Vec::new()),
+        );
+        let moves = edge_moves(&prog.functions[0]);
+        assert_eq!(moves[0].jmp, 0, "an instruction in the successor reads it");
+    }
+
+    #[test]
+    fn a_parameter_is_never_moved() {
+        // `Ret` reads every function parameter to build the `&mut` writebacks
+        // (D-79), so no instruction or edge mentions the last read of one.
+        let mut prog = two_regions(
+            vec![],
+            vec![],
+            LirTerm::Jmp {
+                target: 1,
+                args: vec![11],
+            },
+        );
+        prog.functions[0].params = vec![(11, agg())];
+        assert_eq!(edge_moves(&prog.functions[0])[1].jmp, 0);
+    }
+
+    #[test]
+    fn both_arms_may_move_the_same_value() {
+        // Only one arm runs, and the region is over when it does, so a value
+        // read by both arms of one branch is still dead on each of them.
+        let mut prog = two_regions(vec![], vec![], LirTerm::Ret(vec![11], Vec::new()));
+        prog.functions[0].regions[1].term = LirTerm::Br {
+            cond: 11,
+            then_args: vec![11],
+            then_region: 1,
+            else_args: vec![11],
+            else_region: 1,
+        };
+        let moves = edge_moves(&prog.functions[0]);
+        assert_eq!(moves[1].then_arm, 0b1);
+        assert_eq!(moves[1].else_arm, 0b1);
     }
 
     #[test]

@@ -384,6 +384,91 @@ impl LirInstr {
             LirInstr::ParJoin { .. } | LirInstr::ValuedParJoin { .. } => "join",
         }
     }
+
+    /// Append every value this instruction **reads**, in operand order.
+    ///
+    /// This is the one statement of "which values does an instruction consume".
+    /// Two things depend on it and must not disagree: the validator, which
+    /// refuses an instruction that reads a value its region has not defined yet
+    /// (`lattice_lir::erase`), and the VM, which moves a value out of its slot
+    /// instead of copying it when that read is the value's last one
+    /// (`lattice_vm::machine`). A wrong answer here is not a slow program, it is
+    /// a program that reads a slot it already emptied, so the match is
+    /// exhaustive on purpose: a new instruction has to say what it reads.
+    ///
+    /// A *defined* value is not a read: `results` names what the instruction
+    /// writes, and `Construct`'s `args` is the list it consumes.
+    pub fn reads_into(&self, out: &mut Vec<LirValue>) {
+        match self {
+            LirInstr::Const(..)
+            | LirInstr::Alloca { .. }
+            | LirInstr::Alloc { .. }
+            | LirInstr::FoldBegin { .. }
+            | LirInstr::FoldNext { .. }
+            | LirInstr::ParJoin { .. } => {}
+            LirInstr::Copy(value)
+            | LirInstr::Free(value)
+            | LirInstr::Len(value)
+            | LirInstr::Zeroize(value) => out.push(*value),
+            LirInstr::Offset { base, index, .. }
+            | LirInstr::Load {
+                ptr: base, index, ..
+            }
+            | LirInstr::FieldStore {
+                base, value: index, ..
+            } => {
+                out.push(*base);
+                out.push(*index);
+            }
+            LirInstr::MakeSlice {
+                base, begin, end, ..
+            } => {
+                out.push(*base);
+                out.push(*begin);
+                out.push(*end);
+            }
+            LirInstr::SliceAt {
+                base,
+                begin,
+                length,
+                ..
+            } => {
+                out.push(*base);
+                out.push(*begin);
+                out.push(*length);
+            }
+            LirInstr::Bin { lhs, rhs, .. } => {
+                out.push(*lhs);
+                out.push(*rhs);
+            }
+            LirInstr::Tern {
+                lhs, rhs, addend, ..
+            } => {
+                out.push(*lhs);
+                out.push(*rhs);
+                out.push(*addend);
+            }
+            LirInstr::Un { operand, .. } | LirInstr::Cast { value: operand, .. } => {
+                out.push(*operand);
+            }
+            LirInstr::Store {
+                ptr, index, value, ..
+            }
+            | LirInstr::Update {
+                ptr, index, value, ..
+            } => {
+                out.push(*ptr);
+                out.push(*index);
+                out.push(*value);
+            }
+            LirInstr::Field { base, .. } => out.push(*base),
+            LirInstr::Construct { args, .. }
+            | LirInstr::Reduce { args, .. }
+            | LirInstr::Runtime { args, .. }
+            | LirInstr::ValuedParJoin { args, .. } => out.extend(args.iter().copied()),
+            LirInstr::Call { args, .. } => out.extend(args.iter().map(|(value, _)| *value)),
+        }
+    }
 }
 
 /// LIR terminators: `Suspend` survives only inside a `poll` function's state.
