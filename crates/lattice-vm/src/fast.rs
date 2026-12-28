@@ -85,6 +85,10 @@ pub(crate) enum IntOp {
     SubWrap,
     MulTrap,
     MulWrap,
+    /// `x / y` on unsigned lanes; `y == 0` traps.
+    Div,
+    /// `x % y` on unsigned lanes; `y == 0` traps.
+    Mod,
     And,
     Or,
     Xor,
@@ -103,6 +107,12 @@ impl IntOp {
             "subWrap" | "subNocheck" => IntOp::SubWrap,
             "mulTrap" | "mulChecked" => IntOp::MulTrap,
             "mulWrap" | "mulNocheck" => IntOp::MulWrap,
+            // Division and remainder are here for the *unsigned* lanes only: the
+            // lane of a signed integer is the same bits, and `>>`/`div` on those
+            // bits are different operations, so the plan refuses a signed region
+            // (`plan_region` gates on `is_u64`).
+            "div" => IntOp::Div,
+            "mod" => IntOp::Mod,
             "bit:And" => IntOp::And,
             "bit:Or" => IntOp::Or,
             "bit:Xor" => IntOp::Xor,
@@ -326,6 +336,8 @@ fn jit_kind(kind: IntOp) -> Option<lattice_jit::BinKind> {
         IntOp::SubWrap => BinKind::SubWrap,
         IntOp::MulTrap => BinKind::MulTrap,
         IntOp::MulWrap => BinKind::MulWrap,
+        IntOp::Div => BinKind::Div,
+        IntOp::Mod => BinKind::Mod,
         IntOp::And => BinKind::And,
         IntOp::Or => BinKind::Or,
         IntOp::Xor => BinKind::Xor,
@@ -547,6 +559,42 @@ fn plan_region(f: &LirFn, r: &LirRegion, seeds: &BTreeSet<u32>) -> Option<Body> 
     let mut writes = Vec::new();
     let mut calls: Vec<usize> = Vec::new();
     for (i, ins) in r.instrs.iter().enumerate() {
+        // A call whose answer is `()` — the vector's `push`, a print, a runtime
+        // primitive with no result — is a plan op with no value: the region runs
+        // it through the same callback (the interpreter's own arm, so the same
+        // effects and the same traps) and carries nothing. Without it a loop that
+        // *builds* a document can never be a body: `push` is `()`-returning, so
+        // every region of the builder was refused and the whole loop stayed
+        // interpreted while the walk next to it ran in machine code
+        // (`docs/BENCH.md` §2.23).
+        if let LirInstr::Call {
+            target: _,
+            args: call_args,
+            rets,
+            aggregate,
+        } = ins
+        {
+            if rets.is_empty() && !*aggregate {
+                if call_args.len() > lattice_jit::CALL_ARGS {
+                    return None;
+                }
+                let mut ids = Vec::with_capacity(call_args.len());
+                for (v, ty) in call_args {
+                    if !is_lane(ty) || !known.contains(v) {
+                        return None;
+                    }
+                    ids.push(*v);
+                }
+                let site = calls.len() as u32;
+                calls.push(i);
+                ops.push(FastOp::Call {
+                    dst: lattice_jit::NO_VALUE,
+                    site,
+                    args: ids,
+                });
+                continue;
+            }
+        }
         let dst = match ins {
             // Scheduling markers and fold bookkeeping carry no value and no
             // effect: the interpreter's own arm returns `None` for them.
