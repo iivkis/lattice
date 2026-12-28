@@ -453,7 +453,67 @@ struct EdgeMoves {
 struct RegionSlot<'p> {
     region: &'p lattice_lir::lir::LirRegion,
     moves: EdgeMoves,
+    /// Where this region's call plans start in `Machine::plans`: one entry per
+    /// call site, in the order the region reaches them, so a plan is an index
+    /// the machine can hold itself rather than a per-region vector it would
+    /// have to borrow from inside the interpreter loop.
+    plans: u32,
 }
+
+/// What a `Call` instruction's target turned out to be.
+///
+/// Every call used to test its target against each builtin family in turn — the
+/// `cap:` prefix, two runtime prefixes, the one `print!` name, the derived
+/// prefix — and then look the callee up in a `BTreeMap` by name. The answer is
+/// the same for the same instruction on every call, so it is a property of the
+/// program and is computed once, when the machine is built.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallPlan {
+    /// A target the machine did not classify. The tests run at call time, in
+    /// the order they always ran, so a name that is not a function still fails
+    /// with the error that chain produced.
+    Chain,
+    /// `cap:<name>`: a runtime grant check. Reads no arguments.
+    Cap,
+    /// The vector runtime (`__lat_vec_…`).
+    Vec,
+    /// `__lat_io_write`, the one write a `print!`/`println!` ends in.
+    Io,
+    /// The string runtime (`__lat_str_…`).
+    Str,
+    /// A schema-driven `__lat_derive_…` operation.
+    Derive,
+    /// A program function, already resolved to its index.
+    User(u32),
+}
+
+/// The plan for one call site, decided in the order the runtime used to decide.
+fn call_plan(target: &str, by_name: &BTreeMap<&str, usize>) -> CallPlan {
+    if target.starts_with("cap:") {
+        return CallPlan::Cap;
+    }
+    if crate::vecbuf::is_builtin(target) {
+        return CallPlan::Vec;
+    }
+    if target == "__lat_io_write" {
+        return CallPlan::Io;
+    }
+    if crate::strbuf::is_builtin(target) {
+        return CallPlan::Str;
+    }
+    if target.starts_with("__lat_derive_") {
+        return CallPlan::Derive;
+    }
+    match by_name.get(target) {
+        Some(index) => CallPlan::User(*index as u32),
+        None => CallPlan::Chain,
+    }
+}
+
+/// The arity up to which a call's arguments stay on the stack. Four covers every
+/// call site in the benchmarks and in the standard library's hot paths; a wider
+/// call takes the heap path it always took.
+const SMALL_ARGS: usize = 4;
 
 /// The longest edge argument list that is moved instead of copied: a bitmask is
 /// the whole plan, and a call with more arguments simply copies.
@@ -621,6 +681,13 @@ pub struct Machine<'p> {
     tables: Vec<Vec<Option<RegionSlot<'p>>>>,
     exec: Vec<&'p LirFn>,
     by_name: BTreeMap<&'p str, usize>,
+    /// The plan of every call site, region by region, in the order the region
+    /// reaches them.
+    plans: Vec<CallPlan>,
+    /// How far into `plans` the running region has got. It is set when a region
+    /// is entered and advanced by the `Call` arm, so a region that makes no
+    /// calls — `arith` makes none at all — reads nothing per instruction.
+    cursor: usize,
     /// The call stack: `frames.last()` is the frame `exec` is running in. Popped
     /// frames keep their capacity, so a recursion does not allocate per call.
     frames: Vec<Frame>,
@@ -666,7 +733,7 @@ impl crate::derive::DerivedHost for Machine<'_> {
         let index = self
             .index_of(&short)
             .ok_or_else(|| Trap::NoSuchFunction(short.clone()))?;
-        let outcome = self.call(index, Vec::new())?;
+        let outcome = self.call(index, &[])?;
         if outcome.pending.is_some() {
             return Err(Trap::Unsupported(format!(
                 "default for `{type_name}` suspended"
@@ -693,6 +760,12 @@ impl<'p> Machine<'p> {
     pub fn new(program: &'p LirProgram) -> Machine<'p> {
         // The region tables outlive the machine: they are slices of the program
         // itself, materialised once so `LirFn::region`'s linear scan is gone.
+        let mut by_name = BTreeMap::new();
+        for (index, f) in program.functions.iter().enumerate() {
+            by_name.entry(f.name.as_str()).or_insert(index);
+        }
+        // Call plans are built with the name table in hand, one per call site.
+        let mut plans: Vec<CallPlan> = Vec::new();
         let tables: Vec<Vec<Option<RegionSlot<'p>>>> = program
             .functions
             .iter()
@@ -703,19 +776,22 @@ impl<'p> Machine<'p> {
                 let top = f.regions.iter().map(|r| r.id).max().unwrap_or(0) as usize;
                 let mut regions = vec![None; top + 1];
                 for region in &f.regions {
-                    let plan = moves.get(region.id as usize).copied().unwrap_or_default();
+                    let exit = moves.get(region.id as usize).copied().unwrap_or_default();
+                    let base = plans.len() as u32;
+                    for ins in &region.instrs {
+                        if let LirInstr::Call { target, .. } = ins {
+                            plans.push(call_plan(target, &by_name));
+                        }
+                    }
                     regions[region.id as usize] = Some(RegionSlot {
                         region,
-                        moves: plan,
+                        moves: exit,
+                        plans: base,
                     });
                 }
                 regions
             })
             .collect();
-        let mut by_name = BTreeMap::new();
-        for (index, f) in program.functions.iter().enumerate() {
-            by_name.entry(f.name.as_str()).or_insert(index);
-        }
         let mut machine = Machine {
             program,
             arena: Arena::new(crate::ARENA_BYTES),
@@ -729,6 +805,8 @@ impl<'p> Machine<'p> {
             tables: Vec::new(),
             exec: Vec::new(),
             by_name: BTreeMap::new(),
+            plans: Vec::new(),
+            cursor: 0,
             frames: Vec::new(),
             pool: Vec::new(),
             vectors: std::collections::BTreeMap::new(),
@@ -739,6 +817,7 @@ impl<'p> Machine<'p> {
         machine.tables = tables;
         machine.exec = program.functions.iter().collect();
         machine.by_name = by_name;
+        machine.plans = plans;
         machine
     }
 
@@ -932,10 +1011,17 @@ impl<'p> Machine<'p> {
             ))
             .diagnostic());
         }
-        self.call(index, args).map_err(|t| t.diagnostic())
+        self.call(index, &args).map_err(|t| t.diagnostic())
     }
 
-    fn call(&mut self, index: usize, args: Vec<Value>) -> Result<RunOutcome, Trap> {
+    /// A call takes its arguments by slice: the caller already has them in
+    /// hand (on the stack for the arities that exist in practice), and an
+    /// allocating `Vec` per call was the last thing a call did that a native
+    /// call does not do at all.
+    fn call(&mut self, index: usize, args: &[Value]) -> Result<RunOutcome, Trap> {
+        // The caller's region goes on from its own plan position when this call
+        // returns; the callee's region entries set the cursor for themselves.
+        let resume = self.cursor;
         if self.depth >= MAX_DEPTH {
             return Err(Trap::CallDepth);
         }
@@ -953,7 +1039,7 @@ impl<'p> Machine<'p> {
         let mut frame = self.pool.pop().unwrap_or_default();
         frame.slots.clear();
         for ((v, _ty), val) in f.params.iter().zip(args) {
-            frame.set(*v, val);
+            frame.set(*v, val.clone());
         }
         self.frames.push(frame);
         if let Some(stats) = &mut self.stats {
@@ -987,6 +1073,7 @@ impl<'p> Machine<'p> {
                     .collect();
                 eprintln!("R{region_id} [{}] {:?}", bound.join(" "), region.term);
             }
+            self.cursor = r.plans as usize;
             let mut failed = None;
             for (i, ins) in region.instrs.iter().enumerate() {
                 self.steps += 1;
@@ -1119,6 +1206,7 @@ impl<'p> Machine<'p> {
             self.pool.push(frame);
         }
         self.depth -= 1;
+        self.cursor = resume;
         outcome
     }
 
@@ -1610,158 +1698,194 @@ impl<'p> Machine<'p> {
                     }
                     return Ok(Some(Value::Unit));
                 }
-                let mut vals = Vec::with_capacity(args.len());
-                for (a, _) in args {
-                    vals.push(self.value(*a)?);
-                }
-                if crate::vecbuf::is_builtin(target) {
-                    let executed = crate::vecbuf::execute(target, &vals, self)?;
-                    for (index, replacement) in executed.updates {
-                        let Some((operand, _)) = args.get(index) else {
-                            return Err(Trap::Runtime(
-                                "vector runtime update operand is out of range".into(),
-                            ));
-                        };
-                        self.frame_mut().set(*operand, replacement);
+                // The classification was made when the machine was built; a
+                // target it could not classify is classified here, once, and
+                // written back so the next call through this site is planned.
+                let site = self.cursor;
+                self.cursor += 1;
+                let plan = match self.plans[site] {
+                    CallPlan::Chain => {
+                        let resolved = call_plan(target, &self.by_name);
+                        self.plans[site] = resolved;
+                        resolved
                     }
-                    return Ok(Some(executed.value));
-                }
-                if target == "__lat_io_write" {
-                    // §12.2: `print!`/`println!` end in exactly one write of
-                    // the finished string. `fd` 1 is stdout, 2 is stderr; the
-                    // capability itself is checked by the effect certificate at
-                    // compile time (`eff(stdio)` + reachable `&Cap[stdio]`,
-                    // E3005), and the runtime grant by `--caps` (E8002).
-                    let mut vals = Vec::with_capacity(args.len());
-                    for (a, _) in args {
-                        vals.push(self.value(*a)?);
-                    }
-                    let Some(bytes) = vals.first() else {
-                        return Err(Trap::Runtime("`print!` write has no string".into()));
-                    };
-                    let fd = vals.get(1).and_then(|v| v.as_int()).unwrap_or(1);
-                    let rendered = crate::strbuf::execute(
-                        "__lat_str_as_str",
-                        std::slice::from_ref(bytes),
-                        self,
-                    )?;
-                    let text = match rendered.value {
-                        Value::Str(text) => text.into_bytes(),
-                        Value::Bytes(bytes) => bytes,
-                        // A view of the assembled text: its own bytes are what
-                        // the program asked for. A byte view is refused rather
-                        // than written out as text (D-01.5).
-                        Value::Slice { ptr, len, text } => {
-                            if !text {
-                                return Err(Trap::Runtime(
-                                    "`print!` would write bytes as text".into(),
-                                ));
-                            }
-                            if len == 0 {
-                                Vec::new()
-                            } else {
-                                self.arena.read(ptr, 0, len as usize)?.to_vec()
-                            }
-                        }
-                        other => {
-                            return Err(Trap::Runtime(format!("`print!` cannot write {other:?}")))
-                        }
-                    };
-                    match fd {
-                        2 => self.err.extend_from_slice(&text),
-                        1 => self.out.extend_from_slice(&text),
-                        other => {
-                            return Err(Trap::Runtime(format!(
-                                "`print!` writes to stdout or stderr, not to descriptor {other}"
-                            )))
-                        }
-                    }
-                    return Ok(None);
-                }
-                if crate::strbuf::is_builtin(target) {
-                    let executed = crate::strbuf::execute(target, &vals, self)?;
-                    for (index, replacement) in executed.updates {
-                        let Some((operand, _)) = args.get(index) else {
-                            return Err(Trap::Runtime(
-                                "string runtime update operand is out of range".into(),
-                            ));
-                        };
-                        self.frame_mut().set(*operand, replacement);
-                    }
-                    return Ok(Some(executed.value));
-                }
-                if target.starts_with("__lat_derive_") {
-                    // A derived operation reads an aggregate by its fields, so the
-                    // root image is taken apart here: the schema-driven
-                    // materialiser inside `derive` then sees the same value shape
-                    // it saw when aggregates were carried by value.
-                    let mut decoded = Vec::with_capacity(args.len());
-                    for (operand, ty) in args {
-                        let value = self.value(*operand)?;
-                        let value = match (&value, ty) {
-                            (Value::Ptr(p), LirTy::Struct { name, .. }) if self.has_image(ty) => {
-                                Value::Agg(self.image_values(*p, name)?)
-                            }
-                            _ => value,
-                        };
-                        decoded.push(value);
-                    }
-                    let vals = decoded;
-                    let derived = crate::derive::execute(target, &vals, self)?;
-                    if lattice_ast::debug::dump("DERIVE_VALUES") {
-                        eprintln!("derived {target} returned {value:?}", value = derived.value);
-                    }
-                    for (index, value) in derived.updates {
-                        let Some((operand, _)) = args.get(index) else {
-                            return Err(Trap::Runtime(
-                                "derived update operand is out of range".into(),
-                            ));
-                        };
-                        self.frame_mut().set(*operand, value);
-                    }
-                    return Ok(Some(derived.value));
-                }
-                let Some(index) = self.index_of(target) else {
-                    return Err(Trap::NoSuchFunction(target.clone()));
+                    other => other,
                 };
-                let out = self.call(index, vals)?;
-                for (index, value) in &out.updates {
-                    let Some((operand, ty)) = args.get(*index) else {
-                        continue;
-                    };
-                    // The exit names the final value of a `&mut` parameter; when
-                    // the callee changed nothing this is the value it was given,
-                    // so applying it unconditionally is safe. Filtering by the
-                    // argument's LIR type would miss a receiver passed as a bare
-                    // aggregate (`&mut self`), whose type carries no pointer
-                    // (DEVIATIONS D-79).
-                    let _ = ty;
-                    self.frame_mut().set(*operand, value.clone());
-                }
-                let return_count = out.rets.len();
-                if lattice_ast::debug::dump("DERIVE_VALUES") {
-                    eprintln!("call {target} returned {:?}", out.rets);
-                }
-                let value = match return_count {
-                    0 => Value::Unit,
-                    1 => out.rets.first().cloned().unwrap_or(Value::Unit),
-                    // Core calls have one SSA result even when their ABI has
-                    // several returns. Preserve that aggregate instead of
-                    // silently dropping every return after the first.
-                    _ => Value::Agg(out.rets),
-                };
-                // Erasure may reduce a flattened multi-return call to zero or
-                // one LIR result. Its Core result is still an aggregate, so
-                // field projections must see a singleton (or empty) Agg rather
-                // than a scalar or unit value.
-                if *aggregate && return_count <= 1 {
-                    Some(match value {
-                        Value::Agg(_) => value,
-                        Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
-                        other => Value::Agg(vec![other]),
-                    })
+                // Arguments live on the stack up to `SMALL_ARGS`: an allocating
+                // `Vec` per call was the one thing left in a call that a native
+                // call does not do at all, and `fib` and `vec` make a million
+                // calls each. A wider argument list keeps the heap path.
+                let mut small = [Value::Unit, Value::Unit, Value::Unit, Value::Unit];
+                let grown;
+                let vals: &[Value] = if args.len() <= SMALL_ARGS {
+                    for (i, (a, _)) in args.iter().enumerate() {
+                        small[i] = self.value(*a)?;
+                    }
+                    &small[..args.len()]
                 } else {
-                    Some(value)
+                    let mut v = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        v.push(self.value(*a)?);
+                    }
+                    grown = v;
+                    &grown[..]
+                };
+                match plan {
+                    CallPlan::Vec => {
+                        let executed = crate::vecbuf::execute(target, vals, self)?;
+                        for (index, replacement) in executed.updates {
+                            let Some((operand, _)) = args.get(index) else {
+                                return Err(Trap::Runtime(
+                                    "vector runtime update operand is out of range".into(),
+                                ));
+                            };
+                            self.frame_mut().set(*operand, replacement);
+                        }
+                        return Ok(Some(executed.value));
+                    }
+                    CallPlan::Io => {
+                        // §12.2: `print!`/`println!` end in exactly one write
+                        // of the finished string. `fd` 1 is stdout, 2 is
+                        // stderr; the capability itself is checked by the effect
+                        // certificate at compile time (`eff(stdio)` + reachable
+                        // `&Cap[stdio]`, E3005), and the runtime grant by
+                        // `--caps` (E8002).
+                        let Some(bytes) = vals.first() else {
+                            return Err(Trap::Runtime("`print!` write has no string".into()));
+                        };
+                        let fd = vals.get(1).and_then(|v| v.as_int()).unwrap_or(1);
+                        let rendered = crate::strbuf::execute(
+                            "__lat_str_as_str",
+                            std::slice::from_ref(bytes),
+                            self,
+                        )?;
+                        let text = match rendered.value {
+                            Value::Str(text) => text.into_bytes(),
+                            Value::Bytes(bytes) => bytes,
+                            // A view of the assembled text: its own bytes are
+                            // what the program asked for. A byte view is refused
+                            // rather than written out as text (D-01.5).
+                            Value::Slice { ptr, len, text } => {
+                                if !text {
+                                    return Err(Trap::Runtime(
+                                        "`print!` would write bytes as text".into(),
+                                    ));
+                                }
+                                if len == 0 {
+                                    Vec::new()
+                                } else {
+                                    self.arena.read(ptr, 0, len as usize)?.to_vec()
+                                }
+                            }
+                            other => {
+                                return Err(Trap::Runtime(format!(
+                                    "`print!` cannot write {other:?}"
+                                )))
+                            }
+                        };
+                        match fd {
+                            2 => self.err.extend_from_slice(&text),
+                            1 => self.out.extend_from_slice(&text),
+                            other => {
+                                return Err(Trap::Runtime(format!(
+                                    "`print!` writes to stdout or stderr, not to descriptor {other}"
+                                )))
+                            }
+                        }
+                        return Ok(None);
+                    }
+                    CallPlan::Str => {
+                        let executed = crate::strbuf::execute(target, vals, self)?;
+                        for (index, replacement) in executed.updates {
+                            let Some((operand, _)) = args.get(index) else {
+                                return Err(Trap::Runtime(
+                                    "string runtime update operand is out of range".into(),
+                                ));
+                            };
+                            self.frame_mut().set(*operand, replacement);
+                        }
+                        return Ok(Some(executed.value));
+                    }
+                    CallPlan::Derive => {
+                        // A derived operation reads an aggregate by its fields,
+                        // so the root image is taken apart here: the
+                        // schema-driven materialiser inside `derive` then sees
+                        // the same value shape it saw when aggregates were
+                        // carried by value.
+                        let mut decoded = Vec::with_capacity(args.len());
+                        for (operand, ty) in args {
+                            let value = self.value(*operand)?;
+                            let value = match (&value, ty) {
+                                (Value::Ptr(p), LirTy::Struct { name, .. })
+                                    if self.has_image(ty) =>
+                                {
+                                    Value::Agg(self.image_values(*p, name)?)
+                                }
+                                _ => value,
+                            };
+                            decoded.push(value);
+                        }
+                        let vals = decoded;
+                        let derived = crate::derive::execute(target, &vals, self)?;
+                        if lattice_ast::debug::dump("DERIVE_VALUES") {
+                            eprintln!("derived {target} returned {value:?}", value = derived.value);
+                        }
+                        for (index, value) in derived.updates {
+                            let Some((operand, _)) = args.get(index) else {
+                                return Err(Trap::Runtime(
+                                    "derived update operand is out of range".into(),
+                                ));
+                            };
+                            self.frame_mut().set(*operand, value);
+                        }
+                        return Ok(Some(derived.value));
+                    }
+                    CallPlan::User(index) => {
+                        let out = self.call(index as usize, vals)?;
+                        for (index, value) in &out.updates {
+                            let Some((operand, ty)) = args.get(*index) else {
+                                continue;
+                            };
+                            // The exit names the final value of a `&mut`
+                            // parameter; when the callee changed nothing this is
+                            // the value it was given, so applying it
+                            // unconditionally is safe. Filtering by the
+                            // argument's LIR type would miss a receiver passed
+                            // as a bare aggregate (`&mut self`), whose type
+                            // carries no pointer (DEVIATIONS D-79).
+                            let _ = ty;
+                            self.frame_mut().set(*operand, value.clone());
+                        }
+                        let return_count = out.rets.len();
+                        if lattice_ast::debug::dump("DERIVE_VALUES") {
+                            eprintln!("call {target} returned {:?}", out.rets);
+                        }
+                        let value = match return_count {
+                            0 => Value::Unit,
+                            1 => out.rets.first().cloned().unwrap_or(Value::Unit),
+                            // Core calls have one SSA result even when their ABI
+                            // has several returns. Preserve that aggregate
+                            // instead of silently dropping every return after
+                            // the first.
+                            _ => Value::Agg(out.rets),
+                        };
+                        // Erasure may reduce a flattened multi-return call to
+                        // zero or one LIR result. Its Core result is still an
+                        // aggregate, so field projections must see a singleton
+                        // (or empty) Agg rather than a scalar or unit value.
+                        if *aggregate && return_count <= 1 {
+                            Some(match value {
+                                Value::Agg(_) => value,
+                                Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
+                                other => Value::Agg(vec![other]),
+                            })
+                        } else {
+                            Some(value)
+                        }
+                    }
+                    // `Cap` returned above; a `Chain` that the classification
+                    // above could not resolve is a program error.
+                    _ => return Err(Trap::NoSuchFunction(target.clone())),
                 }
             }
             LirInstr::Zeroize(v) => {
