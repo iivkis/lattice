@@ -12,6 +12,14 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// The optimiser level this backend asks clang for.
+///
+/// One place, because it is a property of the toolchain and not of a target:
+/// every compiled artefact (executable, shared library, static archive,
+/// freestanding object) is the same IR, so it deserves the same treatment.
+/// `LlvmIr` never reaches clang and has no level of its own.
+const OPT_LEVEL: &str = "-O2";
+
 /// What to build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildTarget {
@@ -889,6 +897,17 @@ pub fn build(
     };
     let object_path = format!("{out}.o");
     let mut cmd = Command::new(clang);
+    // Optimise what we emit. Without a flag clang compiles at `-O0`, so every
+    // native artefact this backend produced was unoptimised code: the measured
+    // price was 1.6-2.9x on `arith`, `structure` and `vec` (`docs/BENCH.md` §3,
+    // item 4), which is the difference between "native is the fast path" and
+    // "native is a different slow path". The reason `-O` was absent was never a
+    // decision, and the one defect that lived here - D-91, an `alloca` inside a
+    // loop that only `-O0` made fatal - was an IR defect fixed in `emit.rs`
+    // (aggregate slots now live in the entry block), not a reason to keep the
+    // optimiser off. `-O2` is what the `native -O2` column in `BENCH.md` has
+    // been measuring all along.
+    cmd.arg(OPT_LEVEL);
     match target {
         BuildTarget::Exe => {
             cmd.arg(&ll_path);

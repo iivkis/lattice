@@ -2260,7 +2260,26 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             if let Some(dst) = dst {
                 e.types.insert(dst, ty.clone());
             }
-            let size = ty.size().unwrap_or(8).max(1);
+            // The block *is* the aggregate's storage, so it has to cover the
+            // fields that are about to be stored into it. `ty` is normally the
+            // aggregate, but when the constructor's result is taken by
+            // reference the erasure keeps the reference type here, whose
+            // `size()` is one word — and the fields were then written past the
+            // end of the block. That is UB, and the optimiser acted on it: at
+            // `-O2` the derived-`cmp` fixture folded to `poison` and answered
+            // 96 where the VM answers 15 (`scripts/native-check.sh`, "vm ==
+            // llvm (derive)"), while `-O0` — everything this backend used to
+            // emit — happened to keep the extra word on the stack. The storage
+            // is the larger of the declared type and the end of the last field;
+            // a block that is too large is harmless, one that is too small is
+            // not.
+            let fields_end = args
+                .iter()
+                .zip(fields.iter())
+                .map(|(_, field)| u64::from(field.offset) + u64::from(field.ty.size().unwrap_or(8)))
+                .max()
+                .unwrap_or(0);
+            let size = u64::from(ty.size().unwrap_or(8)).max(1).max(fields_end);
             e.spill(format!(
                 "{v} = alloca i8, i64 {size}, align 64 ; nargs {nargs}"
             ));
@@ -3269,7 +3288,7 @@ mod tests {
     use super::*;
     use crate::verify::verify_ir;
     use lattice_ast::Hash;
-    use lattice_lir::lir::LirRegion;
+    use lattice_lir::lir::{LirField, LirRegion};
 
     fn emit_for_test(program: &LirProgram, opts: &EmitOptions) -> String {
         super::emit_module(program, opts).expect("test emission")
@@ -3421,6 +3440,51 @@ mod tests {
         );
         let ir = emit_for_test(&p, &EmitOptions::default());
         assert!(ir.contains("alloca i8, i64 16, align 64"));
+    }
+
+    /// A constructor whose declared type is a *reference* to the aggregate —
+    /// which is what erasure keeps when the temporary is taken by `&` — still
+    /// stores its fields at their layout offsets, so its block has to be as
+    /// large as the aggregate, not as large as a pointer. It was not: the second
+    /// field was written one word past the end of an 8-byte block. That is UB,
+    /// and `-O2` folded the answer of the derived-`cmp` fixture to `poison`
+    /// (DEVIATIONS D-94); `-O0` only survived because the extra stack word
+    /// happened to be there.
+    #[test]
+    fn an_aggregate_block_covers_every_field_it_stores() {
+        let mut p = program(
+            vec![
+                LirInstr::Const(lattice_ast::core::LitVal::Int(1), ty()),
+                LirInstr::Const(lattice_ast::core::LitVal::Int(2), ty()),
+                LirInstr::Construct {
+                    ty: LirTy::Ptr {
+                        to: Box::new(ty()),
+                        mutable: false,
+                    },
+                    variant: None,
+                    nargs: 2,
+                    args: vec![0, 1],
+                    fields: vec![
+                        LirField {
+                            offset: 0,
+                            ty: ty(),
+                        },
+                        LirField {
+                            offset: 8,
+                            ty: ty(),
+                        },
+                    ],
+                },
+            ],
+            vec![None, None, Some(2)],
+            LirTerm::Ret(vec![2], Vec::new()),
+        );
+        p.functions[0].regions[0].label = "construct".into();
+        let ir = emit_for_test(&p, &EmitOptions::default());
+        assert!(
+            ir.contains("alloca i8, i64 16, align 64 ; nargs 2"),
+            "the block must cover the field at offset 8:\n{ir}"
+        );
     }
 
     #[test]
