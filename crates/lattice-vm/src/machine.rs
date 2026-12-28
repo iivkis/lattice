@@ -2959,6 +2959,14 @@ impl<'p> Machine<'p> {
                             "a chain with a call ran in the interpreter".into(),
                         ))
                     }
+                    // A push has a call site too (the JIT's slow path uses it), so
+                    // `try_fast` refuses the region before this loop — the same
+                    // way it refuses a plan with a `Call`.
+                    FastOp::VecPush { .. } => {
+                        return Err(Trap::Unsupported(
+                            "a chain with a push ran in the interpreter".into(),
+                        ))
+                    }
                     // A packed-lane read answers through `vecbuf`, the same
                     // functions the interpreter's own arms and the compiled
                     // region use: one bound, one trap, three executors.
