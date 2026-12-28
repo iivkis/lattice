@@ -337,8 +337,8 @@ How to read this
     runtime the driver embeds, so it is what the native backend *could* reach
     today, not what it produces.
   * three ceilings set the sizes, and all three are part of the answer: the VM's
-    step budget (10 M steps), the VM's 1 MiB bump arena (never reused, so
-    `vec`/`deque` stop at 262 144 elements and `string` at ~32 000 appends), and
+    step budget (10 M steps), the VM's 8 MiB bump arena (never reused, so
+    `vec`/`deque` stop at 262 144 elements and `string` at ~262 144 appends), and
     the native stack — a loop that builds an aggregate allocates an `alloca` per
     iteration at `-O0` and dies at ~131 000 (DEVIATIONS D-91).
   * docs/BENCH.md explains the measurements and the two defects found by

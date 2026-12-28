@@ -13196,6 +13196,43 @@ impl<'a> Lowerer<'a> {
     /// operations — so the constructor is the same call with the same element
     /// gate: the element size is recorded on the first push, and what the
     /// elements own is written once here from the static element type.
+    /// Write the element shape into a fresh vector or boxed value: what the
+    /// elements own (`kind`, only when it is not `Copy`) and, for a `u64`
+    /// element, that the elements are packed eight-byte lanes.
+    ///
+    /// Both are properties of the static element type, so both are written once,
+    /// at `Vec::new`, instead of being guessed per operation: the runtime cannot
+    /// see the bytes of a `Value` and must not guess a width from them. Packing is
+    /// DEVIATIONS D-98 step 3 — a `u64` element is one eight-byte lane in the
+    /// element block, so a read is one `load` instead of a lookup in the runtime's
+    /// table of `Value`s, which machine code cannot reach at all.
+    fn mark_element_shape(&mut self, object: ValueId, element: &Type, kind: i64, span: Span) {
+        if kind != 0 {
+            // What the elements own is a property of the static element type, so
+            // it is written once here instead of being guessed per operation.
+            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
+            self.emit_void(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
+                    nargs: 2,
+                },
+                vec![object, kind_value],
+                vec![],
+            );
+        }
+        if head_name(element.strip_mode()) == "u64" {
+            let width = self.const_operand(8, path_type("u64", span));
+            self.emit_void(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_vec_lane".to_string()),
+                    nargs: 2,
+                },
+                vec![object, width],
+                vec![],
+            );
+        }
+    }
+
     fn lower_vec_ctor(
         &mut self,
         callee: &Expr,
@@ -13313,19 +13350,7 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         self.annotate_call(value, vec![], vec![ty.clone()], BTreeMap::new());
-        if kind != 0 {
-            // What the elements own is a property of the static element type, so
-            // it is written once here instead of being guessed per operation.
-            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
-            self.emit_void(
-                Op::Call {
-                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
-                    nargs: 2,
-                },
-                vec![value, kind_value],
-                vec![],
-            );
-        }
+        self.mark_element_shape(value, &element, kind, span);
         Ok(Some(Typed {
             op: Operand::Value(value),
             ty,
@@ -14305,17 +14330,7 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         self.annotate_call(object, vec![], vec![ty.clone()], BTreeMap::new());
-        if kind != 0 {
-            let kind_value = self.const_operand(i128::from(kind), path_type("u64", span));
-            self.emit_void(
-                Op::Call {
-                    target: CallTarget::Builtin("__lat_vec_kind".to_string()),
-                    nargs: 2,
-                },
-                vec![object, kind_value],
-                vec![],
-            );
-        }
+        self.mark_element_shape(object, &element, kind, span);
         let payload = self.materialise(&value);
         self.emit_void(
             Op::Call {

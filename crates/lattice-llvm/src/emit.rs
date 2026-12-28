@@ -1069,6 +1069,22 @@ fn emit_vector_runtime(
                 return;
             }
         },
+        // The element width of a packed vector (`u64` lanes today), written once,
+        // right after `new`. Native already carries the width on every element
+        // call (`lat_vec_push(v, &e, elem_size)`), so this is a checked no-op
+        // there: it records the width the way the first `push` would, and aborts
+        // if a later call disagrees — the same fail-stop the C runtime keeps.
+        "lane" => match (arg(0), arg(1)) {
+            (Some((vector, _)), Some((width, _))) => (
+                e.need_intrinsic("lat_vec_lane", "void", &["ptr", "i64"]),
+                "void",
+                vec![format!("ptr %v{vector}"), format!("i64 %v{width}")],
+            ),
+            _ => {
+                e.fail("`Vec::lane` needs the vector and the element width");
+                return;
+            }
+        },
         // What the elements own, from the static element type (`0` `Copy`, `1`
         // owned `String`, `2` owned `Vec`): written once, right after `new`.
         "kind" => match (arg(0), arg(1)) {

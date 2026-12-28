@@ -719,3 +719,98 @@ pub fn main() -> i64 {
     assert_eq!(vm, 42);
     assert_eq!(native("remove", src), vm, "the two executors agree");
 }
+
+/// The element width is written once, from the static element type: a `Vec[u64]`
+/// gets `__lat_vec_lane` (packed eight-byte lanes in the arena) and a
+/// `Vec[String]` gets `__lat_vec_kind` instead, because an owning element cannot
+/// be a lane (DEVIATIONS D-98 step 3).
+#[test]
+fn the_element_width_is_written_from_the_element_type() {
+    let src = r#"
+pub fn main(n: u64) -> i64 {
+  let mut lanes: own Vec[u64] = Vec::new();
+  let mut owners: own Vec[String] = Vec::new();
+  let mut i = 0u64;
+  while i < n {
+    lanes.push(i);
+    owners.push("hi");
+    i = i + 1u64;
+  }
+  let a = lanes.len();
+  let b = owners.len();
+  lanes.free();
+  owners.free();
+  (a + b) as i64
+}
+"#;
+    let p = scratch("lane_lir", src);
+    let o = lat(&["view", "--lir", p.to_str().unwrap()]);
+    let lir = stdout(&o);
+    assert!(
+        lir.contains(r#"target: "__lat_vec_lane""#),
+        "a lane vector is declared: {lir}"
+    );
+    assert!(
+        lir.contains(r#"target: "__lat_vec_kind""#),
+        "an owning vector keeps the kind: {lir}"
+    );
+    assert_eq!(
+        lir.matches(r#"target: "__lat_vec_lane""#).count(),
+        1,
+        "one width per vector, not per element: {lir}"
+    );
+    let p = scratch("lane_counts", src);
+    let o = lat(&["run", p.to_str().unwrap(), "--arg", "3"]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "6");
+}
+
+/// Twenty thousand lanes round-trip through the block: growth across twelve
+/// reallocations, a walk over `v[i]`, and `pop` to empty. The VM and the block
+/// natively must agree element for element — a lane written at the wrong offset
+/// shows up as a wrong total, not as a trap.
+#[test]
+fn a_long_vector_keeps_its_lanes_in_order() {
+    let src = r#"
+pub fn main() -> i64 {
+  let mut v: own Vec[u64] = Vec::new();
+  let mut i = 0u64;
+  while i < 20000u64 {
+    v.push(i * 2u64);
+    i = i + 1u64;
+  }
+  let mut k = 0u64;
+  let mut walk = 0u64;
+  while k < 20000u64 {
+    if k < v.len() {
+      walk = walk + v[k];
+    }
+    k = k + 1u64;
+  }
+  let mut drained = 0u64;
+  let mut alive = true;
+  while alive {
+    match v.pop() {
+      Some(x) => { drained = drained + x; }
+      None => { alive = false; }
+    }
+  }
+  let n = v.len();
+  v.free();
+  let expected = 19999u64 * 20000u64;
+  let ok = walk == expected && drained == expected && n == 0u64;
+  if ok { 42 } else { 99 }
+}
+"#;
+    let vm: i64 = run("long_lanes", src).parse().unwrap();
+    assert_eq!(vm, 42, "0+2+…+39 998 in push order and in pop order");
+    assert_eq!(
+        native("long_lanes", src),
+        vm,
+        "the two executors agree on twenty thousand lanes"
+    );
+    // The machine-code side of the same three shapes is covered by
+    // `a_compiled_walk_reads_what_the_interpreter_reads` and
+    // `a_compiled_build_loop_pushes_what_the_interpreter_pushes`, which take
+    // their size from `--arg`; this one is about the block at scale.
+}

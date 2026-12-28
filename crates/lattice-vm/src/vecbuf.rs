@@ -14,10 +14,19 @@
 //! block without rebinding the owner — a vector passed as `&mut Vec[T]` is
 //! appended to in place.
 //!
-//! Elements are kept as values here, not as bytes: an aggregate element is a
-//! `Value::Agg`, and a byte buffer would have to invent an encoding per element
-//! type. The native runtime stores the same elements as `elem_size` bytes, so the
-//! two executors agree on the length, the order and what a later `get` returns.
+//! Elements are kept as values here, not as bytes — with one exception. An
+//! aggregate element is a `Value::Agg`, and a byte buffer would have to invent an
+//! encoding per element type. But a `u64` element has no encoding problem: it is
+//! one eight-byte lane, and the front end says so once, at `Vec::new`
+//! (`__lat_vec_lane`). From then on the element lives **in the block**, packed,
+//! and the side table is not touched: a read is one `load` at `data + i * 8` and a
+//! push is one store. That is DEVIATIONS D-98 step 3 — while an element is a
+//! `Value` in a table kept by the runtime, no machine code can load it at all.
+//!
+//! The native runtime stores every element as `elem_size` bytes, so for a `u64`
+//! vector the two executors now agree on the *storage* and not only on the
+//! answers; for the other element types the VM keeps the value and native keeps
+//! the bytes, and the answers are what is shared.
 //!
 //! Offset 32 records what the elements own (DEVIATIONS D-01.2):
 //!
@@ -44,6 +53,10 @@ const ELEM_SIZE_OFFSET: usize = 24;
 const KIND_OFFSET: usize = 32;
 /// Elements the first push reserves.
 const MIN_CAPACITY: u64 = 8;
+/// Bytes of a packed lane: the element width the runtime knows today, written by
+/// the front end at `Vec::new` (`__lat_vec_lane`). `elem_size == 0` means the
+/// elements are values in the runtime's table, not lanes in the block.
+pub const LANE_BYTES: u64 = 8;
 /// The element owns nothing: a `Copy` element.
 pub const KIND_COPY: u64 = 0;
 /// Every element is an owned `String`.
@@ -75,6 +88,105 @@ fn read_u64(host: &dyn DerivedHost, ptr: u32, offset: usize) -> Result<u64, Trap
 
 fn write_u64(host: &mut dyn DerivedHost, ptr: u32, offset: usize, value: u64) -> Result<(), Trap> {
     host.arena_mut().write(ptr, offset, &value.to_le_bytes())
+}
+
+/// The four words of the object every element operation needs, read in one go.
+///
+/// Every element operation needs several of them, and each `Arena::read` is a
+/// lookup of the block that contains the pointer — so reading the header once and
+/// passing it down is what keeps a `push` (the shape a renderer spends its time in,
+/// `docs/BENCH.md` §2.23) from paying for the same lookup four times. Measured:
+/// asking the object separately for `len`, `elem_size` and `data` cost `vec`
+/// 3 %/9 % in the interpreter and the JIT before this snapshot existed.
+#[derive(Clone, Copy, Debug)]
+struct Header {
+    len: u64,
+    cap: u64,
+    data: u32,
+    elem_size: u64,
+}
+
+impl Header {
+    /// Whether the elements are packed `u64` lanes in the block rather than values
+    /// in the runtime's table. The width is written once, from the static element
+    /// type; the runtime never guesses it from the bytes.
+    fn packed(&self) -> bool {
+        self.elem_size == LANE_BYTES
+    }
+
+    /// Bytes per element in the block. A packed vector counts eight per element;
+    /// the table path keeps one, so `cap * size` still sizes the block the native
+    /// runtime would have allocated.
+    fn stride(&self) -> u64 {
+        if self.packed() {
+            LANE_BYTES
+        } else {
+            1
+        }
+    }
+}
+
+fn header(host: &dyn DerivedHost, object: u32) -> Result<Header, Trap> {
+    let bytes = host.arena().read(object, 0, ELEM_SIZE_OFFSET + 8)?;
+    let word = |at: usize| {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&bytes[at..at + 8]);
+        u64::from_le_bytes(w)
+    };
+    Ok(Header {
+        len: word(LEN_OFFSET),
+        cap: word(CAP_OFFSET),
+        data: word(DATA_OFFSET) as u32,
+        elem_size: word(ELEM_SIZE_OFFSET),
+    })
+}
+
+/// The lane a value occupies in a packed vector.
+///
+/// The static element type is `u64`, so this is the write the native runtime does
+/// with an eight-byte `memcpy`: a value that is not an integer cannot be stored in
+/// a lane, and a hand-written LIR that tries is refused rather than narrowed.
+fn lane_of(value: &Value) -> Result<u64, Trap> {
+    match value {
+        Value::Int(i) => Ok(*i as u64),
+        other => Err(Trap::Unsupported(format!(
+            "`{other:?}` is not a `u64` element of a packed vector"
+        ))),
+    }
+}
+
+fn read_lane(host: &dyn DerivedHost, data: u32, index: u64) -> Result<Value, Trap> {
+    let bytes = host.arena().read(data, (index * LANE_BYTES) as usize, 8)?;
+    let mut word = [0u8; 8];
+    word.copy_from_slice(bytes);
+    Ok(Value::Int(i128::from(u64::from_le_bytes(word))))
+}
+
+fn write_lane(host: &mut dyn DerivedHost, data: u32, index: u64, lane: u64) -> Result<(), Trap> {
+    host.arena_mut()
+        .write(data, (index * LANE_BYTES) as usize, &lane.to_le_bytes())
+}
+
+/// Move `count` lanes starting at `from` to `to`, inside the same block: the
+/// `memmove` that `insert` and `remove` need, spelled with the arena's bounds.
+fn move_lanes(
+    host: &mut dyn DerivedHost,
+    data: u32,
+    from: u64,
+    to: u64,
+    count: u64,
+) -> Result<(), Trap> {
+    if count == 0 {
+        return Ok(());
+    }
+    // One `memmove` inside the block: no temporary buffer, so a `push_front` of a
+    // 40 000-element deque does not allocate 40 000 times (`Arena::move_within`).
+    host.arena_mut().move_within(
+        data,
+        (from * LANE_BYTES) as usize,
+        (to * LANE_BYTES) as usize,
+        (count * LANE_BYTES) as usize,
+    )
 }
 
 fn object_of(value: &Value, operation: &str) -> Result<u32, Trap> {
@@ -147,19 +259,23 @@ fn free_vector(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
 /// it from the emitter and this one does not need it: the element is already a
 /// value. The capacity still grows by elements, which is what `len == cap` has to
 /// mean on both sides.
-fn reserve_one(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
-    let size = 1u64;
-    let len = read_u64(host, object, LEN_OFFSET)?;
-    let capacity = read_u64(host, object, CAP_OFFSET)?;
+fn reserve_one(host: &mut dyn DerivedHost, object: u32, h: &mut Header) -> Result<(), Trap> {
+    let size = h.stride();
+    let len = h.len;
+    let capacity = h.cap;
     if capacity == 0 {
         // The element block is allocated on the first push: an empty vector owns
-        // nothing yet, exactly like the C runtime.
+        // nothing yet, exactly like the C runtime. The header is updated in step
+        // with the object, because the caller writes the element through the
+        // block it hands back — a stale `data` here was a write to offset 0.
         let data = host.arena_mut().alloc((MIN_CAPACITY * size) as usize)?;
         write_u64(host, object, CAP_OFFSET, MIN_CAPACITY)?;
         write_u64(host, object, DATA_OFFSET, u64::from(data))?;
+        h.cap = MIN_CAPACITY;
+        h.data = data;
     } else if len == capacity {
         let grown = capacity * 2;
-        let old = read_u64(host, object, DATA_OFFSET)? as u32;
+        let old = h.data;
         let next = host.arena_mut().alloc((grown * size) as usize)?;
         if len != 0 {
             let bytes = host.arena().read(old, 0, (len * size) as usize)?.to_vec();
@@ -168,13 +284,15 @@ fn reserve_one(host: &mut dyn DerivedHost, object: u32) -> Result<(), Trap> {
         host.arena_mut().free(old)?;
         write_u64(host, object, CAP_OFFSET, grown)?;
         write_u64(host, object, DATA_OFFSET, u64::from(next))?;
+        h.cap = grown;
+        h.data = next;
     }
     Ok(())
 }
 
 /// The live length of the arena vector `object`: the `len` builtin's answer.
 pub fn element_len(host: &dyn DerivedHost, object: u32) -> Result<Value, Trap> {
-    let len = read_u64(host, object, LEN_OFFSET)?;
+    let len = header(host, object)?.len;
     Ok(Value::Int(i128::from(len)))
 }
 
@@ -184,12 +302,16 @@ pub fn element_len(host: &dyn DerivedHost, object: u32) -> Result<Value, Trap> {
 /// inline read of the same builtin (`Machine::jit_call`). A second copy of the
 /// bound would be a second answer for a read past the end, so there is one.
 pub fn element_at(host: &mut dyn DerivedHost, object: u32, index: i128) -> Result<Value, Trap> {
-    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+    let h = header(host, object)?;
+    let len = h.len as i128;
     if index < 0 || index >= len {
         return Err(Trap::OutOfBounds {
             offset: index as usize,
             len: len as usize,
         });
+    }
+    if h.packed() {
+        return read_lane(host, h.data, index as u64);
     }
     let elements = host.vector_elements(object);
     elements
@@ -246,10 +368,18 @@ pub fn execute(
                 return Ok(DerivedResult::updated(0, Value::Bytes(grown), Value::Unit));
             }
             let object = object_of(&args[0], operation)?;
-            reserve_one(host, object)?;
-            host.vector_elements(object).push(args[1].clone());
-            let len = read_u64(host, object, LEN_OFFSET)? + 1;
-            write_u64(host, object, LEN_OFFSET, len)?;
+            let mut h = header(host, object)?;
+            reserve_one(host, object, &mut h)?;
+            let len = h.len;
+            if h.packed() {
+                // One store into the block: no `Value` is built, no table entry
+                // is looked up, and nothing is cloned.
+                let lane = lane_of(&args[1])?;
+                write_lane(host, h.data, len, lane)?;
+            } else {
+                host.vector_elements(object).push(args[1].clone());
+            }
+            write_u64(host, object, LEN_OFFSET, len + 1)?;
             Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
         }
         // Insertion at an index — the front half of `VecDeque` (§12.2, D-01.3).
@@ -267,16 +397,31 @@ pub fn execute(
             let index = args[1]
                 .as_int()
                 .ok_or_else(|| Trap::Runtime("`insert` needs an integer index".into()))?;
-            let len = read_u64(host, object, LEN_OFFSET)?;
+            let mut h = header(host, object)?;
+            let len = h.len;
             if index < 0 || index as u64 > len {
                 return Err(Trap::OutOfBounds {
                     offset: index.max(0) as usize,
                     len: len as usize,
                 });
             }
-            reserve_one(host, object)?;
-            host.vector_elements(object)
-                .insert(index as usize, args[2].clone());
+            reserve_one(host, object, &mut h)?;
+            if h.packed() {
+                // The tail moves up one lane: the same `memmove` the native
+                // runtime does, over the same eight-byte elements.
+                let lane = lane_of(&args[2])?;
+                move_lanes(
+                    host,
+                    h.data,
+                    index as u64,
+                    index as u64 + 1,
+                    len - index as u64,
+                )?;
+                write_lane(host, h.data, index as u64, lane)?;
+            } else {
+                host.vector_elements(object)
+                    .insert(index as usize, args[2].clone());
+            }
             write_u64(host, object, LEN_OFFSET, len + 1)?;
             Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
         }
@@ -293,12 +438,18 @@ pub fn execute(
             match &args[0] {
                 Value::Ptr(object) => {
                     let object = *object;
-                    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+                    let h = header(host, object)?;
+                    let len = h.len as i128;
                     if index < 0 || index >= len {
                         return Err(Trap::OutOfBounds {
                             offset: index as usize,
                             len: len as usize,
                         });
+                    }
+                    if h.packed() {
+                        let lane = lane_of(&args[2])?;
+                        write_lane(host, h.data, index as u64, lane)?;
+                        return Ok(DerivedResult::plain(Value::Ptr(object)));
                     }
                     let element = args[2].clone();
                     let elements = host.vector_elements(object);
@@ -355,14 +506,26 @@ pub fn execute(
             match &args[0] {
                 Value::Ptr(object) => {
                     let object = *object;
-                    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+                    let h = header(host, object)?;
+                    let len = h.len as i128;
                     if index < 0 || index >= len {
                         return Err(Trap::OutOfBounds {
                             offset: index as usize,
                             len: len as usize,
                         });
                     }
-                    let removed = {
+                    let removed = if h.packed() {
+                        let removed = read_lane(host, h.data, index as u64)?;
+                        // The tail moves down one lane over the hole.
+                        move_lanes(
+                            host,
+                            h.data,
+                            index as u64 + 1,
+                            index as u64,
+                            len as u64 - index as u64 - 1,
+                        )?;
+                        removed
+                    } else {
                         let elements = host.vector_elements(object);
                         let removed =
                             elements
@@ -404,9 +567,17 @@ pub fn execute(
             match &args[0] {
                 Value::Ptr(object) => {
                     let object = *object;
-                    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+                    let h = header(host, object)?;
+                    let len = h.len as i128;
                     if len == 0 {
                         return Err(Trap::OutOfBounds { offset: 0, len: 0 });
+                    }
+                    if h.packed() {
+                        return Ok(DerivedResult::plain(read_lane(
+                            host,
+                            h.data,
+                            len as u64 - 1,
+                        )?));
                     }
                     let elements = host.vector_elements(object);
                     let value = elements.last().cloned().ok_or(Trap::OutOfBounds {
@@ -429,13 +600,17 @@ pub fn execute(
             match &args[0] {
                 Value::Ptr(object) => {
                     let object = *object;
-                    let len = read_u64(host, object, LEN_OFFSET)?;
+                    let h = header(host, object)?;
+                    let len = h.len;
                     if len == 0 {
                         return Err(Trap::Runtime("`pop` of an empty vector".into()));
                     }
                     write_u64(host, object, LEN_OFFSET, len - 1)?;
-                    let elements = host.vector_elements(object);
-                    elements.pop();
+                    if !h.packed() {
+                        // A packed vector owns nothing per element: dropping the
+                        // length is the whole of `pop`.
+                        host.vector_elements(object).pop();
+                    }
                     Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
                 }
                 Value::Bytes(bytes) => {
@@ -447,6 +622,29 @@ pub fn execute(
                     "`{other:?}` is not a vector value"
                 ))),
             }
+        }
+        // The element width of a packed vector, written once by the front end from
+        // the static element type. Eight is the only width the runtime knows: a
+        // lane has to be one word to be one `load`, and every other element type
+        // stays a value in the table.
+        "lane" => {
+            require(args, 2, operation)?;
+            let object = object_of(&args[0], operation)?;
+            let width = args[1]
+                .as_int()
+                .ok_or_else(|| Trap::Runtime("`lane` needs an integer width".into()))?;
+            if width != i128::from(LANE_BYTES) {
+                return Err(Trap::Unsupported(format!(
+                    "the packed lane width is {LANE_BYTES} bytes, not {width}"
+                )));
+            }
+            if read_u64(host, object, LEN_OFFSET)? != 0 {
+                return Err(Trap::Runtime(
+                    "a vector's element width is fixed by the first push".into(),
+                ));
+            }
+            write_u64(host, object, ELEM_SIZE_OFFSET, width as u64)?;
+            Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
         }
         // What the elements own, written once by the front end from the static
         // element type: `0` `Copy`, `1` owned `String`, `2` owned `Vec`.
@@ -566,6 +764,199 @@ mod tests {
             panic!("a length");
         };
         len
+    }
+
+    /// A vector whose elements are packed lanes (`__lat_vec_lane`, DEVIATIONS
+    /// D-98 step 3).
+    /// The trap a call must produce; `DerivedResult` has no `Debug`, so
+    /// `unwrap_err` is not available here.
+    fn fails(result: Result<DerivedResult, Trap>) -> Trap {
+        match result {
+            Ok(_) => panic!("the call was supposed to trap"),
+            Err(error) => error,
+        }
+    }
+
+    fn packed_vector(h: &mut Host) -> u32 {
+        let DerivedResult { value, .. } = execute("__lat_vec_new", &[], h).unwrap();
+        let Value::Ptr(object) = value else {
+            panic!("`Vec::new` is an object");
+        };
+        execute(
+            "__lat_vec_lane",
+            &[Value::Ptr(object), Value::Int(LANE_BYTES as i128)],
+            h,
+        )
+        .unwrap();
+        object
+    }
+
+    /// The lanes are in the block, in push order, and the runtime's table was
+    /// never touched: that is the whole point of the representation — an element is
+    /// one `load` at `data + i * 8`, not a `Value` in a side table.
+    #[test]
+    fn packed_lanes_keep_order_in_the_block() {
+        let mut h = host();
+        let object = packed_vector(&mut h);
+        for value in 0..11 {
+            push(&mut h, object, value);
+        }
+        assert_eq!(len(&mut h, object), 11);
+        for value in 0..11 {
+            assert_eq!(
+                at(&mut h, object, value).unwrap(),
+                Value::Int(value),
+                "lane {value}"
+            );
+        }
+        assert!(
+            h.vector_elements(object).is_empty(),
+            "a packed vector keeps nothing in the table"
+        );
+        // The block itself holds the lanes: eight bytes each, little-endian.
+        let data = read_u64(&h, object, DATA_OFFSET).unwrap() as u32;
+        let bytes = h.arena().read(data, 3 * 8, 8).unwrap().to_vec();
+        assert_eq!(bytes, 3u64.to_le_bytes(), "lane 3 is the fourth word");
+    }
+
+    /// The bound is the same bound as the table path: past the end is a trap, and
+    /// the reported length is the live length, not the capacity.
+    #[test]
+    fn packed_element_read_traps_past_the_end() {
+        let mut h = host();
+        let object = packed_vector(&mut h);
+        push(&mut h, object, 7);
+        for index in [-1i128, 1, 8] {
+            let error = match execute(
+                "__lat_vec_at",
+                &[Value::Ptr(object), Value::Int(index)],
+                &mut h,
+            ) {
+                Ok(_) => panic!("index {index} must trap"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, Trap::OutOfBounds { len: 1, .. }),
+                "{index}: {error:?}"
+            );
+        }
+    }
+
+    /// A lane write is checked the same way and lands in the lane, not in a table.
+    #[test]
+    fn packed_write_lands_in_the_lane() {
+        let mut h = host();
+        let object = packed_vector(&mut h);
+        push(&mut h, object, 1);
+        push(&mut h, object, 2);
+        execute(
+            "__lat_vec_set",
+            &[Value::Ptr(object), Value::Int(1), Value::Int(42)],
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(1));
+        assert_eq!(at(&mut h, object, 1).unwrap(), Value::Int(42));
+        let error = fails(execute(
+            "__lat_vec_set",
+            &[Value::Ptr(object), Value::Int(2), Value::Int(9)],
+            &mut h,
+        ));
+        assert!(matches!(error, Trap::OutOfBounds { .. }), "{error:?}");
+        assert_eq!(len(&mut h, object), 2);
+    }
+
+    /// `insert` and `remove` move the tail by `memmove` inside the block, so the
+    /// order survives both, across the capacity boundary as well.
+    #[test]
+    fn packed_insert_and_remove_move_the_tail() {
+        let mut h = host();
+        let object = packed_vector(&mut h);
+        for value in 0..9 {
+            push(&mut h, object, value);
+        }
+        for (index, value) in [(0i128, 100i128), (5, 200), (10, 300), (0, 400)] {
+            execute(
+                "__lat_vec_insert",
+                &[Value::Ptr(object), Value::Int(index), Value::Int(value)],
+                &mut h,
+            )
+            .unwrap();
+        }
+        let want: Vec<i128> = vec![400, 100, 0, 1, 2, 3, 200, 4, 5, 6, 7, 300, 8];
+        for (index, expected) in want.iter().enumerate() {
+            assert_eq!(
+                at(&mut h, object, index as i128).unwrap(),
+                Value::Int(*expected),
+                "after inserts, lane {index}"
+            );
+        }
+        let DerivedResult { value, .. } = execute(
+            "__lat_vec_remove",
+            &[Value::Ptr(object), Value::Int(0)],
+            &mut h,
+        )
+        .unwrap();
+        assert_eq!(value, Value::Int(400), "the removed lane comes back");
+        assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(100));
+        assert_eq!(len(&mut h, object), 12);
+    }
+
+    /// `pop` drops the tail without touching a table, and `clear` empties the
+    /// vector while keeping the block — the same contract the table path has.
+    #[test]
+    fn packed_pop_and_clear_keep_the_block() {
+        let mut h = host();
+        let object = packed_vector(&mut h);
+        for value in 0..5 {
+            push(&mut h, object, value);
+        }
+        let data = read_u64(&h, object, DATA_OFFSET).unwrap();
+        execute("__lat_vec_shrink", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(len(&mut h, object), 4);
+        assert_eq!(at(&mut h, object, 3).unwrap(), Value::Int(3));
+        execute("__lat_vec_clear", &[Value::Ptr(object)], &mut h).unwrap();
+        assert_eq!(len(&mut h, object), 0);
+        assert_eq!(read_u64(&h, object, DATA_OFFSET).unwrap(), data);
+        let error = fails(execute("__lat_vec_shrink", &[Value::Ptr(object)], &mut h));
+        assert!(matches!(error, Trap::Runtime(_)), "{error:?}");
+    }
+
+    /// The width is fixed once and only eight bytes is a packed lane; a vector
+    /// that already holds elements cannot change its element type.
+    #[test]
+    fn packed_width_is_fixed_by_the_static_element_type() {
+        let mut h = host();
+        let object = packed_vector(&mut h);
+        let error = fails(execute(
+            "__lat_vec_lane",
+            &[Value::Ptr(object), Value::Int(4)],
+            &mut h,
+        ));
+        assert!(matches!(error, Trap::Unsupported(_)), "{error:?}");
+        push(&mut h, object, 1);
+        let error = fails(execute(
+            "__lat_vec_lane",
+            &[Value::Ptr(object), Value::Int(LANE_BYTES as i128)],
+            &mut h,
+        ));
+        assert!(matches!(error, Trap::Runtime(_)), "{error:?}");
+    }
+
+    /// A non-integer in a lane vector is refused, not narrowed: the static element
+    /// type is `u64`, and a hand-written LIR that stores a `bool` there is a
+    /// program this runtime will not guess about.
+    #[test]
+    fn packed_push_refuses_a_value_that_is_not_a_lane() {
+        let mut h = host();
+        let object = packed_vector(&mut h);
+        let error = fails(execute(
+            "__lat_vec_push",
+            &[Value::Ptr(object), Value::Bool(true)],
+            &mut h,
+        ));
+        assert!(matches!(error, Trap::Unsupported(_)), "{error:?}");
+        assert_eq!(len(&mut h, object), 0, "the refused push changed nothing");
     }
 
     /// Elements come back in the order they were pushed, across the capacity

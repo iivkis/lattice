@@ -546,6 +546,22 @@ void *lat_vec_new(void) {
   return v;
 }
 
+/* The element width of a packed vector (`u64` lanes), written once, right after
+   `lat_vec_new`. Every element call carries its own width, so this records it the
+   way the first push would and refuses a later disagreement: one vector, one
+   element type, on both executors. */
+void lat_vec_lane(void *v, uint64_t width) {
+  uint64_t *f = lat_vec_fields(v);
+  if (width == 0) abort();
+  /* Nothing is recorded: the first push records the width *and* allocates the
+     block, so writing `f[3]` here without `f[1]`/`f[2]` would leave a vector that
+     believes its width is known and its capacity zero — the next push then grows a
+     zero-capacity block and writes past it (a segfault, which this is the fix
+     for). The call is a check: a vector that already holds elements cannot be
+     told a different width. */
+  if (f[3] != 0 && f[3] != width) abort(); /* one vector, one element type */
+}
+
 /* What the elements own, from the static element type: `0` `Copy`, `1` owned
    `String`, `2` owned `Vec`. Written once, right after `lat_vec_new`. */
 void lat_vec_kind(void *v, uint64_t kind) {

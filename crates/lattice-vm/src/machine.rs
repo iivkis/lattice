@@ -214,6 +214,34 @@ impl Arena {
         Ok(&self.data[start..start + len])
     }
 
+    /// Move `len` bytes inside the block `ptr`, from `from` to `to`.
+    ///
+    /// This is `memmove`, not a copy: the ranges may overlap, and moving a tail up
+    /// or down inside one block is the whole of `Vec::insert` and `Vec::remove`.
+    /// Doing it here instead of read-into-a-`Vec`-and-write-back is what keeps a
+    /// deque push from allocating: `vecbuf` has no buffer of its own and must not
+    /// grow one.
+    pub fn move_within(
+        &mut self,
+        ptr: u32,
+        from: usize,
+        to: usize,
+        len: usize,
+    ) -> Result<(), Trap> {
+        let (start, b) = self.block_at(ptr)?;
+        let rel = (ptr - start) as usize;
+        if rel + from + len > b.len || rel + to + len > b.len {
+            return Err(Trap::OutOfBounds {
+                offset: rel + from.max(to),
+                len: b.len,
+            });
+        }
+        let base = ptr as usize;
+        self.data
+            .copy_within(base + from..base + from + len, base + to);
+        Ok(())
+    }
+
     pub fn write(&mut self, ptr: u32, offset: usize, bytes: &[u8]) -> Result<(), Trap> {
         let (start, b) = self.block_at(ptr)?;
         let rel = (ptr - start) as usize;
