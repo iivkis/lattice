@@ -251,6 +251,47 @@ pub fn execute(
             write_u64(host, object, LEN_OFFSET, len + 1)?;
             Ok(DerivedResult::updated(0, Value::Ptr(object), Value::Unit))
         }
+        "set" => {
+            // The element write `xs[i] = e`. It exists so that an index
+            // assignment is a store into the vector and not a rebuild of it: the
+            // handle is the same object, and what the vector answers afterwards is
+            // the new element. Bounds are checked exactly as `at` checks them, so
+            // a write past the length traps instead of scribbling past the block.
+            require(args, 3, operation)?;
+            let index = args[1]
+                .as_int()
+                .ok_or_else(|| Trap::Runtime("`set` needs an integer index".into()))?;
+            match &args[0] {
+                Value::Ptr(object) => {
+                    let object = *object;
+                    let len = read_u64(host, object, LEN_OFFSET)? as i128;
+                    if index < 0 || index >= len {
+                        return Err(Trap::OutOfBounds {
+                            offset: index as usize,
+                            len: len as usize,
+                        });
+                    }
+                    let element = args[2].clone();
+                    let elements = host.vector_elements(object);
+                    let Some(slot) = elements.get_mut(index as usize) else {
+                        return Err(Trap::OutOfBounds {
+                            offset: index as usize,
+                            len: elements.len(),
+                        });
+                    };
+                    *slot = element;
+                    Ok(DerivedResult::plain(Value::Ptr(object)))
+                }
+                Value::Bytes(_) => Err(Trap::Unsupported(
+                    "a copy-valued byte vector has no element to write: an index write is a \
+                     derived update of the value, not a store into the arena"
+                        .into(),
+                )),
+                other => Err(Trap::Unsupported(format!(
+                    "`{other:?}` is not a vector value"
+                ))),
+            }
+        }
         "at" => {
             require(args, 2, operation)?;
             let index = args[1]
@@ -655,6 +696,15 @@ mod tests {
         execute("__lat_vec_at", &[Value::Ptr(object), Value::Int(index)], h).map(|r| r.value)
     }
 
+    fn set(h: &mut Host, object: u32, index: i128, value: Value) -> Result<Value, Trap> {
+        execute(
+            "__lat_vec_set",
+            &[Value::Ptr(object), Value::Int(index), value],
+            h,
+        )
+        .map(|r| r.value)
+    }
+
     fn at_last(h: &mut Host, object: u32) -> Result<Value, Trap> {
         execute("__lat_vec_at_last", &[Value::Ptr(object)], h).map(|r| r.value)
     }
@@ -679,6 +729,34 @@ mod tests {
             at(&mut h, object, -1),
             Err(Trap::OutOfBounds { .. })
         ));
+    }
+
+    /// The element write stores into the live element and answers the handle it
+    /// wrote through; the read afterwards sees the new value. The bounds are the
+    /// read's bounds: a write past the length traps instead of scribbling past
+    /// the block, and no index past the end ever grows the length.
+    #[test]
+    fn element_write_is_bounds_checked() {
+        let mut h = host();
+        let object = new_vector(&mut h);
+        push(&mut h, object, 11);
+        push(&mut h, object, 22);
+        assert_eq!(
+            set(&mut h, object, 0, Value::Int(7)).unwrap(),
+            Value::Ptr(object)
+        );
+        assert_eq!(at(&mut h, object, 0).unwrap(), Value::Int(7));
+        assert_eq!(at(&mut h, object, 1).unwrap(), Value::Int(22));
+        assert!(matches!(
+            set(&mut h, object, 2, Value::Int(9)),
+            Err(Trap::OutOfBounds { .. })
+        ));
+        assert!(matches!(
+            set(&mut h, object, -1, Value::Int(9)),
+            Err(Trap::OutOfBounds { .. })
+        ));
+        // A refused write leaves the block as it was.
+        assert_eq!(at(&mut h, object, 1).unwrap(), Value::Int(22));
     }
 
     /// `at_last` reads the last live element and `shrink` drops the length,
