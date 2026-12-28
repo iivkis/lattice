@@ -873,3 +873,77 @@ pub fn main(cap: &Cap[stdio]) -> i64
     assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
     assert_eq!(stdout(&o), "value\nindex\n97\n0\n");
 }
+
+/// The answer `lat run` reports for an entry taking no arguments.
+fn answer(name: &str, src: &str) -> i64 {
+    let p = scratch(name, src);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}{}", stdout(&o), stderr(&o));
+    let text = stdout(&o);
+    let last = text.trim().rsplit('\n').next().unwrap_or_default();
+    last.trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("no answer in {text:?}"))
+}
+
+/// D-90: `mut` is a property of the binding, not of the shape of the body that
+/// assigns it. A `let mut` struct is writable in straight code, under `if`, and
+/// inside `while`/`for`, where the head *carries* the binding into the body: the
+/// carried binding is the same binding seen from another scope, so it inherits
+/// `mut` instead of resetting it.
+#[test]
+fn a_mut_root_is_writable_in_every_body_shape() {
+    let head = "pub struct Point { x: u64, y: u64 }\n\n";
+    let shapes = [
+        (
+            "mut_root_straight",
+            "pub fn main() -> i64 {\n  let mut p = Point { x: 0u64, y: 0u64 };\n  p.x = 3u64;\n  p.x as i64\n}\n",
+        ),
+        (
+            "mut_root_if",
+            "pub fn main() -> i64 {\n  let mut p = Point { x: 0u64, y: 0u64 };\n  if p.y == 0u64 { p.x = 3u64; }\n  p.x as i64\n}\n",
+        ),
+        (
+            "mut_root_while",
+            "pub fn main() -> i64 {\n  let mut p = Point { x: 0u64, y: 0u64 };\n  let mut i = 0u64;\n  while i < 3u64 { p.x = p.x + 1u64; i = i + 1u64; }\n  p.x as i64\n}\n",
+        ),
+        (
+            "mut_root_for",
+            "pub fn main() -> i64 {\n  let mut p = Point { x: 0u64, y: 0u64 };\n  for i in 0u64..3u64 { p.x = p.x + 1u64; }\n  p.x as i64\n}\n",
+        ),
+    ];
+    for (name, body) in shapes {
+        assert_eq!(answer(name, &format!("{head}{body}")), 3, "{name}");
+    }
+}
+
+/// D-90 (the other half): the §3.4 root rule is a rule about *bindings*, so it
+/// cannot depend on where the assignment sits. A bare local that is not `mut` is
+/// refused in straight code, under `if`, inside `while`, and inside a `move`
+/// closure — the four shapes that used to differ.
+#[test]
+fn a_non_mut_local_cannot_be_reassigned_in_any_body_shape() {
+    let shapes = [
+        (
+            "non_mut_straight",
+            "pub fn main() -> i64 { let x = 5u64; x = 6u64; x as i64 }\n",
+        ),
+        (
+            "non_mut_if",
+            "pub fn main(n: u64) -> i64 {\n  let x = 5u64;\n  if n > 0u64 { x = 6u64; }\n  x as i64\n}\n",
+        ),
+        (
+            "non_mut_while",
+            "pub fn main(n: u64) -> i64 {\n  let x = 5u64;\n  let mut i = 0u64;\n  while i < n { x = x + 1u64; i = i + 1u64; }\n  x as i64\n}\n",
+        ),
+        (
+            "non_mut_closure",
+            "pub fn main() -> i64 {\n  let x = 5u64;\n  let f = move |y: u64| { x = y; x };\n  f(7) as i64\n}\n",
+        ),
+    ];
+    for (name, src) in shapes {
+        let (code, out) = check(name, src);
+        assert_eq!(code, 1, "{name}: {out}");
+        assert!(out.contains("E2007/IMMUTABLE_PLACE"), "{name}: {out}");
+    }
+}

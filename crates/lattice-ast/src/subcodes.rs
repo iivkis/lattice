@@ -105,6 +105,7 @@ pub const ALL: &[&str] = &[
     "NONLOCAL",
     "NOT_ASSIGNABLE",
     "NOT_CABI",
+    "NOT_CALLABLE",
     "NOT_SEND",
     "NOT_STATE",
     "NO_BUNDLE",
