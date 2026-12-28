@@ -84,6 +84,23 @@ weakening the measure or shipping library code that does not check — both wors
 than an honest gap.
 
 Conformance (§12.4/§16) requires every public item to have a reachable
-signature, an `#[example]` program and validated `cost`/`eff`. Of those three,
-the signatures are reachable today (`lat doc`, and `lat check` on the files
-themselves); `#[example]` programs and cost validation are not implemented.
+signature, an `#[example]` program and validated `cost`/`eff`. All three are now
+measured by `lat audit-repo` (2026-12-27):
+
+* **signatures** — every public item is reachable by `GET_SIGNATURE` (`lat doc`,
+  and `lat check` on the files themselves);
+* **examples** — 18 of 23 public functions carry an `#[example]` program, and all
+  19 programs check; the five `std::search`/`std::sort` functions cannot have one
+  yet because `Arr[u32, n]` is not instantiated at a call site, so nothing can
+  call them (D-30);
+* **`cost`/`eff`** — 18 claims are *derived* rather than trusted: `mem = 0` and
+  `eff()` by construction (no allocation, no effectful call reachable), `time`
+  and `work` by call substitution. Per-instruction derivation and the five
+  wrappers around the `__lat_derive_*` traversal builtin are reported as not
+  derivable, with the reason, not as passing (D-01.7).
+
+One contract was fixed on the way: `core::numeric::abs_diff` stated its result as
+`ret + (if a < b { a } else { b }) == (if a < b { b } else { a })`, which is
+outside the verifier's conjunctive linear fragment, so **no call site could
+discharge it** — the function was uncallable. It now states the linear facts the
+fragment can use, and its `#[example]` pins the exact value.

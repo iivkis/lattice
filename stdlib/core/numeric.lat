@@ -21,6 +21,14 @@ pub fn is_even(n: u64) -> bool
 }
 
 /// Whether `n` is odd.
+#[example(r#"use core::numeric::is_odd;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if is_odd(7u64) { 0 } else { 1 }
+}
+"#)]
 pub fn is_odd(n: u64) -> bool
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
@@ -28,6 +36,14 @@ pub fn is_odd(n: u64) -> bool
 }
 
 /// `n` divided by two, rounded down.
+#[example(r#"use core::numeric::half;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if half(9u64) == 4u64 { 0 } else { 1 }
+}
+"#)]
 pub fn half(n: u64) -> u64
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
@@ -35,6 +51,14 @@ pub fn half(n: u64) -> u64
 }
 
 /// The last decimal digit of `n`.
+#[example(r#"use core::numeric::last_digit;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if last_digit(1234u64) == 4u64 { 0 } else { 1 }
+}
+"#)]
 pub fn last_digit(n: u64) -> u64
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
@@ -42,14 +66,41 @@ pub fn last_digit(n: u64) -> u64
 }
 
 /// The absolute difference of two naturals.
+///
+/// The postcondition is stated inside the verifier's conjunctive linear
+/// fragment: `ret` is the gap between the two, so it closes both gaps and is at
+/// most their sum. The exact statement — `ret == a - b || ret == b - a` — is a
+/// disjunction, and one written with `if` a caller cannot instantiate at all: a
+/// call site has to discharge the callee's `ensures`, and a goal outside the
+/// fragment is `E2002/UNPROVABLE` there. It shipped that way, which made the
+/// function uncallable — its `#[example]` could not check. The example now pins
+/// the exact value on concrete inputs.
+#[example(r#"use core::numeric::abs_diff;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if abs_diff(9u64, 4u64) == 5u64 { 0 } else { 1 }
+}
+"#)]
 pub fn abs_diff(a: u64, b: u64) -> u64
-  ensures ret + (if a < b { a } else { b }) == (if a < b { b } else { a })
+  ensures ret <= a + b
+  ensures ret + a >= b
+  ensures ret + b >= a
   eff() cost(time <= 3, work <= 3, mem = 0)
 {
   if a < b { b - a } else { a - b }
 }
 
 /// The midpoint of `[lo, hi]`, rounded down (the `bin_search` step, §14.2).
+#[example(r#"use core::numeric::mid;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if mid(2, 10) == 6 { 0 } else { 1 }
+}
+"#)]
 pub fn mid(lo: usize, hi: usize) -> usize
   requires lo <= hi
   eff() cost(time <= 3, work <= 3, mem = 0)
@@ -58,6 +109,14 @@ pub fn mid(lo: usize, hi: usize) -> usize
 }
 
 /// The smaller of two naturals.
+#[example(r#"use core::numeric::min_u64;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if min_u64(9u64, 4u64) == 4u64 { 0 } else { 1 }
+}
+"#)]
 pub fn min_u64(a: u64, b: u64) -> u64
   eff() cost(time <= 1, work <= 1, mem = 0)
 {
@@ -65,6 +124,14 @@ pub fn min_u64(a: u64, b: u64) -> u64
 }
 
 /// The larger of two naturals.
+#[example(r#"use core::numeric::max_u64;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if max_u64(9u64, 4u64) == 9u64 { 0 } else { 1 }
+}
+"#)]
 pub fn max_u64(a: u64, b: u64) -> u64
   eff() cost(time <= 1, work <= 1, mem = 0)
 {

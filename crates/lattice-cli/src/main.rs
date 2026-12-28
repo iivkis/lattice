@@ -15,6 +15,7 @@ mod mcp;
 mod pipeline;
 mod pkg;
 mod settings;
+mod stdlib_audit;
 
 use args::Args;
 use error::{usage_error, CliError};
@@ -2697,6 +2698,19 @@ fn cmd_audit(args: &Args) -> Result<i32, CliError> {
         )));
     }
     let mut report = lattice_tool::audit::audit_repo(&root);
+    // §12.4 conformance of `core`/`std` (§16 suite 26): examples and the parts
+    // of a `cost`/`eff` claim that are derivable from the sources. The library is
+    // part of this repository, so its conformance is part of this audit — a
+    // stdlib item without an example or with a false contract is a repository
+    // defect, not a documentation gap.
+    let stdlib = args
+        .value("std-dir")
+        .map(std::path::PathBuf::from)
+        .map(|p| if p.is_absolute() { p } else { root.join(p) })
+        .unwrap_or_else(|| root.join("stdlib"));
+    if stdlib.is_dir() {
+        report.checks.extend(stdlib_audit::checks(&stdlib));
+    }
     for (flag, id, label) in [
         ("std-dir", "stdlib-dir", "standard library directory"),
         ("runtime-dir", "runtime-dir", "runtime source directory"),
