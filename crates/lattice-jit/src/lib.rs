@@ -1351,9 +1351,45 @@ struct Stub {
     target: u64,
     trap: u64,
     value: u64,
-    /// Registers a trap stub publishes before it reports, so that `machine.rs`
-    /// rebuilds the interpreter's trap from the values the machine code had.
-    spill: Vec<(u32, u8)>,
+    /// What a trap stub publishes before it reports, so that `machine.rs`
+    /// rebuilds the interpreter's trap from the values the machine code had —
+    /// the same trap, not a lookalike.
+    recover: Recover,
+}
+
+/// How a trap stub publishes its operands.
+///
+/// The interpreter builds `Trap::Overflow { value, .. }` from the operands it
+/// read, and `Trap::Overflow` *is* the diagnostic's message, so a machine-code
+/// guard that cannot name its operands reports a different message for the same
+/// program — a divergence between the executors that no answer comparison would
+/// catch.
+#[derive(Clone, Default)]
+struct Recover {
+    /// Registers to store into their value's slot, unchanged.
+    publish: Vec<(u32, u8)>,
+    /// The register a trapping operation overwrote holds the *result*: undo the
+    /// operation (`result - src` for `add`, `result + src` for `sub`) and publish
+    /// that as the left operand. Both inverses are exact modulo 2^64, which is
+    /// all the reconstruction needs.
+    undo: Option<(u32, u8, u8, Undo)>,
+}
+
+#[derive(Clone, Copy)]
+enum Undo {
+    /// The guard fired after `acc += src`: `a = acc - src`.
+    Sub,
+    /// The guard fired after `acc -= src`: `a = acc + src`.
+    Add,
+}
+
+impl Recover {
+    fn publish(pairs: Vec<(u32, u8)>) -> Recover {
+        Recover {
+            publish: pairs,
+            undo: None,
+        }
+    }
 }
 
 impl Asm {
@@ -1401,7 +1437,7 @@ impl Asm {
     fn step(&mut self) {
         self.inc_r(R12);
         self.cmp_r_r(R12, R13);
-        let budget = self.stub(EXIT_TRAP, 0, TRAP_BUDGET, 0, Vec::new());
+        let budget = self.stub(EXIT_TRAP, 0, TRAP_BUDGET, 0, Recover::default());
         self.jcc(7, budget); // ja
     }
 
@@ -1489,7 +1525,7 @@ impl Asm {
                     0,
                     TRAP_VEC_RANGE,
                     index,
-                    vec![(vec, RCX), (at, RBP)],
+                    Recover::publish(vec![(vec, RCX), (at, RBP)]),
                 );
                 self.mov_r_mem(RAX, RBX, ARENA_OFF);
                 self.handle(RCX, vec, alloc);
@@ -1529,7 +1565,7 @@ impl Asm {
                 // vector instead of once per element.
                 let cont = self.label();
                 let slow = self.label();
-                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
+                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Recover::default());
                 let spill: Vec<(u32, u8)> = [vec, value]
                     .iter()
                     .filter_map(|id| match homes[*id as usize] {
@@ -1589,7 +1625,7 @@ impl Asm {
                 // the trap the caller sees is the interpreter's.
                 let cont = self.label();
                 let slow = self.label();
-                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
+                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Recover::default());
                 let spill: Vec<(u32, u8)> = [vec, at, value]
                     .iter()
                     .filter_map(|id| match homes[*id as usize] {
@@ -1692,11 +1728,16 @@ impl Asm {
             Loc::Reg(r) => self.mov_r_r(acc, r),
             Loc::Slot => self.mov_r_mem(acc, RBX, slot(a)),
         }
+        // `b` names the second operand's value and, when it lives in a register,
+        // that register: a trap stub publishes it so the Rust side rebuilds the
+        // interpreter's trap from the operands the machine code actually had. A
+        // value that is already in its slot needs nothing published, and a
+        // literal is in the plan.
         match second {
-            Second::Value(_, Loc::Reg(r)) => self.apply(kind, acc, r, index),
+            Second::Value(id, Loc::Reg(r)) => self.apply(kind, acc, r, index, a, Some((id, Some(r)))),
             Second::Value(id, Loc::Slot) => {
                 self.mov_r_mem(RDX, RBX, slot(id));
-                self.apply(kind, acc, RDX, index);
+                self.apply(kind, acc, RDX, index, a, Some((id, None)));
             }
             Second::Const(k) => {
                 if k <= u32::MAX as u64 {
@@ -1705,7 +1746,7 @@ impl Asm {
                 } else {
                     self.mov_r_imm64(RDX, k);
                 }
-                self.apply(kind, acc, RDX, index);
+                self.apply(kind, acc, RDX, index, a, None);
             }
         }
         if let Loc::Slot = dloc {
@@ -1716,31 +1757,80 @@ impl Asm {
     /// The arithmetic itself, `acc op= src`, with the guard a trapping operation
     /// needs. A guard jumps to a stub that first publishes the operands, so the
     /// Rust side can rebuild the interpreter's trap from them.
-    fn apply(&mut self, kind: BinKind, acc: u8, src: u8, index: u64) {
+    fn apply(
+        &mut self,
+        kind: BinKind,
+        acc: u8,
+        src: u8,
+        index: u64,
+        a: u32,
+        b: Option<(u32, Option<u8>)>,
+    ) {
+        // What the stub publishes: the right operand when it lives in a register.
+        let mut publish: Vec<(u32, u8)> = Vec::new();
+        if let Some((id, Some(reg))) = b {
+            publish.push((id, reg));
+        }
         match kind {
             BinKind::AddWrap => self.add_r_r(acc, src),
             BinKind::AddTrap => {
+                // `add` leaves the *result* in `acc`, so the left operand is
+                // recovered at the stub by the exact inverse (`result - src`,
+                // modulo 2^64). When both operands share a register the inverse
+                // names 0 instead, so that operand is published first — a store
+                // the fast path pays only for `x = x + x`.
+                let undo = if acc == src {
+                    // One register, two operands: publish the value now, while the
+                    // operation has not overwritten it yet.
+                    self.mov_mem_r(RBX, slot(a), acc);
+                    None
+                } else {
+                    Some((a, acc, src, Undo::Sub))
+                };
+                let overflow = self.stub(
+                    EXIT_TRAP,
+                    0,
+                    TRAP_OVERFLOW,
+                    index,
+                    Recover { publish, undo },
+                );
                 self.add_r_r(acc, src);
-                // A trap publishes nothing: it ends the region, and the caller
-                // takes the trap. Spilling here would write the lanes of
-                // operations that never ran, which is a garbage `u64` in the
-                // caller's register file — harmless only by luck.
-                let overflow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
                 self.jcc(2, overflow); // jb: carry out of the top bit
             }
             BinKind::SubWrap => self.sub_r_r(acc, src),
             BinKind::SubTrap => {
+                let undo = if acc == src {
+                    self.mov_mem_r(RBX, slot(a), acc);
+                    None
+                } else {
+                    Some((a, acc, src, Undo::Add))
+                };
+                let borrow = self.stub(
+                    EXIT_TRAP,
+                    0,
+                    TRAP_OVERFLOW,
+                    index,
+                    Recover { publish, undo },
+                );
                 self.sub_r_r(acc, src);
-                let borrow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
                 self.jcc(2, borrow);
             }
             BinKind::MulWrap => self.imul_r_r(acc, src),
             BinKind::MulTrap => {
                 // rdx:rax = rax * src; the product fits `u64` exactly when the
-                // high half is zero. `rax` and `rdx` are not homes.
+                // high half is zero. `rax` and `rdx` are not homes, and `mul`
+                // writes neither `acc` nor `src`, so both operands are still
+                // where they were when the guard fires.
                 self.mov_r_r(RAX, acc);
                 self.mul_r(src);
-                let wide = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
+                publish.push((a, acc));
+                let wide = self.stub(
+                    EXIT_TRAP,
+                    0,
+                    TRAP_OVERFLOW,
+                    index,
+                    Recover::publish(publish),
+                );
                 self.test_r_r(RDX, RDX);
                 self.jcc(5, wide); // jne
                 self.mov_r_r(acc, RAX);
@@ -1751,7 +1841,7 @@ impl Asm {
                 // `DivisionByZero` trap. The guard fires first, and the stub
                 // rebuilds the interpreter's trap; the dividend is zero-extended
                 // into rdx:rax, so no quotient can overflow the 64-bit result.
-                let zero = self.stub(EXIT_TRAP, 0, TRAP_DIV_ZERO, index, Vec::new());
+                let zero = self.stub(EXIT_TRAP, 0, TRAP_DIV_ZERO, index, Recover::default());
                 self.test_r_r(src, src);
                 self.jcc(4, zero); // je
                                    // The divisor cannot stay where it is: `div` reads rdx:rax, so
@@ -1825,7 +1915,7 @@ impl Asm {
         // The callee ran in the interpreter and charged the same step counter.
         self.mov_r_mem(R12, RBX, STEPS_OFF);
         self.test_r_r(RAX, RAX);
-        let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
+        let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Recover::default());
         self.jcc(5, trapped); // jne
         if dst != NO_VALUE {
             match homes[dst as usize] {
@@ -1915,7 +2005,7 @@ impl Asm {
             // value is published, not only the arguments: the caller writes back
             // the plan's defined values, and it reads them from these slots.
             let spill: Vec<(i32, u8)> = spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
-            let stub = self.stub(EXIT_EDGE, u64::from(target), 0, 0, Vec::new());
+            let stub = self.stub(EXIT_EDGE, u64::from(target), 0, 0, Recover::default());
             let label = self.label();
             self.blocks.push(Block {
                 label,
@@ -1971,7 +2061,7 @@ impl Asm {
                 for (id, reg) in spilled {
                     self.mov_mem_r(RBX, slot(*id), *reg);
                 }
-                let exit = self.stub(EXIT_RETURN, 0, 0, 0, Vec::new());
+                let exit = self.stub(EXIT_RETURN, 0, 0, 0, Recover::default());
                 self.jmp(exit);
             }
             Term::Jmp { target, args } => {
@@ -2035,7 +2125,17 @@ impl Asm {
             );
             // A trap stub publishes the values the machine code had, so `machine.rs`
             // can rebuild the interpreter's trap from them.
-            for (id, reg) in self.stubs[i].spill.clone() {
+            let recover = self.stubs[i].recover.clone();
+            if let Some((id, reg, other, undo)) = recover.undo {
+                // A work register: `rcx` never holds a value of its own here.
+                self.mov_r_r(RCX, reg);
+                match undo {
+                    Undo::Sub => self.sub_r_r(RCX, other),
+                    Undo::Add => self.add_r_r(RCX, other),
+                }
+                self.mov_mem_r(RBX, slot(id), RCX);
+            }
+            for (id, reg) in recover.publish.clone() {
                 self.mov_mem_r(RBX, slot(id), reg);
             }
             // `exit` is not set for TRAP/RETURN/EDGE alike: the code writes the
@@ -2189,7 +2289,7 @@ impl Asm {
         target: u64,
         trap: u64,
         value: u64,
-        spill: Vec<(u32, u8)>,
+        recover: Recover,
     ) -> usize {
         let label = self.label();
         self.stubs.push(Stub {
@@ -2198,7 +2298,7 @@ impl Asm {
             target,
             trap,
             value,
-            spill,
+            recover,
         });
         label
     }

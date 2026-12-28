@@ -145,8 +145,13 @@ fn program() -> LirProgram {
 fn run(jit: bool) -> Vec<Value> {
     let program = program();
     let mut machine = Machine::new(&program);
+    // Machine code is on by default, so the interpreter side has to say so:
+    // otherwise this test compares machine code against itself and passes
+    // without comparing anything.
     if jit {
         machine.enable_jit();
+    } else {
+        machine.disable_jit();
     }
     let out = machine
         .run("main", vec![Value::Int(1)])
@@ -266,6 +271,7 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
     };
     let interpreted = {
         let mut machine = Machine::new(&program);
+        machine.disable_jit();
         machine
             .run("main", vec![Value::Int(1)])
             .expect("interpreter")
@@ -282,4 +288,111 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
     assert_eq!(compiled, interpreted);
     // One per iteration from 1: the first value not below 1000.
     assert_eq!(compiled, vec![Value::Int(1000)]);
+}
+
+/// `fn main() -> u64 { let mut acc = 1u64; let mut i = 0u64; while i < 1000 { acc = acc * 3u64; i = i + 1u64; } acc }`
+///
+/// `3^41` does not fit in `u64`, so the loop traps inside the compiled body —
+/// the one place where "the executors agree" is about a *diagnostic* rather than
+/// an answer. A guard that reported "a compiled guard fired without an operation"
+/// passed every answer comparison in the tree while telling the user a different
+/// thing than the interpreter does, which is exactly the divergence D-70 rules
+/// out. The stub now publishes the operands the machine code had, so the trap is
+/// rebuilt by the same `fast_int` both executors share.
+#[test]
+fn a_trap_inside_machine_code_reports_the_interpreters_trap() {
+    let f = LirFn {
+        name: "main".into(),
+        core_hash: Hash::zero(),
+        hash: Hash::zero(),
+        params: vec![(0, u64ty()), (1, u64ty())],
+        rets: vec![u64ty()],
+        entry: 0,
+        regions: vec![
+            region(
+                0,
+                vec![(0, u64ty()), (1, u64ty())],
+                vec![LirInstr::BinK {
+                    op: "cmp:Lt".into(),
+                    lhs: 1,
+                    k: lattice_ast::core::LitVal::Int(1000),
+                    lit_ty: u64ty(),
+                    ty: LirTy::Bool,
+                }],
+                vec![Some(2)],
+                LirTerm::Br {
+                    cond: 2,
+                    then_args: vec![0, 1],
+                    then_region: 1,
+                    else_args: vec![0, 1],
+                    else_region: 2,
+                },
+            ),
+            region(
+                1,
+                vec![(3, u64ty()), (4, u64ty())],
+                vec![
+                    LirInstr::BinK {
+                        op: "mulTrap".into(),
+                        lhs: 3,
+                        k: lattice_ast::core::LitVal::Int(3),
+                        lit_ty: u64ty(),
+                        ty: u64ty(),
+                    },
+                    LirInstr::BinK {
+                        op: "addNocheck".into(),
+                        lhs: 4,
+                        k: lattice_ast::core::LitVal::Int(1),
+                        lit_ty: u64ty(),
+                        ty: u64ty(),
+                    },
+                ],
+                vec![Some(5), Some(6)],
+                LirTerm::Jmp {
+                    target: 0,
+                    args: vec![5, 6],
+                },
+            ),
+            region(
+                2,
+                vec![(7, u64ty()), (8, u64ty())],
+                Vec::new(),
+                Vec::new(),
+                LirTerm::Ret(vec![7], Vec::new()),
+            ),
+        ],
+        is_poll: false,
+        state_slots: Vec::new(),
+        calls: Vec::new(),
+    };
+    let program = LirProgram {
+        functions: vec![f],
+        ..LirProgram::default()
+    };
+    let interpreted = {
+        let mut machine = Machine::new(&program);
+        machine.disable_jit();
+        machine
+            .run("main", vec![Value::Int(1), Value::Int(0)])
+            .expect_err("the interpreter traps on the overflow")
+    };
+    let mut machine = Machine::new(&program);
+    machine.enable_jit();
+    let compiled = machine
+        .run("main", vec![Value::Int(1), Value::Int(0)])
+        .expect_err("machine code traps on the overflow");
+    let stats = machine.jit_stats().expect("jit statistics").clone();
+    assert!(
+        stats.traps >= 1,
+        "the trap must come out of machine code, not the interpreter: {stats:?}"
+    );
+    assert!(
+        stats.steps > 0,
+        "no instruction ran in machine code: {stats:?}"
+    );
+    assert_eq!(
+        format!("{compiled:?}"),
+        format!("{interpreted:?}"),
+        "the two executors report different traps"
+    );
 }

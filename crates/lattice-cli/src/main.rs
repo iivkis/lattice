@@ -1448,43 +1448,58 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
 
 /// Which executors a `lat test` source run uses.
 ///
-/// `Both` is the default: two executors are the strongest oracle the project has
-/// (docs/DIRECTION.md §3.1, D-70), and a test nobody compared is a test that was
-/// not verified. The single-executor modes are not a weakening of that rule — they
-/// are an explicit request ("I want the fast one" / "I want the real one"), and an
-/// explicit request is the only way to get one.
+/// `All` is the default: the project has three ways to answer the same question —
+/// the interpreter, the interpreter with machine code on, and the native backend —
+/// and a test nobody compared is a test that was not verified (docs/DIRECTION.md
+/// §3.1, D-70). Leaving one of the three out has to be an explicit request.
+///
+/// The single-executor modes are not a weakening of that rule: `vm` is the
+/// oracle (machine code explicitly off, so it cannot compare against itself),
+/// `jit` asks for the second executor alone, `native` for the real machine.
+/// `both` is kept because it is what older scripts pass, and it means what it
+/// says: the interpreter against the native backend.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TestBackend {
     Vm,
+    Jit,
     Native,
     Both,
+    All,
 }
 
 impl TestBackend {
     fn parse(value: Option<&str>) -> Result<TestBackend, CliError> {
         match value {
-            None | Some("both") => Ok(TestBackend::Both),
+            None | Some("all") => Ok(TestBackend::All),
             Some("vm") => Ok(TestBackend::Vm),
+            Some("jit") => Ok(TestBackend::Jit),
             Some("native") => Ok(TestBackend::Native),
+            Some("both") => Ok(TestBackend::Both),
             Some(other) => Err(usage_error(&format!(
-                "`--backend {other}`: expected `vm`, `native` or `both`"
+                "`--backend {other}`: expected `vm`, `jit`, `native`, `both` or `all`"
             ))),
         }
     }
 
     fn runs_vm(self) -> bool {
-        matches!(self, TestBackend::Vm | TestBackend::Both)
+        matches!(self, TestBackend::Vm | TestBackend::Both | TestBackend::All)
+    }
+
+    fn runs_jit(self) -> bool {
+        matches!(self, TestBackend::Jit | TestBackend::All)
     }
 
     fn runs_native(self) -> bool {
-        matches!(self, TestBackend::Native | TestBackend::Both)
+        matches!(self, TestBackend::Native | TestBackend::Both | TestBackend::All)
     }
 
     fn label(self) -> &'static str {
         match self {
             TestBackend::Vm => "vm",
+            TestBackend::Jit => "jit",
             TestBackend::Native => "native",
             TestBackend::Both => "both",
+            TestBackend::All => "all",
         }
     }
 }
@@ -1526,6 +1541,216 @@ fn test_result_diagnostic(name: &str) -> Diagnostic {
     )
     .with_subcode("TEST_RESULT")
 }
+
+/// Run one `#[test]` body in a machine that is already configured, and say what
+/// it answered. Used for both VM modes: the answer of a test is the same
+/// question in the interpreter and under machine code, and only the executor
+/// differs.
+fn run_test_in(machine: &mut lattice_vm::machine::Machine<'_>, name: &str) -> VmAnswer {
+    match machine.run(name, Vec::new()) {
+        Ok(outcome) => match outcome.rets.first() {
+            None | Some(lattice_vm::value::Value::Unit) => VmAnswer::Pass("unit".to_string()),
+            Some(lattice_vm::value::Value::Bool(true)) => VmAnswer::Pass("bool true".to_string()),
+            Some(lattice_vm::value::Value::Bool(false)) => {
+                VmAnswer::Fail("bool false".to_string())
+            }
+            Some(other) => VmAnswer::Fail(format!("{other:?}")),
+        },
+        Err(d) => VmAnswer::Rejected(d),
+    }
+}
+
+/// Machine code alone. The note carries what the second executor actually did:
+/// `jit, 60000 steps` when regions were compiled, `jit, no machine code` when
+/// every region of the test was refused — the verdict is the same, the evidence
+/// is not, and the report says which one it was.
+fn jit_verdict(name: &str, jit: &Option<VmAnswer>, steps: u64) -> Verdict {
+    let covered = if steps == 0 {
+        "no machine code".to_string()
+    } else {
+        format!("{steps} steps")
+    };
+    match jit {
+        Some(VmAnswer::Pass(_)) => Verdict::Pass {
+            note: format!(" (jit, {covered})"),
+        },
+        Some(VmAnswer::Fail(_)) => Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (jit returned a non-`true` value)"),
+        },
+        Some(VmAnswer::Rejected(d)) => Verdict::Fail {
+            diagnostic: d.clone(),
+            line: format!("FAILED  {name} (jit: {} {})", d.code.code(), d.message),
+        },
+        None => Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (machine code was not asked to run this test)"),
+        },
+    }
+}
+
+/// One executor's answer, normalized so that three of them can be compared
+/// pairwise: did it pass, what did it print, and — when it rejected — which
+/// diagnostic. The diagnostic is compared by code, subcode and message because a
+/// trap is an answer too (`docs/JIT.md` §7): an overflow that machine code wraps
+/// and the interpreter traps is a divergence, not a difference of reporting.
+struct Observed {
+    executor: &'static str,
+    passed: bool,
+    printed: (Vec<u8>, Vec<u8>),
+    diagnostic: Option<String>,
+}
+
+fn observed_vm(vm: &Option<VmAnswer>, printed: &(Vec<u8>, Vec<u8>), executor: &'static str) -> Option<Observed> {
+    let answer = vm.as_ref()?;
+    Some(Observed {
+        executor,
+        passed: matches!(answer, VmAnswer::Pass(_)),
+        printed: printed.clone(),
+        diagnostic: match answer {
+            VmAnswer::Rejected(d) => Some(format!("{} {}", d.code.code(), d.message)),
+            _ => None,
+        },
+    })
+}
+
+fn observed_native(native: &Option<NativeRun>) -> Option<Observed> {
+    match native {
+        Some(NativeRun::Observed {
+            passed,
+            stdout,
+            stderr,
+            ..
+        }) => Some(Observed {
+            executor: "native",
+            passed: *passed,
+            printed: (stdout.clone(), stderr.clone()),
+            diagnostic: None,
+        }),
+        _ => None,
+    }
+}
+
+/// The first difference between two executors, in the words that name it.
+fn first_difference(a: &Observed, b: &Observed) -> Option<String> {
+    if a.passed != b.passed {
+        let shape = |o: &Observed| match (&o.diagnostic, o.passed) {
+            (Some(d), _) => format!("rejected ({d})"),
+            (None, true) => "passed".to_string(),
+            (None, false) => "did not pass".to_string(),
+        };
+        return Some(format!(
+            "{} {}, {} {}",
+            a.executor,
+            shape(a),
+            b.executor,
+            shape(b)
+        ));
+    }
+    if let (Some(da), Some(db)) = (&a.diagnostic, &b.diagnostic) {
+        if da != db {
+            return Some(format!("{} rejected ({da}), {} rejected ({db})", a.executor, b.executor));
+        }
+    }
+    if a.printed.0 != b.printed.0 {
+        return Some(format!(
+            "{} printed {}, {} printed {}",
+            a.executor,
+            printed(&a.printed.0),
+            b.executor,
+            printed(&b.printed.0)
+        ));
+    }
+    if a.printed.1 != b.printed.1 {
+        return Some(format!(
+            "{} wrote {} to stderr, {} wrote {}",
+            a.executor,
+            printed(&a.printed.1),
+            b.executor,
+            printed(&b.printed.1)
+        ));
+    }
+    None
+}
+
+/// All three executors: the interpreter, machine code, and the native backend.
+///
+/// Every pair that actually ran has to agree; the note names who ran and how much
+/// of the test the second executor executed. A missing native backend is a
+/// comparison that did not happen (the note says so), not a failed test — the
+/// same rule `both` follows (D-70).
+fn all_verdict(
+    name: &str,
+    vm: &Option<VmAnswer>,
+    vm_printed: &(Vec<u8>, Vec<u8>),
+    jit: &Option<VmAnswer>,
+    jit_printed: &(Vec<u8>, Vec<u8>),
+    jit_steps: u64,
+    native: &Option<NativeRun>,
+) -> Verdict {
+    let mut ran: Vec<Observed> = Vec::new();
+    if let Some(o) = observed_vm(vm, vm_printed, "vm") {
+        ran.push(o);
+    }
+    if let Some(o) = observed_vm(jit, jit_printed, "jit") {
+        ran.push(o);
+    }
+    if let Some(o) = observed_native(native) {
+        ran.push(o);
+    }
+    for i in 0..ran.len() {
+        for j in (i + 1)..ran.len() {
+            if let Some(detail) = first_difference(&ran[i], &ran[j]) {
+                return Verdict::Fail {
+                    diagnostic: Diagnostic::new(
+                        ErrorCode::Backend,
+                        lattice_ast::Span::dummy(),
+                        format!("test `{name}` diverges: {detail}"),
+                    )
+                    .with_subcode("DIVERGENCE"),
+                    line: format!("DIVERGED {name} ({detail})"),
+                };
+            }
+        }
+    }
+    if ran.is_empty() {
+        return Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (no executor was asked to run this test)"),
+        };
+    }
+    if !ran[0].passed {
+        return match ran[0].diagnostic.clone() {
+            Some(d) => Verdict::Fail {
+                diagnostic: Diagnostic::new(
+                    ErrorCode::Backend,
+                    lattice_ast::Span::dummy(),
+                    format!("test `{name}`: {d}"),
+                )
+                .with_subcode("TEST_RESULT"),
+                line: format!("FAILED  {name} ({d})"),
+            },
+            None => Verdict::Fail {
+                diagnostic: test_result_diagnostic(name),
+                line: format!("FAILED  {name} (returned a non-`true` value)"),
+            },
+        };
+    }
+    let who: Vec<&str> = ran.iter().map(|o| o.executor).collect();
+    let coverage = if jit.is_some() {
+        if jit_steps == 0 {
+            "jit: no machine code".to_string()
+        } else {
+            format!("jit: {jit_steps} steps")
+        }
+    } else {
+        "jit: not asked".to_string()
+    };
+    Verdict::Pass {
+        note: format!(" ({}, {coverage})", who.join("+")),
+    }
+}
+
 
 /// The VM alone: the classic fast path.
 fn vm_verdict(name: &str, vm: &Option<VmAnswer>) -> Verdict {
@@ -2014,27 +2239,38 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     for (index, name) in &selected {
         let returns_bool = cases[*index].returns_bool;
         let mut vm_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        // The interpreter is the oracle, so its machine says so: machine code is
+        // on by default and a VM that quietly ran it would be comparing the
+        // second executor against itself (`docs/JIT.md` §7).
         let vm = if backend.runs_vm() {
             let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
-            let answer = Some(match machine.run(name, Vec::new()) {
-                Ok(outcome) => match outcome.rets.first() {
-                    None | Some(lattice_vm::value::Value::Unit) => {
-                        VmAnswer::Pass("unit".to_string())
-                    }
-                    Some(lattice_vm::value::Value::Bool(true)) => {
-                        VmAnswer::Pass("bool true".to_string())
-                    }
-                    Some(lattice_vm::value::Value::Bool(false)) => {
-                        VmAnswer::Fail("bool false".to_string())
-                    }
-                    Some(other) => VmAnswer::Fail(format!("{other:?}")),
-                },
-                Err(d) => VmAnswer::Rejected(d),
-            });
+            machine.disable_jit();
+            let answer = Some(run_test_in(&mut machine, name));
             vm_printed = (
                 machine.stdout_bytes().to_vec(),
                 machine.stderr_bytes().to_vec(),
             );
+            answer
+        } else {
+            None
+        };
+        let mut jit_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        let mut jit_steps = 0u64;
+        let jit = if backend.runs_jit() {
+            let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
+            machine.enable_jit();
+            let answer = Some(run_test_in(&mut machine, name));
+            jit_printed = (
+                machine.stdout_bytes().to_vec(),
+                machine.stderr_bytes().to_vec(),
+            );
+            // What the second executor actually did: steps executed in machine
+            // code, so "jit agreed" is never claimed about a test whose regions
+            // were all refused (D-70: a comparison that did not happen is not
+            // evidence).
+            if let Some(stats) = machine.jit_stats() {
+                jit_steps = stats.steps;
+            }
             answer
         } else {
             None
@@ -2051,8 +2287,18 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         }
         let verdict = match backend {
             TestBackend::Vm => vm_verdict(name, &vm),
+            TestBackend::Jit => jit_verdict(name, &jit, jit_steps),
             TestBackend::Native => native_verdict(name, &native),
             TestBackend::Both => both_verdict(name, &vm, &native, &vm_printed),
+            TestBackend::All => all_verdict(
+                name,
+                &vm,
+                &vm_printed,
+                &jit,
+                &jit_printed,
+                jit_steps,
+                &native,
+            ),
         };
         match verdict {
             Verdict::Pass { note } => {
@@ -2072,6 +2318,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     }
     let effective = match backend {
         TestBackend::Both if !native_observed => "vm",
+        TestBackend::All if !native_observed => "vm+jit",
         other => other.label(),
     };
     if json {

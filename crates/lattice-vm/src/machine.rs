@@ -896,9 +896,9 @@ pub struct Machine<'p> {
     fast_cycles: Vec<Vec<Vec<u32>>>,
     /// Compiled regions (`lattice-jit`), by function and region. `None` is "not
     /// tried yet", `Some(None)` is "the generator refused this region", and
-    /// `Some(Some(_))` is machine code. Machine code is only produced when
-    /// `LAT_JIT` asks for it (`Machine::new`), so a default run is the
-    /// interpreter of `docs/JIT.md` §7.
+    /// `Some(Some(_))` is machine code. Machine code is on by default
+    /// (`Machine::new`), and `LAT_JIT=0` — or `disable_jit` — makes the machine
+    /// the interpreter of `docs/JIT.md` §7, which is the oracle.
     jit: Vec<Vec<Option<Option<Rc<lattice_jit::Program>>>>>,
     /// The register file and counters generated code works on, kept across calls
     /// so a compiled region costs no allocation.
@@ -906,7 +906,7 @@ pub struct Machine<'p> {
     /// The trap a compiled region's callee raised, waiting to be returned to the
     /// interpreter that called it.
     jit_pending: Option<Trap>,
-    /// Whether `LAT_JIT` enabled machine code for this machine.
+    /// Whether machine code is on for this machine (`LAT_JIT=0` turns it off).
     jit_on: bool,
     /// `LAT_JIT_STATS`: regions run, edges taken, steps executed in machine
     /// code, and how many plans were refused. Counted only when the variable is
@@ -1027,7 +1027,7 @@ impl<'p> Machine<'p> {
             jit_state: Box::new(lattice_jit::JitState::default()),
             jit_pending: None,
 
-            jit_on: std::env::var_os("LAT_JIT").is_some_and(|v| v != "0"),
+            jit_on: std::env::var_os("LAT_JIT").is_none_or(|v| v != "0"),
             jit_stats: std::env::var_os("LAT_JIT_STATS").map(|_| JitStats::default()),
         };
         machine.tables = tables;
@@ -1287,6 +1287,17 @@ impl<'p> Machine<'p> {
     pub fn enable_jit(&mut self) {
         self.jit_on = true;
         self.jit_stats = Some(JitStats::default());
+    }
+
+    /// Turn machine code off: this machine is the interpreter, and the
+    /// interpreter is the oracle (`docs/JIT.md` §7).
+    ///
+    /// Machine code is on by default, so "the two executors agree" needs a way
+    /// to *name* the interpreter inside one process — a test that compares
+    /// machine code against `Machine::new` would compare it against itself.
+    pub fn disable_jit(&mut self) {
+        self.jit_on = false;
+        self.jit_stats = None;
     }
 
     /// Finish the measurement: stamp the wall clock of the run into the counters.

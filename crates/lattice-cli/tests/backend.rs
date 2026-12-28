@@ -1,11 +1,11 @@
-//! `lat test --backend vm|native|both` (D-70).
+//! `lat test --backend vm|jit|native|both|all` (D-70).
 //!
-//! Two executors are the default, and the two single-executor modes are an explicit
-//! request rather than a silent degradation. What these tests pin down is that each
-//! mode really uses the executor it names — the discriminating program is a genuine
-//! VM/native divergence (D-67), so "vm" and "native" cannot both be the same code
-//! path — plus the cases where a comparison could not happen: that must be reported,
-//! never turned into a silent pass.
+//! All three executors are the default, and the single-executor modes are an
+//! explicit request rather than a silent degradation. What these tests pin down is
+//! that each mode really uses the executor it names — the discriminating program is
+//! a genuine VM/native divergence (D-67), so "vm" and "native" cannot both be the
+//! same code path — plus the cases where a comparison could not happen: that must be
+//! reported, never turned into a silent pass.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -97,17 +97,51 @@ fn a_long_loop_with_an_aggregate_keeps_its_stack() {
     );
 }
 
+/// The default is every executor the host has: the interpreter, machine code and
+/// the native backend. A test with no loop never enters machine code, and the note
+/// says so instead of implying that a comparison happened (D-70).
 #[test]
-fn both_executors_run_by_default() {
+fn all_executors_run_by_default() {
     let p = file("default.lat", AGREEING);
     let out = lat(&["test", p.to_str().unwrap()]);
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert!(
+        text.contains("ok      adds (vm+jit+native, jit: no machine code)"),
+        "the default is all three executors: {text}"
+    );
+    assert!(text.contains("backend all"), "{text}");
+}
+
+/// `both` stays: the two executors that existed before machine code, and the only
+/// mode whose verdict is a claim about the native backend alone.
+#[test]
+fn backend_both_runs_the_two_original_executors() {
+    let p = file("both.lat", AGREEING);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
         text.contains("ok      adds (vm == native)"),
-        "the default is both executors: {text}"
+        "`both` is the interpreter against the native backend: {text}"
     );
     assert!(text.contains("backend both"), "{text}");
+}
+
+/// `jit` is machine code alone — the mode that answers "does the machine code do
+/// the work", with the interpreter's verdict out of the picture.
+#[test]
+fn backend_jit_runs_machine_code_only() {
+    let p = file("jit-only.lat", AGREEING);
+    let out = lat(&["test", p.to_str().unwrap(), "--backend", "jit"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("ok      adds (jit, no machine code)"),
+        "{text}"
+    );
+    assert!(!text.contains("native"), "no native work was asked for: {text}");
+    assert!(!text.contains("(vm)"), "the interpreter was not asked: {text}");
 }
 
 #[test]
@@ -152,8 +186,8 @@ fn a_shift_that_used_to_diverge_now_agrees() {
     let text = stdout(&both);
     assert_eq!(both.status.code(), Some(0), "{text}");
     assert!(
-        text.contains("ok      overflowing_shift (vm == native)"),
-        "both executors must agree on a wrapping `<<`: {text}"
+        text.contains("ok      overflowing_shift (vm+jit+native, jit: no machine code)"),
+        "all three executors must agree on a wrapping `<<`: {text}"
     );
     assert!(!text.contains("DIVERGED"), "{text}");
 }
@@ -185,14 +219,14 @@ fn each_backend_is_really_used() {
     assert!(text.contains("no runtime for this target"), "{text}");
     assert!(text.contains("__lat_derive_debug"), "{text}");
 
-    // Both: the VM verdict stands and the comparison that did not happen is named
-    // rather than turned into a silent pass.
+    // The default: the VM verdict stands, machine code runs it too, and the
+    // comparison that did not happen is named rather than turned into a silent pass.
     let both = lat(&["test", path]);
     let text = stdout(&both);
     assert!(text.contains("native: skipped: E5005"), "{text}");
     assert!(text.contains("no runtime for this target"), "{text}");
     assert!(
-        text.contains("ok      formats_a_derived_debug (vm)"),
+        text.contains("ok      formats_a_derived_debug (vm+jit, jit: no machine code)"),
         "{text}"
     );
 }
@@ -219,7 +253,7 @@ fn an_unknown_backend_is_a_usage_error() {
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(2), "{text}");
     assert!(
-        text.contains("`--backend wasm`: expected `vm`, `native` or `both`"),
+        text.contains("`--backend wasm`: expected `vm`, `jit`, `native`, `both` or `all`"),
         "{text}"
     );
 }

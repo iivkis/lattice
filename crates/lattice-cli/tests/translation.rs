@@ -43,8 +43,16 @@ fn unsigned_ordering_and_shifts_survive_the_backend() {
     let out = lat(&["test", p.to_str().unwrap()]);
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
-    assert!(text.contains("ok      compares (vm == native)"), "{text}");
-    assert!(text.contains("ok      shifts (vm == native)"), "{text}");
+    // The default is every executor the host has: the answer is one answer, and
+    // the note says which executors produced it.
+    assert!(
+        text.contains("ok      compares (vm+jit+native, jit: no machine code)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("ok      shifts (vm+jit+native, jit: no machine code)"),
+        "{text}"
+    );
 }
 
 /// The emitted IR is the thing that was checked, so its shape is worth pinning: an
