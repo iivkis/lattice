@@ -379,6 +379,39 @@ impl Stats {
     }
 }
 
+/// One call's value slots, indexed by LIR value id.
+///
+/// The ids are dense SSA names (`%0, %1, …`) that are function-scoped, so a
+/// frame is an array: the lookup that used to be a `BTreeMap` probe is an index,
+/// and a slot that was never written is `None` (reading it is the same
+/// `UnboundValue` trap a missing map entry was).
+#[derive(Clone, Debug, Default)]
+struct Frame {
+    slots: Vec<Option<Value>>,
+}
+
+impl Frame {
+    fn get(&self, v: LirValue) -> Result<&Value, Trap> {
+        match self.slots.get(v as usize) {
+            Some(Some(Value::Poison)) | Some(None) | None => Err(Trap::UnboundValue(v)),
+            Some(Some(value)) => Ok(value),
+        }
+    }
+
+    fn set(&mut self, v: LirValue, value: Value) {
+        let at = v as usize;
+        if at >= self.slots.len() {
+            self.slots.resize(at + 1, None);
+        }
+        self.slots[at] = Some(value);
+    }
+
+    /// The number of slots the frame has grown to (a `LAT_STATS` figure).
+    fn width(&self) -> usize {
+        self.slots.len()
+    }
+}
+
 /// The interpreter.
 pub struct Machine<'p> {
     program: &'p LirProgram,
@@ -393,6 +426,17 @@ pub struct Machine<'p> {
     /// `LAT_STATS` counters (`docs/DEBUGGING.md`). `None` means the switch is
     /// off, which is the only difference the hot loop can see.
     stats: Option<Stats>,
+    /// Every function's region table and resolved name: built once, in
+    /// `Machine::new`, so the hot loop never searches either.
+    tables: Vec<Vec<Option<&'p lattice_lir::lir::LirRegion>>>,
+    exec: Vec<&'p LirFn>,
+    by_name: BTreeMap<&'p str, usize>,
+    /// The call stack: `frames.last()` is the frame `exec` is running in. Popped
+    /// frames keep their capacity, so a recursion does not allocate per call.
+    frames: Vec<Frame>,
+    /// Frames whose call returned, kept for the next one: `fib`'s million calls
+    /// allocate once per depth, not once per call.
+    pool: Vec<Frame>,
     /// Element values of live owned vectors, keyed by the object's pointer
     /// (§12.2 `Vec[T]`). The object header carries the length; the values live
     /// here because an aggregate element has no byte encoding of its own.
@@ -428,18 +472,11 @@ impl crate::derive::DerivedHost for Machine<'_> {
     }
 
     fn call_default(&mut self, type_name: &str) -> Result<Value, Trap> {
-        let program = self.program;
         let short = format!("{type_name}::default");
-        let function = program
-            .by_name(&short)
-            .or_else(|| {
-                program.functions.iter().find(|function| {
-                    let base = function.name.split('@').next().unwrap_or(&function.name);
-                    base == short || base.ends_with(&format!("::{short}"))
-                })
-            })
+        let index = self
+            .index_of(&short)
             .ok_or_else(|| Trap::NoSuchFunction(short.clone()))?;
-        let outcome = self.call(function, Vec::new())?;
+        let outcome = self.call(index, Vec::new())?;
         if outcome.pending.is_some() {
             return Err(Trap::Unsupported(format!(
                 "default for `{type_name}` suspended"
@@ -464,7 +501,25 @@ fn record_par_schedule(trace: &Option<Arc<Recorder>>, lanes: u32) {
 
 impl<'p> Machine<'p> {
     pub fn new(program: &'p LirProgram) -> Machine<'p> {
-        Machine {
+        // The region tables outlive the machine: they are slices of the program
+        // itself, materialised once so `LirFn::region`'s linear scan is gone.
+        let tables: Vec<Vec<Option<&'p lattice_lir::lir::LirRegion>>> = program
+            .functions
+            .iter()
+            .map(|f| {
+                let top = f.regions.iter().map(|r| r.id).max().unwrap_or(0) as usize;
+                let mut regions = vec![None; top + 1];
+                for region in &f.regions {
+                    regions[region.id as usize] = Some(region);
+                }
+                regions
+            })
+            .collect();
+        let mut by_name = BTreeMap::new();
+        for (index, f) in program.functions.iter().enumerate() {
+            by_name.entry(f.name.as_str()).or_insert(index);
+        }
+        let mut machine = Machine {
             program,
             arena: Arena::new(crate::ARENA_BYTES),
             budget: 10_000_000,
@@ -474,11 +529,71 @@ impl<'p> Machine<'p> {
             caps: Vec::new(),
             trace: None,
             stats: None,
+            tables: Vec::new(),
+            exec: Vec::new(),
+            by_name: BTreeMap::new(),
+            frames: Vec::new(),
+            pool: Vec::new(),
             vectors: std::collections::BTreeMap::new(),
             out: Vec::new(),
             err: Vec::new(),
             text: std::collections::BTreeMap::new(),
+        };
+        machine.tables = tables;
+        machine.exec = program.functions.iter().collect();
+        machine.by_name = by_name;
+        machine
+    }
+
+    /// The index of the function `name` names, including the `T::default`
+    /// spelling a derived default is called by.
+    fn index_of(&self, name: &str) -> Option<usize> {
+        if let Some(index) = self.by_name.get(name) {
+            return Some(*index);
         }
+        // A derived `T::default` is emitted under a module- or `@`-suffixed
+        // name; the suffix is what the old scan matched, kept here once.
+        self.exec.iter().position(|f| {
+            let base = f.name.split('@').next().unwrap_or(&f.name);
+            base == name || base.ends_with(&format!("::{name}"))
+        })
+    }
+
+    /// The frame `exec` is running in. Every instruction runs inside a call, so
+    /// a missing frame is a broken interpreter invariant rather than a program
+    /// error.
+    fn frame(&self) -> &Frame {
+        self.frames.last().expect("a frame is pushed by `call`")
+    }
+
+    fn frame_mut(&mut self) -> &mut Frame {
+        self.frames.last_mut().expect("a frame is pushed by `call`")
+    }
+
+    /// The region `id` of function `index`, through the pre-built table.
+    fn region_of(&self, index: usize, id: u32) -> Option<&'p lattice_lir::lir::LirRegion> {
+        self.tables.get(index)?.get(id as usize).copied().flatten()
+    }
+
+    /// Bind a region's parameters into the current frame by evaluating the edge's
+    /// arguments *into place*.
+    ///
+    /// The values are read from the same frame they are written to (SSA ids are
+    /// distinct), so a transition does not build a temporary `Vec` per edge —
+    /// that allocation, once per edge, was most of what a transition cost.
+    fn bind_region_from(
+        &mut self,
+        region: &'p lattice_lir::lir::LirRegion,
+        args: &[LirValue],
+    ) -> Result<(), Trap> {
+        for (i, (p, _)) in region.params.iter().enumerate() {
+            let value = match args.get(i) {
+                Some(v) => self.value(*v)?,
+                None => Value::Unit,
+            };
+            self.frame_mut().set(*p, value);
+        }
+        Ok(())
     }
 
     /// The bytes of a slice value, borrowed from the arena.
@@ -596,10 +711,14 @@ impl<'p> Machine<'p> {
     pub fn run(&mut self, entry: &str, args: Vec<Value>) -> Result<RunOutcome, Diagnostic> {
         // Copying the program reference out of `self` keeps the borrow of `*program`
         // (lifetime `'p`) separate from the `&mut self` the interpreter needs.
-        let program = self.program;
-        let f = program
-            .by_name(entry)
+        // A previous run that trapped may have left frames on the stack; the
+        // machine is reusable, so start from a clean one.
+        self.frames.clear();
+        self.depth = 0;
+        let index = self
+            .index_of(entry)
             .ok_or_else(|| Trap::NoSuchFunction(entry.to_string()).diagnostic())?;
+        let f = self.exec[index];
         if args.len() != f.params.len() {
             return Err(Trap::Unsupported(format!(
                 "function `{entry}` expects {} argument(s), got {}",
@@ -608,13 +727,14 @@ impl<'p> Machine<'p> {
             ))
             .diagnostic());
         }
-        self.call(f, args).map_err(|t| t.diagnostic())
+        self.call(index, args).map_err(|t| t.diagnostic())
     }
 
-    fn call(&mut self, f: &'p LirFn, args: Vec<Value>) -> Result<RunOutcome, Trap> {
+    fn call(&mut self, index: usize, args: Vec<Value>) -> Result<RunOutcome, Trap> {
         if self.depth >= MAX_DEPTH {
             return Err(Trap::CallDepth);
         }
+        let f = self.exec[index];
         if args.len() != f.params.len() {
             return Err(Trap::Unsupported(format!(
                 "function `{}` expects {} argument(s), got {}",
@@ -624,33 +744,39 @@ impl<'p> Machine<'p> {
             )));
         }
         self.depth += 1;
-        let mut env: BTreeMap<LirValue, Value> = BTreeMap::new();
+        // A frame from the pool keeps its capacity; its slots start unbound.
+        let mut frame = self.pool.pop().unwrap_or_default();
+        frame.slots.clear();
         for ((v, _ty), val) in f.params.iter().zip(args) {
-            env.insert(*v, val);
+            frame.set(*v, val);
         }
+        self.frames.push(frame);
         if let Some(stats) = &mut self.stats {
             stats.calls += 1;
         }
         let mut region_id = f.entry;
         let mut zeroized = 0usize;
         let outcome = loop {
-            let Some(r) = f.region(region_id) else {
+            let Some(r) = self.region_of(index, region_id) else {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
-            if let Some(stats) = &mut self.stats {
-                stats.region_entries += 1;
-                stats.max_frame_slots = stats.max_frame_slots.max(env.len());
+            if self.stats.is_some() {
+                let width = self.frame().width();
+                if let Some(stats) = &mut self.stats {
+                    stats.region_entries += 1;
+                    stats.max_frame_slots = stats.max_frame_slots.max(width);
+                }
             }
             if lattice_ast::debug::trace_vm() {
                 let bound: Vec<String> = r
                     .params
                     .iter()
-                    .map(|(p, _)| match env.get(p) {
-                        Some(Value::Int(i)) => format!("{p}={i}"),
-                        Some(Value::Bool(b)) => format!("{p}={b}"),
-                        Some(Value::Unit) => format!("{p}=()"),
-                        Some(_) => format!("{p}=<other>"),
-                        None => format!("{p}=<unbound>"),
+                    .map(|(p, _)| match self.frame().slots.get(*p as usize) {
+                        Some(Some(Value::Int(i))) => format!("{p}={i}"),
+                        Some(Some(Value::Bool(b))) => format!("{p}={b}"),
+                        Some(Some(Value::Unit)) => format!("{p}=()"),
+                        Some(Some(_)) => format!("{p}=<other>"),
+                        _ => format!("{p}=<unbound>"),
                     })
                     .collect();
                 eprintln!("R{region_id} [{}] {:?}", bound.join(" "), r.term);
@@ -668,7 +794,7 @@ impl<'p> Machine<'p> {
                 } else {
                     None
                 };
-                let res = self.exec(ins, &mut env);
+                let res = self.exec(ins);
                 if let Some(stats) = &mut self.stats {
                     if let Some(family) = family {
                         *stats.families.entry(family).or_insert(0) += 1;
@@ -690,7 +816,7 @@ impl<'p> Machine<'p> {
                 match res {
                     Ok(Some(v)) => {
                         if let Some(dst) = r.result_of(i) {
-                            env.insert(dst, v);
+                            self.frame_mut().set(dst, v);
                         }
                     }
                     Ok(None) => {
@@ -711,7 +837,7 @@ impl<'p> Machine<'p> {
                 LirTerm::Ret(vs, writebacks) => {
                     let mut rets = Vec::new();
                     for v in vs {
-                        rets.push(self.value(&env, *v)?);
+                        rets.push(self.value(*v)?);
                     }
                     let mut updates = Vec::new();
                     for (index, (param, _)) in f.params.iter().enumerate() {
@@ -722,8 +848,8 @@ impl<'p> Machine<'p> {
                         // writes it back into its operand (DEVIATIONS D-79).
                         let final_value =
                             match writebacks.iter().find(|(slot, _)| *slot as usize == index) {
-                                Some((_, id)) => self.value(&env, *id)?,
-                                None => self.value(&env, *param)?,
+                                Some((_, id)) => self.value(*id)?,
+                                None => self.value(*param)?,
                             };
                         updates.push((index, final_value));
                     }
@@ -738,7 +864,7 @@ impl<'p> Machine<'p> {
                 LirTerm::PollPending(state) => {
                     let mut updates = Vec::new();
                     for (index, (param, _)) in f.params.iter().enumerate() {
-                        updates.push((index, self.value(&env, *param)?));
+                        updates.push((index, self.value(*param)?));
                     }
                     break Ok(RunOutcome {
                         rets: Vec::new(),
@@ -749,13 +875,10 @@ impl<'p> Machine<'p> {
                     });
                 }
                 LirTerm::Jmp { target, args } => {
-                    let vals: Result<Vec<Value>, Trap> =
-                        args.iter().map(|v| self.value(&env, *v)).collect();
-                    let vals = vals?;
-                    let Some(next) = f.region(*target) else {
+                    let Some(next) = self.region_of(index, *target) else {
                         break Err(Trap::Unsupported(format!("region {target} missing")));
                     };
-                    bind_params(&mut env, next, &vals);
+                    self.bind_region_from(next, args)?;
                     region_id = *target;
                 }
                 LirTerm::Br {
@@ -765,7 +888,7 @@ impl<'p> Machine<'p> {
                     else_args,
                     else_region,
                 } => {
-                    let c = self.value(&env, *cond)?;
+                    let c = self.value(*cond)?;
                     let take = matches!(c, Value::Bool(true))
                         || c.as_int().map(|i| i != 0).unwrap_or(false);
                     let (target, argvals) = if take {
@@ -773,18 +896,22 @@ impl<'p> Machine<'p> {
                     } else {
                         (*else_region, else_args)
                     };
-                    let vals: Result<Vec<Value>, Trap> =
-                        argvals.iter().map(|v| self.value(&env, *v)).collect();
-                    let vals = vals?;
-                    let Some(next) = f.region(target) else {
+                    let Some(next) = self.region_of(index, target) else {
                         break Err(Trap::Unsupported(format!("region {target} missing")));
                     };
-                    bind_params(&mut env, next, &vals);
+                    self.bind_region_from(next, argvals)?;
                     region_id = target;
                 }
                 LirTerm::Unreachable => break Err(Trap::Unsupported("reached unreachable".into())),
             }
         };
+        // Return the frame to the pool with its capacity and no values: an `own`
+        // that outlived the frame is dropped here, exactly when it used to be
+        // dropped with the map.
+        if let Some(mut frame) = self.frames.pop() {
+            frame.slots.clear();
+            self.pool.push(frame);
+        }
         self.depth -= 1;
         outcome
     }
@@ -861,18 +988,16 @@ impl<'p> Machine<'p> {
         Ok(out)
     }
 
-    fn value(&self, env: &BTreeMap<LirValue, Value>, v: LirValue) -> Result<Value, Trap> {
-        match env.get(&v) {
-            Some(Value::Poison) | None => Err(Trap::UnboundValue(v)),
-            Some(x) => Ok(x.clone()),
-        }
+    /// The value of slot `v` in the frame `exec` is running in.
+    ///
+    /// The slot is read by index (the ids are dense SSA names) and cloned: every
+    /// caller is an instruction arm, which needs the value after the frame is
+    /// borrowed mutably for its own result.
+    fn value(&self, v: LirValue) -> Result<Value, Trap> {
+        self.frame().get(v).cloned()
     }
 
-    fn exec(
-        &mut self,
-        ins: &LirInstr,
-        env: &mut BTreeMap<LirValue, Value>,
-    ) -> Result<Option<Value>, Trap> {
+    fn exec(&mut self, ins: &LirInstr) -> Result<Option<Value>, Trap> {
         Ok(match ins {
             LirInstr::Const(lit, ty) => {
                 // Text and bytes are views on their literal bytes, and the type
@@ -887,10 +1012,10 @@ impl<'p> Machine<'p> {
                     Some(round_to_width(lit_value(lit), ty))
                 }
             }
-            LirInstr::Copy(v) => Some(self.value(env, *v)?),
+            LirInstr::Copy(v) => Some(self.value(*v)?),
             LirInstr::Bin { op, lhs, rhs, ty } => {
-                let a = self.value(env, *lhs)?;
-                let b = self.value(env, *rhs)?;
+                let a = self.value(*lhs)?;
+                let b = self.value(*rhs)?;
                 // Two views compare by their bytes: `s.as_str() == "abc"` is a
                 // question about the text, not about where the text starts
                 // (D-01.5).
@@ -908,17 +1033,17 @@ impl<'p> Machine<'p> {
                 addend,
                 ty,
             } => {
-                let x = self.value(env, *lhs)?;
-                let y = self.value(env, *rhs)?;
-                let z = self.value(env, *addend)?;
+                let x = self.value(*lhs)?;
+                let y = self.value(*rhs)?;
+                let z = self.value(*addend)?;
                 Some(tern(op, ty, &x, &y, &z)?)
             }
             LirInstr::Un { op, operand, ty } => {
-                let a = self.value(env, *operand)?;
+                let a = self.value(*operand)?;
                 Some(round_to_width(un(op, ty, &a)?, ty))
             }
             LirInstr::Cast { from, to, value } => {
-                let v = self.value(env, *value)?;
+                let v = self.value(*value)?;
                 Some(cast(from, to, &v)?)
             }
             LirInstr::Alloca { ty, .. } | LirInstr::Alloc { ty, count: _ } => {
@@ -930,7 +1055,7 @@ impl<'p> Machine<'p> {
                 Some(Value::Ptr(self.arena.alloc(size.saturating_mul(n).max(1))?))
             }
             LirInstr::Free(v) => {
-                let value = self.value(env, *v)?;
+                let value = self.value(*v)?;
                 self.free_value(value)?;
                 None
             }
@@ -938,8 +1063,8 @@ impl<'p> Machine<'p> {
                 // `base + index * sizeof(elem)`: the address a slice view starts
                 // at. The element type is explicit, so the VM and LLVM scale the
                 // index by the same number (DEVIATIONS D-82).
-                let p = self.value(env, *base)?;
-                let i = self.value(env, *index)?.as_int().unwrap_or(0);
+                let p = self.value(*base)?;
+                let i = self.value(*index)?.as_int().unwrap_or(0);
                 let size = i128::from(ty.size().unwrap_or(1));
                 let p = match p {
                     Value::Ptr(p) | Value::Slice { ptr: p, .. } => Value::Ptr(p),
@@ -974,13 +1099,13 @@ impl<'p> Machine<'p> {
                 // `MakeSlice` counts `end - begin` elements; `SliceAt` is handed
                 // the count directly. Both put the address and the count into one
                 // value.
-                let p = self.value(env, *base)?;
+                let p = self.value(*base)?;
                 let ptr = match p {
                     Value::Ptr(p) => p,
                     Value::Slice { ptr, .. } => ptr,
                     _ => return Err(Trap::Unsupported("slice of a non-pointer".into())),
                 };
-                let begin = self.value(env, *begin)?.as_int().unwrap_or(0);
+                let begin = self.value(*begin)?.as_int().unwrap_or(0);
                 let size = i128::from(elem.size().unwrap_or(1));
                 let moved = i128::from(ptr).checked_add(
                     begin
@@ -990,7 +1115,7 @@ impl<'p> Machine<'p> {
                 let moved = moved
                     .filter(|v| (0..=u32::MAX as i128).contains(v))
                     .ok_or_else(|| Trap::Unsupported("slice address out of the arena".into()))?;
-                let other = self.value(env, *end)?.as_int().unwrap_or(0);
+                let other = self.value(*end)?.as_int().unwrap_or(0);
                 let len = match ins {
                     LirInstr::MakeSlice { .. } => other.saturating_sub(begin),
                     _ => other,
@@ -1003,8 +1128,8 @@ impl<'p> Machine<'p> {
                 })
             }
             LirInstr::Load { ptr, index, ty } => {
-                let p = self.value(env, *ptr)?;
-                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
+                let p = self.value(*ptr)?;
+                let i = self.value(*index)?.as_int().unwrap_or(0) as usize;
                 let size = ty.size().unwrap_or(8) as usize;
                 let off = i.saturating_mul(size);
                 match p {
@@ -1042,9 +1167,9 @@ impl<'p> Machine<'p> {
                 value,
                 ty,
             } => {
-                let p = self.value(env, *ptr)?;
-                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
-                let v = self.value(env, *value)?;
+                let p = self.value(*ptr)?;
+                let i = self.value(*index)?.as_int().unwrap_or(0) as usize;
+                let v = self.value(*value)?;
                 let p = match p {
                     Value::Ptr(p) | Value::Slice { ptr: p, .. } => p,
                     _ => return Err(Trap::Unsupported("store through a non-pointer".into())),
@@ -1060,7 +1185,7 @@ impl<'p> Machine<'p> {
                 None
             }
             LirInstr::Len(v) => {
-                let p = self.value(env, *v)?;
+                let p = self.value(*v)?;
                 match p {
                     Value::Ptr(p) => Some(Value::Int(self.arena.len_at(p)? as i128)),
                     Value::Slice { len, .. } => Some(Value::Int(len as i128)),
@@ -1079,7 +1204,7 @@ impl<'p> Machine<'p> {
             } => {
                 let mut vals = Vec::with_capacity(*nargs as usize);
                 for a in args.iter().take(*nargs as usize) {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 // A `repr(C)` aggregate is materialised at its L4 layout in the
                 // arena, so it has an address — which is what `&mut` into a
@@ -1108,7 +1233,7 @@ impl<'p> Machine<'p> {
                 ty,
                 offset,
             } => {
-                let b = self.value(env, *base)?;
+                let b = self.value(*base)?;
                 match b {
                     Value::Agg(vs) => vs
                         .get(*index as usize)
@@ -1140,8 +1265,8 @@ impl<'p> Machine<'p> {
                 // arena) is written through at the field's L4 offset. The
                 // result is the updated aggregate, which is how the lowering
                 // rebinds the place's root.
-                let b = self.value(env, *base)?;
-                let v = self.value(env, *value)?;
+                let b = self.value(*base)?;
+                let v = self.value(*value)?;
                 match b {
                     Value::Agg(mut values) => {
                         let slot = values.get_mut(*index as usize).ok_or_else(|| {
@@ -1171,9 +1296,9 @@ impl<'p> Machine<'p> {
                 ty,
                 ..
             } => {
-                let base = self.value(env, *ptr)?;
-                let i = self.value(env, *index)?.as_int().unwrap_or(0) as usize;
-                let v = self.value(env, *value)?;
+                let base = self.value(*ptr)?;
+                let i = self.value(*index)?.as_int().unwrap_or(0) as usize;
+                let v = self.value(*value)?;
                 match base {
                     Value::Ptr(p) => {
                         let size = ty.size().unwrap_or(1) as usize;
@@ -1248,7 +1373,7 @@ impl<'p> Machine<'p> {
                 }
                 let mut vals = Vec::with_capacity(args.len());
                 for (a, _) in args {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 if crate::vecbuf::is_builtin(target) {
                     let executed = crate::vecbuf::execute(target, &vals, self)?;
@@ -1258,7 +1383,7 @@ impl<'p> Machine<'p> {
                                 "vector runtime update operand is out of range".into(),
                             ));
                         };
-                        env.insert(*operand, replacement);
+                        self.frame_mut().set(*operand, replacement);
                     }
                     return Ok(Some(executed.value));
                 }
@@ -1270,7 +1395,7 @@ impl<'p> Machine<'p> {
                     // E3005), and the runtime grant by `--caps` (E8002).
                     let mut vals = Vec::with_capacity(args.len());
                     for (a, _) in args {
-                        vals.push(self.value(env, *a)?);
+                        vals.push(self.value(*a)?);
                     }
                     let Some(bytes) = vals.first() else {
                         return Err(Trap::Runtime("`print!` write has no string".into()));
@@ -1322,7 +1447,7 @@ impl<'p> Machine<'p> {
                                 "string runtime update operand is out of range".into(),
                             ));
                         };
-                        env.insert(*operand, replacement);
+                        self.frame_mut().set(*operand, replacement);
                     }
                     return Ok(Some(executed.value));
                 }
@@ -1333,7 +1458,7 @@ impl<'p> Machine<'p> {
                     // it saw when aggregates were carried by value.
                     let mut decoded = Vec::with_capacity(args.len());
                     for (operand, ty) in args {
-                        let value = self.value(env, *operand)?;
+                        let value = self.value(*operand)?;
                         let value = match (&value, ty) {
                             (Value::Ptr(p), LirTy::Struct { name, .. }) if self.has_image(ty) => {
                                 Value::Agg(self.image_values(*p, name)?)
@@ -1353,15 +1478,14 @@ impl<'p> Machine<'p> {
                                 "derived update operand is out of range".into(),
                             ));
                         };
-                        env.insert(*operand, value);
+                        self.frame_mut().set(*operand, value);
                     }
                     return Ok(Some(derived.value));
                 }
-                let program = self.program;
-                let Some(callee) = program.by_name(target) else {
+                let Some(index) = self.index_of(target) else {
                     return Err(Trap::NoSuchFunction(target.clone()));
                 };
-                let out = self.call(callee, vals)?;
+                let out = self.call(index, vals)?;
                 for (index, value) in &out.updates {
                     let Some((operand, ty)) = args.get(*index) else {
                         continue;
@@ -1373,7 +1497,7 @@ impl<'p> Machine<'p> {
                     // aggregate (`&mut self`), whose type carries no pointer
                     // (DEVIATIONS D-79).
                     let _ = ty;
-                    env.insert(*operand, value.clone());
+                    self.frame_mut().set(*operand, value.clone());
                 }
                 let return_count = out.rets.len();
                 if lattice_ast::debug::dump("DERIVE_VALUES") {
@@ -1402,7 +1526,7 @@ impl<'p> Machine<'p> {
                 }
             }
             LirInstr::Zeroize(v) => {
-                let p = self.value(env, *v)?;
+                let p = self.value(*v)?;
                 if let Value::Ptr(p) = p {
                     self.arena.zeroize(p)?;
                 }
@@ -1416,14 +1540,14 @@ impl<'p> Machine<'p> {
             } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 Some(reduce_op(op, ty, &vals, *order)?)
             }
             LirInstr::Runtime { primitive, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 Some(self.runtime.call(primitive, &vals)?)
             }
@@ -1445,7 +1569,7 @@ impl<'p> Machine<'p> {
             LirInstr::ValuedParJoin { lanes, args, .. } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    vals.push(self.value(env, *a)?);
+                    vals.push(self.value(*a)?);
                 }
                 record_par_schedule(&self.trace, *lanes);
                 if *lanes == 1 {
@@ -1470,16 +1594,6 @@ impl<'p> Machine<'p> {
 /// used to do — made every branch and every loop unexecutable with
 /// `LIR value … is undefined`: `if c { x + 1 } else { x - 1 }` could not read
 /// `x`, and no `fold` could read its own head parameters.
-fn bind_params(
-    env: &mut BTreeMap<LirValue, Value>,
-    region: &lattice_lir::lir::LirRegion,
-    vals: &[Value],
-) {
-    for (i, (p, _)) in region.params.iter().enumerate() {
-        env.insert(*p, vals.get(i).cloned().unwrap_or(Value::Unit));
-    }
-}
-
 fn lit_value(lit: &LitVal) -> Value {
     match lit {
         LitVal::Int(i) => Value::Int(*i),
@@ -2683,21 +2797,21 @@ mod tests {
     #[test]
     fn overflow_beyond_the_type_width_is_rejected() {
         let t8 = LirTy::int(8, true);
-        let mut env = BTreeMap::new();
-        env.insert(0u32, Value::Int(100));
-        env.insert(1u32, Value::Int(100));
         let prog = fn_with(vec![], vec![], LirTerm::Ret(vec![], Vec::new()));
         let mut m = Machine::new(&prog);
+        // `exec` reads the frame `call` pushed; this test drives one instruction
+        // directly, so it pushes a frame the same way.
+        let mut frame = Frame::default();
+        frame.set(0u32, Value::Int(100));
+        frame.set(1u32, Value::Int(100));
+        m.frames.push(frame);
         let err = m
-            .exec(
-                &LirInstr::Bin {
-                    op: "addChecked".into(),
-                    lhs: 0,
-                    rhs: 1,
-                    ty: t8,
-                },
-                &mut env,
-            )
+            .exec(&LirInstr::Bin {
+                op: "addChecked".into(),
+                lhs: 0,
+                rhs: 1,
+                ty: t8,
+            })
             .expect_err("overflow");
         // A dedicated trap, not an "unsupported opcode": the instruction is
         // supported, the value does not fit.
