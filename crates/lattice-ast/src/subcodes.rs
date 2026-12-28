@@ -143,6 +143,7 @@ pub const ALL: &[&str] = &[
     "SHADOW_BUILTIN",
     "SHAPE",
     "SOURCE_MISSING",
+    "STDLIB_UNLINKED",
     "SUITE_FAILED",
     "TENSOR_SHAPE",
     "TERMINATOR_CONTEXT",

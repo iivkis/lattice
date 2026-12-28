@@ -21,7 +21,7 @@ pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) {
 ```text
 tour.lat                        поверхность: грамматика, типы, владение,
    │                            эффекты, стоимость, сертификаты
-   │  parse + check (§3, §4)
+   │  parse + link + check (§3, §4, §12.4)
    ▼
 Core SSMF                       SSA-граф регионов: типизирован, имена x0…,
    │                            Ghost/Fold на месте, обязательства доказаны

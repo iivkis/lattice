@@ -19,6 +19,7 @@ pub mod macros;
 pub mod monomorphise;
 pub mod name;
 pub mod sew;
+pub mod stdlib_link;
 pub mod types;
 
 pub use cfg::TargetFacts;
