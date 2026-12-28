@@ -1490,7 +1490,10 @@ impl TestBackend {
     }
 
     fn runs_native(self) -> bool {
-        matches!(self, TestBackend::Native | TestBackend::Both | TestBackend::All)
+        matches!(
+            self,
+            TestBackend::Native | TestBackend::Both | TestBackend::All
+        )
     }
 
     fn label(self) -> &'static str {
@@ -1551,9 +1554,7 @@ fn run_test_in(machine: &mut lattice_vm::machine::Machine<'_>, name: &str) -> Vm
         Ok(outcome) => match outcome.rets.first() {
             None | Some(lattice_vm::value::Value::Unit) => VmAnswer::Pass("unit".to_string()),
             Some(lattice_vm::value::Value::Bool(true)) => VmAnswer::Pass("bool true".to_string()),
-            Some(lattice_vm::value::Value::Bool(false)) => {
-                VmAnswer::Fail("bool false".to_string())
-            }
+            Some(lattice_vm::value::Value::Bool(false)) => VmAnswer::Fail("bool false".to_string()),
             Some(other) => VmAnswer::Fail(format!("{other:?}")),
         },
         Err(d) => VmAnswer::Rejected(d),
@@ -1601,7 +1602,11 @@ struct Observed {
     diagnostic: Option<String>,
 }
 
-fn observed_vm(vm: &Option<VmAnswer>, printed: &(Vec<u8>, Vec<u8>), executor: &'static str) -> Option<Observed> {
+fn observed_vm(
+    vm: &Option<VmAnswer>,
+    printed: &(Vec<u8>, Vec<u8>),
+    executor: &'static str,
+) -> Option<Observed> {
     let answer = vm.as_ref()?;
     Some(Observed {
         executor,
@@ -1649,7 +1654,10 @@ fn first_difference(a: &Observed, b: &Observed) -> Option<String> {
     }
     if let (Some(da), Some(db)) = (&a.diagnostic, &b.diagnostic) {
         if da != db {
-            return Some(format!("{} rejected ({da}), {} rejected ({db})", a.executor, b.executor));
+            return Some(format!(
+                "{} rejected ({da}), {} rejected ({db})",
+                a.executor, b.executor
+            ));
         }
     }
     if a.printed.0 != b.printed.0 {
@@ -1750,7 +1758,6 @@ fn all_verdict(
         note: format!(" ({}, {coverage})", who.join("+")),
     }
 }
-
 
 /// The VM alone: the classic fast path.
 fn vm_verdict(name: &str, vm: &Option<VmAnswer>) -> Verdict {

@@ -213,9 +213,10 @@ audit 3, native 2, cross 0, suites 26, inventory 7, conformance 1+0). Если �
 - `cargo test --offline -p lattice-cli --test <файл>` — один файл тестов;
 - `lat test --suite <1..33>` — один приёмочный сьют;
 - `lat run prog.lat` и `lat build prog.lat --target llvm -o prog.bin` — одна
-  программа в двух исполнителях;
-- `bash scripts/gates.sh --quick` — дешёвое подмножество (~15 с): build, fmt,
-  clippy, unit-тесты VM, `audit-repo`, `native-check.sh`, `cross-check.sh`.
+  программа в двух исполнителях; `LAT_JIT=0` убирает третий;
+- `bash scripts/gates.sh --quick` — дешёвое подмножество (~18 с): build, fmt,
+  clippy, unit-тесты VM, `audit-repo`, `native-check.sh`, `cross-check.sh`,
+  `tri-check.sh`.
 
 Быстрое, что не входит в `--quick`: `lat conformance` (0.3 с на матрицу — его
 можно гонять когда угодно), `cli-inventory` (5 с).

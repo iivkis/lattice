@@ -203,6 +203,10 @@ run "native-check (vm == llvm)" bash scripts/native-check.sh
 # cheap next to the workspace tests, and it is the step that would have caught D-69
 # and does catch D-67 today.
 run "cross (vm == native)" bash scripts/cross-check.sh
+# Три исполнителя на девяти бенчмарках: интерпретатор, машинный код и нативный
+# бинарник на одном входе, плюс программа, которая обязана упасть — ловушка в
+# машинном коде должна сообщать то же, что интерпретатор (D-100).
+run "tri (vm == jit == native)" bash scripts/tri-check.sh
 
 if [ "$quick" -eq 0 ]; then
     run "semantic suites" "$lat" test --suite all

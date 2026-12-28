@@ -6,25 +6,30 @@
 История — `git log`, расхождения — [`DEVIATIONS.md`](DEVIATIONS.md), замеры —
 [`docs/BENCH.md`](docs/BENCH.md).
 
-Открытых расхождений со спекой — **51** запись (10 «не сделано», 34 «частично», 7 «осознанно»)
+Открытых расхождений со спекой — **52** записи (10 «не сделано», 35 «частично», 7 «осознанно»)
 при 55 закрытых. Это покрытие функциональности, а не классы тихих ошибок
-исполнителей: известных расхождений двух исполнителей в дереве нет, и это
-утверждение проверяется (`scripts/cross-check.sh`, `lat test --backend both`).
+исполнителей: известных расхождений трёх исполнителей (интерпретатор, машинный
+код, native) в дереве нет, и это утверждение проверяется, а не заявляется —
+`scripts/cross-check.sh`, `scripts/tri-check.sh` и `lat test --backend all`
+(по умолчанию). Границы этой проверки названы в D-100: ловушка native
+сравнивается как сигнал (D-58), `fib`/`string`/`structure` машинного кода не
+дают и печатаются как непокрытые, вход у гейта один на программу.
 
 | Проверка | Результат |
 |---|---|
 | `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **197** `.rs` файлам |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1265 passed, 0 failed, 85 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md` |
+| `cargo test --workspace --offline --all-targets` | **1268 passed, 0 failed, 85 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
 | `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |
 | `lat audit-repo` | **14 checks, 0 failed**: бюджеты LoC, запрет `unsafe` (одно объявленное исключение — `lattice-jit`, D-97), отсутствие внешних зависимостей и relaxation-флагов, константы формата (§2.4), `corpus/min`, четыре проверки §12.4 |
 | §12.4, библиотека (D-01.7) | у **18 из 23** функций есть `#[example]` (пять `std::search`/`std::sort` заблокированы `D-30` и названы в отчёте), **19** примеров проходят `lat check` **и исполняются** до документированного ответа, у всех **23** объявлены `eff` и три измерения `cost`, **18** утверждений выведены, **5** обёрток вокруг `__lat_derive_*` помечены «не выводится» с причиной |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm` на строках, строковых буферах, `Vec`, `VecDeque`, `derived`-телах, `format!` и deque; `llvm-as` отсутствует (optional) |
-| `scripts/cross-check.sh` | **ok**: `lat test scripts/cross.lat --backend both` — 3/3 согласны, `tests/backend.rs` — 10 |
+| `scripts/cross-check.sh` | **ok**: `lat test scripts/cross.lat --backend both` — 3/3 согласны, `tests/backend.rs` — 13 |
+| `scripts/tri-check.sh` | **ok**: девять бенчмарков, три исполнителя (`LAT_JIT=0`, `LAT_JIT=1`, `lat build --target llvm`) — stdout и статус совпали побайтово; машинный код обязателен у `arith`/`vec`/`vecset`/`deque`/`call`/`dom` (`60000`/`80000`/`440002`/`20000`/`100000`/`79602` шагов), `fib`/`string`/`structure` напечатаны непокрытыми; программа с переполнением умирает одинаково у vm и jit и сигналом у native (D-100) |
 | `scripts/cli-inventory.sh` | **ok**: `cli_inventory` 8/8, снятые флаги возвращают exit 2 |
-| `scripts/gates.sh` (полный прогон) | **passed=11 failed=0** за ~150 с |
+| `scripts/gates.sh` (полный прогон) | **passed=12 failed=0** за ~110 с |
 
 ## Доказательства по областям
 

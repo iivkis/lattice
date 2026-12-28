@@ -1734,7 +1734,9 @@ impl Asm {
         // value that is already in its slot needs nothing published, and a
         // literal is in the plan.
         match second {
-            Second::Value(id, Loc::Reg(r)) => self.apply(kind, acc, r, index, a, Some((id, Some(r)))),
+            Second::Value(id, Loc::Reg(r)) => {
+                self.apply(kind, acc, r, index, a, Some((id, Some(r))))
+            }
             Second::Value(id, Loc::Slot) => {
                 self.mov_r_mem(RDX, RBX, slot(id));
                 self.apply(kind, acc, RDX, index, a, Some((id, None)));
@@ -2283,14 +2285,7 @@ impl Asm {
         true
     }
 
-    fn stub(
-        &mut self,
-        kind: u32,
-        target: u64,
-        trap: u64,
-        value: u64,
-        recover: Recover,
-    ) -> usize {
+    fn stub(&mut self, kind: u32, target: u64, trap: u64, value: u64, recover: Recover) -> usize {
         let label = self.label();
         self.stubs.push(Stub {
             label,

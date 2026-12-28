@@ -140,8 +140,14 @@ fn backend_jit_runs_machine_code_only() {
         text.contains("ok      adds (jit, no machine code)"),
         "{text}"
     );
-    assert!(!text.contains("native"), "no native work was asked for: {text}");
-    assert!(!text.contains("(vm)"), "the interpreter was not asked: {text}");
+    assert!(
+        !text.contains("native"),
+        "no native work was asked for: {text}"
+    );
+    assert!(
+        !text.contains("(vm)"),
+        "the interpreter was not asked: {text}"
+    );
 }
 
 #[test]
