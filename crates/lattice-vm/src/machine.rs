@@ -380,55 +380,59 @@ impl Stats {
     }
 }
 
-/// One call's value slots, indexed by LIR value id.
+/// One call's place in the machine's slot array.
 ///
 /// The ids are dense SSA names (`%0, %1, …`) that are function-scoped, so a
-/// frame is an array: the lookup that used to be a `BTreeMap` probe is an index,
-/// and a slot that was never written is `None` (reading it is the same
-/// `UnboundValue` trap a missing map entry was).
-#[derive(Clone, Debug, Default)]
+/// frame is a **range** of one array: `Machine::slots[base + id]`. A slot that
+/// was never written is `None` (reading it is the same `UnboundValue` trap a
+/// missing map entry was).
+///
+/// A frame used to own its own `Vec`, drawn from a pool on the way in and
+/// returned on the way out. The array is one contiguous run of the stack instead,
+/// so the pool is gone, a frame costs no allocation at all, and the slots of
+/// neighbouring frames share cache lines instead of being scattered over the
+/// heap. The width is known before the call — see `frame_width` — so the frame is
+/// sized in one `resize` and no slot write has to ask whether the frame is long
+/// enough.
+#[derive(Clone, Copy, Debug, Default)]
 struct Frame {
-    slots: Vec<Option<Value>>,
+    base: usize,
+    width: usize,
 }
 
-impl Frame {
-    fn get(&self, v: LirValue) -> Result<&Value, Trap> {
-        match self.slots.get(v as usize) {
-            Some(Some(Value::Poison)) | Some(None) | None => Err(Trap::UnboundValue(v)),
-            Some(Some(value)) => Ok(value),
+/// The number of slots a function's frame needs: one past the largest value id
+/// the function names, in its parameters, its instructions, its terminators or
+/// its results.
+///
+/// Computed once, in `Machine::new`. A frame is sized from it at call entry, so
+/// the interpreter's slot access is an index and not a "is the frame long
+/// enough" decision per store (`docs/BENCH.md` §2.9).
+fn frame_width(f: &LirFn) -> usize {
+    let mut top: LirValue = 0;
+    let mut note = |v: LirValue| top = top.max(v);
+    let mut reads: Vec<LirValue> = Vec::new();
+    for (v, _) in &f.params {
+        note(*v);
+    }
+    for region in &f.regions {
+        for (v, _) in &region.params {
+            note(*v);
+        }
+        for i in 0..region.instrs.len() {
+            if let Some(v) = region.result_of(i) {
+                note(v);
+            }
+            reads.clear();
+            region.instrs[i].reads_into(&mut reads);
+            for v in &reads {
+                note(*v);
+            }
+        }
+        for v in term_reads_of(&region.term) {
+            note(*v);
         }
     }
-
-    fn set(&mut self, v: LirValue, value: Value) {
-        let at = v as usize;
-        if at >= self.slots.len() {
-            self.slots.resize(at + 1, None);
-        }
-        self.slots[at] = Some(value);
-    }
-
-    /// Move the value of slot `v` out, leaving the slot unbound.
-    ///
-    /// Only a read that is the value's *last* one takes — see `edge_moves`,
-    /// which decides that per edge argument. `get` stays a borrow and `value` a
-    /// clone; this is the one place a slot is emptied, so a program that read it
-    /// afterwards would read an unbound slot, i.e. an `UnboundValue` trap rather
-    /// than a wrong answer.
-    fn take(&mut self, v: LirValue) -> Result<Value, Trap> {
-        let slot = self
-            .slots
-            .get_mut(v as usize)
-            .ok_or(Trap::UnboundValue(v))?;
-        match slot.take() {
-            Some(Value::Poison) | None => Err(Trap::UnboundValue(v)),
-            Some(value) => Ok(value),
-        }
-    }
-
-    /// The number of slots the frame has grown to (a `LAT_STATS` figure).
-    fn width(&self) -> usize {
-        self.slots.len()
-    }
+    top as usize + 1
 }
 
 /// Which exit arguments of one region may be **moved** out of their slot rather
@@ -693,12 +697,15 @@ pub struct Machine<'p> {
     /// is entered and advanced by the `Call` arm, so a region that makes no
     /// calls — `arith` makes none at all — reads nothing per instruction.
     cursor: usize,
-    /// The call stack: `frames.last()` is the frame `exec` is running in. Popped
-    /// frames keep their capacity, so a recursion does not allocate per call.
+    /// The call stack: `frames.last()` is the frame `exec` is running in.
     frames: Vec<Frame>,
-    /// Frames whose call returned, kept for the next one: `fib`'s million calls
-    /// allocate once per depth, not once per call.
-    pool: Vec<Frame>,
+    /// Every live frame's slots, in one array: frame `i` owns
+    /// `slots[frames[i].base .. frames[i].base + frames[i].width]`. What was a
+    /// `Vec` per frame plus a pool of reused frames is now a stack pointer —
+    /// the array's length.
+    slots: Vec<Option<Value>>,
+    /// The slot count each function's frame needs, by function index.
+    widths: Vec<usize>,
     /// Element values of live owned vectors, keyed by the object's pointer
     /// (§12.2 `Vec[T]`). The object header carries the length; the values live
     /// here because an aggregate element has no byte encoding of its own.
@@ -815,13 +822,15 @@ impl<'p> Machine<'p> {
             plans: Vec::new(),
             cursor: 0,
             frames: Vec::new(),
-            pool: Vec::new(),
+            slots: Vec::new(),
+            widths: Vec::new(),
             vectors: std::collections::BTreeMap::new(),
             out: Vec::new(),
             err: Vec::new(),
             text: std::collections::BTreeMap::new(),
         };
         machine.tables = tables;
+        machine.widths = program.functions.iter().map(frame_width).collect();
         machine.exec = program.functions.iter().collect();
         machine.by_name = by_name;
         machine.plans = plans;
@@ -845,12 +854,47 @@ impl<'p> Machine<'p> {
     /// The frame `exec` is running in. Every instruction runs inside a call, so
     /// a missing frame is a broken interpreter invariant rather than a program
     /// error.
-    fn frame(&self) -> &Frame {
-        self.frames.last().expect("a frame is pushed by `call`")
+    fn frame(&self) -> Frame {
+        *self.frames.last().expect("a frame is pushed by `call`")
     }
 
-    fn frame_mut(&mut self) -> &mut Frame {
-        self.frames.last_mut().expect("a frame is pushed by `call`")
+    /// The absolute index of slot `v` of the current frame.
+    fn at(&self, v: LirValue) -> usize {
+        self.frame().base + v as usize
+    }
+
+    fn get_slot(&self, v: LirValue) -> Result<&Value, Trap> {
+        match self.slots.get(self.at(v)) {
+            Some(Some(Value::Poison)) | Some(None) | None => Err(Trap::UnboundValue(v)),
+            Some(Some(value)) => Ok(value),
+        }
+    }
+
+    fn set_slot(&mut self, v: LirValue, value: Value) {
+        let at = self.at(v);
+        debug_assert!(
+            at < self.frame().base + self.frame().width,
+            "slot {v} is outside the frame `frame_width` sized"
+        );
+        if let Some(slot) = self.slots.get_mut(at) {
+            *slot = Some(value);
+        }
+    }
+
+    /// Move the value of slot `v` out, leaving the slot unbound.
+    ///
+    /// Only a read that is the value's *last* one takes — see `edge_moves`,
+    /// which decides that per edge argument. `get_slot` stays a borrow and
+    /// `value` a clone; this is the one place a slot is emptied, so a program
+    /// that read it afterwards would read an unbound slot, i.e. an
+    /// `UnboundValue` trap rather than a wrong answer.
+    fn take_slot(&mut self, v: LirValue) -> Result<Value, Trap> {
+        let at = self.at(v);
+        let slot = self.slots.get_mut(at).ok_or(Trap::UnboundValue(v))?;
+        match slot.take() {
+            Some(Value::Poison) | None => Err(Trap::UnboundValue(v)),
+            Some(value) => Ok(value),
+        }
     }
 
     /// The region `id` of function `index` and the plan for its exit, through
@@ -878,11 +922,11 @@ impl<'p> Machine<'p> {
     ) -> Result<(), Trap> {
         for (i, (p, _)) in region.params.iter().enumerate() {
             let value = match args.get(i) {
-                Some(v) if takes(moves, i) => self.frame_mut().take(*v)?,
+                Some(v) if takes(moves, i) => self.take_slot(*v)?,
                 Some(v) => self.value(*v)?,
                 None => Value::Unit,
             };
-            self.frame_mut().set(*p, value);
+            self.set_slot(*p, value);
         }
         Ok(())
     }
@@ -1005,6 +1049,7 @@ impl<'p> Machine<'p> {
         // A previous run that trapped may have left frames on the stack; the
         // machine is reusable, so start from a clean one.
         self.frames.clear();
+        self.slots.clear();
         self.depth = 0;
         let index = self
             .index_of(entry)
@@ -1042,13 +1087,16 @@ impl<'p> Machine<'p> {
             )));
         }
         self.depth += 1;
-        // A frame from the pool keeps its capacity; its slots start unbound.
-        let mut frame = self.pool.pop().unwrap_or_default();
-        frame.slots.clear();
+        // The frame is a range of the slot array, sized from the function's own
+        // value ids before any instruction runs: every slot starts unbound and
+        // no store has to grow it afterwards.
+        let base = self.slots.len();
+        let width = self.widths[index];
+        self.slots.resize(base + width, None);
+        self.frames.push(Frame { base, width });
         for ((v, _ty), val) in f.params.iter().zip(args) {
-            frame.set(*v, val.clone());
+            self.set_slot(*v, val.clone());
         }
-        self.frames.push(frame);
         if let Some(stats) = &mut self.stats {
             stats.calls += 1;
         }
@@ -1067,20 +1115,21 @@ impl<'p> Machine<'p> {
         let outcome = match outcome {
             Ok(outcome) => outcome,
             Err(trap) => {
-                // The frame goes back to the pool either way; a trap must not
-                // leave the stack one frame deep.
-                if let Some(mut frame) = self.frames.pop() {
-                    frame.slots.clear();
-                    self.pool.push(frame);
+                // The frame leaves the stack either way; a trap must not leave
+                // the stack one frame deep.
+                if let Some(frame) = self.frames.pop() {
+                    self.slots.truncate(frame.base);
                 }
                 self.depth -= 1;
                 self.cursor = resume;
                 return Err(trap);
             }
         };
-        if let Some(mut frame) = self.frames.pop() {
-            frame.slots.clear();
-            self.pool.push(frame);
+        // Truncating drops the frame's slots, which is where an `own` that
+        // outlived the frame is released — the same moment the frame's own
+        // `Vec` used to be cleared.
+        if let Some(frame) = self.frames.pop() {
+            self.slots.truncate(frame.base);
         }
         self.depth -= 1;
         self.cursor = resume;
@@ -1097,7 +1146,7 @@ impl<'p> Machine<'p> {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
             if STATS {
-                let width = self.frame().width();
+                let width = self.frame().width;
                 if let Some(stats) = &mut self.stats {
                     stats.region_entries += 1;
                     stats.max_frame_slots = stats.max_frame_slots.max(width);
@@ -1108,7 +1157,7 @@ impl<'p> Machine<'p> {
                 let bound: Vec<String> = region
                     .params
                     .iter()
-                    .map(|(p, _)| match self.frame().slots.get(*p as usize) {
+                    .map(|(p, _)| match self.slots.get(self.at(*p)) {
                         Some(Some(Value::Int(i))) => format!("{p}={i}"),
                         Some(Some(Value::Bool(b))) => format!("{p}={b}"),
                         Some(Some(Value::Unit)) => format!("{p}=()"),
@@ -1163,7 +1212,7 @@ impl<'p> Machine<'p> {
                 match res {
                     Ok(Some(v)) => {
                         if let Some(dst) = region.result_of(i) {
-                            self.frame_mut().set(dst, v);
+                            self.set_slot(dst, v);
                         }
                     }
                     Ok(None) => {
@@ -1337,7 +1386,7 @@ impl<'p> Machine<'p> {
     /// caller is an instruction arm, which needs the value after the frame is
     /// borrowed mutably for its own result.
     fn value(&self, v: LirValue) -> Result<Value, Trap> {
-        self.frame().get(v).cloned()
+        self.get_slot(v).cloned()
     }
 
     /// A borrowed operand.
@@ -1348,7 +1397,7 @@ impl<'p> Machine<'p> {
     /// at a value borrows it instead and lets the value it produces own what it
     /// needs.
     fn value_ref(&self, v: LirValue) -> Result<&Value, Trap> {
-        self.frame().get(v)
+        self.get_slot(v)
     }
 
     fn exec(&mut self, ins: &LirInstr) -> Result<Option<Value>, Trap> {
@@ -1788,7 +1837,7 @@ impl<'p> Machine<'p> {
                                     "vector runtime update operand is out of range".into(),
                                 ));
                             };
-                            self.frame_mut().set(*operand, replacement);
+                            self.set_slot(*operand, replacement);
                         }
                         return Ok(Some(executed.value));
                     }
@@ -1851,7 +1900,7 @@ impl<'p> Machine<'p> {
                                     "string runtime update operand is out of range".into(),
                                 ));
                             };
-                            self.frame_mut().set(*operand, replacement);
+                            self.set_slot(*operand, replacement);
                         }
                         return Ok(Some(executed.value));
                     }
@@ -1885,7 +1934,7 @@ impl<'p> Machine<'p> {
                                     "derived update operand is out of range".into(),
                                 ));
                             };
-                            self.frame_mut().set(*operand, value);
+                            self.set_slot(*operand, value);
                         }
                         return Ok(Some(derived.value));
                     }
@@ -1903,7 +1952,7 @@ impl<'p> Machine<'p> {
                             // as a bare aggregate (`&mut self`), whose type
                             // carries no pointer (DEVIATIONS D-79).
                             let _ = ty;
-                            self.frame_mut().set(*operand, value.clone());
+                            self.set_slot(*operand, value.clone());
                         }
                         let return_count = out.rets.len();
                         if self.derive_values {
@@ -3614,10 +3663,10 @@ mod tests {
         let mut m = Machine::new(&prog);
         // `exec` reads the frame `call` pushed; this test drives one instruction
         // directly, so it pushes a frame the same way.
-        let mut frame = Frame::default();
-        frame.set(0u32, Value::Int(100));
-        frame.set(1u32, Value::Int(100));
-        m.frames.push(frame);
+        // The frame is a range of the machine's slots (`docs/BENCH.md` §2.9), so
+        // the slots are pushed the same way `call` pushes them.
+        m.slots = vec![Some(Value::Int(100)), Some(Value::Int(100))];
+        m.frames.push(Frame { base: 0, width: 2 });
         let err = m
             .exec(&LirInstr::Bin {
                 op: "addChecked".into(),
