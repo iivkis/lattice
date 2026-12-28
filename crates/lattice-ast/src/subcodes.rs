@@ -127,7 +127,6 @@ pub const ALL: &[&str] = &[
     "PAYLOAD",
     "PAYLOAD_CANON",
     "PAYLOAD_FLOW",
-    "PAYLOAD_HASH",
     "PAYLOAD_TAG",
     "PAYLOAD_TRUNCATED",
     "PAYLOAD_TYPE",

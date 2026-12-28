@@ -74,17 +74,37 @@ fn a_program_survives_the_round_trip_byte_for_byte() {
     assert_eq!(before.name, after.name);
     assert_eq!(before.hash, after.hash, "the content address survives");
     assert_eq!(before.canonical(), after.canonical(), "the body survives");
-    assert_eq!(before.core_hash, after.core_hash);
+    // Provenance is not transported: a bundle's is the container's claim.
+    assert_eq!(after.core_hash, lattice_ast::Hash::zero());
 }
 
 #[test]
-fn a_body_that_disagrees_with_its_claim_is_refused_by_hash() {
-    let mut program = program();
-    // Rename after the hash was computed: readable bytes, wrong content address.
-    program.functions[0].name = "mainx".into();
-    let bytes = payload::encode(&program).expect("encode");
+fn the_content_address_is_derived_from_the_body() {
+    // Addresses are not transported: the decoder recomputes each function's hash
+    // from the bytes it just read. So the round trip must reproduce the addresses
+    // the producer had, and any edit to the body must move them — that is what the
+    // container's `lir_hash` claim is compared against (`latb.rs`).
+    let original = program();
+    let bytes = payload::encode(&original).expect("encode");
     let decoded = payload::decode(&bytes).expect("decode");
-    assert_eq!(subcode(&bytes, &decoded), "PAYLOAD_HASH");
+    assert_eq!(
+        decoded.functions[0].hash, original.functions[0].hash,
+        "the derived address is the producer's address"
+    );
+
+    let mut renamed = program();
+    renamed.functions[0].name = "mainx".into();
+    renamed.functions[0].compute_hash();
+    let other = payload::decode(&payload::encode(&renamed).expect("encode")).expect("decode");
+    assert_ne!(
+        other.functions[0].hash, original.functions[0].hash,
+        "an edited body has a different address"
+    );
+    assert_ne!(
+        other.hash().hex,
+        payload::decode(&bytes).expect("decode").hash().hex,
+        "and the program it belongs to does too"
+    );
 }
 
 #[test]

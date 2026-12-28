@@ -84,10 +84,11 @@ fn a_built_bundle_runs_the_program_it_carries() {
     let bytes = std::fs::read(dir.join("add.latb")).unwrap();
     assert!(bytes.starts_with(b"LATB 3\n"), "envelope magic");
     let container = Container::parse(&bytes).expect("parse");
+    // The kind line comes from the codec itself, not from a literal repeated here:
+    // §11.4 fixes the version prefix, the producer defines the rest.
+    assert!(container.payload.starts_with(b"FORMAT_VERSION=3\n"));
     assert!(
-        container
-            .payload
-            .starts_with(b"FORMAT_VERSION=3\nLATTICE_LIR=1\n"),
+        container.payload[b"FORMAT_VERSION=3\n".len()..].starts_with(lattice_lir::payload::MAGIC),
         "payload kind"
     );
     assert!(container.sig.is_none());
@@ -104,39 +105,38 @@ fn a_built_bundle_runs_the_program_it_carries() {
 #[test]
 fn an_edited_payload_is_refused_rather_than_run() {
     // The bundle carries a program, not source, so "edited" means an edited
-    // encoding. Whatever the edit lands on — a tag, a length, a body byte — the
-    // loader must refuse instead of running something nobody checked: a body byte
-    // fails the content address, a structural byte fails the validator, a length
-    // fails the canonical re-encoding.
+    // encoding. Two ways in, both refused: a program whose body no longer matches
+    // the container's own `lir_hash` claim, and bytes that are not the canonical
+    // spelling of any program.
     let dir = project("tamper", &[]);
-    lat(
+    let (code, text) = code_and_text(&lat(
         &dir,
         &["build", "--target", "lbc", "-o", "add.latb", "add.lat"],
-    );
+    ));
+    assert_eq!(code, 0, "{text}");
     let bytes = std::fs::read(dir.join("add.latb")).unwrap();
-    let kind = b"LATTICE_LIR=1\n";
-    let body = bytes
-        .windows(kind.len())
-        .position(|w| w == kind)
-        .expect("kind line")
-        + kind.len();
-    // The function name starts at body+2. Flipping a bit of it keeps the encoding
-    // readable and changes the program, so only the content address can catch it.
-    let mut broken = bytes.clone();
-    broken[body + 2] ^= 0x01;
-    std::fs::write(dir.join("add.latb"), &broken).unwrap();
-    let (code, text) = code_and_text(&lat(&dir, &["check", "add.latb"]));
-    assert_eq!(code, 1, "{text}");
-    assert!(text.contains("E8001/PAYLOAD_HASH"), "{text}");
+    let mut container = Container::parse(&bytes).expect("parse");
 
-    // Deeper in the body a flipped bit is usually a tag or a length instead, and
-    // the refusal comes from the decoder: either way it is refused, never run.
-    let mut broken = bytes.clone();
-    broken[body + 72] ^= 0x01;
-    std::fs::write(dir.join("add.latb"), &broken).unwrap();
+    // Round-trip through the codec and change what the program computes. The
+    // container keeps the old claim, so the loader must compare and refuse.
+    let body = container
+        .payload
+        .strip_prefix(b"FORMAT_VERSION=3\n".as_slice())
+        .expect("version prefix")
+        .strip_prefix(lattice_lir::payload::MAGIC)
+        .expect("kind line");
+    let mut program = lattice_lir::payload::decode(body).expect("decode");
+    program.functions[0].name = "add".into();
+    let edited = lattice_lir::payload::encode(&program).expect("encode");
+    let mut payload = b"FORMAT_VERSION=3\n".to_vec();
+    payload.extend_from_slice(lattice_lir::payload::MAGIC);
+    payload.extend_from_slice(&edited);
+    container.payload = payload;
+    std::fs::write(dir.join("add.latb"), container.encode()).unwrap();
     let (code, text) = code_and_text(&lat(&dir, &["check", "add.latb"]));
     assert_eq!(code, 1, "{text}");
-    assert!(text.contains("E8001/PAYLOAD"), "{text}");
+    assert!(text.contains("E8001/LIR_MISMATCH"), "{text}");
+
     // A byte appended to the payload is not a second program either: the decoder
     // refuses trailing bytes, so one program has exactly one spelling.
     let mut container = Container::parse(&bytes).expect("parse");
@@ -145,6 +145,14 @@ fn an_edited_payload_is_refused_rather_than_run() {
     let (code, text) = code_and_text(&lat(&dir, &["check", "add.latb"]));
     assert_eq!(code, 1, "{text}");
     assert!(text.contains("E8001/PAYLOAD_CANON"), "{text}");
+
+    // A payload cut in the middle is refused as unreadable, not run short.
+    let mut container = Container::parse(&bytes).expect("parse");
+    container.payload.truncate(container.payload.len() - 4);
+    std::fs::write(dir.join("add.latb"), container.encode()).unwrap();
+    let (code, text) = code_and_text(&lat(&dir, &["check", "add.latb"]));
+    assert_eq!(code, 1, "{text}");
+    assert!(text.contains("E8001/PAYLOAD"), "{text}");
 }
 
 #[test]

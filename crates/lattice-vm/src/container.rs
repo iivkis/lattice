@@ -57,7 +57,7 @@ pub fn payload_of_source(source: &str) -> Vec<u8> {
 /// It is the same container, the same claims and the same mask: only the kind of
 /// payload changes (`docs/DIRECTION.md` §11, D-95). The kind line sits inside the
 /// `FORMAT_VERSION=3` payload that §11.4 reserves, and it cannot collide with a
-/// source payload: no program's first line is `LATTICE_LIR=1`, because that is not
+/// source payload: no program's first line is `LATTICE_LIR=…`, because that is not
 /// Lattice syntax.
 pub fn payload_of_lir(program: &LirProgram) -> Result<Vec<u8>, Diagnostic> {
     let mut out = PAYLOAD_VERSION.to_vec();

@@ -11,14 +11,19 @@
 //!   *linearly*: [`verify`] is one pass over the bytes plus one pass over the
 //!   decoded program, with no Core, no type inference and no re-erasure.
 //!
+//! What the payload carries is what a function *is*: strings are interned into one
+//! table, and everything derived from the bytes — each function's content address,
+//! the call list, the surface types behind the aggregate table — is recomputed at
+//! load instead of transported. A tampered body therefore changes its derived
+//! address, and the container's `lir_hash` claim stops matching (`docs/BENCH.md`
+//! §2.17 measures what this is worth).
+//!
 //! The anchor moves from "recompute `erase(core)`" to "validate what arrived", so
 //! what the validator refuses is the whole question. It checks:
 //!
 //! * canonicality — re-encoding the decoded program reproduces the bytes, so one
 //!   program has exactly one spelling (no alternate varint widths, no reordered
 //!   tables, nothing to hide a second reading in);
-//! * content addresses — every function's `hash` is the hash of its own canonical
-//!   form, so an edited body cannot keep the hash it arrived with;
 //! * SSA and control flow — every value is defined once, every read is defined
 //!   before it, every edge names a region that exists, and a return has the arity
 //!   the signature declares;
@@ -43,24 +48,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The payload prefix of the LIR form. Distinct from `FORMAT_VERSION=3`, so a
 /// loader never has to guess which form it holds.
-pub const MAGIC: &[u8] = b"LATTICE_LIR=1\n";
+pub const MAGIC: &[u8] = b"LATTICE_LIR=2\n";
 
 fn bad(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(ErrorCode::Bundle, Span::dummy(), message.into()).with_subcode("PAYLOAD")
-}
-
-/// The 32 bytes a lowercase 64-character hex string spells, or `None` when the
-/// string is not one (in which case the encoding keeps it as text rather than
-/// refusing a hash the rest of the toolchain accepts).
-fn hex_bytes(s: &str) -> Option<[u8; 32]> {
-    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
 }
 
 fn truncated() -> Diagnostic {
@@ -77,9 +68,22 @@ fn unknown(tag: u8, what: &str) -> Diagnostic {
 
 /// A writer for the canonical encoding: little-endian varints and byte strings,
 /// nothing implementation-dependent (no `usize`, no `Display`, no map order).
+/// A writer for the body of the payload.
+///
+/// Strings are interned rather than repeated: each distinct string is written once
+/// into a table and every occurrence becomes an index. Instruction names
+/// (`addNocheck`), region labels (`y1`), types' struct names and call targets are
+/// the same few dozen strings over and over, so this is where most of the payload
+/// used to go (`docs/BENCH.md` §2.17).
+///
+/// The table is in first-seen order, which is a property of the traversal and not
+/// of a hash map: re-encoding a decoded program visits the same fields in the same
+/// order and registers the same strings, so the canonicality check keeps holding.
 #[derive(Default)]
 struct W {
     out: Vec<u8>,
+    table: Vec<String>,
+    index: BTreeMap<String, u32>,
 }
 
 impl W {
@@ -123,34 +127,27 @@ impl W {
     fn bool(&mut self, v: bool) {
         self.out.push(u8::from(v));
     }
+    /// A reference to the string table.
     fn str(&mut self, s: &str) {
+        let index = match self.index.get(s) {
+            Some(index) => *index,
+            None => {
+                let index = self.table.len() as u32;
+                self.table.push(s.to_string());
+                self.index.insert(s.to_string(), index);
+                index
+            }
+        };
+        self.u32(index);
+    }
+    /// The bytes of a table entry: length, then content, never an index.
+    fn str_raw(&mut self, s: &str) {
         self.u32(s.len() as u32);
         self.out.extend_from_slice(s.as_bytes());
     }
     fn bytes(&mut self, b: &[u8]) {
         self.u32(b.len() as u32);
         self.out.extend_from_slice(b);
-    }
-    /// A content address: 32 bytes when it is a well-formed hash, the string
-    /// otherwise. A hex string would double every function's cost for no reason —
-    /// a hash *is* 32 bytes (`docs/BENCH.md` §2.16 measures both forms).
-    fn hash(&mut self, h: &lattice_ast::Hash) {
-        match hex_bytes(&h.hex) {
-            Some(bytes) => {
-                self.u8(0);
-                self.out.extend_from_slice(&bytes);
-            }
-            None => {
-                self.u8(1);
-                self.str(&h.hex);
-            }
-        }
-    }
-    fn strings(&mut self, v: &[String]) {
-        self.u32(v.len() as u32);
-        for s in v {
-            self.str(s);
-        }
     }
     fn values(&mut self, v: &[LirValue]) {
         self.u32(v.len() as u32);
@@ -590,10 +587,16 @@ impl W {
         }
         self.term(&r.term)
     }
+    /// A function is written as what it *is*, not as what is derived from it.
+    ///
+    /// `hash` is the content address of the body, `core_hash` is provenance from
+    /// the frontend, and `calls` is the de-duplicated list of `Call` targets in the
+    /// regions: all three are functions of the bytes below, so carrying them is
+    /// carrying the same information twice. The addresses are two of the largest
+    /// fields in a function — 64 bytes — which is why leaving them out is most of
+    /// the size win (`docs/BENCH.md` §2.17).
     fn function(&mut self, f: &LirFn) -> Result<(), Diagnostic> {
         self.str(&f.name);
-        self.hash(&f.core_hash);
-        self.hash(&f.hash);
         self.slots(&f.params)?;
         self.u32(f.rets.len() as u32);
         for ty in &f.rets {
@@ -607,7 +610,6 @@ impl W {
             self.u32(*offset);
             self.ty(ty)?;
         }
-        self.strings(&f.calls);
         self.u32(f.regions.len() as u32);
         for r in &f.regions {
             self.region(r)?;
@@ -638,7 +640,15 @@ pub fn encode(program: &LirProgram) -> Result<Vec<u8>, Diagnostic> {
             w.ty(ty)?;
         }
     }
-    Ok(w.out)
+    // The table first, then the body that refers to it.
+    let mut head = W::default();
+    head.u32(w.table.len() as u32);
+    for entry in &w.table {
+        head.str_raw(entry);
+    }
+    let mut out = head.out;
+    out.extend_from_slice(&w.out);
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -648,11 +658,14 @@ pub fn encode(program: &LirProgram) -> Result<Vec<u8>, Diagnostic> {
 struct R<'a> {
     b: &'a [u8],
     at: usize,
+    /// The interned strings this body refers to by index.
+    table: Vec<String>,
 }
 
 impl<'a> R<'a> {
-    fn new(b: &'a [u8]) -> R<'a> {
-        R { b, at: 0 }
+    /// A reader positioned after the string table.
+    fn new(b: &'a [u8], table: Vec<String>) -> R<'a> {
+        R { b, at: 0, table }
     }
     fn done(&self) -> bool {
         self.at >= self.b.len()
@@ -727,7 +740,18 @@ impl<'a> R<'a> {
             }
         }
     }
+    /// A reference to the string table.
     fn str(&mut self) -> Result<String, Diagnostic> {
+        let index = self.u32()? as usize;
+        self.table.get(index).cloned().ok_or_else(|| {
+            bad(format!(
+                "string index {index} is outside the payload's table"
+            ))
+            .with_subcode("PAYLOAD_TAG")
+        })
+    }
+    /// The bytes of a table entry: length, then content.
+    fn str_raw(&mut self) -> Result<String, Diagnostic> {
         let n = self.u32()? as usize;
         let bytes = self.take(n)?;
         String::from_utf8(bytes.to_vec())
@@ -736,31 +760,6 @@ impl<'a> R<'a> {
     fn bytes(&mut self) -> Result<Vec<u8>, Diagnostic> {
         let n = self.u32()? as usize;
         Ok(self.take(n)?.to_vec())
-    }
-    fn hash(&mut self) -> Result<lattice_ast::Hash, Diagnostic> {
-        match self.u8()? {
-            0 => {
-                let bytes = self.take(32)?;
-                Ok(lattice_ast::Hash {
-                    hex: lattice_ast::hex::encode(bytes),
-                })
-            }
-            1 => Ok(lattice_ast::Hash { hex: self.str()? }),
-            other => Err(unknown(other, "hash form")),
-        }
-    }
-    fn strings(&mut self) -> Result<Vec<String>, Diagnostic> {
-        let n = self.u32()? as usize;
-        // A count larger than the remaining bytes cannot be honest: each entry
-        // needs at least one byte of length.
-        if n > self.b.len() {
-            return Err(truncated());
-        }
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(self.str()?);
-        }
-        Ok(out)
     }
     fn values(&mut self) -> Result<Vec<LirValue>, Diagnostic> {
         let n = self.u32()? as usize;
@@ -1104,8 +1103,6 @@ impl<'a> R<'a> {
     }
     fn function(&mut self) -> Result<LirFn, Diagnostic> {
         let name = self.str()?;
-        let core_hash = self.hash()?;
-        let hash = self.hash()?;
         let params = self.slots()?;
         let nrets = self.u32()? as usize;
         if nrets > self.b.len() {
@@ -1128,7 +1125,6 @@ impl<'a> R<'a> {
             let ty = self.ty()?;
             state_slots.push((name, offset, ty));
         }
-        let calls = self.strings()?;
         let nregions = self.u32()? as usize;
         if nregions > self.b.len() {
             return Err(truncated());
@@ -1137,10 +1133,25 @@ impl<'a> R<'a> {
         for _ in 0..nregions {
             regions.push(self.region()?);
         }
-        Ok(LirFn {
+        // The three derived fields, back from the bytes: the call list is the
+        // de-duplicated `Call` targets in region order (exactly what erasure
+        // builds), and the content address is the hash of the canonical form the
+        // decoded bodies give. Provenance is not in the payload at all — a
+        // bundle's provenance is the container's `canonical_hash` claim.
+        let mut calls: Vec<String> = Vec::new();
+        for region in &regions {
+            for ins in &region.instrs {
+                if let LirInstr::Call { target, .. } = ins {
+                    if !calls.contains(target) {
+                        calls.push(target.clone());
+                    }
+                }
+            }
+        }
+        let mut function = LirFn {
             name,
-            core_hash,
-            hash,
+            core_hash: lattice_ast::Hash::zero(),
+            hash: lattice_ast::Hash::zero(),
             params,
             rets,
             entry,
@@ -1148,7 +1159,9 @@ impl<'a> R<'a> {
             is_poll,
             state_slots,
             calls,
-        })
+        };
+        function.compute_hash();
+        Ok(function)
     }
 }
 
@@ -1159,7 +1172,20 @@ impl<'a> R<'a> {
 /// call. Trailing bytes are refused rather than ignored — a payload that decodes
 /// with something left over is not canonical.
 pub fn decode(bytes: &[u8]) -> Result<LirProgram, Diagnostic> {
-    let mut r = R::new(bytes);
+    let mut head = R {
+        b: bytes,
+        at: 0,
+        table: Vec::new(),
+    };
+    let nstrings = head.u32()? as usize;
+    if nstrings > head.b.len() {
+        return Err(truncated());
+    }
+    let mut table = Vec::with_capacity(nstrings);
+    for _ in 0..nstrings {
+        table.push(head.str_raw()?);
+    }
+    let mut r = R::new(&bytes[head.at..], table);
     let nfunctions = r.u32()? as usize;
     if nfunctions > r.b.len() {
         return Err(truncated());
@@ -1572,22 +1598,6 @@ fn check_flow(program: &LirProgram) -> Result<(), Diagnostic> {
     Ok(())
 }
 
-/// Content addresses: each function's `hash` is the hash of its own canonical
-/// form, so a body cannot be edited while keeping the name it arrived under.
-fn check_hashes(program: &LirProgram) -> Result<(), Diagnostic> {
-    for f in &program.functions {
-        let mut probe = f.clone();
-        if probe.compute_hash() != f.hash {
-            return Err(bad(format!(
-                "function `{}` claims hash {} but its body hashes to {}",
-                f.name, f.hash.hex, probe.hash.hex
-            ))
-            .with_subcode("PAYLOAD_HASH"));
-        }
-    }
-    Ok(())
-}
-
 /// Verify a decoded program against the bytes it came from.
 ///
 /// The order is the order of the argument: the encoding first, because every
@@ -1603,7 +1613,6 @@ pub fn verify(bytes: &[u8], program: &LirProgram) -> Result<(), Diagnostic> {
         ))
         .with_subcode("PAYLOAD_CANON"));
     }
-    check_hashes(program)?;
     check_types_sized(program)?;
     check_aggregates(program)?;
     check_flow(program)?;
