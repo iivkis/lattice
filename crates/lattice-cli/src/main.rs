@@ -774,7 +774,21 @@ fn cmd_run(args: &Args) -> Result<i32, CliError> {
     if let Some(recorder) = &trace {
         machine = machine.with_trace(recorder.clone());
     }
+    // `LAT_STATS` is an implementation-local measurement switch, so it cannot
+    // add a `run` flag (a flag a command does not read would be a usage error);
+    // it reports to stderr, which `--json` keeps clean.
+    let stats = lattice_ast::debug::stats();
+    if let Some(level) = stats {
+        machine = machine.with_stats(level >= 2);
+    }
+    let started = std::time::Instant::now();
     let outcome = machine.run(&entry, vals);
+    if stats.is_some() {
+        machine.finish_stats(started.elapsed());
+        if let Some(stats) = machine.stats() {
+            eprint!("{}", stats.report());
+        }
+    }
     if let (Some(path), Some(recorder)) = (trace_path, &trace) {
         recorder.close();
         if let Err(error) = std::fs::write(path, recorder.encode()) {

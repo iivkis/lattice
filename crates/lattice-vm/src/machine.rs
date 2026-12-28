@@ -284,6 +284,101 @@ pub struct RunOutcome {
     pub pending: Option<u32>,
 }
 
+/// What `LAT_STATS` measures (`docs/DEBUGGING.md`), and nothing else.
+///
+/// The counters are a developer aid, not part of the language or of the CLI
+/// contract: they are silent unless the switch is set, and the report says which
+/// mode produced it, because the timed mode measures the interpreter with a
+/// clock in the hot loop and that is not the same program.
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    /// Instructions executed per `LirInstr::family()` (§15.1 opcode families).
+    pub families: BTreeMap<&'static str, u64>,
+    /// `Runtime` builtins by primitive name: `__lat_vec_push` and friends are
+    /// where a container-heavy program actually spends its time.
+    pub runtime: BTreeMap<String, u64>,
+    /// `Call` targets by symbol, for the same reason.
+    pub callees: BTreeMap<String, u64>,
+    /// Entries into a region, i.e. the transitions `docs/EXECUTION.md` §2
+    /// prices separately from instructions.
+    pub region_entries: u64,
+    /// `Machine::call`s, i.e. how many frames were built.
+    pub calls: u64,
+    /// The largest number of bound value slots any one frame reached.
+    pub max_frame_slots: usize,
+    /// Nanoseconds inside `exec` per family; only filled in timed mode.
+    pub nanos: BTreeMap<&'static str, u64>,
+    /// Whether `exec` was timed, i.e. whether `nanos` means anything.
+    pub timed: bool,
+    /// Wall clock of the whole `run`, filled by the caller.
+    pub elapsed: std::time::Duration,
+}
+
+impl Stats {
+    /// The report, one line per family ordered by count, then the builtins.
+    pub fn report(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::new();
+        let total: u64 = self.families.values().sum();
+        let _ = writeln!(
+            out,
+            "lat stats: {total} instructions, {} region entries, {} calls, max frame {} slots, \
+             {} steps{}",
+            self.region_entries,
+            self.calls,
+            self.max_frame_slots,
+            total,
+            if self.timed {
+                format!(" (timed, {} ms)", self.elapsed.as_millis())
+            } else {
+                format!(" ({} ms)", self.elapsed.as_millis())
+            }
+        );
+        let mut rows: Vec<(&str, u64, u64)> = self
+            .families
+            .iter()
+            .map(|(family, count)| {
+                (
+                    *family,
+                    *count,
+                    self.nanos.get(family).copied().unwrap_or(0),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let _ = writeln!(
+            out,
+            "{:<14} {:>12} {:>10} {:>8}",
+            "family", "count", "ns", "ns/op"
+        );
+        for (family, count, nanos) in rows {
+            let per = if count > 0 && self.timed {
+                format!("{:.1}", nanos as f64 / count as f64)
+            } else {
+                "-".to_string()
+            };
+            let total_ns = if self.timed {
+                nanos.to_string()
+            } else {
+                "-".to_string()
+            };
+            let _ = writeln!(out, "{family:<14} {count:>12} {total_ns:>10} {per:>8}");
+        }
+        for (label, map) in [("callees", &self.callees), ("runtime", &self.runtime)] {
+            if map.is_empty() {
+                continue;
+            }
+            let mut rows: Vec<(&String, &u64)> = map.iter().collect();
+            rows.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+            let _ = writeln!(out, "{label}:");
+            for (name, count) in rows {
+                let _ = writeln!(out, "  {name:<30} {count:>12}");
+            }
+        }
+        out
+    }
+}
+
 /// The interpreter.
 pub struct Machine<'p> {
     program: &'p LirProgram,
@@ -295,6 +390,9 @@ pub struct Machine<'p> {
     caps: Vec<String>,
     /// The trace sink (§12.6): capability checks are recorded when present.
     trace: Option<Arc<Recorder>>,
+    /// `LAT_STATS` counters (`docs/DEBUGGING.md`). `None` means the switch is
+    /// off, which is the only difference the hot loop can see.
+    stats: Option<Stats>,
     /// Element values of live owned vectors, keyed by the object's pointer
     /// (§12.2 `Vec[T]`). The object header carries the length; the values live
     /// here because an aggregate element has no byte encoding of its own.
@@ -375,6 +473,7 @@ impl<'p> Machine<'p> {
             runtime: Box::new(NoRuntime),
             caps: Vec::new(),
             trace: None,
+            stats: None,
             vectors: std::collections::BTreeMap::new(),
             out: Vec::new(),
             err: Vec::new(),
@@ -471,6 +570,28 @@ impl<'p> Machine<'p> {
         self
     }
 
+    /// Count instructions, region entries and calls (`LAT_STATS`); `timed` also
+    /// puts a clock around every `exec`, which is why it is a separate mode.
+    pub fn with_stats(mut self, timed: bool) -> Machine<'p> {
+        self.stats = Some(Stats {
+            timed,
+            ..Stats::default()
+        });
+        self
+    }
+
+    /// The counters, when `with_stats` asked for them.
+    pub fn stats(&self) -> Option<&Stats> {
+        self.stats.as_ref()
+    }
+
+    /// Finish the measurement: stamp the wall clock of the run into the counters.
+    pub fn finish_stats(&mut self, elapsed: std::time::Duration) {
+        if let Some(stats) = &mut self.stats {
+            stats.elapsed = elapsed;
+        }
+    }
+
     /// Run `entry` with the given arguments.
     pub fn run(&mut self, entry: &str, args: Vec<Value>) -> Result<RunOutcome, Diagnostic> {
         // Copying the program reference out of `self` keeps the borrow of `*program`
@@ -507,12 +628,19 @@ impl<'p> Machine<'p> {
         for ((v, _ty), val) in f.params.iter().zip(args) {
             env.insert(*v, val);
         }
+        if let Some(stats) = &mut self.stats {
+            stats.calls += 1;
+        }
         let mut region_id = f.entry;
         let mut zeroized = 0usize;
         let outcome = loop {
             let Some(r) = f.region(region_id) else {
                 break Err(Trap::Unsupported(format!("region {region_id} missing")));
             };
+            if let Some(stats) = &mut self.stats {
+                stats.region_entries += 1;
+                stats.max_frame_slots = stats.max_frame_slots.max(env.len());
+            }
             if lattice_ast::debug::trace_vm() {
                 let bound: Vec<String> = r
                     .params
@@ -534,7 +662,31 @@ impl<'p> Machine<'p> {
                     failed = Some(Trap::Budget);
                     break;
                 }
+                let family = self.stats.as_ref().map(|_| ins.family());
+                let started = if self.stats.as_ref().is_some_and(|stats| stats.timed) {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 let res = self.exec(ins, &mut env);
+                if let Some(stats) = &mut self.stats {
+                    if let Some(family) = family {
+                        *stats.families.entry(family).or_insert(0) += 1;
+                        if let Some(started) = started {
+                            *stats.nanos.entry(family).or_insert(0) +=
+                                started.elapsed().as_nanos() as u64;
+                        }
+                        match ins {
+                            LirInstr::Runtime { primitive, .. } => {
+                                *stats.runtime.entry(primitive.clone()).or_insert(0) += 1;
+                            }
+                            LirInstr::Call { target, .. } => {
+                                *stats.callees.entry(target.clone()).or_insert(0) += 1;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 match res {
                     Ok(Some(v)) => {
                         if let Some(dst) = r.result_of(i) {
@@ -2028,6 +2180,49 @@ mod tests {
         let mut m = Machine::new(&prog);
         let out = m.run("main", vec![Value::Int(40)]).expect("run");
         assert_eq!(out.rets, vec![Value::Int(42)]);
+    }
+
+    /// `LAT_STATS` measures the interpreter, so the interpreter must be able to
+    /// say what it counted: one entry region, one instruction, no calls beyond
+    /// the entry, and the clock only when the second level asked for it.
+    #[test]
+    fn stats_count_what_the_interpreter_did() {
+        let prog = fn_with(
+            vec![
+                LirInstr::Const(LitVal::Int(2), ty()),
+                LirInstr::Bin {
+                    op: "addWrap".into(),
+                    lhs: 0,
+                    rhs: 1,
+                    ty: ty(),
+                },
+            ],
+            vec![Some(1), Some(2)],
+            LirTerm::Ret(vec![2], Vec::new()),
+        );
+        let mut counted = Machine::new(&prog).with_stats(false);
+        counted.run("main", vec![Value::Int(40)]).expect("run");
+        let stats = counted.stats().expect("stats");
+        assert_eq!(stats.calls, 1, "one frame for the entry call");
+        assert_eq!(stats.region_entries, 1);
+        assert_eq!(stats.families.get("move"), Some(&1), "the Const");
+        assert_eq!(stats.families.get("arith"), Some(&1), "the Bin");
+        assert_eq!(stats.families.values().sum::<u64>(), 2);
+        assert!(stats.nanos.is_empty(), "timing is the second level only");
+        // headline + column header + one row per family, and no empty sections
+        assert_eq!(stats.report().lines().count(), 4, "{}", stats.report());
+
+        let mut timed = Machine::new(&prog).with_stats(true);
+        timed.run("main", vec![Value::Int(40)]).expect("run");
+        let stats = timed.stats().expect("stats");
+        assert!(stats.timed);
+        assert!(stats.nanos.values().sum::<u64>() > 0, "a clock ran");
+
+        // Off means off: no counters, and the same answer.
+        let mut plain = Machine::new(&prog);
+        let out = plain.run("main", vec![Value::Int(40)]).expect("run");
+        assert_eq!(out.rets, vec![Value::Int(42)]);
+        assert!(plain.stats().is_none());
     }
 
     #[test]

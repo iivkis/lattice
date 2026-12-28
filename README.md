@@ -198,8 +198,8 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
   enforces and the move that satisfies it (generated from
   `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
-- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the eight `LAT_DUMP_*`/`LAT_TRACE_VM`
-  switches and exactly what each prints.
+- [`docs/DEBUGGING.md`](docs/DEBUGGING.md) — the nine `LAT_DUMP_*`/
+  `LAT_TRACE_VM`/`LAT_STATS` switches and exactly what each prints.
 - [`docs/BENCH.md`](docs/BENCH.md) — VM against native, measured: the six
   programs in `scripts/bench/`, the harness (`scripts/bench/run.sh`), the
   numbers, and the three ceilings that set their sizes (step budget, arena,

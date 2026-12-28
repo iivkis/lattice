@@ -24,6 +24,20 @@ pub fn trace_vm() -> bool {
     set("LAT_TRACE_VM")
 }
 
+/// `LAT_STATS` — `Some(1)` counts instructions per opcode family, `Some(2)`
+/// also times each family (`docs/DEBUGGING.md`). Unset or empty is `None`.
+///
+/// Level 2 puts a clock in the interpreter's hot loop, so it measures a slower
+/// program than level 1; the report says which level produced the numbers.
+pub fn stats() -> Option<u8> {
+    let value = std::env::var_os("LAT_STATS")?;
+    let text = value.to_string_lossy();
+    if text.is_empty() {
+        return None;
+    }
+    Some(if text.trim() == "2" { 2 } else { 1 })
+}
+
 fn set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }

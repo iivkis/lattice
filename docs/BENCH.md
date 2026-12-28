@@ -10,7 +10,13 @@
 cargo build --release -p lattice-cli     # debug-сборка `lat` замедляет VM ~30x
 scripts/bench/run.sh                     # все бенчмарки, 5 повторов
 scripts/bench/run.sh --only vec --repeat 3
+scripts/bench/stats.sh                   # чем занята VM: LAT_STATS по всем шести
 ```
+
+`scripts/bench/stats.sh` отвечает на другой вопрос, чем `run.sh`: не «насколько
+VM медленнее native», а «из чего состоят её инструкции» — счётчики по семействам
+опкодов §15.1, входы в регионы, кадры, ширина кадра, рантайм-примитивы по именам
+(`LAT_STATS=1`, `docs/DEBUGGING.md`). Разбор чисел — `docs/EXECUTION.md` §6.
 
 ## 1. Метод
 
