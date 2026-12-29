@@ -680,57 +680,6 @@ fn cost_dim_name(dim: CostDim) -> &'static str {
     }
 }
 
-/// A declared cost bound linearised over atoms:
-/// `constant + Σ coeff·atom`, coefficients nonzero. Atom keys are rendered
-/// texts with parameter positions substituted (`#<index>`), so a trait bound
-/// and an impl bound written over differently-named parameters still meet
-/// atom for atom. Anything the lineariser cannot decompose — a product of
-/// two non-constants, a call, a division — is one opaque atom keyed by its
-/// whole rewritten text (the shape Lean's `omega` takes from Pugh's Omega
-/// test, 1991: linearise what is linear, atomise the rest).
-struct LinBound {
-    constant: i128,
-    terms: BTreeMap<String, i128>,
-}
-
-impl LinBound {
-    fn constant(v: i128) -> Self {
-        LinBound {
-            constant: v,
-            terms: BTreeMap::new(),
-        }
-    }
-
-    fn add_term(&mut self, key: String, coeff: i128) -> Option<()> {
-        let entry = self.terms.entry(key.clone()).or_insert(0);
-        *entry = entry.checked_add(coeff)?;
-        if *entry == 0 {
-            self.terms.remove(&key);
-        }
-        Some(())
-    }
-
-    fn absorb(&mut self, other: LinBound, sign: i128) -> Option<()> {
-        self.constant = self
-            .constant
-            .checked_add(other.constant.checked_mul(sign)?)?;
-        let LinBound { terms, .. } = other;
-        for (key, coeff) in terms {
-            self.add_term(key, coeff.checked_mul(sign)?)?;
-        }
-        Some(())
-    }
-
-    fn scale(&mut self, k: i128) -> Option<()> {
-        self.constant = self.constant.checked_mul(k)?;
-        for coeff in self.terms.values_mut() {
-            *coeff = coeff.checked_mul(k)?;
-        }
-        self.terms.retain(|_, c| *c != 0);
-        Some(())
-    }
-}
-
 /// Parameter name → position over the whole parameter list (self included),
 /// for position-based atom keys.
 fn param_positions(params: &[Param]) -> BTreeMap<String, usize> {
@@ -803,26 +752,158 @@ fn rewrite_param_positions(expr: &Expr, positions: &BTreeMap<String, usize>) -> 
     cloned
 }
 
-fn atom_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> LinBound {
-    let key = crate::lower::expr_text(&rewrite_param_positions(expr, positions));
-    let mut terms = BTreeMap::new();
-    terms.insert(key, 1);
-    LinBound { constant: 0, terms }
+/// A declared cost bound as a polynomial over atoms: a constant plus
+/// monomial → coefficient, a monomial being a sorted list of atom keys
+/// (length 1 is linear). Atom keys are rendered texts with parameter
+/// positions substituted (`#<index>`), so a trait bound and an impl bound
+/// written over differently-named parameters still meet atom for atom.
+/// Products expand: `(n + 1) * (n + 1)` is `n*n + 2n + 1`, not one opaque
+/// atom — Block 4 atomised the product whole and refused equal bounds.
+/// Anything still undecomposed — a call, a division, a cast — is one atom
+/// keyed by its whole rewritten text.
+#[derive(Clone)]
+struct PolyBound {
+    constant: i128,
+    terms: BTreeMap<Vec<String>, i128>,
 }
 
-/// Linearise a bound expression; `None` only for shapes with no integer
-/// reading (a non-integer literal, overflow) — everything else either
-/// decomposes or becomes an atom.
-fn linearize_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<LinBound> {
+/// Expansion caps: past them the comparison is undecidable here and the
+/// pair passes, as overflow always has.
+const POLY_MAX_DEGREE: usize = 8;
+const POLY_MAX_TERMS: usize = 256;
+
+impl PolyBound {
+    fn constant(v: i128) -> Self {
+        PolyBound {
+            constant: v,
+            terms: BTreeMap::new(),
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        self.constant == 0 && self.terms.is_empty()
+    }
+
+    fn add_term(&mut self, mono: Vec<String>, coeff: i128) -> Option<()> {
+        let entry = self.terms.entry(mono.clone()).or_insert(0);
+        *entry = entry.checked_add(coeff)?;
+        if *entry == 0 {
+            self.terms.remove(&mono);
+        }
+        Some(())
+    }
+
+    fn absorb(&mut self, other: &PolyBound, sign: i128) -> Option<()> {
+        self.constant = self
+            .constant
+            .checked_add(other.constant.checked_mul(sign)?)?;
+        for (mono, coeff) in &other.terms {
+            let c = coeff.checked_mul(sign)?;
+            self.add_term(mono.clone(), c)?;
+        }
+        Some(())
+    }
+
+    fn scale(&mut self, k: i128) -> Option<()> {
+        self.constant = self.constant.checked_mul(k)?;
+        for coeff in self.terms.values_mut() {
+            *coeff = coeff.checked_mul(k)?;
+        }
+        self.terms.retain(|_, c| *c != 0);
+        Some(())
+    }
+
+    fn mul(&mut self, other: &PolyBound) -> Option<()> {
+        let mut out = PolyBound::constant(self.constant.checked_mul(other.constant)?);
+        for (mono, coeff) in &self.terms {
+            out.add_term(mono.clone(), coeff.checked_mul(other.constant)?)?;
+        }
+        for (mono, coeff) in &other.terms {
+            out.add_term(mono.clone(), coeff.checked_mul(self.constant)?)?;
+        }
+        for (m1, c1) in &self.terms {
+            for (m2, c2) in &other.terms {
+                if m1.len() + m2.len() > POLY_MAX_DEGREE {
+                    return None;
+                }
+                let mut mono = m1.clone();
+                mono.extend(m2.iter().cloned());
+                mono.sort();
+                out.add_term(mono, c1.checked_mul(*c2)?)?;
+                if out.terms.len() > POLY_MAX_TERMS {
+                    return None;
+                }
+            }
+        }
+        *self = out;
+        Some(())
+    }
+
+    /// The linear reading `(constant, atom → coefficient)`, if every
+    /// monomial has degree ≤ 1.
+    fn linear_part(&self) -> Option<(i128, BTreeMap<String, i128>)> {
+        let mut terms = BTreeMap::new();
+        for (mono, coeff) in &self.terms {
+            if mono.len() != 1 {
+                return None;
+            }
+            terms.insert(mono[0].clone(), *coeff);
+        }
+        Some((self.constant, terms))
+    }
+
+    /// Coefficient of the highest power of `t` in `D` along the ray
+    /// `atom = t`, everything else 0. Only pure-`atom` monomials survive
+    /// the ray; the constant is the degree-0 term.
+    fn leading_on_atom_ray(&self, atom: &str) -> i128 {
+        let mut best: Option<(usize, i128)> = Some((0, self.constant));
+        for (mono, coeff) in &self.terms {
+            if mono.iter().all(|a| a == atom) {
+                let deg = mono.len();
+                if best.is_none_or(|(d, _)| deg > d) {
+                    best = Some((deg, *coeff));
+                }
+            }
+        }
+        best.map(|(_, c)| c).unwrap_or(0)
+    }
+
+    /// Coefficient of the highest power of `t` in `D` along the ray where
+    /// every atom in `D` equals `t`.
+    fn leading_on_all_ray(&self) -> i128 {
+        let max_deg = self.terms.keys().map(Vec::len).max().unwrap_or(0);
+        if max_deg == 0 {
+            return self.constant;
+        }
+        let mut sum: i128 = 0;
+        for (mono, coeff) in &self.terms {
+            if mono.len() == max_deg {
+                sum = sum.checked_add(*coeff).unwrap_or(i128::MAX);
+            }
+        }
+        sum
+    }
+}
+
+fn poly_of(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<PolyBound> {
+    let key = crate::lower::expr_text(&rewrite_param_positions(expr, positions));
+    let mut terms = BTreeMap::new();
+    terms.insert(vec![key], 1);
+    Some(PolyBound { constant: 0, terms })
+}
+
+/// Expand a bound expression into a polynomial; `None` only past the caps
+/// or on overflow — shapes with no integer reading are not decided here.
+fn poly_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<PolyBound> {
     match &expr.kind {
-        ExprKind::Lit(Lit::Int { value, .. }) => Some(LinBound::constant(*value)),
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(PolyBound::constant(*value)),
         ExprKind::Binary {
             op: BinOp::Add,
             lhs,
             rhs,
         } => {
-            let mut l = linearize_bound(lhs, positions)?;
-            l.absorb(linearize_bound(rhs, positions)?, 1)?;
+            let mut l = poly_bound(lhs, positions)?;
+            l.absorb(&poly_bound(rhs, positions)?, 1)?;
             Some(l)
         }
         ExprKind::Binary {
@@ -830,8 +911,8 @@ fn linearize_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<L
             lhs,
             rhs,
         } => {
-            let mut l = linearize_bound(lhs, positions)?;
-            l.absorb(linearize_bound(rhs, positions)?, -1)?;
+            let mut l = poly_bound(lhs, positions)?;
+            l.absorb(&poly_bound(rhs, positions)?, -1)?;
             Some(l)
         }
         ExprKind::Binary {
@@ -839,53 +920,354 @@ fn linearize_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<L
             lhs,
             rhs,
         } => {
-            let l = linearize_bound(lhs, positions)?;
-            let r = linearize_bound(rhs, positions)?;
-            if l.terms.is_empty() {
-                let mut r = r;
-                r.scale(l.constant)?;
-                Some(r)
-            } else if r.terms.is_empty() {
-                let mut l = l;
-                l.scale(r.constant)?;
-                Some(l)
-            } else {
-                Some(atom_bound(expr, positions))
-            }
+            let mut l = poly_bound(lhs, positions)?;
+            let r = poly_bound(rhs, positions)?;
+            l.mul(&r)?;
+            Some(l)
         }
         ExprKind::Unary {
             op: UnOp::Neg,
             expr,
         } => {
-            let mut p = linearize_bound(expr, positions)?;
+            let mut p = poly_bound(expr, positions)?;
             p.scale(-1)?;
             Some(p)
         }
-        _ => Some(atom_bound(expr, positions)),
+        _ => poly_of(expr, positions),
     }
 }
 
-/// Decide `impl ≤ trait` for one dimension over independent nonnegative
-/// atoms. Returns `Some((clause, counterexample))` only on a witness: a
-/// constant margin (witnessed at zero inputs) or a coefficient margin
-/// (witnessed by sending that atom to infinity — the one-inequality case
-/// of Farkas' lemma over `x ≥ 0`). `None` covers both "fits" and "the
-/// comparison is not decided here" — the caller refuses only on a witness,
-/// never on a guess. Atoms are compared as independent quantities (the
-/// `omega` convention), so a bound mixing correlated atoms can still be
-/// refused although it fits on every realizable input; `requires` clauses
-/// are not consulted. Both are named in D-119.
+/// One linear inequality `Σ coeff·atom ≤ rhs` over the bound atoms — a
+/// `requires` conjunct in the currency the comparison spends.
+#[derive(Clone)]
+struct LinForm {
+    coeffs: BTreeMap<String, i128>,
+    rhs: i128,
+}
+
+impl LinForm {
+    fn negated(&self) -> LinForm {
+        LinForm {
+            coeffs: self.coeffs.iter().map(|(k, c)| (k.clone(), -c)).collect(),
+            rhs: -self.rhs,
+        }
+    }
+
+    /// `self * k + other`, checked; zero coefficients pruned.
+    fn scale_add(&self, k: i128, other: &LinForm) -> Option<LinForm> {
+        let mut coeffs = other.coeffs.clone();
+        for (atom, c) in &self.coeffs {
+            let add = c.checked_mul(k)?;
+            let entry = coeffs.entry(atom.clone()).or_insert(0);
+            *entry = entry.checked_add(add)?;
+            if *entry == 0 {
+                coeffs.remove(atom);
+            }
+        }
+        Some(LinForm {
+            coeffs,
+            rhs: self.rhs.checked_mul(k)?.checked_add(other.rhs)?,
+        })
+    }
+
+    /// `Σ coeff·point[atom]` (atoms absent from the point read 0), checked.
+    fn eval(&self, point: &BTreeMap<String, i128>) -> Option<i128> {
+        let mut sum: i128 = 0;
+        for (atom, c) in &self.coeffs {
+            let v = point.get(atom).copied().unwrap_or(0);
+            sum = sum.checked_add(c.checked_mul(v)?)?;
+        }
+        Some(sum)
+    }
+
+    /// Does the ray `atom = t, others 0` satisfy this form for all large
+    /// `t`? (Negative coefficient there, or none and the constant holds.)
+    fn admits_atom_ray(&self, atom: &str) -> bool {
+        let c = self.coeffs.get(atom).copied().unwrap_or(0);
+        c < 0 || (c == 0 && self.rhs >= 0)
+    }
+
+    /// Does the ray `every atom = t` satisfy this form for all large `t`?
+    fn admits_all_ray(&self) -> bool {
+        let sum: i128 = self.coeffs.values().sum();
+        sum < 0 || (sum == 0 && self.rhs >= 0)
+    }
+}
+
+/// Collect one `requires` expression into linear forms (`None` = a conjunct
+/// this pass cannot read — a disjunction, `!=`, a nonlinear comparison;
+/// the whole clause set then counts as opaque and no hypothesis is used).
+fn collect_requires(
+    expr: &Expr,
+    positions: &BTreeMap<String, usize>,
+    out: &mut Vec<LinForm>,
+) -> Option<()> {
+    match &expr.kind {
+        ExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            collect_requires(lhs, positions, out)?;
+            collect_requires(rhs, positions, out)
+        }
+        ExprKind::Lit(Lit::Bool(true)) => Some(()),
+        ExprKind::Lit(Lit::Bool(false)) => {
+            out.push(LinForm {
+                coeffs: BTreeMap::new(),
+                rhs: -1,
+            });
+            Some(())
+        }
+        ExprKind::Binary { op, lhs, rhs }
+            if matches!(
+                op,
+                BinOp::Le | BinOp::Lt | BinOp::Ge | BinOp::Gt | BinOp::Eq
+            ) =>
+        {
+            let mut d = poly_bound(lhs, positions)?;
+            d.absorb(&poly_bound(rhs, positions)?, -1)?;
+            let (constant, terms) = d.linear_part()?;
+            // `lhs − rhs = Σt·x + constant`; `lhs ≤ rhs` is `Σt·x ≤ −constant`,
+            // and over the integers `lhs < rhs` tightens the right side by 1.
+            let le = LinForm {
+                coeffs: terms,
+                rhs: -constant,
+            };
+            match op {
+                BinOp::Le => out.push(le),
+                BinOp::Lt => out.push(LinForm {
+                    rhs: le.rhs.checked_sub(1)?,
+                    ..le
+                }),
+                BinOp::Ge => out.push(le.negated()),
+                BinOp::Gt => out.push(LinForm {
+                    rhs: le.rhs.checked_add(1)?,
+                    ..le.negated()
+                }),
+                BinOp::Eq => {
+                    out.push(le.clone());
+                    out.push(le.negated());
+                }
+                _ => unreachable!(),
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+/// The linear hypotheses both sides' `requires` clauses state, over the
+/// shared position atoms. `Some(empty)` — no constraint either side —
+/// reads exactly as Block 4's hypothesis-free comparison.
+fn requires_hypotheses(
+    impl_requires: &[Expr],
+    impl_pos: &BTreeMap<String, usize>,
+    trait_requires: &[Expr],
+    trait_pos: &BTreeMap<String, usize>,
+) -> Option<Vec<LinForm>> {
+    let mut out = Vec::new();
+    for expr in impl_requires {
+        collect_requires(expr, impl_pos, &mut out)?;
+    }
+    for expr in trait_requires {
+        collect_requires(expr, trait_pos, &mut out)?;
+    }
+    Some(out)
+}
+
+enum FmOutcome {
+    /// `H ∧ x ≥ 0 ∧ D ≥ 1` is infeasible over ℚ: `D ≤ 0` follows from the
+    /// requires clauses, so the impl bound fits.
+    Entailed,
+    /// An integer point inside `H` with `D ≥ 1`, verified exactly — a
+    /// realizable input on which the impl bound exceeds the trait's.
+    Countermodel(BTreeMap<String, i128>),
+    /// Caps, overflow, or only fractional countermodels: not decided here.
+    Unknown,
+}
+
+const FM_MAX_FORMS: usize = 512;
+
+fn floor_div(a: i128, positive_b: i128) -> i128 {
+    a.div_euclid(positive_b)
+}
+
+fn ceil_div(a: i128, positive_b: i128) -> i128 {
+    match a.checked_neg() {
+        Some(n) => -n.div_euclid(positive_b),
+        None => a / positive_b,
+    }
+}
+
+/// Decide `D ≤ 0` under hypotheses `h` (plus `x ≥ 0` per atom, the omega
+/// convention of Block 4) by Fourier–Motzkin elimination over ℚ. Entailment
+/// is accepted on the ℚ proof (an integer proof is the same combination);
+/// refusal needs a verified integer countermodel, extracted by
+/// back-substitution and checked with exact arithmetic, so a fractional-only
+/// countermodel decides nothing here.
+fn fm_decide(h: &[LinForm], d_constant: i128, d_terms: &BTreeMap<String, i128>) -> FmOutcome {
+    fn go(h: &[LinForm], d_constant: i128, d_terms: &BTreeMap<String, i128>) -> Option<FmOutcome> {
+        let mut vars: BTreeSet<String> = d_terms.keys().cloned().collect();
+        for form in h {
+            vars.extend(form.coeffs.keys().cloned());
+        }
+        let vars: Vec<String> = vars.into_iter().collect();
+        let mut forms: Vec<LinForm> = h.to_vec();
+        for v in &vars {
+            let mut coeffs = BTreeMap::new();
+            coeffs.insert(v.clone(), -1);
+            forms.push(LinForm { coeffs, rhs: 0 });
+        }
+        // ¬(D ≤ 0) over the integers is D ≥ 1, i.e. `−D ≤ −1`:
+        // `Σ(−d)·x ≤ d_constant − 1`.
+        forms.push(LinForm {
+            coeffs: d_terms.iter().map(|(k, c)| (k.clone(), -c)).collect(),
+            rhs: d_constant.checked_sub(1)?,
+        });
+        struct Snapshot {
+            var: String,
+            pos: Vec<LinForm>,
+            neg: Vec<LinForm>,
+        }
+        let mut snaps: Vec<Snapshot> = Vec::new();
+        for v in &vars {
+            let (mut pos, mut neg, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+            for form in forms {
+                match form.coeffs.get(v).copied().unwrap_or(0) {
+                    c if c > 0 => pos.push(form),
+                    c if c < 0 => neg.push(form),
+                    _ => rest.push(form),
+                }
+            }
+            for p in &pos {
+                for n in &neg {
+                    // `(−cₙ)·p + cₚ·n` cancels `v` (cₚ > 0 > cₙ).
+                    let mut combined = p.scale_add(-n.coeffs[v], n)?;
+                    combined.coeffs.remove(v);
+                    rest.push(combined);
+                    if rest.len() > FM_MAX_FORMS {
+                        return Some(FmOutcome::Unknown);
+                    }
+                }
+            }
+            snaps.push(Snapshot {
+                var: v.clone(),
+                pos,
+                neg,
+            });
+            forms = rest;
+        }
+        if forms.iter().any(|f| f.coeffs.is_empty() && f.rhs < 0) {
+            return Some(FmOutcome::Entailed);
+        }
+        // Back-substitute in reverse elimination order: each snapshot's
+        // forms mention only `var` and later-eliminated variables, which
+        // are already assigned.
+        let mut point: BTreeMap<String, i128> = BTreeMap::new();
+        for snap in snaps.iter().rev() {
+            let v = &snap.var;
+            let mut lo: i128 = 0;
+            let mut hi: Option<i128> = None;
+            for form in &snap.pos {
+                let c = form.coeffs[v];
+                let mut known = form.eval(&point)?;
+                // `form` still carries `v` itself; subtract its unset 0.
+                known = known.checked_sub(c.checked_mul(point.get(v).copied().unwrap_or(0))?)?;
+                let bound = floor_div(form.rhs.checked_sub(known)?, c);
+                hi = Some(hi.map_or(bound, |h| h.min(bound)));
+            }
+            for form in &snap.neg {
+                let c = form.coeffs[v];
+                let mut known = form.eval(&point)?;
+                known = known.checked_sub(c.checked_mul(point.get(v).copied().unwrap_or(0))?)?;
+                // `c·v ≤ rhs − known` with c < 0: `v ≥ ceil((known − rhs)/(−c))`.
+                let bound = ceil_div(known.checked_sub(form.rhs)?, -c);
+                lo = lo.max(bound);
+            }
+            if hi.is_some_and(|h| lo > h) {
+                return Some(FmOutcome::Unknown);
+            }
+            point.insert(v.clone(), lo);
+        }
+        for form in h {
+            if form.eval(&point)? > form.rhs {
+                return Some(FmOutcome::Unknown);
+            }
+        }
+        let mut d_val = d_constant;
+        for (atom, c) in d_terms {
+            d_val = d_val.checked_add(c.checked_mul(point.get(atom).copied().unwrap_or(0))?)?;
+        }
+        if d_val >= 1 {
+            Some(FmOutcome::Countermodel(point))
+        } else {
+            Some(FmOutcome::Unknown)
+        }
+    }
+    go(h, d_constant, d_terms).unwrap_or(FmOutcome::Unknown)
+}
+
+/// A plain atom: `#<digits>` optionally followed by a field chain and/or
+/// a trailing `.len()` (`#0`, `#0.items`, `#0.len()`, `#0.items.len()`) —
+/// a parameter, or a length reached from one without arithmetic. Such an
+/// atom is a free nonnegative quantity a witness may send anywhere. A tied
+/// atom (`#0 % 2`, a call's text) is determined by its inputs: a ray or a
+/// countermodel treating it as free would be a guess, so refusals are
+/// never built over one. Entailment needs no gate — freeing a tied atom
+/// only enlarges the model set, making a proof harder, never unsound.
+fn plain_atom(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix('#') else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 {
+        return false;
+    }
+    let tail = &rest[digits..];
+    let tail = tail.strip_suffix(".len()").unwrap_or(tail);
+    !tail.ends_with('.')
+        && tail
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Decide `impl ≤ trait` for one dimension. Returns
+/// `Some((clause, counterexample))` only on a witness, never on a guess:
+///
+/// * a verified integer countermodel under both sides' `requires` clauses
+///   (Fourier–Motzkin over ℚ decides entailment; the extracted point is
+///   re-checked exactly, so fractional-only countermodels refuse nothing);
+/// * a ray witness — the constant margin at zero inputs, or a monomial
+///   outgrowing the trait along a ray (`atom = t`, or every atom `= t`)
+///   that the `requires` forms admit. With no readable requires this is
+///   Block 4's comparison: constant margin, then coefficient margins in
+///   atom order, with the same messages. An opaque requires (a conjunct
+///   this pass cannot linearise) falls back to that same reading.
+///
+/// Atoms are independent nonnegative quantities (the omega convention), so
+/// a missed refusal is possible where atoms correlate in ways neither the
+/// rays nor the linear hypotheses see — but no refusal here is a guess:
+/// rays and countermodels are built only over plain atoms (see
+/// `plain_atom`), while entailment may read tied atoms as free.
 fn bound_witness(
     ib: &CostBound,
     tb: &CostBound,
     impl_params: &[Param],
     trait_params: &[Param],
+    impl_requires: &[Expr],
+    trait_requires: &[Expr],
     dim_name: &str,
 ) -> Option<(String, String)> {
     let impl_pos = param_positions(impl_params);
     let trait_pos = param_positions(trait_params);
-    let li = linearize_bound(&ib.expr, &impl_pos)?;
-    let lt = linearize_bound(&tb.expr, &trait_pos)?;
+    let li = poly_bound(&ib.expr, &impl_pos)?;
+    let lt = poly_bound(&tb.expr, &trait_pos)?;
+    let mut d = li.clone();
+    d.absorb(&lt, -1)?;
+    if d.is_zero() {
+        return None;
+    }
     // Render `#<position>` back to a name a human wrote (trait side first,
     // descending index so `#10` is replaced before `#1` can nibble it).
     let mut names: Vec<(usize, String)> = trait_pos
@@ -902,7 +1284,67 @@ fn bound_witness(
         }
         out
     };
-    if li.constant > lt.constant {
+    let hypotheses = requires_hypotheses(impl_requires, &impl_pos, trait_requires, &trait_pos);
+    let h: Option<&[LinForm]> = hypotheses.as_deref();
+    let has_h = matches!(h, Some(forms) if !forms.is_empty());
+    let mut d_atoms: BTreeSet<&String> = BTreeSet::new();
+    for mono in d.terms.keys() {
+        d_atoms.extend(mono.iter());
+    }
+    let d_plain = d_atoms.iter().all(|a| plain_atom(a));
+    let h_plain =
+        h.is_none_or(|forms| forms.iter().all(|f| f.coeffs.keys().all(|a| plain_atom(a))));
+    let linear = d.linear_part();
+    if has_h {
+        if let Some((d_constant, d_terms)) = &linear {
+            match fm_decide(h.unwrap(), *d_constant, d_terms) {
+                FmOutcome::Entailed => return None,
+                FmOutcome::Countermodel(point) if d_plain && h_plain => {
+                    let eval_poly = |p: &PolyBound| -> Option<i128> {
+                        let mut sum = p.constant;
+                        for (mono, coeff) in &p.terms {
+                            let mut prod: i128 = 1;
+                            for atom in mono {
+                                prod = prod.checked_mul(point.get(atom).copied().unwrap_or(0))?;
+                            }
+                            sum = sum.checked_add(coeff.checked_mul(prod)?)?;
+                        }
+                        Some(sum)
+                    };
+                    let impl_val = eval_poly(&li)?;
+                    let trait_val = eval_poly(&lt)?;
+                    let rendered: Vec<String> = point
+                        .iter()
+                        .filter(|(_, v)| **v != 0)
+                        .map(|(atom, val)| format!("{} = {}", display(atom), val))
+                        .collect();
+                    let at = if rendered.is_empty() {
+                        "zero inputs".to_string()
+                    } else {
+                        rendered.join(", ")
+                    };
+                    return Some((
+                        format!(
+                            "at {at}: the impl's `{dim_name}` is {impl_val} against the \
+                             trait's {trait_val} — the requires clauses admit this input"
+                        ),
+                        format!(
+                            "{dim_name} exceeds the trait bound by {} at {at} \
+                             (requires admitted)",
+                            impl_val - trait_val
+                        ),
+                    ));
+                }
+                FmOutcome::Countermodel(_) | FmOutcome::Unknown => {}
+            }
+        }
+    }
+    // Rays read the hypotheses only when every atom involved is plain;
+    // otherwise they fall back to Block 4's hypothesis-free reading.
+    let ray_h: Option<&[LinForm]> = if has_h && d_plain && h_plain { h } else { None };
+    let ray_has_h = ray_h.is_some();
+    let admits_zero = ray_h.is_none_or(|forms| forms.iter().all(|f| f.rhs >= 0));
+    if d.constant > 0 && d_plain && admits_zero {
         return Some((
             format!(
                 "already at zero inputs: the impl's constant {} exceeds the trait's {}",
@@ -914,19 +1356,65 @@ fn bound_witness(
             ),
         ));
     }
-    let mut keys: BTreeSet<&String> = BTreeSet::new();
-    keys.extend(li.terms.keys());
-    keys.extend(lt.terms.keys());
-    for key in keys {
-        let ci = li.terms.get(key).copied().unwrap_or(0);
-        let ct = lt.terms.get(key).copied().unwrap_or(0);
-        if ci > ct {
-            let shown = display(key);
-            return Some((
+    for atom in &d_atoms {
+        let atom = atom.as_str();
+        if !plain_atom(atom) {
+            continue;
+        }
+        if d.leading_on_atom_ray(atom) <= 0 {
+            continue;
+        }
+        let admitted = ray_h.is_none_or(|forms| forms.iter().all(|f| f.admits_atom_ray(atom)));
+        if !admitted {
+            continue;
+        }
+        let shown = display(atom);
+        return Some(match (&linear, ray_has_h) {
+            (Some(_), false) => {
+                let ci = li.terms.get(&vec![atom.to_string()]).copied().unwrap_or(0);
+                let ct = lt.terms.get(&vec![atom.to_string()]).copied().unwrap_or(0);
+                (
+                    format!(
+                        "for large `{shown}`: the impl's coefficient {ci} exceeds the trait's {ct}"
+                    ),
+                    format!(
+                        "{shown} unbounded: the impl's `{dim_name}` outgrows the trait's promise"
+                    ),
+                )
+            }
+            _ => (
                 format!(
-                    "for large `{shown}`: the impl's coefficient {ci} exceeds the trait's {ct}"
+                    "for large `{shown}`: the impl's `{dim_name}` outgrows the trait's \
+                     bound along that ray{}",
+                    if ray_has_h {
+                        ", and the requires clauses admit such inputs"
+                    } else {
+                        ""
+                    }
                 ),
                 format!("{shown} unbounded: the impl's `{dim_name}` outgrows the trait's promise"),
+            ),
+        });
+    }
+    // The all-atoms ray only adds information beyond the axis rays when the
+    // difference is nonlinear or hypotheses ruled the axes out.
+    if d_plain && (linear.is_none() || ray_has_h) && d.leading_on_all_ray() > 0 {
+        let admitted = ray_h.is_none_or(|forms| forms.iter().all(|f| f.admits_all_ray()));
+        if admitted {
+            return Some((
+                format!(
+                    "for large equal values of every parameter: the impl's \
+                         `{dim_name}` outgrows the trait's bound along that ray{}",
+                    if ray_has_h {
+                        ", and the requires clauses admit such inputs"
+                    } else {
+                        ""
+                    }
+                ),
+                format!(
+                    "all parameters unbounded together: the impl's `{dim_name}` \
+                         outgrows the trait's promise"
+                ),
             ));
         }
     }
@@ -941,13 +1429,18 @@ fn bound_witness(
 /// `cost(mem <= 4)` under `mem = 0`.
 ///
 /// What is decided here, deliberately:
-/// * both bounds linearise — compared coefficient-wise over independent
-///   nonnegative atoms (`=` reads as its upper bound on both sides:
-///   exactness is checked nowhere (D-109) and the safety direction is `≤`);
-/// * anything that does not linearise, or overflows — not decided. The
-///   refusal needs a witness (a constant margin or a coefficient margin),
-///   so an undecidable pair passes and the remainder is named in D-119
-///   rather than filled with a syntactic guess.
+/// * both bounds expand to polynomials over independent nonnegative atoms
+///   (`=` reads as its upper bound on both sides: exactness is checked
+///   nowhere (D-109) and the safety direction is `≤`); products expand,
+///   so `(n + 1) * (n + 1)` and `n * n + 2 * n + 1` are the same bound;
+/// * a linear difference is decided under both sides' `requires` clauses
+///   when those linearise: Fourier–Motzkin proves the entailment or
+///   extracts a countermodel, which is re-checked with exact integer
+///   arithmetic before it refuses anything;
+/// * anything past the expansion caps, or overflowing — not decided. The
+///   refusal needs a witness (a verified countermodel, a constant margin,
+///   or a ray the requires admit), so an undecidable pair passes rather
+///   than being filled with a syntactic guess.
 ///
 /// Declared-vs-declared comparison needs no unit: both claims are read in
 /// the same declared-cost language whatever `time` finally measures. The
@@ -1005,9 +1498,15 @@ fn impl_cost_fits_trait(
                 let impl_bound = impl_bounds.iter().find(|(d, _)| d == dim).map(|(_, b)| b);
                 match impl_bound {
                     Some(ib) => {
-                        if let Some((clause, counterexample)) =
-                            bound_witness(ib, tb, &decl.params, &tsig.params, dim_name)
-                        {
+                        if let Some((clause, counterexample)) = bound_witness(
+                            ib,
+                            tb,
+                            &decl.params,
+                            &tsig.params,
+                            &decl.clauses.requires,
+                            &tsig.clauses.requires,
+                            dim_name,
+                        ) {
                             let mut diagnostic = Diagnostic::new(
                                 ErrorCode::Cost,
                                 ib.expr.span,

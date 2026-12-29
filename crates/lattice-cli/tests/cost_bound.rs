@@ -423,3 +423,180 @@ fn parameters_match_by_position_not_by_name() {
     );
     assert!(fits.status.success(), "{}", text(&fits));
 }
+
+/// §4.7, Block 7 (DEVIATIONS D-119): the comparison expands products to
+/// polynomials and decides the linear case under both sides' `requires`
+/// clauses. A refusal still needs a witness — a verified countermodel the
+/// requires admit, or a ray — never a coefficient guess.
+fn trait_program_req(
+    params: &str,
+    trait_req: Option<&str>,
+    trait_cost: &str,
+    impl_req: Option<&str>,
+    impl_cost: &str,
+) -> String {
+    let tr = trait_req.map_or(String::new(), |r| format!("    requires {r}\n"));
+    let ir = impl_req.map_or(String::new(), |r| format!("    requires {r}\n"));
+    format!(
+        "pub trait T {{\n  fn m({params}) -> u64\n{tr}    eff() cost(time <= {trait_cost}, work <= 10, mem = 0);\n}}\n\npub struct P {{ pub x: u64 }}\n\nimpl T for P {{\n  fn m({params}) -> u64\n{ir}    eff() cost(time <= {impl_cost}, work <= 10, mem = 0)\n  {{\n    self.x\n  }}\n}}\n"
+    )
+}
+
+const AB: &str = "&self, a: u64, b: u64";
+const N1: &str = "&self, n: u64";
+
+#[test]
+fn a_requires_clause_saves_a_correlated_linear_bound() {
+    // `2a` against `a + b` refuses coefficient-wise (Block 4's named false
+    // refuse); under `a <= b` it fits on every admitted input.
+    let o = check(
+        "req-saves",
+        &trait_program_req(AB, None, "a + b", Some("a <= b"), "2 * a"),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn the_trait_side_requires_clause_saves_it_too() {
+    let o = check(
+        "req-trait-side",
+        &trait_program_req(AB, Some("a <= b"), "a + b", None, "2 * a"),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn a_requires_excluding_zero_inputs_kills_the_constant_witness() {
+    // `5n + 100` against `10n` has a constant margin at zero — and `n >= 100`
+    // excludes zero; there `5n + 100 <= 10n` holds.
+    let o = check(
+        "req-kills-zero",
+        &trait_program_req(N1, None, "10 * n", Some("n >= 100"), "5 * n + 100"),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn a_requires_that_admits_an_exceeding_input_refuses_with_the_countermodel() {
+    // Same pair under `n >= 1`: `n = 1` is admitted and exceeds (105 > 10),
+    // so the refusal names the verified point, not a margin at inputs the
+    // requires exclude.
+    let o = check(
+        "req-countermodel",
+        &trait_program_req(N1, None, "10 * n", Some("n >= 1"), "5 * n + 100"),
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("requires admitted"), "{out}");
+    assert!(out.contains("n = 1"), "{out}");
+}
+
+#[test]
+fn a_too_weak_requires_refuses_with_a_countermodel() {
+    // `a <= 100 * b` does not cover `2a <= a + b`: at `a = 2, b = 1` the
+    // impl bound admits one unit the trait never promised.
+    let o = check(
+        "req-too-weak",
+        &trait_program_req(AB, None, "a + b", Some("a <= 100 * b"), "2 * a"),
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("exceeds the trait bound by"), "{out}");
+}
+
+#[test]
+fn equal_quadratic_bounds_agree_after_expansion() {
+    // Block 4 atomised the product whole and refused this equal pair.
+    let o = check(
+        "quad-equal",
+        &trait_program_req(N1, None, "(n + 1) * (n + 1)", None, "n * n + 2 * n + 1"),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn a_wider_quadratic_bound_is_refused_along_the_ray() {
+    let o = check(
+        "quad-wider",
+        &trait_program_req(N1, None, "n * n + 10", None, "2 * n * n"),
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("n unbounded"), "{out}");
+    assert!(out.contains("outgrows"), "{out}");
+}
+
+#[test]
+fn a_correlated_quadratic_fit_is_not_refused() {
+    // `2n <= n*n + 1` for every `n >= 0`; a coefficient-wise reading of the
+    // monomials would refuse the `n` term outright.
+    let o = check(
+        "quad-correlated-fit",
+        &trait_program_req(N1, None, "n * n + 1", None, "2 * n"),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn a_quadratic_widening_under_a_bounding_requires_is_accepted() {
+    // `2 * n * n` widens `n * n + 10` in general, but `n <= 3` bounds the
+    // ray the refusal would ride on (at `n = 3`: 18 <= 19).
+    let o = check(
+        "quad-bounded",
+        &trait_program_req(N1, None, "n * n + 10", Some("n <= 3"), "2 * n * n"),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn a_mixed_quadratic_widening_is_refused_along_the_diagonal() {
+    // `(a + b)^2` against `a^2 + b^2 + 1`: no axis ray exceeds (the `2ab`
+    // term vanishes on both), the diagonal does.
+    let o = check(
+        "quad-diagonal",
+        &trait_program_req(AB, None, "a * a + b * b + 1", None, "(a + b) * (a + b)"),
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("unbounded together"), "{out}");
+}
+
+#[test]
+fn a_tied_atom_is_not_sent_to_infinity() {
+    // `5 * (n % 2)` never exceeds `10`: the `%` atom is tied to `n` and
+    // bounded by it, so no ray or countermodel may treat it as free
+    // (Block 4 refused this pair on the atom's coefficient).
+    let o = check(
+        "tied-atom",
+        &trait_program_req(N1, None, "10", None, "5 * (n % 2)"),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn an_opaque_requires_falls_back_to_the_ray_witness() {
+    // A disjunctive requires is opaque to the lineariser: no hypothesis is
+    // read, and the comparison falls back to Block 4's ray — which refuses
+    // here although `a <= b || a == 0` would save the bound. The fallback
+    // is the named remainder, not a countermodel claim.
+    let o = check(
+        "req-opaque",
+        &trait_program_req(AB, None, "a + b", Some("a <= b || a == 0u64"), "2 * a"),
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("outgrows"), "{out}");
+    assert!(!out.contains("requires admitted"), "{out}");
+}
