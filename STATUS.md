@@ -6,7 +6,7 @@
 История — `git log`, расхождения — [`DEVIATIONS.md`](DEVIATIONS.md), замеры —
 [`docs/BENCH.md`](docs/BENCH.md).
 
-Открытых расхождений со спекой — **58** записей (12 «не сделано», 39 «частично», 7 «осознанно») при 64 закрытых. Это покрытие функциональности, а не классы тихих ошибок
+Открытых расхождений со спекой — **58** записей (12 «не сделано», 39 «частично», 7 «осознанно») при 65 закрытых. Это покрытие функциональности, а не классы тихих ошибок
 исполнителей: известных расхождений трёх исполнителей (интерпретатор, машинный
 код, native) в дереве нет, и это утверждение проверяется, а не заявляется —
 `scripts/cross-check.sh`, `scripts/tri-check.sh` и `lat test --backend all`
@@ -20,7 +20,7 @@
 предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
 со сравнением текста ловушки и числа шагов
 (`crates/lattice-vm/tests/op_semantics.rs`, 0.42 s). **Выборка** — прогон трёх
-исполнителей на девяти бенчмарках, 1369 тестах и 14 161 кейсе конформанса: она
+исполнителей на девяти бенчмарках, 1372 тестах и 14 161 кейсе конформанса: она
 ловит соединения (рёбра, кадры, арена, границы `Vec`), которых матрица не
 покрывает. Нативная нога держится на объявленном предположении, что LLVM верно
 реализует свой IR. Первый же прогон матрицы нашёл расхождение, которого не
@@ -31,7 +31,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **202** `.rs` файлам |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1369 passed, 0 failed, 98 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
+| `cargo test --workspace --offline --all-targets` | **1372 passed, 0 failed, 98 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
 | `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |

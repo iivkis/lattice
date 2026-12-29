@@ -3659,6 +3659,10 @@ struct FoldSpec {
     /// This fold is the function's result-producing tail.  Its `done` paths
     /// are therefore function exits, not merely loop exits.
     function_result: bool,
+    /// Outer bindings the body assigns: loop state that the program did not
+    /// name in the head, carried as region parameters (D-64 for `for`/`while`,
+    /// D-116 for the explicit `fold`, which used to drop the assignment).
+    carried: Vec<(String, Type)>,
 }
 
 // `module` and `ctx` carry the lowering context that later stages (`stream`
@@ -9458,6 +9462,12 @@ impl<'a> Lowerer<'a> {
                     let t = self.lower_expr(v)?;
                     args.push(self.materialise(&t));
                 }
+                // A `fold` exit carries its result first and the body's
+                // assignments to outer bindings after it; a `break` out of the
+                // body owes the same tail or the exit parameters stay unbound.
+                if self.fold_specs.last().is_some_and(|s| s.kind == "fold") {
+                    args.extend(self.carried_args());
+                }
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Jmp { target, args });
                 Ok(Typed::never(*span))
@@ -9528,6 +9538,7 @@ impl<'a> Lowerer<'a> {
                     args.push(value);
                 }
                 self.fold_step(assigns, *span);
+                args.extend(self.carried_args());
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Jmp { target: head, args });
                 Ok(Typed::never(*span))
@@ -9587,13 +9598,9 @@ impl<'a> Lowerer<'a> {
                     self.check_return_ensures(std::slice::from_ref(value), *span);
                 }
                 let cur = self.regions[self.cur].id;
-                self.set_term(
-                    cur,
-                    Terminator::Jmp {
-                        target: exit,
-                        args: vec![arg],
-                    },
-                );
+                let mut args = vec![arg];
+                args.extend(self.carried_args());
+                self.set_term(cur, Terminator::Jmp { target: exit, args });
                 Ok(Typed::never(*span))
             }
             Stmt::Yield { value, span } => {
@@ -19524,6 +19531,7 @@ impl<'a> Lowerer<'a> {
             function_result: self.function_tail_fold
                 && self.fold_specs.is_empty()
                 && matches!(self.ctx.last(), Some(Ctx::Fn)),
+            carried: Vec::new(),
         });
         let entry_hyps = vec![lo_lin.clone().sub(&hi_lin)];
         self.loop_entry_obligations(
@@ -19878,6 +19886,37 @@ impl<'a> Lowerer<'a> {
         self.env.iter().rposition(|scope| scope.contains_key(name))
     }
 
+    /// The current values of the innermost loop's carried locals, in head
+    /// order.
+    ///
+    /// A `next` jumps to the head and a `done` to the exit, and both regions
+    /// carry these locals as parameters: passing the body's values here is what
+    /// makes the assignment visible to the following iteration and to the code
+    /// after the loop (D-116).
+    fn carried_args(&mut self) -> Vec<ValueId> {
+        let carried = self
+            .fold_specs
+            .last()
+            .map(|spec| spec.carried.clone())
+            .unwrap_or_default();
+        let mut args = Vec::new();
+        for (name, _) in &carried {
+            let Some(binding) = self.lookup(name).cloned() else {
+                continue;
+            };
+            let value = match binding.op.clone() {
+                Operand::Value(value) => value,
+                Operand::Lit(_) => self.materialise(&Typed {
+                    op: binding.op,
+                    ty: binding.ty,
+                    label: binding.label,
+                }),
+            };
+            args.push(value);
+        }
+        args
+    }
+
     /// Rebind the enclosing binding of a loop's carried local to the value the
     /// exit parameter holds, in the scope recorded by `binding_scope` before
     /// the loop declared its parameters.
@@ -19962,6 +20001,7 @@ impl<'a> Lowerer<'a> {
             function_result: self.function_tail_fold
                 && self.fold_specs.is_empty()
                 && matches!(self.ctx.last(), Some(Ctx::Fn)),
+            carried: Vec::new(),
         });
         let entry_hyps = constraints_of(cond, true).unwrap_or_default();
         self.loop_entry_obligations(
@@ -20250,6 +20290,23 @@ impl<'a> Lowerer<'a> {
                 st.ty.clone().unwrap_or_else(|| t.ty.clone()),
             ));
         }
+        // An outer binding the body assigns is loop state too (D-116). The
+        // explicit `fold` used to record the assignment for the proof and then
+        // drop it at the back edge and at the exit: the iteration after it and
+        // the code after the loop read the pre-loop value, which is a silently
+        // wrong answer (`let mut total = 0; fold … { total = total + 1; next … }
+        // … total` answered `0`). `for`/`while` already carry these (D-64); the
+        // head of a `fold` now does the same, so the name has one value on every
+        // path — the body's.
+        let mut carried = self.loop_carried_locals(body);
+        carried.retain(|(name, _)| !slot_tys.iter().any(|(n, _)| n == name));
+        // Where each name lives *before* the head declares its parameters: that
+        // is the binding the code after the loop reads (D-64).
+        let carried_home: Vec<Option<usize>> = carried
+            .iter()
+            .map(|(name, _)| self.binding_scope(name))
+            .collect();
+        let carried_init = self.snapshot_state(&carried);
         let decay = match meas.map(|(_, d)| d.as_str()) {
             Some("HALF") | Some("half") => Decay::Half,
             _ => Decay::Linear,
@@ -20319,6 +20376,7 @@ impl<'a> Lowerer<'a> {
             function_result: self.function_tail_fold
                 && self.fold_specs.is_empty()
                 && matches!(self.ctx.last(), Some(Ctx::Fn)),
+            carried: carried.clone(),
         });
         let head = self.new_region("fold.head");
         let body_r = self.new_region("fold.body");
@@ -20332,11 +20390,13 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         let pre = self.regions[self.cur].id;
+        let mut entry_args = slot_vals.clone();
+        entry_args.extend(carried_init);
         self.set_term(
             pre,
             Terminator::Jmp {
                 target: head,
-                args: slot_vals.clone(),
+                args: entry_args,
             },
         );
         self.cur = self.index_of(head);
@@ -20345,6 +20405,12 @@ impl<'a> Lowerer<'a> {
             let pv = self.fresh_value();
             self.regions[self.cur].params.push((pv, ty.clone()));
             params.push(pv);
+        }
+        let mut carried_params = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_params.push(pv);
         }
         self.set_term(
             head,
@@ -20372,11 +20438,24 @@ impl<'a> Lowerer<'a> {
             // permission (D-90).
             self.mark_mutable(name, true);
         }
+        // A carried local is the *same* binding seen from the body's scope, so
+        // it inherits `mut` from the binding it shadows (D-90): without this a
+        // `let mut total` is writable everywhere except inside the loop that
+        // carries it. Its entry value is gone — the head parameter is the
+        // body's value (D-76).
+        for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            self.invalidate_value_facts(name);
+            let mutable = self.lookup(name).is_some_and(|b| b.mutable);
+            self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            if mutable {
+                self.mark_mutable(name, true);
+            }
+        }
         // The slots' own ranges (an unsigned slot is `>= 0`) so that a
         // counterexample reads `i=0, n=0` rather than `i=-1`, and so the
         // decrease goal is not proved by a spurious negative state.
         let saved_hyps = self.hyps.len();
-        for (name, ty) in slot_tys.iter() {
+        for (name, ty) in slot_tys.iter().chain(carried.iter()) {
             self.push_binding_facts(name, ty);
         }
         if let Some(inv) = inv {
@@ -20391,6 +20470,7 @@ impl<'a> Lowerer<'a> {
         self.loop_exit = Some(exit);
         let body_res = self.with_loop_invariant(inv, |this| this.lower_block(body));
         let state_after = self.snapshot_state(&slot_tys);
+        let carried_after = self.snapshot_state(&carried);
         let current = self.regions[self.cur].id;
         let barriers: Vec<RegionId> = [self.loop_head, self.loop_exit]
             .into_iter()
@@ -20423,11 +20503,13 @@ impl<'a> Lowerer<'a> {
             // with the old head parameters.  Ordinary assignments therefore
             // have both a runtime effect and a checked proof obligation.
             let cur = self.regions[self.cur].id;
+            let mut back_args = state_after;
+            back_args.extend(carried_after);
             self.set_term(
                 cur,
                 Terminator::Jmp {
                     target: head,
-                    args: state_after,
+                    args: back_args,
                 },
             );
         }
@@ -20438,6 +20520,15 @@ impl<'a> Lowerer<'a> {
             self.fold_results.insert(pv, done_paths);
         }
         self.regions[self.cur].params.push((pv, result_ty.clone()));
+        // The exit parameters come after the result, in head order, so every
+        // `done` passes its own values and the code after the loop reads them.
+        let mut carried_exit = Vec::new();
+        for (_, ty) in &carried {
+            let cv = self.fresh_value();
+            self.regions[self.cur].params.push((cv, ty.clone()));
+            carried_exit.push(cv);
+        }
+        self.rebind_carried(&carried_home, &carried, &carried_exit);
         Ok(Typed {
             op: Operand::Value(pv),
             ty: result_ty,
