@@ -68,6 +68,7 @@ pub const ALL: &[&str] = &[
     "FMT_FLOAT",
     "FMT_SPEC",
     "FMT_UNSUPPORTED",
+    "FNPTR_UNEXECUTED",
     "FORMAT",
     "FREESTANDING_ALLOC",
     "GLOB",

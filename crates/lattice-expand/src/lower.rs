@@ -16357,20 +16357,20 @@ impl<'a> Lowerer<'a> {
                                 callee.span,
                                 format!(
                                     "`{name}` has type `{}`, which is not callable; a call needs \
-                                     a function or a `FnPtr`",
+                                     a named function",
                                     b.ty.describe()
                                 ),
                             )
                             .with_subcode("NOT_CALLABLE"));
                         }
-                        (
-                            name.clone(),
-                            format!("fnptr:{name}"),
-                            None,
-                            explicit.clone(),
-                            false,
-                            None,
-                        )
+                        // A closure literal is typed `FnPtr`, and a `FnPtr`
+                        // value has no representation in either executor: the
+                        // call used to synthesize `fnptr:{name}`, a symbol
+                        // nothing emits (`E5005/VM: no such function fnptr:f`
+                        // and `undefined value '@lat_fnptr_f'` on the native
+                        // leg). Refusing here is the difference between a
+                        // diagnostic and a crash (D-93, D-108).
+                        return Err(fnptr_unexecuted(callee.span, &format!("`{name}`")));
                     } else if let Some((en, vn)) = self.variant_of(path) {
                         return self.lower_variant_call(&en, &vn, args, explicit, span);
                     } else if let Some(sig) = self.table.function(&self.module, path) {
@@ -16466,13 +16466,19 @@ impl<'a> Lowerer<'a> {
                         ErrorCode::Type,
                         callee.span,
                         format!(
-                            "an expression of type `{}` is not callable; a call needs a function \
-                             or a `FnPtr` (a block followed by `(` is a call of the block, not a \
+                            "an expression of type `{}` is not callable; a call needs a named \
+                             function (a block followed by `(` is a call of the block, not a \
                              new statement)",
                             t.ty.describe()
                         ),
                     )
                     .with_subcode("NOT_CALLABLE"));
+                }
+                if head_name(&t.ty) == "FnPtr" {
+                    return Err(fnptr_unexecuted(
+                        callee.span,
+                        &format!("`{}`", expr_text(callee)),
+                    ));
                 }
                 let base = self.materialise(&t);
                 (
@@ -18276,6 +18282,15 @@ impl<'a> Lowerer<'a> {
                 // became `Builtin("Vec::nonsense")` — a symbol no backend
                 // defines, typed `?`, accepted by `check` and fatal only at run
                 // time (1.1). Refuse it where the name is still a name.
+                if head == "FnPtr" {
+                    // `f.call(x)` used to become `Builtin("FnPtr::call")` — the
+                    // same phantom-symbol class as 1.1, on a head that has no
+                    // methods at all.
+                    return Err(fnptr_unexecuted(
+                        span,
+                        &format!("`{name}` on a closure value"),
+                    ));
+                }
                 if builtin_container_head(&head) {
                     // `Vec::as_slice` was the case that made this a bug rather
                     // than a typo: `check` accepted it and both executors
@@ -21600,4 +21615,23 @@ fn builtin_container_head(head: &str) -> bool {
             | "Bytes"
             | "Str"
     )
+}
+
+/// A closure is a value the front end can only *inline*, and only where it plans
+/// the call itself (`par_map`/`par_reduce` take named functions). Calling a value
+/// of type `FnPtr` therefore has no executor in this build: the call lowers to a
+/// symbol nothing emits, which `check` used to accept and both backends then
+/// failed on (D-93). The refusal says what to do instead.
+fn fnptr_unexecuted(span: Span, what: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Erasure,
+        span,
+        format!(
+            "calling {what} has no executor in this build: a closure is a `FnPtr` value, the \
+             call lowers to a symbol no backend emits, and both legs fail at run time (D-93). \
+             Call the closure where it is written, or pass a named function to `par_map` / \
+             `par_reduce`"
+        ),
+    )
+    .with_subcode("FNPTR_UNEXECUTED")
 }
