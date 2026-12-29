@@ -2826,6 +2826,92 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
     Ok(OK)
 }
 
+/// `--types --write` may not write a rewrite it cannot prove
+/// (`docs/TYPES.md` §3 C item 2). The proof is the one the mode promises: the
+/// rewritten program has the same SSMF, byte for byte, and `lat check` is still
+/// clean. When either fails, the alias edits are dropped and every finding is
+/// reported with the reason — a refusal, not a silent partial rewrite.
+fn checked_aliases(
+    path: &str,
+    src: &str,
+    opts: rewrite::Options,
+    full: rewrite::Outcome,
+    args: &Args,
+) -> rewrite::Outcome {
+    let base = rewrite::rewrite(
+        src,
+        rewrite::Options {
+            types: false,
+            ..opts
+        },
+    );
+    if full.text == base.text {
+        return full;
+    }
+    let Ok(st) = settings_for(args) else {
+        // No settings, no analysis: the rewrite stays unproven and is refused.
+        let mut refused = base;
+        refused.types = full.types;
+        for f in &mut refused.types {
+            if f.blocked.is_none() {
+                f.blocked =
+                    Some("the manifest is not readable, so the rewrite is unproven".to_string());
+            }
+        }
+        return refused;
+    };
+    let before = pipeline::analyze(path, src, &opts_for(&st));
+    let after = pipeline::analyze(path, &full.text, &opts_for(&st));
+    let why = if !after.diagnostics.is_empty() {
+        Some(format!(
+            "`lat check` rejects it: {}",
+            after
+                .diagnostics
+                .first()
+                .map(|d| d.message.clone())
+                .unwrap_or_default()
+        ))
+    } else if ssmf_view(&before.core) != ssmf_view(&after.core) {
+        Some("the SSMF of the program would change".to_string())
+    } else {
+        None
+    };
+    let Some(why) = why else {
+        return full;
+    };
+    // The whole file is refused; then each candidate is tried alone, so a
+    // finding is explained by its own name rather than by the first one that
+    // broke the program.
+    let opts = opts_for(&st);
+    let mut refused = base;
+    refused.types = full.types;
+    let mut index = 0usize;
+    for f in &mut refused.types {
+        if f.blocked.is_some() {
+            continue;
+        }
+        let own = rewrite::alias_only(src, index)
+            .map(|t| pipeline::analyze(path, &t, &opts))
+            .and_then(|a| {
+                if !a.diagnostics.is_empty() {
+                    Some(format!(
+                        "`lat check` rejects it: {}",
+                        a.diagnostics[0].message
+                    ))
+                } else if ssmf_view(&a.core) != ssmf_view(&before.core) {
+                    Some("the SSMF of the program would change".to_string())
+                } else {
+                    None
+                }
+            });
+        index += 1;
+        // A name that is fine alone but not together with the others is
+        // reported as such: the file is one program, not a set of findings.
+        f.blocked = Some(own.unwrap_or_else(|| why.clone()));
+    }
+    refused
+}
+
 fn cmd_format(args: &Args) -> Result<i32, CliError> {
     let path = input(args)?.to_string();
     if args.flag("ssmf") {
@@ -2848,7 +2934,10 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         types: args.flag("types"),
     };
     if opts.any() {
-        let outcome = rewrite::rewrite(&src, opts);
+        let mut outcome = rewrite::rewrite(&src, opts);
+        if opts.types {
+            outcome = checked_aliases(&path, &src, opts, outcome, args);
+        }
         let report = rewrite::report(&path, &outcome, !outcome.changes.is_empty());
         if args.flag("check") {
             // A refusal (the file does not parse) is reported even when nothing
@@ -2857,7 +2946,12 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
             if !report.is_empty() {
                 print!("{report}");
             }
-            let findings = outcome.changes.len() + outcome.types.len();
+            // Only a change the mode is willing to make is a rejection: a
+            // finding it has already refused to name (``blocked``) is reported
+            // above, but `--check` may not demand a rewrite the same run would
+            // decline to write (`docs/TYPES.md` §3 C item 2).
+            let findings = outcome.changes.len()
+                + outcome.types.iter().filter(|f| f.blocked.is_none()).count();
             if findings == 0 {
                 return Ok(OK);
             }
@@ -2876,8 +2970,11 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         if args.flag("write") {
             if outcome.text != src {
                 std::fs::write(&path, &outcome.text).map_err(|e| io_error(&path, "write", &e))?;
-                print!("{report}");
             }
+            // A refusal is printed even though nothing was written: "we did not
+            // touch it" has a reason, and silence would read as "it was already
+            // in normal form".
+            print!("{report}");
             return Ok(OK);
         }
         print!("{}", outcome.text);

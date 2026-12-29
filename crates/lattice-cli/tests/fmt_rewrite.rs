@@ -191,3 +191,88 @@ fn the_default_mode_is_still_the_whitespace_canonicaliser() {
     assert_ne!(once, messy);
     assert!(!once.contains("requires true"), "{once}");
 }
+
+/// The type normal form, accepted: two fields spelled the same composite type
+/// become one name, and the program is the same program — same SSMF, `lat check`
+/// clean, same answer (`docs/TYPES.md` §3 C item 2).
+#[test]
+fn a_repeated_type_becomes_one_name_and_the_program_is_unchanged() {
+    const TYPES: &str = r#"/// Two fields that spell the same composite type.
+pub struct Pair {
+  a: Result[(), FmtErr],
+  b: Result[(), FmtErr],
+}
+
+pub enum FmtErr { OutOfMemory, InvalidValue }
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 2, work <= 2, mem <= 8)
+{
+  0
+}
+"#;
+    let p = scratch("types", TYPES);
+    let before_core = ssmf(&p);
+    let check = lat(&["format", "--types", "--check", p.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(1), "{}", text(&check));
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), TYPES);
+    assert!(
+        text(&check).contains("alias `ResultFmtErr`"),
+        "{}",
+        text(&check)
+    );
+    let w = lat(&["format", "--types", "--write", p.to_str().unwrap()]);
+    assert_eq!(w.status.code(), Some(0), "{}", text(&w));
+    let after = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        after.starts_with("pub type ResultFmtErr = Result[(), FmtErr];\n"),
+        "{after}"
+    );
+    assert!(
+        after.contains("  a: ResultFmtErr,\n  b: ResultFmtErr,\n"),
+        "{after}"
+    );
+    assert_eq!(ssmf(&p), before_core, "the SSMF changed: {after}");
+    let check_after = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(check_after.status.code(), Some(0), "{}", text(&check_after));
+    // Idempotent: the second pass has nothing to do.
+    let again = lat(&["format", "--types", "--check", p.to_str().unwrap()]);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), after);
+}
+
+/// The type normal form, refused: naming this type would not keep `lat check`
+/// clean (the checker does not see variants through a `type` name), so the mode
+/// reports the finding and writes nothing.
+#[test]
+fn a_rewrite_that_would_break_the_check_is_reported_not_written() {
+    const MATCHED: &str = r#"/// Two functions returning the same composite type, and a `match` on it.
+pub fn maybe(x: u64) -> Option[u64]
+  eff() cost(time <= 1, work <= 1, mem = 0)
+{
+  Some(x)
+}
+
+pub fn nothing(x: u64) -> Option[u64]
+  eff() cost(time <= 1, work <= 1, mem = 0)
+{
+  None
+}
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match maybe(1u64) {
+    Some(v) => v as i64,
+    None => 0,
+  }
+}
+"#;
+    let p = scratch("types_refused", MATCHED);
+    let w = lat(&["format", "--types", "--write", p.to_str().unwrap()]);
+    assert_eq!(w.status.code(), Some(0), "{}", text(&w));
+    assert_eq!(std::fs::read_to_string(&p).unwrap(), MATCHED);
+    let out = text(&w);
+    assert!(out.contains("not aliasable"), "{out}");
+    assert!(out.contains("`lat check` rejects it"), "{out}");
+}

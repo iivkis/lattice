@@ -56,6 +56,8 @@ pub enum ChangeKind {
     Requires,
     /// An `ensures true` line was inserted.
     Ensures,
+    /// A repeated composite type was named once and its uses replaced.
+    Alias,
 }
 
 impl ChangeKind {
@@ -64,6 +66,7 @@ impl ChangeKind {
             ChangeKind::Derived => "derived",
             ChangeKind::Requires => "requires",
             ChangeKind::Ensures => "ensures",
+            ChangeKind::Alias => "alias",
         }
     }
 }
@@ -91,6 +94,11 @@ pub struct TypeFinding {
     pub tokens: usize,
     /// How many times this exact type is written in the file.
     pub repeats: usize,
+    /// Why naming this type at module scope would not resolve, when it would
+    /// not (`Self`, a generic parameter). `None` means "aliasable".
+    pub blocked: Option<String>,
+    /// The byte ranges of every occurrence, in source order.
+    spans: Vec<Span>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +157,9 @@ pub fn rewrite(src: &str, opts: Options) -> Outcome {
     } else {
         Vec::new()
     };
+    if opts.types {
+        plan_aliases(src, &types, &parsed.program.items, &mut edits);
+    }
     for item in &parsed.program.items {
         let ItemKind::Fn(decl) = &item.kind else {
             continue;
@@ -380,6 +391,38 @@ fn leading_ws(src: &str, at: u32) -> String {
         .collect()
 }
 
+/// `docs/TYPES.md` §3 B: the forms the language spells without a name.
+/// `Cap`/`Ptr`/`Region`/`LockLevel`/`CellTicket`/`Escrow`/`Mmio` are the handle
+/// types the type table itself treats as leaves (`TypeTable::owns`), and
+/// `Fin`/`Nat` are scalars of §5 — none of them is a wall however often it is
+/// written.
+fn is_atomic_type(parts: &[(String, Span)]) -> bool {
+    let mut i = 0;
+    while matches!(
+        parts.get(i).map(|(s, _)| s.as_str()),
+        Some("&") | Some("own") | Some("mut")
+    ) {
+        i += 1;
+    }
+    matches!(
+        parts.get(i).map(|(s, _)| s.as_str()),
+        Some("[")
+            | Some("Arr")
+            | Some("Vec")
+            | Some("String")
+            | Some("&str")
+            | Some("Fin")
+            | Some("Nat")
+            | Some("Cap")
+            | Some("Ptr")
+            | Some("Region")
+            | Some("LockLevel")
+            | Some("CellTicket")
+            | Some("Escrow")
+            | Some("Mmio")
+    )
+}
+
 /// The type normal form check: every type in a signature or a field is either
 /// atomic or a name, so the two ways of failing are "too long to read" and
 /// "written more than once".
@@ -388,83 +431,130 @@ fn type_findings(
     tokens: &[Token],
     items: &[lattice_ast::surface::Item],
 ) -> Vec<TypeFinding> {
-    use lattice_ast::surface::{ItemKind, Type};
-    let mut seen: Vec<(String, u32, usize)> = Vec::new();
-    let push = |src: &str, tokens: &[Token], ty: &Type, seen: &mut Vec<(String, u32, usize)>| {
-        let spellings = type_spellings(src, tokens, ty.span);
-        let n = spellings.len();
+    use lattice_ast::surface::{GenericParam, ImplItem, ItemKind, TraitItem, Type};
+    /// One spelling, accumulated over the whole file.
+    struct Seen {
+        text: String,
+        tokens: usize,
+        line: u32,
+        spans: Vec<Span>,
+        blocked: Option<String>,
+    }
+    let mut seen: Vec<Seen> = Vec::new();
+    fn record(
+        src: &str,
+        tokens: &[Token],
+        ty: &Type,
+        generics: &std::collections::BTreeSet<String>,
+        seen: &mut Vec<Seen>,
+    ) {
+        let parts = type_parts(src, tokens, ty.span);
+        let n = parts.len();
         // `docs/TYPES.md` §3 B: a signature is atomic or a name. The atomic
         // forms are exactly the ones the language gives a literal notation for,
-        // so they are never "a wall" and never a finding.
-        let atomic = matches!(
-            spellings.first().map(|s| s.as_str()),
-            Some("&") | Some("[") | Some("Arr") | Some("Vec") | Some("String") | Some("&str")
-        );
-        if n < 4 || atomic {
+        // so they are never "a wall" and never a finding; a borrow or an `own`
+        // in front of one does not make it a wall either.
+        if n < 4 || is_atomic_type(&parts) {
             return;
         }
-        let text = spellings.join(" ");
-        match seen.iter_mut().find(|(t, _, _)| *t == text) {
-            Some(entry) => entry.2 += 1,
-            None => seen.push((text, line_of(src, ty.span.start), 1)),
+        // Canonical spelling, not the spaced token run: the report, the alias
+        // declaration and the replacement all have to say the same thing.
+        let text = render_from_text(
+            &parts
+                .iter()
+                .map(|(s, _)| s.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
+        let span = Span::new(
+            parts.first().map(|(_, s)| s.start).unwrap_or(ty.span.start),
+            parts.last().map(|(_, s)| s.end).unwrap_or(ty.span.end),
+        );
+        let blocked = if parts.iter().any(|(s, _)| s == "Self") {
+            Some("mentions `Self`, which a module-level `type` has no binding for".to_string())
+        } else if parts.iter().any(|(s, _)| generics.contains(s)) {
+            Some("mentions a generic parameter of its item".to_string())
+        } else {
+            None
+        };
+        match seen.iter_mut().find(|entry| entry.text == text) {
+            Some(entry) => entry.spans.push(span),
+            None => seen.push(Seen {
+                text,
+                tokens: n,
+                line: line_of(src, span.start),
+                spans: vec![span],
+                blocked,
+            }),
         }
+    }
+    let names = |g: &lattice_ast::surface::Generics| {
+        g.params
+            .iter()
+            .map(|p| match p {
+                GenericParam::Type(id, _) | GenericParam::Const(id, _) => id.name.clone(),
+                GenericParam::Lifetime(l, _) => format!("'{l}"),
+            })
+            .collect::<std::collections::BTreeSet<String>>()
     };
     for item in items {
         match &item.kind {
             ItemKind::Fn(f) => {
+                let g = names(&f.generics);
                 for p in &f.params {
                     if let Some(t) = p.ty() {
-                        push(src, tokens, t, &mut seen);
+                        record(src, tokens, t, &g, &mut seen);
                     }
                 }
                 if let Some(r) = &f.ret {
                     for c in &r.components {
-                        push(src, tokens, &c.ty, &mut seen);
+                        record(src, tokens, &c.ty, &g, &mut seen);
                     }
                 }
             }
             ItemKind::Struct(st) => {
+                let g = names(&st.generics);
                 for field in &st.fields {
-                    push(src, tokens, &field.ty, &mut seen);
+                    record(src, tokens, &field.ty, &g, &mut seen);
                 }
             }
             ItemKind::Enum(en) => {
+                let g = names(&en.generics);
                 for variant in &en.variants {
                     for t in &variant.payload {
-                        push(src, tokens, t, &mut seen);
+                        record(src, tokens, t, &g, &mut seen);
                     }
                 }
             }
             ItemKind::Trait(tr) => {
-                if let Some(eff) = &tr.clauses.eff {
-                    let _ = eff;
-                }
+                let g = names(&tr.generics);
                 for it in &tr.items {
-                    if let lattice_ast::surface::TraitItem::Fn(f) = it {
+                    if let TraitItem::Fn(f) = it {
                         for p in &f.params {
                             if let Some(t) = p.ty() {
-                                push(src, tokens, t, &mut seen);
+                                record(src, tokens, t, &g, &mut seen);
                             }
                         }
                         if let Some(r) = &f.ret {
                             for c in &r.components {
-                                push(src, tokens, &c.ty, &mut seen);
+                                record(src, tokens, &c.ty, &g, &mut seen);
                             }
                         }
                     }
                 }
             }
             ItemKind::Impl(im) => {
+                let g = names(&im.generics);
                 for it in &im.items {
-                    if let lattice_ast::surface::ImplItem::Fn(f) = it {
+                    if let ImplItem::Fn(f) = it {
                         for p in &f.params {
                             if let Some(t) = p.ty() {
-                                push(src, tokens, t, &mut seen);
+                                record(src, tokens, t, &g, &mut seen);
                             }
                         }
                         if let Some(r) = &f.ret {
                             for c in &r.components {
-                                push(src, tokens, &c.ty, &mut seen);
+                                record(src, tokens, &c.ty, &g, &mut seen);
                             }
                         }
                     }
@@ -474,27 +564,245 @@ fn type_findings(
         }
     }
     let mut out = Vec::new();
-    for (text, line, repeats) in seen {
-        let n = text.split_whitespace().count();
-        if n > TYPE_BUDGET {
+    for Seen {
+        text,
+        tokens,
+        line,
+        spans,
+        blocked,
+    } in seen
+    {
+        // The count is the token run's length, not the word count of the
+        // canonical spelling: `Option[u64]` is four tokens and one word
+        // (`docs/TYPES.md` §3 B counts tokens).
+        let kind = if tokens > TYPE_BUDGET {
+            Some(TypeFindingKind::Bloat)
+        } else if spans.len() > 1 {
+            Some(TypeFindingKind::Repeat)
+        } else {
+            None
+        };
+        if let Some(kind) = kind {
             out.push(TypeFinding {
                 line,
-                kind: TypeFindingKind::Bloat,
+                kind,
                 text,
-                tokens: n,
-                repeats,
-            });
-        } else if repeats > 1 {
-            out.push(TypeFinding {
-                line,
-                kind: TypeFindingKind::Repeat,
-                text,
-                tokens: n,
-                repeats,
+                tokens,
+                repeats: spans.len(),
+                blocked,
+                spans,
             });
         }
     }
     out
+}
+
+/// Name every repeated, aliasable composite type once and replace its uses.
+///
+/// Only types that resolve at module scope are rewritten: a type mentioning
+/// `Self` or a generic parameter of its item is reported and left alone, because
+/// a module-level `type` has no binding for either — naming it would not compile,
+/// and a rewrite that does not compile is not a rewrite.
+fn plan_aliases(
+    src: &str,
+    findings: &[TypeFinding],
+    items: &[lattice_ast::surface::Item],
+    edits: &mut Vec<Edit>,
+) {
+    use lattice_ast::surface::ItemKind;
+    let mut taken: Vec<String> = items
+        .iter()
+        .filter_map(|i| match &i.kind {
+            ItemKind::Fn(f) => Some(f.name.name.clone()),
+            ItemKind::Struct(s) => Some(s.name.name.clone()),
+            ItemKind::Enum(e) => Some(e.name.name.clone()),
+            ItemKind::Trait(t) => Some(t.name.name.clone()),
+            ItemKind::TypeAlias(a) => Some(a.name.name.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut declarations: Vec<String> = Vec::new();
+    for finding in findings {
+        if finding.kind != TypeFindingKind::Repeat || finding.blocked.is_some() {
+            continue;
+        }
+        // Already canonical: `type_findings` stores the spelling the whole
+        // mode speaks (`Result[(), FmtErr]`), so the declaration is that text.
+        let spelled = finding.text.clone();
+        let name = unique_name(&spelled, &taken);
+        taken.push(name.clone());
+        declarations.push(format!("pub type {name} = {spelled};"));
+        for span in &finding.spans {
+            edits.push(Edit {
+                start: span.start,
+                end: span.end,
+                replacement: name.clone(),
+                changes: vec![Change {
+                    kind: ChangeKind::Alias,
+                    line: line_of(src, span.start),
+                    function: name.clone(),
+                    why: format!(
+                        "`{spelled}` is written {} times in this module; it is named once",
+                        finding.repeats
+                    ),
+                }],
+            });
+        }
+    }
+    if declarations.is_empty() {
+        return;
+    }
+    let declarations = declarations.join("\n");
+    // A new anchor per declaration keeps the report readable and the pass
+    // idempotent: the anchor is the same spot on every run, and the second run
+    // finds nothing to name.
+    let at = alias_anchor(src) as u32;
+    edits.push(Edit {
+        start: at,
+        end: at,
+        replacement: format!("{declarations}\n\n"),
+        changes: vec![Change {
+            kind: ChangeKind::Alias,
+            line: line_of(src, at),
+            function: format!("{} declaration(s)", declarations.lines().count()),
+            why: "the named types follow `docs/TYPES.md` §3 B: a signature is atomic or a name"
+                .to_string(),
+        }],
+    });
+}
+
+/// The text with only one naming applied: the `index`-th finding that is
+/// aliasable, counting in report order. `None` when that finding is not a
+/// candidate.
+///
+/// The caller uses this to say *which* name broke the program: a whole-file
+/// refusal is one diagnostic, and a finding explained by another finding's
+/// diagnostic is not explained at all.
+pub fn alias_only(src: &str, index: usize) -> Option<String> {
+    let parsed = lattice_parser::parse_program(0, src);
+    if !parsed.diagnostics.is_empty() {
+        return None;
+    }
+    let (tokens, _) = lattice_parser::lex(src);
+    let findings = type_findings(src, &tokens, &parsed.program.items);
+    let aliasable: Vec<usize> = findings
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.kind == TypeFindingKind::Repeat && f.blocked.is_none())
+        .map(|(i, _)| i)
+        .collect();
+    let one = findings.into_iter().nth(*aliasable.get(index)?)?;
+    let mut edits = Vec::new();
+    plan_aliases(src, &[one], &parsed.program.items, &mut edits);
+    edits.sort_by_key(|e| e.start);
+    let mut text = src.to_string();
+    for edit in edits.iter().rev() {
+        text.replace_range(edit.start as usize..edit.end as usize, &edit.replacement);
+    }
+    Some(text)
+}
+
+/// A mechanical alias name: the constructor followed by its arguments, so
+/// `Option[u64]` becomes `OptionU64` and `Result[(), FmtErr]` becomes
+/// `ResultFmtErr` (`docs/TYPES.md` §3 C: the name is derived from the type, never
+/// chosen). A nested argument contributes only its head, and a name that is
+/// still too long falls back to `<Constructor><n>`; a collision is resolved the
+/// same way. Both fallbacks keep the rule mechanical.
+fn unique_name(spelled: &str, taken: &[String]) -> String {
+    let head_len = spelled
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(spelled.len());
+    let (head, rest) = spelled.split_at(head_len);
+    let mut parts = vec![head.to_string()];
+    let inner = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']'));
+    if let Some(inner) = inner {
+        let mut depth = 0i32;
+        let mut arg = String::new();
+        let mut args: Vec<String> = Vec::new();
+        for c in inner.chars() {
+            match c {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    args.push(std::mem::take(&mut arg));
+                    continue;
+                }
+                _ => {}
+            }
+            arg.push(c);
+        }
+        args.push(arg);
+        for a in args {
+            let a = a.trim();
+            if a.is_empty() || a == "()" {
+                continue;
+            }
+            let head_end = a
+                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(a.len());
+            let mut word = a[..head_end].to_string();
+            if let Some(last) = word.rsplit("::").next() {
+                word = last.to_string();
+            }
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                parts.push(format!("{}{}", first.to_uppercase(), chars.as_str()));
+            }
+        }
+    }
+    let base: String = parts.concat();
+    let base = if base.len() <= 32 {
+        base
+    } else {
+        head.to_string()
+    };
+    if !taken.contains(&base) {
+        return base;
+    }
+    for n in 2.. {
+        let candidate = format!("{base}{n}");
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("the ordinal loop always returns")
+}
+
+fn render_from_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut prev: Option<&str> = None;
+    for s in text.split(' ') {
+        let word = s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        let prev_word = prev.map(|p| p.chars().all(|c| c.is_alphanumeric() || c == '_'));
+        if (prev_word == Some(true) && word) || (prev == Some(",") && word) {
+            out.push(' ');
+        }
+        out.push_str(s);
+        prev = Some(s);
+    }
+    out
+}
+
+/// Where a `type` declaration goes: after the file's leading `//!` docs and
+/// `use`/`mod` lines, so the alias is defined before its first use in reading
+/// order.
+fn alias_anchor(src: &str) -> usize {
+    let mut at = 0usize;
+    let mut offset = 0usize;
+    for line in src.split_inclusive('\n') {
+        let t = line.trim_start();
+        if t.starts_with("//!")
+            || t.starts_with("use ")
+            || t.starts_with("mod ")
+            || t.trim().is_empty()
+        {
+            at = offset + line.len();
+        } else {
+            break;
+        }
+        offset += line.len();
+    }
+    at
 }
 
 /// The spellings of a *type*: the tokens from the type's start up to the first
@@ -505,7 +813,7 @@ fn type_findings(
 /// which is why the walk stops at the first depth-zero `,`/`)`/`>` instead. A
 /// `)` or `,` *inside* brackets belongs to the type (tuple, `Arr[T, n]`), so the
 /// depth is tracked rather than the spelling.
-fn type_spellings(src: &str, tokens: &[Token], span: Span) -> Vec<String> {
+fn type_parts(src: &str, tokens: &[Token], span: Span) -> Vec<(String, Span)> {
     let mut out = Vec::new();
     let mut depth: i32 = 0;
     for t in tokens
@@ -529,7 +837,7 @@ fn type_spellings(src: &str, tokens: &[Token], span: Span) -> Vec<String> {
             }
             _ => {}
         }
-        out.push(text);
+        out.push((text, t.span));
     }
     out
 }
@@ -589,8 +897,12 @@ pub fn report(path: &str, outcome: &Outcome, include_skips: bool) -> String {
             TypeFindingKind::Bloat => format!("type is {} tokens (budget {TYPE_BUDGET})", f.tokens),
             TypeFindingKind::Repeat => format!("type is written {} times in this file", f.repeats),
         };
+        let tail = match &f.blocked {
+            Some(why) => format!("not aliasable: {why}"),
+            None => "name it with a `type` alias (docs/TYPES.md §3 B)".to_string(),
+        };
         out.push_str(&format!(
-            "{path}:{}: type `{}` — {what}; name it with a `type` alias (docs/TYPES.md §3 B)\n",
+            "{path}:{}: type `{}` — {what}; {tail}\n",
             f.line, f.text
         ));
     }
@@ -725,7 +1037,7 @@ mod tests {
             .filter(|f| f.kind == TypeFindingKind::Repeat)
             .collect();
         assert_eq!(repeats.len(), 1, "{:?}", out.types);
-        assert_eq!(repeats[0].text, "Result [ ( ) , Self :: Error ]");
+        assert_eq!(repeats[0].text, "Result[(), Self::Error]");
         assert_eq!(repeats[0].repeats, 2);
         // `&[u8]` is atomic in `docs/TYPES.md` §3 B: no finding for it.
         assert!(
@@ -747,6 +1059,61 @@ mod tests {
         );
         assert!(
             out.types.iter().any(|f| f.kind == TypeFindingKind::Bloat),
+            "{:?}",
+            out.types
+        );
+    }
+
+    #[test]
+    fn a_repeated_type_is_named_once_and_its_uses_are_the_name() {
+        let src = "pub struct S {\n  a: Result[(), FmtErr],\n  b: Result[(), FmtErr],\n}\n";
+        let out = rewrite(
+            src,
+            Options {
+                types: true,
+                ..Options::default()
+            },
+        );
+        assert_eq!(out.changes.len(), 3, "{:?}", out.changes);
+        assert_eq!(
+            out.text,
+            "pub type ResultFmtErr = Result[(), FmtErr];\n\npub struct S {\n  a: ResultFmtErr,\n  b: ResultFmtErr,\n}\n",
+            "{}",
+            out.text
+        );
+        // The name is mechanical and the pass is idempotent.
+        let twice = rewrite(
+            &out.text,
+            Options {
+                types: true,
+                ..Options::default()
+            },
+        );
+        assert!(twice.changes.is_empty(), "{:?}", twice.changes);
+        assert_eq!(twice.text, out.text);
+    }
+
+    #[test]
+    fn a_type_that_mentions_self_is_reported_but_not_named() {
+        // A module-level `type` has no binding for `Self`, so naming this one
+        // would not compile; the finding says so instead (`docs/TYPES.md` §3 C).
+        let src =
+            "pub struct S {\n  a: Result[(), Self::Error],\n  b: Result[(), Self::Error],\n}\n";
+        let out = rewrite(
+            src,
+            Options {
+                types: true,
+                ..Options::default()
+            },
+        );
+        assert!(out.changes.is_empty(), "{:?}", out.changes);
+        assert_eq!(out.text, src);
+        assert_eq!(out.types.len(), 1, "{:?}", out.types);
+        assert!(
+            out.types[0]
+                .blocked
+                .as_deref()
+                .is_some_and(|b| b.contains("`Self`")),
             "{:?}",
             out.types
         );
