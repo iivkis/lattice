@@ -14,6 +14,16 @@
 #                               it stops the run, because a hung binary pins a
 #                               core and the later rows then measure the scheduler
 #
+# **No step may be given more than 300 s** (`GATE_CEILING`). That is a norm, not
+# a knob: a limit past five minutes is a promise that a hang will cost the
+# reviewer an afternoon, and the measured worst case here is **151 s** cold
+# (`cargo test --workspace --all-targets` from an empty `target/` on two cores:
+# 87 s of `rustc` for every test target plus 64 s of running). The ceiling is
+# twice that, so a step that reaches it is stuck. The slow steps used to default to 900 s, which
+# meant a cold compile and a real hang were indistinguishable for fifteen
+# minutes; the ceiling is now inside `run()`, so a caller that passes 600 is
+# refused with the reason instead of being obeyed.
+#
 # The profile of the full run on this machine (2 cores, warm target directory),
 # so the cost is not a surprise. After the suite runner was deduplicated and
 # parallelised:
@@ -64,15 +74,18 @@
 # every failure instead of the first one — and a run in progress shows which step
 # it is on.
 #
-# Every step runs under `timeout $GATE_TIMEOUT` (default 240 s). A step that
-# exceeds it ends the run: a hung test binary pins a core, every later step then
-# measures the scheduler instead of the code, and twelve steps at the old 900 s
-# limit is a three-hour wait with no answer at the end. The timeout prints the
+# Every step runs under `timeout $GATE_TIMEOUT` (default 240 s), and no step is
+# allowed more than `GATE_CEILING` (300 s). A step that exceeds its limit ends the
+# run: a hung test binary pins a core, every later step then measures the
+# scheduler instead of the code, and a limit past five minutes is a three-hour
+# wait with no answer at the end. The timeout prints the
 # processes holding the cores, so the leftovers can be killed before a re-run. If a step does time out, look for its binary with
 # `ps -eo pid,etimes,pcpu,args | sort -k3 -nr | head` before re-running: a killed
 # runner can leave test processes behind, and they keep the cores busy.
 set -u
 
+# The most any single step may be allowed, in seconds. Not a default — a wall.
+CEILING=${GATE_CEILING:-300}
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 1
 
@@ -113,14 +126,20 @@ run() {
     local log
     log=$(mktemp)
     local start end status rc row
-    # 240 s is ~25x the slowest *measured* step (workspace tests, ~95 s on a warm
+    # 240 s is ~25x the slowest *measured* step (workspace tests, ~55 s on a warm
     # target directory), so a step that reaches it is stuck, not slow. The steps
     # that compile the tree are the exception: on a cold `target/` the same test
     # step spends minutes in `rustc` before it runs anything, and a 240 s limit
     # kills it while it is working. Those steps pass `LIMIT=`, which is
-    # `GATE_SLOW_TIMEOUT` (default 900 s) — and they print that they are compiling,
-    # so a run that is waiting is distinguishable from a run that has hung.
+    # `GATE_SLOW_TIMEOUT` (default 240 s, and never above `GATE_CEILING`) — and
+    # they print that they are compiling, so a run that is waiting is
+    # distinguishable from a run that has hung.
     local limit=${LIMIT:-${GATE_TIMEOUT:-240}}
+    if [ "$limit" -gt "$CEILING" ]; then
+        echo "refusing a ${limit}s limit for \`$name\`: no step gets more than ${CEILING}s" >&2
+        echo "(measured worst case cold is 151 s; a limit past 300 s hides a hang, it does not survive one)" >&2
+        exit 2
+    fi
     if [ -n "${LIMIT:-}" ]; then
         echo "... $name: compiling, limit ${limit}s (a cold target directory is minutes)"
     fi
@@ -174,9 +193,10 @@ run() {
 }
 
 # The steps that compile the tree: cold `target/` is minutes of `rustc`, not a
-# hang, so they get `GATE_SLOW_TIMEOUT` (default 900 s) instead of `GATE_TIMEOUT`.
+# hang, so they get `GATE_SLOW_TIMEOUT` instead of `GATE_TIMEOUT`. Both are under
+# the ceiling, and the ceiling is what a caller cannot raise.
 run_slow() {
-    LIMIT=${GATE_SLOW_TIMEOUT:-900} run "$@"
+    LIMIT=${GATE_SLOW_TIMEOUT:-240} run "$@"
 }
 
 # The CLI binary is shared by every step below, so build it once.
