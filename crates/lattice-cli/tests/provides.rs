@@ -132,6 +132,25 @@ fn a_kind_without_a_provider_trait_is_unprovided() {
 }
 
 #[test]
+fn two_traits_claiming_one_kind_leave_it_unserved() {
+    // The table is kind -> trait, so a second claim would silently overwrite the
+    // first (or be overwritten by it, depending on declaration order). A root
+    // that names a provider for such a kind gets no provider at all, by name.
+    let src = root(
+        "provides(clock = Fixed)",
+        "clock",
+        "Fixed { at: 5u64 }.now_nanos() as i64",
+    )
+    .replace(
+        "pub struct Fixed",
+        "#[provider(clock)]\npub trait WallClock {\n  fn now_nanos(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0);\n}\n\npub struct Fixed",
+    );
+    let out = text(&check(&program("ambiguous", &src)));
+    assert!(out.contains("E3005/PROVIDER_AMBIGUOUS"), "{out}");
+    assert!(out.contains("Clock, WallClock"), "{out}");
+}
+
+#[test]
 fn a_type_that_does_not_implement_the_trait_is_unprovided() {
     let src = root(
         "provides(clock = Other)",

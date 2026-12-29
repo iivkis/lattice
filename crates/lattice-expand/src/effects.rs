@@ -354,6 +354,22 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
             );
             continue;
         }
+        if let Some(claims) = ctx.types.provider_claims.get(kind) {
+            if claims.len() > 1 {
+                out.push(
+                    Diagnostic::new(
+                        ErrorCode::Capability,
+                        entry.span,
+                        format!(
+                            "`{kind}` is claimed by more than one provider trait ({}); a kind has exactly one provider, so none of them is chosen here",
+                            claims.join(", ")
+                        ),
+                    )
+                    .with_subcode("PROVIDER_AMBIGUOUS"),
+                );
+                continue;
+            }
+        }
         let Some(trait_name) = ctx.types.provider_traits.get(kind) else {
             out.push(
                 Diagnostic::new(

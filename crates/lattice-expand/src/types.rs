@@ -269,6 +269,9 @@ pub struct TypeTable {
     /// the library already names them apart (`rand` is served by `Draw`), and a
     /// naming rule would be a second convention to remember.
     pub provider_traits: BTreeMap<String, String>,
+    /// Every `#[provider(k)]` claim, in declaration order: a kind with more than
+    /// one entry has no single provider (`E3005/PROVIDER_AMBIGUOUS`).
+    pub provider_claims: BTreeMap<String, Vec<String>>,
     /// Traits requested on source declarations, used to distinguish a derived
     /// structural impl from a manual impl during instantiation checks.
     pub derived_impls: BTreeSet<(String, String)>,
@@ -768,7 +771,11 @@ impl TypeTable {
                     let name = tr.name.name.clone();
                     for attr in item.attrs.iter().filter(|a| a.name() == "provider") {
                         for kind in provider_kinds(attr) {
-                            self.provider_traits.insert(kind, name.clone());
+                            let claims = self.provider_claims.entry(kind.clone()).or_default();
+                            claims.push(name.clone());
+                            if claims.len() == 1 {
+                                self.provider_traits.insert(kind, name.clone());
+                            }
                         }
                     }
                     for item in &tr.items {

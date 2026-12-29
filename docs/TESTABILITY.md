@@ -153,7 +153,7 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
 Чего здесь ещё нет, и это надо называть, а не подразумевать:
 
 - **`provides` есть, материализации нет** — клауза и седьмое правило сделаны
-  (`E3005/PROVIDES_SCOPE|PROVIDES_UNUSED|UNPROVIDED|PROVIDER_LEAK`,
+  (`E3005/PROVIDES_SCOPE|PROVIDES_UNUSED|UNPROVIDED|PROVIDER_LEAK|PROVIDER_AMBIGUOUS`,
   `crates/lattice-cli/tests/provides.rs`): корень, предоставивший вид `k`,
   объявляет `eff(k)` без токена и обязан дотягиваться до `k` **только** через
   методы трейта вида. Провайдер при этом остаётся типом, а значение по-прежнему
@@ -178,7 +178,7 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
    приходилось писать в той программе, которая его использует.
 3. **`provides` как клауза** — **сделано (2026-12-29)**: §2.1 (клауза и
    `#[provider(k)]`), §4.4 (снятие токена у корня, седьмое правило §2a),
-   §15.1 (`E3005/PROVIDES_SCOPE|PROVIDES_UNUSED|UNPROVIDED|PROVIDER_LEAK`;
+   §15.1 (`E3005/PROVIDES_SCOPE|PROVIDES_UNUSED|UNPROVIDED|PROVIDER_LEAK|PROVIDER_AMBIGUOUS`;
    подкоды живут в реестре `lattice-ast/src/subcodes.rs`).
    Осталось: материализация значения провайдера (тогда же набор провайдеров
    входит в `#H`), `[quality] providers` и §16/26 — «у каждого фасада,
