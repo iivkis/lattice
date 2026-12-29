@@ -196,6 +196,7 @@ fn opts_for(st: &settings::Settings) -> Options {
         budget_steps: st.manifest.budget_steps,
         local_context: st.manifest.local_context,
         type_budget: st.manifest.type_budget,
+        providers_strict: st.manifest.providers == lattice_ast::manifest::ProvidersMode::Strict,
         ..Options::default()
     }
 }
@@ -479,7 +480,7 @@ fn attach_bundle(
             return a;
         }
     };
-    let core_hash = core_program_hash(&a.core);
+    let core_hash = core_program_hash(&a.core, &provider_set(&a));
     let lir_hash = lir.hash().hex;
     let check = |claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> {
         if claim.canonical_hash != core_hash {
@@ -524,10 +525,55 @@ fn attach_bundle(
 /// The hash that names a checked program: over the `#H` of every function, in a
 /// fixed order, in the canonical domain — the same shape as `LirProgram::hash`,
 /// so the two claims in a container name two different layers of one program.
-fn core_program_hash(core: &lattice_ast::core::CoreProgram) -> String {
+/// The provider set joins the function hashes (rule 4): two roots that name
+/// different providers over the same bodies are different binaries. An empty
+/// set (the overwhelmingly common case) leaves the hash exactly as it was.
+fn core_program_hash(core: &lattice_ast::core::CoreProgram, providers: &[String]) -> String {
     let mut strs: Vec<String> = core.functions.iter().map(|f| f.hash.hex.clone()).collect();
+    strs.extend(providers.iter().map(|p| format!("provider:{p}")));
     strs.sort();
     lattice_ast::hash::domain_hash(lattice_ast::DOMAIN_CANON, strs.join("|").as_bytes()).hex
+}
+
+/// The provider set a program names (`docs/TESTABILITY.md` §2 rule 4):
+/// `kind=WrittenPath` per `provides` entry on any root, sorted and deduped.
+/// The spelling is the written path — conservative in the safe direction: two
+/// spellings of one provider hash differently rather than one provider
+/// hashing as another.
+fn provider_set(a: &pipeline::Analyzed) -> Vec<String> {
+    fn collect(item: &lattice_ast::surface::Item, out: &mut Vec<String>) {
+        match &item.kind {
+            lattice_ast::surface::ItemKind::Fn(decl) => {
+                for p in &decl.clauses.provides {
+                    let path = p
+                        .provider
+                        .segments
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join("::");
+                    out.push(format!("{}={path}", p.kind.name));
+                }
+            }
+            lattice_ast::surface::ItemKind::Mod(m) => {
+                if let Some(items) = &m.items {
+                    for it in items {
+                        collect(it, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(ex) = &a.expansion {
+        for item in &ex.items {
+            collect(item, &mut out);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// A `.latb` diagnostic: the container is the subject, not the source line.
@@ -730,7 +776,7 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
     let claim = Claim {
-        canonical_hash: core_program_hash(&a.core),
+        canonical_hash: core_program_hash(&a.core, &provider_set(&a)),
         lir_hash: lir.hash().hex,
         manifest_hash: lattice_vm::container::manifest_hash(&st.manifest),
         caps: st.manifest.capabilities.clone(),
@@ -3562,5 +3608,47 @@ mod tests {
             mutable: false,
         };
         assert!(value_for(&ptr, "1").is_err());
+    }
+
+    #[test]
+    fn the_provider_set_enters_the_program_hash_and_nothing_else_changes() {
+        // Rule 4: two roots differing only in the provider they name are
+        // different binaries. The bodies below are identical text except the
+        // clause, so with the set removed the hashes must agree — the set is
+        // the only difference — and with it, they must not.
+        // The body touches BOTH types identically: linking follows method
+        // calls, so a provider whose `Fs` impl is never called is not linked
+        // and the clause reads as "does not implement" — the bodies must not
+        // be the difference between the two programs.
+        let with = |clause: &str| {
+            format!(
+                "use std::sim::fs::Fs;\nuse std::sim::fs::file;\nuse std::sim::fs::mem;\nuse std::sim::fs::tmp_dir;\n\npub fn main() -> i64\n  {clause}\n  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)\n{{\n  let mut m = mem(file(\"a\", 1u64), file(\"b\", 1u64), file(\"c\", 1u64), file(\"d\", 1u64));\n  let mut t = tmp_dir();\n  let mut data: own Vec[u8] = Vec::new();\n  data.push(7u8);\n  let w1 = match m.write(\"x.txt\", &data) {{ Result::Ok(_) => 0u64, Result::Err(_) => 1u64 }};\n  let w2 = match t.write(\"y.txt\", &data) {{ Result::Ok(_) => 0u64, Result::Err(_) => 1u64 }};\n  data.free();\n  m.free();\n  t.free();\n  if w1 == 0u64 && w2 == 0u64 {{ 0 }} else {{ 1 }}\n}}\n"
+            )
+        };
+        let a = pipeline::analyze(
+            "a.lat",
+            &with("provides(fs = std::sim::fs::Mem)"),
+            &pipeline::Options::default(),
+        );
+        let b = pipeline::analyze(
+            "b.lat",
+            &with("provides(fs = std::sim::fs::TmpDir)"),
+            &pipeline::Options::default(),
+        );
+        assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
+        assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
+        assert_eq!(provider_set(&a), vec!["fs=std::sim::fs::Mem".to_string()]);
+        assert_eq!(
+            provider_set(&b),
+            vec!["fs=std::sim::fs::TmpDir".to_string()]
+        );
+        assert_eq!(
+            core_program_hash(&a.core, &[]),
+            core_program_hash(&b.core, &[])
+        );
+        assert_ne!(
+            core_program_hash(&a.core, &provider_set(&a)),
+            core_program_hash(&b.core, &provider_set(&b))
+        );
     }
 }

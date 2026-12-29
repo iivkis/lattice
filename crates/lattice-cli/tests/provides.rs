@@ -246,3 +246,76 @@ fn the_library_declares_which_trait_serves_which_kind() {
     assert!(sim.contains("#[provider(clock)]"), "{sim}");
     assert!(sim.contains("#[provider(rand)]"), "{sim}");
 }
+
+/// A one-file project: a manifest with the given `[quality]` lines, plus the
+/// program under it. `lat check` locates the manifest upward from the file
+/// (SPEC §1.2 loader) — that is how the strict mode reaches the checker.
+fn project(tag: &str, quality_toml: &str, src: &str) -> PathBuf {
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-provides-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lat.toml"),
+        format!("[package]\nname = \"t\"\nedition = \"3.0.6\"\n\n[quality]\n{quality_toml}\n"),
+    )
+    .unwrap();
+    let p = dir.join("p.lat");
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
+#[test]
+fn strict_rejects_a_root_that_needs_an_unprovided_kind() {
+    // Rule 6: under providers="strict" a root that declares eff(clock) and
+    // provides nothing is refused by name — UNPROVIDED, with the remedy in
+    // the message — not only by the token gate.
+    let src = root("", "clock", "Fixed { at: 5u64 }.now_nanos() as i64");
+    let p = project("strict-unprovided", "providers = \"strict\"", &src);
+    let out = text(&check(&p));
+    assert!(out.contains("E3005/UNPROVIDED"), "{out}");
+    assert!(out.contains("`clock`"), "{out}");
+}
+
+#[test]
+fn strict_accepts_a_provided_kind() {
+    let src = root(
+        "provides(clock = Fixed)",
+        "clock",
+        "Fixed { at: 5u64 }.now_nanos() as i64",
+    );
+    let p = project("strict-provided", "providers = \"strict\"", &src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "5");
+}
+
+#[test]
+fn strict_accepts_a_kind_provided_for_a_transitive_call() {
+    // The provider serves the root; a helper below it calls the trait method
+    // (eff() — a provider holds no token) and needs no clause of its own.
+    let src = format!(
+        "{CLOCK}\nfn read_it() -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{{\n  Fixed {{ at: 7u64 }}.now_nanos()\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  read_it() as i64\n}}\n"
+    );
+    let p = project("strict-transitive", "providers = \"strict\"", &src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "7");
+}
+
+#[test]
+fn strict_rejects_a_provider_trait_method_without_cost() {
+    // §4.7 makes cost on trait methods normative; strict is where it is
+    // enforced for providers — a contract callers cannot budget against is
+    // not validated. Open mode accepts the same program (pinned contrast).
+    let src = "#[provider(widget)]\npub trait W {\n  fn m(&self) -> u64\n    eff();\n}\n\npub struct P { pub x: u64 }\n\nimpl W for P {\n  fn m(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {\n    self.x\n  }\n}\n\npub fn main() -> i64\n  provides(widget = P)\n  eff(widget) cost(time <= 8, work <= 8, mem = 0)\n{\n  P { x: 3u64 }.m() as i64\n}\n";
+    let p = project("strict-cost", "providers = \"strict\"", src);
+    let out = text(&check(&p));
+    assert!(out.contains("E3005/UNPROVIDED"), "{out}");
+    assert!(out.contains("declares no `cost`"), "{out}");
+    let open = program("strict-cost-open", src);
+    let o = check(&open);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+}

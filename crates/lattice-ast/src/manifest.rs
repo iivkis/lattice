@@ -362,6 +362,33 @@ impl QualityProfile {
     }
 }
 
+/// `[quality] providers`: how strictly a root must name a provider for every
+/// capability kind it transitively needs (`docs/TESTABILITY.md` §2 rules 4
+/// and 6, SPEC §4.4). `open` is the clause checked at every root and nothing
+/// more — a kind may still be reached with a real `&Cap[k]` token. `strict`
+/// rejects a root (`E3005/UNPROVIDED`) whose transitive needs include a kind
+/// it does not provide, and a provider trait whose methods declare no `cost`
+/// (the contract a caller budgets against is then not validated, §4.7). It
+/// is a property of the package, never of the command line (§8): a flag could
+/// relax it per invocation, which is the relaxation §15.2 forbids.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ProvidersMode {
+    /// The clause is checked; unprovided kinds may be reached with a token.
+    #[default]
+    Open,
+    /// Every transitively needed kind must be provided at the root.
+    Strict,
+}
+
+impl ProvidersMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            ProvidersMode::Open => "open",
+            ProvidersMode::Strict => "strict",
+        }
+    }
+}
+
 /// `[quality] fp`: the floating-point contract an artifact is built under
 /// (§11.3).
 ///
@@ -438,6 +465,9 @@ pub struct Manifest {
     /// (`docs/TYPES.md` §3 B). A package that raises it is declaring that it
     /// accepts type text a reader has to parse rather than read.
     pub type_budget: usize,
+    /// `[quality] providers`: `open` (default) or `strict` — see
+    /// [`ProvidersMode`].
+    pub providers: ProvidersMode,
     pub executor: Executor,
     pub deterministic: bool,
     pub capabilities: Vec<String>,
@@ -505,7 +535,7 @@ const FIELDS: &[(&str, &[&str])] = &[
         &["module", "name", "version", "edition", "kind", "entry"],
     ),
     ("arch", &["role", "layers"]),
-    ("quality", &["profile", "fp", "type_budget"]),
+    ("quality", &["profile", "fp", "type_budget", "providers"]),
     ("runtime", &["executor", "deterministic"]),
     ("solver", &["budget_steps", "local_context"]),
     ("capabilities", &["allowed"]),
@@ -595,6 +625,7 @@ impl Manifest {
             profile: QualityProfile::Strict,
             fp: FpContract::Strict,
             type_budget: TYPE_BUDGET,
+            providers: ProvidersMode::Open,
             executor: Executor::Multi,
             deterministic: false,
             capabilities: vec![],
@@ -750,6 +781,20 @@ impl Manifest {
                 }
             };
         }
+        if let Some(v) = toml.str("quality", "providers") {
+            m.providers = match v.as_str() {
+                "open" => ProvidersMode::Open,
+                "strict" => ProvidersMode::Strict,
+                other => {
+                    return Err(err(
+                        0,
+                        format!(
+                            "providers must be open|strict, found \"{other}\" (MANIFEST_FIELD)"
+                        ),
+                    ))
+                }
+            };
+        }
         if let Some(v) = toml.str("runtime", "executor") {
             m.executor = match v.as_str() {
                 "multi" => Executor::Multi,
@@ -892,6 +937,13 @@ impl Manifest {
             e.str(n);
             e.str(t);
         }
+        e.str(self.profile.name());
+        e.str(self.fp.name());
+        e.u64(self.type_budget as u64);
+        e.u8(match self.providers {
+            ProvidersMode::Open => 0,
+            ProvidersMode::Strict => 1,
+        });
         domain_hash(DOMAIN_LOCK_REQ, &e.finish())
     }
 
@@ -921,6 +973,10 @@ impl Manifest {
         e.str(self.profile.name());
         e.str(self.fp.name());
         e.u64(self.type_budget as u64);
+        e.u8(match self.providers {
+            ProvidersMode::Open => 0,
+            ProvidersMode::Strict => 1,
+        });
         e.u8(match self.executor {
             Executor::Multi => 0,
             Executor::Single => 1,
@@ -1402,5 +1458,53 @@ version = "v2.1.0"
         let a = t.root.get("a").expect("root array");
         assert_eq!(a.strings(), vec!["x", "y"]);
         assert_eq!(t.bool_val("b", "c"), Some(true));
+    }
+
+    #[test]
+    fn providers_defaults_to_open_and_parses_strict() {
+        let base = "[package]\nname = \"d\"\nedition = \"3.0.6\"\n";
+        assert_eq!(
+            Manifest::parse(base).unwrap().providers,
+            ProvidersMode::Open
+        );
+        let strict =
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nproviders = \"strict\"\n";
+        assert_eq!(
+            Manifest::parse(strict).unwrap().providers,
+            ProvidersMode::Strict
+        );
+        let bad =
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nproviders = \"loose\"\n";
+        assert!(Manifest::parse(bad)
+            .unwrap_err()
+            .message
+            .contains("providers must be open|strict"));
+    }
+
+    #[test]
+    fn providers_mode_enters_both_hashes() {
+        // Rule 4 (`docs/TESTABILITY.md` §2): the provider discipline is part of
+        // the program's identity and of the lock's fingerprint — a lock cut
+        // under `open` must not silently govern a `strict` package.
+        let open = Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n").unwrap();
+        let strict = Manifest::parse(
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nproviders = \"strict\"\n",
+        )
+        .unwrap();
+        assert_ne!(open.canonical_hash(), strict.canonical_hash());
+        assert_ne!(
+            open.requirements_fingerprint(),
+            strict.requirements_fingerprint()
+        );
+        // The whole `[quality]` tuple is in the fingerprint (SPEC §1.2):
+        // changing the profile changes the lock, not only the program hash.
+        let standard = Manifest::parse(
+            "[package]\nname = \"d\"\nedition = \"3.0.6\"\n[quality]\nprofile = \"standard\"\n",
+        )
+        .unwrap();
+        assert_ne!(
+            open.requirements_fingerprint(),
+            standard.requirements_fingerprint()
+        );
     }
 }

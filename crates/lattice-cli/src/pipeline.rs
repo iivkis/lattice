@@ -270,6 +270,9 @@ pub struct Options {
     /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
     /// (`docs/TYPES.md` §3 B).
     pub type_budget: usize,
+    /// `[quality] providers = "strict"`: roots must provide every kind they
+    /// transitively need (`E3005/UNPROVIDED` otherwise).
+    pub providers_strict: bool,
     /// `--triple T`, already parsed: the target whose facts `#[cfg]` evaluates
     /// against (§3.2). `None` means the host facts (`linux`/`x86_64`). The CLI
     /// rejects a malformed triple as a usage error, so nothing here needs to.
@@ -290,6 +293,7 @@ impl Default for Options {
             budget_steps: 20_000,
             local_context: DEFAULT_LOCAL_CONTEXT,
             type_budget: lattice_ast::manifest::TYPE_BUDGET,
+            providers_strict: false,
             facts: None,
             externs: None,
         }
@@ -345,6 +349,7 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
             shape: opts.shape,
             facts,
             type_budget: opts.type_budget,
+            providers_strict: opts.providers_strict,
             ..ExpandConfig::default()
         },
     );

@@ -293,6 +293,15 @@ pub struct ProvideContext<'a> {
     pub types: &'a crate::types::TypeTable,
     pub callees: &'a std::collections::BTreeMap<String, Vec<String>>,
     pub binds: &'a std::collections::BTreeMap<String, Vec<String>>,
+    /// `[quality] providers = "strict"` (SPEC §1.2): every kind the root
+    /// transitively needs must be provided, and a provider trait's methods
+    /// must declare `cost` (§4.7). Only roots are judged.
+    pub strict: bool,
+    /// Every function declaration by bare name, for the transitive walk.
+    /// Bare names are the granularity `callee_effects` already uses; a
+    /// collision merges two functions' needs, which can only over-approximate
+    /// what strict refuses — never under-approximate what it accepts.
+    pub decls: &'a std::collections::BTreeMap<String, &'a FnDecl>,
 }
 
 /// `provides` (`docs/TESTABILITY.md` §2a): the clause is allowed to lift the
@@ -313,7 +322,9 @@ pub struct ProvideContext<'a> {
 ///   measurement in `docs/TESTABILITY.md` §2a), so a root that lifts its own
 ///   token requirement *must* go through the provider, or the clause is a lie.
 pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnostic>) {
-    if decl.clauses.provides.is_empty() {
+    // Under strict the check also runs on roots with no clause at all: a kind
+    // needed transitively and not provided is exactly what strict refuses.
+    if decl.clauses.provides.is_empty() && !(ctx.strict && ctx.is_root) {
         return;
     }
     if !ctx.is_root {
@@ -425,24 +436,26 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
                     );
                 }
             }
+            if ctx.strict {
+                for (method, sig) in methods {
+                    if sig.clauses.cost.is_empty() {
+                        out.push(
+                            Diagnostic::new(
+                                ErrorCode::Capability,
+                                entry.span,
+                                format!(
+                                    "`{trait_name}::{method}` declares no `cost`; under `[quality] providers = \"strict\"` a provider trait's methods must declare their cost, so the contract callers budget against is validated (§4.7)"
+                                ),
+                            )
+                            .with_subcode("UNPROVIDED"),
+                        );
+                    }
+                }
+            }
             traits.insert(trait_name.clone());
         }
         served.insert(kind.to_string());
     }
-    if served.is_empty() {
-        return;
-    }
-    // The provider is the only door: every call whose target declares a served
-    // kind must be a method of that kind's provider trait.
-    let method_of_trait = |name: &str| {
-        traits.iter().any(|t| {
-            ctx.types
-                .trait_methods
-                .get(t)
-                .is_some_and(|m| m.contains_key(name))
-        })
-    };
-    let body = &decl.body;
     let mut effects_by_name: std::collections::BTreeMap<String, Vec<String>> =
         std::collections::BTreeMap::new();
     for (name, effs) in ctx.callees.iter().chain(ctx.binds.iter()) {
@@ -460,6 +473,23 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
                 .extend(eff.caps.iter().map(|c| c.name.clone()));
         }
     }
+    if ctx.strict && ctx.is_root {
+        strict_unprovided(decl, ctx, &effects_by_name, &served, out);
+    }
+    if served.is_empty() {
+        return;
+    }
+    // The provider is the only door: every call whose target declares a served
+    // kind must be a method of that kind's provider trait.
+    let method_of_trait = |name: &str| {
+        traits.iter().any(|t| {
+            ctx.types
+                .trait_methods
+                .get(t)
+                .is_some_and(|m| m.contains_key(name))
+        })
+    };
+    let body = &decl.body;
     let mut leaks: Vec<(String, String, lattice_ast::Span)> = Vec::new();
     crate::walk::visit_block(body, &mut |expr| {
         let (name, span) = match &expr.kind {
@@ -496,6 +526,109 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
             )
             .with_subcode("PROVIDER_LEAK"),
         );
+    }
+}
+
+/// `[quality] providers = "strict"` (`docs/TESTABILITY.md` §2 rule 6): every
+/// kind the root transitively needs must be provided — or arrive as the
+/// root's own `&Cap[k]` parameter, which is the native provider an
+/// `#[export]` root names by signature. Needs are the declared effects of
+/// the root and of everything reachable from it through calls, at the bare
+/// name granularity `callee_effects` uses. A kind reached only through a
+/// provider trait's methods needs no entry of its own: those methods declare
+/// `eff()` (a provider holds no token, rule 2), so the kind enters the needs
+/// only where something declares it — the root that provides it included.
+fn strict_unprovided(
+    decl: &FnDecl,
+    ctx: &ProvideContext,
+    effects_by_name: &std::collections::BTreeMap<String, Vec<String>>,
+    served: &std::collections::BTreeSet<String>,
+    out: &mut Vec<Diagnostic>,
+) {
+    let mut needed: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut work: Vec<String> = vec![decl.name.name.clone()];
+    while let Some(name) = work.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(effs) = effects_by_name.get(&name) {
+            needed.extend(effs.iter().cloned());
+        }
+        let Some(callee_decl) = ctx.decls.get(&name) else {
+            continue;
+        };
+        if let Some(e) = &callee_decl.clauses.eff {
+            needed.extend(e.caps.iter().map(|c| c.name.clone()));
+        }
+        crate::walk::visit_block(&callee_decl.body, &mut |expr| {
+            let called = match &expr.kind {
+                ExprKind::Call { callee, .. } => match &callee.kind {
+                    ExprKind::Path { path, .. } => path.segments.last().map(|s| s.name.clone()),
+                    _ => None,
+                },
+                ExprKind::MethodCall { name, .. } => Some(name.name.clone()),
+                _ => None,
+            };
+            if let Some(called) = called {
+                work.push(called);
+            }
+        });
+    }
+    let mut covered: std::collections::BTreeSet<String> = served.clone();
+    for p in &decl.params {
+        if let Some(ty) = p.ty() {
+            cap_kinds_of(ty, &mut covered);
+        }
+    }
+    for kind in needed.difference(&covered) {
+        out.push(
+            Diagnostic::new(
+                ErrorCode::Capability,
+                decl.span,
+                format!(
+                    "`{}` needs `{kind}` (declared or transitively) but provides no provider for it; under `[quality] providers = \"strict\"` every kind a root needs must be provided with `provides({kind} = …)` (TESTABILITY §2 rule 6)",
+                    decl.name.name
+                ),
+            )
+            .with_subcode("UNPROVIDED"),
+        );
+    }
+}
+
+/// The capability kinds a type mentions as `Cap[k]` anywhere inside it.
+fn cap_kinds_of(ty: &Type, out: &mut std::collections::BTreeSet<String>) {
+    match &ty.kind {
+        TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } | TypeKind::Slice(inner) => {
+            cap_kinds_of(inner, out)
+        }
+        TypeKind::Tuple(items) => {
+            for t in items {
+                cap_kinds_of(t, out);
+            }
+        }
+        TypeKind::Path { path, args } => {
+            let head = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+            if head == "Cap" {
+                for a in args {
+                    if let lattice_ast::surface::TypeArg::Type(t) = a {
+                        if let TypeKind::Path { path: p2, args: a2 } = &t.kind {
+                            if a2.is_empty() {
+                                if let Some(last) = p2.segments.last() {
+                                    out.insert(last.name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for a in args {
+                if let lattice_ast::surface::TypeArg::Type(t) = a {
+                    cap_kinds_of(t, out);
+                }
+            }
+        }
+        _ => {}
     }
 }
 

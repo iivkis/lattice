@@ -54,6 +54,10 @@ pub struct ExpandConfig {
     /// manifest, printed in the message, and the patch the message carries is
     /// what brings the type under it.
     pub type_budget: usize,
+    /// `[quality] providers = "strict"`: a root that transitively needs a
+    /// kind it does not provide is refused at check (`E3005/UNPROVIDED`), and
+    /// a provider trait's methods must declare `cost` (§4.7).
+    pub providers_strict: bool,
     /// Module paths that came from packages (§1.3.9): each is a full path
     /// (`["h"]` at the root, `["a", "b"]` for one inside module `a`). Only these
     /// are held to "a package is its `pub` surface" — see `visibility.rs` and
@@ -72,6 +76,7 @@ impl Default for ExpandConfig {
             features: Vec::new(),
             externs: Vec::new(),
             type_budget: crate::typeform::TYPE_BUDGET,
+            providers_strict: false,
         }
     }
 }
@@ -395,6 +400,13 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
 
     // 6./7. Effects, then lowering (which performs capture analysis).
     let callees = effects::callee_effects(&expanded);
+    let mut decls_by_name: std::collections::BTreeMap<String, &FnDecl> =
+        std::collections::BTreeMap::new();
+    for (_module, item) in &flat {
+        if let ItemKind::Fn(d) = &item.kind {
+            decls_by_name.insert(d.name.name.clone(), d);
+        }
+    }
     let bind_effs = effects::bind_effects(&expanded);
     let mut lowered = Lowered::default();
     for (module, item) in &flat {
@@ -420,6 +432,8 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                 types: &types,
                 callees: &callees,
                 binds: &bind_effs,
+                strict: config.providers_strict,
+                decls: &decls_by_name,
             },
             &mut ex.diagnostics,
         );
