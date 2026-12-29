@@ -226,6 +226,11 @@ pub struct Options {
     /// against (§3.2). `None` means the host facts (`linux`/`x86_64`). The CLI
     /// rejects a malformed triple as a usage error, so nothing here needs to.
     pub facts: Option<lattice_expand::cfg::TargetFacts>,
+    /// The build list as directories, when the program has one (§1.3.9). String
+    /// and content imports are attached to the program from these sources; with
+    /// `None` (no manifest, or a caller that does not build) every such import
+    /// stays what it was before — a checked name with nothing behind it.
+    pub externs: Option<crate::pkg::load::Sources>,
 }
 
 impl Default for Options {
@@ -237,6 +242,7 @@ impl Default for Options {
             budget_steps: 20_000,
             local_context: DEFAULT_LOCAL_CONTEXT,
             facts: None,
+            externs: None,
         }
     }
 }
@@ -254,6 +260,12 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
         .parent()
         .unwrap_or(std::path::Path::new("."));
     load_module_files(&mut file.items, dir, &mut module_diags);
+    // §1.3.9: the sources of imported modules, attached as modules at the import
+    // site. Before expansion, so the ordinary name/visibility/cost machinery
+    // sees one program — a dependency is not a second compilation unit here.
+    if let Some(sources) = &opts.externs {
+        crate::pkg::load::attach(&mut file.items, sources, &mut module_diags);
+    }
     if !file.diagnostics.is_empty() || !module_diags.is_empty() {
         let mut diagnostics = file.diagnostics.clone();
         diagnostics.extend(module_diags);
@@ -451,7 +463,7 @@ pub fn analyze_file(path: &str, opts: &Options) -> std::io::Result<Analyzed> {
 /// Resolve every `mod name;` in `items` against `dir` (§3.2): the module file is
 /// `<dir>/name.lat` or `<dir>/name/mod.lat`, and exactly one must exist. A loaded
 /// file's own `mod` declarations resolve against the directory it lives in.
-fn load_module_files(
+pub(crate) fn load_module_files(
     items: &mut [lattice_ast::surface::Item],
     dir: &std::path::Path,
     out: &mut Vec<Diagnostic>,

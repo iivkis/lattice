@@ -297,6 +297,18 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
     let path = path.as_str();
     let mut opts = opts_for(&st);
     opts.facts = facts_of(args)?;
+    // §1.3.9: a build with a manifest and a lock has a build list, so the sources
+    // of imported modules are attached to the program (cache, `vendor/`, or the
+    // local directory of a path module). Without a manifest there is no build
+    // list and every string import is `UNKNOWN_IMPORT`, already reported above.
+    opts.externs = pkg::load::Sources::from_settings(
+        &st,
+        match args.value("mod") {
+            Some("vendor") => Some(lattice_ast::manifest::BuildMod::Vendor),
+            Some("cache") => Some(lattice_ast::manifest::BuildMod::Cache),
+            _ => None,
+        },
+    );
     // §7.2: `lat check` runs the header preflight when `clang` is present, and
     // `lat build` (hence `run`/`test`, which build) runs it unconditionally.
     // Only those four commands answer for the FFI boundary, so only they ask:

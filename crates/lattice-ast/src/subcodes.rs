@@ -117,6 +117,7 @@ pub const ALL: &[&str] = &[
     "OFFLINE_MISSING",
     "OVERLAP",
     "PACKAGE",
+    "PACKAGE_CYCLE",
     "PACKAGE_SYMLINK",
     "PAR_ALIAS",
     "PAR_COMPONENT",
