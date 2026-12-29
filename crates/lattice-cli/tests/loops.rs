@@ -252,7 +252,8 @@ fn bare_and_parenthesised_while_conditions_are_identical() {
     let body = "  let mut i: u64 = 0;\n  while {COND} with (i = 0) meas (n - i, i) inv (i <= n) {\n    i = i + 1;\n  }\n  i\n";
     for cond in ["i < n", "(i < n)", "(i < n) && (n > 0)"] {
         let src = format!(
-            "pub fn s(n: u64) -> u64\n  eff() cost(time <= 64, work <= 64, mem = 0)\n{{\n{}}}\n",
+            "pub fn s(n: u64) -> u64\n  eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), \
+             mem = 0)\n{{\n{}}}\n",
             body.replace("{COND}", cond)
         );
         let p = scratch(&format!("while-{}", cond.len()), &src);

@@ -312,6 +312,11 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         .extend(visibility::check(&flat, &tree, &config.externs));
     let flat_items: Vec<Item> = flat.iter().map(|(_, item)| item.clone()).collect();
 
+    // 4c. `docs/AI.md` stage B: a declared `time`/`work` bound may not ignore an
+    // input that bounds a loop. The claim is asymptotic, so a bound that does not
+    // grow with the parameter is false for a large enough argument whatever the
+    // unit of `time` is — the one case that needs no unit to decide (D-109).
+    ex.diagnostics.extend(crate::cost::check_items(&flat_items));
     // §7.1: `unsafe` on a function. The parser accepts the keyword and the
     // checker used to ignore it, so the function was checked exactly like a
     // safe one while claiming the oracle's trust. Refuse until §7.1 has

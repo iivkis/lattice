@@ -40,7 +40,6 @@ pub const NAMES_ONLY: &[&str] = &[
     "E3004", // SECRET_LEAK — labels exist, the flow check does not
     "E3009", // CLEANUP — abortable futures do not exist yet
     "E4006", // SEPARATION — region split/merge not implemented
-    "E4007", // COST — cost model checks are partial
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented
     "E1006", // PACKAGE — CLI-only package diagnostics; the scanner skips lattice-cli

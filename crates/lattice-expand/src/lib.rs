@@ -10,6 +10,7 @@ pub mod bind;
 pub mod capture;
 pub mod cfg;
 pub mod check;
+pub mod cost;
 pub mod derive;
 pub mod derive_schema;
 pub mod effects;

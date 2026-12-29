@@ -62,7 +62,15 @@ pub const TABLE: &[Entry] = &[
     e(ErrorCode::Bounds, "an index, overflow, shift, cast or `alloc` size obligation fails or is unprovable.", "state the bound (`requires i < n`), or use the checked library form."),
     e(ErrorCode::Termination, "a fold or recursion has no decreasing measure, or a `while` loop misses its `inv`.", "give the measure (`decreases`) or the invariant the loop needs to be accepted."),
     e(ErrorCode::Separation, "a region interval overlaps where it must be separate, or an `Mmio`/region bound is missing.", "make the intervals disjoint, or declare the region the access belongs to."),
-    e(ErrorCode::Cost, "the inferred cost exceeds the declared one, or the declared reduction is not certified.", "raise the declared bound, or make the hot path cheaper; the message names the dimension."),
+    e(
+        ErrorCode::Cost,
+        "one rule is implemented, `COST_UNBOUNDED`: a declared `time`/`work` bound \
+         that does not grow with a parameter the body loops over (or recurses on). The \
+         inferred-vs-declared comparison and `FP_UNCERTIFIED` are not (§4.7, D-109).",
+        "name the parameter in the bound (`cost(time <= n, …)`), or make the trip count \
+         a constant; a `requires` mentioning the parameter leaves the question to the \
+         solver (`E4002`).",
+    ),
     e(ErrorCode::CostUnderivable, "the cost of an operation cannot be derived at all.", "use an operation with a cost model, or declare the cost of the callee."),
     e(ErrorCode::RawEscape, "§7.1 surface is used where it is not allowed, or not implemented in this build.", "remove the raw operation; reach the bytes through an `extern \"C\"` bind or a stdlib type."),
     e(ErrorCode::FfiBoundary, "a bind block breaks §7.2: path/SONAME library, raw pointer in a safe signature, missing `#[out]` pairing.", "declare the prototype exactly as the header does; the preflight compares them."),

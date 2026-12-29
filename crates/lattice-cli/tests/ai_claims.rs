@@ -1,14 +1,16 @@
 //! The three pillars of `docs/AI.md`, held to the tree.
 //!
 //! The document makes claims about what this compiler does *today*: a cost
-//! clause is stated and not proved, a quantified property holds over the
-//! arithmetic fragment and is refused over an array read, and a matmul-shaped
-//! signature with a product in its cost parses. A document that says "checked"
+//! clause that does not grow with its loop is refused and one that does grow is
+//! still unproved, a quantified property holds over the arithmetic fragment and
+//! is refused over an array read, and a matmul-shaped signature with a product
+//! in its cost parses. A document that says "checked"
 //! while the checker stays silent reads like an answer, so each claim has a case
 //! here. When one of these starts failing, the right move is to fix
 //! `docs/AI.md` §2 — that is the whole point: the framing is measurable.
 //!
-//! Measured 2026-12-29 against commit `893be66`.
+//! Measured 2026-12-29 against commit `893be66`; §2.1 re-measured after stage B
+//! (D-109), when the first of its two rows became a refusal.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -54,32 +56,56 @@ fn a_budget_can_be_stated() {
     );
 }
 
-/// §2.1: …and it is not *proved*. `sum` declares `time <= 1` for a loop over `n`
-/// and the caller declares `time <= 2` for a call to it; both are accepted. This
-/// is the case the document calls "a comment with checked syntax". When body cost
-/// starts being proved, this test fails and the section must lose the sentence.
-const UNPROVED_BUDGET: &str =
+/// §2.1, first half of stage B: a bound that does not grow with the parameter a
+/// loop runs over is now **refused** (`E4007/COST_UNBOUNDED`, D-109). This is the
+/// row the document used to record as accepted.
+const UNBOUNDED_BUDGET: &str =
     "pub fn sum(n: u64) -> u64 eff() cost(time <= 1, work <= 1, mem = 0) {\n\
-                               \x20 let mut i = 0u64;\n\
-                               \x20 let mut acc = 0u64;\n\
-                               \x20 while i < n {\n\
-                               \x20   acc = acc + i;\n\
-                               \x20   i = i + 1u64;\n\
-                               \x20 }\n\
-                               \x20 acc\n\
-                               }\n\
-                               pub fn main() -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {\n\
-                               \x20 let x = sum(3u64);\n\
-                               \x20 x\n\
-                               }\n";
+     \x20 let mut i = 0u64;\n\
+     \x20 let mut acc = 0u64;\n\
+     \x20 while i < n {\n\
+     \x20   acc = acc + i;\n\
+     \x20   i = i + 1u64;\n\
+     \x20 }\n\
+     \x20 acc\n\
+     }\n";
 
 #[test]
-fn a_budget_is_not_proved_yet() {
-    let out = check("unproved-budget", UNPROVED_BUDGET);
+fn a_bound_that_ignores_its_loop_is_refused() {
+    let out = check("unbounded-budget", UNBOUNDED_BUDGET);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let t = text(&out);
+    assert!(t.contains("E4007/COST_UNBOUNDED"), "{t}");
+    assert!(t.contains("`time` of `sum` must grow with `n`"), "{t}");
+}
+
+/// §2.1, second half: the bound is still **not proved**. A bound that mentions
+/// the parameter passes on that mention alone — the body is not measured, and a
+/// call's declared cost is not substituted into the caller. When body cost is
+/// derived, this test fails and the section must lose the sentence.
+const GROWING_BUDGET: &str =
+    "pub fn sum(n: u64) -> u64 eff() cost(time <= n, work <= n, mem = 0) {\n\
+     \x20 let mut i = 0u64;\n\
+     \x20 let mut acc = 0u64;\n\
+     \x20 while i < n {\n\
+     \x20   acc = acc + i;\n\
+     \x20   i = i + 1u64;\n\
+     \x20 }\n\
+     \x20 acc\n\
+     }\n\
+     pub fn main() -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {\n\
+     \x20 let x = sum(3u64);\n\
+     \x20 x\n\
+     }\n";
+
+#[test]
+fn a_growing_bound_is_not_proved_yet() {
+    let out = check("growing-budget", GROWING_BUDGET);
     assert!(
         out.status.success(),
-        "docs/AI.md §2.1 records that a declared `cost` is accepted without proof. \
-         If that changed, the document is out of date (and the news is good): {}",
+        "docs/AI.md §2.1 records that a `cost` which mentions the parameter is \
+         accepted without proof, and that a call's cost is not substituted. If \
+         that changed, the document is out of date (and the news is good): {}",
         text(&out)
     );
 }
