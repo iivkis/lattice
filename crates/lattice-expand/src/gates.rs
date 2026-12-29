@@ -1452,7 +1452,7 @@ fn module_of(tree: &ModuleTree, name: &str) -> String {
 
 // --------------------------------------------------------------- traversal
 
-fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+pub(crate) fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) => {

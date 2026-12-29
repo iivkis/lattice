@@ -17,7 +17,7 @@ the message for the subcode. The subcodes themselves are enumerated in
 | `E1001` | `LEX` | the source is not tokenisable: invalid UTF-8, a malformed number, or a reserved name used as a normal one. | fix the character or literal; a reserved word cannot name an item. |
 | `E1002` | `PARSE` | the grammar rejects the text: a decision point of §3.1, an unknown attribute, or a bad `extern` ABI string. | read the reported token: the message names the construct that was expected there. |
 | `E1003` | `MACRO` | a macro invocation does not expand to parsable items, or expansions nest past the depth limit. | make the expansion produce whole items; pass a smaller token tree when the depth is the problem. |
-| `E1004` | `NAME` | a name is unknown, ambiguous, or shadowing a primitive or a core name. | import the item explicitly, or rename the local to stop shadowing. |
+| `E1004` | `NAME` | a name is unknown, ambiguous, shadowing a primitive or a core name, or names an item that is not part of a dependency's `pub` surface (`NOT_VISIBLE`, SPEC §1.3.1/§3.2). | import the item explicitly, rename the local to stop shadowing, or ask the package to export the item as `pub`. |
 | `E1005` | `CFG` | `#[cfg]` asks about a fact this build does not define. | add the fact to `[features]` in `lat.toml` or drop the guard. |
 | `E1006` | `PACKAGE` | a package operation cannot be completed: module missing, version conflict, unsupported edition. | `lat mod why <module>` shows the requirement chain, then adjust `[dependencies]`. |
 | `E2001` | `TYPE` | two types are not the same, or a type is uninhabited where a value is needed. | make the expected type explicit (`let x: T = …`); `lat view --core` shows the inferred types. |

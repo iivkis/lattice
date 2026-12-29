@@ -6,7 +6,7 @@
 //! `url.<base>.insteadOf` (through `GIT_CONFIG_COUNT`): no network, no code hook.
 //! The cache and `vendor/` are the two authorities §1.3.11 names, and both are
 //! exercised end to end here. One test pins a hole rather than a rule — see
-//! `a_dependency_s_private_item_is_reachable_today` and `DEVIATIONS.md` D-103.
+//! `a_plain_mod_is_still_not_a_visibility_boundary` and `DEVIATIONS.md` D-103.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -490,14 +490,13 @@ fn a_dependency_reaches_the_native_backend_too() {
     );
 }
 
-/// **This test pins a hole, not a rule.** §3.2 visibility (`pub`, `pub(crate)`,
-/// `pub(mod)`) is computed by `lattice_core::check_visibility` and called by no
-/// gate, so a private item of a dependency is reachable from the root by its
-/// qualified path — the same way a private item of a `mod` already was. D-103
-/// names the hole; when a gate enforces visibility, this test must flip to
-/// "rejected", and that is the point of keeping it.
+/// A dependency is its `pub` surface (§1.3.1, §3.2). `httpie`'s `base` is
+/// private there, and the module is its own crate for the visibility rule, so
+/// the root cannot reach it — the function the dependency calls internally stays
+/// callable from inside (`a_cached_dependency_is_compiled_and_runs` proves that
+/// half).
 #[test]
-fn a_dependency_s_private_item_is_reachable_today() {
+fn a_dependency_s_private_item_is_not_visible() {
     let sb = sandbox("private");
     httpie(&sb);
     let a = app(
@@ -507,6 +506,174 @@ fn a_dependency_s_private_item_is_reachable_today() {
     );
     assert_eq!(code(&lat(&sb, &a, &["mod", "tidy"])), 0);
     let o = lat(&sb, &a, &["run", "lat.toml"]);
+    assert_eq!(code(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("NOT_VISIBLE"), "{}", text(&o));
+    assert!(text(&o).contains("h::base"), "{}", text(&o));
+}
+
+/// `pub(crate)` in a dependency is visible to the dependency's own modules and
+/// to nothing else: the root is a different crate.
+#[test]
+fn a_dependency_s_crate_visibility_stays_inside_it() {
+    let sb = sandbox("pubcrate");
+    let r = Repo::new(&sb, "acme/shared");
+    r.write(
+        "lib.lat",
+        "pub(crate) fn half() -> i64 {\n    3\n}\n\npub fn whole() -> i64 {\n    half() * 2\n}\n",
+    );
+    r.write(
+        "lat.toml",
+        &module_manifest("github.com/acme/shared", "1.0.0", &[]),
+    );
+    r.commit_tag("1.0.0", "v1.0.0");
+    // From inside the dependency the item is fine.
+    let a = app(
+        &sb,
+        "app",
+        "use \"github.com/acme/shared\" as s;\n\npub fn main() -> i64 {\n    s::whole() + 1\n}\n",
+    );
+    assert_eq!(code(&lat(&sb, &a, &["mod", "tidy"])), 0);
+    let o = lat(&sb, &a, &["run", "lat.toml"]);
     assert_eq!(code(&o), 0, "{}", text(&o));
-    assert_eq!(text(&o).trim(), "105", "{}", text(&o));
+    assert_eq!(text(&o).trim(), "7", "{}", text(&o));
+    // From the root it is not.
+    std::fs::write(
+        a.join("src/main.lat"),
+        "use \"github.com/acme/shared\" as s;\n\npub fn main() -> i64 {\n    s::half() + 100\n}\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &a, &["run", "lat.toml"]);
+    assert_eq!(code(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("NOT_VISIBLE"), "{}", text(&o));
+}
+
+/// Inside the package, `pub(crate)`/`pub(mod)` are its own business: a nested
+/// module of a dependency calling a `pub(crate)` item of its sibling is not a
+/// boundary crossing, and the pass must not read it as one.
+#[test]
+fn a_dependency_s_own_modules_keep_their_pub_crate_access() {
+    let sb = sandbox("pubcrate-inner");
+    let r = Repo::new(&sb, "acme/nested");
+    r.write(
+        "lib.lat",
+        "mod inner {\n    pub(crate) fn half() -> i64 {\n        3\n    }\n}\n\npub fn whole() -> i64 {\n    inner::half() * 2\n}\n",
+    );
+    r.write(
+        "lat.toml",
+        &module_manifest("github.com/acme/nested", "1.0.0", &[]),
+    );
+    r.commit_tag("1.0.0", "v1.0.0");
+    let a = app(
+        &sb,
+        "app",
+        "use \"github.com/acme/nested\" as n;\n\npub fn main() -> i64 {\n    n::whole() + 1\n}\n",
+    );
+    assert_eq!(code(&lat(&sb, &a, &["mod", "tidy"])), 0);
+    let o = lat(&sb, &a, &["run", "lat.toml"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    assert_eq!(text(&o).trim(), "7", "{}", text(&o));
+}
+
+/// The package rule is enforced; the `mod` rule of the same section is not
+/// (`DEVIATIONS.md` D-103: it needs a crate identity, not the first path
+/// segment). This test pins the second half so that closing it is visible.
+#[test]
+fn a_plain_mod_is_still_not_a_visibility_boundary() {
+    let sb = sandbox("modhole");
+    let dir = sb.root.join("plain");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("geo.lat"),
+        "fn hidden(x: i64) -> i64 {\n    x * 2\n}\n\npub fn area(x: i64) -> i64 {\n    hidden(x)\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("main.lat"),
+        "mod geo;\n\npub fn main() -> i64 {\n    geo::hidden(3) + 100\n}\n",
+    )
+    .unwrap();
+    let o = lat(&sb, &dir, &["run", "main.lat"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    assert_eq!(text(&o).trim(), "106", "{}", text(&o));
+}
+
+/// A type of the dependency is named by `h::T` exactly like a function is: a
+/// private struct cannot appear in a root signature, and cannot be built.
+#[test]
+fn a_dependency_s_private_type_is_not_nameable() {
+    let sb = sandbox("private-type");
+    let r = Repo::new(&sb, "acme/hid");
+    r.write(
+        "lib.lat",
+        "struct Hidden { x: i64 }\n\npub fn make() -> Hidden {\n    Hidden { x: 7 }\n}\n",
+    );
+    r.write(
+        "lat.toml",
+        &module_manifest("github.com/acme/hid", "1.0.0", &[]),
+    );
+    r.commit_tag("1.0.0", "v1.0.0");
+    let a = app(
+        &sb,
+        "app",
+        "use \"github.com/acme/hid\" as h;\n\nfn take(x: h::Hidden) -> i64 {\n    2\n}\n\npub fn main() -> i64 {\n    take(h::make()) + 100\n}\n",
+    );
+    assert_eq!(code(&lat(&sb, &a, &["mod", "tidy"])), 0);
+    let o = lat(&sb, &a, &["run", "lat.toml"]);
+    assert_eq!(code(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("NOT_VISIBLE"), "{}", text(&o));
+    assert!(text(&o).contains("h::Hidden"), "{}", text(&o));
+}
+
+/// `h::Hidden { x: 1 }` — the constructor names the type too.
+#[test]
+fn a_dependency_s_private_struct_cannot_be_constructed() {
+    let sb = sandbox("private-lit");
+    let r = Repo::new(&sb, "acme/hid");
+    r.write(
+        "lib.lat",
+        "struct Hidden { x: i64 }\n\npub fn make() -> i64 {\n    7\n}\n",
+    );
+    r.write(
+        "lat.toml",
+        &module_manifest("github.com/acme/hid", "1.0.0", &[]),
+    );
+    r.commit_tag("1.0.0", "v1.0.0");
+    let a = app(
+        &sb,
+        "app",
+        "use \"github.com/acme/hid\" as h;\n\npub fn main() -> i64 {\n    let _h = h::Hidden { x: 1 };\n    h::make()\n}\n",
+    );
+    assert_eq!(code(&lat(&sb, &a, &["mod", "tidy"])), 0);
+    let o = lat(&sb, &a, &["run", "lat.toml"]);
+    assert_eq!(code(&o), 1, "{}", text(&o));
+    assert!(text(&o).contains("NOT_VISIBLE"), "{}", text(&o));
+}
+
+/// **A residue, pinned.** §3.2 makes a struct field private by default, but the
+/// name tree carries items, not fields, and `o.y` needs the type of `o` to be
+/// resolved to a struct — that is the type checker's job, not this pass's. So a
+/// private field of a `pub` struct in a dependency is still writable and
+/// readable from the root. D-103 names it; the day it is closed this test flips.
+#[test]
+fn a_dependency_s_private_field_is_still_writable() {
+    let sb = sandbox("private-field");
+    let r = Repo::new(&sb, "acme/field");
+    r.write(
+        "lib.lat",
+        "pub struct Open { pub x: i64, y: i64 }\n\npub fn make() -> Open {\n    Open { x: 1, y: 2 }\n}\n",
+    );
+    r.write(
+        "lat.toml",
+        &module_manifest("github.com/acme/field", "1.0.0", &[]),
+    );
+    r.commit_tag("1.0.0", "v1.0.0");
+    let a = app(
+        &sb,
+        "app",
+        "use \"github.com/acme/field\" as f;\n\npub fn main() -> i64 {\n    let o = f::Open { x: 10, y: 20 };\n    o.x + o.y\n}\n",
+    );
+    assert_eq!(code(&lat(&sb, &a, &["mod", "tidy"])), 0);
+    let o = lat(&sb, &a, &["run", "lat.toml"]);
+    assert_eq!(code(&o), 0, "{}", text(&o));
+    assert_eq!(text(&o).trim(), "30", "{}", text(&o));
 }

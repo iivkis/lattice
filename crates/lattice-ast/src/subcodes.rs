@@ -110,6 +110,7 @@ pub const ALL: &[&str] = &[
     "NOT_CALLABLE",
     "NOT_SEND",
     "NOT_STATE",
+    "NOT_VISIBLE",
     "NO_BUNDLE",
     "NO_GIT",
     "NO_MANIFEST",

@@ -21,6 +21,7 @@ pub mod name;
 pub mod sew;
 pub mod stdlib_link;
 pub mod types;
+pub mod visibility;
 
 pub use cfg::TargetFacts;
 

@@ -115,18 +115,24 @@ impl Sources {
     }
 }
 
-/// Attach every string and content import of `items` as a module (§1.3.9).
+/// Attach every string and content import of `items` as a module (§1.3.9), and
+/// return the module paths that came from packages (in the shape the visibility
+/// check wants: `["h"]`, or `["a", "b"]` for an import inside module `a`).
 /// Diagnostics are whole-run fatal: a dependency that does not parse, or whose
 /// package is absent from the authority, is a rejection, never a skipped import.
-pub fn attach(items: &mut Vec<Item>, src: &Sources, out: &mut Vec<Diagnostic>) {
+pub fn attach(items: &mut Vec<Item>, src: &Sources, out: &mut Vec<Diagnostic>) -> Vec<Vec<String>> {
     let mut stack: Vec<PathBuf> = Vec::new();
-    attach_in(items, src, &mut stack, out);
+    let mut externs = Vec::new();
+    attach_in(items, src, &mut stack, &mut Vec::new(), &mut externs, out);
+    externs
 }
 
 fn attach_in(
     items: &mut Vec<Item>,
     src: &Sources,
     stack: &mut Vec<PathBuf>,
+    scope: &mut Vec<String>,
+    externs: &mut Vec<Vec<String>>,
     out: &mut Vec<Diagnostic>,
 ) {
     let mut extra: Vec<Item> = Vec::new();
@@ -140,8 +146,11 @@ fn attach_in(
     for item in items.iter_mut() {
         match &mut item.kind {
             ItemKind::Mod(m) => {
+                let name = m.name.name.clone();
                 if let Some(inner) = &mut m.items {
-                    attach_in(inner, src, stack, out);
+                    scope.push(name);
+                    attach_in(inner, src, stack, scope, externs, out);
+                    scope.pop();
                 }
             }
             ItemKind::Use(u) => {
@@ -163,7 +172,12 @@ fn attach_in(
                     string_package(src, &hash, span, stack, out)
                 };
                 match package {
-                    Some(files) => extra.push(module_item(&alias, files, span)),
+                    Some(files) => {
+                        let mut path = scope.clone();
+                        path.push(alias.clone());
+                        externs.push(path);
+                        extra.push(module_item(&alias, files, span))
+                    }
                     // The binding stays unclaimed: a failed import must not
                     // hide a second, successful spelling of the same alias.
                     None => {
@@ -320,10 +334,17 @@ fn package_of(
         );
         items.extend(parsed.items);
     }
-    // The package's own string imports: `src/modules.toml` is not consulted for
-    // selection (§1.3.5), but the sources of a selected module may import
-    // another selected one, and those imports load the same way.
-    attach_in(&mut items, src, stack, out);
+    // The package's own string imports: selection is not re-run (§1.3.5), but the
+    // sources of a selected module may import another selected one, and those
+    // imports load the same way.
+    attach_in(
+        &mut items,
+        src,
+        stack,
+        &mut Vec::new(),
+        &mut Vec::new(),
+        out,
+    );
     stack.pop();
     Some(items)
 }

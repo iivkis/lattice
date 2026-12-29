@@ -31,7 +31,13 @@ pub const TABLE: &[Entry] = &[
     e(ErrorCode::Lex, "the source is not tokenisable: invalid UTF-8, a malformed number, or a reserved name used as a normal one.", "fix the character or literal; a reserved word cannot name an item."),
     e(ErrorCode::Parse, "the grammar rejects the text: a decision point of §3.1, an unknown attribute, or a bad `extern` ABI string.", "read the reported token: the message names the construct that was expected there."),
     e(ErrorCode::Macro, "a macro invocation does not expand to parsable items, or expansions nest past the depth limit.", "make the expansion produce whole items; pass a smaller token tree when the depth is the problem."),
-    e(ErrorCode::Name, "a name is unknown, ambiguous, or shadowing a primitive or a core name.", "import the item explicitly, or rename the local to stop shadowing."),
+    e(
+        ErrorCode::Name,
+        "a name is unknown, ambiguous, shadowing a primitive or a core name, or names an item \
+         that is not part of a dependency's `pub` surface (`NOT_VISIBLE`, SPEC §1.3.1/§3.2).",
+        "import the item explicitly, rename the local to stop shadowing, or ask the package to \
+         export the item as `pub`.",
+    ),
     e(ErrorCode::Cfg, "`#[cfg]` asks about a fact this build does not define.", "add the fact to `[features]` in `lat.toml` or drop the guard."),
     e(ErrorCode::Package, "a package operation cannot be completed: module missing, version conflict, unsupported edition.", "`lat mod why <module>` shows the requirement chain, then adjust `[dependencies]`."),
     e(ErrorCode::Type, "two types are not the same, or a type is uninhabited where a value is needed.", "make the expected type explicit (`let x: T = …`); `lat view --core` shows the inferred types."),

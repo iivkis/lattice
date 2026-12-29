@@ -263,8 +263,9 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
     // §1.3.9: the sources of imported modules, attached as modules at the import
     // site. Before expansion, so the ordinary name/visibility/cost machinery
     // sees one program — a dependency is not a second compilation unit here.
+    let mut externs: Vec<Vec<String>> = Vec::new();
     if let Some(sources) = &opts.externs {
-        crate::pkg::load::attach(&mut file.items, sources, &mut module_diags);
+        externs = crate::pkg::load::attach(&mut file.items, sources, &mut module_diags);
     }
     if !file.diagnostics.is_empty() || !module_diags.is_empty() {
         let mut diagnostics = file.diagnostics.clone();
@@ -289,6 +290,7 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
     let mut ex = expand_module(
         &file.items,
         &ExpandConfig {
+            externs: externs.clone(),
             policy: opts.policy,
             preflight: opts.preflight,
             shape: opts.shape,

@@ -28,6 +28,7 @@ use crate::lower::{self, Lowered};
 use crate::macros::MacroTable;
 use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
+use crate::visibility;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{FnDecl, Item, ItemKind};
 use lattice_core::{EffectCert, FfiBoundaryCert};
@@ -48,6 +49,11 @@ pub struct ExpandConfig {
     pub policy: bool,
     /// Features enabled for `#[cfg(feature = "…")]`.
     pub features: Vec<String>,
+    /// Module paths that came from packages (§1.3.9): each is a full path
+    /// (`["h"]` at the root, `["a", "b"]` for one inside module `a`). Only these
+    /// are held to "a package is its `pub` surface" — see `visibility.rs` and
+    /// `DEVIATIONS.md` D-103 for why the general rule is not turned on here.
+    pub externs: Vec<Vec<String>>,
 }
 
 impl Default for ExpandConfig {
@@ -59,6 +65,7 @@ impl Default for ExpandConfig {
             preflight: false,
             policy: true,
             features: Vec::new(),
+            externs: Vec::new(),
         }
     }
 }
@@ -296,6 +303,13 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // a module is never certified and the preflight never sees it (D-08).
     let mut flat: Vec<(Vec<String>, Item)> = Vec::new();
     flatten_items(&expanded, &mut Vec::new(), &mut flat);
+
+    // 4b. §1.3.1/§3.2: a package is its `pub` surface. This is the one part of
+    // the visibility rule that is not ambiguous, so it is enforced (D-103 names
+    // the part that is not: `pub` between `mod`s of one program needs a real
+    // crate identity first).
+    ex.diagnostics
+        .extend(visibility::check(&flat, &tree, &config.externs));
     let flat_items: Vec<Item> = flat.iter().map(|(_, item)| item.clone()).collect();
 
     // §7.1: `unsafe` on a function. The parser accepts the keyword and the
