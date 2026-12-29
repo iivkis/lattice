@@ -50,7 +50,16 @@ jobs:
   ci:
     name: fmt · test · audit
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # 5 minutes, not GitHub's 6-hour default and not the 15 this job used to
+    # carry. The rule the repository holds itself to (`scripts/gates.sh`,
+    # `AGENTS.md`): no operation may be allowed to run longer than 300 s — a
+    # limit past that turns "the runner is stuck" into an afternoon. Measured on
+    # this job: 87 s end to end (fmt 1 s, clippy 12 s, test build+run ~70 s,
+    # audit 3 s, native check 3 s), and the slowest thing in the repository is a
+    # cold `cargo test --workspace --all-targets` at 151 s. Five minutes is 3.4x
+    # the job and 2x the slowest operation, so a hung step is caught while
+    # someone is still watching.
+    timeout-minutes: 5
 
     steps:
       - uses: actions/checkout@v5
@@ -90,6 +99,7 @@ jobs:
       # Every diagnostic is also printed as a workflow annotation, so the
       # findings are readable from the check-run API without the raw log.
       - name: clippy
+        timeout-minutes: 5
         run: |
           set +e
           set -o pipefail
@@ -309,9 +319,12 @@ jobs:
       # annotations: the step log is not always downloadable, and the
       # annotations are what a failed run shows first.
       - name: test
+        timeout-minutes: 5
         run: |
           set +e
-          cargo test --workspace --all-targets --no-fail-fast > "$RUNNER_TEMP/test.log" 2>&1
+          timeout 300 cargo test --workspace --all-targets --no-fail-fast > "$RUNNER_TEMP/test.log" 2>&1
+          # `timeout` so a hung test binary is killed at the budget instead of at
+          # the job wall; 124 means it was killed here, not that the code failed.
           rc=$?
           grep -E '^(test .* FAILED$|error(\[|:)|failures:$|.*panicked at|  left:|  right:|.*REJECT|.*D-3[0-9]|.*  FAIL |.*\bE[0-9]{4}\b)' "$RUNNER_TEMP/test.log" \
             | head -60 | while IFS= read -r l; do echo "::error::${l//%/%25}"; done

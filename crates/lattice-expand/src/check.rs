@@ -28,6 +28,7 @@ use crate::lower::{self, Lowered};
 use crate::macros::MacroTable;
 use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
+use crate::visibility;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{FnDecl, Item, ItemKind};
 use lattice_core::{EffectCert, FfiBoundaryCert};
@@ -48,6 +49,16 @@ pub struct ExpandConfig {
     pub policy: bool,
     /// Features enabled for `#[cfg(feature = "…")]`.
     pub features: Vec<String>,
+    /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
+    /// (`docs/TYPES.md` §3 B). A budget, not a heuristic: it is declared in the
+    /// manifest, printed in the message, and the patch the message carries is
+    /// what brings the type under it.
+    pub type_budget: usize,
+    /// Module paths that came from packages (§1.3.9): each is a full path
+    /// (`["h"]` at the root, `["a", "b"]` for one inside module `a`). Only these
+    /// are held to "a package is its `pub` surface" — see `visibility.rs` and
+    /// `DEVIATIONS.md` D-103 for why the general rule is not turned on here.
+    pub externs: Vec<Vec<String>>,
 }
 
 impl Default for ExpandConfig {
@@ -59,6 +70,8 @@ impl Default for ExpandConfig {
             preflight: false,
             policy: true,
             features: Vec::new(),
+            externs: Vec::new(),
+            type_budget: crate::typeform::TYPE_BUDGET,
         }
     }
 }
@@ -268,6 +281,12 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // Expression-level invocations are expanded where they are lowered.
     expanded.retain(|i| !matches!(&i.kind, ItemKind::Macro(_) | ItemKind::Syntax(_)));
 
+    // 2b. `type` aliases expand before anything looks at a type (§3 B
+    // `docs/TYPES.md`): a name for a type is that type, so the name may not
+    // reach the type table, the lowering or the content hash — that is what
+    // makes "introducing a name does not change the program" checkable.
+    crate::alias::expand(&mut expanded);
+
     // 3. Items, modules and visibility.
     let mut name_diags = Vec::new();
     let tree = name::collect(&expanded, &[], &mut name_diags);
@@ -296,8 +315,20 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // a module is never certified and the preflight never sees it (D-08).
     let mut flat: Vec<(Vec<String>, Item)> = Vec::new();
     flatten_items(&expanded, &mut Vec::new(), &mut flat);
+
+    // 4b. §1.3.1/§3.2: a package is its `pub` surface. This is the one part of
+    // the visibility rule that is not ambiguous, so it is enforced (D-103 names
+    // the part that is not: `pub` between `mod`s of one program needs a real
+    // crate identity first).
+    ex.diagnostics
+        .extend(visibility::check(&flat, &tree, &config.externs));
     let flat_items: Vec<Item> = flat.iter().map(|(_, item)| item.clone()).collect();
 
+    // 4c. `docs/AI.md` stage B: a declared `time`/`work` bound may not ignore an
+    // input that bounds a loop. The claim is asymptotic, so a bound that does not
+    // grow with the parameter is false for a large enough argument whatever the
+    // unit of `time` is — the one case that needs no unit to decide (D-109).
+    ex.diagnostics.extend(crate::cost::check_items(&flat_items));
     // §7.1: `unsafe` on a function. The parser accepts the keyword and the
     // checker used to ignore it, so the function was checked exactly like a
     // safe one while claiming the oracle's trust. Refuse until §7.1 has
@@ -374,7 +405,24 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
             .find(module, &decl.name.name)
             .cloned()
             .unwrap_or_else(|| synth_entry(decl));
-        let reachable = effects::reachable_caps(decl);
+        // `provides` is the *root's* way to name what serves a kind: the kinds it
+        // provides count as reachable for that function, which is what lets a
+        // root declare `eff(k)` without a `&Cap[k]` — and `check_provides` (below)
+        // makes the clause pay for that by refusing any reach that bypasses the
+        // provider trait (`docs/TESTABILITY.md` §2a).
+        let mut reachable = effects::reachable_caps(decl);
+        let provided = item.has_attr("test") || item.has_attr("export") || decl.name.name == "main";
+        reachable.caps.extend(effects::provided_kinds(decl).caps);
+        effects::check_provides(
+            decl,
+            &effects::ProvideContext {
+                is_root: provided,
+                types: &types,
+                callees: &callees,
+                binds: &bind_effs,
+            },
+            &mut ex.diagnostics,
+        );
         let inferred = effects::infer_effects(decl, &callees, &bind_effs);
         let must = effects::must_declare(&entry, decl);
         match effects::check_fn_effects(decl, &inferred, &reachable, None, must, decl.span) {
@@ -450,6 +498,15 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // 9. Policy.
     if config.policy {
         ex.policy = gates::run(&expanded, &tree, &types, &config.shape);
+        // `E7014` is judged on the items *as written*: `alias::expand` (step 2b)
+        // has already replaced names by their expansions, and after that a
+        // program that obeyed the rule would look like one that broke it.
+        gates::check_type_form(
+            &user_items,
+            &config.shape,
+            config.type_budget,
+            &mut ex.policy,
+        );
         if config
             .shape
             .enables(lattice_ast::diag::ErrorCode::UselessValue)

@@ -228,7 +228,7 @@ fn an_unknown_fp_contract_is_a_manifest_diagnostic() {
 
 const FOLD: &str = r#"
 pub fn sum_to(n: u64) -> u64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= n + 1, work <= n + 1, mem = 0)
 {
   fold (i = 0, acc = 0)
     meas(n - i, LINEAR) inv(i <= n) init by lia

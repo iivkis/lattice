@@ -3,15 +3,17 @@
 The spec defines three layers with a strict dependency rule
 `core ← std ← stdx`.
 
-Measured 2026-12-27 on `main` (`47bca2e`): every existing `.lat` file in `core/`
-and `std/` passes `lat check`; `cargo test -p lattice-cli --test stdlib` and the
-full workspace run pass. The 20 `pow10` and 13 `factorial` valid table entries are
+Measured 2026-12-29 (this tree): all 13 `.lat` files in `core/` (7) and `std/`
+(6) pass `lat check`; `cargo test -p lattice-cli --test stdlib` and the full
+workspace run pass. (The first measurement of this table was 2026-12-27 on
+`main` at `47bca2e`; the numbers below have been re-checked against the current
+tree, not copied.) The 20 `pow10` and 13 `factorial` valid table entries are
 runtime-checked. This is not a claim of complete §12.4/§16 conformance.
 
 | Layer | Path | State in this repository |
 |---|---|---|
 | `core` (Layer 0 — types, fundamental traits, pure algorithms, `eff ∅`) | `stdlib/core/` | **partially written** — the type universe, the fundamental traits and the pure numeric helpers |
-| `std` (Layer 1 — collections, text, iterators, sync, tasks, OS services behind traits) | `stdlib/std/` | **partially written** — the pure `fold` algorithms whose termination the verifier proves (`search`, `sort`, `numeric`) |
+| `std` (Layer 1 — collections, text, iterators, sync, tasks, OS services behind traits) | `stdlib/std/` | **partially written** — the pure `fold` algorithms whose termination the verifier proves (`search`, `sort`, `numeric`) and `sim` (deterministic test providers, [`docs/TESTABILITY.md`](../docs/TESTABILITY.md)) |
 | `stdx` (Layer 2 — databases, protocols, drivers, chor transport) | `stdlib/stdx/` | not written (DEVIATIONS D-01) |
 
 Files are ordinary `.lat` units; `lat check stdlib/*/*.lat` must stay green, and
@@ -25,15 +27,21 @@ that stops checking cannot be merged.
 | `core/option.lat` | `Option[T]`, `unwrap_or` |
 | `core/result.lat` | `Result[T, E]`, `Either[L, R]`, `Ordering` |
 | `core/traits.lat` | `Copy`, `Send`, `Sync`, `Public`, `CAbi`, `Diff`, `Zeroize` (derived markers, §4.1) and `Clone`, `Free`, `Default`, `Eq`, `Ord`, `From`, `Into` |
-| `core/numeric.lat` | `is_even`, `is_odd`, `half`, `last_digit`, `abs_diff`, `mid`, `min_u64`, `max_u64` |
+| `core/numeric.lat` | `is_even`, `is_odd`, `half`, `last_digit`, `abs_diff`, `mid`, `min_u64`, `max_u64`; and the §12.2 arithmetic modes as primitives, one body per width: `wrapping_{add,sub,mul}_u64`/`_u32`, `checked_*` (returning `Option`), `saturating_*` (D-01.6) |
+| `core/fmt.lat` | `Formatter` and the `Display`/`Debug` contracts (§12.1); the sinks the formatting forms render into |
+| `core/hash.lat` | `Hasher`/`Hash` — deterministic structural hashing contracts (§12.1) — and `fnv1a32(&[u8]) -> u32`, the first pure §12.1 algorithm: a `u32` accumulator and `wrapping_mul_u32`, so the reduction modulo `2^32` is the width of the type and neither a mask nor a guard is needed (D-01.6, D-111) |
+| `core/ser.lat` | `Serialize`/`Deserialize` and the `Serializer`/`Deserializer` sinks, plus `SerErrorKind`/`DeErrorKind` for the §12.2 data model |
 
 ## What `std` contains today
 
 | File | Contents |
 |---|---|
+| `std/sim.lat` | `sim::clock` (`Clock`, `Fixed`, `fixed`) and `sim::rand` (`Draw`, `Tape` over xorshift64, `seeded`) — providers a test can name instead of the OS table, chosen statically so no `dyn` is involved (D-119, `docs/TESTABILITY.md`) |
 | `std/search.lat` | `linear_search`, `binary_search` — the halving loop is `meas(hi - lo, HALF)` over `inv(lo <= hi && hi <= n)` |
 | `std/sort.lat` | `swap_at`, `argmin`, `selection_sort` — two nested counting `fold`s, the inner one carrying the `m < n` fact that keeps `a[k]` in bounds |
-| `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table) |
+| `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table), and the §12.4 `std::num` bit functions `popcount`/`clz`/`ctz`/`bitlen`/`pow2` — constant 64-step folds, `meas(64 - i)`. The §12.2 arithmetic modes live in `core/numeric.lat`: a `core` algorithm (`sha256`) needs them and `core` cannot import `std` |
+| `std/fmt.lat` | `to_string` — the derived `Debug` traversal wrapped as text (VM only today, D-65) |
+| `std/ser.lat` | `json` and `binary` — typed wrappers around the compiler's bounded `__lat_derive_*` traversal (leading comment says the empty schema is filled at the instantiated call) |
 
 Every loop that remains in this layer is verified: the invariant is proved at
 entry and proved inductive at each `next`, and the measure is proved non-negative
@@ -89,13 +97,13 @@ measured by `lat audit-repo` (2026-12-27):
 
 * **signatures** — every public item is reachable by `GET_SIGNATURE` (`lat doc`,
   and `lat check` on the files themselves);
-* **examples** — 18 of 23 public functions carry an `#[example]` program, and all
-  19 programs check **and run**: the library is linked into the program that names
+* **examples** — 42 of 47 public functions carry an `#[example]` program, and all
+  43 programs check **and run**: the library is linked into the program that names
   it, so each example is executed in the VM and must return its documented answer
   (`tests/stdlib_link.rs`). The five `std::search`/`std::sort` functions cannot
   have an example yet because `Arr[u32, n]` is not instantiated at a call site,
   so nothing can call them (D-30);
-* **`cost`/`eff`** — 18 claims are *derived* rather than trusted: `mem = 0` and
+* **`cost`/`eff`** — 42 claims are *derived* rather than trusted: `mem = 0` and
   `eff()` by construction (no allocation, no effectful call reachable), `time`
   and `work` by call substitution. Per-instruction derivation and the five
   wrappers around the `__lat_derive_*` traversal builtin are reported as not

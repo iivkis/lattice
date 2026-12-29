@@ -136,6 +136,13 @@ pub struct FnSignature {
     /// lets a caller prove a callee's preconditions and instantiate its
     /// postconditions instead of silently dropping the contract at a call.
     pub clauses: Clauses,
+    /// `stream fn`: the callee is a state machine whose body runs only to its
+    /// first `yield`, and nothing in this build drives the second poll.  The
+    /// flag is part of the signature so a *call* can be refused where the name
+    /// is (D-104); the declaration itself stays legal, because that is what the
+    /// capability and effect measurements of §14.9 and `cap_in_stream_state`
+    /// read.
+    pub suspends: bool,
 }
 
 impl FnSignature {
@@ -170,6 +177,7 @@ impl FnSignature {
             owner,
             symbol,
             clauses: clauses.clone(),
+            suspends: false,
         }
     }
 
@@ -200,6 +208,16 @@ impl FnSignature {
 pub struct TypeTable {
     pub functions: BTreeMap<String, FnSignature>,
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSignature>>,
+    /// `impl` methods by `Type::method`, without the module the impl was
+    /// written in.
+    ///
+    /// A method call names a receiver, not a module: `c.now_nanos()` must find
+    /// `impl Clock for Fixed` whether that impl sits next to the caller or inside
+    /// the library module that declares the type. `functions` keys an impl by the
+    /// module path it was written in (`std::sim::clock::Fixed::now_nanos`), which
+    /// is correct for *emission* — that symbol is the one body — and wrong for
+    /// *resolution*. Coherence in §3.3 is by type, so resolution is by type too.
+    pub impl_methods: BTreeMap<String, FnSignature>,
     pub uses: BTreeMap<Vec<String>, Vec<UseDecl>>,
     pub constants: BTreeMap<String, Type>,
     /// Initialisers of the module-level `const` items, by qualified name.
@@ -245,6 +263,15 @@ pub struct TypeTable {
     /// enter this table as ordinary impl items, which lets the derive validator
     /// check field bounds without maintaining a second generator-specific list.
     pub trait_impls: std::collections::BTreeSet<(String, String)>,
+    /// `#[provider(k)]` traits, by capability kind (`docs/TESTABILITY.md` §2a).
+    ///
+    /// The trait of a kind is *declared*, not inferred from the kind's spelling:
+    /// the library already names them apart (`rand` is served by `Draw`), and a
+    /// naming rule would be a second convention to remember.
+    pub provider_traits: BTreeMap<String, String>,
+    /// Every `#[provider(k)]` claim, in declaration order: a kind with more than
+    /// one entry has no single provider (`E3005/PROVIDER_AMBIGUOUS`).
+    pub provider_claims: BTreeMap<String, Vec<String>>,
     /// Traits requested on source declarations, used to distinguish a derived
     /// structural impl from a manual impl during instantiation checks.
     pub derived_impls: BTreeSet<(String, String)>,
@@ -711,17 +738,16 @@ impl TypeTable {
                     self.generics
                         .extend(f.generics.params.iter().map(|g| g.name()));
                     let symbol = qualified(module, &f.name.name);
-                    self.functions.insert(
+                    let mut signature = FnSignature::new_with_clauses(
+                        &f.generics,
+                        &f.params,
+                        &f.ret,
+                        &f.clauses,
+                        None,
                         symbol.clone(),
-                        FnSignature::new_with_clauses(
-                            &f.generics,
-                            &f.params,
-                            &f.ret,
-                            &f.clauses,
-                            None,
-                            symbol,
-                        ),
                     );
+                    signature.suspends = f.is_stream;
+                    self.functions.insert(symbol, signature);
                 }
                 ItemKind::Extern(b) => {
                     for f in &b.items {
@@ -743,6 +769,15 @@ impl TypeTable {
                     self.generics
                         .extend(tr.generics.params.iter().map(|g| g.name()));
                     let name = tr.name.name.clone();
+                    for attr in item.attrs.iter().filter(|a| a.name() == "provider") {
+                        for kind in provider_kinds(attr) {
+                            let claims = self.provider_claims.entry(kind.clone()).or_default();
+                            claims.push(name.clone());
+                            if claims.len() == 1 {
+                                self.provider_traits.insert(kind, name.clone());
+                            }
+                        }
+                    }
                     for item in &tr.items {
                         if let TraitItem::Fn(f) = item {
                             let mut generics = tr.generics.clone();
@@ -819,6 +854,18 @@ impl TypeTable {
                                     symbol.clone(),
                                 ),
                             );
+                            self.impl_methods
+                                .entry(format!("{owner}::{}", f.name.name))
+                                .or_insert_with(|| {
+                                    FnSignature::new_with_clauses(
+                                        &generics,
+                                        &f.params,
+                                        &f.ret,
+                                        &f.clauses,
+                                        Some(owner.clone()),
+                                        symbol.clone(),
+                                    )
+                                });
                             if arg.is_some() {
                                 // The unspecialised key is useful for receiver/type
                                 // resolution; runtime selection still uses the full key.
@@ -989,6 +1036,7 @@ impl TypeTable {
         self.functions
             .get(&qualified(module, &key))
             .or_else(|| self.functions.get(&key))
+            .or_else(|| self.impl_methods.get(&key))
     }
 
     pub fn trait_method(&self, trait_name: &str, name: &str) -> Option<&FnSignature> {
@@ -1137,6 +1185,19 @@ impl TypeTable {
         {
             return Some(Type::path(path.clone()));
         }
+        // A `core`/`std` declaration the program may *name* without writing it
+        // (`std::fmt::Pair`, `std::sim::clock::Fixed`). It is linked like a body:
+        // the key is recorded, the nominal type is answered, and the linking pass
+        // splices the declaration (`stdlib_link::nominal`), so the next expansion
+        // round finds a struct it can lay out and check fields against. Before
+        // this, a program could call `core::numeric::is_even` but not name a
+        // library *type*: the function path was linked and the type path was not,
+        // which is why every library type had to be written in the program that
+        // used it.
+        if let Some(key) = crate::stdlib_link::nominal(&path.text()) {
+            self.resolved_standard.borrow_mut().insert(key);
+            return Some(Type::path(path.clone()));
+        }
         None
     }
 
@@ -1224,6 +1285,7 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
                 "std::search",
                 include_str!("../../../stdlib/std/search.lat"),
             ),
+            ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
             ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
         ] {
             let parsed = lattice_parser::parse_program(0, src);
@@ -1243,6 +1305,7 @@ fn standard_type_items() -> Vec<Item> {
         include_str!("../../../stdlib/core/ser.lat"),
         include_str!("../../../stdlib/std/fmt.lat"),
         include_str!("../../../stdlib/std/ser.lat"),
+        include_str!("../../../stdlib/std/sim.lat"),
     ] {
         let parsed = lattice_parser::parse_program(0, src);
         collect_standard_type_items(&parsed.program.items, &mut out);
@@ -1856,6 +1919,25 @@ pub fn type_key(ty: &Type) -> String {
 }
 
 /// Name of the type constructor, ignoring arguments (`own`/`&` stripped).
+/// The kinds a `#[provider(k)]` attribute declares: one per flag or identifier
+/// argument, so `#[provider(fs, net)]` marks the trait as the provider of both.
+fn provider_kinds(attr: &lattice_ast::surface::Attr) -> Vec<String> {
+    use lattice_ast::surface::{AttrArg, AttrValue};
+    let lattice_ast::surface::Attr::Plain { args, .. } = attr else {
+        return Vec::new();
+    };
+    args.iter()
+        .filter_map(|a| match a {
+            AttrArg::Flag(id) => Some(id.name.clone()),
+            AttrArg::Lit(AttrValue::Ident(name)) => Some(name.clone()),
+            AttrArg::Lit(AttrValue::Str(name)) => Some(name.clone()),
+            AttrArg::Lit(AttrValue::Int(_))
+            | AttrArg::Lit(AttrValue::Float(_))
+            | AttrArg::NameValue(..) => None,
+        })
+        .collect()
+}
+
 pub fn head_name(ty: &Type) -> String {
     match &ty.kind {
         TypeKind::Own(inner) => head_name(inner),

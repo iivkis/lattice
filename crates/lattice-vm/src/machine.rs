@@ -896,17 +896,43 @@ pub struct Machine<'p> {
     fast_cycles: Vec<Vec<Vec<u32>>>,
     /// Compiled regions (`lattice-jit`), by function and region. `None` is "not
     /// tried yet", `Some(None)` is "the generator refused this region", and
-    /// `Some(Some(_))` is machine code. Machine code is only produced when
-    /// `LAT_JIT` asks for it (`Machine::new`), so a default run is the
-    /// interpreter of `docs/JIT.md` §7.
+    /// `Some(Some(_))` is machine code. Machine code is on by default
+    /// (`Machine::new`), and `LAT_JIT=0` — or `disable_jit` — makes the machine
+    /// the interpreter of `docs/JIT.md` §7, which is the oracle.
     jit: Vec<Vec<Option<Option<Rc<lattice_jit::Program>>>>>,
     /// The register file and counters generated code works on, kept across calls
     /// so a compiled region costs no allocation.
     jit_state: Box<lattice_jit::JitState>,
+    /// The frame pool a [`lattice_jit::Op::FnCall`] takes its frames from
+    /// (`docs/JIT.md` §6, J5).
+    ///
+    /// One `JitState` per call depth, allocated once and never moved: the emitted
+    /// code computes a frame's address from the pool's base, so a `Vec` that
+    /// reallocated during a run would hand the callee a dangling frame. The size
+    /// is the interpreter's own `MAX_DEPTH`, and the depth check — which the
+    /// emitted code performs before it takes a frame — is what keeps every take
+    /// inside it.
+    jit_frames: Vec<lattice_jit::JitState>,
+    /// `Op::FnCall` calls through this table: one entry per compiled function,
+    /// filled as bodies are compiled. Fixed capacity, for the same reason the pool
+    /// has one: the emitted code holds its address.
+    jit_entries: Vec<usize>,
+    /// The compiled body of a function, by function index: `None` is "not tried
+    /// yet", `Some(None)` is "refused, do not try again" (`docs/JIT.md` §7, D-70).
+    jit_fn: Vec<Option<Option<Rc<lattice_jit::Program>>>>,
+    /// The byte offset of the next free frame, for a function enterd from Rust.
+    ///
+    /// The same counter the emitted code bumps (`JitState::frame_cur`): a callback
+    /// syncs it in before the interpreter runs, so a frame taken on this side and
+    /// a frame taken on that side cannot be the same one.
+    jit_frame_next: usize,
+    /// Functions whose body is being compiled right now: a recursive call binds
+    /// its own entry row instead of compiling itself again.
+    jit_busy: Vec<bool>,
     /// The trap a compiled region's callee raised, waiting to be returned to the
     /// interpreter that called it.
     jit_pending: Option<Trap>,
-    /// Whether `LAT_JIT` enabled machine code for this machine.
+    /// Whether machine code is on for this machine (`LAT_JIT=0` turns it off).
     jit_on: bool,
     /// `LAT_JIT_STATS`: regions run, edges taken, steps executed in machine
     /// code, and how many plans were refused. Counted only when the variable is
@@ -951,6 +977,13 @@ impl crate::derive::DerivedHost for Machine<'_> {
 }
 
 const MAX_DEPTH: usize = 256;
+
+/// Whether a type fits a 64-bit lane, i.e. whether a compiled body can take it
+/// as a parameter or give it back (`crate::fast::lane_of` is the same table the
+/// planner uses, so the two cannot disagree about what a lane is).
+fn lane_ty(ty: &lattice_lir::lir::LirTy) -> bool {
+    crate::fast::lane_of(ty).is_some()
+}
 
 fn record_par_schedule(trace: &Option<Arc<Recorder>>, lanes: u32) {
     if let Some(trace) = trace {
@@ -1025,9 +1058,14 @@ impl<'p> Machine<'p> {
             fast_cycles: Vec::new(),
             jit: Vec::new(),
             jit_state: Box::new(lattice_jit::JitState::default()),
+            jit_frames: Vec::new(),
+            jit_entries: Vec::new(),
+            jit_fn: Vec::new(),
+            jit_frame_next: 0,
+            jit_busy: Vec::new(),
             jit_pending: None,
 
-            jit_on: std::env::var_os("LAT_JIT").is_some_and(|v| v != "0"),
+            jit_on: std::env::var_os("LAT_JIT").is_none_or(|v| v != "0"),
             jit_stats: std::env::var_os("LAT_JIT_STATS").map(|_| JitStats::default()),
         };
         machine.tables = tables;
@@ -1267,6 +1305,17 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// How many instructions this machine has executed.
+    ///
+    /// The equivalence claim counts on this number: a compiled region must charge
+    /// exactly one step per instruction it stands in for, so the same program run
+    /// by the interpreter and by machine code must report the same count
+    /// (`tests/op_semantics.rs`, `docs/JIT.md` §7.3). `LAT_STATS` prints it; this is
+    /// the same counter, for the gate.
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
     /// The second executor's counters, when `LAT_JIT_STATS` asked for them.
     pub fn jit_stats(&self) -> Option<&JitStats> {
         self.jit_stats.as_ref()
@@ -1287,6 +1336,17 @@ impl<'p> Machine<'p> {
     pub fn enable_jit(&mut self) {
         self.jit_on = true;
         self.jit_stats = Some(JitStats::default());
+    }
+
+    /// Turn machine code off: this machine is the interpreter, and the
+    /// interpreter is the oracle (`docs/JIT.md` §7).
+    ///
+    /// Machine code is on by default, so "the two executors agree" needs a way
+    /// to *name* the interpreter inside one process — a test that compares
+    /// machine code against `Machine::new` would compare it against itself.
+    pub fn disable_jit(&mut self) {
+        self.jit_on = false;
+        self.jit_stats = None;
     }
 
     /// Finish the measurement: stamp the wall clock of the run into the counters.
@@ -2221,7 +2281,15 @@ impl<'p> Machine<'p> {
                         return Ok(Some(derived.value));
                     }
                     CallPlan::User(index) => {
-                        let out = self.call(index as usize, vals)?;
+                        // A function with a compiled body runs in machine code, in a
+                        // frame of its own (`docs/JIT.md` §6, J5). A refusal — an
+                        // aggregate parameter, a second result, a region the planner
+                        // declined — is not an error: the interpreter runs it, which
+                        // is what it did before this existed.
+                        let out = match self.run_compiled_function(index as usize, vals)? {
+                            Some(out) => out,
+                            None => self.call(index as usize, vals)?,
+                        };
                         for (index, value) in &out.updates {
                             let Some((operand, ty)) = args.get(*index) else {
                                 continue;
@@ -2399,6 +2467,11 @@ impl<'p> Machine<'p> {
     ) -> u64 {
         self.steps = state.steps;
         self.budget = state.budget;
+        // The interpreter is about to run, and it may enter a compiled body of its
+        // own: that body takes the next frame of the pool, so the bump and the
+        // depth travel in and back out.
+        self.jit_frame_next = state.frame_cur;
+        self.depth = state.depth as usize;
         let Some(slot) = self.region_of(index, region_id) else {
             self.jit_pending = Some(Trap::Unsupported(format!(
                 "a compiled region called from region {region_id}, which is not there"
@@ -2478,6 +2551,8 @@ impl<'p> Machine<'p> {
         }
         let answer = self.exec(instruction);
         state.steps = self.steps;
+        state.frame_cur = self.jit_frame_next;
+        state.depth = self.depth as u64;
         // Which instruction this is decides whether the answer has a lane to go
         // to: a `Call` with `rets: []` answers `()`, and the region emitted no
         // store for it (`lattice_jit::NO_VALUE`).
@@ -2549,26 +2624,25 @@ impl<'p> Machine<'p> {
     /// region belongs to (`fast.rs`), so a loop spread over several regions runs in
     /// one buffer. `None` when a member is not planned or cannot be handed a call,
     /// in which case the region is interpreted.
-    fn chain_regions(
-        &self,
-        index: usize,
-        region_id: u32,
-    ) -> Option<Vec<Option<lattice_jit::Region>>> {
-        let members = self.fast_cycles.get(index)?.get(region_id as usize)?;
-        if members.is_empty() {
+    fn chain_regions(&mut self, index: usize, region_id: u32) -> Option<Vec<lattice_jit::Region>> {
+        let ids: Vec<u32> = self
+            .fast_cycles
+            .get(index)?
+            .get(region_id as usize)?
+            .clone();
+        if ids.is_empty() {
             return None;
         }
-        let plans = self.fast.get(index)?;
-        Some(
-            members
-                .iter()
-                .map(|id| {
-                    let plan = plans.get(*id as usize)?.as_ref()?;
-                    let region = plan.jit_region(*id)?;
-                    self.resolve_calls(region, index, *id, plan)
-                })
-                .collect(),
-        )
+        let mut regions: Vec<lattice_jit::Region> = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let plan = self.fast.get(index)?.get(*id as usize)?.clone()?;
+            let region = plan.jit_region(*id)?;
+            regions.push(self.resolve_calls(region, index, *id, &plan)?);
+        }
+        // A call this body makes stays in machine code when its callee can be
+        // entered with lanes, which is the whole of what J5 adds to a loop body.
+        self.bind_machine_calls(index, &mut regions);
+        Some(regions)
     }
 
     /// The lane a value id of this body leaves the region file as, found in the
@@ -2582,6 +2656,457 @@ impl<'p> Machine<'p> {
             .iter()
             .flatten()
             .find_map(|plan| plan.kinds.iter().find(|(at, _)| *at == id).map(|(_, l)| *l))
+    }
+
+    /// Make sure the frame pool and the entry table exist.
+    ///
+    /// Both are fixed for the life of the machine: the emitted code holds their
+    /// addresses (`JitState::frame_base`, `JitState::entries`), so a reallocation
+    /// during a run would be a dangling pointer inside machine code rather than a
+    /// Rust error.
+    fn ensure_frames(&mut self) {
+        if self.jit_frames.is_empty() {
+            self.jit_frames = std::iter::repeat_with(lattice_jit::JitState::default)
+                .take(MAX_DEPTH)
+                .collect();
+            self.jit_entries = vec![0usize; MAX_DEPTH];
+            self.jit_frame_next = 0;
+        }
+        if self.jit_fn.len() < self.exec.len() {
+            self.jit_fn.resize(self.exec.len(), None);
+        }
+        if self.jit_busy.len() < self.exec.len() {
+            self.jit_busy.resize(self.exec.len(), false);
+        }
+    }
+
+    /// The compiled body of a function: every region of it, entry first.
+    ///
+    /// `None` is a refusal, and it is remembered (`jit_fn`), so a function whose
+    /// shape this cannot express is asked once, not once per call. The refusal is
+    /// not a failure: the interpreter runs it, which is what it did before J5.
+    fn compile_function(&mut self, fn_at: usize) -> Option<Rc<lattice_jit::Program>> {
+        let f = *self.exec.get(fn_at)?;
+        let plans = self.fast.get(fn_at)?;
+        // Lane in, lane out: a parameter that is an aggregate has no lane to be
+        // written into, and a second result has no lane to come back in.
+        if f.params.len() > lattice_jit::CALL_ARGS {
+            return None;
+        }
+        // The body: the entry region first (the frame starts there), then the
+        // rest of the function. `compile_chain` refuses a set that is not a
+        // closed body, so a region the planner declined refuses the function.
+        let mut ids: Vec<u32> = vec![f.entry];
+        for r in &f.regions {
+            if r.id != f.entry {
+                ids.push(r.id);
+            }
+        }
+        let mut regions = Vec::with_capacity(ids.len());
+        for id in ids {
+            let plan = plans.get(id as usize).and_then(Option::as_ref)?;
+            regions.push(plan.jit_region(id)?);
+        }
+        self.ensure_frames();
+        if let Some(busy) = self.jit_busy.get_mut(fn_at) {
+            *busy = true;
+        }
+        self.bind_machine_calls(fn_at, &mut regions);
+        // A body that calls back — a `Call` this machine could not bind to a
+        // callee, a `push`, a `set` — reads and writes the *interpreter's* slots,
+        // and a machine frame is not an interpreter frame. Such a function stays
+        // in the interpreter, which is what ran it before J5. A chain body is
+        // where a callback is safe (it runs in the caller's own interpreter
+        // frame), and that path is not this one.
+        let pure = regions.iter().all(|region| {
+            region.ops.iter().all(|op| {
+                !matches!(
+                    op,
+                    lattice_jit::Op::Call { .. }
+                        | lattice_jit::Op::VecPush { .. }
+                        | lattice_jit::Op::VecSet { .. }
+                )
+            })
+        });
+        if !pure {
+            return None;
+        }
+        let program = lattice_jit::compile_cached_chain(&regions);
+        if let Some(busy) = self.jit_busy.get_mut(fn_at) {
+            *busy = false;
+        }
+        let program = program?;
+        if let Some(row) = self.jit_entries.get_mut(fn_at) {
+            *row = program.entry();
+        }
+        Some(program)
+    }
+
+    /// What a machine-code call needs from a function: lane parameters, one
+    /// return region, one lane result.
+    ///
+    /// A function with two return regions has two lands for its result, and then
+    /// the caller would have to know which one ran. Refusing that is cheaper than
+    /// a convention nobody can check; the call goes back through the interpreter,
+    /// which knows which region returned.
+    fn machine_callable(&self, fn_at: usize) -> Option<(Vec<u32>, u32)> {
+        let f = self.exec.get(fn_at)?;
+        if f.params.len() > lattice_jit::CALL_ARGS {
+            return None;
+        }
+        if !f.params.iter().all(|(_, ty)| lane_ty(ty)) {
+            return None;
+        }
+        let plans = self.fast.get(fn_at)?;
+        let mut ret = None;
+        for r in &f.regions {
+            let plan = plans.get(r.id as usize).and_then(Option::as_ref)?;
+            if let crate::fast::FastTerm::Ret { rets, writebacks } = &plan.term {
+                if !writebacks.is_empty() || rets.len() > 1 {
+                    return None;
+                }
+                if ret.is_some() {
+                    return None;
+                }
+                ret = Some(*rets.first()?);
+            }
+        }
+        Some((f.params.iter().map(|(v, _)| *v).collect(), ret?))
+    }
+
+    /// Turn every call site in a compiled body that can stay in machine code into
+    /// an [`lattice_jit::Op::FnCall`].
+    ///
+    /// A site stays only when the callee is a function this machine can enter with
+    /// lanes and leave with one lane, and whose own body compiles — or is the
+    /// body being compiled right now (a recursive call, whose entry row is filled
+    /// when this function finishes). Everything else stays an `Op::Call` and goes
+    /// back through the interpreter, which is what it did before J5.
+    fn bind_machine_calls(&mut self, fn_at: usize, regions: &mut [lattice_jit::Region]) {
+        let Some(plans) = self.fast.get(fn_at).cloned() else {
+            return;
+        };
+        let Some(f) = self.exec.get(fn_at).copied() else {
+            return;
+        };
+        let mut sites: Vec<(usize, usize, lattice_jit::Op)> = Vec::new();
+        for (at, jr) in regions.iter().enumerate() {
+            // By id, not by position: a chain body is a list of cycle members in
+            // the order the cycle walks them, which is not the function's order.
+            let Some(region) = f.regions.iter().find(|r| r.id == jr.id) else {
+                continue;
+            };
+            let Some(plan) = plans.get(jr.id as usize).and_then(Option::clone) else {
+                continue;
+            };
+            for (i, op) in jr.ops.iter().enumerate() {
+                let lattice_jit::Op::Call {
+                    dst,
+                    token,
+                    argc,
+                    args,
+                } = *op
+                else {
+                    continue;
+                };
+                let Some(site) = plan.calls.get(token as usize).copied() else {
+                    continue;
+                };
+                let Some(lattice_lir::lir::LirInstr::Call { target, .. }) = region.instrs.get(site)
+                else {
+                    continue;
+                };
+                let Some(&callee) = self.by_name.get(target.as_str()) else {
+                    continue;
+                };
+                let Some((params, ret)) = self.machine_callable(callee) else {
+                    continue;
+                };
+                // The entry row has to be filled before this body runs. A callee
+                // that compiles is compiled now; one that is being compiled higher
+                // up the stack fills its own row when it finishes.
+                let compiling = self.jit_busy.get(callee).copied().unwrap_or(false);
+                if !compiling {
+                    if matches!(self.jit_fn.get(callee), None | Some(None)) {
+                        let compiled = self.compile_function(callee);
+                        if let Some(slot) = self.jit_fn.get_mut(callee) {
+                            *slot = Some(compiled);
+                        }
+                    }
+                    if !matches!(self.jit_fn.get(callee), Some(Some(_))) {
+                        continue;
+                    }
+                }
+                let mut lanes = [0u32; lattice_jit::CALL_ARGS];
+                lanes[..params.len()].copy_from_slice(&params);
+                sites.push((
+                    at,
+                    i,
+                    lattice_jit::Op::FnCall {
+                        dst,
+                        callee: callee as u32,
+                        argc,
+                        args,
+                        params: lanes,
+                        ret,
+                        body: callee as u32,
+                    },
+                ));
+            }
+        }
+        for (at, i, op) in sites {
+            if let Some(region) = regions.get_mut(at) {
+                region.ops[i] = op;
+            }
+        }
+    }
+
+    /// Run one call in machine code, or say that it is not a call this can take.
+    ///
+    /// The frame is a whole `JitState` out of the pool: the callee's lanes are its
+    /// own, its step count starts where the caller's is, and its depth is the
+    /// interpreter's depth plus this call. `Ok(None)` means "interpret it" — the
+    /// same answer the planner gives an operation it has no template for, and the
+    /// answer is remembered, so a refused shape is asked once.
+    fn run_compiled_function(
+        &mut self,
+        fn_at: usize,
+        args: &[Value],
+    ) -> Result<Option<RunOutcome>, Trap> {
+        if !self.jit_on || self.stats.is_some() || self.trace_vm {
+            return Ok(None);
+        }
+        if args.len() > lattice_jit::CALL_ARGS {
+            return Ok(None);
+        }
+        let Some(f) = self.exec.get(fn_at).copied() else {
+            return Ok(None);
+        };
+        if f.params.len() != args.len() {
+            return Ok(None);
+        }
+        // A lane in: an aggregate parameter has no lane to be written into, and
+        // an `&mut` write-back has no frame to travel back through.
+        let mut lanes = [0u64; lattice_jit::CALL_ARGS];
+        for (i, (value, (_, ty))) in args.iter().zip(&f.params).enumerate() {
+            if !lane_ty(ty) {
+                return Ok(None);
+            }
+            lanes[i] = match value {
+                Value::Int(v) => *v as u64,
+                Value::Ptr(p) => u64::from(*p),
+                Value::Bool(b) => u64::from(*b),
+                Value::Unit => 0,
+                _ => return Ok(None),
+            };
+        }
+        self.ensure_frames();
+        if matches!(self.jit_fn.get(fn_at), None | Some(None)) {
+            let compiled = self.compile_function(fn_at);
+            if let Some(slot) = self.jit_fn.get_mut(fn_at) {
+                *slot = Some(compiled);
+            }
+        }
+        let Some(program) = self
+            .jit_fn
+            .get(fn_at)
+            .and_then(|slot| slot.as_ref())
+            .and_then(|program| program.as_ref())
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        if self.depth >= MAX_DEPTH {
+            return Err(Trap::CallDepth);
+        }
+        let idx = self.jit_frame_next / lattice_jit::FRAME_BYTES;
+        if idx >= self.jit_frames.len() {
+            return Ok(None);
+        }
+        let mut frame = std::mem::take(&mut self.jit_frames[idx]);
+        frame.steps = self.steps;
+        frame.budget = self.budget;
+        frame.depth = self.depth as u64 + 1;
+        frame.depth_limit = MAX_DEPTH as u64;
+        frame.frame_base = self.jit_frames.as_ptr() as usize;
+        frame.frame_cap = self.jit_frames.len() * lattice_jit::FRAME_BYTES;
+        frame.frame_cur = self.jit_frame_next + lattice_jit::FRAME_BYTES;
+        frame.entries = self.jit_entries.as_mut_ptr() as usize;
+        frame.body = fn_at as u64;
+        frame.from = u64::from(f.entry);
+        frame.child = lattice_jit::NO_CHILD;
+        frame.exit = 0;
+        frame.trap = 0;
+        frame.value = 0;
+        // The arguments go where the function's own parameters live — the same
+        // lanes the interpreter's frame would have bound them to, which is what
+        // makes `regs[id]` mean one thing in both executors. A region parameter
+        // that is a copy of one is filled by the edge inside the body.
+        for (i, (param, _)) in f.params.iter().enumerate() {
+            frame.regs[*param as usize] = lanes[i];
+        }
+        // The interpreter's own frame unwinds the same way: the callee's region
+        // entries set the cursor for themselves, and this one comes back.
+        let resume = self.cursor;
+        let before = frame.steps;
+        // The body's own `Call`s are still the interpreter's business: a call this
+        // planner could not compile is a callback, exactly as it is in a chain
+        // body, and the callee runs in the same frame model either way. (A call
+        // that *is* compiled becomes an `Op::FnCall` and never comes back here.)
+        let plans: Vec<Option<Rc<crate::fast::FastPlan>>> =
+            self.fast.get(fn_at).cloned().unwrap_or_default();
+        self.depth += 1;
+        let exit = {
+            let machine = &mut *self;
+            let plans = &plans;
+            let mut call = |state: &mut lattice_jit::JitState, token: u32| -> u64 {
+                let from = state.from as u32;
+                let sites: &[usize] = plans
+                    .get(from as usize)
+                    .and_then(|p| p.as_ref())
+                    .map(|p| &p.calls[..])
+                    .unwrap_or(&[]);
+                let answer = machine.jit_call(fn_at, from, sites, state, token);
+                machine.sync_arena(state);
+                answer
+            };
+            program.run_with(&mut frame, &mut call)
+        };
+        self.depth -= 1;
+        self.cursor = resume;
+        self.steps = frame.steps;
+        self.budget = frame.budget;
+        if let Some(stats) = &mut self.jit_stats {
+            stats.entries += 1;
+            stats.steps += frame.steps - before;
+            match exit {
+                lattice_jit::EXIT_RETURN => stats.returns += 1,
+                lattice_jit::EXIT_TRAP => stats.traps += 1,
+                lattice_jit::EXIT_EDGE => stats.edges += 1,
+                _ => {}
+            }
+        }
+        std::mem::swap(&mut self.jit_frames[idx], &mut frame);
+        match exit {
+            lattice_jit::EXIT_RETURN => {
+                // The plan of the region that returned, not of the region the frame
+                // was entered through: a body is several regions, and a return is
+                // one of them.
+                let frame = &self.jit_frames[idx];
+                let Some(plan) = plans.get(frame.from as usize).and_then(Option::clone) else {
+                    return Err(Trap::Unsupported(
+                        "a compiled function left a region its plan does not hold".into(),
+                    ));
+                };
+                let crate::fast::FastTerm::Ret { rets, writebacks } = &plan.term else {
+                    return Err(Trap::Unsupported(
+                        "a compiled function returned without a return".into(),
+                    ));
+                };
+                let mut values = Vec::with_capacity(rets.len());
+                for v in rets {
+                    values.push(Self::lane(&plan, *v, frame.regs[*v as usize]));
+                }
+                let mut updates = Vec::with_capacity(writebacks.len());
+                for (i, v) in writebacks {
+                    updates.push((*i as usize, Self::lane(&plan, *v, frame.regs[*v as usize])));
+                }
+                Ok(Some(RunOutcome {
+                    rets: values,
+                    updates,
+                    steps: self.steps,
+                    zeroized: 0,
+                    pending: None,
+                }))
+            }
+            other => Err(self.trap_of_exit(other, Some(idx))),
+        }
+    }
+
+    /// The trap an exit reports, rebuilt from the frame that reported it.
+    ///
+    /// `Some(idx)` names a pooled frame; `None` is the machine's own state. The
+    /// operands live in the *innermost* frame — a trap unwinds every frame above
+    /// it — so `child` is followed first, and `body`/`from` say which function's
+    /// plan names the operation that trapped. Without `body` a region id would
+    /// name a plan that may belong to another function.
+    fn trap_of_exit(&mut self, exit: u32, frame: Option<usize>) -> Trap {
+        let root = (*self.jit_state).clone();
+        let outer = match frame {
+            Some(idx) => self
+                .jit_frames
+                .get(idx)
+                .cloned()
+                .unwrap_or_else(|| root.clone()),
+            None => root,
+        };
+        let inner = if outer.child == lattice_jit::NO_CHILD {
+            outer.clone()
+        } else {
+            self.jit_frames
+                .get(outer.child / lattice_jit::FRAME_BYTES)
+                .cloned()
+                .unwrap_or_else(|| outer.clone())
+        };
+        let plan = self
+            .fast
+            .get(outer.body as usize)
+            .and_then(|plans| plans.get(outer.from as usize))
+            .and_then(Option::clone);
+        if exit != lattice_jit::EXIT_TRAP {
+            return Trap::Unsupported(format!("a compiled body reported exit {exit}"));
+        }
+        match outer.trap {
+            lattice_jit::TRAP_BUDGET => Trap::Budget,
+            lattice_jit::TRAP_CALL => self.jit_pending.take().unwrap_or_else(|| {
+                Trap::Unsupported("a compiled call trapped without a trap".into())
+            }),
+            lattice_jit::TRAP_DEPTH => Trap::CallDepth,
+            lattice_jit::TRAP_DIV_ZERO => Trap::DivisionByZero,
+            lattice_jit::TRAP_VEC_RANGE => {
+                if let Some(plan) = &plan {
+                    let at = outer.value as usize;
+                    if let Some(crate::fast::FastOp::VecAt { vec, index, .. }) = plan.ops.get(at) {
+                        let handle = inner.regs[*vec as usize] as u32;
+                        let i = i128::from(inner.regs[*index as usize]);
+                        return match crate::vecbuf::element_at(self, handle, i) {
+                            Ok(_) => Trap::Unsupported(
+                                "a compiled element read failed its bound but the runtime answered"
+                                    .into(),
+                            ),
+                            Err(trap) => trap,
+                        };
+                    }
+                }
+                Trap::Unsupported("a compiled element read failed its bound".into())
+            }
+            lattice_jit::TRAP_OVERFLOW => {
+                if let Some(plan) = &plan {
+                    let at = outer.value as usize;
+                    let answer = match plan.ops.get(at) {
+                        Some(crate::fast::FastOp::BinK { a, k, kind, .. }) => {
+                            crate::machine::fast_int(*kind, inner.regs[*a as usize], *k)
+                        }
+                        Some(crate::fast::FastOp::Bin { a, b, kind, .. }) => {
+                            crate::machine::fast_int(
+                                *kind,
+                                inner.regs[*a as usize],
+                                inner.regs[*b as usize],
+                            )
+                        }
+                        _ => Ok(0),
+                    };
+                    return match answer {
+                        Err(trap) => trap,
+                        Ok(_) => {
+                            Trap::Unsupported("a compiled guard fired without an operation".into())
+                        }
+                    };
+                }
+                Trap::Unsupported("a compiled guard fired without an operation".into())
+            }
+            other => Trap::Unsupported(format!("a compiled region reported trap {other}")),
+        }
     }
 
     fn try_jit(
@@ -2605,7 +3130,6 @@ impl<'p> Machine<'p> {
                 // not encode the same bytes twice (J4).
                 let compiled = self
                     .chain_regions(index, region_id)
-                    .and_then(|regions| regions.into_iter().collect::<Option<Vec<_>>>())
                     .and_then(|regions| lattice_jit::compile_cached_chain(&regions));
                 if let Some(regions) = self.jit.get_mut(index) {
                     if let Some(entry) = regions.get_mut(region_id as usize) {
@@ -2654,9 +3178,21 @@ impl<'p> Machine<'p> {
         // The state is moved out of `self` for the duration of the run: the
         // callback below needs `&mut self`, and holding a borrow of
         // `self.jit_state` across it would be two mutable borrows of one object.
+        self.ensure_frames();
         let mut state = std::mem::take(&mut *self.jit_state);
         state.steps = self.steps;
         state.budget = self.budget;
+        // Everything a call inside this body needs: the pool it takes frames from,
+        // the table it calls through, and the depth it is allowed to reach.
+        state.frame_base = self.jit_frames.as_ptr() as usize;
+        state.frame_cap = self.jit_frames.len() * lattice_jit::FRAME_BYTES;
+        state.frame_cur = 0;
+        state.entries = self.jit_entries.as_mut_ptr() as usize;
+        state.depth = self.depth as u64;
+        state.depth_limit = MAX_DEPTH as u64;
+        state.body = index as u64;
+        state.child = lattice_jit::NO_CHILD;
+        self.jit_frame_next = 0;
         state.target = 0;
         state.trap = 0;
         state.value = 0;
@@ -2700,8 +3236,28 @@ impl<'p> Machine<'p> {
         };
         let steps_after = state.steps;
         let from = state.from as u32;
+        self.depth = state.depth as usize;
+        self.jit_frame_next = state.frame_cur;
         *self.jit_state = state;
         self.steps = steps_after;
+        if let Some(stats) = &mut self.jit_stats {
+            stats.entries += 1;
+            stats.steps += steps_after - before;
+            match exit {
+                lattice_jit::EXIT_EDGE => stats.edges += 1,
+                lattice_jit::EXIT_RETURN => stats.returns += 1,
+                lattice_jit::EXIT_TRAP => stats.traps += 1,
+                _ => {}
+            }
+        }
+        // A trap that came out of a compiled call names the *callee's* region in
+        // `from`, which this body does not hold — so it is answered from the frame
+        // it came out of before any plan of this body is asked for. `trap_of_exit`
+        // finds the innermost frame through `child` and reads the operands there,
+        // which is the same answer for a trap this body took itself.
+        if exit == lattice_jit::EXIT_TRAP {
+            return Err(self.trap_of_exit(exit, None));
+        }
         // The exit's meaning is the plan of the region that took it, and the body
         // may hold several. A slot written by an edge *inside* the body holds a raw
         // lane (the target region's parameter), so it is published too, converted
@@ -2717,16 +3273,6 @@ impl<'p> Machine<'p> {
                 )))
             }
         };
-        if let Some(stats) = &mut self.jit_stats {
-            stats.entries += 1;
-            stats.steps += steps_after - before;
-            match exit {
-                lattice_jit::EXIT_EDGE => stats.edges += 1,
-                lattice_jit::EXIT_RETURN => stats.returns += 1,
-                lattice_jit::EXIT_TRAP => stats.traps += 1,
-                _ => {}
-            }
-        }
         match exit {
             lattice_jit::EXIT_RETURN => {
                 let crate::fast::FastTerm::Ret { rets, writebacks } = &plan.term else {
@@ -2802,65 +3348,6 @@ impl<'p> Machine<'p> {
                 self.bind_region_from(next.region, &args, moves)?;
                 Ok(Some(FastExit::Next(target)))
             }
-            lattice_jit::EXIT_TRAP => match self.jit_state.trap {
-                lattice_jit::TRAP_BUDGET => Err(Trap::Budget),
-                // A callee trapped. The trap is the interpreter's own value, so it
-                // is handed back unchanged rather than rebuilt.
-                lattice_jit::TRAP_CALL => Err(self.jit_pending.take().unwrap_or_else(|| {
-                    Trap::Unsupported("a compiled call trapped without a trap".into())
-                })),
-                // The code detected the overflow but did not build the trap: the
-                // same `fast_int` the interpreted chain calls produces it, so the
-                // reported value is the interpreter's value bit for bit.
-                // The guard fired on a zero divisor. The trap is the interpreter's
-                // own value and needs nothing rebuilt from the operands.
-                lattice_jit::TRAP_DIV_ZERO => Err(Trap::DivisionByZero),
-                // An inline element read failed its guard. The stub published
-                // the handle and the index into their slots, so the answer is the
-                // runtime's own: `element_at` either traps (the interpreter's
-                // `OutOfBounds`, with the length it would have reported) or — for
-                // a handle the bound refused but the runtime accepts — the guard
-                // was wrong, and a wrong guard is a refusal, never a value.
-                lattice_jit::TRAP_VEC_RANGE => {
-                    let at = self.jit_state.value as usize;
-                    match plan.ops.get(at) {
-                        Some(crate::fast::FastOp::VecAt { vec, index, .. }) => {
-                            let handle = self.jit_state.regs[*vec as usize] as u32;
-                            let i = i128::from(self.jit_state.regs[*index as usize]);
-                            crate::vecbuf::element_at(self, handle, i).map(|_| None::<FastExit>)?;
-                        }
-                        Some(crate::fast::FastOp::VecLen { vec, .. }) => {
-                            let handle = self.jit_state.regs[*vec as usize] as u32;
-                            crate::vecbuf::element_len(self, handle).map(|_| None::<FastExit>)?;
-                        }
-                        _ => {}
-                    }
-                    Err(Trap::Unsupported(
-                        "a compiled element read failed its bound but the runtime answered".into(),
-                    ))
-                }
-                lattice_jit::TRAP_OVERFLOW => {
-                    let at = self.jit_state.value as usize;
-                    match plan.ops.get(at) {
-                        Some(crate::fast::FastOp::BinK { a, k, kind, .. }) => {
-                            let x = self.jit_state.regs[*a as usize];
-                            crate::machine::fast_int(*kind, x, *k).map(|_| None::<FastExit>)?;
-                        }
-                        Some(crate::fast::FastOp::Bin { a, b, kind, .. }) => {
-                            let x = self.jit_state.regs[*a as usize];
-                            let y = self.jit_state.regs[*b as usize];
-                            crate::machine::fast_int(*kind, x, y).map(|_| None::<FastExit>)?;
-                        }
-                        _ => {}
-                    }
-                    Err(Trap::Unsupported(
-                        "a compiled guard fired without an operation".into(),
-                    ))
-                }
-                other => Err(Trap::Unsupported(format!(
-                    "a compiled region reported trap {other}"
-                ))),
-            },
             other => Err(Trap::Unsupported(format!(
                 "a compiled region reported exit {other}"
             ))),
@@ -3040,13 +3527,20 @@ impl<'p> Machine<'p> {
             }
             let (target, args, moves) = match &current.term {
                 FastTerm::Ret { rets, writebacks } => {
+                    // The same materialisation the compiled exit does: a lane is a
+                    // `u64`, and what it *is* — an integer, a pointer, a `bool` —
+                    // is the plan's `kinds`. Answering `Value::Int` here was the one
+                    // place the chain and machine code disagreed on a value's kind:
+                    // `pub fn main(n: u64) -> bool` with a loop in it printed `0`
+                    // under `LAT_JIT=0` and `false` under `LAT_JIT=1` (found by
+                    // `tests/op_semantics.rs`, `docs/JIT.md` §7.3).
                     let mut values = Vec::with_capacity(rets.len());
                     for v in rets {
-                        values.push(Value::Int(i128::from(locals[*v as usize])));
+                        values.push(Self::lane(&current, *v, locals[*v as usize]));
                     }
                     let mut updates = Vec::with_capacity(writebacks.len());
                     for (i, v) in writebacks {
-                        updates.push((*i as usize, Value::Int(i128::from(locals[*v as usize]))));
+                        updates.push((*i as usize, Self::lane(&current, *v, locals[*v as usize])));
                     }
                     return Ok(Some(FastExit::Return(values, updates)));
                 }

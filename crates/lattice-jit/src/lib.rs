@@ -60,6 +60,10 @@ pub const NO_VALUE: u32 = u32::MAX;
 /// A call's callee trapped. The trap itself is the VM's to name: it came from the
 /// interpreter, not from a guard this crate emitted.
 pub const TRAP_CALL: u64 = 3;
+/// The call-depth limit was reached. The VM's `MAX_DEPTH` counts interpreter and
+/// machine frames in one number, so this trap is the interpreter's own
+/// `Trap::CallDepth`, taken at the same call (`docs/JIT.md` §6, J5).
+pub const TRAP_DEPTH: u64 = 6;
 /// An inline element read (`Op::VecAt`) failed its bound. The stub publishes the
 /// handle and the index, and the VM re-answers through the runtime's own
 /// `element_at` — so the trap is the interpreter's, including its length, and a
@@ -70,12 +74,22 @@ pub const TRAP_VEC_RANGE: u64 = 5;
 /// refused when the region is compiled, so a region never runs out of room.
 pub const CALL_ARGS: usize = 8;
 
+/// The value of [`JitState::child`] when no machine call is running below this
+/// frame.
+///
+/// It cannot be zero: the first frame a body calls sits at offset zero of the
+/// pool, so "zero means nothing" would call a trap two frames down this frame's
+/// own — which is what the first version of J5 step 2 did, and an overflowing
+/// multiplication inside a call reported the caller's operands.
+pub const NO_CHILD: usize = usize::MAX;
+
 /// The machine state generated code reads and writes.
 ///
 /// `#[repr(C)]` because the offsets are compiled into the emitted code as
 /// constants: `REGS_OFF`, `STEPS_OFF`, `BUDGET_OFF`, `EXIT_OFF`, `TARGET_OFF`,
 /// `TRAP_OFF`, `VALUE_OFF`, `ARENA_OFF`, `ARENA_LAST_OFF`.
 #[repr(C)]
+#[derive(Clone)]
 pub struct JitState {
     /// The register file: one `u64` per value id of the frame.
     pub regs: Regs,
@@ -125,6 +139,60 @@ pub struct JitState {
     /// compares its address against it and leaves for the trap stub, so a stale or
     /// foreign handle cannot make machine code read outside the arena.
     pub arena_last: usize,
+    /// The first byte of the frame pool (`docs/JIT.md` §6, J5).
+    ///
+    /// A call between compiled functions does not build an interpreter frame: the
+    /// caller takes the next [`FRAME_BYTES`] of pooled memory, copies its own
+    /// header into it, writes the arguments into the callee's lanes and `call`s
+    /// the callee's code. The callee returns through its own epilogue — `ret`,
+    /// into machine code — with the exit code in `rax`.
+    ///
+    /// The pool, not the machine stack: a frame is [`FRAME_BYTES`] (a whole
+    /// `JitState`), the VM's call-depth limit is bounded, and `sub rsp` of eight
+    /// kilobytes per call is exactly the stack-clash shape that turns a guard page
+    /// into a segmentation fault instead of a trap.
+    pub frame_base: usize,
+    /// The byte offset of the next free frame in the pool.
+    ///
+    /// Shared by every frame: a caller bumps its own copy, copies the header into
+    /// the child, and the child inherits the bumped value. A return moves it back
+    /// to the returning frame's own offset.
+    pub frame_cur: usize,
+    /// How many bytes the pool holds. A frame is never taken past this: the depth
+    /// limit below is reached first, and both are checked in that order.
+    pub frame_cap: usize,
+    /// Interpreter frames plus machine frames, the counter the VM's
+    /// `MAX_DEPTH` trap is built on.
+    ///
+    /// One number for both executors: a program whose recursion is half interpreted
+    /// and half compiled must hit the limit at the same call, or the same program
+    /// would trap in one executor and return in the other.
+    pub depth: u64,
+    /// The VM's own limit, copied in so the emitted check compares against the
+    /// interpreter's constant rather than a second copy of it.
+    pub depth_limit: u64,
+    /// Which function's plan the running body belongs to.
+    ///
+    /// Region ids are per function, so a trap that reports `from` without naming
+    /// the function names a plan that may belong to somebody else. Set on entry to
+    /// every frame.
+    pub body: u64,
+    /// The address of the table `Op::FnCall` calls through.
+    ///
+    /// The VM owns it: one entry per compiled function, filled as bodies are
+    /// compiled. Calling through the table rather than through an address baked
+    /// into the code is what lets a function call itself and another function call
+    /// back — a recursive callee's address is not known while its own body is
+    /// being emitted, and a baked address would go stale when the cache evicts the
+    /// body it names.
+    pub entries: usize,
+    /// The byte offset of the innermost frame a trap came out of, or [`NO_CHILD`].
+    ///
+    /// A trap unwinds every machine frame above it, so by the time the VM sees
+    /// `EXIT_TRAP` the published operands are in the most deeply nested frame's
+    /// lanes, not in this one. That frame is named here, and the VM — which owns
+    /// the pool — reads it as an index.
+    pub child: usize,
 }
 
 impl Default for JitState {
@@ -142,6 +210,14 @@ impl Default for JitState {
             from: 0,
             arena: 0,
             arena_last: 0,
+            frame_base: 0,
+            frame_cur: 0,
+            frame_cap: 0,
+            depth: 0,
+            depth_limit: 0,
+            body: 0,
+            entries: 0,
+            child: NO_CHILD,
         }
     }
 }
@@ -158,6 +234,25 @@ const CALL_OFF: i32 = CTX_OFF + 8;
 const FROM_OFF: i32 = CALL_OFF + 8;
 const ARENA_OFF: i32 = FROM_OFF + 8;
 const ARENA_LAST_OFF: i32 = ARENA_OFF + 8;
+const FRAME_BASE_OFF: i32 = ARENA_LAST_OFF + 8;
+const FRAME_CUR_OFF: i32 = FRAME_BASE_OFF + 8;
+const FRAME_CAP_OFF: i32 = FRAME_CUR_OFF + 8;
+const DEPTH_OFF: i32 = FRAME_CAP_OFF + 8;
+const DEPTH_LIMIT_OFF: i32 = DEPTH_OFF + 8;
+const BODY_OFF: i32 = DEPTH_LIMIT_OFF + 8;
+const ENTRIES_OFF: i32 = BODY_OFF + 8;
+const CHILD_OFF: i32 = ENTRIES_OFF + 8;
+
+/// How many bytes one pooled frame occupies: a whole [`JitState`], so that a
+/// child frame needs no second layout and no emitted code that knows about two.
+pub const FRAME_BYTES: usize = std::mem::size_of::<JitState>();
+
+/// The part of the state a child inherits: everything from the step counter on.
+/// The lane array in front of it is the child's own and is never copied — its
+/// arguments are written into their lanes and its other lanes are written before
+/// they are read, because a plan is straight-line SSA.
+const HEADER_OFF: i32 = STEPS_OFF;
+const HEADER_WORDS: usize = (FRAME_BYTES - HEADER_OFF as usize) / 8;
 
 /// Where a vector object keeps its length and its capacity: `{len, cap, data,
 /// elem_size, kind}`, five words, the layout `lattice-vm`'s `vecbuf` owns
@@ -331,6 +426,40 @@ pub enum Op {
         /// The VM's handle for this call site, for the slow path.
         site: u32,
     },
+    /// A call to a function this crate has *also* compiled: the second frame ABI
+    /// (`docs/JIT.md` §6, J5).
+    ///
+    /// Nothing here goes back to Rust. The caller takes the next frame from the
+    /// pool, copies its header into it, writes the arguments into the callee's
+    /// lanes and `call`s `entry`; the callee runs and returns through its own
+    /// epilogue with its exit code in `rax`. The registers the callee may clobber
+    /// are the ones [`Op::Call`] already saves, and the values it writes in its
+    /// own lanes are its own: the frames are separate `JitState`s, so a value id
+    /// means the same thing in both by never being shared.
+    ///
+    /// A trap inside the callee unwinds: every frame above it copies the innermost
+    /// frame's exit, trap, operation and published operands into its own state and
+    /// leaves, so the VM reads the trap from one place — the frame `child` names.
+    FnCall {
+        /// Destination value id: the callee's single `u64` result.
+        dst: u32,
+        /// The callee's index in the entry table [`JitState::entries`] names: the
+        /// VM fills the table when it compiles bodies, so a recursive callee can
+        /// call itself and a recompiled callee only changes a table row.
+        callee: u32,
+        /// How many of `args` are real.
+        argc: u8,
+        /// Argument value ids, in the caller's frame.
+        args: [u32; CALL_ARGS],
+        /// The callee's parameter value ids, in the same order: the lanes the
+        /// arguments are written into.
+        params: [u32; CALL_ARGS],
+        /// The callee's value id for its result.
+        ret: u32,
+        /// The callee's function index, for a trap's diagnostics: region ids are
+        /// per function, so `from` alone does not name a plan.
+        body: u32,
+    },
     /// A call to another function, whose body the VM executes. `token` is opaque
     /// to this crate: the VM resolves it when it compiles the region and gets it
     /// back unchanged in the callback.
@@ -473,7 +602,9 @@ fn reads(op: &Op) -> Vec<u32> {
         Op::VecSet {
             vec, index, value, ..
         } => vec![vec, index, value],
-        Op::Call { args, argc, .. } => args[..argc as usize].to_vec(),
+        Op::Call { args, argc, .. } | Op::FnCall { args, argc, .. } => {
+            args[..argc as usize].to_vec()
+        }
     }
 }
 
@@ -491,7 +622,8 @@ fn defined(op: &Op) -> u32 {
         | Op::Cmp { dst, .. }
         | Op::VecLen { dst, .. }
         | Op::VecAt { dst, .. }
-        | Op::Call { dst, .. } => dst,
+        | Op::Call { dst, .. }
+        | Op::FnCall { dst, .. } => dst,
     }
 }
 
@@ -698,6 +830,10 @@ pub fn fingerprint(region: &Region) -> u64 {
             Op::VecPush { .. } => 0xa0,
             Op::VecSet { .. } => 0xa8,
             Op::Call { token, .. } => 0x60 + u64::from(*token),
+            // A machine call's bytes depend on the callee's address, its lane
+            // numbers and its body index — all of them in the fingerprint, so a
+            // recompiled callee at a new address is a different caller.
+            Op::FnCall { callee, .. } => 0xb0 + u64::from(*callee),
         }
     }
     fn term_tag(term: &Term) -> u64 {
@@ -774,6 +910,27 @@ pub fn fingerprint(region: &Region) -> u64 {
                 word(&mut h, u64::from(index));
                 word(&mut h, u64::from(value));
                 word(&mut h, u64::from(site));
+            }
+            Op::FnCall {
+                dst,
+                callee,
+                argc,
+                args,
+                params,
+                ret,
+                body,
+            } => {
+                word(&mut h, u64::from(dst));
+                word(&mut h, u64::from(callee));
+                word(&mut h, u64::from(argc));
+                word(&mut h, u64::from(ret));
+                word(&mut h, u64::from(body));
+                for a in &args[..argc as usize] {
+                    word(&mut h, u64::from(*a));
+                }
+                for p in &params[..argc as usize] {
+                    word(&mut h, u64::from(*p));
+                }
             }
             Op::Call {
                 dst,
@@ -959,6 +1116,20 @@ fn check_region(region: &Region, inside: &dyn Fn(u32) -> bool) -> Option<()> {
                 && (argc as usize) <= CALL_ARGS
                 && args[..argc as usize].iter().all(|a| fits_in(*a))
         }
+        Op::FnCall {
+            dst,
+            argc,
+            args,
+            params,
+            ret,
+            ..
+        } => {
+            (argc as usize) <= CALL_ARGS
+                && fits_in(dst)
+                && fits_in(ret)
+                && args[..argc as usize].iter().all(|a| fits_in(*a))
+                && params[..argc as usize].iter().all(|p| fits_in(*p))
+        }
     });
     // An edge inside the chain is checked for arity by the caller; an edge that
     // leaves carries its target in the exit code, so the target must fit the
@@ -1056,9 +1227,12 @@ impl Program {
         // VM when the block is full — so it is a call for this purpose even
         // though the fast path never leaves the body.
         let calls = regions.iter().any(|r| {
-            r.ops
-                .iter()
-                .any(|op| matches!(op, Op::Call { .. } | Op::VecPush { .. } | Op::VecSet { .. }))
+            r.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Op::Call { .. } | Op::FnCall { .. } | Op::VecPush { .. } | Op::VecSet { .. }
+                )
+            })
         });
         asm.stack = calls;
         asm.prologue(calls);
@@ -1166,6 +1340,17 @@ impl Program {
     /// stored it there (see `written_params`). Empty for a body of one region.
     pub fn written_params(&self) -> &[u32] {
         &self.written_params
+    }
+
+    /// The address of this body's entry point: what an [`Op::FnCall`] names.
+    ///
+    /// The caller's buffer holds it as an immediate, so a body that a cached
+    /// caller points at has to outlive that caller — the VM keeps its own
+    /// reference for exactly this reason.
+    pub fn entry(&self) -> usize {
+        // SAFETY: reading the entry point as an address rather than calling it —
+        // the pointer is this body's own mapping, which lives as long as `self`.
+        unsafe { self.code.entry() as usize }
     }
 
     /// The number of machine-code bytes this body owns.
@@ -1283,6 +1468,32 @@ struct Asm {
     blocks: Vec<Block>,
     /// The frame reserved the eight bytes that align a call site (see `prologue`).
     stack: bool,
+    /// Where a trap out of a compiled callee is handed up one frame: the child's
+    /// exit, trap, operation and published operands are copied into this frame's
+    /// state, the registers saved around the call are restored, and the body
+    /// leaves through its own epilogue.
+    propagations: Vec<Propagate>,
+}
+
+/// What a [`Op::FnCall`] says about the callee: where its result goes, which row
+/// of the entry table it is, and which lane and body it answers with.
+#[derive(Clone, Copy)]
+struct FnCallSite {
+    dst: u32,
+    callee: u32,
+    ret: u32,
+    body: u32,
+}
+
+/// One out-of-line unwind out of a [`Op::FnCall`].
+struct Propagate {
+    /// Where the block's code goes.
+    label: usize,
+    /// The registers pushed before the call, restored by the same rule the
+    /// normal path uses: the epilogue's pops have to see the stack it expects.
+    saved: Vec<u8>,
+    /// Whether the call site also reserved the alignment word.
+    pad: bool,
 }
 
 /// An out-of-line edge. A loop edge moves the arguments into the parameters and
@@ -1351,9 +1562,45 @@ struct Stub {
     target: u64,
     trap: u64,
     value: u64,
-    /// Registers a trap stub publishes before it reports, so that `machine.rs`
-    /// rebuilds the interpreter's trap from the values the machine code had.
-    spill: Vec<(u32, u8)>,
+    /// What a trap stub publishes before it reports, so that `machine.rs`
+    /// rebuilds the interpreter's trap from the values the machine code had —
+    /// the same trap, not a lookalike.
+    recover: Recover,
+}
+
+/// How a trap stub publishes its operands.
+///
+/// The interpreter builds `Trap::Overflow { value, .. }` from the operands it
+/// read, and `Trap::Overflow` *is* the diagnostic's message, so a machine-code
+/// guard that cannot name its operands reports a different message for the same
+/// program — a divergence between the executors that no answer comparison would
+/// catch.
+#[derive(Clone, Default)]
+struct Recover {
+    /// Registers to store into their value's slot, unchanged.
+    publish: Vec<(u32, u8)>,
+    /// The register a trapping operation overwrote holds the *result*: undo the
+    /// operation (`result - src` for `add`, `result + src` for `sub`) and publish
+    /// that as the left operand. Both inverses are exact modulo 2^64, which is
+    /// all the reconstruction needs.
+    undo: Option<(u32, u8, u8, Undo)>,
+}
+
+#[derive(Clone, Copy)]
+enum Undo {
+    /// The guard fired after `acc += src`: `a = acc - src`.
+    Sub,
+    /// The guard fired after `acc -= src`: `a = acc + src`.
+    Add,
+}
+
+impl Recover {
+    fn publish(pairs: Vec<(u32, u8)>) -> Recover {
+        Recover {
+            publish: pairs,
+            undo: None,
+        }
+    }
 }
 
 impl Asm {
@@ -1367,6 +1614,7 @@ impl Asm {
             calls: Vec::new(),
             blocks: Vec::new(),
             stack: false,
+            propagations: Vec::new(),
         }
     }
 
@@ -1401,7 +1649,7 @@ impl Asm {
     fn step(&mut self) {
         self.inc_r(R12);
         self.cmp_r_r(R12, R13);
-        let budget = self.stub(EXIT_TRAP, 0, TRAP_BUDGET, 0, Vec::new());
+        let budget = self.stub(EXIT_TRAP, 0, TRAP_BUDGET, 0, Recover::default());
         self.jcc(7, budget); // ja
     }
 
@@ -1458,6 +1706,25 @@ impl Asm {
                 let args = args[..argc as usize].to_vec();
                 self.call(dst, token, &args, index, alloc);
             }
+            Op::FnCall {
+                dst,
+                callee,
+                argc,
+                args,
+                params,
+                ret,
+                body,
+            } => {
+                let args = args[..argc as usize].to_vec();
+                let params = params[..argc as usize].to_vec();
+                let site = FnCallSite {
+                    dst,
+                    callee,
+                    ret,
+                    body,
+                };
+                self.fncall(site, &args, &params, index, alloc);
+            }
             Op::VecLen { dst, vec } => {
                 // `dst = [arena + handle]`: the object's first word is the length.
                 // The arena's address is read here rather than cached in a
@@ -1489,7 +1756,7 @@ impl Asm {
                     0,
                     TRAP_VEC_RANGE,
                     index,
-                    vec![(vec, RCX), (at, RBP)],
+                    Recover::publish(vec![(vec, RCX), (at, RBP)]),
                 );
                 self.mov_r_mem(RAX, RBX, ARENA_OFF);
                 self.handle(RCX, vec, alloc);
@@ -1529,7 +1796,7 @@ impl Asm {
                 // vector instead of once per element.
                 let cont = self.label();
                 let slow = self.label();
-                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
+                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Recover::default());
                 let spill: Vec<(u32, u8)> = [vec, value]
                     .iter()
                     .filter_map(|id| match homes[*id as usize] {
@@ -1589,7 +1856,7 @@ impl Asm {
                 // the trap the caller sees is the interpreter's.
                 let cont = self.label();
                 let slow = self.label();
-                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
+                let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Recover::default());
                 let spill: Vec<(u32, u8)> = [vec, at, value]
                     .iter()
                     .filter_map(|id| match homes[*id as usize] {
@@ -1692,11 +1959,18 @@ impl Asm {
             Loc::Reg(r) => self.mov_r_r(acc, r),
             Loc::Slot => self.mov_r_mem(acc, RBX, slot(a)),
         }
+        // `b` names the second operand's value and, when it lives in a register,
+        // that register: a trap stub publishes it so the Rust side rebuilds the
+        // interpreter's trap from the operands the machine code actually had. A
+        // value that is already in its slot needs nothing published, and a
+        // literal is in the plan.
         match second {
-            Second::Value(_, Loc::Reg(r)) => self.apply(kind, acc, r, index),
+            Second::Value(id, Loc::Reg(r)) => {
+                self.apply(kind, acc, r, index, a, Some((id, Some(r))))
+            }
             Second::Value(id, Loc::Slot) => {
                 self.mov_r_mem(RDX, RBX, slot(id));
-                self.apply(kind, acc, RDX, index);
+                self.apply(kind, acc, RDX, index, a, Some((id, None)));
             }
             Second::Const(k) => {
                 if k <= u32::MAX as u64 {
@@ -1705,7 +1979,7 @@ impl Asm {
                 } else {
                     self.mov_r_imm64(RDX, k);
                 }
-                self.apply(kind, acc, RDX, index);
+                self.apply(kind, acc, RDX, index, a, None);
             }
         }
         if let Loc::Slot = dloc {
@@ -1716,31 +1990,80 @@ impl Asm {
     /// The arithmetic itself, `acc op= src`, with the guard a trapping operation
     /// needs. A guard jumps to a stub that first publishes the operands, so the
     /// Rust side can rebuild the interpreter's trap from them.
-    fn apply(&mut self, kind: BinKind, acc: u8, src: u8, index: u64) {
+    fn apply(
+        &mut self,
+        kind: BinKind,
+        acc: u8,
+        src: u8,
+        index: u64,
+        a: u32,
+        b: Option<(u32, Option<u8>)>,
+    ) {
+        // What the stub publishes: the right operand when it lives in a register.
+        let mut publish: Vec<(u32, u8)> = Vec::new();
+        if let Some((id, Some(reg))) = b {
+            publish.push((id, reg));
+        }
         match kind {
             BinKind::AddWrap => self.add_r_r(acc, src),
             BinKind::AddTrap => {
+                // `add` leaves the *result* in `acc`, so the left operand is
+                // recovered at the stub by the exact inverse (`result - src`,
+                // modulo 2^64). When both operands share a register the inverse
+                // names 0 instead, so that operand is published first — a store
+                // the fast path pays only for `x = x + x`.
+                let undo = if acc == src {
+                    // One register, two operands: publish the value now, while the
+                    // operation has not overwritten it yet.
+                    self.mov_mem_r(RBX, slot(a), acc);
+                    None
+                } else {
+                    Some((a, acc, src, Undo::Sub))
+                };
+                let overflow = self.stub(
+                    EXIT_TRAP,
+                    0,
+                    TRAP_OVERFLOW,
+                    index,
+                    Recover { publish, undo },
+                );
                 self.add_r_r(acc, src);
-                // A trap publishes nothing: it ends the region, and the caller
-                // takes the trap. Spilling here would write the lanes of
-                // operations that never ran, which is a garbage `u64` in the
-                // caller's register file — harmless only by luck.
-                let overflow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
                 self.jcc(2, overflow); // jb: carry out of the top bit
             }
             BinKind::SubWrap => self.sub_r_r(acc, src),
             BinKind::SubTrap => {
+                let undo = if acc == src {
+                    self.mov_mem_r(RBX, slot(a), acc);
+                    None
+                } else {
+                    Some((a, acc, src, Undo::Add))
+                };
+                let borrow = self.stub(
+                    EXIT_TRAP,
+                    0,
+                    TRAP_OVERFLOW,
+                    index,
+                    Recover { publish, undo },
+                );
                 self.sub_r_r(acc, src);
-                let borrow = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
                 self.jcc(2, borrow);
             }
             BinKind::MulWrap => self.imul_r_r(acc, src),
             BinKind::MulTrap => {
                 // rdx:rax = rax * src; the product fits `u64` exactly when the
-                // high half is zero. `rax` and `rdx` are not homes.
+                // high half is zero. `rax` and `rdx` are not homes, and `mul`
+                // writes neither `acc` nor `src`, so both operands are still
+                // where they were when the guard fires.
                 self.mov_r_r(RAX, acc);
                 self.mul_r(src);
-                let wide = self.stub(EXIT_TRAP, 0, TRAP_OVERFLOW, index, Vec::new());
+                publish.push((a, acc));
+                let wide = self.stub(
+                    EXIT_TRAP,
+                    0,
+                    TRAP_OVERFLOW,
+                    index,
+                    Recover::publish(publish),
+                );
                 self.test_r_r(RDX, RDX);
                 self.jcc(5, wide); // jne
                 self.mov_r_r(acc, RAX);
@@ -1751,7 +2074,7 @@ impl Asm {
                 // `DivisionByZero` trap. The guard fires first, and the stub
                 // rebuilds the interpreter's trap; the dividend is zero-extended
                 // into rdx:rax, so no quotient can overflow the 64-bit result.
-                let zero = self.stub(EXIT_TRAP, 0, TRAP_DIV_ZERO, index, Vec::new());
+                let zero = self.stub(EXIT_TRAP, 0, TRAP_DIV_ZERO, index, Recover::default());
                 self.test_r_r(src, src);
                 self.jcc(4, zero); // je
                                    // The divisor cannot stay where it is: `div` reads rdx:rax, so
@@ -1788,6 +2111,144 @@ impl Asm {
     /// register — including the ones values live in. They are pushed around the
     /// call instead of being spilled to their slots, which keeps the region's
     /// allocation intact and costs two instructions per live register per call.
+    /// A call to another compiled body: the second frame ABI (`docs/JIT.md` §6,
+    /// J5).
+    ///
+    /// The frame comes out of the pool the VM owns, the arguments go straight into
+    /// the lanes the callee's plan names, and `call` enters the callee's buffer.
+    /// The callee returns through its own epilogue — one `ret`, into machine code —
+    /// and the caller reads the result out of the frame's lane.
+    ///
+    /// Nothing is published into slots: the callee's lanes are its own frame, so
+    /// there is no join to make. That is the whole point of the second ABI — the
+    /// interpreter's frame, its argument binding and its dispatch are not skipped,
+    /// they are not there.
+    fn fncall(
+        &mut self,
+        site: FnCallSite,
+        args: &[u32],
+        params: &[u32],
+        index: u64,
+        alloc: &Alloc,
+    ) {
+        let FnCallSite {
+            dst,
+            callee,
+            ret,
+            body,
+        } = site;
+        let homes = &alloc.homes[..];
+        let saved = alloc.saved_at(index as usize);
+        let pad = saved.len() % 2 == 1;
+        // The depth, in the interpreter's unit and against the interpreter's own
+        // limit: a program half interpreted and half compiled must trap at the
+        // same call. It is checked *before* anything is pushed, because the stub
+        // leaves through the epilogue, which unwinds only the prologue's own
+        // frame — a stub that jumped with this call's saved registers still on the
+        // stack would return to a stale word. The child's depth is `rdx` from here
+        // to the header copy — the frame setup uses the other work registers — and
+        // the *parent's* depth is never written, so a body that returns leaves the
+        // depth where it found it.
+        let deep = self.stub(EXIT_TRAP, 0, TRAP_DEPTH, index, Recover::default());
+        self.mov_r_mem(RDX, RBX, DEPTH_OFF);
+        self.inc_r(RDX);
+        self.mov_r_mem(RCX, RBX, DEPTH_LIMIT_OFF);
+        self.cmp_r_r(RDX, RCX);
+        self.jcc(3, deep); // jae
+        if pad {
+            self.sub_rsp(8);
+        }
+        for r in &saved {
+            self.push_r(*r);
+        }
+        // One step is one instruction in both executors, so the count travels.
+        self.mov_mem_r(RBX, STEPS_OFF, R12);
+        // `rbp` carries the child frame across the call: it is callee-saved, so the
+        // callee's prologue puts it back, and it is not a value's home.
+        // `frame_cur` is an offset from the start of the pool, in the emitted code
+        // as well as in the VM: the child is `base + frame_cur`, and the parent's
+        // next free slot is `frame_cur + FRAME_BYTES`. Mixing the units here put a
+        // grandchild at `base + base + ...`, which is where the first version of
+        // the two-level test broke.
+        self.mov_r_mem(RBP, RBX, FRAME_CUR_OFF);
+        self.mov_r_imm32(RCX, FRAME_BYTES as u32);
+        self.mov_r_r(RAX, RBP);
+        self.add_r_r(RAX, RCX);
+        self.mov_mem_r(RBX, FRAME_CUR_OFF, RAX);
+        self.mov_r_mem(RAX, RBX, FRAME_BASE_OFF);
+        self.add_r_r(RBP, RAX);
+        // The header — everything from the step counter on — is inherited, so the
+        // pool bump, the arena, the budget and the depth travel with the call.
+        self.lea_r_mem(RSI, RBX, HEADER_OFF);
+        self.lea_r_mem(RDI, RBP, HEADER_OFF);
+        self.mov_r_imm32(RCX, HEADER_WORDS as u32);
+        self.rep_movsq();
+        // What must not be inherited: the exit of whoever ran before this frame.
+        self.mov_mem_imm32(RBP, EXIT_OFF, 0);
+        self.mov_mem_imm32(RBP, TARGET_OFF, 0);
+        self.mov_mem_imm32(RBP, TRAP_OFF, 0);
+        self.mov_mem_imm32(RBP, VALUE_OFF, 0);
+        self.mov_mem_imm32(RBP, FROM_OFF, 0);
+        self.mov_r_imm64(RAX, NO_CHILD as u64);
+        self.mov_mem_r(RBP, CHILD_OFF, RAX);
+        self.mov_mem_imm32(RBP, BODY_OFF, body as i32);
+        // What the copy brought in is the parent's depth; the child's is one more.
+        self.mov_mem_r(RBP, DEPTH_OFF, RDX);
+        // The arguments, into the lanes the callee's plan names.
+        for (arg, param) in args.iter().zip(params) {
+            let at = 8 * (*param as i32);
+            match homes[*arg as usize] {
+                Loc::Reg(r) => self.mov_mem_r(RBP, at, r),
+                Loc::Slot => {
+                    self.mov_r_mem(RAX, RBX, slot(*arg));
+                    self.mov_mem_r(RBP, at, RAX);
+                }
+            }
+        }
+        // Every body this crate emits takes its state in the first argument
+        // register, which is the same prologue the VM's own entry uses.
+        self.mov_r_mem(RCX, RBX, ENTRIES_OFF);
+        self.mov_r_mem(RAX, RCX, 8 * (callee as i32));
+        self.mov_r_r(RDI, RBP);
+        self.call_r(RAX);
+        // The callee charged the same counter and used a frame that goes back.
+        self.mov_r_mem(R12, RBP, STEPS_OFF);
+        self.mov_r_mem(RAX, RBX, FRAME_BASE_OFF);
+        self.mov_r_r(RCX, RBP);
+        self.sub_r_r(RCX, RAX);
+        self.mov_mem_r(RBX, FRAME_CUR_OFF, RCX);
+        let unwind = self.label();
+        self.propagations.push(Propagate {
+            label: unwind,
+            saved: saved.clone(),
+            pad,
+        });
+        self.mov_r_mem(RAX, RBP, EXIT_OFF);
+        self.test_r_r(RAX, RAX);
+        self.jcc(5, unwind); // jne: the callee left for a reason of its own
+                             // The saved registers go back before the result is stored: a value this
+                             // call defines has a live range that starts *at* the call, so its home is
+                             // in the saved set, and popping after the store would put the pre-call
+                             // zero back — which is exactly what the first version of this test caught.
+        for r in saved.iter().rev() {
+            self.pop_r(*r);
+        }
+        if pad {
+            self.add_rsp(8);
+        }
+        if dst != NO_VALUE {
+            match homes[dst as usize] {
+                Loc::Reg(r) => {
+                    self.mov_r_mem(r, RBP, 8 * (ret as i32));
+                }
+                Loc::Slot => {
+                    self.mov_r_mem(RAX, RBP, 8 * (ret as i32));
+                    self.mov_mem_r(RBX, slot(dst), RAX);
+                }
+            }
+        }
+    }
+
     fn call(&mut self, dst: u32, token: u32, args: &[u32], index: u64, alloc: &Alloc) {
         let homes = &alloc.homes[..];
         // The arguments go to their slots: that is where the interpreter's own
@@ -1825,7 +2286,7 @@ impl Asm {
         // The callee ran in the interpreter and charged the same step counter.
         self.mov_r_mem(R12, RBX, STEPS_OFF);
         self.test_r_r(RAX, RAX);
-        let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Vec::new());
+        let trapped = self.stub(EXIT_TRAP, 0, TRAP_CALL, index, Recover::default());
         self.jcc(5, trapped); // jne
         if dst != NO_VALUE {
             match homes[dst as usize] {
@@ -1915,7 +2376,7 @@ impl Asm {
             // value is published, not only the arguments: the caller writes back
             // the plan's defined values, and it reads them from these slots.
             let spill: Vec<(i32, u8)> = spilled.iter().map(|(id, reg)| (slot(*id), *reg)).collect();
-            let stub = self.stub(EXIT_EDGE, u64::from(target), 0, 0, Vec::new());
+            let stub = self.stub(EXIT_EDGE, u64::from(target), 0, 0, Recover::default());
             let label = self.label();
             self.blocks.push(Block {
                 label,
@@ -1971,7 +2432,7 @@ impl Asm {
                 for (id, reg) in spilled {
                     self.mov_mem_r(RBX, slot(*id), *reg);
                 }
-                let exit = self.stub(EXIT_RETURN, 0, 0, 0, Vec::new());
+                let exit = self.stub(EXIT_RETURN, 0, 0, 0, Recover::default());
                 self.jmp(exit);
             }
             Term::Jmp { target, args } => {
@@ -2035,7 +2496,17 @@ impl Asm {
             );
             // A trap stub publishes the values the machine code had, so `machine.rs`
             // can rebuild the interpreter's trap from them.
-            for (id, reg) in self.stubs[i].spill.clone() {
+            let recover = self.stubs[i].recover.clone();
+            if let Some((id, reg, other, undo)) = recover.undo {
+                // A work register: `rcx` never holds a value of its own here.
+                self.mov_r_r(RCX, reg);
+                match undo {
+                    Undo::Sub => self.sub_r_r(RCX, other),
+                    Undo::Add => self.add_r_r(RCX, other),
+                }
+                self.mov_mem_r(RBX, slot(id), RCX);
+            }
+            for (id, reg) in recover.publish.clone() {
                 self.mov_mem_r(RBX, slot(id), reg);
             }
             // `exit` is not set for TRAP/RETURN/EDGE alike: the code writes the
@@ -2048,6 +2519,44 @@ impl Asm {
             if target != 0 {
                 self.mov_mem_imm32(RBX, TARGET_OFF, target as i32);
             }
+            self.jmp_abs(epilogue);
+        }
+        // Unwinds out of compiled calls: the child's exit is handed up one frame.
+        for i in 0..self.propagations.len() {
+            let at = self.code.len();
+            let label = self.propagations[i].label;
+            self.labels[label] = Some(at);
+            let saved = self.propagations[i].saved.clone();
+            let pad = self.propagations[i].pad;
+            self.mov_r_mem(R12, RBP, STEPS_OFF);
+            for r in saved.iter().rev() {
+                self.pop_r(*r);
+            }
+            if pad {
+                self.add_rsp(8);
+            }
+            // The child's exit is this frame's exit, down to the operation that
+            // trapped: the VM rebuilds one trap from one place.
+            for off in [
+                EXIT_OFF, TARGET_OFF, TRAP_OFF, VALUE_OFF, FROM_OFF, BODY_OFF,
+            ] {
+                self.mov_r_mem(RAX, RBP, off);
+                self.mov_mem_r(RBX, off, RAX);
+            }
+            // `child` names the pooled frame the trap came out of, as an offset
+            // from the start of the pool — the VM owns the pool and reads it as an
+            // index. A child that unwound from a grandchild already wrote that
+            // one's offset, which is relative to the same pool.
+            self.mov_r_mem(RAX, RBP, CHILD_OFF);
+            self.mov_r_imm64(RCX, NO_CHILD as u64);
+            self.cmp_r_r(RAX, RCX);
+            let named = self.label();
+            self.jcc(5, named); // jne: a deeper frame is already named
+            self.mov_r_r(RAX, RBP);
+            self.mov_r_mem(RCX, RBX, FRAME_BASE_OFF);
+            self.sub_r_r(RAX, RCX);
+            self.labels[named] = Some(self.code.len());
+            self.mov_mem_r(RBX, CHILD_OFF, RAX);
             self.jmp_abs(epilogue);
         }
         // Slow paths of inlined operations: an ordinary call out to the
@@ -2183,14 +2692,7 @@ impl Asm {
         true
     }
 
-    fn stub(
-        &mut self,
-        kind: u32,
-        target: u64,
-        trap: u64,
-        value: u64,
-        spill: Vec<(u32, u8)>,
-    ) -> usize {
+    fn stub(&mut self, kind: u32, target: u64, trap: u64, value: u64, recover: Recover) -> usize {
         let label = self.label();
         self.stubs.push(Stub {
             label,
@@ -2198,7 +2700,7 @@ impl Asm {
             target,
             trap,
             value,
-            spill,
+            recover,
         });
         label
     }
@@ -2255,6 +2757,29 @@ impl Asm {
         self.code.push(0x83);
         self.code.push(0xC4);
         self.code.push(n as u8);
+    }
+
+    /// `lea dst, [base + disp]`: the address of a frame's header, without touching
+    /// the frame.
+    fn lea_r_mem(&mut self, dst: u8, base: u8, disp: i32) {
+        self.rex(true, dst, base);
+        self.code.push(0x8D);
+        self.code.push(0x80 | ((dst & 7) << 3) | (base & 7));
+        self.code.extend_from_slice(&disp.to_le_bytes());
+    }
+
+    /// `rep movsq`: copy `rcx` words from `[rsi]` to `[rdi]` and advance both. One
+    /// instruction for the header a child frame inherits, and the encoder for it
+    /// is four bytes that `Program`'s own tests exercise.
+    fn rep_movsq(&mut self) {
+        self.code.extend_from_slice(&[0xF3, 0x48, 0xA5]);
+    }
+
+    /// `call r`: into another compiled body, at an address this crate was given.
+    fn call_r(&mut self, r: u8) {
+        self.rex(false, 0, r);
+        self.code.push(0xFF);
+        self.code.push(0xD0 | (r & 7));
     }
 
     fn call_mem(&mut self, base: u8, disp: i32) {
@@ -2574,6 +3099,14 @@ mod tests {
             from: 0,
             arena: 0,
             arena_last: 0,
+            frame_base: 0,
+            frame_cur: 0,
+            frame_cap: 0,
+            depth: 0,
+            depth_limit: 0,
+            body: 0,
+            entries: 0,
+            child: NO_CHILD,
         });
         s.regs[0] = 7;
         s.regs[1] = 5;
@@ -3020,6 +3553,257 @@ mod tests {
         s.arena_last = s.arena + second.len() - 8;
         assert_eq!(program.run(&mut s), EXIT_RETURN);
         assert_eq!(s.regs[2], 5, "the lane in the buffer the state names now");
+    }
+
+    /// The second frame ABI, end to end: one compiled body calls another, both
+    /// run in machine code, and the result comes back in a lane of the caller's
+    /// frame (`docs/JIT.md` §6, J5).
+    ///
+    /// Three things are asserted, and the third is the one that matters: the
+    /// answer, the step count (one instruction, one step, in both frames — the
+    /// simulation argument needs no exception for a call), and that the pool was
+    /// handed back exactly as it was taken.
+    #[test]
+    fn a_compiled_body_calls_another_in_machine_code() {
+        let callee = Program::compile(&Region {
+            id: 1,
+            params: vec![0, 1],
+            ops: vec![Op::Bin {
+                dst: 2,
+                a: 0,
+                b: 1,
+                kind: BinKind::AddWrap,
+            }],
+            term: Term::Ret,
+        })
+        .expect("the callee compiles");
+        let caller = Program::compile(&Region {
+            id: 2,
+            params: vec![0, 1],
+            ops: vec![Op::FnCall {
+                dst: 3,
+                callee: 0,
+                argc: 2,
+                args: [0, 1, 0, 0, 0, 0, 0, 0],
+                params: [0, 1, 0, 0, 0, 0, 0, 0],
+                ret: 2,
+                body: 9,
+            }],
+            term: Term::Ret,
+        })
+        .expect("the caller compiles");
+        // The pool the VM owns: four frames, and the caller is outside it.
+        let pool: Vec<JitState> = (0..4).map(|_| JitState::default()).collect();
+        let mut entries = vec![callee.entry()];
+        let mut s = JitState {
+            frame_base: pool.as_ptr() as usize,
+            frame_cap: 4 * FRAME_BYTES,
+            depth_limit: 4,
+            body: 1,
+            entries: entries.as_mut_ptr() as usize,
+            ..Default::default()
+        };
+        s.regs[0] = 20;
+        s.regs[1] = 22;
+        assert_eq!(caller.run(&mut s), EXIT_RETURN);
+        assert_eq!(
+            s.regs[3], 42,
+            "the callee's answer, back in the caller's lane"
+        );
+        assert_eq!(s.steps, 2, "one instruction in each frame, one step each");
+        // The child ran at depth one; the caller's own depth is where it was, or a
+        // body that returns would leave the count one higher each time and the
+        // limit would arrive early.
+        assert_eq!(s.depth, 0, "the depth came back with the frame");
+        assert_eq!(s.frame_cur, 0, "the frame went back to the pool");
+        assert_eq!(pool[0].exit, 0);
+    }
+
+    /// A call out of a frame that is itself a machine frame: the pool hands out
+    /// three frames deep, and what a child inherits (the table of entries, the
+    /// base, the capacity) has to survive being copied header to header.
+    #[test]
+    fn a_machine_frame_calls_too() {
+        // B(0) = 0 + 1
+        let b = Program::compile(&Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![Op::BinK {
+                dst: 1,
+                a: 0,
+                k: 1,
+                kind: BinKind::AddWrap,
+            }],
+            term: Term::Ret,
+        })
+        .expect("b compiles");
+        // A(0) = B(0), through a call made from inside a machine frame
+        let a = Program::compile(&Region {
+            id: 2,
+            params: vec![0],
+            ops: vec![Op::FnCall {
+                dst: 1,
+                callee: 0,
+                argc: 1,
+                args: [0, 0, 0, 0, 0, 0, 0, 0],
+                params: [0, 0, 0, 0, 0, 0, 0, 0],
+                ret: 1,
+                body: 1,
+            }],
+            term: Term::Ret,
+        })
+        .expect("a compiles");
+        let top = Program::compile(&Region {
+            id: 3,
+            params: vec![0],
+            ops: vec![Op::FnCall {
+                dst: 2,
+                callee: 1,
+                argc: 1,
+                args: [0, 0, 0, 0, 0, 0, 0, 0],
+                params: [0, 0, 0, 0, 0, 0, 0, 0],
+                ret: 1,
+                body: 2,
+            }],
+            term: Term::Ret,
+        })
+        .expect("top compiles");
+        let pool: Vec<JitState> = (0..4).map(|_| JitState::default()).collect();
+        let mut entries = vec![b.entry(), a.entry()];
+        let mut s = JitState {
+            frame_base: pool.as_ptr() as usize,
+            frame_cap: 4 * FRAME_BYTES,
+            depth_limit: 4,
+            body: 3,
+            entries: entries.as_mut_ptr() as usize,
+            ..Default::default()
+        };
+        s.regs[0] = 10;
+        assert_eq!(top.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[2], 11, "10 + 1, two frames down");
+        assert_eq!(s.depth, 0, "the depth came back with the frames");
+        assert_eq!(s.frame_cur, 0);
+    }
+
+    /// Two calls in a row out of one body: the second one takes the same frame the
+    /// first one gave back, which is where a pool bump that is restored at the
+    /// wrong moment shows up as a segfault instead of a wrong number.
+    #[test]
+    fn a_body_calls_twice_and_reuses_the_frame() {
+        let callee = Program::compile(&Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![Op::BinK {
+                dst: 1,
+                a: 0,
+                k: 1,
+                kind: BinKind::AddWrap,
+            }],
+            term: Term::Ret,
+        })
+        .expect("the callee compiles");
+        let caller = Program::compile(&Region {
+            id: 2,
+            params: vec![0],
+            ops: vec![
+                Op::FnCall {
+                    dst: 1,
+                    callee: 0,
+                    argc: 1,
+                    args: [0, 0, 0, 0, 0, 0, 0, 0],
+                    params: [0, 0, 0, 0, 0, 0, 0, 0],
+                    ret: 1,
+                    body: 9,
+                },
+                Op::FnCall {
+                    dst: 2,
+                    callee: 0,
+                    argc: 1,
+                    args: [1, 0, 0, 0, 0, 0, 0, 0],
+                    params: [0, 0, 0, 0, 0, 0, 0, 0],
+                    ret: 1,
+                    body: 9,
+                },
+            ],
+            term: Term::Ret,
+        })
+        .expect("the caller compiles");
+        let pool: Vec<JitState> = (0..4).map(|_| JitState::default()).collect();
+        let mut entries = vec![callee.entry()];
+        let mut s = JitState {
+            frame_base: pool.as_ptr() as usize,
+            frame_cap: 4 * FRAME_BYTES,
+            depth_limit: 4,
+            body: 1,
+            entries: entries.as_mut_ptr() as usize,
+            ..Default::default()
+        };
+        s.regs[0] = 40;
+        assert_eq!(caller.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[2], 42, "40 + 1 + 1, through two calls");
+        // Four instructions ran: the two calls and the callee's one op each.
+        assert_eq!(s.steps, 4);
+        assert_eq!(s.frame_cur, 0, "both frames went back to the pool");
+    }
+
+    /// A trap two frames down reaches the top as the same trap, and it names the
+    /// frame it came out of: that is what lets the VM rebuild one trap from one
+    /// place instead of inventing a message per frame.
+    #[test]
+    fn a_trap_two_frames_down_reaches_the_top() {
+        let callee = Program::compile(&Region {
+            id: 1,
+            params: vec![0, 1],
+            ops: vec![Op::Bin {
+                dst: 2,
+                a: 0,
+                b: 1,
+                kind: BinKind::AddTrap,
+            }],
+            term: Term::Ret,
+        })
+        .expect("the callee compiles");
+        let caller = Program::compile(&Region {
+            id: 2,
+            params: vec![0, 1],
+            ops: vec![Op::FnCall {
+                dst: 3,
+                callee: 0,
+                argc: 2,
+                args: [0, 1, 0, 0, 0, 0, 0, 0],
+                params: [0, 1, 0, 0, 0, 0, 0, 0],
+                ret: 2,
+                body: 9,
+            }],
+            term: Term::Ret,
+        })
+        .expect("the caller compiles");
+        let pool: Vec<JitState> = (0..4).map(|_| JitState::default()).collect();
+        let mut entries = vec![callee.entry()];
+        let mut s = JitState {
+            frame_base: pool.as_ptr() as usize,
+            frame_cap: 4 * FRAME_BYTES,
+            depth_limit: 4,
+            body: 1,
+            entries: entries.as_mut_ptr() as usize,
+            ..Default::default()
+        };
+        s.regs[0] = u64::MAX;
+        s.regs[1] = 1;
+        assert_eq!(caller.run(&mut s), EXIT_TRAP);
+        assert_eq!(
+            s.trap, TRAP_OVERFLOW,
+            "the guard that fired, two frames down"
+        );
+        assert_eq!(s.body, 9, "the callee's body, not the caller's");
+        assert_eq!(s.from, 1, "the callee's region, not the caller's");
+        assert_eq!(s.child, 0, "the frame the trap came out of, by pool offset");
+        assert_eq!(pool[0].trap, TRAP_OVERFLOW);
+        assert_eq!(
+            pool[0].regs[2],
+            u64::MAX.wrapping_add(1),
+            "the operands are in the frame the trap came out of"
+        );
     }
 
     /// The smallest thing that proves the ABI, the prologue and the epilogue: a

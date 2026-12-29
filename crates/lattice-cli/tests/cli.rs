@@ -392,6 +392,37 @@ fn audit_repo_passes_on_this_workspace() {
     assert!(stdout(&j).contains(r#""passed":true"#), "{}", stdout(&j));
 }
 
+/// `audit-repo` publishes how much of the contract surface says `true`.
+///
+/// `lat fmt --contracts` materialises a missing clause as `true`, which is never
+/// stronger than its absence — so counting clauses proves nothing, and the share
+/// that is literally `true` is the number worth watching (D-118, §4.2). It is a
+/// metric, not a policy: no threshold is declared, so none is invented. What the
+/// check must not do is fail silently — an unparseable library or a library with
+/// no clause at all is a red line, because a zero would read like a pass.
+#[test]
+fn audit_repo_publishes_the_vacuous_contract_share() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .to_path_buf();
+    let o = lat(&["audit-repo", "--root", root.to_str().unwrap()]);
+    let out = stdout(&o);
+    let line = out
+        .lines()
+        .find(|l| l.contains("contract-vacuity"))
+        .unwrap_or_else(|| panic!("no contract-vacuity line in {out}"));
+    assert!(line.contains("ok"), "the metric is not measurable: {line}");
+    assert!(line.contains("`requires`"), "{line}");
+    assert!(line.contains("`ensures`"), "{line}");
+    assert!(line.contains("vacuous"), "{line}");
+    assert!(
+        line.chars().any(|c| c.is_ascii_digit()),
+        "the share is a number: {line}"
+    );
+}
+
 #[test]
 fn audit_repo_needs_a_workspace_root() {
     let empty =

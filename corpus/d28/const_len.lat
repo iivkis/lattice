@@ -2,6 +2,7 @@
 // parameter at all.
 pub fn first[const n: u64](a: &Arr[u64, n]) -> u64
   requires n > 0
+  ensures true
   eff() cost(work <= 4)
 {
   a[0]

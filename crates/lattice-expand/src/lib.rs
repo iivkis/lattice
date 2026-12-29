@@ -6,10 +6,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alias;
 pub mod bind;
 pub mod capture;
 pub mod cfg;
 pub mod check;
+pub mod cost;
 pub mod derive;
 pub mod derive_schema;
 pub mod effects;
@@ -20,7 +22,10 @@ pub mod monomorphise;
 pub mod name;
 pub mod sew;
 pub mod stdlib_link;
+pub mod typeform;
 pub mod types;
+pub mod visibility;
+pub mod walk;
 
 pub use cfg::TargetFacts;
 

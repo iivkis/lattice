@@ -142,11 +142,155 @@ fn program() -> LirProgram {
     }
 }
 
-fn run(jit: bool) -> Vec<Value> {
-    let program = program();
+/// `fn down(n: u64, acc: u64) -> u64 { if n == 0 { acc } else { down(n - 1, acc + 1) } }`
+///
+/// Written so the body has **one** return region: the recursive case computes
+/// its two arguments, makes the call and jumps to the same return region the
+/// base case jumps to. That is what lets the call stay in machine code (J5): a
+/// callee with a second land for its result would have to come back through the
+/// interpreter, which knows which region returned.
+fn down() -> LirFn {
+    LirFn {
+        name: "down".into(),
+        core_hash: Hash::zero(),
+        hash: Hash::zero(),
+        params: vec![(0, u64ty()), (1, u64ty())],
+        rets: vec![u64ty()],
+        entry: 0,
+        regions: vec![
+            region(
+                0,
+                vec![(0, u64ty()), (1, u64ty())],
+                vec![
+                    LirInstr::Const(lattice_ast::core::LitVal::Int(0), u64ty()),
+                    LirInstr::Bin {
+                        op: "cmp:Eq".into(),
+                        lhs: 0,
+                        rhs: 2,
+                        ty: LirTy::Bool,
+                    },
+                ],
+                vec![Some(2), Some(3)],
+                LirTerm::Br {
+                    cond: 3,
+                    then_args: vec![1],
+                    then_region: 1,
+                    else_args: vec![0, 1],
+                    else_region: 2,
+                },
+            ),
+            region(
+                1,
+                vec![(5, u64ty())],
+                Vec::new(),
+                Vec::new(),
+                LirTerm::Ret(vec![5], Vec::new()),
+            ),
+            region(
+                2,
+                vec![(6, u64ty()), (7, u64ty())],
+                vec![
+                    LirInstr::BinK {
+                        op: "subNocheck".into(),
+                        lhs: 6,
+                        k: lattice_ast::core::LitVal::Int(1),
+                        lit_ty: u64ty(),
+                        ty: u64ty(),
+                    },
+                    LirInstr::BinK {
+                        op: "addNocheck".into(),
+                        lhs: 7,
+                        k: lattice_ast::core::LitVal::Int(1),
+                        lit_ty: u64ty(),
+                        ty: u64ty(),
+                    },
+                    LirInstr::Call {
+                        target: "down".into(),
+                        args: vec![(8, u64ty()), (9, u64ty())],
+                        rets: vec![u64ty()],
+                        aggregate: false,
+                    },
+                ],
+                vec![Some(8), Some(9), Some(10)],
+                LirTerm::Jmp {
+                    target: 1,
+                    args: vec![10],
+                },
+            ),
+        ],
+        is_poll: false,
+        state_slots: Vec::new(),
+        calls: Vec::new(),
+    }
+}
+
+/// `fn main(n: u64) -> u64 { down(n, 0) }`: one call, so every frame below it is
+/// entered by machine code rather than by this test.
+fn main_calls_down() -> LirFn {
+    LirFn {
+        name: "main".into(),
+        core_hash: Hash::zero(),
+        hash: Hash::zero(),
+        params: vec![(0, u64ty())],
+        rets: vec![u64ty()],
+        entry: 0,
+        regions: vec![region(
+            0,
+            vec![(0, u64ty())],
+            vec![
+                LirInstr::Const(lattice_ast::core::LitVal::Int(0), u64ty()),
+                LirInstr::Call {
+                    target: "down".into(),
+                    args: vec![(0, u64ty()), (1, u64ty())],
+                    rets: vec![u64ty()],
+                    aggregate: false,
+                },
+            ],
+            vec![Some(1), Some(2)],
+            LirTerm::Ret(vec![2], Vec::new()),
+        )],
+        is_poll: false,
+        state_slots: Vec::new(),
+        calls: Vec::new(),
+    }
+}
+
+fn call_program() -> LirProgram {
+    LirProgram {
+        functions: vec![down(), main_calls_down()],
+        ..LirProgram::default()
+    }
+}
+
+/// The depth at which the pool runs out: `MAX_DEPTH` frames, and the call that
+/// would take the next one traps instead.
+fn call_depth_regions() -> u64 {
+    256
+}
+
+type CallRun = Result<Vec<Value>, lattice_ast::diag::Diagnostic>;
+
+fn run_call(jit: bool, n: i128) -> CallRun {
+    let program = call_program();
     let mut machine = Machine::new(&program);
     if jit {
         machine.enable_jit();
+    } else {
+        machine.disable_jit();
+    }
+    machine.run("main", vec![Value::Int(n)]).map(|out| out.rets)
+}
+
+fn run(jit: bool) -> Vec<Value> {
+    let program = program();
+    let mut machine = Machine::new(&program);
+    // Machine code is on by default, so the interpreter side has to say so:
+    // otherwise this test compares machine code against itself and passes
+    // without comparing anything.
+    if jit {
+        machine.enable_jit();
+    } else {
+        machine.disable_jit();
     }
     let out = machine
         .run("main", vec![Value::Int(1)])
@@ -266,6 +410,7 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
     };
     let interpreted = {
         let mut machine = Machine::new(&program);
+        machine.disable_jit();
         machine
             .run("main", vec![Value::Int(1)])
             .expect("interpreter")
@@ -282,4 +427,170 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
     assert_eq!(compiled, interpreted);
     // One per iteration from 1: the first value not below 1000.
     assert_eq!(compiled, vec![Value::Int(1000)]);
+}
+
+/// `fn main() -> u64 { let mut acc = 1u64; let mut i = 0u64; while i < 1000 { acc = acc * 3u64; i = i + 1u64; } acc }`
+///
+/// `3^41` does not fit in `u64`, so the loop traps inside the compiled body —
+/// the one place where "the executors agree" is about a *diagnostic* rather than
+/// an answer. A guard that reported "a compiled guard fired without an operation"
+/// passed every answer comparison in the tree while telling the user a different
+/// thing than the interpreter does, which is exactly the divergence D-70 rules
+/// out. The stub now publishes the operands the machine code had, so the trap is
+/// rebuilt by the same `fast_int` both executors share.
+#[test]
+fn a_trap_inside_machine_code_reports_the_interpreters_trap() {
+    let f = LirFn {
+        name: "main".into(),
+        core_hash: Hash::zero(),
+        hash: Hash::zero(),
+        params: vec![(0, u64ty()), (1, u64ty())],
+        rets: vec![u64ty()],
+        entry: 0,
+        regions: vec![
+            region(
+                0,
+                vec![(0, u64ty()), (1, u64ty())],
+                vec![LirInstr::BinK {
+                    op: "cmp:Lt".into(),
+                    lhs: 1,
+                    k: lattice_ast::core::LitVal::Int(1000),
+                    lit_ty: u64ty(),
+                    ty: LirTy::Bool,
+                }],
+                vec![Some(2)],
+                LirTerm::Br {
+                    cond: 2,
+                    then_args: vec![0, 1],
+                    then_region: 1,
+                    else_args: vec![0, 1],
+                    else_region: 2,
+                },
+            ),
+            region(
+                1,
+                vec![(3, u64ty()), (4, u64ty())],
+                vec![
+                    LirInstr::BinK {
+                        op: "mulTrap".into(),
+                        lhs: 3,
+                        k: lattice_ast::core::LitVal::Int(3),
+                        lit_ty: u64ty(),
+                        ty: u64ty(),
+                    },
+                    LirInstr::BinK {
+                        op: "addNocheck".into(),
+                        lhs: 4,
+                        k: lattice_ast::core::LitVal::Int(1),
+                        lit_ty: u64ty(),
+                        ty: u64ty(),
+                    },
+                ],
+                vec![Some(5), Some(6)],
+                LirTerm::Jmp {
+                    target: 0,
+                    args: vec![5, 6],
+                },
+            ),
+            region(
+                2,
+                vec![(7, u64ty()), (8, u64ty())],
+                Vec::new(),
+                Vec::new(),
+                LirTerm::Ret(vec![7], Vec::new()),
+            ),
+        ],
+        is_poll: false,
+        state_slots: Vec::new(),
+        calls: Vec::new(),
+    };
+    let program = LirProgram {
+        functions: vec![f],
+        ..LirProgram::default()
+    };
+    let interpreted = {
+        let mut machine = Machine::new(&program);
+        machine.disable_jit();
+        machine
+            .run("main", vec![Value::Int(1), Value::Int(0)])
+            .expect_err("the interpreter traps on the overflow")
+    };
+    let mut machine = Machine::new(&program);
+    machine.enable_jit();
+    let compiled = machine
+        .run("main", vec![Value::Int(1), Value::Int(0)])
+        .expect_err("machine code traps on the overflow");
+    let stats = machine.jit_stats().expect("jit statistics").clone();
+    assert!(
+        stats.traps >= 1,
+        "the trap must come out of machine code, not the interpreter: {stats:?}"
+    );
+    assert!(
+        stats.steps > 0,
+        "no instruction ran in machine code: {stats:?}"
+    );
+    assert_eq!(
+        format!("{compiled:?}"),
+        format!("{interpreted:?}"),
+        "the two executors report different traps"
+    );
+}
+
+/// A call from the interpreter into a compiled body (J5, `docs/JIT.md` §6), and
+/// the recursion that call starts: both executors answer the same, and the JIT's
+/// counters say the *whole* recursion stayed in machine code.
+///
+/// `entries == 1` is the assertion that matters: `entries` counts the frames this
+/// machine handed to generated code, and a recursive call that came back through
+/// `run_compiled_function` would have made one entry per level. Steps, by
+/// contrast, count what ran — so a body that recursed 100 deep in machine code
+/// reports one entry and hundreds of steps.
+#[test]
+fn a_call_into_a_compiled_body_answers_what_the_interpreter_answers() {
+    // Forty levels: enough that the recursion is not a single frame, small
+    // enough that the *interpreter* can do it in a test thread's stack
+    // (DEVIATIONS D-102 — its frames are Rust frames).
+    let interpreted = run_call(false, 40).expect("the interpreter runs it");
+    assert_eq!(interpreted, vec![Value::Int(40)]);
+    let program = call_program();
+    let mut machine = Machine::new(&program);
+    machine.enable_jit();
+    let compiled = machine
+        .run("main", vec![Value::Int(40)])
+        .expect("machine code runs it");
+    assert_eq!(
+        compiled.rets, interpreted,
+        "the compiled body and the interpreter disagree"
+    );
+    let stats = machine.jit_stats().expect("counting").clone();
+    assert_eq!(
+        stats.entries, 1,
+        "the recursion came back through the interpreter: {stats:?}"
+    );
+    assert!(
+        stats.steps > 100,
+        "the recursion did not run in machine code: {stats:?}"
+    );
+    assert_eq!(stats.traps, 0, "machine code trapped: {stats:?}");
+    assert_eq!(stats.returns, 1, "one frame, one return: {stats:?}");
+}
+
+/// The same recursion past the pool: the call that would take a frame beyond
+/// `MAX_DEPTH` traps where the interpreter traps, instead of running off the end
+/// of the pool.
+///
+/// The interpreter's own limit is the same number, but its frames are Rust
+/// frames: reaching it in-process would overflow this thread's stack before the
+/// limit was checked (DEVIATIONS D-102). So only the compiled side is asserted
+/// here — the parity that matters, that the trap is the interpreter's own, is the
+/// `Trap::CallDepth` it reports.
+#[test]
+fn a_recursion_past_the_pool_traps_instead_of_running_off_it() {
+    let limit = call_depth_regions();
+    let err = run_call(true, limit as i128 + 44).expect_err("machine code traps on the depth");
+    let text = format!("{err:?}");
+    assert!(
+        text.contains("call depth limit exceeded"),
+        "the trap is not the interpreter's call-depth trap: {text}"
+    );
 }

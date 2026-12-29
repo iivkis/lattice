@@ -31,7 +31,13 @@ pub const TABLE: &[Entry] = &[
     e(ErrorCode::Lex, "the source is not tokenisable: invalid UTF-8, a malformed number, or a reserved name used as a normal one.", "fix the character or literal; a reserved word cannot name an item."),
     e(ErrorCode::Parse, "the grammar rejects the text: a decision point of §3.1, an unknown attribute, or a bad `extern` ABI string.", "read the reported token: the message names the construct that was expected there."),
     e(ErrorCode::Macro, "a macro invocation does not expand to parsable items, or expansions nest past the depth limit.", "make the expansion produce whole items; pass a smaller token tree when the depth is the problem."),
-    e(ErrorCode::Name, "a name is unknown, ambiguous, or shadowing a primitive or a core name.", "import the item explicitly, or rename the local to stop shadowing."),
+    e(
+        ErrorCode::Name,
+        "a name is unknown, ambiguous, shadowing a primitive or a core name, or names an item \
+         that is not part of a dependency's `pub` surface (`NOT_VISIBLE`, SPEC §1.3.1/§3.2).",
+        "import the item explicitly, rename the local to stop shadowing, or ask the package to \
+         export the item as `pub`.",
+    ),
     e(ErrorCode::Cfg, "`#[cfg]` asks about a fact this build does not define.", "add the fact to `[features]` in `lat.toml` or drop the guard."),
     e(ErrorCode::Package, "a package operation cannot be completed: module missing, version conflict, unsupported edition.", "`lat mod why <module>` shows the requirement chain, then adjust `[dependencies]`."),
     e(ErrorCode::Type, "two types are not the same, or a type is uninhabited where a value is needed.", "make the expected type explicit (`let x: T = …`); `lat view --core` shows the inferred types."),
@@ -46,7 +52,7 @@ pub const TABLE: &[Entry] = &[
     e(ErrorCode::Borrow, "a view outlives its owner, or an erased value reaches a runtime position.", "narrow the view's lifetime with `scope`, or copy the data before the owner goes away."),
     e(ErrorCode::Leak, "an `own` value is not consumed on some path, or a `Region`/`LockLevel`/future is dropped unreturned.", "consume it on every path, including the early `return`, `break` and `?` exits."),
     e(ErrorCode::SecretLeak, "a secret flows into a public or observable position, directly or through a schema.", "declassify explicitly with a capability, or keep the secret inside the trust boundary."),
-    e(ErrorCode::Capability, "a declared `eff` has no `&Cap` at the call site, or a capability exceeds the import ceiling.", "pass the capability the effect needs; `lat mask` lists which are present."),
+    e(ErrorCode::Capability, "a declared `eff` has no `&Cap` at the call site, a capability exceeds the import ceiling, or `provides` is misused (not on a root, for a kind the root does not declare, for a kind no `#[provider(k)]` trait serves, or reaching the kind around that trait).", "pass the capability the effect needs (`lat mask` lists which are present), or — at a root — name a provider whose trait serves the kind and reach the kind only through that trait."),
     e(ErrorCode::LockOrder, "a rank obligation between lock levels is unprovable.", "order the acquisitions by rank, or declare the ranks so the obligation follows."),
     e(ErrorCode::Concurrency, "a blocking operation sits in an async segment, a guard is held across `.await`, or a token escapes its strand.", "await outside the lock, or move the blocking work to its own strand."),
     e(ErrorCode::Cleanup, "an abortable future (`abort`/`race`/`timeout`) captures a type without `Cleanup`.", "make the captured type `Cleanup`, or keep it out of the abortable region."),
@@ -56,7 +62,15 @@ pub const TABLE: &[Entry] = &[
     e(ErrorCode::Bounds, "an index, overflow, shift, cast or `alloc` size obligation fails or is unprovable.", "state the bound (`requires i < n`), or use the checked library form."),
     e(ErrorCode::Termination, "a fold or recursion has no decreasing measure, or a `while` loop misses its `inv`.", "give the measure (`decreases`) or the invariant the loop needs to be accepted."),
     e(ErrorCode::Separation, "a region interval overlaps where it must be separate, or an `Mmio`/region bound is missing.", "make the intervals disjoint, or declare the region the access belongs to."),
-    e(ErrorCode::Cost, "the inferred cost exceeds the declared one, or the declared reduction is not certified.", "raise the declared bound, or make the hot path cheaper; the message names the dimension."),
+    e(
+        ErrorCode::Cost,
+        "one rule is implemented, `COST_UNBOUNDED`: a declared `time`/`work` bound \
+         that does not grow with a parameter the body loops over (or recurses on). The \
+         inferred-vs-declared comparison and `FP_UNCERTIFIED` are not (§4.7, D-109).",
+        "name the parameter in the bound (`cost(time <= n, …)`), or make the trip count \
+         a constant; a `requires` mentioning the parameter leaves the question to the \
+         solver (`E4002`).",
+    ),
     e(ErrorCode::CostUnderivable, "the cost of an operation cannot be derived at all.", "use an operation with a cost model, or declare the cost of the callee."),
     e(ErrorCode::RawEscape, "§7.1 surface is used where it is not allowed, or not implemented in this build.", "remove the raw operation; reach the bytes through an `extern \"C\"` bind or a stdlib type."),
     e(ErrorCode::FfiBoundary, "a bind block breaks §7.2: path/SONAME library, raw pointer in a safe signature, missing `#[out]` pairing.", "declare the prototype exactly as the header does; the preflight compares them."),
@@ -80,6 +94,7 @@ pub const TABLE: &[Entry] = &[
     e(ErrorCode::UnreachableArm, "a `match` arm cannot be reached (POLICY, strict profile; §8).", "delete the arm — non-exhaustiveness is `E2004` in every profile."),
     e(ErrorCode::Disconnected, "a public function has no dataflow dependency on its module's anchors (POLICY, ARCH-BASIS pass 2).", "connect it to the module's data, or move it to the module it belongs to."),
     e(ErrorCode::TrapSite, "an undischarged trap site is reachable from a public function of a `lib` package (POLICY, strict).", "prove the obligation, or use the explicit `checked_*`/`wrapping_*` form."),
+    e(ErrorCode::TypeForm, "a signature or field type is neither atomic nor an applied `type` name: over `[quality] type_budget` tokens (`/TYPE_BLOAT`), or the same composite type written twice in one module (`/TYPE_REPEAT`; a head applied only to the item's own type parameters is not a repetition) (POLICY, strict).", "write the `type` declaration the message proposes and use its name; `lat fmt --types` does that mechanically where the name needs no parameters."),
     e(ErrorCode::Bundle, "a `.latb` bundle fails its signature, version or PCC check.", "rebuild the bundle from the source, and verify with the key it was signed with."),
     e(ErrorCode::RuntimeCap, "`--caps` does not cover the effects the program declares.", "pass the missing capability, or remove the effect from the program."),
     e(ErrorCode::LatrTooOld, "a `.latr` trace predates v3, so replay cannot claim determinism.", "re-record the trace with this build."),

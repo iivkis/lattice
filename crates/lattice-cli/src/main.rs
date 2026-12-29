@@ -33,7 +33,7 @@ use lattice_runtime::replay::Replay;
 use lattice_runtime::verify::{check_replay, ReplayVerdict};
 use lattice_runtime::LATR_VERSION;
 use lattice_tool::json::{cegss, json_array, json_diagnostic, json_object, Json};
-use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
+use lattice_tool::{doc, format, mask, rewrite, stats::Stats, view::ssmf_view};
 use lattice_vm::container::Claim;
 use pipeline::{analyze_file, tool_diagnostic, Options};
 use std::collections::BTreeMap;
@@ -195,6 +195,7 @@ fn opts_for(st: &settings::Settings) -> Options {
         shape: shape_of(st),
         budget_steps: st.manifest.budget_steps,
         local_context: st.manifest.local_context,
+        type_budget: st.manifest.type_budget,
         ..Options::default()
     }
 }
@@ -297,6 +298,18 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
     let path = path.as_str();
     let mut opts = opts_for(&st);
     opts.facts = facts_of(args)?;
+    // §1.3.9: a build with a manifest and a lock has a build list, so the sources
+    // of imported modules are attached to the program (cache, `vendor/`, or the
+    // local directory of a path module). Without a manifest there is no build
+    // list and every string import is `UNKNOWN_IMPORT`, already reported above.
+    opts.externs = pkg::load::Sources::from_settings(
+        &st,
+        match args.value("mod") {
+            Some("vendor") => Some(lattice_ast::manifest::BuildMod::Vendor),
+            Some("cache") => Some(lattice_ast::manifest::BuildMod::Cache),
+            _ => None,
+        },
+    );
     // §7.2: `lat check` runs the header preflight when `clang` is present, and
     // `lat build` (hence `run`/`test`, which build) runs it unconditionally.
     // Only those four commands answer for the FFI boundary, so only they ask:
@@ -1448,43 +1461,61 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
 
 /// Which executors a `lat test` source run uses.
 ///
-/// `Both` is the default: two executors are the strongest oracle the project has
-/// (docs/DIRECTION.md §3.1, D-70), and a test nobody compared is a test that was
-/// not verified. The single-executor modes are not a weakening of that rule — they
-/// are an explicit request ("I want the fast one" / "I want the real one"), and an
-/// explicit request is the only way to get one.
+/// `All` is the default: the project has three ways to answer the same question —
+/// the interpreter, the interpreter with machine code on, and the native backend —
+/// and a test nobody compared is a test that was not verified (docs/DIRECTION.md
+/// §3.1, D-70). Leaving one of the three out has to be an explicit request.
+///
+/// The single-executor modes are not a weakening of that rule: `vm` is the
+/// oracle (machine code explicitly off, so it cannot compare against itself),
+/// `jit` asks for the second executor alone, `native` for the real machine.
+/// `both` is kept because it is what older scripts pass, and it means what it
+/// says: the interpreter against the native backend.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TestBackend {
     Vm,
+    Jit,
     Native,
     Both,
+    All,
 }
 
 impl TestBackend {
     fn parse(value: Option<&str>) -> Result<TestBackend, CliError> {
         match value {
-            None | Some("both") => Ok(TestBackend::Both),
+            None | Some("all") => Ok(TestBackend::All),
             Some("vm") => Ok(TestBackend::Vm),
+            Some("jit") => Ok(TestBackend::Jit),
             Some("native") => Ok(TestBackend::Native),
+            Some("both") => Ok(TestBackend::Both),
             Some(other) => Err(usage_error(&format!(
-                "`--backend {other}`: expected `vm`, `native` or `both`"
+                "`--backend {other}`: expected `vm`, `jit`, `native`, `both` or `all`"
             ))),
         }
     }
 
     fn runs_vm(self) -> bool {
-        matches!(self, TestBackend::Vm | TestBackend::Both)
+        matches!(self, TestBackend::Vm | TestBackend::Both | TestBackend::All)
+    }
+
+    fn runs_jit(self) -> bool {
+        matches!(self, TestBackend::Jit | TestBackend::All)
     }
 
     fn runs_native(self) -> bool {
-        matches!(self, TestBackend::Native | TestBackend::Both)
+        matches!(
+            self,
+            TestBackend::Native | TestBackend::Both | TestBackend::All
+        )
     }
 
     fn label(self) -> &'static str {
         match self {
             TestBackend::Vm => "vm",
+            TestBackend::Jit => "jit",
             TestBackend::Native => "native",
             TestBackend::Both => "both",
+            TestBackend::All => "all",
         }
     }
 }
@@ -1525,6 +1556,220 @@ fn test_result_diagnostic(name: &str) -> Diagnostic {
         format!("test `{name}` returned a non-`true` value"),
     )
     .with_subcode("TEST_RESULT")
+}
+
+/// Run one `#[test]` body in a machine that is already configured, and say what
+/// it answered. Used for both VM modes: the answer of a test is the same
+/// question in the interpreter and under machine code, and only the executor
+/// differs.
+fn run_test_in(machine: &mut lattice_vm::machine::Machine<'_>, name: &str) -> VmAnswer {
+    match machine.run(name, Vec::new()) {
+        Ok(outcome) => match outcome.rets.first() {
+            None | Some(lattice_vm::value::Value::Unit) => VmAnswer::Pass("unit".to_string()),
+            Some(lattice_vm::value::Value::Bool(true)) => VmAnswer::Pass("bool true".to_string()),
+            Some(lattice_vm::value::Value::Bool(false)) => VmAnswer::Fail("bool false".to_string()),
+            Some(other) => VmAnswer::Fail(format!("{other:?}")),
+        },
+        Err(d) => VmAnswer::Rejected(d),
+    }
+}
+
+/// Machine code alone. The note carries what the second executor actually did:
+/// `jit, 60000 steps` when regions were compiled, `jit, no machine code` when
+/// every region of the test was refused — the verdict is the same, the evidence
+/// is not, and the report says which one it was.
+fn jit_verdict(name: &str, jit: &Option<VmAnswer>, steps: u64) -> Verdict {
+    let covered = if steps == 0 {
+        "no machine code".to_string()
+    } else {
+        format!("{steps} steps")
+    };
+    match jit {
+        Some(VmAnswer::Pass(_)) => Verdict::Pass {
+            note: format!(" (jit, {covered})"),
+        },
+        Some(VmAnswer::Fail(_)) => Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (jit returned a non-`true` value)"),
+        },
+        Some(VmAnswer::Rejected(d)) => Verdict::Fail {
+            diagnostic: d.clone(),
+            line: format!("FAILED  {name} (jit: {} {})", d.code.code(), d.message),
+        },
+        None => Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (machine code was not asked to run this test)"),
+        },
+    }
+}
+
+/// One executor's answer, normalized so that three of them can be compared
+/// pairwise: did it pass, what did it print, and — when it rejected — which
+/// diagnostic. The diagnostic is compared by code, subcode and message because a
+/// trap is an answer too (`docs/JIT.md` §7): an overflow that machine code wraps
+/// and the interpreter traps is a divergence, not a difference of reporting.
+struct Observed {
+    executor: &'static str,
+    passed: bool,
+    printed: (Vec<u8>, Vec<u8>),
+    diagnostic: Option<String>,
+}
+
+fn observed_vm(
+    vm: &Option<VmAnswer>,
+    printed: &(Vec<u8>, Vec<u8>),
+    executor: &'static str,
+) -> Option<Observed> {
+    let answer = vm.as_ref()?;
+    Some(Observed {
+        executor,
+        passed: matches!(answer, VmAnswer::Pass(_)),
+        printed: printed.clone(),
+        diagnostic: match answer {
+            VmAnswer::Rejected(d) => Some(format!("{} {}", d.code.code(), d.message)),
+            _ => None,
+        },
+    })
+}
+
+fn observed_native(native: &Option<NativeRun>) -> Option<Observed> {
+    match native {
+        Some(NativeRun::Observed {
+            passed,
+            stdout,
+            stderr,
+            ..
+        }) => Some(Observed {
+            executor: "native",
+            passed: *passed,
+            printed: (stdout.clone(), stderr.clone()),
+            diagnostic: None,
+        }),
+        _ => None,
+    }
+}
+
+/// The first difference between two executors, in the words that name it.
+fn first_difference(a: &Observed, b: &Observed) -> Option<String> {
+    if a.passed != b.passed {
+        let shape = |o: &Observed| match (&o.diagnostic, o.passed) {
+            (Some(d), _) => format!("rejected ({d})"),
+            (None, true) => "passed".to_string(),
+            (None, false) => "did not pass".to_string(),
+        };
+        return Some(format!(
+            "{} {}, {} {}",
+            a.executor,
+            shape(a),
+            b.executor,
+            shape(b)
+        ));
+    }
+    if let (Some(da), Some(db)) = (&a.diagnostic, &b.diagnostic) {
+        if da != db {
+            return Some(format!(
+                "{} rejected ({da}), {} rejected ({db})",
+                a.executor, b.executor
+            ));
+        }
+    }
+    if a.printed.0 != b.printed.0 {
+        return Some(format!(
+            "{} printed {}, {} printed {}",
+            a.executor,
+            printed(&a.printed.0),
+            b.executor,
+            printed(&b.printed.0)
+        ));
+    }
+    if a.printed.1 != b.printed.1 {
+        return Some(format!(
+            "{} wrote {} to stderr, {} wrote {}",
+            a.executor,
+            printed(&a.printed.1),
+            b.executor,
+            printed(&b.printed.1)
+        ));
+    }
+    None
+}
+
+/// All three executors: the interpreter, machine code, and the native backend.
+///
+/// Every pair that actually ran has to agree; the note names who ran and how much
+/// of the test the second executor executed. A missing native backend is a
+/// comparison that did not happen (the note says so), not a failed test — the
+/// same rule `both` follows (D-70).
+fn all_verdict(
+    name: &str,
+    vm: &Option<VmAnswer>,
+    vm_printed: &(Vec<u8>, Vec<u8>),
+    jit: &Option<VmAnswer>,
+    jit_printed: &(Vec<u8>, Vec<u8>),
+    jit_steps: u64,
+    native: &Option<NativeRun>,
+) -> Verdict {
+    let mut ran: Vec<Observed> = Vec::new();
+    if let Some(o) = observed_vm(vm, vm_printed, "vm") {
+        ran.push(o);
+    }
+    if let Some(o) = observed_vm(jit, jit_printed, "jit") {
+        ran.push(o);
+    }
+    if let Some(o) = observed_native(native) {
+        ran.push(o);
+    }
+    for i in 0..ran.len() {
+        for j in (i + 1)..ran.len() {
+            if let Some(detail) = first_difference(&ran[i], &ran[j]) {
+                return Verdict::Fail {
+                    diagnostic: Diagnostic::new(
+                        ErrorCode::Backend,
+                        lattice_ast::Span::dummy(),
+                        format!("test `{name}` diverges: {detail}"),
+                    )
+                    .with_subcode("DIVERGENCE"),
+                    line: format!("DIVERGED {name} ({detail})"),
+                };
+            }
+        }
+    }
+    if ran.is_empty() {
+        return Verdict::Fail {
+            diagnostic: test_result_diagnostic(name),
+            line: format!("FAILED  {name} (no executor was asked to run this test)"),
+        };
+    }
+    if !ran[0].passed {
+        return match ran[0].diagnostic.clone() {
+            Some(d) => Verdict::Fail {
+                diagnostic: Diagnostic::new(
+                    ErrorCode::Backend,
+                    lattice_ast::Span::dummy(),
+                    format!("test `{name}`: {d}"),
+                )
+                .with_subcode("TEST_RESULT"),
+                line: format!("FAILED  {name} ({d})"),
+            },
+            None => Verdict::Fail {
+                diagnostic: test_result_diagnostic(name),
+                line: format!("FAILED  {name} (returned a non-`true` value)"),
+            },
+        };
+    }
+    let who: Vec<&str> = ran.iter().map(|o| o.executor).collect();
+    let coverage = if jit.is_some() {
+        if jit_steps == 0 {
+            "jit: no machine code".to_string()
+        } else {
+            format!("jit: {jit_steps} steps")
+        }
+    } else {
+        "jit: not asked".to_string()
+    };
+    Verdict::Pass {
+        note: format!(" ({}, {coverage})", who.join("+")),
+    }
 }
 
 /// The VM alone: the classic fast path.
@@ -1712,6 +1957,10 @@ struct NativeSide {
     dir: PathBuf,
     clang: PathBuf,
     archive: PathBuf,
+    /// The archive's cache key: a digest of the emitted IR and the compiler, so
+    /// everything derived from the archive (the batch driver) can be cached under
+    /// it too.
+    key: String,
     /// Held for as long as the driver may need it: the source deletes itself when
     /// dropped, and a static archive never carries the runtime.
     runtime: Option<lattice_llvm::HostedRuntime>,
@@ -1734,10 +1983,60 @@ enum NativeRun {
     },
 }
 
+/// `needle` at or after `from`.
+fn batch_find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    hay.get(from..)?
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|at| at + from)
+}
+
+/// One stream of a batch run, split by the driver's markers: the bytes each test
+/// wrote, and the verdict it announced (`None` — the batch never reached it).
+fn batch_stream(
+    stream: &[u8],
+    tests: &[(String, bool)],
+) -> std::collections::BTreeMap<String, (Vec<u8>, Option<bool>)> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut at = 0usize;
+    while let Some(open) = batch_find(stream, b"<<<T:", at) {
+        let head = open + 5;
+        let Some(end) = batch_find(stream, b">>>\n", head) else {
+            break;
+        };
+        let name = String::from_utf8_lossy(&stream[head..end]).to_string();
+        let body = end + 4;
+        let Some(verdict) = batch_find(stream, b"<<<V:", body) else {
+            break;
+        };
+        // `<<<V:` is five bytes, so the digit is the one after it.
+        let said = stream.get(verdict + 5) == Some(&b'1');
+        out.insert(name, (stream[body..verdict].to_vec(), Some(said)));
+        match batch_find(stream, b">>>\n", verdict) {
+            Some(next) => at = next + 4,
+            None => break,
+        }
+    }
+    for (name, _) in tests {
+        out.entry(name.clone())
+            .or_insert_with(|| (Vec::new(), None));
+    }
+    out
+}
+
 impl NativeSide {
     /// Build the archive. `None` means "there is no second executor", and the note
     /// says why — a machine without a C compiler is not a failing test, it is a
     /// comparison that did not happen.
+    ///
+    /// The archive is cached by the emitted IR, because that text is a pure
+    /// function of the program, the triple and the FP contract: the third executor
+    /// is the expensive one (≈285 ms of a 305 ms `lat test`, all of it clang), and
+    /// paying it once per distinct program instead of once per run is a cost fix,
+    /// not a weaker comparison (`docs/JIT.md` §7.2).
     fn prepare(
         a: &pipeline::Analyzed,
         lir: &LirProgram,
@@ -1774,23 +2073,73 @@ impl NativeSide {
             emit_main: false,
             native_results: native_result_metadata(a),
         };
-        let out = archive.to_string_lossy().to_string();
-        match build(lir, &emit, BuildTarget::StaticLib, &toolchain, &out) {
-            Ok(artifacts) => match lattice_llvm::hosted_runtime_for(&artifacts.ir) {
-                Ok(runtime) => (
+        let ir = match lattice_llvm::emit_module(lir, &emit) {
+            Ok(ir) => ir,
+            Err(d) => {
+                return (
+                    None,
+                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
+                )
+            }
+        };
+        let runtime = match lattice_llvm::hosted_runtime_for(&ir) {
+            Ok(runtime) => runtime,
+            Err(d) => {
+                return (
+                    None,
+                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
+                )
+            }
+        };
+        let key =
+            lattice_ast::hash::hash_bytes(format!("{}\0{}", clang.display(), ir).as_bytes()).hex;
+        let cached = std::env::temp_dir().join("lat-cross-cache").join(&key);
+        let hit = cached.join("libcross.a");
+        if hit.is_file() && std::fs::copy(&hit, &archive).is_ok() {
+            return (
+                Some(NativeSide {
+                    dir,
+                    clang,
+                    archive,
+                    key,
+                    runtime,
+                }),
+                None,
+            );
+        }
+        let staged = dir.join("stage").join("libcross.a");
+        if std::fs::create_dir_all(dir.join("stage")).is_err() {
+            return (None, Some("skipped: cannot stage the archive".to_string()));
+        }
+        match build(
+            lir,
+            &emit,
+            BuildTarget::StaticLib,
+            &toolchain,
+            &staged.to_string_lossy(),
+        ) {
+            Ok(_) => {
+                // The cache is shared between processes: publish a copy, and a
+                // loser of the race keeps its own — the bytes are the same.
+                let _ = std::fs::create_dir_all(&cached);
+                let _ = std::fs::copy(&staged, &hit);
+                if std::fs::copy(&staged, &archive).is_err() {
+                    return (
+                        None,
+                        Some(format!("skipped: cannot stage `{}`", archive.display())),
+                    );
+                }
+                (
                     Some(NativeSide {
                         dir,
                         clang,
                         archive,
+                        key,
                         runtime,
                     }),
                     None,
-                ),
-                Err(d) => (
-                    None,
-                    Some(format!("skipped: {} {}", d.code.code(), d.message)),
-                ),
-            },
+                )
+            }
             Err(d) => (
                 None,
                 Some(format!("skipped: {} {}", d.code.code(), d.message)),
@@ -1825,6 +2174,7 @@ impl NativeSide {
             }
             Err(e) => return NativeRun::Unavailable(format!("clang failed: {e}")),
         }
+
         match Command::new(&exe).output() {
             Ok(out) => NativeRun::Observed {
                 passed: out.status.code() == Some(0),
@@ -1837,6 +2187,125 @@ impl NativeSide {
             },
             Err(e) => NativeRun::Unavailable(format!("cannot start `{}`: {e}", exe.display())),
         }
+    }
+
+    /// Run every selected test of one file in **one** process.
+    ///
+    /// `run` links a driver per test, so a file with ten `#[test]` functions paid
+    /// ten clang invocations. The tests are ordinary `extern "C"` symbols in the
+    /// archive, so one driver can call all of them and mark the boundaries — the
+    /// same shape `lat conformance` uses to compare 14 161 cases natively in 0.3 s
+    /// (`crates/lattice-vm/src/conformance.rs`).
+    ///
+    /// The markers are written with `write(2)` on both streams — the same
+    /// unbuffered call the §12.2 print path uses, so the interleaving is exact —
+    /// and nothing is injected *into* a test's own bytes: what a test printed is
+    /// the slice between the end of its opening marker and the start of its
+    /// verdict marker, byte for byte. A test that dies takes the rest of the batch
+    /// with it: those names come back `Unavailable`, and the caller falls back to
+    /// `run` for them, so a signal costs one extra link and never a wrong verdict.
+    ///
+    /// The markers are not escaped, so a test that prints `<<<V:1>>>` itself could
+    /// confuse the parser — the corpus is ours, and the single-test `run` remains
+    /// the fallback that says a comparison did not happen rather than guessing.
+    fn run_batch(&self, tests: &[(String, bool)]) -> std::collections::BTreeMap<String, NativeRun> {
+        use std::collections::BTreeMap;
+        let mut out = BTreeMap::new();
+        if tests.is_empty() {
+            return out;
+        }
+        let mut src = String::from(
+            "#include <unistd.h>\n\nstatic void w(int fd, const char *s, unsigned long n) {\n    while (n > 0) {\n        long k = write(fd, s, n);\n        if (k <= 0) return;\n        s += k;\n        n -= (unsigned long)k;\n    }\n}\n\n",
+        );
+        for (name, returns_bool) in tests {
+            if *returns_bool {
+                src.push_str(&format!("extern unsigned char lat_{name}(void);\n"));
+            } else {
+                src.push_str(&format!("extern void lat_{name}(void);\n"));
+            }
+        }
+        src.push_str("\nint main(void) {\n");
+        for (name, returns_bool) in tests {
+            // The marker's real bytes (a C string literal needs the newline
+            // escaped, the length is of the real thing).
+            let open = format!("<<<T:{name}>>>\n");
+            let literal = open.replace('\n', "\\n");
+            src.push_str(&format!(
+                "    w(1, \"{literal}\", {});\n    w(2, \"{literal}\", {});\n",
+                open.len(),
+                open.len()
+            ));
+            if *returns_bool {
+                src.push_str(&format!("    {{ int v = lat_{name}() ? 1 : 0;\n"));
+            } else {
+                src.push_str(&format!("    {{ int v = 1; lat_{name}();\n"));
+            }
+            src.push_str("    w(1, v ? \"<<<V:1>>>\\n\" : \"<<<V:0>>>\\n\", 10);\n");
+            src.push_str("    w(2, v ? \"<<<V:1>>>\\n\" : \"<<<V:0>>>\\n\", 10); }\n");
+        }
+        src.push_str("    return 0;\n}\n");
+        let driver = self.dir.join("drive_batch.c");
+        let exe = self.dir.join("drive_batch");
+        // The driver is a pure function of the archive and of the tests' names and
+        // signatures, so the *linked executable* is cacheable too. That is what
+        // makes the third executor free on a re-run: a gate that runs the same
+        // program twice pays clang once, and an unchanged test file pays it never
+        // (`docs/JIT.md` §7.2).
+        let key = lattice_ast::hash::hash_bytes(
+            format!("{}\0{}\0{}", self.clang.display(), self.key, src).as_bytes(),
+        )
+        .hex;
+        let cached = std::env::temp_dir()
+            .join("lat-cross-cache")
+            .join(&key)
+            .join("drive_batch");
+        if cached.is_file() && std::fs::copy(&cached, &exe).is_ok() {
+            // Nothing to compile.
+        } else {
+            if std::fs::write(&driver, &src).is_err() {
+                return out;
+            }
+            let mut link = Command::new(&self.clang);
+            link.arg("-O1").arg(&driver).arg(&self.archive);
+            if let Some(runtime) = &self.runtime {
+                link.arg(runtime.path());
+            }
+            match link.arg("-o").arg(&exe).output() {
+                Ok(o) if o.status.success() => {
+                    let _ = std::fs::create_dir_all(cached.parent().unwrap_or(&self.dir));
+                    let _ = std::fs::copy(&exe, &cached);
+                }
+                _ => return out,
+            }
+        }
+        let Ok(run) = Command::new(&exe).output() else {
+            return out;
+        };
+        let mut stdout = batch_stream(&run.stdout, tests);
+        let mut stderr = batch_stream(&run.stderr, tests);
+        for (name, _) in tests {
+            let (out_bytes, said_ok) = stdout.remove(name).unwrap_or_default();
+            let (err_bytes, said_ok_err) = stderr.remove(name).unwrap_or_default();
+            let observed = match (said_ok, said_ok_err) {
+                (Some(true), Some(true)) => NativeRun::Observed {
+                    passed: true,
+                    detail: "exit 0".to_string(),
+                    stdout: out_bytes,
+                    stderr: err_bytes,
+                },
+                (Some(false), Some(false)) => NativeRun::Observed {
+                    passed: false,
+                    detail: "exit 1".to_string(),
+                    stdout: out_bytes,
+                    stderr: err_bytes,
+                },
+                _ => NativeRun::Unavailable(
+                    "the batch process did not return from this test".to_string(),
+                ),
+            };
+            out.insert(name.clone(), observed);
+        }
+        out
     }
 }
 
@@ -2011,26 +2480,29 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     // asked for: `--backend both` on a host without a C compiler verified everything
     // in the VM, and saying otherwise would be the same lie as a silent skip.
     let mut native_observed = false;
+    // One process for the whole file, not one per test: the third executor is the
+    // expensive one (a clang invocation per driver), and the comparison is the
+    // same either way. A test the batch could not return from is linked and run on
+    // its own, so a signal degrades the cost of the gate, never its meaning.
+    let mut batched = match (&native_side, backend.runs_native(), selected.len()) {
+        (Some(side), true, n) if n > 1 => side.run_batch(
+            &selected
+                .iter()
+                .map(|(index, _)| (cases[*index].name.clone(), cases[*index].returns_bool))
+                .collect::<Vec<_>>(),
+        ),
+        _ => std::collections::BTreeMap::new(),
+    };
     for (index, name) in &selected {
         let returns_bool = cases[*index].returns_bool;
         let mut vm_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        // The interpreter is the oracle, so its machine says so: machine code is
+        // on by default and a VM that quietly ran it would be comparing the
+        // second executor against itself (`docs/JIT.md` §7).
         let vm = if backend.runs_vm() {
             let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
-            let answer = Some(match machine.run(name, Vec::new()) {
-                Ok(outcome) => match outcome.rets.first() {
-                    None | Some(lattice_vm::value::Value::Unit) => {
-                        VmAnswer::Pass("unit".to_string())
-                    }
-                    Some(lattice_vm::value::Value::Bool(true)) => {
-                        VmAnswer::Pass("bool true".to_string())
-                    }
-                    Some(lattice_vm::value::Value::Bool(false)) => {
-                        VmAnswer::Fail("bool false".to_string())
-                    }
-                    Some(other) => VmAnswer::Fail(format!("{other:?}")),
-                },
-                Err(d) => VmAnswer::Rejected(d),
-            });
+            machine.disable_jit();
+            let answer = Some(run_test_in(&mut machine, name));
             vm_printed = (
                 machine.stdout_bytes().to_vec(),
                 machine.stderr_bytes().to_vec(),
@@ -2039,10 +2511,34 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         } else {
             None
         };
+        let mut jit_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
+        let mut jit_steps = 0u64;
+        let jit = if backend.runs_jit() {
+            let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
+            machine.enable_jit();
+            let answer = Some(run_test_in(&mut machine, name));
+            jit_printed = (
+                machine.stdout_bytes().to_vec(),
+                machine.stderr_bytes().to_vec(),
+            );
+            // What the second executor actually did: steps executed in machine
+            // code, so "jit agreed" is never claimed about a test whose regions
+            // were all refused (D-70: a comparison that did not happen is not
+            // evidence).
+            if let Some(stats) = machine.jit_stats() {
+                jit_steps = stats.steps;
+            }
+            answer
+        } else {
+            None
+        };
         let native = if backend.runs_native() {
-            native_side
-                .as_ref()
-                .map(|side| side.run(name, returns_bool))
+            match batched.remove(name) {
+                Some(NativeRun::Unavailable(_)) | None => native_side
+                    .as_ref()
+                    .map(|side| side.run(name, returns_bool)),
+                Some(run) => Some(run),
+            }
         } else {
             None
         };
@@ -2051,8 +2547,18 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         }
         let verdict = match backend {
             TestBackend::Vm => vm_verdict(name, &vm),
+            TestBackend::Jit => jit_verdict(name, &jit, jit_steps),
             TestBackend::Native => native_verdict(name, &native),
             TestBackend::Both => both_verdict(name, &vm, &native, &vm_printed),
+            TestBackend::All => all_verdict(
+                name,
+                &vm,
+                &vm_printed,
+                &jit,
+                &jit_printed,
+                jit_steps,
+                &native,
+            ),
         };
         match verdict {
             Verdict::Pass { note } => {
@@ -2072,6 +2578,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
     }
     let effective = match backend {
         TestBackend::Both if !native_observed => "vm",
+        TestBackend::All if !native_observed => "vm+jit",
         other => other.label(),
     };
     if json {
@@ -2320,6 +2827,92 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
     Ok(OK)
 }
 
+/// `--types --write` may not write a rewrite it cannot prove
+/// (`docs/TYPES.md` §3 C item 2). The proof is the one the mode promises: the
+/// rewritten program has the same SSMF, byte for byte, and `lat check` is still
+/// clean. When either fails, the alias edits are dropped and every finding is
+/// reported with the reason — a refusal, not a silent partial rewrite.
+fn checked_aliases(
+    path: &str,
+    src: &str,
+    opts: rewrite::Options,
+    full: rewrite::Outcome,
+    args: &Args,
+) -> rewrite::Outcome {
+    let base = rewrite::rewrite(
+        src,
+        rewrite::Options {
+            types: false,
+            ..opts
+        },
+    );
+    if full.text == base.text {
+        return full;
+    }
+    let Ok(st) = settings_for(args) else {
+        // No settings, no analysis: the rewrite stays unproven and is refused.
+        let mut refused = base;
+        refused.types = full.types;
+        for f in &mut refused.types {
+            if f.blocked.is_none() {
+                f.blocked =
+                    Some("the manifest is not readable, so the rewrite is unproven".to_string());
+            }
+        }
+        return refused;
+    };
+    let before = pipeline::analyze(path, src, &opts_for(&st));
+    let after = pipeline::analyze(path, &full.text, &opts_for(&st));
+    let why = if !after.diagnostics.is_empty() {
+        Some(format!(
+            "`lat check` rejects it: {}",
+            after
+                .diagnostics
+                .first()
+                .map(|d| d.message.clone())
+                .unwrap_or_default()
+        ))
+    } else if ssmf_view(&before.core) != ssmf_view(&after.core) {
+        Some("the SSMF of the program would change".to_string())
+    } else {
+        None
+    };
+    let Some(why) = why else {
+        return full;
+    };
+    // The whole file is refused; then each candidate is tried alone, so a
+    // finding is explained by its own name rather than by the first one that
+    // broke the program.
+    let opts = opts_for(&st);
+    let mut refused = base;
+    refused.types = full.types;
+    let mut index = 0usize;
+    for f in &mut refused.types {
+        if f.blocked.is_some() {
+            continue;
+        }
+        let own = rewrite::alias_only(src, index)
+            .map(|t| pipeline::analyze(path, &t, &opts))
+            .and_then(|a| {
+                if !a.diagnostics.is_empty() {
+                    Some(format!(
+                        "`lat check` rejects it: {}",
+                        a.diagnostics[0].message
+                    ))
+                } else if ssmf_view(&a.core) != ssmf_view(&before.core) {
+                    Some("the SSMF of the program would change".to_string())
+                } else {
+                    None
+                }
+            });
+        index += 1;
+        // A name that is fine alone but not together with the others is
+        // reported as such: the file is one program, not a set of findings.
+        f.blocked = Some(own.unwrap_or_else(|| why.clone()));
+    }
+    refused
+}
+
 fn cmd_format(args: &Args) -> Result<i32, CliError> {
     let path = input(args)?.to_string();
     if args.flag("ssmf") {
@@ -2332,6 +2925,62 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         return Ok(OK);
     }
     let src = std::fs::read_to_string(&path).map_err(|e| io_error(&path, "read", &e))?;
+    // `--derived` / `--contracts` are the *semantic* modes (`docs/TYPES.md` §3
+    // D/E): they write the parts the pipeline already knows into the source. The
+    // default path stays the token-stream formatter, which by construction only
+    // moves whitespace.
+    let opts = rewrite::Options {
+        derived: args.flag("derived"),
+        contracts: args.flag("contracts"),
+        types: args.flag("types"),
+    };
+    if opts.any() {
+        let mut outcome = rewrite::rewrite(&src, opts);
+        if opts.types {
+            outcome = checked_aliases(&path, &src, opts, outcome, args);
+        }
+        let report = rewrite::report(&path, &outcome, !outcome.changes.is_empty());
+        if args.flag("check") {
+            // A refusal (the file does not parse) is reported even when nothing
+            // would change: "we did nothing" has a reason, and silence would
+            // read as "the form is canonical".
+            if !report.is_empty() {
+                print!("{report}");
+            }
+            // Only a change the mode is willing to make is a rejection: a
+            // finding it has already refused to name (``blocked``) is reported
+            // above, but `--check` may not demand a rewrite the same run would
+            // decline to write (`docs/TYPES.md` §3 C item 2).
+            let findings = outcome.changes.len()
+                + outcome.types.iter().filter(|f| f.blocked.is_none()).count();
+            if findings == 0 {
+                return Ok(OK);
+            }
+            let d = tool_diagnostic(
+                ErrorCode::Parse,
+                "FORMAT",
+                format!(
+                    "`{path}` is not in the normal form: {} change(s) and {} type finding(s) \
+                     (`constraints` in docs/TYPES.md §3 B/C)",
+                    outcome.changes.len(),
+                    outcome.types.len()
+                ),
+            );
+            return Ok(report_one(&path, &src, &d, args.flag("json")));
+        }
+        if args.flag("write") {
+            if outcome.text != src {
+                std::fs::write(&path, &outcome.text).map_err(|e| io_error(&path, "write", &e))?;
+            }
+            // A refusal is printed even though nothing was written: "we did not
+            // touch it" has a reason, and silence would read as "it was already
+            // in normal form".
+            print!("{report}");
+            return Ok(OK);
+        }
+        print!("{}", outcome.text);
+        return Ok(OK);
+    }
     let formatted = format::format_source(&src);
     if args.flag("check") {
         if formatted.text == src {
@@ -2757,6 +3406,35 @@ mod tests {
     #[test]
     fn help_json_is_the_inventory_and_exits_zero() {
         assert_eq!(run(&argv("--help --json")), OK);
+    }
+
+    /// The batch driver marks which test's bytes follow, and the parser has to
+    /// believe the markers and nothing else: an off-by-one in the marker length
+    /// turned every test into "native did not pass" the first time this ran.
+    #[test]
+    fn a_batch_stream_is_split_at_its_own_markers() {
+        let tests = vec![
+            ("first".to_string(), true),
+            ("second".to_string(), true),
+            ("never".to_string(), true),
+        ];
+        // Two tests that printed different things, and a third the batch never
+        // reached because the process died inside the second.
+        let stream = b"<<<T:first>>>\none\n<<<V:1>>>\n<<<T:second>>>\ntwo\nlines\n<<<V:0>>>\n";
+        let split = batch_stream(stream, &tests);
+        assert_eq!(split["first"], (b"one\n".to_vec(), Some(true)));
+        assert_eq!(split["second"], (b"two\nlines\n".to_vec(), Some(false)));
+        assert_eq!(split["never"], (Vec::new(), None));
+    }
+
+    /// A marker at the very end of the stream, with no bytes between it and the
+    /// verdict: a test that printed nothing must come back empty, not missing.
+    #[test]
+    fn a_silent_test_is_an_empty_slice_not_a_missing_one() {
+        let tests = vec![("quiet".to_string(), false)];
+        let stream = b"<<<T:quiet>>>\n<<<V:1>>>\n";
+        let split = batch_stream(stream, &tests);
+        assert_eq!(split["quiet"], (Vec::new(), Some(true)));
     }
 
     #[test]

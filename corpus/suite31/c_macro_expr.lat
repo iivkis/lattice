@@ -5,6 +5,8 @@ macro twice {
 }
 
 pub fn f(n: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   twice!(n)

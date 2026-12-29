@@ -329,3 +329,79 @@ pub fn f(c: bool) -> i64
         stdout(&o)
     );
 }
+
+/// An outer binding the body assigns is loop state the program did not name in
+/// the head (D-116).
+///
+/// The defect this pins was silent, not a missing diagnostic: the lowering
+/// recorded the assignment for the proof, then dropped it at the back edge and
+/// at the exit, so the code after the loop read the *pre-loop* value. `total`
+/// is 4 after four iterations and `last` is 4, so the answer is 8 — the broken
+/// lowering answered 4.
+#[test]
+fn an_outer_binding_assigned_in_a_fold_body_is_carried() {
+    let src = r#"
+pub fn f() -> u64
+  eff() cost(time <= 256, work <= 256, mem = 0)
+{
+  let mut total = 0u64;
+  let last = fold (i = 0u64) meas(4u64 - i, LINEAR) inv(i <= 4u64) init by lia {
+    if i < 4u64 { total = total + 1u64; next i = i + 1u64; }
+    else { done i; }
+  };
+  total + last
+}
+"#;
+    let o = run("fold-carried", src);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "8", "{}", stdout(&o));
+}
+
+/// The carried value is the *body's*, not only the exit's: `seen` saturates at
+/// 2 inside the body, so a body that kept reading its entry value could never
+/// pass the first iteration and the answer would be 6, not 26.
+#[test]
+fn a_carried_binding_is_visible_to_the_next_iteration() {
+    let src = r#"
+pub fn f() -> u64
+  eff() cost(time <= 256, work <= 256, mem = 0)
+{
+  let mut seen = 0u64;
+  let last = fold (i = 0u64) meas(6u64 - i, LINEAR) inv(i <= 6u64) init by lia {
+    if i < 6u64 {
+      if seen < 2u64 { seen = seen + 1u64; }
+      next i = i + 1u64;
+    } else { done i; }
+  };
+  seen * 10u64 + last
+}
+"#;
+    let o = run("fold-carried-next", src);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "26", "{}", stdout(&o));
+}
+
+/// …and the native leg answers the same, through `--backend both`.
+#[test]
+fn a_carried_binding_agrees_between_the_executors() {
+    let src = r#"
+#[test]
+fn carried_agrees(cap: &Cap[stdio]) -> bool
+  eff(stdio) cost(time <= 256, work <= 256, mem <= 8)
+{
+  let mut total = 0u64;
+  let last = fold (i = 0u64) meas(4u64 - i, LINEAR) inv(i <= 4u64) init by lia {
+    if i < 4u64 { total = total + 1u64; next i = i + 1u64; }
+    else { done i; }
+  };
+  println!("{}", total + last);
+  total + last == 8u64
+}
+"#;
+    let p = scratch("fold-carried-both", src);
+    let o = lat(&["test", p.to_str().unwrap(), "--backend", "both"]);
+    let t = stdout(&o);
+    assert_eq!(o.status.code(), Some(0), "{t}");
+    assert!(t.contains("vm == native"), "{t}");
+    assert!(!t.contains("DIVERGED"), "{t}");
+}

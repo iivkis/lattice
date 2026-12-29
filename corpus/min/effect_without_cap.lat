@@ -4,6 +4,8 @@
 // scope anywhere), which is why both are recorded as errata candidates rather
 // than as checker gaps.
 pub fn ping(x: u64) -> u64
+  requires true
+  ensures true
   eff(net) cost(time <= 4, work <= 4, mem = 0)
 {
   x

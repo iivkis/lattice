@@ -60,6 +60,7 @@ impl CrateShape {
                     | PrimitiveObsession
                     | UnreachableArm
                     | Disconnected
+                    | TypeForm
             ),
             QualityProfile::Standard => {
                 matches!(code, DeadDecl | UselessValue | Hollow | ExternInApp)
@@ -337,9 +338,17 @@ fn collect_type_mentions(t: &Type, out: &mut BTreeSet<String>) {
 fn collect_block_mentions(b: &Block, out: &mut BTreeSet<String>, fields: &mut BTreeSet<String>) {
     for s in &b.stmts {
         match s {
-            Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) => {
-                collect_expr_mentions(value, out, fields)
-            }
+            // `Stmt::Value` is an expression statement whose expression is
+            // block-like (`if`/`while`/`match` used as a statement, §3.1 (a)), and
+            // `AssignPlace` stores through a field or an index. Both carry a call
+            // that keeps its callee alive: leaving them out made a private helper
+            // called only from an `if` condition `E7001/DEAD_DECL` — a legal
+            // program rejected by a reachability pass that did not see the call.
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::AssignPlace { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Value(value) => collect_expr_mentions(value, out, fields),
             Stmt::Assert { cond, .. } => collect_expr_mentions(cond, out, fields),
             Stmt::Return { values, .. } => {
                 for v in values {
@@ -1452,7 +1461,7 @@ fn module_of(tree: &ModuleTree, name: &str) -> String {
 
 // --------------------------------------------------------------- traversal
 
-fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
+pub(crate) fn walk_block(b: &Block, f: &mut dyn FnMut(&Expr)) {
     for s in &b.stmts {
         match s {
             Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) => {
@@ -1579,6 +1588,60 @@ fn descend_blocks(b: &Block, f: &mut dyn FnMut(&Block)) {
             Stmt::Let { value, .. } | Stmt::Assign { value, .. } => visit(value),
             _ => {}
         }
+    }
+}
+
+// ------------------------------------------------------------------ E7014
+
+/// §8 `E7014 TYPE_FORM` over the items **as written**: `crate::typeform` decides
+/// what a finding is, this turns one into a diagnostic.
+///
+/// It is called from `check.rs` before `alias::expand`, because a name is only a
+/// name until the alias is expanded — afterwards `Result[(), FmtErr]` written
+/// through an alias and written out are the same text, and a program that already
+/// obeyed the rule would be rejected for obeying it.
+///
+/// A finding with no patch is dropped: §8 says the message MUST carry the `type`
+/// declaration that removes the finding, so a form no declaration of the language
+/// can express (`Self`) is not a rejection. `lat format --types` still reports it.
+pub fn check_type_form(
+    items: &[Item],
+    shape: &CrateShape,
+    budget: usize,
+    out: &mut Vec<Diagnostic>,
+) {
+    if !shape.enables(ErrorCode::TypeForm) {
+        return;
+    }
+    for finding in crate::typeform::findings(items, budget) {
+        let Some(patch) = finding.patch.clone() else {
+            continue;
+        };
+        // The two subcodes are spelled here rather than taken from
+        // `Kind::subcode` so the vocabulary stays greppable: `tests/subcodes.rs`
+        // enumerates every literal near a construction site, and a subcode
+        // reached through a method call is a name nobody can find (D-89).
+        let diagnostic = match finding.kind {
+            crate::typeform::Kind::Bloat => Diagnostic::new(
+                ErrorCode::TypeForm,
+                finding.spans[0],
+                format!(
+                    "type `{}` is {} tokens (budget {budget}); write `{patch}` and use the name",
+                    finding.text, finding.tokens
+                ),
+            )
+            .with_subcode("TYPE_BLOAT"),
+            crate::typeform::Kind::Repeat => Diagnostic::new(
+                ErrorCode::TypeForm,
+                finding.spans[0],
+                format!(
+                    "type `{}` is written {} times in this module; write `{patch}` and use the name",
+                    finding.text, finding.repeats
+                ),
+            )
+            .with_subcode("TYPE_REPEAT"),
+        };
+        out.push(diagnostic);
     }
 }
 

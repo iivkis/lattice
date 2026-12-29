@@ -222,10 +222,18 @@ pub struct Options {
     /// over. Past this the obligation is refused with the place to split it,
     /// before the solver is asked (D-72, §3.3 of `docs/DIRECTION.md`).
     pub local_context: usize,
+    /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
+    /// (`docs/TYPES.md` §3 B).
+    pub type_budget: usize,
     /// `--triple T`, already parsed: the target whose facts `#[cfg]` evaluates
     /// against (§3.2). `None` means the host facts (`linux`/`x86_64`). The CLI
     /// rejects a malformed triple as a usage error, so nothing here needs to.
     pub facts: Option<lattice_expand::cfg::TargetFacts>,
+    /// The build list as directories, when the program has one (§1.3.9). String
+    /// and content imports are attached to the program from these sources; with
+    /// `None` (no manifest, or a caller that does not build) every such import
+    /// stays what it was before — a checked name with nothing behind it.
+    pub externs: Option<crate::pkg::load::Sources>,
 }
 
 impl Default for Options {
@@ -236,7 +244,9 @@ impl Default for Options {
             shape: CrateShape::default(),
             budget_steps: 20_000,
             local_context: DEFAULT_LOCAL_CONTEXT,
+            type_budget: lattice_ast::manifest::TYPE_BUDGET,
             facts: None,
+            externs: None,
         }
     }
 }
@@ -254,6 +264,13 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
         .parent()
         .unwrap_or(std::path::Path::new("."));
     load_module_files(&mut file.items, dir, &mut module_diags);
+    // §1.3.9: the sources of imported modules, attached as modules at the import
+    // site. Before expansion, so the ordinary name/visibility/cost machinery
+    // sees one program — a dependency is not a second compilation unit here.
+    let mut externs: Vec<Vec<String>> = Vec::new();
+    if let Some(sources) = &opts.externs {
+        externs = crate::pkg::load::attach(&mut file.items, sources, &mut module_diags);
+    }
     if !file.diagnostics.is_empty() || !module_diags.is_empty() {
         let mut diagnostics = file.diagnostics.clone();
         diagnostics.extend(module_diags);
@@ -277,10 +294,12 @@ fn analyze_inner(path: &str, src: &str, opts: &Options) -> Analyzed {
     let mut ex = expand_module(
         &file.items,
         &ExpandConfig {
+            externs: externs.clone(),
             policy: opts.policy,
             preflight: opts.preflight,
             shape: opts.shape,
             facts,
+            type_budget: opts.type_budget,
             ..ExpandConfig::default()
         },
     );
@@ -451,7 +470,7 @@ pub fn analyze_file(path: &str, opts: &Options) -> std::io::Result<Analyzed> {
 /// Resolve every `mod name;` in `items` against `dir` (§3.2): the module file is
 /// `<dir>/name.lat` or `<dir>/name/mod.lat`, and exactly one must exist. A loaded
 /// file's own `mod` declarations resolve against the directory it lives in.
-fn load_module_files(
+pub(crate) fn load_module_files(
     items: &mut [lattice_ast::surface::Item],
     dir: &std::path::Path,
     out: &mut Vec<Diagnostic>,
@@ -624,6 +643,7 @@ fn error_code(code: &str) -> ErrorCode {
         "E7010" => UnreachableArm,
         "E7012" => Disconnected,
         "E7013" => TrapSite,
+        "E7014" => TypeForm,
         "E8001" => Bundle,
         "E8002" => RuntimeCap,
         "E8003" => LatrTooOld,

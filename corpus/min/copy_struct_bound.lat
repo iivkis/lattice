@@ -3,12 +3,16 @@
 pub struct P { a: u64 }
 
 pub fn mk() -> P
+  requires true
+  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   P { a: 1 }
 }
 
 pub fn f() -> u64
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   let p = mk();

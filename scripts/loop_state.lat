@@ -5,6 +5,8 @@
 // accumulator that stays at its pre-loop value shows up as a mismatch (or as a
 // wrong exit status), not as a claim.
 pub fn main() -> i64
+  requires true
+  ensures true
   eff() cost(time <= 256, work <= 256, mem = 0)
 {
   let mut n: u64 = 0;

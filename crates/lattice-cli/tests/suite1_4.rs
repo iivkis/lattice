@@ -65,18 +65,23 @@ fn the_suites_1_to_4_table_holds() {
             want: "",
             why: "borrowing and len() do not consume Str; this fixture is not an escape negative",
         },
-        // Closure capture matrix (§4.5).
+        // Closure capture matrix (§4.5). Both fixtures *call* the closure, and a
+        // closure is a `FnPtr` value with no executor in this build, so the
+        // verdict is the refusal of the call (D-93, D-108). What the fixtures
+        // still measure is the capture itself: `Fn` vs `move` is decided while
+        // the closure literal is lowered, before the call, and the negative
+        // control `capture_mut_no_move.lat` keeps `E2007/CAPTURE` honest.
         Row {
             file: "capture_fn.lat",
-            exit: 0,
-            want: "",
-            why: "a read-only capture called twice is `Fn`",
+            exit: 1,
+            want: "E5006/FNPTR_UNEXECUTED",
+            why: "a read-only capture is `Fn`; calling it has no executor (D-93)",
         },
         Row {
             file: "capture_move.lat",
-            exit: 0,
-            want: "",
-            why: "`move` capture by value, called twice",
+            exit: 1,
+            want: "E5006/FNPTR_UNEXECUTED",
+            why: "`move` capture by value is accepted; calling it has no executor (D-93)",
         },
         Row {
             file: "capture_mut_no_move.lat",

@@ -3659,6 +3659,10 @@ struct FoldSpec {
     /// This fold is the function's result-producing tail.  Its `done` paths
     /// are therefore function exits, not merely loop exits.
     function_result: bool,
+    /// Outer bindings the body assigns: loop state that the program did not
+    /// name in the head, carried as region parameters (D-64 for `for`/`while`,
+    /// D-116 for the explicit `fold`, which used to drop the assignment).
+    carried: Vec<(String, Type)>,
 }
 
 // `module` and `ctx` carry the lowering context that later stages (`stream`
@@ -5055,6 +5059,25 @@ impl<'a> Lowerer<'a> {
                         );
                     }
                 }
+            }
+            // A view carries its own length, and a length is a count of
+            // elements: it is never negative. Without this fact a *parameter*
+            // view has a free length atom, so `inv(i <= v.len())` held at entry
+            // only for lengths the solver could not rule out as negative
+            // (`CE: #len(v) = -1`) and every loop over a slice was unprovable
+            // (D-111). `state_view_length` records the same floor for views
+            // built in the body; this is the entry case.
+            "[T]" | "str" => {
+                let len = LinExpr::var(format!("#len({name})"));
+                self.hyps.push(len.neg());
+                self.ranges.insert(
+                    format!("#len({name})"),
+                    VarRange {
+                        lo: Some(0),
+                        hi: None,
+                        integer: true,
+                    },
+                );
             }
             "bool" => {}
             _ => {}
@@ -9439,6 +9462,12 @@ impl<'a> Lowerer<'a> {
                     let t = self.lower_expr(v)?;
                     args.push(self.materialise(&t));
                 }
+                // A `fold` exit carries its result first and the body's
+                // assignments to outer bindings after it; a `break` out of the
+                // body owes the same tail or the exit parameters stay unbound.
+                if self.fold_specs.last().is_some_and(|s| s.kind == "fold") {
+                    args.extend(self.carried_args());
+                }
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Jmp { target, args });
                 Ok(Typed::never(*span))
@@ -9509,6 +9538,7 @@ impl<'a> Lowerer<'a> {
                     args.push(value);
                 }
                 self.fold_step(assigns, *span);
+                args.extend(self.carried_args());
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Jmp { target: head, args });
                 Ok(Typed::never(*span))
@@ -9568,13 +9598,9 @@ impl<'a> Lowerer<'a> {
                     self.check_return_ensures(std::slice::from_ref(value), *span);
                 }
                 let cur = self.regions[self.cur].id;
-                self.set_term(
-                    cur,
-                    Terminator::Jmp {
-                        target: exit,
-                        args: vec![arg],
-                    },
-                );
+                let mut args = vec![arg];
+                args.extend(self.carried_args());
+                self.set_term(cur, Terminator::Jmp { target: exit, args });
                 Ok(Typed::never(*span))
             }
             Stmt::Yield { value, span } => {
@@ -9748,6 +9774,10 @@ impl<'a> Lowerer<'a> {
                 if self.lookup(&name.name).is_some() {
                     self.retire_value_facts(&name.name, name.span);
                 }
+                let value_ghost = match &op {
+                    Operand::Value(value) => Some(format!("#v{value}")),
+                    _ => None,
+                };
                 self.declare(&name.name, ty.clone(), op, label, false);
                 self.binding_span(&name.name, name.span);
                 self.push_binding_facts(&name.name, &ty);
@@ -9756,6 +9786,28 @@ impl<'a> Lowerer<'a> {
                         LinExpr::var(ghost_name(&name.name)),
                         LinExpr::var(format!("#v{projected}")),
                     );
+                }
+                // A binding of a computed value *is* that value, and when the
+                // value's ghost carries a bound narrower than its type's — the
+                // `x & m <= m` fact (D-114) — both the equality and the bound
+                // move to the name, so `let y = x & m; y as u32` and `a[y]` are
+                // provable. The equality is an ordinary ghost fact, so an
+                // assignment to the name retires it with everything else.
+                if let Some(symbol) = value_ghost {
+                    let propagated = self.ranges.get(&symbol).cloned();
+                    if let (Some((type_lo, type_hi)), Some(range)) =
+                        (fixed_integer_bounds(&ty), propagated)
+                    {
+                        let narrower = range.lo.is_some_and(|lo| lo > type_lo)
+                            || range.hi.is_some_and(|hi| hi < type_hi);
+                        if narrower {
+                            self.add_ghost_eq(
+                                LinExpr::var(ghost_name(&name.name)),
+                                LinExpr::var(symbol),
+                            );
+                            self.ranges.insert(ghost_name(&name.name), range);
+                        }
+                    }
                 }
             }
             Pattern::Wild(_) | Pattern::Range { .. } | Pattern::PathRange { .. } => {}
@@ -10329,7 +10381,17 @@ impl<'a> Lowerer<'a> {
                         } else {
                             (1i128 << (tb - 1)) - 1
                         };
-                        let concl = LinExpr::var(ty_var(&t)).sub(&LinExpr::constant(limit));
+                        // Stated over the *source's* ghost when the source is a
+                        // plain variable: the SSA result's own ghost (`#v…`) is not
+                        // equated with it, so a bound that came from `requires`, from
+                        // the enclosing `if`, or from the mask a fold keeps its
+                        // accumulator under was invisible — and then no narrowing
+                        // cast could be discharged at all, not even
+                        // `requires x <= 4294967295u64; x as u32` (D-113).
+                        let subject = lin_of(expr)
+                            .filter(is_plain_variable)
+                            .unwrap_or_else(|| LinExpr::var(ty_var(&t)));
+                        let concl = subject.sub(&LinExpr::constant(limit));
                         let g =
                             self.make_goal(concl, &[], format!("narrowing cast {from} -> {to}"));
                         self.obligation(ObligationKind::Cast, g, e.span, "bit", None);
@@ -11147,14 +11209,22 @@ impl<'a> Lowerer<'a> {
                     )
                     .with_subcode("AWAIT_CONTEXT"));
                 }
-                let t = self.lower_expr(inner)?;
-                let base = self.materialise(&t);
-                let v = self.emit(Op::Poll, vec![base], vec![]);
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: t.ty,
-                    label: t.label,
-                })
+                // `.await` is a suspension point, and a suspension point needs a
+                // driver. This build has none: `Op::Poll` erases to
+                // `LirTerm::PollPending`, the VM answers `pending` and nobody
+                // polls again (`E3007/VM: future.poll requires the runtime`), so
+                // the program checked clean and refused at run time (D-104).
+                // `check` is where a program that cannot run must be refused.
+                let _ = inner;
+                Err(Diagnostic::new(
+                    ErrorCode::Concurrency,
+                    e.span,
+                    "`.await` needs an executor, and no leg of this build attaches one \
+                     (D-104): the poll erases to `PollPending`, the machine returns `pending`, \
+                     and the next poll never happens. Run the work synchronously, or wait for \
+                     the suspension driver named in `docs/WEB.md` P4",
+                )
+                .with_subcode("SUSPEND_UNEXECUTED"))
             }
             ExprKind::MacroCall { name, tokens, .. } => {
                 // The five builtin formatting forms are not user macros: the
@@ -12555,6 +12625,32 @@ impl<'a> Lowerer<'a> {
                 let (ao, bo, oty) = self.unify_operands(&a, &b, span);
                 let kind = bit_kind_of(op).unwrap_or(lattice_ast::core::BitKind::And);
                 let v = self.emit(Op::Bit(kind, scalar_of(&oty)), vec![ao, bo], vec![]);
+                // `x & m <= m` for a constant mask `m`: `&` cannot set a bit that
+                // `m` clears, so the result is bounded by the mask whatever `x`
+                // is — a fact about the *operation*, not about the operands. It
+                // is stated about the SSA value, which is immutable, so it needs
+                // no invalidation. Without it a masked index (`w[i & 63]`) and a
+                // narrowing cast after a mask (`h & 0xFFFF_FFFF as u32`) were
+                // unprovable and had to be written as an explicit guard (D-114).
+                if BinOp::BitAnd == *op {
+                    if let Some(limit) = mask_limit(lhs, rhs, &oty) {
+                        let symbol = format!("#v{v}");
+                        let masked = LinExpr::var(symbol.clone());
+                        self.hyps.push(masked.clone().neg());
+                        if let Some(upper) = masked.checked_sub(&LinExpr::constant(limit)) {
+                            self.hyps.push(upper);
+                        }
+                        self.push_value_range_facts(symbol.clone(), &oty);
+                        self.ranges.insert(
+                            symbol,
+                            VarRange {
+                                lo: Some(0),
+                                hi: Some(limit),
+                                integer: true,
+                            },
+                        );
+                    }
+                }
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: oty,
@@ -13780,7 +13876,7 @@ impl<'a> Lowerer<'a> {
     /// the store and the header write happen in the region the capacity admits.
     ///
     /// What is *not* here needs a view of the inline bytes or a bounded copy
-    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `try_from_str`), and `DynVec` is
+    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `from_str`), and `DynVec` is
     /// not started at all: DEVIATIONS D-01.4 states each remainder and why it
     /// is one.
     fn lower_buffer_method(
@@ -16349,20 +16445,20 @@ impl<'a> Lowerer<'a> {
                                 callee.span,
                                 format!(
                                     "`{name}` has type `{}`, which is not callable; a call needs \
-                                     a function or a `FnPtr`",
+                                     a named function",
                                     b.ty.describe()
                                 ),
                             )
                             .with_subcode("NOT_CALLABLE"));
                         }
-                        (
-                            name.clone(),
-                            format!("fnptr:{name}"),
-                            None,
-                            explicit.clone(),
-                            false,
-                            None,
-                        )
+                        // A closure literal is typed `FnPtr`, and a `FnPtr`
+                        // value has no representation in either executor: the
+                        // call used to synthesize `fnptr:{name}`, a symbol
+                        // nothing emits (`E5005/VM: no such function fnptr:f`
+                        // and `undefined value '@lat_fnptr_f'` on the native
+                        // leg). Refusing here is the difference between a
+                        // diagnostic and a crash (D-93, D-108).
+                        return Err(fnptr_unexecuted(callee.span, &format!("`{name}`")));
                     } else if let Some((en, vn)) = self.variant_of(path) {
                         return self.lower_variant_call(&en, &vn, args, explicit, span);
                     } else if let Some(sig) = self.table.function(&self.module, path) {
@@ -16458,13 +16554,19 @@ impl<'a> Lowerer<'a> {
                         ErrorCode::Type,
                         callee.span,
                         format!(
-                            "an expression of type `{}` is not callable; a call needs a function \
-                             or a `FnPtr` (a block followed by `(` is a call of the block, not a \
+                            "an expression of type `{}` is not callable; a call needs a named \
+                             function (a block followed by `(` is a call of the block, not a \
                              new statement)",
                             t.ty.describe()
                         ),
                     )
                     .with_subcode("NOT_CALLABLE"));
+                }
+                if head_name(&t.ty) == "FnPtr" {
+                    return Err(fnptr_unexecuted(
+                        callee.span,
+                        &format!("`{}`", expr_text(callee)),
+                    ));
                 }
                 let base = self.materialise(&t);
                 (
@@ -16477,6 +16579,28 @@ impl<'a> Lowerer<'a> {
                 )
             }
         };
+        // A `stream fn` is a state machine, and this build drives none: calling
+        // one returns a placeholder while the body stops at its first `yield`
+        // (`stream fn s(x) -> u64 { yield x }` called as `s(1) + 1` printed 1,
+        // not 2). A silent wrong answer is the one failure the language promises
+        // never to produce, so the call is refused where the name is. The
+        // declaration stays legal: it is what §14.9 and
+        // `corpus/min/cap_in_stream_state.lat` measure (D-104).
+        if let Some(signature) = sig.as_ref() {
+            if signature.suspends {
+                return Err(Diagnostic::new(
+                    ErrorCode::Concurrency,
+                    span,
+                    format!(
+                        "`{}` is a `stream fn`: its body runs only to the first `yield` and no \
+                         driver in this build resumes it (D-104), so the call would return a \
+                         placeholder instead of the value the body computes",
+                        signature.symbol
+                    ),
+                )
+                .with_subcode("SUSPEND_UNEXECUTED"));
+            }
+        }
         // A trait associated function is a declaration, not a runtime symbol.
         // Once the expected result type identifies the implementing type,
         // dispatch to that type's ordinary impl method (for example
@@ -17706,7 +17830,6 @@ impl<'a> Lowerer<'a> {
             "is_empty"
                 | "clear"
                 | "try_push"
-                | "try_from_str"
                 | "as_str"
                 | "as_bytes"
                 | "as_mut_bytes"
@@ -18240,6 +18363,40 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("RAW_ESCAPE"))
             }
             _ => {
+                // Nothing above answered, and the earlier guard only covers
+                // nominal and scalar receivers. A builtin container's method
+                // set is closed: the front end, the runtime and the LLVM
+                // emitter know the same names, so a name none of them answers
+                // became `Builtin("Vec::nonsense")` — a symbol no backend
+                // defines, typed `?`, accepted by `check` and fatal only at run
+                // time (1.1). Refuse it where the name is still a name.
+                if head == "FnPtr" {
+                    // `f.call(x)` used to become `Builtin("FnPtr::call")` — the
+                    // same phantom-symbol class as 1.1, on a head that has no
+                    // methods at all.
+                    return Err(fnptr_unexecuted(
+                        span,
+                        &format!("`{name}` on a closure value"),
+                    ));
+                }
+                if builtin_container_head(&head) {
+                    // `Vec::as_slice` was the case that made this a bug rather
+                    // than a typo: `check` accepted it and both executors
+                    // failed with `no such function` (D-99). The refusal points
+                    // at the value that does have the method.
+                    let hint = if head == "Vec" && name == "as_slice" {
+                        ": `Vec[T]` has no slice view — use `DynVec[T, cap]::as_slice` \
+                         or index the `Vec`"
+                    } else {
+                        ""
+                    };
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        span,
+                        format!("unknown method `{head}::{name}`{hint}"),
+                    )
+                    .with_subcode("UNKNOWN_NAME"));
+                }
                 let result_ty = if matches!(name, "read" | "write" | "add") {
                     path_type(name, span)
                 } else {
@@ -19374,6 +19531,7 @@ impl<'a> Lowerer<'a> {
             function_result: self.function_tail_fold
                 && self.fold_specs.is_empty()
                 && matches!(self.ctx.last(), Some(Ctx::Fn)),
+            carried: Vec::new(),
         });
         let entry_hyps = vec![lo_lin.clone().sub(&hi_lin)];
         self.loop_entry_obligations(
@@ -19728,6 +19886,37 @@ impl<'a> Lowerer<'a> {
         self.env.iter().rposition(|scope| scope.contains_key(name))
     }
 
+    /// The current values of the innermost loop's carried locals, in head
+    /// order.
+    ///
+    /// A `next` jumps to the head and a `done` to the exit, and both regions
+    /// carry these locals as parameters: passing the body's values here is what
+    /// makes the assignment visible to the following iteration and to the code
+    /// after the loop (D-116).
+    fn carried_args(&mut self) -> Vec<ValueId> {
+        let carried = self
+            .fold_specs
+            .last()
+            .map(|spec| spec.carried.clone())
+            .unwrap_or_default();
+        let mut args = Vec::new();
+        for (name, _) in &carried {
+            let Some(binding) = self.lookup(name).cloned() else {
+                continue;
+            };
+            let value = match binding.op.clone() {
+                Operand::Value(value) => value,
+                Operand::Lit(_) => self.materialise(&Typed {
+                    op: binding.op,
+                    ty: binding.ty,
+                    label: binding.label,
+                }),
+            };
+            args.push(value);
+        }
+        args
+    }
+
     /// Rebind the enclosing binding of a loop's carried local to the value the
     /// exit parameter holds, in the scope recorded by `binding_scope` before
     /// the loop declared its parameters.
@@ -19812,6 +20001,7 @@ impl<'a> Lowerer<'a> {
             function_result: self.function_tail_fold
                 && self.fold_specs.is_empty()
                 && matches!(self.ctx.last(), Some(Ctx::Fn)),
+            carried: Vec::new(),
         });
         let entry_hyps = constraints_of(cond, true).unwrap_or_default();
         self.loop_entry_obligations(
@@ -20100,6 +20290,23 @@ impl<'a> Lowerer<'a> {
                 st.ty.clone().unwrap_or_else(|| t.ty.clone()),
             ));
         }
+        // An outer binding the body assigns is loop state too (D-116). The
+        // explicit `fold` used to record the assignment for the proof and then
+        // drop it at the back edge and at the exit: the iteration after it and
+        // the code after the loop read the pre-loop value, which is a silently
+        // wrong answer (`let mut total = 0; fold … { total = total + 1; next … }
+        // … total` answered `0`). `for`/`while` already carry these (D-64); the
+        // head of a `fold` now does the same, so the name has one value on every
+        // path — the body's.
+        let mut carried = self.loop_carried_locals(body);
+        carried.retain(|(name, _)| !slot_tys.iter().any(|(n, _)| n == name));
+        // Where each name lives *before* the head declares its parameters: that
+        // is the binding the code after the loop reads (D-64).
+        let carried_home: Vec<Option<usize>> = carried
+            .iter()
+            .map(|(name, _)| self.binding_scope(name))
+            .collect();
+        let carried_init = self.snapshot_state(&carried);
         let decay = match meas.map(|(_, d)| d.as_str()) {
             Some("HALF") | Some("half") => Decay::Half,
             _ => Decay::Linear,
@@ -20169,6 +20376,7 @@ impl<'a> Lowerer<'a> {
             function_result: self.function_tail_fold
                 && self.fold_specs.is_empty()
                 && matches!(self.ctx.last(), Some(Ctx::Fn)),
+            carried: carried.clone(),
         });
         let head = self.new_region("fold.head");
         let body_r = self.new_region("fold.body");
@@ -20182,11 +20390,13 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         let pre = self.regions[self.cur].id;
+        let mut entry_args = slot_vals.clone();
+        entry_args.extend(carried_init);
         self.set_term(
             pre,
             Terminator::Jmp {
                 target: head,
-                args: slot_vals.clone(),
+                args: entry_args,
             },
         );
         self.cur = self.index_of(head);
@@ -20195,6 +20405,12 @@ impl<'a> Lowerer<'a> {
             let pv = self.fresh_value();
             self.regions[self.cur].params.push((pv, ty.clone()));
             params.push(pv);
+        }
+        let mut carried_params = Vec::new();
+        for (_, ty) in &carried {
+            let pv = self.fresh_value();
+            self.regions[self.cur].params.push((pv, ty.clone()));
+            carried_params.push(pv);
         }
         self.set_term(
             head,
@@ -20222,11 +20438,24 @@ impl<'a> Lowerer<'a> {
             // permission (D-90).
             self.mark_mutable(name, true);
         }
+        // A carried local is the *same* binding seen from the body's scope, so
+        // it inherits `mut` from the binding it shadows (D-90): without this a
+        // `let mut total` is writable everywhere except inside the loop that
+        // carries it. Its entry value is gone — the head parameter is the
+        // body's value (D-76).
+        for ((name, ty), pv) in carried.iter().zip(&carried_params) {
+            self.invalidate_value_facts(name);
+            let mutable = self.lookup(name).is_some_and(|b| b.mutable);
+            self.declare(name, ty.clone(), Operand::Value(*pv), Label::Public, true);
+            if mutable {
+                self.mark_mutable(name, true);
+            }
+        }
         // The slots' own ranges (an unsigned slot is `>= 0`) so that a
         // counterexample reads `i=0, n=0` rather than `i=-1`, and so the
         // decrease goal is not proved by a spurious negative state.
         let saved_hyps = self.hyps.len();
-        for (name, ty) in slot_tys.iter() {
+        for (name, ty) in slot_tys.iter().chain(carried.iter()) {
             self.push_binding_facts(name, ty);
         }
         if let Some(inv) = inv {
@@ -20241,6 +20470,7 @@ impl<'a> Lowerer<'a> {
         self.loop_exit = Some(exit);
         let body_res = self.with_loop_invariant(inv, |this| this.lower_block(body));
         let state_after = self.snapshot_state(&slot_tys);
+        let carried_after = self.snapshot_state(&carried);
         let current = self.regions[self.cur].id;
         let barriers: Vec<RegionId> = [self.loop_head, self.loop_exit]
             .into_iter()
@@ -20273,11 +20503,13 @@ impl<'a> Lowerer<'a> {
             // with the old head parameters.  Ordinary assignments therefore
             // have both a runtime effect and a checked proof obligation.
             let cur = self.regions[self.cur].id;
+            let mut back_args = state_after;
+            back_args.extend(carried_after);
             self.set_term(
                 cur,
                 Terminator::Jmp {
                     target: head,
-                    args: state_after,
+                    args: back_args,
                 },
             );
         }
@@ -20288,6 +20520,15 @@ impl<'a> Lowerer<'a> {
             self.fold_results.insert(pv, done_paths);
         }
         self.regions[self.cur].params.push((pv, result_ty.clone()));
+        // The exit parameters come after the result, in head order, so every
+        // `done` passes its own values and the code after the loop reads them.
+        let mut carried_exit = Vec::new();
+        for (_, ty) in &carried {
+            let cv = self.fresh_value();
+            self.regions[self.cur].params.push((cv, ty.clone()));
+            carried_exit.push(cv);
+        }
+        self.rebind_carried(&carried_home, &carried, &carried_exit);
         Ok(Typed {
             op: Operand::Value(pv),
             ty: result_ty,
@@ -21478,6 +21719,20 @@ fn lin_of_expr(_recv: &Expr, index: &Expr) -> Option<LinExpr> {
     lin_of(index)
 }
 
+/// The upper bound a constant mask puts on `x & m`, when one operand of the
+/// `&` is a constant that fits the result type.
+///
+/// Only the constant side matters: `x & m <= m` holds for every bit pattern of
+/// `x`, signed or not, because `&` can only clear bits. A mask whose top bit is
+/// set for a *signed* type would make the signed value negative, so the bound is
+/// kept only while `m` is inside the type's own range.
+fn mask_limit(lhs: &Expr, rhs: &Expr, ty: &Type) -> Option<i128> {
+    let (_, max) = fixed_integer_bounds(ty)?;
+    let of = |e: &Expr| lin_of(e).and_then(|l| l.as_constant());
+    let mask = of(rhs).or_else(|| of(lhs))?;
+    (mask >= 0 && mask <= max).then_some(mask)
+}
+
 /// Short type name for debug dumps / diagnostics.
 fn tyname(t: &Type) -> String {
     match &t.kind {
@@ -21521,4 +21776,48 @@ fn result_error_name(ty: &Type) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Heads whose method set is closed: the front end plans each one explicitly
+/// (`lower_vec_method`, `lower_buffer_method`, `lower_box_method` and the
+/// `match` arms beside them) and both backends have a fixed vocabulary for
+/// them. A name outside that vocabulary is a typo, not a user extension —
+/// there is no impl for it to attach to. The raw-memory heads (`Ptr`, `Mmio`)
+/// and `CStr` are deliberately absent: §7.1's `read`/`write`/`add` are typed by
+/// the fallback's known-name rule, and that typing gap is D-21a's to close,
+/// measured by `corpus/min/unknown_callee_type.lat`.
+fn builtin_container_head(head: &str) -> bool {
+    matches!(
+        head,
+        "Vec"
+            | "VecDeque"
+            | "String"
+            | "StringBuf"
+            | "ByteBuf"
+            | "DynVec"
+            | "Box"
+            | "Arr"
+            | "Slice"
+            | "Bytes"
+            | "Str"
+    )
+}
+
+/// A closure is a value the front end can only *inline*, and only where it plans
+/// the call itself (`par_map`/`par_reduce` take named functions). Calling a value
+/// of type `FnPtr` therefore has no executor in this build: the call lowers to a
+/// symbol nothing emits, which `check` used to accept and both backends then
+/// failed on (D-93). The refusal says what to do instead.
+fn fnptr_unexecuted(span: Span, what: &str) -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::Erasure,
+        span,
+        format!(
+            "calling {what} has no executor in this build: a closure is a `FnPtr` value, the \
+             call lowers to a symbol no backend emits, and both legs fail at run time (D-93). \
+             Call the closure where it is written, or pass a named function to `par_map` / \
+             `par_reduce`"
+        ),
+    )
+    .with_subcode("FNPTR_UNEXECUTED")
 }

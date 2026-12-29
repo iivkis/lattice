@@ -372,6 +372,22 @@ pub struct Clauses {
     pub eff: Option<EffectSet>,
     pub cost: Vec<CostBound>,
     pub meas: Option<(Box<Expr>, String)>,
+    /// `provides(k = path, …)` — a root names what serves a capability kind
+    /// (§4.4, `docs/TESTABILITY.md` §2a). Only a root may write it, and only
+    /// for a kind it declares in its own `eff`.
+    pub provides: Vec<Provide>,
+    pub span: Span,
+}
+
+/// One `provides` entry: the capability kind and the provider that serves it.
+///
+/// The provider is a *type* — the one implementing the kind's provider trait
+/// (`#[provider(k)]`) — so the clause names a static fact, not a value: the
+/// value is still passed explicitly, because §3.3 has no implicit threading.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Provide {
+    pub kind: Ident,
+    pub provider: Path,
     pub span: Span,
 }
 

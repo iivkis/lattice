@@ -5,6 +5,8 @@ pub struct Handle {
 }
 
 pub fn leak(h: own Handle) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   let n = 1;

@@ -58,6 +58,7 @@ pub fn checks(stdlib: &Path) -> Vec<Check> {
         example_coverage(&functions),
         examples_check(stdlib, &index),
         clause_declarations(&functions),
+        contract_vacuity(stdlib),
         cost_and_eff(stdlib, &functions),
     ]
 }
@@ -87,6 +88,10 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     ("std::sort::swap_at", "D-30"),
     ("std::sort::argmin", "D-30"),
     ("std::sort::selection_sort", "D-30"),
+    // A digest is an `Arr[u8, 32]`, and the length of a returned array does not
+    // survive the call (D-30) while a multi-value return has no cross-module ABI
+    // (D-55): `sha256` is the byte form, `sha256_word` is what a program reads.
+    ("core::hash::sha256", "D-30/D-55"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes
@@ -205,6 +210,135 @@ fn clause_declarations(functions: &[&Entry]) -> Check {
                 list(&bad)
             )
         },
+    }
+}
+
+/// How much of the written contract surface says `true`.
+///
+/// `lat fmt --contracts` materialises the clauses a function left out as `true`
+/// — never stronger than their absence — so the number of clauses says nothing
+/// on its own: a library of 199 `requires true` enforces nothing. This check
+/// publishes the share, because that share is the thing to watch while
+/// contracts are being written: it is a *metric with a verdict of "measured"*,
+/// not a policy (no threshold is declared, so none is invented here).
+///
+/// It fails only when it cannot measure: a file that does not parse, or a
+/// library with no contract clause at all — a zero would read like a pass.
+fn contract_vacuity(stdlib: &Path) -> Check {
+    let mut files = Vec::new();
+    collect_lat(stdlib, &mut files);
+    files.sort();
+    let mut requires = (0usize, 0usize);
+    let mut ensures = (0usize, 0usize);
+    let mut unreadable = Vec::new();
+    for path in &files {
+        let Ok(src) = std::fs::read_to_string(path) else {
+            unreadable.push(format!("{}: unreadable", path.display()));
+            continue;
+        };
+        let out = lattice_parser::parse_program(0, &src);
+        if let Some(d) = out.diagnostics.first() {
+            unreadable.push(format!("{}: {}", path.display(), d.message));
+            continue;
+        }
+        count_clauses(&out.program.items, &mut requires, &mut ensures);
+    }
+    let total = requires.0 + ensures.0;
+    let vacuous = requires.1 + ensures.1;
+    let share = match vacuous.checked_mul(100).and_then(|v| v.checked_div(total)) {
+        Some(percent) => format!("{percent} %"),
+        None => "no clauses".to_string(),
+    };
+    Check {
+        id: "contract-vacuity",
+        claim: "the share of written `requires`/`ensures` clauses that is literally `true` is published (§4.2, §12.4)"
+            .into(),
+        ok: unreadable.is_empty() && total > 0,
+        detail: if !unreadable.is_empty() {
+            format!("{} files do not parse, so the share is not measurable: {}", unreadable.len(), list(&unreadable))
+        } else if total == 0 {
+            format!("{} files carry no `requires`/`ensures` at all", files.len())
+        } else {
+            format!(
+                "{} clauses in {} files: `requires` {}/{} `true`, `ensures` {}/{} `true` — {share} vacuous",
+                total,
+                files.len(),
+                requires.1,
+                requires.0,
+                ensures.1,
+                ensures.0
+            )
+        },
+    }
+}
+
+/// Every `.lat` under `dir`, recursively.
+fn collect_lat(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_lat(&path, out);
+        } else if path.extension().is_some_and(|e| e == "lat") {
+            out.push(path);
+        }
+    }
+}
+
+/// `(total, `true`)` for `requires` and `ensures`, over every function the items
+/// declare — private ones too: a vacuous contract is vacuous wherever it is.
+fn count_clauses(
+    items: &[lattice_ast::surface::Item],
+    requires: &mut (usize, usize),
+    ensures: &mut (usize, usize),
+) {
+    use lattice_ast::surface::{ExprKind, ImplItem, ItemKind, Lit, TraitItem};
+    fn add(
+        clauses: &lattice_ast::surface::Clauses,
+        r: &mut (usize, usize),
+        e: &mut (usize, usize),
+    ) {
+        let is_true =
+            |x: &lattice_ast::surface::Expr| matches!(&x.kind, ExprKind::Lit(Lit::Bool(true)));
+        for clause in &clauses.requires {
+            r.0 += 1;
+            if is_true(clause) {
+                r.1 += 1;
+            }
+        }
+        for clause in &clauses.ensures {
+            e.0 += 1;
+            if is_true(clause) {
+                e.1 += 1;
+            }
+        }
+    }
+    for item in items {
+        match &item.kind {
+            ItemKind::Fn(f) => add(&f.clauses, requires, ensures),
+            ItemKind::Mod(m) => {
+                if let Some(items) = &m.items {
+                    count_clauses(items, requires, ensures);
+                }
+            }
+            ItemKind::Trait(t) => {
+                for it in &t.items {
+                    if let TraitItem::Fn(f) = it {
+                        add(&f.clauses, requires, ensures);
+                    }
+                }
+            }
+            ItemKind::Impl(i) => {
+                for it in &i.items {
+                    if let ImplItem::Fn(f) = it {
+                        add(&f.clauses, requires, ensures);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -529,6 +663,7 @@ pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 8, work <= 8, mem <
 }
 "#)]
 pub fn is_even(n: u64) -> bool
+  requires n <= 1000
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n % 2 == 0

@@ -26,7 +26,7 @@ No result here is a §16 conformance claim.
 | 14.7 `uart_tx_byte` | `E5001/RAW_ESCAPE` (§7.1 refused, D-87) |
 | 14.8 `clean_users_service` | `E3005/CAP_MISSING` |
 | 14.9 `telegram_bot_step` | clean |
-| 14.10 `sqlite_zero_unsafe_basis` | clean |
+| 14.10 `sqlite_zero_unsafe_basis` | `unchecked` (the frontend accepts it; the §7.2 preflight cannot match a real `sqlite3.h` here — D-02/D-08) |
 | 14.11 | `E1002` (current parser gap) |
 | 14.12 | `E1002` (current parser gap) |
 
@@ -54,6 +54,7 @@ supported; it never restores an old fixture to make a check pass.
 | `derived_body.lat` | clean | `derived;` — the body is the term `ensures ret == e` defines |
 | `derived_undefined.lat` | `E4001/DERIVED_UNDEFINED` (**correct**) | a relation (`ret >= x`) never determines a body |
 | `derived_ambiguous.lat` | `E4001/DERIVED_AMBIGUOUS` (**correct**) | two definitions would make the body a choice |
+| `cost_unbounded.lat` | `E4007/COST_UNBOUNDED` (**correct, D-109**) | `cost(time <= 1, work <= 1)` over a loop on `n` is false for a large enough `n`; the same file's `sum_ok` with `time <= n` is clean |
 | `derived_spec_term.lat` | `E4001/DERIVED_BODY` (**correct**) | `old(..)` names the pre-state; a body cannot return it |
 
 Run the pinned checks with:

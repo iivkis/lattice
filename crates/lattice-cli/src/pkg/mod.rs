@@ -8,12 +8,14 @@
 //! * `fetch`   — repository discovery, mirrors, manifests, installs, cache;
 //! * `resolve` — minimal version selection and lock construction (§1.3.5/§1.3.7);
 //! * `imports` — string-import checks for `check`/`build`/`run`/`test` (§1.3.9);
+//! * `load`    — attaches the sources of imported modules to the program;
 //! * `cmd`     — the subcommands (§1.3.10).
 
 pub mod cmd;
 pub mod fetch;
 pub mod git;
 pub mod imports;
+pub mod load;
 pub mod resolve;
 pub mod version;
 

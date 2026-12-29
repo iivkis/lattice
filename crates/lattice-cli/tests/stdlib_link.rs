@@ -174,6 +174,58 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 
 #[test]
+fn a_program_can_name_a_library_type_and_call_its_impl() {
+    // A `core`/`std` *type* is linked like a body. Before this, a program could
+    // call `core::numeric::is_even` but could not name `std::sim::clock::Fixed`:
+    // the function path was linked and the type path was not, so the struct, its
+    // `impl` and the method call all answered `E1004`. The `.now_nanos()` call is
+    // the part that proves the impl travelled with the declaration — without it
+    // the type would be a bag of fields and the call a name nobody declares.
+    let src = r#"use std::sim::clock::Clock;
+use std::sim::clock::fixed;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  let c = fixed(500u64);
+  // The answer is a boolean because the native leg reports the program's return
+  // value as a process exit status, and the OS keeps the low eight bits.
+  if c.now_nanos() == 500u64 { 1 } else { 0 }
+}
+"#;
+    assert_eq!(returned("sim_clock", src), 1);
+    assert_eq!(
+        native("sim_clock", src),
+        1,
+        "VM and native must agree on a linked provider"
+    );
+}
+
+#[test]
+fn a_seeded_tape_is_reproducible_and_seed_dependent() {
+    // The provider is the whole point of `std::sim`: the same seed answers the
+    // same words in every executor, and a different seed answers another word. A
+    // test that could not rely on both halves would be measuring the platform.
+    let src = r#"use std::sim::rand::Draw;
+use std::sim::rand::seeded;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
+{
+  let mut a = seeded(7u64);
+  let mut b = seeded(7u64);
+  let mut c = seeded(8u64);
+  let x = a.draw();
+  let y = b.draw();
+  let z = c.draw();
+  if x == y && x != z { 1 } else { 0 }
+}
+"#;
+    assert_eq!(returned("sim_tape", src), 1);
+    assert_eq!(native("sim_tape", src), 1);
+}
+
+#[test]
 fn a_program_that_names_no_standard_item_gains_no_library_code() {
     // Linking is demand-driven: a program that names nothing from `core`/`std`
     // carries no library body, so `view --core` shows the program and nothing
