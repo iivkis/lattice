@@ -10,6 +10,8 @@
 pub struct Counter { total: u64, hits: u64 }
 
 pub fn main(cap: &Cap[stdio]) -> i64
+  requires true
+  ensures true
   eff(stdio) cost(time <= 256, work <= 256, mem <= 512)
 {
   let mut c = Counter { total: 0u64, hits: 0u64 };

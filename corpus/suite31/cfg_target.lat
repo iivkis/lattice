@@ -9,6 +9,8 @@ pub struct SockAddrIn {
 
 #[cfg(os = "linux")]
 pub fn fill(port: u64) -> SockAddrIn
+  requires true
+  ensures true
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   SockAddrIn { family: 2, port: port, addr: 0 }
@@ -16,6 +18,8 @@ pub fn fill(port: u64) -> SockAddrIn
 
 #[cfg(os = "windows")]
 pub fn fill(port: u64) -> SockAddrIn
+  requires true
+  ensures true
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   SockAddrIn { family: 2, port: port, addr: 1 }
@@ -23,6 +27,8 @@ pub fn fill(port: u64) -> SockAddrIn
 
 #[cfg(os = "linux")]
 pub fn describe(s: &SockAddrIn) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   s.port + 1
@@ -30,6 +36,8 @@ pub fn describe(s: &SockAddrIn) -> u64
 
 #[cfg(os = "windows")]
 pub fn describe(s: &SockAddrIn) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   s.port + 2

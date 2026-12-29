@@ -15,6 +15,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn is_even(n: u64) -> bool
+  requires true
+  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n % 2 == 0
@@ -30,6 +32,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn is_odd(n: u64) -> bool
+  requires true
+  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n % 2 == 1
@@ -45,6 +49,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn half(n: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n / 2
@@ -60,6 +66,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn last_digit(n: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n % 10
@@ -84,6 +92,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn abs_diff(a: u64, b: u64) -> u64
+  requires true
   ensures ret <= a + b
   ensures ret + a >= b
   ensures ret + b >= a
@@ -103,6 +112,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 pub fn mid(lo: usize, hi: usize) -> usize
   requires lo <= hi
+  ensures true
   eff() cost(time <= 3, work <= 3, mem = 0)
 {
   lo + (hi - lo) / 2
@@ -118,6 +128,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn min_u64(a: u64, b: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 1, work <= 1, mem = 0)
 {
   if a < b { a } else { b }
@@ -133,6 +145,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn max_u64(a: u64, b: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 1, work <= 1, mem = 0)
 {
   if a > b { a } else { b }
@@ -169,6 +183,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_add_u64(a: u64, b: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > 18446744073709551615u64 - b { a - (18446744073709551615u64 - b) - 1u64 } else { a + b }
@@ -184,6 +200,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_sub_u64(a: u64, b: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { 18446744073709551615u64 - (b - a - 1u64) }
@@ -204,6 +222,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_mul_u64(a: u64, b: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 4096, work <= 4096, mem = 0)
 {
   fold (i = 0u64, r = 0u64, x = a, y = b)
@@ -231,6 +251,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_add_u64(a: u64, b: u64) -> Option[u64]
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > 18446744073709551615u64 - b { None } else { Some(a + b) }
@@ -249,6 +271,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_sub_u64(a: u64, b: u64) -> Option[u64]
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a < b { None } else { Some(a - b) }
@@ -271,6 +295,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_mul_u64(a: u64, b: u64) -> Option[u64]
+  requires true
+  ensures true
   eff() cost(time <= 4096, work <= 4096, mem = 0)
 {
   fold (i = 0u64, r = 0u64, x = a, y = b, ok = 1u64)
@@ -304,6 +330,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_add_u64(a: u64, b: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > 18446744073709551615u64 - b { 18446744073709551615u64 } else { a + b }
@@ -319,6 +347,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_sub_u64(a: u64, b: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { 0u64 }
@@ -335,6 +365,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_mul_u64(a: u64, b: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 4097, work <= 4097, mem = 0)
 {
   match checked_mul_u64(a, b) {
@@ -361,6 +393,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_add_u32(a: u32, b: u32) -> u32
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > 4294967295u32 - b { a - (4294967295u32 - b) - 1u32 } else { a + b }
@@ -376,6 +410,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_sub_u32(a: u32, b: u32) -> u32
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { 4294967295u32 - (b - a - 1u32) }
@@ -391,6 +427,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_mul_u32(a: u32, b: u32) -> u32
+  requires true
+  ensures true
   eff() cost(time <= 2048, work <= 2048, mem = 0)
 {
   fold (i = 0u64, r = 0u32, x = a, y = b)
@@ -418,6 +456,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_add_u32(a: u32, b: u32) -> Option[u32]
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > 4294967295u32 - b { None } else { Some(a + b) }
@@ -436,6 +476,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_sub_u32(a: u32, b: u32) -> Option[u32]
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a < b { None } else { Some(a - b) }
@@ -456,6 +498,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_mul_u32(a: u32, b: u32) -> Option[u32]
+  requires true
+  ensures true
   eff() cost(time <= 2048, work <= 2048, mem = 0)
 {
   fold (i = 0u64, r = 0u32, x = a, y = b, ok = 1u32)
@@ -489,6 +533,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_add_u32(a: u32, b: u32) -> u32
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > 4294967295u32 - b { 4294967295u32 } else { a + b }
@@ -504,6 +550,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_sub_u32(a: u32, b: u32) -> u32
+  requires true
+  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { 0u32 }
@@ -519,6 +567,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_mul_u32(a: u32, b: u32) -> u32
+  requires true
+  ensures true
   eff() cost(time <= 2049, work <= 2049, mem = 0)
 {
   match checked_mul_u32(a, b) {

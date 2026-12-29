@@ -9,6 +9,8 @@
 // so this file stays inside the rendering both targets share. The derived half of
 // the expansion is pinned by `tests/format_expand.rs` instead.
 pub fn main(cap: &Cap[stdio]) -> i64
+  requires true
+  ensures true
   eff(stdio) cost(time <= 4096, work <= 4096, mem <= 8192)
 {
     print!("[{}][{}][{}][{}][{}][{:?}][{:?}][{}]\n",
