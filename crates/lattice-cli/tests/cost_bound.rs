@@ -235,3 +235,129 @@ fn a_capability_axiom_cost_is_not_a_body_bound() {
     let o = check("trait-axiom", src);
     assert!(o.status.success(), "{}", text(&o));
 }
+
+/// §4.7 conformance of declared costs: a trait method's bound is the contract
+/// boundary, so an impl's declared bound may narrow it but never widen it
+/// (`E4007/COST_EXCEEDS_TRAIT`). The probe shapes are the trait/impl pairs
+/// `lat check` accepted before this existed.
+fn trait_program(impl_cost: &str) -> String {
+    format!(
+        "pub trait T {{\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 10, work <= 10, mem = 0);\n}}\n\npub struct P {{ pub x: u64 }}\n\nimpl T for P {{\n  fn m(&self, n: u64) -> u64\n    {impl_cost}\n  {{\n    self.x\n  }}\n}}\n\npub fn main() -> i64\n  eff() cost(time <= 1000, work <= 1000, mem <= 1000)\n{{\n  P {{ x: 3u64 }}.m(1u64) as i64\n}}\n"
+    )
+}
+
+#[test]
+fn an_impl_bound_wider_than_the_trait_bound_is_refused() {
+    let o = check(
+        "impl-wider",
+        &trait_program("eff() cost(time <= 20, work <= 10, mem = 0)"),
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("`time`"), "{out}");
+}
+
+#[test]
+fn an_eq_trait_bound_refuses_a_wider_le_impl_bound() {
+    // `mem = 0` in the trait; the impl's `mem <= 4` admits allocations the
+    // trait never promised. `=` reads as its upper bound in the comparison.
+    let o = check(
+        "impl-wider-mem",
+        &trait_program("eff() cost(time <= 10, work <= 10, mem <= 4)"),
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("`mem`"), "{out}");
+}
+
+#[test]
+fn an_impl_bound_equal_to_or_narrower_than_the_trait_is_accepted() {
+    for (tag, cost) in [
+        ("impl-equal", "eff() cost(time <= 10, work <= 10, mem = 0)"),
+        (
+            "impl-narrower",
+            "eff() cost(time <= 5, work <= 10, mem = 0)",
+        ),
+        (
+            "impl-eq-under-le",
+            "eff() cost(time = 10, work <= 10, mem = 0)",
+        ),
+    ] {
+        let o = check(tag, &trait_program(cost));
+        assert!(o.status.success(), "{tag}: {}", text(&o));
+    }
+    // And the accepted program still runs to its answer.
+    let src = trait_program("eff() cost(time <= 10, work <= 10, mem = 0)");
+    let dir: PathBuf =
+        lattice_tool::scratch::base().join(format!("lat-cost-run-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("p.lat");
+    std::fs::write(&p, &src).unwrap();
+    let run = Command::new(BIN)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .expect("run lat");
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "3");
+}
+
+#[test]
+fn an_impl_without_a_cost_is_accepted_in_the_open_profile() {
+    // Omission is the corpus-wide norm (every derived impl omits), so the
+    // open profile leaves it alone — the strict sibling below is where the
+    // declaration is demanded.
+    let o = check("impl-no-cost-open", &trait_program("eff()"));
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+/// A one-file project whose manifest carries the given `[quality]` lines:
+/// `lat check` locates the manifest upward from the file (SPEC §1.2).
+fn project(tag: &str, quality_toml: &str, src: &str) -> PathBuf {
+    let dir = lattice_tool::scratch::base().join(format!("lat-cost-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lat.toml"),
+        format!("[package]\nname = \"t\"\nedition = \"3.0.6\"\n\n[quality]\n{quality_toml}\n"),
+    )
+    .unwrap();
+    let p = dir.join("p.lat");
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
+#[test]
+fn strict_requires_the_impl_to_declare_what_the_trait_declares() {
+    let p = project(
+        "strict-impl-missing",
+        "providers = \"strict\"",
+        &trait_program("eff()"),
+    );
+    let out = text(&run_check(&p));
+    assert!(out.contains("E4007/IMPL_COST_MISSING"), "{out}");
+    assert!(out.contains("`time`"), "{out}");
+}
+
+#[test]
+fn strict_accepts_a_derived_impl_that_declares_no_cost() {
+    // The exemption is not a loophole for hand-written code: a derived impl's
+    // bounds are synthesised by the generator and checked per §12.2, so
+    // demanding a written declaration from it would demand text the
+    // programmer never wrote.
+    let src = "#[derive(Clone)]\npub struct S { pub x: u64 }\npub fn main() -> i64\n  eff() cost(time <= 64, work <= 64, mem = 0)\n{\n  let s = S { x: 7u64 };\n  let t = s.clone();\n  if t.x == 7u64 { 0 } else { 1 }\n}\n";
+    let p = project("strict-derived", "providers = \"strict\"", src);
+    let o = run_check(&p);
+    assert!(o.status.success(), "{}", text(&o));
+}
+
+#[test]
+fn symbolic_bounds_are_not_compared_yet() {
+    // Pinned boundary, named in D-119: `20 * n` under a trait's `10 * n` is
+    // a widening this pass does not decide — polynomial comparison waits on
+    // the unit question (D-01). When that lands, this test flips on purpose.
+    let src = "pub trait T {\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 10 * n, work <= 10, mem = 0);\n}\n\npub struct P { pub x: u64 }\n\nimpl T for P {\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 20 * n, work <= 10, mem = 0)\n  {\n    self.x\n  }\n}\n\npub fn main() -> i64\n  eff() cost(time <= 1000, work <= 1000, mem <= 1000)\n{\n  P { x: 3u64 }.m(1u64) as i64\n}\n";
+    let o = check("impl-symbolic", src);
+    assert!(o.status.success(), "{}", text(&o));
+}

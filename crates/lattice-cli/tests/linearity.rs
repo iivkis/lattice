@@ -500,7 +500,7 @@ pub struct C { pub at: u64 }
 
 pub trait B {
   fn bump(&mut self, by: u64) -> u64
-    eff() cost(time <= 2, work <= 2, mem = 0);
+    eff() cost(time <= 4, work <= 4, mem = 0);
 }
 
 impl B for C {

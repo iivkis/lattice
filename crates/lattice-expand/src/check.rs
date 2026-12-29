@@ -30,9 +30,9 @@ use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
 use crate::visibility;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{FnDecl, Item, ItemKind};
+use lattice_ast::surface::{CostBound, CostDim, FnDecl, Item, ItemKind};
 use lattice_core::{EffectCert, FfiBoundaryCert};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Knobs the CLI may set. `lat.toml` supplies the crate shape (§1.2); nothing
 /// here can relax a soundness check.
@@ -334,6 +334,16 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // grow with the parameter is false for a large enough argument whatever the
     // unit of `time` is — the one case that needs no unit to decide (D-109).
     ex.diagnostics.extend(crate::cost::check_items(&flat_items));
+    // §4.7: a trait method's declared cost is the contract boundary; an
+    // impl's declared bound must fit inside it (`impl_cost_fits_trait`).
+    let derived = derived_impl_pairs(&flat_items);
+    impl_cost_fits_trait(
+        &flat_items,
+        &types,
+        config.providers_strict,
+        &derived,
+        &mut ex.diagnostics,
+    );
     // §7.1: `unsafe` on a function. The parser accepts the keyword and the
     // checker used to ignore it, so the function was checked exactly like a
     // safe one while claiming the oracle's trust. Refuse until §7.1 has
@@ -613,6 +623,179 @@ fn copy_clone_overlap(items: &[Item], types: &TypeTable, out: &mut Vec<Diagnosti
                 )
                 .with_subcode("COPY_CLONE_OVERLAP"),
             );
+        }
+    }
+}
+
+/// `(type, trait)` pairs whose impls the compiler generated from a
+/// `#[derive(...)]` attribute (SPEC §12.2). Bare-name granularity — the same
+/// granularity at which `TypeTable::trait_methods` is keyed — so a collision
+/// across modules can only exempt an impl, never accuse one.
+fn derived_impl_pairs(items: &[Item]) -> BTreeSet<(String, String)> {
+    let mut pairs = BTreeSet::new();
+    for item in items {
+        let type_name = match &item.kind {
+            ItemKind::Struct(decl) => decl.name.name.clone(),
+            ItemKind::Enum(decl) => decl.name.name.clone(),
+            _ => continue,
+        };
+        for attr in &item.attrs {
+            let lattice_ast::surface::Attr::Plain { name, args, .. } = attr else {
+                continue;
+            };
+            if name.name != "derive" {
+                continue;
+            }
+            for arg in args {
+                if let lattice_ast::surface::AttrArg::Flag(id) = arg {
+                    pairs.insert((type_name.clone(), id.name.clone()));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// The first declared bound per dimension. A clause list repeating a
+/// dimension is earlier-checked nowhere; first-wins keeps this pass total
+/// without inventing a meaning for the rest.
+fn bounds_by_dim(cost: &[CostBound]) -> Vec<(CostDim, &CostBound)> {
+    let mut out: Vec<(CostDim, &CostBound)> = Vec::new();
+    for bound in cost {
+        if !out.iter().any(|(dim, _)| *dim == bound.dim) {
+            out.push((bound.dim, bound));
+        }
+    }
+    out
+}
+
+fn cost_dim_name(dim: CostDim) -> &'static str {
+    match dim {
+        CostDim::Time => "time",
+        CostDim::Work => "work",
+        CostDim::Mem => "mem",
+        CostDim::Model => "model",
+    }
+}
+
+fn literal_cost_value(expr: &lattice_ast::surface::Expr) -> Option<i128> {
+    match &expr.kind {
+        lattice_ast::surface::ExprKind::Lit(lattice_ast::surface::Lit::Int { value, .. }) => {
+            Some(*value)
+        }
+        _ => None,
+    }
+}
+
+/// §4.7 conformance of declared costs: a trait method's bound is the contract
+/// boundary consumers budget against, so an impl's declared bound must fit
+/// inside it — narrower is a stronger promise, wider is a lie the caller
+/// cannot see. Measured before this existed (2026-12-29): `lat check`
+/// accepted `cost(time <= 20)` under a trait promising `time <= 10`, and
+/// `cost(mem <= 4)` under `mem = 0`.
+///
+/// What is decided here, deliberately:
+/// * both bounds literal — values compared. `=` reads as its upper bound on
+///   both sides: exactness is checked nowhere (D-109) and the safety
+///   direction is `≤`;
+/// * anything symbolic — not decided. Comparing polynomials needs the unit
+///   question settled first (D-01), so the pair passes and the remainder is
+///   named in D-119 rather than filled with a syntactic guess.
+///
+/// An impl declaring nothing on a dimension the trait bounds is accepted in
+/// the open profile — the status quo, and how every derived impl is written
+/// (the generator synthesises its costs per §12.2 instead of declaring
+/// them). Under `[quality] providers = "strict"` the omission is refused for
+/// hand-written impls: strict is where a declaration must match the contract
+/// it signs (the trait side is enforced there too — `effects::check_provides`
+/// for provider traits). A contradiction between two declarations is wrong
+/// in any profile, so the widening refusal is unconditional; the omission
+/// refusal is strict-only, because omission is the corpus-wide norm.
+fn impl_cost_fits_trait(
+    items: &[Item],
+    types: &TypeTable,
+    strict: bool,
+    derived: &BTreeSet<(String, String)>,
+    out: &mut Vec<Diagnostic>,
+) {
+    for item in items {
+        let ItemKind::Impl(imp) = &item.kind else {
+            continue;
+        };
+        let Some((path, _, _)) = &imp.trait_ref else {
+            continue;
+        };
+        let trait_name = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+        let Some(trait_sigs) = types.trait_methods.get(trait_name) else {
+            continue;
+        };
+        let owner = lattice_expand_head(&imp.self_ty);
+        let is_derived = derived.contains(&(owner.clone(), trait_name.to_string()));
+        for it in &imp.items {
+            let lattice_ast::surface::ImplItem::Fn(decl) = it else {
+                continue;
+            };
+            let Some(tsig) = trait_sigs.get(&decl.name.name) else {
+                continue;
+            };
+            let trait_bounds = bounds_by_dim(&tsig.clauses.cost);
+            if trait_bounds.is_empty() {
+                continue;
+            }
+            let impl_bounds = bounds_by_dim(&decl.clauses.cost);
+            for (dim, tb) in &trait_bounds {
+                let dim_name = cost_dim_name(*dim);
+                let trait_op = match tb.op {
+                    lattice_ast::surface::CostOp::Le => "<=",
+                    lattice_ast::surface::CostOp::Eq => "=",
+                };
+                let trait_text = crate::lower::expr_text(&tb.expr);
+                let impl_bound = impl_bounds.iter().find(|(d, _)| d == dim).map(|(_, b)| b);
+                match impl_bound {
+                    Some(ib) => {
+                        if let (Some(iv), Some(tv)) =
+                            (literal_cost_value(&ib.expr), literal_cost_value(&tb.expr))
+                        {
+                            if iv > tv {
+                                let mut diagnostic = Diagnostic::new(
+                                ErrorCode::Cost,
+                                ib.expr.span,
+                                format!(
+                                    "`{owner}` declares `{dim_name} <= {iv}` for                                      `{trait_name}::{}` — wider than the trait's                                      `{dim_name} {trait_op} {trait_text}`: an impl may narrow                                      a trait bound, never widen it, because callers budget                                      against the trait's declaration (§4.7)",
+                                    decl.name.name
+                                ),
+                            )
+                            .with_subcode("COST_EXCEEDS_TRAIT")
+                            .with_counterexample(format!(
+                                "{dim_name} = {iv}: the impl admits {iv} units the trait                                  (`{dim_name} {trait_op} {trait_text}`) never promised"
+                            ));
+                                diagnostic.goal = Some(format!(
+                                    "`{dim_name}` of `{owner}::{}` must fit `{trait_name}`'s bound",
+                                    decl.name.name
+                                ));
+                                out.push(diagnostic);
+                            }
+                        }
+                    }
+                    None if strict && !is_derived => {
+                        let mut diagnostic = Diagnostic::new(
+                            ErrorCode::Cost,
+                            decl.name.span,
+                            format!(
+                                "`{owner}::{}` declares no `{dim_name}` bound, but                                  `{trait_name}::{}` promises `{dim_name} {trait_op}                                  {trait_text}`: under `[quality] providers = \"strict\"`                                  an impl must declare every bound its trait declares, so                                  the contract callers budget against is the one the impl                                  signed (§4.7)",
+                                decl.name.name, decl.name.name
+                            ),
+                        )
+                        .with_subcode("IMPL_COST_MISSING");
+                        diagnostic.goal = Some(format!(
+                            "`{owner}::{}` must declare a `{dim_name}` bound fitting the trait",
+                            decl.name.name
+                        ));
+                        out.push(diagnostic);
+                    }
+                    None => {}
+                }
+            }
         }
     }
 }

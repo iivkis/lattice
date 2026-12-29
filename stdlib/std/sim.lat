@@ -345,6 +345,11 @@ pub fn main() -> i64
     /// (`docs/TESTABILITY.md` §2a). No method takes `&Cap[fs]`: a provider that
     /// held its own token could reach the real world, which is the one thing the
     /// clause must not buy (§4.4, `E3005/UNPROVIDED`).
+    ///
+    /// The declared bounds are the envelope of the provider impls below
+    /// (`Mem`/`TmpDir`/`Trace`): an impl bound wider than the trait's is
+    /// `E4007/COST_EXCEEDS_TRAIT`, because callers budget against this
+    /// declaration, not against the impl they happen to run (§4.7).
     #[provider(fs)]
     pub trait Fs {
         /// Metadata of `path`, or `FsErr::NotFound`.
@@ -354,19 +359,19 @@ pub fn main() -> i64
         /// provider (`Trace`) appends to its log on a read exactly as on a
         /// write — a call nobody recorded is a call the trace cannot replay.
         fn stat(&mut self, path: &str) -> StatResult
-            eff() cost(time <= 8, work <= 8, mem = 0);
+            eff() cost(time <= 2048, work <= 2048, mem <= 1024);
 
         /// The byte at `off` in `path`: `FsErr::NotFound` for a name the table
         /// does not have, `IsDir` for a directory, `Eof` past the last byte.
         fn read_at(&mut self, path: &str, off: u64) -> ByteResult
-            eff() cost(time <= 8, work <= 8, mem = 0);
+            eff() cost(time <= 2048, work <= 2048, mem <= 1024);
 
         /// Replace the content of `path` with `data` and answer the new size.
         /// A name the table does not have claims a free slot (`Mem`: a slot
         /// named `""`); with no free slot the answer is `FsErr::NotFound`,
         /// and a directory answers `FsErr::IsDir`.
         fn write(&mut self, path: &str, data: &Vec[u8]) -> SizeResult
-            eff() cost(time <= 8 * (data.len() + 2), work <= 8 * (data.len() + 2), mem <= 16 * (data.len() + 2));
+            eff() cost(time <= 8 * (data.len() + 200), work <= 8 * (data.len() + 200), mem <= 16 * (data.len() + 80));
     }
 
     /// A directory written down in a test: four slots, named at construction.
