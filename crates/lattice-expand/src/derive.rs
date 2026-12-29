@@ -1084,9 +1084,7 @@ pub fn instantiated_diagnostic(
     if matches!(operation, "eq" | "cmp") {
         let owner = crate::types::head_name(ty.strip_mode());
         let trait_name = if operation == "eq" { "Eq" } else { "Ord" };
-        let derived = table
-            .derived_impls
-            .contains(&(trait_name.to_string(), owner.clone()));
+        let derived = table.has_derived_impl(trait_name, ty, &[]);
         if derived
             && type_has_fact(
                 ty.strip_mode(),
@@ -1192,11 +1190,7 @@ fn missing_schema_trait(
         // A derived implementation is generated item by item; the table records
         // it per (trait, type). A manual impl is a checked opaque implementation
         // and stops the walk.
-        let generated = |name: &str| {
-            table
-                .derived_impls
-                .contains(&(trait_name.to_string(), name.to_string()))
-        };
+        let generated = |name: &str| table.has_derived_impl_named(trait_name, name);
         match node {
             DeriveType::Ref(inner)
             | DeriveType::Option(inner)
@@ -1361,7 +1355,7 @@ fn type_has_fact(
                     return true;
                 }
             }
-            let (fields, generic_names) = if let Some(info) = table.structs.get(name) {
+            let (fields, generic_names) = if let Some(info) = table.struct_for_name(name, &[]) {
                 (
                     info.fields
                         .iter()
@@ -1369,7 +1363,7 @@ fn type_has_fact(
                         .collect::<Vec<_>>(),
                     info.generic_arities.clone(),
                 )
-            } else if let Some(info) = table.enums.get(name) {
+            } else if let Some(info) = table.enum_for_name(name, &[]) {
                 let mut fields = info
                     .variants
                     .iter()

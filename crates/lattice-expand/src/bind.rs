@@ -11,7 +11,7 @@ use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{Attr, ExternBlock, ExternFn, Type, TypeKind};
 use lattice_ast::Span;
 use lattice_core::{check_ffi_boundary_with, FfiBoundaryCert, FfiSlot, FfiSlotKind};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -634,10 +634,21 @@ pub fn generate_unit(block: &BindBlock, table: &TypeTable) -> String {
             f.symbol
         ));
     }
+    let mut emitted: BTreeSet<String> = BTreeSet::new();
     for (name, st) in &table.structs {
-        if st.repr_c {
+        if st.repr_c && emitted.insert(name.clone()) {
             s.push_str(&format!(
                 "_Static_assert(sizeof({name}) > 0, \"lat: {name} has no C layout\");\n"
+            ));
+        }
+    }
+    // Module declarations too (D-119): the C name is the head spelling,
+    // emitted once even when several modules declare that spelling.
+    for (name, st) in &table.qualified_structs {
+        let bare = name.rsplit("::").next().unwrap_or(name);
+        if st.repr_c && emitted.insert(bare.to_string()) {
+            s.push_str(&format!(
+                "_Static_assert(sizeof({bare}) > 0, \"lat: {bare} has no C layout\");\n"
             ));
         }
     }
@@ -673,8 +684,12 @@ pub fn c_type_of(ty: &Type, table: &TypeTable) -> String {
         other => {
             if let Some(f) = table.foreign.get(other) {
                 f.c_type.clone()
-            } else if table.structs.contains_key(other) {
-                other.to_string()
+            } else if table.structs.contains_key(other)
+                || table
+                    .struct_for_name(other.rsplit("::").next().unwrap_or(other), &[])
+                    .is_some()
+            {
+                other.rsplit("::").next().unwrap_or(other).to_string()
             } else {
                 // `&mut T`/`Option[&CStr]` etc. degrade to `void*` in the unit;
                 // the authoritative check is the header prototype.

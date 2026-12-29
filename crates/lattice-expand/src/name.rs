@@ -481,7 +481,8 @@ pub fn check_coherence(tree: &ModuleTree, out: &mut Vec<Diagnostic>) {
             let type_def = tree
                 .items
                 .iter()
-                .find(|i| i.class.is_type_like() && i.name == self_ty);
+                .filter(|i| i.class.is_type_like() && i.name == self_ty)
+                .min_by_key(|i| i.module != imp.module);
             let here_ok = [trait_def, type_def]
                 .into_iter()
                 .flatten()
@@ -498,12 +499,17 @@ pub fn check_coherence(tree: &ModuleTree, out: &mut Vec<Diagnostic>) {
                     .with_subcode("COHERENCE"),
                 );
             }
+            let qualified_self = if imp.module.is_empty() {
+                self_ty.clone()
+            } else {
+                format!("{}::{self_ty}", imp.module.join("::"))
+            };
             let key = (
                 match &imp.trait_arg {
                     Some(a) => format!("{tn}[{a}]"),
                     None => tn.clone(),
                 },
-                self_ty.clone(),
+                qualified_self,
             );
             if let Some(prev) = seen.get(&key) {
                 if *prev != imp.span {

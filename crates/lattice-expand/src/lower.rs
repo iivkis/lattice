@@ -4641,7 +4641,7 @@ impl<'a> Lowerer<'a> {
             Op::Field { index, .. } => {
                 let base = operand(0)?;
                 let head = head_name(&base);
-                if *index == 0 && self.table.enums.contains_key(&head) {
+                if *index == 0 && self.table.enum_for_name(&head, &self.module).is_some() {
                     // Enum tags are symbols, represented by the same pointer
                     // width as string/symbol literals in LIR.
                     return Some(path_type("variant", span));
@@ -4649,7 +4649,7 @@ impl<'a> Lowerer<'a> {
                 match &base.kind {
                     TypeKind::Tuple(fields) => fields.get(*index as usize).cloned(),
                     TypeKind::Path { args, .. } => {
-                        let info = self.table.structs.get(&head)?;
+                        let info = self.table.struct_for(&base, &self.module)?;
                         let (_, ty) = info.fields.get(*index as usize)?;
                         let subs = info
                             .generic_arities
@@ -4664,8 +4664,7 @@ impl<'a> Lowerer<'a> {
             }
             Op::Project { index, .. } => {
                 let base = operand(0)?;
-                let head = head_name(&base);
-                let info = self.table.enums.get(&head)?;
+                let info = self.table.enum_for(&base, &self.module)?;
                 let variant = ins.lits.iter().find_map(|lit| match lit {
                     LitVal::Sym(name) => Some(name.as_str()),
                     _ => None,
@@ -7390,7 +7389,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Pattern::Struct { fields, .. } => {
-                let Some(info) = self.table.structs.get(&head_name(ty)).cloned() else {
+                let Some(info) = self.table.struct_for(ty, &self.module).cloned() else {
                     return;
                 };
                 for (name, pattern) in fields {
@@ -7436,7 +7435,7 @@ impl<'a> Lowerer<'a> {
                 }
             }
             TypeKind::Path { .. } => {
-                let Some(info) = self.table.structs.get(&head_name(ty)).cloned() else {
+                let Some(info) = self.table.struct_for(ty, &self.module).cloned() else {
                     return;
                 };
                 for (name, field_ty) in info.fields {
@@ -8291,13 +8290,13 @@ impl<'a> Lowerer<'a> {
     /// forms a pointer to a sub-object).
     fn projection_borrow_hint(&self, ty: &Type) -> String {
         let name = head_name(ty);
-        if self.table.structs.contains_key(&name) {
+        if self.table.struct_for_name(&name, &self.module).is_some() {
             return "An aggregate needs a layout to have an address: annotate it \
                     `#[repr(\"C\")]`, take the borrow of a whole `mut` value, or write the field \
                     inside the callee and return the value (DEVIATIONS D-79)"
                 .to_string();
         }
-        if self.table.enums.contains_key(&name) {
+        if self.table.enum_for_name(&name, &self.module).is_some() {
             return "An enum is carried as a value in both executors: take the borrow of a whole \
                     `mut` value, or write the field inside the callee and return the value \
                     (DEVIATIONS D-79)"
@@ -8313,10 +8312,8 @@ impl<'a> Lowerer<'a> {
         if is_addressable_at_runtime(ty) {
             return true;
         }
-        let name = head_name(ty);
         self.table
-            .structs
-            .get(&name)
+            .struct_for(ty, &self.module)
             .map(|info| info.repr_c)
             .unwrap_or(false)
     }
@@ -8786,8 +8783,13 @@ impl<'a> Lowerer<'a> {
     /// `Lt`/`Eq`/`Gt`, while the core `Ordering` declaration uses
     /// `Less`/`Equal`/`Greater`; these are source aliases, not extra tags.
     fn canonical_variant_name(&self, enum_name: &str, variant: &str) -> Option<String> {
-        let info = self.table.enums.get(enum_name)?;
-        let core_ordering = enum_name == "Ordering"
+        self.canonical_variant_name_segs(&[enum_name.to_string()], variant)
+    }
+
+    fn canonical_variant_name_segs(&self, segs: &[String], variant: &str) -> Option<String> {
+        let info = self.table.enum_for_segments(segs, &self.module)?;
+        let core_ordering = segs.len() == 1
+            && segs[0] == "Ordering"
             && info.variants.len() == 3
             && ["Less", "Equal", "Greater"]
                 .iter()
@@ -8810,37 +8812,36 @@ impl<'a> Lowerer<'a> {
     fn variant_of(&self, path: &Path) -> Option<(String, String)> {
         let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
         let v = segs.last()?.clone();
-        let candidates: Vec<String> = if segs.len() >= 2 {
-            vec![segs[segs.len() - 2].clone()]
-        } else {
-            vec![
-                "Option".to_string(),
-                "Result".to_string(),
-                "Either".to_string(),
-                "Ordering".to_string(),
-            ]
-        };
-        if let Some(en) = candidates
-            .iter()
-            .find(|en| self.canonical_variant_name(en, &v).is_some())
-        {
-            let variant = self.canonical_variant_name(en, &v)?;
-            return Some((en.clone(), variant));
-        }
-        if segs.len() == 1 {
-            let mut found = self
-                .table
-                .enums
-                .keys()
-                .filter(|en| self.canonical_variant_name(en, &v).is_some());
-            if let Some(en) = found.next() {
-                if found.next().is_none() {
-                    let variant = self.canonical_variant_name(en, &v)?;
-                    return Some((en.clone(), variant));
+        if segs.len() >= 2 {
+            // `E::V` and `inner::E::V`: the full enum path first, then its
+            // head as seen from this module (D-119).
+            let prefix = &segs[..segs.len() - 1];
+            for cand in [prefix.to_vec(), vec![segs[segs.len() - 2].clone()]] {
+                if let Some(variant) = self.canonical_variant_name_segs(&cand, &v) {
+                    return Some((cand.join("::"), variant));
                 }
             }
+            return None;
         }
-        None
+        for name in ["Option", "Result", "Either", "Ordering"] {
+            if let Some(variant) = self.canonical_variant_name(name, &v) {
+                return Some((name.to_string(), variant));
+            }
+        }
+        // A bare variant name: the unique declared enum (qualified keys
+        // included) that has it. Two enums with that variant is ambiguous,
+        // never a guess.
+        let mut found: Option<(String, String)> = None;
+        for key in self.table.qualified_enums.keys() {
+            let ksegs: Vec<String> = key.split("::").map(str::to_string).collect();
+            if let Some(variant) = self.canonical_variant_name_segs(&ksegs, &v) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((key.clone(), variant));
+            }
+        }
+        found
     }
 
     /// Build `Agg([tag, payload...])` for a variant of `en`.
@@ -9898,11 +9899,9 @@ impl<'a> Lowerer<'a> {
                     // Enum payloads are typed by the variant's declaration
                     // (§4.1), not by the enum type: `Some(st)` binds a
                     // `SqliteStmt`, not an `Option[SqliteStmt]`.
-                    let payload = head_name(&ty);
                     let (fields, generics) = self
                         .table
-                        .enums
-                        .get(&payload)
+                        .enum_for(&ty, &self.module)
                         .map(|e| {
                             let fs = e
                                 .variants
@@ -9954,7 +9953,7 @@ impl<'a> Lowerer<'a> {
                 });
                 let variant = path.segments.last().map(|id| id.name.clone());
                 let named_payload = variant.clone().and_then(|variant| {
-                    self.table.enums.get(&head_name(&ty)).and_then(|info| {
+                    self.table.enum_for(&ty, &self.module).and_then(|info| {
                         info.variant_fields
                             .get(&variant)
                             .map(|fields| (fields.clone(), info.generics.clone()))
@@ -9998,8 +9997,7 @@ impl<'a> Lowerer<'a> {
                 }
                 let struct_fields = self
                     .table
-                    .structs
-                    .get(&head_name(&ty))
+                    .struct_for(&ty, &self.module)
                     .map(|s| (s.fields.clone(), s.generic_arities.clone()))
                     .unwrap_or_default();
                 let subs = struct_fields
@@ -10520,8 +10518,8 @@ impl<'a> Lowerer<'a> {
                     }
                     _ if !self.unknown_type(&t.ty)
                         && (scalar_primitive(&t.ty).is_some()
-                            || self.table.structs.contains_key(&head_name(&t.ty))
-                            || self.table.enums.contains_key(&head_name(&t.ty))) =>
+                            || self.table.struct_for(&t.ty, &self.module).is_some()
+                            || self.table.enum_for(&t.ty, &self.module).is_some()) =>
                     {
                         return Err(Diagnostic::new(
                             ErrorCode::Type,
@@ -10566,13 +10564,13 @@ impl<'a> Lowerer<'a> {
                     .last()
                     .map(|i| i.name.clone())
                     .unwrap_or_default();
-                let info = self.table.structs.get(&head).cloned();
+                let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
+                let info = self.table.struct_for_segments(&segs, &self.module).cloned();
                 if info.is_none() {
                     if let Some((en, vn)) = self.variant_of(path) {
                         let named = self
                             .table
-                            .enums
-                            .get(&en)
+                            .enum_for_name(&en, &self.module)
                             .and_then(|info| info.variant_fields.get(&vn))
                             .is_some();
                         if named {
@@ -11060,7 +11058,8 @@ impl<'a> Lowerer<'a> {
                     self.ret_ty.first().and_then(result_error_name),
                 ) {
                     let nominal = |n: &str| {
-                        self.table.structs.contains_key(n) || self.table.enums.contains_key(n)
+                        self.table.struct_for_name(n, &self.module).is_some()
+                            || self.table.enum_for_name(n, &self.module).is_some()
                     };
                     if e1 != e2 && nominal(&e1) && nominal(&e2) {
                         if self.table.from_impls.contains(&(e2.clone(), e1.clone())) {
@@ -12121,7 +12120,7 @@ impl<'a> Lowerer<'a> {
                 lattice_ast::surface::PlaceStep::Field(field) => {
                     let base_ty = base.ty.clone();
                     let head = head_name(&base_ty);
-                    let Some(info) = self.table.structs.get(&head) else {
+                    let Some(info) = self.table.struct_for(&base_ty, &self.module) else {
                         return Err(
                             self.unknown_name(&format!("{head}.{}", field.name), field.span)
                         );
@@ -15520,14 +15519,13 @@ impl<'a> Lowerer<'a> {
                 let derived = crate::types::head_name(argument.ty.strip_mode());
                 if !self
                     .table
-                    .derived_impls
-                    .contains(&("Debug".to_string(), derived.clone()))
+                    .has_derived_impl("Debug", &argument.ty, &self.module)
                 {
                     // A named type can gain the trait; a tuple, an array or a
                     // slice cannot, and telling the author to derive `Debug` for
                     // one of those would be advice that does not exist.
-                    let named = self.table.structs.contains_key(&derived)
-                        || self.table.enums.contains_key(&derived);
+                    let named = self.table.struct_for(&argument.ty, &self.module).is_some()
+                        || self.table.enum_for(&argument.ty, &self.module).is_some();
                     return Err(if named {
                         Diagnostic::new(
                             ErrorCode::Derive,
@@ -16940,10 +16938,13 @@ impl<'a> Lowerer<'a> {
                 map.insert("Self".into(), TypeArg::Type(self_ty.clone()));
                 let names = self
                     .table
-                    .structs
-                    .get(owner)
+                    .struct_for_name(owner, &self.module)
                     .map(|s| s.generic_arities.clone())
-                    .or_else(|| self.table.enums.get(owner).map(|e| e.generics.clone()))
+                    .or_else(|| {
+                        self.table
+                            .enum_for_name(owner, &self.module)
+                            .map(|e| e.generics.clone())
+                    })
                     .unwrap_or_default();
                 for (n, a) in names.iter().zip(type_args(&self_ty)) {
                     map.entry(n.clone()).or_insert(a.clone());
@@ -16954,10 +16955,13 @@ impl<'a> Lowerer<'a> {
             if let Some(owner) = &sig.owner {
                 let names = self
                     .table
-                    .structs
-                    .get(owner)
+                    .struct_for_name(owner, &self.module)
                     .map(|s| s.generic_arities.clone())
-                    .or_else(|| self.table.enums.get(owner).map(|e| e.generics.clone()))
+                    .or_else(|| {
+                        self.table
+                            .enum_for_name(owner, &self.module)
+                            .map(|e| e.generics.clone())
+                    })
                     .unwrap_or_default();
                 for (n, a) in names.iter().zip(type_args(recv)) {
                     map.entry(n.clone()).or_insert(a.clone());
@@ -17058,7 +17062,11 @@ impl<'a> Lowerer<'a> {
             )
             .with_subcode("TYPE_MISMATCH"));
         }
-        let info = self.table.enums.get(en).cloned().unwrap_or_default();
+        let info = self
+            .table
+            .enum_for_name(en, &self.module)
+            .cloned()
+            .unwrap_or_default();
         let declared = info.variant_fields.get(vn).cloned().unwrap_or_default();
         let mut seen = BTreeSet::new();
         for field in fields {
@@ -17146,7 +17154,11 @@ impl<'a> Lowerer<'a> {
         explicit: &[TypeArg],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        let info = self.table.enums.get(en).cloned().unwrap_or_default();
+        let info = self
+            .table
+            .enum_for_name(en, &self.module)
+            .cloned()
+            .unwrap_or_default();
         let fields = info
             .variants
             .iter()
@@ -17269,8 +17281,8 @@ impl<'a> Lowerer<'a> {
         if let TypeKind::Path { path, args } = &ty.kind {
             if args.is_empty() && path.segments.len() == 1 {
                 let n = &path.segments[0].name;
-                let declared = self.table.structs.contains_key(n)
-                    || self.table.enums.contains_key(n)
+                let declared = self.table.struct_for_name(n, &self.module).is_some()
+                    || self.table.enum_for_name(n, &self.module).is_some()
                     || self.table.opaque.contains_key(n)
                     || self.table.foreign.contains_key(n)
                     || self.table.aliases.contains_key(n);
@@ -17334,13 +17346,27 @@ impl<'a> Lowerer<'a> {
             if ha != hb {
                 return false;
             }
-            if pa.text() != pb.text()
-                && !(self.table.structs.contains_key(&ha)
-                    || self.table.enums.contains_key(&ha)
-                    || self.table.opaque.contains_key(&ha)
-                    || self.table.foreign.contains_key(&ha))
-            {
-                return false;
+            if pa.text() != pb.text() {
+                // Identity is the resolved declaration, not the spelling
+                // (D-119): `inner::Mem` and a bare `Mem` denoting the
+                // standard type are different types although their heads
+                // match. When both sides resolve, their qualified keys
+                // decide; otherwise the historical guard stands.
+                let differ = match (
+                    self.table.nominal_key(a, &self.module),
+                    self.table.nominal_key(b, &self.module),
+                ) {
+                    (Some(x), Some(y)) => x != y,
+                    _ => {
+                        !(self.table.struct_for_name(&ha, &self.module).is_some()
+                            || self.table.enum_for_name(&ha, &self.module).is_some()
+                            || self.table.opaque.contains_key(&ha)
+                            || self.table.foreign.contains_key(&ha))
+                    }
+                };
+                if differ {
+                    return false;
+                }
             }
             if aa.len() != ba.len() {
                 return aa.is_empty() || ba.is_empty();
@@ -17464,7 +17490,7 @@ impl<'a> Lowerer<'a> {
         for step in &place.steps {
             match step {
                 lattice_ast::surface::PlaceStep::Field(name) => {
-                    let info = self.table.structs.get(&head_name(&ty))?;
+                    let info = self.table.struct_for(&ty, &self.module)?;
                     let field = info.fields.iter().find(|(n, _)| n == &name.name)?.1.clone();
                     let subs = info
                         .generic_arities
@@ -17487,7 +17513,7 @@ impl<'a> Lowerer<'a> {
             }
             ExprKind::Field { recv, name } => {
                 let ty = self.receiver_type(recv)?;
-                let info = self.table.structs.get(&head_name(&ty))?;
+                let info = self.table.struct_for(&ty, &self.module)?;
                 let field = info.fields.iter().find(|(n, _)| n == &name.name)?.1.clone();
                 let subs = info
                     .generic_arities
@@ -17522,7 +17548,7 @@ impl<'a> Lowerer<'a> {
     /// tag occupies slot zero). A name shared by several variants is not
     /// guessed: the source must first discriminate the variant.
     fn named_enum_field(&self, ty: &Type, name: &str) -> Option<(String, usize, Type)> {
-        let info = self.table.enums.get(&head_name(ty))?;
+        let info = self.table.enum_for(ty, &self.module)?;
         let mut matches = info.variant_fields.iter().filter_map(|(variant, fields)| {
             fields
                 .iter()
@@ -17553,8 +17579,7 @@ impl<'a> Lowerer<'a> {
     /// cannot name the field's type here (unknown receiver shape, ambiguous
     /// enum field) — callers must not guess `Copy` from that.
     fn field_result_type(&self, ty: &Type, name: &str) -> Option<Type> {
-        let head = head_name(ty);
-        if let Some(info) = self.table.structs.get(&head) {
+        if let Some(info) = self.table.struct_for(ty, &self.module) {
             let field = info.fields.iter().find(|(n, _)| n == name)?.1.clone();
             let subs = info
                 .generic_arities
@@ -17594,7 +17619,7 @@ impl<'a> Lowerer<'a> {
         };
         let base = self.materialise(&t);
         let head = head_name(&t.ty);
-        let info = self.table.structs.get(&head);
+        let info = self.table.struct_for(&t.ty, &self.module);
         if info.is_none() {
             if let Some((variant, index, field_ty)) = self.named_enum_field(&t.ty, name) {
                 let v = self.emit_typed(
@@ -17964,8 +17989,8 @@ impl<'a> Lowerer<'a> {
             && !known_intrinsic
             && !(name == "clone" && copy_receiver)
             && head != "?"
-            && (self.table.structs.contains_key(&head)
-                || self.table.enums.contains_key(&head)
+            && (self.table.struct_for_name(&head, &self.module).is_some()
+                || self.table.enum_for_name(&head, &self.module).is_some()
                 || self.table.foreign.contains_key(&head)
                 || self.table.opaque.contains_key(&head)
                 || scalar_primitive(&r.ty).is_some()
@@ -19116,9 +19141,20 @@ impl<'a> Lowerer<'a> {
                 }
                 Pattern::Path { path, .. } => {
                     if let Some((en, v)) = self.variant_of(path) {
-                        if self.table.enums.contains_key(&head_name(&s.ty))
-                            && head_name(&s.ty) != en
-                        {
+                        let en_ty = Type::path(Path::new(
+                            en.split("::")
+                                .map(|part| Ident::new(part, arm.span))
+                                .collect(),
+                            arm.span,
+                        ));
+                        let belongs = match (
+                            self.table.nominal_key(&en_ty, &self.module),
+                            self.table.nominal_key(&s.ty, &self.module),
+                        ) {
+                            (Some(x), Some(y)) => x == y,
+                            _ => head_name(&s.ty) == en,
+                        };
+                        if self.table.enum_for(&s.ty, &self.module).is_some() && !belongs {
                             self.diags.push(
                                 Diagnostic::new(
                                     ErrorCode::Type,
@@ -19285,7 +19321,7 @@ impl<'a> Lowerer<'a> {
         if head_name(&s.ty) == "bool" && bool_seen.contains(&true) && bool_seen.contains(&false) {
             exhaustive = true;
         }
-        if let Some(e) = self.table.enums.get(&head_name(&s.ty)) {
+        if let Some(e) = self.table.enum_for(&s.ty, &self.module) {
             exhaustive |= e.variants.iter().all(|(n, _)| seen_variants.contains(n));
         }
         if !exhaustive {

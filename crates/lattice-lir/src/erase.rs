@@ -299,6 +299,9 @@ fn array_lir_ty(args: &[lattice_ast::surface::TypeArg], env: &LayoutEnv) -> Opti
 }
 
 fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
+    // `name` is the rendered path; the head spelling is the fallback for
+    // environments built programmatically under bare names.
+    let last = name.rsplit("::").next().unwrap_or(name);
     if let Some(fields) = struct_fields(ty, env) {
         let mut layouts = Vec::new();
         for (i, field) in fields.iter().enumerate() {
@@ -317,7 +320,7 @@ fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
             align: layout.align,
         });
     }
-    if let Some(layout) = env.fixed.get(name) {
+    if let Some(layout) = env.fixed.get(name).or_else(|| env.fixed.get(last)) {
         return Some(LirTy::Struct {
             name: name.to_string(),
             size: layout.size,
@@ -329,7 +332,7 @@ fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     // the active variant's exact field offsets. Programmatically constructed
     // aggregates without variant metadata retain the historical one-word
     // fallback.
-    if env.enum_variants.contains_key(name) {
+    if env.enum_variants.contains_key(name) || env.enum_variants.contains_key(last) {
         // A known enum must have a computable variant layout. Falling back to
         // an opaque word here would hide an unclosed type/const argument and
         // make later projections look valid when they are not.
@@ -340,7 +343,7 @@ fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
             align: layout.align,
         });
     }
-    if env.aggregates.contains(name) {
+    if env.aggregates.contains(name) || env.aggregates.contains(last) {
         let layout = env.layout(ty).unwrap_or(Layout::new(8, 8));
         return Some(LirTy::Struct {
             name: name.to_string(),
@@ -394,7 +397,10 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                     Some(lattice_ast::surface::TypeArg::Type(t)) => stored_lir_ty(t, env)?,
                     _ => return None,
                 },
-                other => return struct_lir_ty(other, ty, env),
+                _ => {
+                    let full = path_key(ty);
+                    return struct_lir_ty(&full, ty, env);
+                }
             })
         }
         TypeKind::Borrow { mutable, inner, .. } => borrow_lir_ty(inner, *mutable, env),
@@ -632,10 +638,17 @@ fn struct_fields(ty: &Type, env: &LayoutEnv) -> Option<Vec<Type>> {
         return None;
     };
     let name = path.segments.last()?.name.as_str();
-    let (_, fields) = env.structs.get(name)?;
+    let full = path
+        .segments
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect::<Vec<_>>()
+        .join("::");
+    let (_, fields) = env.structs.get(&full).or_else(|| env.structs.get(name))?;
     let substitutions: BTreeMap<String, lattice_ast::surface::TypeArg> = env
         .struct_generics
-        .get(name)
+        .get(&full)
+        .or_else(|| env.struct_generics.get(name))
         .into_iter()
         .flatten()
         .zip(args)
@@ -654,6 +667,20 @@ fn aggregate_fields<'a>(ty: &'a Type, env: &'a LayoutEnv) -> Option<Vec<Type>> {
         TypeKind::Tuple(fields) => Some(fields.clone()),
         TypeKind::Path { .. } => struct_fields(ty, env),
         _ => None,
+    }
+}
+
+/// The rendered path of a nominal type (`inner::Mem`): the key erasure
+/// resolves layouts by, before falling back to the head spelling (D-119).
+fn path_key(ty: &Type) -> String {
+    match &strip_value_mode(ty).kind {
+        TypeKind::Path { path, .. } => path
+            .segments
+            .iter()
+            .map(|i| i.name.as_str())
+            .collect::<Vec<_>>()
+            .join("::"),
+        _ => String::new(),
     }
 }
 
@@ -842,7 +869,10 @@ fn substitute_enum_type(
 fn enum_variant_fields(ty: &Type, variant: Option<&str>, env: &LayoutEnv) -> Option<Vec<Type>> {
     let stripped = strip_value_mode(ty);
     let name = enum_type_name(stripped)?;
-    let variants = env.enum_variants.get(name)?;
+    let variants = env
+        .enum_variants
+        .get(&path_key(stripped))
+        .or_else(|| env.enum_variants.get(name))?;
     let fields = match variant {
         Some(variant) => variants
             .iter()
@@ -923,7 +953,10 @@ fn enum_projection(
 
 fn enum_layout(ty: &Type, env: &LayoutEnv) -> Option<Layout> {
     let name = enum_type_name(ty)?;
-    let variants = env.enum_variants.get(name)?;
+    let variants = env
+        .enum_variants
+        .get(&path_key(ty))
+        .or_else(|| env.enum_variants.get(name))?;
     let mut result = Layout::new(8, 8);
     for (variant, _) in variants {
         let fields = enum_variant_fields(ty, Some(variant), env)?;
@@ -1032,7 +1065,9 @@ fn constructor_parts(
     // payload. Keep the tag and the retained payload in lockstep with the
     // field metadata consumed by both the VM and LLVM backends.
     if let Some(name) = enum_type_name(result_ty) {
-        if env.enum_variants.contains_key(name) {
+        if env.enum_variants.contains_key(&path_key(result_ty))
+            || env.enum_variants.contains_key(name)
+        {
             let variant = match &ins.op {
                 Op::Construct { variant, .. } => variant.as_deref(),
                 _ => None,
@@ -1901,9 +1936,11 @@ fn translate(
                 .result_ty
                 .as_ref()
                 .or_else(|| ins.result.and_then(|v| value_types.get(&v)));
-            let known_enum = declared
-                .and_then(enum_type_name)
-                .is_some_and(|name| opts.layout.enum_variants.contains_key(name));
+            let known_enum = declared.is_some_and(|t| {
+                opts.layout.enum_variants.contains_key(&path_key(t))
+                    || enum_type_name(t)
+                        .is_some_and(|name| opts.layout.enum_variants.contains_key(name))
+            });
             let result_ty = match declared.and_then(|t| stored_lir_ty(t, &opts.layout)) {
                 Some(result_ty) => result_ty,
                 None if known_enum => {
