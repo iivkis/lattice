@@ -4,7 +4,7 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 49 из 58 кодов (9 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 60 открытых записей `DEVIATIONS.md` (14 «не сделано», 39 «частично», 7 «осознанно»)
+> 61 открытая запись `DEVIATIONS.md` (15 «не сделано», 39 «частично», 7 «осознанно»)
 > при 67 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
@@ -216,6 +216,9 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   source: a measured budget on type text, `type` names as the only composite in a
   signature, `some`/closed `any` instead of `dyn`, and the three tiers of what
   `lat fmt` may write back (D-118).
+- [`docs/TESTABILITY.md`](docs/TESTABILITY.md) — how a test replaces the world
+  without dependency injection: `eff`/`provides` as dual clauses, providers as a
+  configuration fact with no `dyn`, `std::sim`, and what is still missing.
 - [`docs/constants.md`](docs/constants.md) — the §2.4 domain constants; the
   binary values are cross-checked by `lat audit-repo`.
 - [`docs/DIAGNOSTICS.md`](docs/DIAGNOSTICS.md) — every error code: what it
