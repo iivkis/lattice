@@ -313,6 +313,62 @@ fn impls_for(items: &[Item], name: &str) -> Vec<Item> {
     out
 }
 
+/// The trait declarations the `impl`s for `name` name, with their paths.
+///
+/// An `impl Trait for T` cannot be read without `Trait`: the method signatures
+/// live there, and so does `#[provider(k)]` (§4.4) — the attribute table a
+/// root's `provides(k = …)` is resolved against. Landing the impl alone used to
+/// leave the trait in the library, so a clause naming a *library* provider was
+/// `E3005/UNPROVIDED` even though the very same program declared the impl.
+fn impl_traits(items: &[Item], name: &str) -> Vec<(Vec<String>, Item)> {
+    fn walk(items: &[Item], at: &[String], name: &str, out: &mut Vec<(Vec<String>, Item)>) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Impl(im) => {
+                    if impl_self_name(item).as_deref() != Some(name) {
+                        continue;
+                    }
+                    let Some((path, _, _)) = &im.trait_ref else {
+                        continue;
+                    };
+                    if path.segments.len() != 1 {
+                        continue;
+                    }
+                    let want = path.segments[0].name.clone();
+                    // The declaration and its impls live in the same module (the
+                    // same rule `impls_for` follows), so the trait is looked up in
+                    // the module body the impl was found in — not through
+                    // `find_scoped`, whose fallback to the file's top level would
+                    // land the trait at the wrong path and take its own
+                    // dependencies down with it.
+                    let Some(decl) = items.iter().find_map(|i| match &i.kind {
+                        ItemKind::Trait(t) if t.name.name == want => Some(i.clone()),
+                        _ => None,
+                    }) else {
+                        continue;
+                    };
+                    let mut found = at.to_vec();
+                    found.push(want);
+                    if !out.iter().any(|(p, _)| *p == found) {
+                        out.push((found, decl));
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        let mut next = at.to_vec();
+                        next.push(m.name.name.clone());
+                        walk(inner, &next, name, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, &[], name, &mut out);
+    out
+}
+
 /// The head name of an `impl`'s self type (`Fixed` for `impl Clock for Fixed`,
 /// `&Fixed` and `own Fixed` included).
 fn impl_self_name(item: &Item) -> Option<String> {
@@ -469,6 +525,9 @@ fn splice_with_siblings(
             let scope = &segments[..segments.len().saturating_sub(1)];
             for im in impls_for(file, &name) {
                 land_anonymous(items, scope, im);
+            }
+            for trait_decl in impl_traits(file, &name) {
+                pending.push(trait_decl);
             }
         }
     }

@@ -16,11 +16,17 @@
 //! own kind: it cannot reach the real world even if it wanted to, because
 //! reaching it needs a `&Cap[k]` the provider is never given.
 //!
-//! What lives here today is the part the checker and both executors already run:
-//! pure providers over scalars. The OS-facing ones (`std::sim::fs::Mem`,
-//! `std::sim::net::Loopback`, `std::sim::stdio::Capture`) need `String`/`Vec`
-//! facades and a library type with methods across the module boundary; that is
-//! D-120, not a silent omission.
+//! What lives here today is what the checker and both executors already run:
+//! providers over scalars (`clock`, `rand`) and filesystem *metadata*
+//! (`fs::Mem` — size, directory-ness, "no such file"). Content reads and writes
+//! need a growable buffer (`Vec[u8]`), and `net`/`stdio` need the same; that is
+//! `DEVIATIONS.md` D-119, not a silent omission.
+//!
+//! Two limits are worth knowing before reading `fs`: a provider is reached
+//! through a constructor (`mem`, `fixed`, `seeded`) because a program names a
+//! library *type* only in a `provides` clause, and the table is four fields
+//! rather than an `Arr[Entry, 4]` because an executor cannot yet run an aggregate
+//! whose element holds a string constant.
 
 /// Deterministic time (§12.3 `std::time`): a clock a test can pin.
 pub mod clock {
@@ -129,6 +135,194 @@ pub fn main() -> i64
             Tape { state: 88172645463325252u64 }
         } else {
             Tape { state: seed }
+        }
+    }
+}
+
+/// Deterministic filesystem *metadata* (§4.4 `eff(fs)`): a directory a test
+/// writes down, so a program can be asked what it does when the file says 50.
+///
+/// A provider is a type, not a mock object: `Mem` is chosen statically by the
+/// root's `provides(fs = …)`, has no `&Cap[fs]` of its own (so it cannot reach
+/// the real filesystem even if it wanted to — §4.4 forbids a provider trait
+/// taking the token it provides), and no dynamic dispatch is involved. Every
+/// answer is a function of the table below and the question asked, which is what
+/// makes the test reproducible on every executor.
+///
+/// Capacity is in the type: four entries, no allocation. What `Mem` answers today
+/// is the part of a filesystem that does not need bytes back — `stat`: size,
+/// directory-ness, and "no such file". Content reads and writes wait for a
+/// growable buffer (`Vec[u8]`, D-119). The entries are four *fields* rather than
+/// an `Arr[Entry, 4]` because an executor cannot yet run an aggregate holding a
+/// string constant inside another aggregate (`E5005/VM`); lifting that is the
+/// same slice as `Vec`, and the table is spelled out here so the day it lifts,
+/// only this module changes.
+pub mod fs {
+    /// What a file is, as far as a program's control flow can depend on it.
+    pub struct Stat {
+        /// Size in bytes.
+        pub size: u64,
+        /// Whether the entry is a directory (a directory's `size` is its own
+        /// business, exactly as on a real filesystem).
+        pub is_dir: bool,
+    }
+
+    /// Why a filesystem call failed. Total and closed: a caller cannot be
+    /// surprised by a failure the facade never mentioned (§4.6).
+    pub enum FsErr {
+        /// No entry with that name in the provider's table.
+        NotFound,
+    }
+
+    /// The answer of a metadata call: `Stat`, or why it failed.
+    pub type StatResult = Result[Stat, FsErr];
+
+    /// One entry of a `Mem` table: a name, and what it is.
+    pub struct Entry {
+        /// The name the program asks for.
+        pub name: &str,
+        /// Size in bytes.
+        pub size: u64,
+        /// Whether the entry is a directory.
+        pub is_dir: bool,
+    }
+
+    /// A file called `name` with `size` bytes.
+    #[example(r#"use std::sim::fs::file;
+
+pub fn main() -> i64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let e = file("a.txt", 50u64);
+  if e.size == 50u64 { 0 } else { 1 }
+}
+"#)]
+    pub fn file(name: &str, size: u64) -> Entry
+        requires true
+        ensures true
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        Entry { name: name, size: size, is_dir: false }
+    }
+
+    /// A directory called `name`.
+    #[example(r#"use std::sim::fs::dir;
+
+pub fn main() -> i64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let e = dir("logs");
+  if e.is_dir { 0 } else { 1 }
+}
+"#)]
+    pub fn dir(name: &str) -> Entry
+        requires true
+        ensures true
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        Entry { name: name, size: 0u64, is_dir: true }
+    }
+
+    /// The filesystem facade a root names with `provides(fs = …)`
+    /// (`docs/TESTABILITY.md` §2a). No method takes `&Cap[fs]`: a provider that
+    /// held its own token could reach the real world, which is the one thing the
+    /// clause must not buy (§4.4, `E3005/UNPROVIDED`).
+    #[provider(fs)]
+    pub trait Fs {
+        /// Metadata of `path`, or `FsErr::NotFound`.
+        fn stat(&self, path: &str) -> StatResult
+            eff() cost(time <= 8, work <= 8, mem = 0);
+    }
+
+    /// A directory written down in a test: four entries, named at construction.
+    ///
+    /// The table is the *input* of the test, not a file on the machine that runs
+    /// it, so the question "what does this do when the file says 50" has an
+    /// answer that does not depend on the filesystem, the working directory, or
+    /// the order tests run in.
+    #[example(r#"use std::sim::fs::Fs;
+use std::sim::fs::file;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 64, work <= 64, mem = 0)
+{
+  let m = mem(
+    file("a.txt", 50u64),
+    file("b.txt", 7u64),
+    file("empty.txt", 0u64),
+    file("big.txt", 4096u64)
+  );
+  match m.stat("a.txt") {
+    Result::Ok(s) => if s.size == 50u64 { 0 } else { 1 },
+    _ => 2,
+  }
+}
+"#)]
+    pub struct Mem {
+        /// First entry of the table.
+        pub a: Entry,
+        /// Second entry.
+        pub b: Entry,
+        /// Third entry.
+        pub c: Entry,
+        /// Fourth entry.
+        pub d: Entry,
+    }
+
+    /// A `Mem` table over four entries. A program reaches a library type through
+    /// its functions — the type itself stays the provider's business, exactly as
+    /// `fixed`/`seeded` hide `Fixed`/`Tape` — and `Mem` is named only in the
+    /// `provides` clause, which is a type position.
+    #[example(r#"use std::sim::fs::Fs;
+use std::sim::fs::file;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  eff() cost(time <= 32, work <= 32, mem = 0)
+{
+  let m = mem(
+    file("a.txt", 50u64),
+    file("b.txt", 7u64),
+    file("c.txt", 0u64),
+    file("d.txt", 1u64)
+  );
+  match m.stat("b.txt") {
+    Result::Ok(s) => if s.size == 7u64 { 0 } else { 1 },
+    _ => 2,
+  }
+}
+"#)]
+    pub fn mem(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem
+        requires true
+        ensures true
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        Mem { a: a, b: b, c: c, d: d }
+    }
+
+    impl Fs for Mem {
+        fn stat(&self, path: &str) -> StatResult
+            eff() cost(time <= 32, work <= 32, mem = 0)
+        {
+            if path == self.a.name {
+                Result::Ok(Stat { size: self.a.size, is_dir: self.a.is_dir })
+            } else {
+                if path == self.b.name {
+                    Result::Ok(Stat { size: self.b.size, is_dir: self.b.is_dir })
+                } else {
+                    if path == self.c.name {
+                        Result::Ok(Stat { size: self.c.size, is_dir: self.c.is_dir })
+                    } else {
+                        if path == self.d.name {
+                            Result::Ok(Stat { size: self.d.size, is_dir: self.d.is_dir })
+                        } else {
+                            Result::Err(FsErr::NotFound)
+                        }
+                    }
+                }
+            }
         }
     }
 }
