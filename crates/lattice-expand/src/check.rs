@@ -30,7 +30,9 @@ use crate::name::{self, ModuleTree};
 use crate::types::TypeTable;
 use crate::visibility;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
-use lattice_ast::surface::{CostBound, CostDim, FnDecl, Item, ItemKind};
+use lattice_ast::surface::{
+    BinOp, CostBound, CostDim, Expr, ExprKind, FnDecl, Item, ItemKind, Lit, Param, ParamKind, UnOp,
+};
 use lattice_core::{EffectCert, FfiBoundaryCert};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -678,13 +680,257 @@ fn cost_dim_name(dim: CostDim) -> &'static str {
     }
 }
 
-fn literal_cost_value(expr: &lattice_ast::surface::Expr) -> Option<i128> {
-    match &expr.kind {
-        lattice_ast::surface::ExprKind::Lit(lattice_ast::surface::Lit::Int { value, .. }) => {
-            Some(*value)
+/// A declared cost bound linearised over atoms:
+/// `constant + Σ coeff·atom`, coefficients nonzero. Atom keys are rendered
+/// texts with parameter positions substituted (`#<index>`), so a trait bound
+/// and an impl bound written over differently-named parameters still meet
+/// atom for atom. Anything the lineariser cannot decompose — a product of
+/// two non-constants, a call, a division — is one opaque atom keyed by its
+/// whole rewritten text (the shape Lean's `omega` takes from Pugh's Omega
+/// test, 1991: linearise what is linear, atomise the rest).
+struct LinBound {
+    constant: i128,
+    terms: BTreeMap<String, i128>,
+}
+
+impl LinBound {
+    fn constant(v: i128) -> Self {
+        LinBound {
+            constant: v,
+            terms: BTreeMap::new(),
         }
-        _ => None,
     }
+
+    fn add_term(&mut self, key: String, coeff: i128) -> Option<()> {
+        let entry = self.terms.entry(key.clone()).or_insert(0);
+        *entry = entry.checked_add(coeff)?;
+        if *entry == 0 {
+            self.terms.remove(&key);
+        }
+        Some(())
+    }
+
+    fn absorb(&mut self, other: LinBound, sign: i128) -> Option<()> {
+        self.constant = self
+            .constant
+            .checked_add(other.constant.checked_mul(sign)?)?;
+        let LinBound { terms, .. } = other;
+        for (key, coeff) in terms {
+            self.add_term(key, coeff.checked_mul(sign)?)?;
+        }
+        Some(())
+    }
+
+    fn scale(&mut self, k: i128) -> Option<()> {
+        self.constant = self.constant.checked_mul(k)?;
+        for coeff in self.terms.values_mut() {
+            *coeff = coeff.checked_mul(k)?;
+        }
+        self.terms.retain(|_, c| *c != 0);
+        Some(())
+    }
+}
+
+/// Parameter name → position over the whole parameter list (self included),
+/// for position-based atom keys.
+fn param_positions(params: &[Param]) -> BTreeMap<String, usize> {
+    let mut out = BTreeMap::new();
+    for (i, param) in params.iter().enumerate() {
+        let name = match &param.kind {
+            ParamKind::Named { name, .. } => Some(name.name.as_str()),
+            ParamKind::SelfValue | ParamKind::SelfRef { .. } => Some("self"),
+            ParamKind::AttrOnly(_) => None,
+        };
+        if let Some(name) = name {
+            out.entry(name.to_string()).or_insert(i);
+        }
+    }
+    out
+}
+
+/// Replace parameter-name path roots by `#<position>` throughout an atom, so
+/// `data.len()` in the trait and `bytes.len()` in the impl — same parameter
+/// position — key identically. Subexpressions outside the walked variants
+/// keep their written names (a mismatch then reads as undecidable below,
+/// never as a false witness).
+fn rewrite_param_positions(expr: &Expr, positions: &BTreeMap<String, usize>) -> Expr {
+    fn go(e: &mut Expr, positions: &BTreeMap<String, usize>) {
+        match &mut e.kind {
+            ExprKind::Path { path, .. } => {
+                if let Some(first) = path.segments.first_mut() {
+                    if let Some(idx) = positions.get(&first.name) {
+                        first.name = format!("#{idx}");
+                    }
+                }
+            }
+            ExprKind::Binary { lhs, rhs, .. } => {
+                go(lhs, positions);
+                go(rhs, positions);
+            }
+            ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => go(expr, positions),
+            ExprKind::MethodCall {
+                recv, call_args, ..
+            } => {
+                go(recv, positions);
+                for arg in call_args {
+                    go(arg, positions);
+                }
+            }
+            ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => go(recv, positions),
+            ExprKind::Index {
+                recv,
+                index,
+                range_end,
+                ..
+            } => {
+                go(recv, positions);
+                go(index, positions);
+                if let Some(Some(end)) = range_end {
+                    go(end, positions);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                go(callee, positions);
+                for arg in args {
+                    go(arg, positions);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut cloned = expr.clone();
+    go(&mut cloned, positions);
+    cloned
+}
+
+fn atom_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> LinBound {
+    let key = crate::lower::expr_text(&rewrite_param_positions(expr, positions));
+    let mut terms = BTreeMap::new();
+    terms.insert(key, 1);
+    LinBound { constant: 0, terms }
+}
+
+/// Linearise a bound expression; `None` only for shapes with no integer
+/// reading (a non-integer literal, overflow) — everything else either
+/// decomposes or becomes an atom.
+fn linearize_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<LinBound> {
+    match &expr.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(LinBound::constant(*value)),
+        ExprKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } => {
+            let mut l = linearize_bound(lhs, positions)?;
+            l.absorb(linearize_bound(rhs, positions)?, 1)?;
+            Some(l)
+        }
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } => {
+            let mut l = linearize_bound(lhs, positions)?;
+            l.absorb(linearize_bound(rhs, positions)?, -1)?;
+            Some(l)
+        }
+        ExprKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => {
+            let l = linearize_bound(lhs, positions)?;
+            let r = linearize_bound(rhs, positions)?;
+            if l.terms.is_empty() {
+                let mut r = r;
+                r.scale(l.constant)?;
+                Some(r)
+            } else if r.terms.is_empty() {
+                let mut l = l;
+                l.scale(r.constant)?;
+                Some(l)
+            } else {
+                Some(atom_bound(expr, positions))
+            }
+        }
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => {
+            let mut p = linearize_bound(expr, positions)?;
+            p.scale(-1)?;
+            Some(p)
+        }
+        _ => Some(atom_bound(expr, positions)),
+    }
+}
+
+/// Decide `impl ≤ trait` for one dimension over independent nonnegative
+/// atoms. Returns `Some((clause, counterexample))` only on a witness: a
+/// constant margin (witnessed at zero inputs) or a coefficient margin
+/// (witnessed by sending that atom to infinity — the one-inequality case
+/// of Farkas' lemma over `x ≥ 0`). `None` covers both "fits" and "the
+/// comparison is not decided here" — the caller refuses only on a witness,
+/// never on a guess. Atoms are compared as independent quantities (the
+/// `omega` convention), so a bound mixing correlated atoms can still be
+/// refused although it fits on every realizable input; `requires` clauses
+/// are not consulted. Both are named in D-119.
+fn bound_witness(
+    ib: &CostBound,
+    tb: &CostBound,
+    impl_params: &[Param],
+    trait_params: &[Param],
+    dim_name: &str,
+) -> Option<(String, String)> {
+    let impl_pos = param_positions(impl_params);
+    let trait_pos = param_positions(trait_params);
+    let li = linearize_bound(&ib.expr, &impl_pos)?;
+    let lt = linearize_bound(&tb.expr, &trait_pos)?;
+    // Render `#<position>` back to a name a human wrote (trait side first,
+    // descending index so `#10` is replaced before `#1` can nibble it).
+    let mut names: Vec<(usize, String)> = trait_pos
+        .iter()
+        .map(|(n, i)| (*i, n.clone()))
+        .chain(impl_pos.iter().map(|(n, i)| (*i, n.clone())))
+        .collect();
+    names.sort_by_key(|a| std::cmp::Reverse(a.0));
+    names.dedup_by(|a, b| a.0 == b.0);
+    let display = |key: &str| -> String {
+        let mut out = key.to_string();
+        for (i, n) in &names {
+            out = out.replace(&format!("#{i}"), n);
+        }
+        out
+    };
+    if li.constant > lt.constant {
+        return Some((
+            format!(
+                "already at zero inputs: the impl's constant {} exceeds the trait's {}",
+                li.constant, lt.constant
+            ),
+            format!(
+                "{dim_name} = {} at zero inputs: the impl admits {} units the trait never promised",
+                li.constant, li.constant
+            ),
+        ));
+    }
+    let mut keys: BTreeSet<&String> = BTreeSet::new();
+    keys.extend(li.terms.keys());
+    keys.extend(lt.terms.keys());
+    for key in keys {
+        let ci = li.terms.get(key).copied().unwrap_or(0);
+        let ct = lt.terms.get(key).copied().unwrap_or(0);
+        if ci > ct {
+            let shown = display(key);
+            return Some((
+                format!(
+                    "for large `{shown}`: the impl's coefficient {ci} exceeds the trait's {ct}"
+                ),
+                format!("{shown} unbounded: the impl's `{dim_name}` outgrows the trait's promise"),
+            ));
+        }
+    }
+    None
 }
 
 /// §4.7 conformance of declared costs: a trait method's bound is the contract
@@ -695,12 +941,18 @@ fn literal_cost_value(expr: &lattice_ast::surface::Expr) -> Option<i128> {
 /// `cost(mem <= 4)` under `mem = 0`.
 ///
 /// What is decided here, deliberately:
-/// * both bounds literal — values compared. `=` reads as its upper bound on
-///   both sides: exactness is checked nowhere (D-109) and the safety
-///   direction is `≤`;
-/// * anything symbolic — not decided. Comparing polynomials needs the unit
-///   question settled first (D-01), so the pair passes and the remainder is
-///   named in D-119 rather than filled with a syntactic guess.
+/// * both bounds linearise — compared coefficient-wise over independent
+///   nonnegative atoms (`=` reads as its upper bound on both sides:
+///   exactness is checked nowhere (D-109) and the safety direction is `≤`);
+/// * anything that does not linearise, or overflows — not decided. The
+///   refusal needs a witness (a constant margin or a coefficient margin),
+///   so an undecidable pair passes and the remainder is named in D-119
+///   rather than filled with a syntactic guess.
+///
+/// Declared-vs-declared comparison needs no unit: both claims are read in
+/// the same declared-cost language whatever `time` finally measures. The
+/// unit question (D-01) blocks declared-vs-body checking, which is a
+/// different, still-open pass.
 ///
 /// An impl declaring nothing on a dimension the trait bounds is accepted in
 /// the open profile — the status quo, and how every derived impl is written
@@ -753,28 +1005,29 @@ fn impl_cost_fits_trait(
                 let impl_bound = impl_bounds.iter().find(|(d, _)| d == dim).map(|(_, b)| b);
                 match impl_bound {
                     Some(ib) => {
-                        if let (Some(iv), Some(tv)) =
-                            (literal_cost_value(&ib.expr), literal_cost_value(&tb.expr))
+                        if let Some((clause, counterexample)) =
+                            bound_witness(ib, tb, &decl.params, &tsig.params, dim_name)
                         {
-                            if iv > tv {
-                                let mut diagnostic = Diagnostic::new(
+                            let mut diagnostic = Diagnostic::new(
                                 ErrorCode::Cost,
                                 ib.expr.span,
                                 format!(
-                                    "`{owner}` declares `{dim_name} <= {iv}` for                                      `{trait_name}::{}` — wider than the trait's                                      `{dim_name} {trait_op} {trait_text}`: an impl may narrow                                      a trait bound, never widen it, because callers budget                                      against the trait's declaration (§4.7)",
-                                    decl.name.name
+                                    "`{owner}` declares a `{dim_name}` bound for \
+                                     `{trait_name}::{method}` wider than the trait's \
+                                     `{dim_name} {trait_op} {trait_text}` — {clause}: an \
+                                     impl may narrow a trait bound, never widen it, \
+                                     because callers budget against the trait's \
+                                     declaration (§4.7)",
+                                    method = decl.name.name
                                 ),
                             )
                             .with_subcode("COST_EXCEEDS_TRAIT")
-                            .with_counterexample(format!(
-                                "{dim_name} = {iv}: the impl admits {iv} units the trait                                  (`{dim_name} {trait_op} {trait_text}`) never promised"
+                            .with_counterexample(counterexample);
+                            diagnostic.goal = Some(format!(
+                                "`{dim_name}` of `{owner}::{}` must fit `{trait_name}`'s bound",
+                                decl.name.name
                             ));
-                                diagnostic.goal = Some(format!(
-                                    "`{dim_name}` of `{owner}::{}` must fit `{trait_name}`'s bound",
-                                    decl.name.name
-                                ));
-                                out.push(diagnostic);
-                            }
+                            out.push(diagnostic);
                         }
                     }
                     None if strict && !is_derived => {

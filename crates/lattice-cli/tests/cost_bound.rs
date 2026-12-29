@@ -353,11 +353,73 @@ fn strict_accepts_a_derived_impl_that_declares_no_cost() {
 }
 
 #[test]
-fn symbolic_bounds_are_not_compared_yet() {
-    // Pinned boundary, named in D-119: `20 * n` under a trait's `10 * n` is
-    // a widening this pass does not decide — polynomial comparison waits on
-    // the unit question (D-01). When that lands, this test flips on purpose.
+fn a_symbolic_impl_bound_wider_than_the_trait_is_refused() {
+    // Linear symbolic bounds are compared coefficient-wise over independent
+    // atoms (Block 4): `20 * n` under a trait's `10 * n` is a widening the
+    // literal-only pass of Block 3 could not see.
     let src = "pub trait T {\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 10 * n, work <= 10, mem = 0);\n}\n\npub struct P { pub x: u64 }\n\nimpl T for P {\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 20 * n, work <= 10, mem = 0)\n  {\n    self.x\n  }\n}\n\npub fn main() -> i64\n  eff() cost(time <= 1000, work <= 1000, mem <= 1000)\n{\n  P { x: 3u64 }.m(1u64) as i64\n}\n";
-    let o = check("impl-symbolic", src);
-    assert!(o.status.success(), "{}", text(&o));
+    let o = check("impl-symbolic-wider", src);
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("outgrows"), "{out}");
+}
+
+#[test]
+fn a_symbolic_impl_bound_that_fits_is_accepted() {
+    // `8 * (n + 1)` inside the trait's `8 * (n + 2)`: constant and
+    // coefficient both fit. The identical text fits trivially.
+    for (tag, impl_cost) in [
+        (
+            "impl-symbolic-fits",
+            "eff() cost(time <= 8 * (n + 1), work <= 10, mem = 0)",
+        ),
+        (
+            "impl-symbolic-equal",
+            "eff() cost(time <= 8 * (n + 2), work <= 10, mem = 0)",
+        ),
+    ] {
+        let src = format!(
+            "pub trait T {{\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 8 * (n + 2), work <= 10, mem = 0);\n}}\n\npub struct P {{ pub x: u64 }}\n\nimpl T for P {{\n  fn m(&self, n: u64) -> u64\n    {impl_cost}\n  {{\n    self.x\n  }}\n}}\n\npub fn main() -> i64\n  eff() cost(time <= 1000, work <= 1000, mem <= 1000)\n{{\n  P {{ x: 3u64 }}.m(1u64) as i64\n}}\n"
+        );
+        let o = check(tag, &src);
+        assert!(o.status.success(), "{tag}: {}", text(&o));
+    }
+}
+
+#[test]
+fn a_literal_impl_bound_can_exceed_a_symbolic_trait_at_zero() {
+    // The trait promises `time <= 10 * n` — zero at `n = 0`. A literal
+    // impl claim of 20 admits more than that at zero inputs, so the
+    // constant margin alone witnesses the widening.
+    let src = "pub trait T {\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 10 * n, work <= 10, mem = 0);\n}\n\npub struct P { pub x: u64 }\n\nimpl T for P {\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 20, work <= 10, mem = 0)\n  {\n    self.x\n  }\n}\n\npub fn main() -> i64\n  eff() cost(time <= 1000, work <= 1000, mem <= 1000)\n{\n  P { x: 3u64 }.m(1u64) as i64\n}\n";
+    let o = check("impl-literal-under-symbolic", src);
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("zero inputs"), "{out}");
+}
+
+#[test]
+fn parameters_match_by_position_not_by_name() {
+    // The impl spells the parameter `count`, the trait `n`. Atoms are keyed
+    // by position, so `20 * count` is still measured against `10 * n` —
+    // and `10 * count` still fits `10 * n`.
+    let mk = |impl_cost: &str| {
+        format!(
+            "pub trait T {{\n  fn m(&self, n: u64) -> u64\n    eff() cost(time <= 10 * n, work <= 10, mem = 0);\n}}\n\npub struct P {{ pub x: u64 }}\n\nimpl T for P {{\n  fn m(&self, count: u64) -> u64\n    {impl_cost}\n  {{\n    self.x\n  }}\n}}\n\npub fn main() -> i64\n  eff() cost(time <= 1000, work <= 1000, mem <= 1000)\n{{\n  P {{ x: 3u64 }}.m(1u64) as i64\n}}\n"
+        )
+    };
+    let wider = check(
+        "impl-renamed-wider",
+        &mk("eff() cost(time <= 20 * count, work <= 10, mem = 0)"),
+    );
+    let out = text(&wider);
+    assert!(!wider.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    let fits = check(
+        "impl-renamed-fits",
+        &mk("eff() cost(time <= 10 * count, work <= 10, mem = 0)"),
+    );
+    assert!(fits.status.success(), "{}", text(&fits));
 }
