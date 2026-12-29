@@ -13780,7 +13780,7 @@ impl<'a> Lowerer<'a> {
     /// the store and the header write happen in the region the capacity admits.
     ///
     /// What is *not* here needs a view of the inline bytes or a bounded copy
-    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `try_from_str`), and `DynVec` is
+    /// (`as_str`, `as_bytes`, `as_mut_bytes`, `from_str`), and `DynVec` is
     /// not started at all: DEVIATIONS D-01.4 states each remainder and why it
     /// is one.
     fn lower_buffer_method(
@@ -17706,7 +17706,6 @@ impl<'a> Lowerer<'a> {
             "is_empty"
                 | "clear"
                 | "try_push"
-                | "try_from_str"
                 | "as_str"
                 | "as_bytes"
                 | "as_mut_bytes"
@@ -18240,6 +18239,31 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("RAW_ESCAPE"))
             }
             _ => {
+                // Nothing above answered, and the earlier guard only covers
+                // nominal and scalar receivers. A builtin container's method
+                // set is closed: the front end, the runtime and the LLVM
+                // emitter know the same names, so a name none of them answers
+                // became `Builtin("Vec::nonsense")` — a symbol no backend
+                // defines, typed `?`, accepted by `check` and fatal only at run
+                // time (1.1). Refuse it where the name is still a name.
+                if builtin_container_head(&head) {
+                    // `Vec::as_slice` was the case that made this a bug rather
+                    // than a typo: `check` accepted it and both executors
+                    // failed with `no such function` (D-99). The refusal points
+                    // at the value that does have the method.
+                    let hint = if head == "Vec" && name == "as_slice" {
+                        ": `Vec[T]` has no slice view — use `DynVec[T, cap]::as_slice` \
+                         or index the `Vec`"
+                    } else {
+                        ""
+                    };
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        span,
+                        format!("unknown method `{head}::{name}`{hint}"),
+                    )
+                    .with_subcode("UNKNOWN_NAME"));
+                }
                 let result_ty = if matches!(name, "read" | "write" | "add") {
                     path_type(name, span)
                 } else {
@@ -21521,4 +21545,29 @@ fn result_error_name(ty: &Type) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Heads whose method set is closed: the front end plans each one explicitly
+/// (`lower_vec_method`, `lower_buffer_method`, `lower_box_method` and the
+/// `match` arms beside them) and both backends have a fixed vocabulary for
+/// them. A name outside that vocabulary is a typo, not a user extension —
+/// there is no impl for it to attach to. The raw-memory heads (`Ptr`, `Mmio`)
+/// and `CStr` are deliberately absent: §7.1's `read`/`write`/`add` are typed by
+/// the fallback's known-name rule, and that typing gap is D-21a's to close,
+/// measured by `corpus/min/unknown_callee_type.lat`.
+fn builtin_container_head(head: &str) -> bool {
+    matches!(
+        head,
+        "Vec"
+            | "VecDeque"
+            | "String"
+            | "StringBuf"
+            | "ByteBuf"
+            | "DynVec"
+            | "Box"
+            | "Arr"
+            | "Slice"
+            | "Bytes"
+            | "Str"
+    )
 }
