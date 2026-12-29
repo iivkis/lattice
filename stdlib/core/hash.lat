@@ -1,4 +1,7 @@
-//! `core::hash` — deterministic structural hashing contracts (§12.1).
+//! `core::hash` — deterministic structural hashing contracts (§12.1), and
+//! `fnv1a32`, the first pure algorithm of that section.
+
+use core::numeric::wrapping_mul_u32;
 
 pub trait Hasher {
     fn write_u64(self: &mut Self, v: u64) eff() cost(time <= 1, work <= 1, mem = 0);
@@ -14,16 +17,16 @@ pub trait Hash {
 
 /// FNV-1a, 32-bit (§12.1: "`fnv1a32`, `crc32`, `sha256` … pure Rust in `core`").
 ///
-/// The multiply is the *unmasked* one: `h` is masked to 32 bits after every
-/// step, so `h ^ byte` is below `2^32` and the product is below `2^56` — it fits
-/// in `u64` with room to spare, and the reduction to `2^32` is the mask, not an
-/// overflow. That is what makes a 32-bit hash expressible before the surface has
-/// `u32` arithmetic (§12.2 `std::num`; DEVIATIONS D-01.6): the widening *is* the
-/// carry discipline.
+/// The accumulator is a `u32` and the multiply is `wrapping_mul_u32`: FNV-1a is
+/// defined modulo `2^32`, so the reduction is the width of the type rather than a
+/// mask the code has to remember to apply. That is what the `u32` instances of
+/// `core::numeric` are for (D-01.6) — written in `u64` with a mask they computed
+/// the same numbers but every step carried a reduction the type system had to be
+/// talked into (the `x & m <= m` rule of D-114 exists because of exactly that).
 ///
 /// The fold is over the view's length, which is a count of bytes and therefore
-/// never negative (D-111) — that single fact is what makes `bytes[i]` provable
-/// at the top of the loop.
+/// never negative (D-111) — that single fact is what makes `bytes[i]` provable at
+/// the top of the loop.
 #[example(r#"use core::hash::fnv1a32;
 
 pub fn main(cap: &Cap[stdio]) -> i64
@@ -37,20 +40,12 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub fn fnv1a32(bytes: &[u8]) -> u32
   eff() cost(time <= 8 * (bytes.len() + 1), work <= 8 * (bytes.len() + 1), mem = 0)
 {
-  let h = fold (i = 0u64, h = 2166136261u64)
+  fold (i = 0u64, h = 2166136261u32)
     meas(bytes.len() - i, LINEAR) inv(i <= bytes.len()) init by lia
   {
     if i < bytes.len() {
       next i = i + 1u64,
-           h = ((h ^ (bytes[i] as u64)) * 16777619u64) & 4294967295u64;
+           h = wrapping_mul_u32(h ^ (bytes[i] as u32), 16777619u32);
     } else { done h; }
-  };
-  // The accumulator is already below `2^32` at the fold's exit — it is masked on
-  // every step — but the exit branch carries only the loop invariant, so the
-  // bound is *stated* here as the mask that produces it. Re-masking is exact
-  // (`h & 0xFFFF_FFFF == h` for an accumulator that was masked), and it makes the
-  // narrowing cast below discharge from the `x & m <= m` fact (D-114) instead of
-  // from a guard whose other arm would have to invent a value.
-  let masked = h & 4294967295u64;
-  masked as u32
+  }
 }
