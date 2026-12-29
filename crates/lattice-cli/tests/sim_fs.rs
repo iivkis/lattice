@@ -1,5 +1,5 @@
 //! `std::sim::fs::Mem` — the filesystem a test writes down
-//! (`docs/TESTABILITY.md` §2a, D-120).
+//! (`docs/TESTABILITY.md` §2a, D-119).
 //!
 //! The question this provider exists to answer is a plain one: *what does this
 //! program do when the file says 50?* Until now the honest answer was "write a
@@ -7,11 +7,13 @@
 //! filesystem, the working directory and the order the tests ran in. `Mem` is a
 //! table the test passes in: a provider type chosen statically by
 //! `provides(fs = std::sim::fs::Mem)`, with no `&Cap[fs]` of its own, so it cannot
-//! reach the real world even if it wanted to (§4.4).
+//! reach the real world even if it wanted to (§4.4). A file's content is an
+//! `own Vec[u8]`, so its length *is* its size and a test can read the bytes it
+//! declared.
 //!
-//! These tests pin the three things that could quietly rot: the answer itself,
-//! the "no such file" arm, and the seventh rule that keeps a providing root from
-//! reaching the effect around the provider trait.
+//! These tests pin what could quietly rot: the answer, the bytes, the three
+//! failure arms, and the seventh rule that keeps a providing root from reaching
+//! the effect around the provider trait.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -44,39 +46,42 @@ fn check(p: &Path) -> Output {
 }
 
 /// A whole program: the imports a caller writes, then a root that names
-/// `std::sim::fs::Mem` (`mem(...)` builds the table; the type is named only in
-/// the clause, which is a type position).
-fn page_size(clause: &str, eff: &str, body: &str) -> String {
+/// `std::sim::fs::Mem`. The table is built once and given back with `drop_mem`,
+/// because `Mem` owns four vectors — a one-shot value, not a bag of copies.
+fn page_size(clause: &str, eff: &str, body: &str, table: &str) -> String {
     format!(
         "use std::sim::fs::Fs;
-use std::sim::fs::file;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
 use std::sim::fs::mem;
 
 pub fn main() -> u8
   {clause}
-  eff({eff}) cost(time <= 64, work <= 64, mem = 0)
+  eff({eff}) cost(time <= 64, work <= 64, mem <= 32)
 {{
-  {body}
+  let m = {table};
+  let answer = {body};
+  drop_mem(m);
+  if answer {{ 0u8 }} else {{ 1u8 }}
 }}
 "
     )
 }
 
-const TABLE: &str = "let m = mem(
-    file(\"a.txt\", 50u64),
-    file(\"b.txt\", 7u64),
-    dir_or_file(),
-    file(\"big.txt\", 4096u64)
-  );";
+/// Four slots: 50 bytes of `0x2a`, 7 of `0x00`, a directory, and 4096 of `0xff`.
+const TABLE: &str = "mem(
+    file_of(\"a.txt\", 0x2au8, 50u64),
+    file_of(\"b.txt\", 0u8, 7u64),
+    dir(\"logs\"),
+    file_of(\"big.txt\", 0xffu8, 4096u64)
+  )";
 
-/// The table with a directory in the third slot (`dir` is imported by name only
-/// where a test needs it, so the common case stays three imports).
+/// The same table with the `dir` import (only the directory test needs it).
 fn with_dir(src: &str) -> String {
     src.replace(
-        "use std::sim::fs::mem;\n",
-        "use std::sim::fs::dir;\nuse std::sim::fs::mem;\n",
+        "use std::sim::fs::file_of;\n",
+        "use std::sim::fs::dir;\nuse std::sim::fs::file_of;\n",
     )
-    .replace("dir_or_file()", "dir(\"logs\")")
 }
 
 #[test]
@@ -86,15 +91,57 @@ fn a_test_says_the_file_is_fifty_bytes_and_the_program_answers_fifty() {
     let src = page_size(
         "provides(fs = std::sim::fs::Mem)",
         "fs",
-        &format!(
-            "{TABLE}
-  match m.stat(\"a.txt\") {{
-    Result::Ok(s) => if s.size == 50u64 {{ 0u8 }} else {{ 1u8 }},
-    _ => 2u8,
-  }}"
-        ),
+        "match m.stat(\"a.txt\") {
+    Result::Ok(s) => s.size == 50u64,
+    _ => false,
+  }",
+        TABLE,
     );
     let p = program("fifty", &with_dir(&src));
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+}
+
+#[test]
+fn the_bytes_are_the_bytes_the_test_wrote() {
+    // Content, not just size: the fiftieth byte of a file of `0x2a`, the first
+    // byte of a file of `0xff`, and `Eof` one past the last one.
+    let src = page_size(
+        "provides(fs = std::sim::fs::Mem)",
+        "fs",
+        "match m.read_at(\"a.txt\", 49u64) {
+    Result::Ok(0x2au8) => match m.read_at(\"big.txt\", 0u64) {
+      Result::Ok(0xffu8) => match m.read_at(\"a.txt\", 50u64) {
+        Result::Err(std::sim::fs::FsErr::Eof) => true,
+        _ => false,
+      },
+      _ => false,
+    },
+    _ => false,
+  }",
+        TABLE,
+    );
+    let p = program("bytes", &with_dir(&src));
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+}
+
+#[test]
+fn reading_a_directory_says_so_instead_of_inventing_bytes() {
+    let src = page_size(
+        "provides(fs = std::sim::fs::Mem)",
+        "fs",
+        "match m.read_at(\"logs\", 0u64) {
+    Result::Err(std::sim::fs::FsErr::IsDir) => true,
+    _ => false,
+  }",
+        TABLE,
+    );
+    let p = program("isdir", &with_dir(&src));
     let o = check(&p);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let run = lat(&["run", p.to_str().unwrap()]);
@@ -108,25 +155,19 @@ fn the_same_program_answers_the_same_bytes_twice() {
     let src = page_size(
         "provides(fs = std::sim::fs::Mem)",
         "fs",
-        &format!(
-            "{TABLE}
-  match m.stat(\"big.txt\") {{
-    Result::Ok(s) => if s.size == 4096u64 {{ 7u8 }} else {{ 1u8 }},
-    _ => 2u8,
-  }}"
-        ),
+        "match m.stat(\"big.txt\") {
+    Result::Ok(s) => s.size == 4096u64,
+    _ => false,
+  }",
+        TABLE,
     );
     let p = program("deterministic", &with_dir(&src));
     let first = lat(&["run", p.to_str().unwrap()]);
     let second = lat(&["run", p.to_str().unwrap()]);
     assert_eq!(first.status.code(), Some(0), "{}", text(&first));
-    let answer = String::from_utf8_lossy(&first.stdout).trim().to_string();
-    // `7` is this program's way of saying "4096, as the test wrote it"; two runs
-    // answer it, and neither answer is a property of the machine.
-    assert_eq!(answer, "7", "{}", text(&first));
     assert_eq!(
-        String::from_utf8_lossy(&second.stdout).trim(),
-        answer,
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&second.stdout),
         "{}",
         text(&second)
     );
@@ -135,43 +176,20 @@ fn the_same_program_answers_the_same_bytes_twice() {
 #[test]
 fn a_name_that_is_not_in_the_table_is_not_found() {
     // "The file is missing" is a test you can write, and it costs nothing: the
-    // table has four entries and this name is not one of them.
+    // table has four slots and this name is not one of them.
     let src = page_size(
         "provides(fs = std::sim::fs::Mem)",
         "fs",
-        &format!(
-            "{TABLE}
-  match m.stat(\"nope.txt\") {{
-    Result::Ok(_s) => 1u8,
-    Result::Err(e) => match e {{
-      std::sim::fs::FsErr::NotFound => 0u8,
-      _ => 3u8,
-    }},
-    _ => 2u8,
-  }}"
-        ),
+        "match m.stat(\"nope.txt\") {
+    Result::Err(std::sim::fs::FsErr::NotFound) => match m.read_at(\"nope.txt\", 0u64) {
+      Result::Err(std::sim::fs::FsErr::NotFound) => true,
+      _ => false,
+    },
+    _ => false,
+  }",
+        TABLE,
     );
     let p = program("missing", &with_dir(&src));
-    let o = check(&p);
-    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
-    let run = lat(&["run", p.to_str().unwrap()]);
-    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
-}
-
-#[test]
-fn a_directory_is_a_directory() {
-    let src = page_size(
-        "provides(fs = std::sim::fs::Mem)",
-        "fs",
-        &format!(
-            "{TABLE}
-  match m.stat(\"logs\") {{
-    Result::Ok(s) => if s.is_dir {{ 0u8 }} else {{ 1u8 }},
-    _ => 2u8,
-  }}"
-        ),
-    );
-    let p = program("dir", &with_dir(&src));
     let o = check(&p);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
     let run = lat(&["run", p.to_str().unwrap()]);
@@ -184,6 +202,7 @@ fn the_seventh_rule_still_binds_a_root_that_provides() {
     // *not* a method of the provider trait is `PROVIDER_LEAK`, or the clause
     // would simply hand the root the real filesystem (§2a).
     let src = "use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
 use std::sim::fs::file;
 use std::sim::fs::mem;
 
@@ -193,14 +212,16 @@ fn touch() -> u64
 
 pub fn main() -> u8
   provides(fs = std::sim::fs::Mem)
-  eff(fs) cost(time <= 64, work <= 64, mem = 0)
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
 {
   let m = mem(file(\"a\", 1u64), file(\"b\", 2u64), file(\"c\", 3u64), file(\"d\", 4u64));
   touch();
-  match m.stat(\"a\") {
-Result::Ok(_s) => 0u8,
-_ => 1u8,
-  }
+  let ok = match m.stat(\"a\") {
+    Result::Ok(_s) => true,
+    _ => false,
+  };
+  drop_mem(m);
+  if ok { 0u8 } else { 1u8 }
 }
 ";
     let out = text(&check(&program("leak", src)));
@@ -214,13 +235,13 @@ fn a_provided_kind_the_root_does_not_want_is_a_dead_clause() {
     let src = page_size(
         "provides(fs = std::sim::fs::Mem)",
         "",
-        "let m = mem(file(\"a\", 1u64), file(\"b\", 2u64), file(\"c\", 3u64), file(\"d\", 4u64));
-  match m.stat(\"a\") {
-    Result::Ok(_s) => 0u8,
-    _ => 1u8,
+        "match m.stat(\"a.txt\") {
+    Result::Ok(_s) => true,
+    _ => false,
   }",
+        TABLE,
     );
-    let out = text(&check(&program("unused", &src)));
+    let out = text(&check(&program("unused", &with_dir(&src))));
     assert!(out.contains("E3005/PROVIDES_UNUSED"), "{out}");
 }
 
@@ -237,5 +258,9 @@ fn the_library_declares_the_kind_and_the_trait() {
     assert!(
         sim.contains("pub fn mem(") && sim.contains("pub struct Mem"),
         "the provider type and the constructor a program can name"
+    );
+    assert!(
+        sim.contains("fn read_at(") && sim.contains("pub bytes: own Vec[u8]"),
+        "content lives in the entry, and one method reads it"
     );
 }

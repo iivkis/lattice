@@ -17,16 +17,18 @@
 //! reaching it needs a `&Cap[k]` the provider is never given.
 //!
 //! What lives here today is what the checker and both executors already run:
-//! providers over scalars (`clock`, `rand`) and filesystem *metadata*
-//! (`fs::Mem` — size, directory-ness, "no such file"). Content reads and writes
-//! need a growable buffer (`Vec[u8]`), and `net`/`stdio` need the same; that is
-//! `DEVIATIONS.md` D-119, not a silent omission.
+//! providers over scalars (`clock`, `rand`) and a filesystem (`fs::Mem` — size,
+//! directory-ness, "no such file", and the bytes at an offset). A file's content
+//! is an `own Vec[u8]`, so a test declares it and a program reads it. `write`,
+//! `net` and `stdio` are not here yet; that is `DEVIATIONS.md` D-119, not a
+//! silent omission.
 //!
-//! Two limits are worth knowing before reading `fs`: a provider is reached
+//! Three limits are worth knowing before reading `fs`: a provider is reached
 //! through a constructor (`mem`, `fixed`, `seeded`) because a program names a
-//! library *type* only in a `provides` clause, and the table is four fields
-//! rather than an `Arr[Entry, 4]` because an executor cannot yet run an aggregate
-//! whose element holds a string constant.
+//! library *type* only in a `provides` clause; the table is four fields rather
+//! than an `Arr[Entry, 4]` because an executor cannot yet run an aggregate whose
+//! element holds a string constant; and `Mem` is a one-shot value (`own`), given
+//! back with `drop_mem`, because it owns the four vectors that hold the content.
 
 /// Deterministic time (§12.3 `std::time`): a clock a test can pin.
 pub mod clock {
@@ -138,29 +140,41 @@ pub fn main() -> i64
         }
     }
 }
-
-/// Deterministic filesystem *metadata* (§4.4 `eff(fs)`): a directory a test
-/// writes down, so a program can be asked what it does when the file says 50.
+/// Deterministic filesystem a test writes down (§4.4 `eff(fs)`): so a program
+/// can be asked what it does when the file says 50 — and what it does with the
+/// bytes.
 ///
 /// A provider is a type, not a mock object: `Mem` is chosen statically by the
 /// root's `provides(fs = …)`, has no `&Cap[fs]` of its own (so it cannot reach
 /// the real filesystem even if it wanted to — §4.4 forbids a provider trait
 /// taking the token it provides), and no dynamic dispatch is involved. Every
-/// answer is a function of the table below and the question asked, which is what
-/// makes the test reproducible on every executor.
+/// answer is a function of the table and the question asked, which is what makes
+/// the test reproducible on every executor.
 ///
-/// Capacity is in the type: four entries, no allocation. What `Mem` answers today
-/// is the part of a filesystem that does not need bytes back — `stat`: size,
-/// directory-ness, and "no such file". Content reads and writes wait for a
-/// growable buffer (`Vec[u8]`, D-119). The entries are four *fields* rather than
-/// an `Arr[Entry, 4]` because an executor cannot yet run an aggregate holding a
-/// string constant inside another aggregate (`E5005/VM`); lifting that is the
-/// same slice as `Vec`, and the table is spelled out here so the day it lifts,
-/// only this module changes.
+/// Capacity is in the type: four slots. A file's content is an `own Vec[u8]`, so
+/// its length *is* its size — there is no second place for a size to live and
+/// disagree — and the caller owns what it reads. What `Mem` does not do yet is
+/// *write*: `read_at` answers one byte and `stat` answers the size; a program
+/// that wants the whole file loops, which is what a real read does too. `write`
+/// needs `Mem` to replace a slot it owns, and `sim::fs::Trace`
+/// (`docs/TESTABILITY.md` §4) sits on top of these two methods.
+///
+/// Two shapes below are forced, not chosen, and both are named so the next
+/// change knows what it is looking at:
+///
+/// * the impl spells every slot out instead of calling a helper. An `impl` body
+///   is spliced into a program *alone* — the linker follows calls from
+///   functions, not from methods — so a private module function called from
+///   `Fs::stat` would be missing in exactly the program that used it
+///   (`E1004/unknown name`). Splitting the impl into `impl Entry` blocks has the
+///   same problem; the four branches are the price of item-granular linking.
+/// * `Mem` holds four fields rather than `Arr[Entry, 4]`, because an executor
+///   cannot yet run an aggregate whose element holds a string constant
+///   (`E5005/VM`).
 pub mod fs {
     /// What a file is, as far as a program's control flow can depend on it.
     pub struct Stat {
-        /// Size in bytes.
+        /// Size in bytes; zero for a directory.
         pub size: u64,
         /// Whether the entry is a directory (a directory's `size` is its own
         /// business, exactly as on a real filesystem).
@@ -172,55 +186,104 @@ pub mod fs {
     pub enum FsErr {
         /// No entry with that name in the provider's table.
         NotFound,
+        /// The name is a directory, and a directory has no bytes to read.
+        IsDir,
+        /// The offset is past the last byte of the file.
+        Eof,
     }
 
     /// The answer of a metadata call: `Stat`, or why it failed.
     pub type StatResult = Result[Stat, FsErr];
 
-    /// One entry of a `Mem` table: a name, and what it is.
+    /// The answer of a byte read: the byte at that offset, or why not.
+    pub type ByteResult = Result[u8, FsErr];
+
+    /// One slot of a `Mem` table: a name, what it is, and — for a file — the
+    /// bytes the test wrote.
+    #[derive(Free)]
     pub struct Entry {
         /// The name the program asks for.
         pub name: &str,
-        /// Size in bytes.
-        pub size: u64,
         /// Whether the entry is a directory.
         pub is_dir: bool,
+        /// The content. A directory's vector is empty; a file's length *is* its
+        /// size, so the two cannot disagree.
+        pub bytes: own Vec[u8],
     }
 
-    /// A file called `name` with `size` bytes.
+    /// A file called `name` with `size` zero bytes.
     #[example(r#"use std::sim::fs::file;
 
 pub fn main() -> i64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 64, work <= 64, mem <= 32)
 {
   let e = file("a.txt", 50u64);
-  if e.size == 50u64 { 0 } else { 1 }
+  let n = e.bytes.len();
+  e.free();
+  if n == 50 { 0 } else { 1 }
 }
 "#)]
     pub fn file(name: &str, size: u64) -> Entry
         requires true
         ensures true
-        eff() cost(time <= 1, work <= 1, mem = 0)
+        eff() cost(time <= 4 * (size + 1), work <= 4 * (size + 1), mem <= 8 * (size + 1))
     {
-        Entry { name: name, size: size, is_dir: false }
+        file_of(name, 0u8, size)
+    }
+
+    /// A file called `name` whose `size` bytes are all `byte`.
+    ///
+    /// Content is a *pattern* here, not a list: with no array literal convertible
+    /// to a vector, `file_of("a.txt", 0x2au8, 50u64)` is the form a test that
+    /// says "the file is 50 bytes of 0x2A" actually takes — and that is the shape
+    /// most tests of "read the file" have.
+    #[example(r#"use std::sim::fs::file_of;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let e = file_of("a.txt", 0x2au8, 50u64);
+  let first = match e.bytes.get(0) {
+    Option::Some(b) => b,
+    Option::None => 0u8,
+  };
+  e.free();
+  if first == 0x2au8 { 0 } else { 1 }
+}
+"#)]
+    pub fn file_of(name: &str, byte: u8, size: u64) -> Entry
+        requires true
+        ensures true
+        eff() cost(time <= 4 * (size + 1), work <= 4 * (size + 1), mem <= 8 * (size + 1))
+    {
+        let mut b: own Vec[u8] = Vec::new();
+        let mut i = 0u64;
+        while i < size {
+            b.push(byte);
+            i = i + 1u64;
+        }
+        Entry { name: name, is_dir: false, bytes: b }
     }
 
     /// A directory called `name`.
     #[example(r#"use std::sim::fs::dir;
 
 pub fn main() -> i64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 8, work <= 8, mem <= 8)
 {
   let e = dir("logs");
-  if e.is_dir { 0 } else { 1 }
+  let empty = e.bytes.len() == 0;
+  e.free();
+  if empty { 0 } else { 1 }
 }
 "#)]
     pub fn dir(name: &str) -> Entry
         requires true
         ensures true
-        eff() cost(time <= 1, work <= 1, mem = 0)
+        eff() cost(time <= 2, work <= 2, mem <= 8)
     {
-        Entry { name: name, size: 0u64, is_dir: true }
+        let b: own Vec[u8] = Vec::new();
+        Entry { name: name, is_dir: true, bytes: b }
     }
 
     /// The filesystem facade a root names with `provides(fs = …)`
@@ -232,21 +295,27 @@ pub fn main() -> i64
         /// Metadata of `path`, or `FsErr::NotFound`.
         fn stat(&self, path: &str) -> StatResult
             eff() cost(time <= 8, work <= 8, mem = 0);
+
+        /// The byte at `off` in `path`: `FsErr::NotFound` for a name the table
+        /// does not have, `IsDir` for a directory, `Eof` past the last byte.
+        fn read_at(&self, path: &str, off: u64) -> ByteResult
+            eff() cost(time <= 8, work <= 8, mem = 0);
     }
 
-    /// A directory written down in a test: four entries, named at construction.
+    /// A directory written down in a test: four slots, named at construction.
     ///
     /// The table is the *input* of the test, not a file on the machine that runs
     /// it, so the question "what does this do when the file says 50" has an
     /// answer that does not depend on the filesystem, the working directory, or
     /// the order tests run in.
     #[example(r#"use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
 use std::sim::fs::file;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
   provides(fs = std::sim::fs::Mem)
-  eff(fs) cost(time <= 64, work <= 64, mem = 0)
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
 {
   let m = mem(
     file("a.txt", 50u64),
@@ -254,74 +323,177 @@ pub fn main() -> i64
     file("empty.txt", 0u64),
     file("big.txt", 4096u64)
   );
-  match m.stat("a.txt") {
-    Result::Ok(s) => if s.size == 50u64 { 0 } else { 1 },
-    _ => 2,
-  }
+  let last = match m.read_at("a.txt", 49u64) {
+    Result::Ok(b) => b,
+    _ => 99u8,
+  };
+  let past_the_end = match m.read_at("a.txt", 50u64) {
+    Result::Err(std::sim::fs::FsErr::Eof) => true,
+    _ => false,
+  };
+  drop_mem(m);
+  if last == 0u8 && past_the_end { 0 } else { 1 }
 }
 "#)]
+    #[derive(Free)]
     pub struct Mem {
-        /// First entry of the table.
+        /// First slot of the table.
         pub a: Entry,
-        /// Second entry.
+        /// Second slot.
         pub b: Entry,
-        /// Third entry.
+        /// Third slot.
         pub c: Entry,
-        /// Fourth entry.
+        /// Fourth slot.
         pub d: Entry,
     }
 
-    /// A `Mem` table over four entries. A program reaches a library type through
-    /// its functions — the type itself stays the provider's business, exactly as
-    /// `fixed`/`seeded` hide `Fixed`/`Tape` — and `Mem` is named only in the
-    /// `provides` clause, which is a type position.
-    #[example(r#"use std::sim::fs::Fs;
+    /// Give back a `Mem` table.
+    ///
+    /// `Mem` owns four vectors, so it is a one-shot value: a caller that is done
+    /// with it releases it, and this is the name to call. It is a function
+    /// because a program cannot spell a library type — only the `provides` clause
+    /// can, and that is a type position, not an expression.
+    #[example(r#"use std::sim::fs::drop_mem;
 use std::sim::fs::file;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
-  eff() cost(time <= 32, work <= 32, mem = 0)
+  eff() cost(time <= 32, work <= 32, mem <= 32)
 {
   let m = mem(
-    file("a.txt", 50u64),
-    file("b.txt", 7u64),
-    file("c.txt", 0u64),
-    file("d.txt", 1u64)
+    file("a.txt", 1u64),
+    file("b.txt", 2u64),
+    file("c.txt", 3u64),
+    file("d.txt", 4u64)
   );
-  match m.stat("b.txt") {
-    Result::Ok(s) => if s.size == 7u64 { 0 } else { 1 },
-    _ => 2,
-  }
+  drop_mem(m);
+  0
+}
+"#)]
+    pub fn drop_mem(m: own Mem)
+        requires true
+        ensures true
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        m.free();
+    }
+
+    /// A `Mem` table over four slots. A program reaches a library type through
+    /// its functions — the type itself stays the provider's business, exactly as
+    /// `fixed`/`seeded` hide `Fixed`/`Tape` — and `Mem` is named only in the
+    /// `provides` clause, which is a type position.
+    #[example(r#"use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let m = mem(
+    file_of("a.txt", 0x2au8, 50u64),
+    file_of("b.txt", 1u8, 7u64),
+    file_of("c.txt", 2u8, 0u64),
+    file_of("d.txt", 3u8, 1u64)
+  );
+  let size = match m.stat("a.txt") {
+    Result::Ok(s) => s.size,
+    _ => 0u64,
+  };
+  drop_mem(m);
+  if size == 50u64 { 0 } else { 1 }
 }
 "#)]
     pub fn mem(a: Entry, b: Entry, c: Entry, d: Entry) -> Mem
         requires true
         ensures true
-        eff() cost(time <= 1, work <= 1, mem = 0)
+        eff() cost(time <= 4, work <= 4, mem <= 8)
     {
         Mem { a: a, b: b, c: c, d: d }
     }
 
     impl Fs for Mem {
         fn stat(&self, path: &str) -> StatResult
-            eff() cost(time <= 32, work <= 32, mem = 0)
+            eff() cost(time <= 16, work <= 16, mem = 0)
         {
             if path == self.a.name {
-                Result::Ok(Stat { size: self.a.size, is_dir: self.a.is_dir })
+                Result::Ok(Stat {
+                    size: if self.a.is_dir { 0u64 } else { self.a.bytes.len() as u64 },
+                    is_dir: self.a.is_dir,
+                })
             } else {
-                if path == self.b.name {
-                    Result::Ok(Stat { size: self.b.size, is_dir: self.b.is_dir })
-                } else {
-                    if path == self.c.name {
-                        Result::Ok(Stat { size: self.c.size, is_dir: self.c.is_dir })
-                    } else {
-                        if path == self.d.name {
-                            Result::Ok(Stat { size: self.d.size, is_dir: self.d.is_dir })
-                        } else {
-                            Result::Err(FsErr::NotFound)
+            if path == self.b.name {
+                Result::Ok(Stat {
+                    size: if self.b.is_dir { 0u64 } else { self.b.bytes.len() as u64 },
+                    is_dir: self.b.is_dir,
+                })
+            } else {
+            if path == self.c.name {
+                Result::Ok(Stat {
+                    size: if self.c.is_dir { 0u64 } else { self.c.bytes.len() as u64 },
+                    is_dir: self.c.is_dir,
+                })
+            } else {
+            if path == self.d.name {
+                Result::Ok(Stat {
+                    size: if self.d.is_dir { 0u64 } else { self.d.bytes.len() as u64 },
+                    is_dir: self.d.is_dir,
+                })
+            } else {
+                                                Result::Err(FsErr::NotFound)
+                                                }
+                                    }
                         }
+            }
+        }
+
+        fn read_at(&self, path: &str, off: u64) -> ByteResult
+            eff() cost(time <= 24, work <= 24, mem = 0)
+        {
+            if path == self.a.name {
+                if self.a.is_dir {
+                    Result::Err(FsErr::IsDir)
+                } else {
+                    match self.a.bytes.get(off as usize) {
+                        Option::Some(b) => Result::Ok(b),
+                        Option::None => Result::Err(FsErr::Eof),
                     }
                 }
+            } else {
+            if path == self.b.name {
+                if self.b.is_dir {
+                    Result::Err(FsErr::IsDir)
+                } else {
+                    match self.b.bytes.get(off as usize) {
+                        Option::Some(b) => Result::Ok(b),
+                        Option::None => Result::Err(FsErr::Eof),
+                    }
+                }
+            } else {
+            if path == self.c.name {
+                if self.c.is_dir {
+                    Result::Err(FsErr::IsDir)
+                } else {
+                    match self.c.bytes.get(off as usize) {
+                        Option::Some(b) => Result::Ok(b),
+                        Option::None => Result::Err(FsErr::Eof),
+                    }
+                }
+            } else {
+            if path == self.d.name {
+                if self.d.is_dir {
+                    Result::Err(FsErr::IsDir)
+                } else {
+                    match self.d.bytes.get(off as usize) {
+                        Option::Some(b) => Result::Ok(b),
+                        Option::None => Result::Err(FsErr::Eof),
+                    }
+                }
+            } else {
+                                                Result::Err(FsErr::NotFound)
+                                                }
+                                    }
+                        }
             }
         }
     }
