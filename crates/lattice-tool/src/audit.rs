@@ -116,6 +116,9 @@ pub struct AuditReport {
     pub relaxation_hits: Vec<String>,
     /// Diagnostic codes that no stage raises.
     pub names_only: Vec<String>,
+    /// Words of a *consumer* (a framework or a product) found in a pure crate,
+    /// as `file:line word`.
+    pub impure_sites: Vec<String>,
 }
 
 impl AuditReport {
@@ -208,6 +211,41 @@ impl AuditReport {
         ));
         out
     }
+}
+
+/// The crates §0.1(5) calls pure — "no protocol, database, C-library,
+/// file-path, or domain-format references". Expansion, tooling and the CLI are
+/// allowed to know `std`/`stdx` names; these four are the language itself.
+const PURE_CRATES: [&str; 4] = [
+    "lattice-ast",
+    "lattice-parser",
+    "lattice-core",
+    "lattice-lir",
+];
+
+/// Words that name a **consumer**, not a concept the language defines. The list
+/// is deliberately short: `view` (of a slice), `page` (of memory), `route` (of a
+/// graph) and `component` (of a type) are the language's own vocabulary and stay
+/// out, because a gate that banned them would be the same defect as naming a
+/// framework. `sql` is here for the same reason this check exists: a database is
+/// a library, not a language feature.
+const CONSUMER_WORDS: [&str; 10] = [
+    "sql", "html", "css", "dom", "jsx", "browser", "webview", "react", "vue", "svelte",
+];
+
+/// The words in one line of code: split on everything that is not alphanumeric
+/// and on `_`, so `html_page` is two words while `random` stays one (`dom` must
+/// not match inside it).
+fn words_of(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for chunk in line.split(|c: char| !c.is_alphanumeric()) {
+        for part in chunk.split('_') {
+            if !part.is_empty() {
+                out.push(part.to_ascii_lowercase());
+            }
+        }
+    }
+    out
 }
 
 fn json_object_refs(pairs: Vec<(String, Json)>) -> Json {
@@ -708,6 +746,49 @@ pub fn audit_repo(root: &Path) -> AuditReport {
         },
     });
 
+    // 9. §0.1(5) purity, by content: the language's own crates may not name a
+    // framework or a product. `sql` is in the list on purpose — if a database
+    // name is needed in the core, the feature belongs in a library.
+    for krate in PURE_CRATES {
+        let mut files = Vec::new();
+        rs_files(&root.join("crates").join(krate).join("src"), &mut files);
+        for f in files {
+            if is_auditor(&f) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&f) else {
+                continue;
+            };
+            for (line_no, line) in code_lines(&text) {
+                for word in words_of(line) {
+                    if CONSUMER_WORDS.contains(&word.as_str()) {
+                        report
+                            .impure_sites
+                            .push(format!("{}:{line_no} {word}", f.display()));
+                    }
+                }
+            }
+        }
+    }
+    report.checks.push(Check {
+        id: "language-purity",
+        claim: "no pure crate names a framework or a product (§0.1(5))".into(),
+        ok: report.impure_sites.is_empty(),
+        detail: if report.impure_sites.is_empty() {
+            format!(
+                "{} crates clean of {} consumer words",
+                PURE_CRATES.len(),
+                CONSUMER_WORDS.len()
+            )
+        } else {
+            format!(
+                "{} sites: {}",
+                report.impure_sites.len(),
+                report.impure_sites.join(", ")
+            )
+        },
+    });
+
     report.checks.push(Check {
         id: "corpus",
         claim: "the minimal regression corpus is present".into(),
@@ -887,6 +968,55 @@ mod tests {
         let r = audit_repo(&t.root);
         assert!(!r.passed());
         assert_eq!(r.relaxation_hits.len(), 1, "{:?}", r.relaxation_hits);
+    }
+
+    #[test]
+    fn words_are_split_so_that_only_whole_words_match() {
+        // `random` contains `dom`; `html_page` is two words. The gate must see
+        // the framework word and not the coincidence.
+        assert_eq!(words_of("let random = 1;"), vec!["let", "random", "1"]);
+        assert_eq!(words_of("fn html_page()"), vec!["fn", "html", "page"]);
+        assert!(words_of("renderDom").iter().all(|w| w != "dom"));
+    }
+
+    #[test]
+    fn a_framework_word_in_a_pure_crate_is_a_failure() {
+        let t = clean_tree("purity");
+        t.write(
+            "crates/lattice-core/src/web.rs",
+            "pub fn html_document() -> u32 {\n    1\n}\n",
+        );
+        let r = audit_repo(&t.root);
+        assert!(!r.passed());
+        assert!(
+            r.impure_sites.iter().any(|s| s.ends_with("web.rs:1 html")),
+            "{:?}",
+            r.impure_sites
+        );
+        assert!(r.failed().iter().any(|c| c.id == "language-purity"));
+    }
+
+    #[test]
+    fn a_framework_word_in_a_comment_a_test_or_a_tool_crate_is_not_a_site() {
+        let t = clean_tree("purity-ok");
+        // A comment that names what is banned documents the ban.
+        t.write(
+            "crates/lattice-core/src/notes.rs",
+            "// `html`/`css` belong to a library, not here\npub fn f() {}\n",
+        );
+        // Test fixtures are evidence, not TCB (same rule as the LoC metric).
+        t.write(
+            "crates/lattice-core/src/fixture.rs",
+            "pub fn g() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn sql() {}\n}\n",
+        );
+        // Runtime and tooling may know the names: only the four language crates are pure.
+        t.write(
+            "crates/lattice-runtime/src/web.rs",
+            "pub fn html() -> &'static str {\n    \"css\"\n}\n",
+        );
+        let r = audit_repo(&t.root);
+        assert!(r.impure_sites.is_empty(), "{:?}", r.impure_sites);
+        assert!(r.passed(), "{}", r.report());
     }
 
     #[test]

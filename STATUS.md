@@ -36,7 +36,7 @@
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
 | `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |
-| `lat audit-repo` | **14 checks, 0 failed**: бюджеты LoC, запрет `unsafe` (одно объявленное исключение — `lattice-jit`, D-97), отсутствие внешних зависимостей и relaxation-флагов, константы формата (§2.4), `corpus/min`, четыре проверки §12.4 |
+| `lat audit-repo` | **15 checks, 0 failed**: бюджеты LoC, запрет `unsafe` (одно объявленное исключение — `lattice-jit`, D-97), отсутствие внешних зависимостей и relaxation-флагов, константы формата (§2.4), `language-purity` (§0.1(5): четыре чистых крейта без слов потребителя), `corpus/min`, четыре проверки §12.4 |
 | §12.4, библиотека (D-01.7) | у **18 из 23** функций есть `#[example]` (пять `std::search`/`std::sort` заблокированы `D-30` и названы в отчёте), **19** примеров проходят `lat check` **и исполняются** до документированного ответа, у всех **23** объявлены `eff` и три измерения `cost`, **18** утверждений выведены, **5** обёрток вокруг `__lat_derive_*` помечены «не выводится» с причиной |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm` на строках, строковых буферах, `Vec`, `VecDeque`, `derived`-телах, `format!` и deque; `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**: `lat test scripts/cross.lat --backend both` — 3/3 согласны, `tests/backend.rs` — 15 |
