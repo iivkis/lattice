@@ -20,7 +20,7 @@
 предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
 со сравнением текста ловушки и числа шагов
 (`crates/lattice-vm/tests/op_semantics.rs`, 0.42 s). **Выборка** — прогон трёх
-исполнителей на девяти бенчмарках, 1379 тестах и 14 161 кейсе конформанса: она
+исполнителей на девяти бенчмарках, 1391 тестах и 14 161 кейсе конформанса: она
 ловит соединения (рёбра, кадры, арена, границы `Vec`), которых матрица не
 покрывает. Нативная нога держится на объявленном предположении, что LLVM верно
 реализует свой IR. Первый же прогон матрицы нашёл расхождение, которого не
@@ -31,7 +31,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **202** `.rs` файлам |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1379 passed, 0 failed, 99 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
+| `cargo test --workspace --offline --all-targets` | **1391 passed, 0 failed, 100 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
 | `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |
@@ -106,7 +106,7 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 | Команды | **3 полностью** (`check`, `view`, `hash`), **13 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/cli-inventory.md`](docs/cli-inventory.md) |
 | Измеренные пары команда+флаг | **30 present / 0 stub / 4 absent** из 34 | тот же тест; четыре absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` и `build --fp-mode` (retired: настройка переехала в `[quality] fp`, D-84; usage error, exit 2) |
 | Мета-флаги | `--help [--json]` и `--version`; это не команды §15.2 | unit-тесты CLI |
-| Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/cli-inventory.md`](docs/cli-inventory.md) |
+| Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write/--derived/--contracts` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/cli-inventory.md`](docs/cli-inventory.md) |
 
 `lat --version` печатает `lat 3.0.6`; старые команды `lat version` и `lat help`
 больше не являются поддерживаемой поверхностью. `lat mod replace`,

@@ -69,6 +69,8 @@ const BOOL_FLAGS: &[&str] = &[
     "stats",
     "check",
     "write",
+    "derived",
+    "contracts",
     "deterministic",
     "freestanding",
     "surface",
@@ -229,7 +231,10 @@ const EXTRA_FLAGS: &[(&str, &[&str])] = &[
     ("stats", &["--json", "--first"]),
     ("mask", &["--stats", "--json", "--first"]),
     ("doc", &["--json", "--first"]),
-    ("format", &["--check", "--write", "--json"]),
+    (
+        "format",
+        &["--check", "--write", "--json", "--derived", "--contracts"],
+    ),
     ("help", &[]),
     ("version", &[]),
 ];

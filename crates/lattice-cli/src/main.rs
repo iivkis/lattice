@@ -33,7 +33,7 @@ use lattice_runtime::replay::Replay;
 use lattice_runtime::verify::{check_replay, ReplayVerdict};
 use lattice_runtime::LATR_VERSION;
 use lattice_tool::json::{cegss, json_array, json_diagnostic, json_object, Json};
-use lattice_tool::{doc, format, mask, stats::Stats, view::ssmf_view};
+use lattice_tool::{doc, format, mask, rewrite, stats::Stats, view::ssmf_view};
 use lattice_vm::container::Claim;
 use pipeline::{analyze_file, tool_diagnostic, Options};
 use std::collections::BTreeMap;
@@ -2838,6 +2838,47 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         return Ok(OK);
     }
     let src = std::fs::read_to_string(&path).map_err(|e| io_error(&path, "read", &e))?;
+    // `--derived` / `--contracts` are the *semantic* modes (`docs/TYPES.md` §3
+    // D/E): they write the parts the pipeline already knows into the source. The
+    // default path stays the token-stream formatter, which by construction only
+    // moves whitespace.
+    let opts = rewrite::Options {
+        derived: args.flag("derived"),
+        contracts: args.flag("contracts"),
+    };
+    if opts.any() {
+        let outcome = rewrite::rewrite(&src, opts);
+        let report = rewrite::report(&path, &outcome, !outcome.changes.is_empty());
+        if args.flag("check") {
+            // A refusal (the file does not parse) is reported even when nothing
+            // would change: "we did nothing" has a reason, and silence would
+            // read as "the form is canonical".
+            if !report.is_empty() {
+                print!("{report}");
+            }
+            if outcome.changes.is_empty() {
+                return Ok(OK);
+            }
+            let d = tool_diagnostic(
+                ErrorCode::Parse,
+                "FORMAT",
+                format!(
+                    "`{path}` has {} change(s) available: `lat format --write` applies them",
+                    outcome.changes.len()
+                ),
+            );
+            return Ok(report_one(&path, &src, &d, args.flag("json")));
+        }
+        if args.flag("write") {
+            if outcome.text != src {
+                std::fs::write(&path, &outcome.text).map_err(|e| io_error(&path, "write", &e))?;
+                print!("{report}");
+            }
+            return Ok(OK);
+        }
+        print!("{}", outcome.text);
+        return Ok(OK);
+    }
     let formatted = format::format_source(&src);
     if args.flag("check") {
         if formatted.text == src {
