@@ -684,3 +684,126 @@ pub fn main() -> i64
     assert_eq!(run.status.code(), Some(0), "{}", text(&run));
     assert_eq!(text(&run).trim(), "0", "{}", text(&run));
 }
+
+#[test]
+fn a_file_with_exact_bytes_reads_them_back_at_their_offsets() {
+    // The list form (`file_with`, Block 5): a test that parses a format
+    // needs distinct bytes at known offsets — a magic number, a length
+    // field — not one repeated pattern byte. This is the shape fuzzing
+    // seed corpora take (minimal valid frames), and the pattern form
+    // cannot spell it.
+    let src = r#"use std::sim::fs::Fs;
+use std::sim::fs::file;
+use std::sim::fs::file_with;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(80u8);
+  v.push(75u8);
+  v.push(3u8);
+  v.push(4u8);
+  v.push(20u8);
+  v.push(0u8);
+  let e = file_with("f.bin", v);
+  let mut m = mem(e, file("a", 1u64), file("b", 1u64), file("c", 1u64));
+  let b0 = match m.read_at("f.bin", 0u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let b1 = match m.read_at("f.bin", 1u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let b4 = match m.read_at("f.bin", 4u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let b5 = match m.read_at("f.bin", 5u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let past = match m.read_at("f.bin", 6u64) { Result::Ok(_) => false, Result::Err(_) => true };
+  let size = match m.stat("f.bin") { Result::Ok(s) => s.size, Result::Err(_) => 99u64 };
+  m.free();
+  if b0 == 80u8 && b1 == 75u8 && b4 == 20u8 && b5 == 0u8 && past && size == 6u64 { 0 } else { 1 }
+}
+"#;
+    let p = program("file-with", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
+
+#[test]
+fn a_file_with_content_can_be_replaced_by_write() {
+    // The list form and the write path compose: a seeded file is a starting
+    // point a test then mutates, and the replacement is again an exact byte
+    // list whose length is the new size.
+    let src = r#"use std::sim::fs::Fs;
+use std::sim::fs::file;
+use std::sim::fs::file_with;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut seed: own Vec[u8] = Vec::new();
+  seed.push(1u8);
+  seed.push(2u8);
+  seed.push(3u8);
+  let e = file_with("f.bin", seed);
+  let mut m = mem(e, file("a", 1u64), file("b", 1u64), file("c", 1u64));
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(9u8);
+  data.push(8u8);
+  data.push(7u8);
+  data.push(6u8);
+  let written = match m.write("f.bin", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 99u64,
+  };
+  let b0 = match m.read_at("f.bin", 0u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let b3 = match m.read_at("f.bin", 3u64) { Result::Ok(x) => x, Result::Err(_) => 99u8 };
+  let size = match m.stat("f.bin") { Result::Ok(s) => s.size, Result::Err(_) => 99u64 };
+  data.free();
+  m.free();
+  if written == 4u64 && b0 == 9u8 && b3 == 6u8 && size == 4u64 { 0 } else { 1 }
+}
+"#;
+    let p = program("file-with-write", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
+
+#[test]
+fn an_empty_file_with_answers_size_zero_and_eof() {
+    // The list form's edge: empty content is a file of size zero — present
+    // (stat answers) but with no byte at offset 0 (`Eof`, not `NotFound`:
+    // the slot exists, the byte does not).
+    let src = r#"use std::sim::fs::Fs;
+use std::sim::fs::file;
+use std::sim::fs::file_with;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let v: own Vec[u8] = Vec::new();
+  let e = file_with("e.bin", v);
+  let mut m = mem(e, file("a", 1u64), file("b", 1u64), file("c", 1u64));
+  let size = match m.stat("e.bin") { Result::Ok(s) => s.size, Result::Err(_) => 99u64 };
+  let eof = match m.read_at("e.bin", 0u64) {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::Eof) => true,
+    Result::Err(_) => false,
+  };
+  m.free();
+  if size == 0u64 && eof { 0 } else { 1 }
+}
+"#;
+    let p = program("file-with-empty", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}

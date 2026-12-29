@@ -288,10 +288,11 @@ pub fn main() -> i64
 
     /// A file called `name` whose `size` bytes are all `byte`.
     ///
-    /// Content is a *pattern* here, not a list: with no array literal convertible
-    /// to a vector, `file_of("a.txt", 0x2au8, 50u64)` is the form a test that
-    /// says "the file is 50 bytes of 0x2A" actually takes — and that is the shape
-    /// most tests of "read the file" have.
+    /// Content is a *pattern* here, not a list: `file_of("a.txt", 0x2au8, 50u64)`
+    /// is the form a test that says "the file is 50 bytes of 0x2A" actually
+    /// takes — and that is the shape most tests of "read the file" have. A test
+    /// that needs exact bytes (a format header, a magic number) takes the list
+    /// form instead: `file_with` below.
     #[example(r#"use std::sim::fs::file_of;
 
 pub fn main() -> i64
@@ -318,6 +319,41 @@ pub fn main() -> i64
             i = i + 1u64;
         }
         Entry { name: name, is_dir: false, bytes: b }
+    }
+
+    /// A file called `name` holding exactly `data` — the list form.
+    ///
+    /// `file_of` answers "the file is 50 bytes of 0x2A"; this answers "the file
+    /// is these bytes". A test that parses a format needs the second: magic
+    /// bytes at known offsets, a length field here, a checksum there — a seed
+    /// corpus entry, not a pattern (the shape fuzzing corpora take: minimal
+    /// valid frames plus a few malformed edges). The caller builds the vector
+    /// (`push` by `push`, or however it computes the bytes); ownership moves
+    /// into the entry, and the size is the vector's length as everywhere here.
+    #[example(r#"use std::sim::fs::file_with;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(80u8);
+  v.push(75u8);
+  v.push(3u8);
+  let e = file_with("f.bin", v);
+  let b2 = match e.bytes.get(2) {
+    Option::Some(b) => b,
+    Option::None => 0u8,
+  };
+  e.free();
+  if b2 == 3u8 { 0 } else { 1 }
+}
+"#)]
+    pub fn file_with(name: &str, data: own Vec[u8]) -> Entry
+        requires true
+        ensures true
+        eff() cost(time <= 4, work <= 4, mem = 0)
+    {
+        Entry { name: name, is_dir: false, bytes: data }
     }
 
     /// A directory called `name`.
