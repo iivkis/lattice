@@ -87,6 +87,10 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     ("std::sort::swap_at", "D-30"),
     ("std::sort::argmin", "D-30"),
     ("std::sort::selection_sort", "D-30"),
+    // A digest is an `Arr[u8, 32]`, and the length of a returned array does not
+    // survive the call (D-30) while a multi-value return has no cross-module ABI
+    // (D-55): `sha256` is the byte form, `sha256_word` is what a program reads.
+    ("core::hash::sha256", "D-30/D-55"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes
