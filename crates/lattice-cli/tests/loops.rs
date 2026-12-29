@@ -419,3 +419,328 @@ pub fn f(k: u64) -> u64
     let (_, out) = check("d64_break", src);
     assert!(out.contains("outside a loop"), "{out}");
 }
+
+// -- The iterate form `for x in coll` (SPEC §3.3, DEVIATIONS D-119 Block 6).
+//
+// The parser desugars the form to the range fold
+// `for __iter in 0..coll.len() { let x = coll[__iter]; … }`, so everything
+// below is the range loop's behaviour wearing the iterate spelling: the
+// canonical invariant discharges the index obligations, `len` is read once
+// at entry, and the item binding is whatever an index expression binds.
+
+#[test]
+fn an_iterate_loop_sums_a_borrowed_vec() {
+    let src = r#"
+pub fn sum(data: &Vec[u8]) -> u64
+  eff() cost(time <= 8 * (data.len() + 4), work <= 8 * (data.len() + 4), mem = 0)
+{
+  let mut s: u64 = 0;
+  for x in data {
+    s = s + x as u64;
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_vec_param", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn an_iterate_loop_runs_over_an_owned_vec_without_consuming_it() {
+    // An `own` container is implicitly borrowed (§3.3): after the loop the
+    // vector is still there to be measured and freed.
+    let src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(5u8);
+  v.push(7u8);
+  let mut s: u64 = 0;
+  for x in v {
+    s = s + x as u64;
+  }
+  let n = v.len();
+  v.free();
+  if s == 12u64 && n == 2u64 { 0 } else { 1 }
+}
+"#;
+    assert_eq!(run("iterate_own_local", src, "main", &[]), "0");
+}
+
+#[test]
+fn an_iterate_loop_runs_over_a_borrowed_owned_vec() {
+    // The leading `&` is dropped by the desugar: indexing already reads
+    // through the borrow, so `for x in &v` and `for x in v` coincide.
+    let src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(80u8);
+  v.push(75u8);
+  v.push(3u8);
+  v.push(4u8);
+  let mut s: u64 = 0;
+  for x in &v {
+    s = s + x as u64;
+  }
+  v.free();
+  if s == 162u64 { 0 } else { 1 }
+}
+"#;
+    assert_eq!(run("iterate_borrowed_local", src, "main", &[]), "0");
+}
+
+#[test]
+fn an_iterate_loop_over_a_slice_parameter() {
+    let src = r#"
+pub fn sum(data: &[u8]) -> u64
+  eff() cost(time <= 8 * (data.len() + 4), work <= 8 * (data.len() + 4), mem = 0)
+{
+  let mut s: u64 = 0;
+  for x in data {
+    s = s + x as u64;
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_slice_param", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn an_iterate_loop_over_an_arr_parameter() {
+    let src = r#"
+pub fn sum(data: &Arr[u8, 4]) -> u64
+  eff() cost(time <= 8 * (data.len() + 4), work <= 8 * (data.len() + 4), mem = 0)
+{
+  let mut s: u64 = 0;
+  for x in data {
+    s = s + x as u64;
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_arr_param", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn an_iterate_loop_over_text_yields_bytes() {
+    // Text indexes by byte in this language, so the item is a `u8` — the
+    // typed binding is what pins it (§3.3 promises `char`; see D-119).
+    let src = r#"
+pub fn probe(s: &str) -> u64
+  eff() cost(time <= 8 * (s.len() + 4), work <= 8 * (s.len() + 4), mem = 0)
+{
+  let mut t: u64 = 0;
+  for c in s {
+    let b: u8 = c;
+    t = t + b as u64;
+  }
+  t
+}
+"#;
+    let (code, out) = check("iterate_text_bytes", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn an_iterate_loop_binds_owned_elements_the_body_must_consume() {
+    // The item binding is the index expression's binding: an `own` element
+    // binds own, so the body frees it each iteration.
+    let src = r#"
+pub fn probe(v: &Vec[own Vec[u8]]) -> u64
+  eff() cost(time <= 16 * (v.len() + 4), work <= 16 * (v.len() + 4), mem = 0)
+{
+  let mut s: u64 = 0;
+  for a in v {
+    let n = a.len();
+    a.free();
+    s = s + n as u64;
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_own_elements", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn an_iterate_loop_owned_element_left_unconsumed_is_a_leak() {
+    let src = r#"
+pub fn probe(v: &Vec[own Vec[u8]]) -> u64
+  eff() cost(time <= 16 * (v.len() + 4), work <= 16 * (v.len() + 4), mem = 0)
+{
+  let mut s: u64 = 0;
+  for a in v {
+    let n = a.len();
+    s = s + n as u64;
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_own_element_leak", src);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("LEAK"), "{out}");
+}
+
+#[test]
+fn an_iterate_loop_carries_with_state_and_an_invariant() {
+    let src = r#"
+pub fn probe(data: &Vec[u8]) -> u64
+  eff() cost(time <= 8 * (data.len() + 4), work <= 8 * (data.len() + 4), mem = 0)
+{
+  let s = for x in data with (acc = 0u64, k = 0u64) inv(acc == k) {
+    acc = acc + 1;
+    k = k + 1;
+  };
+  let (a, _b) = s;
+  a
+}
+"#;
+    let (code, out) = check("iterate_with_inv", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn the_iterate_element_is_not_in_scope_after_the_loop() {
+    let src = r#"
+pub fn probe(data: &Vec[u8]) -> u64
+  eff() cost(time <= 8 * (data.len() + 4), work <= 8 * (data.len() + 4), mem = 0)
+{
+  let mut s: u64 = 0;
+  for x in data {
+    s = s + x as u64;
+  }
+  s + x as u64
+}
+"#;
+    let (code, out) = check("iterate_element_scope", src);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("unknown name `x`"), "{out}");
+}
+
+#[test]
+fn the_iterate_form_rejects_a_computed_collection() {
+    // The desugar re-reads the head each iteration, so a call result would
+    // re-evaluate; the refusal names the fix.
+    let src = r#"
+pub fn make() -> own Vec[u8]
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(1u8);
+  v
+}
+
+pub fn probe() -> u64
+  eff() cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut s: u64 = 0;
+  for x in make() {
+    s = s + x as u64;
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_computed_head", src);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("needs a place"), "{out}");
+}
+
+#[test]
+fn the_iterate_form_rejects_a_literal_head() {
+    let src = r#"
+pub fn probe() -> u64
+  eff() cost(time <= 4096, work <= 4096, mem <= 4096)
+{
+  let mut s: u64 = 0;
+  for x in 42u64 {
+    s = s + x;
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_literal_head", src);
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("needs a place"), "{out}");
+}
+
+#[test]
+fn nested_iterate_loops_bind_their_own_elements() {
+    // Each desugared index is fresh (keyed by the `for` span), so the inner
+    // loop never captures the outer element or its index.
+    let src = r#"
+pub fn probe(grid: &Vec[&[u8]]) -> u64
+  eff() cost(time <= 24 * (grid.len() + 4), work <= 24 * (grid.len() + 4), mem = 0)
+{
+  let mut s: u64 = 0;
+  for row in grid {
+    for x in row {
+      s = s + x as u64;
+    }
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_nested", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn an_iterate_loop_over_a_field_chain() {
+    let src = r#"
+pub struct Bag {
+  pub items: own Vec[u8],
+}
+
+pub fn probe(b: &Bag) -> u64
+  eff() cost(time <= 8 * (b.items.len() + 4), work <= 8 * (b.items.len() + 4), mem = 0)
+{
+  let mut s: u64 = 0;
+  for x in b.items {
+    s = s + x as u64;
+  }
+  s
+}
+"#;
+    let (code, out) = check("iterate_field_chain", src);
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn an_iterate_loop_over_an_empty_collection_never_runs_its_body() {
+    let src = r#"
+pub fn main() -> i64
+  eff() cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  let mut s: u64 = 0;
+  for x in &v {
+    s = s + x as u64;
+  }
+  v.free();
+  if s == 0u64 { 0 } else { 1 }
+}
+"#;
+    assert_eq!(run("iterate_empty", src, "main", &[]), "0");
+}
+
+#[test]
+fn an_iterate_loop_over_a_mut_borrow_reads_its_elements() {
+    let src = r#"
+pub fn probe(v: &mut Vec[u8]) -> u64
+  eff() cost(time <= 8 * (v.len() + 4), work <= 8 * (v.len() + 4), mem = 0)
+{
+  let mut t: u64 = 0;
+  for c in v {
+    t = t + c as u64;
+  }
+  t
+}
+"#;
+    let (code, out) = check("iterate_mut_borrow", src);
+    assert_eq!(code, 0, "{out}");
+}

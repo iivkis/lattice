@@ -2763,6 +2763,19 @@ impl Parser {
         }
     }
 
+    /// Whether `e` can head an iterate `for x in e` (§3.3): a variable, or a
+    /// field/index chain over one. The desugared index re-reads the
+    /// collection each iteration (`len` is read once, at entry — the range
+    /// head lowers its bounds once), so a computed head would re-evaluate;
+    /// those are rejected where the fix is a `let`.
+    fn collectable(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Path { .. } => true,
+            ExprKind::Field { recv, .. } | ExprKind::Index { recv, .. } => Self::collectable(recv),
+            _ => false,
+        }
+    }
+
     fn parse_for(&mut self) -> Expr {
         let start = self.cur().span;
         self.bump();
@@ -2772,15 +2785,112 @@ impl Parser {
         } else {
             self.expect_kw("in");
         }
-        let lo = self.parse_expr();
-        self.expect(Punct::DotDot);
-        // The range end is a block-head position like `if`/`while`'s condition:
-        // the body's `{` starts the body, not a struct literal, so
-        // `for i in 0..n { … }` must parse as a `for` and not as `n { … }`.
+        // The head is a block-head position (§3.1 decision point (d)): after
+        // `for IDENT in <Expr>` a following `..` selects the range form and
+        // anything else the iterate form. The head is parsed with struct
+        // literals suppressed so the body's `{` opens the body, not a
+        // literal (`for x in coll { … }`); the flag is shallow — call
+        // arguments inside the head still admit literals.
         let saved = self.no_struct_lit;
         self.no_struct_lit = true;
-        let hi = self.parse_expr();
+        let head = self.parse_expr();
         self.no_struct_lit = saved;
+        if self.eat(Punct::DotDot) {
+            // The range end is a block-head position like `if`/`while`'s
+            // condition: the body's `{` starts the body, not a struct
+            // literal, so `for i in 0..n { … }` must parse as a `for` and
+            // not as `n { … }`.
+            let saved = self.no_struct_lit;
+            self.no_struct_lit = true;
+            let hi = self.parse_expr();
+            self.no_struct_lit = saved;
+            let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
+                self.bump();
+                self.parse_state_inits()
+            } else {
+                vec![]
+            };
+            let inv = self.parse_inv();
+            let body = self.parse_block();
+            return Expr::new(
+                ExprKind::For {
+                    var,
+                    lo: Box::new(head),
+                    hi: Box::new(hi),
+                    state,
+                    inv,
+                    body,
+                },
+                start.join(self.cur().span),
+            );
+        }
+        // Iterate form `for x in <coll>` (§3.3). It desugars to the range
+        // fold `for __iter in 0..coll.len() { let x = coll[__iter]; … }`, so
+        // the canonical invariant `i ≤ len`, the measure, the index
+        // obligations and the `break`/`continue` rules are exactly the range
+        // loop's — §3.3's stated lowering, with `len` evaluated once at
+        // entry because the range head lowers its bounds once. The item
+        // binding is whatever an index expression binds: a copy for `Copy`
+        // elements, an owned value for `own` elements (the body consumes or
+        // frees it), a borrow for borrowing elements. A leading `&`/`&mut`
+        // is dropped: indexing already reads through a borrow and never
+        // consumes the collection, which is §3.3's "an `own` container is
+        // implicitly borrowed".
+        let mut coll = head;
+        while let ExprKind::Unary {
+            op: UnOp::Deref | UnOp::MutRef,
+            expr,
+        } = coll.kind
+        {
+            coll = *expr;
+        }
+        if !Self::collectable(&coll) {
+            self.error(
+                coll.span,
+                "the iterate form needs a place — a variable or a field/index \
+                 chain — not a computed collection; bind the collection with \
+                 `let` first (`let c = …; for x in c { … }`)",
+            );
+        }
+        let idx = Ident::new(format!("__iter{}", start.start), var.span);
+        let lo = Expr::new(
+            ExprKind::Lit(Lit::Int {
+                value: 0,
+                suffix: None,
+            }),
+            var.span,
+        );
+        let hi = Expr::new(
+            ExprKind::MethodCall {
+                recv: Box::new(coll.clone()),
+                name: Ident::new("len", coll.span),
+                args: vec![],
+                call_args: vec![],
+            },
+            coll.span,
+        );
+        let elem = Stmt::Let {
+            pattern: Pattern::Bind(var.clone()),
+            ty: None,
+            value: Expr::new(
+                ExprKind::Index {
+                    recv: Box::new(coll),
+                    index: Box::new(Expr::new(
+                        ExprKind::Path {
+                            path: Path::single(idx.clone()),
+                            args: vec![],
+                        },
+                        var.span,
+                    )),
+                    range_end: None,
+                    ty_arg: None,
+                },
+                var.span,
+            ),
+            by: None,
+            mutable: false,
+            span: var.span,
+        };
         let state = if self.at_soft("with") && self.nth(1).is_punct(Punct::LParen) {
             self.bump();
             self.parse_state_inits()
@@ -2788,10 +2898,14 @@ impl Parser {
             vec![]
         };
         let inv = self.parse_inv();
-        let body = self.parse_block();
+        let mut body = self.parse_block();
+        let mut stmts = Vec::with_capacity(body.stmts.len() + 1);
+        stmts.push(elem);
+        stmts.extend(body.stmts);
+        body.stmts = stmts;
         Expr::new(
             ExprKind::For {
-                var,
+                var: idx,
                 lo: Box::new(lo),
                 hi: Box::new(hi),
                 state,

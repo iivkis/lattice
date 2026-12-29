@@ -1,0 +1,19 @@
+// `for x in coll` (§3.3, D-119 Block 6): the parser desugars the iterate
+// form to the range fold `for __iter in 0..coll.len() { let x = coll[__iter]; }`,
+// so the canonical invariant discharges the index obligations and the `own`
+// vector is borrowed, not consumed — it is still there to free afterwards.
+pub fn main() -> i64
+  eff() cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut v: own Vec[u8] = Vec::new();
+  v.push(80u8);
+  v.push(75u8);
+  v.push(3u8);
+  v.push(4u8);
+  let mut s: u64 = 0;
+  for x in &v {
+    s = s + x as u64;
+  }
+  v.free();
+  if s == 162u64 { 0 } else { 1 }
+}
