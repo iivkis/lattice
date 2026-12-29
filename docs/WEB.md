@@ -172,9 +172,12 @@ $ lat run main.lat
 
 ### E. Драйвер и шов к миру
 
-`async`/`.await` и `stream fn` понижаются в `PollPending`, VM умеет
-приостановиться — и никто не опрашивает снова:
-`E3007/VM: future.poll requires the runtime, which is not attached` (D-104).
+`.await` и вызов `stream fn` теперь отвергаются **проверкой**
+(`E3007/SUSPEND_UNEXECUTED`, D-104): раньше `lat check` пропускал `.await`, а
+отказывал уже исполнитель (`future.poll requires the runtime, which is not
+attached`), а вызов `stream fn` возвращал `0` вместо значения тела — то есть
+тихий неверный ответ. Объявление `stream fn` остаётся законным: его читают
+замеры §14.9 и `cap_in_stream_state`. Драйвера по-прежнему нет — это P4.
 Bind сертифицируется против заголовка, но не вызывается: план вызова в VM — закрытое
 перечисление, `dlopen`/`libffi` в дереве нет (D-105). `std` — 12 файлов: нет карт,
 текста, сети, файлов, времени, задач (D-01, D-01.3).

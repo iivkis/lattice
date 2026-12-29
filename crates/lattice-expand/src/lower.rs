@@ -11147,14 +11147,22 @@ impl<'a> Lowerer<'a> {
                     )
                     .with_subcode("AWAIT_CONTEXT"));
                 }
-                let t = self.lower_expr(inner)?;
-                let base = self.materialise(&t);
-                let v = self.emit(Op::Poll, vec![base], vec![]);
-                Ok(Typed {
-                    op: Operand::Value(v),
-                    ty: t.ty,
-                    label: t.label,
-                })
+                // `.await` is a suspension point, and a suspension point needs a
+                // driver. This build has none: `Op::Poll` erases to
+                // `LirTerm::PollPending`, the VM answers `pending` and nobody
+                // polls again (`E3007/VM: future.poll requires the runtime`), so
+                // the program checked clean and refused at run time (D-104).
+                // `check` is where a program that cannot run must be refused.
+                let _ = inner;
+                Err(Diagnostic::new(
+                    ErrorCode::Concurrency,
+                    e.span,
+                    "`.await` needs an executor, and no leg of this build attaches one \
+                     (D-104): the poll erases to `PollPending`, the machine returns `pending`, \
+                     and the next poll never happens. Run the work synchronously, or wait for \
+                     the suspension driver named in `docs/WEB.md` P4",
+                )
+                .with_subcode("SUSPEND_UNEXECUTED"))
             }
             ExprKind::MacroCall { name, tokens, .. } => {
                 // The five builtin formatting forms are not user macros: the
@@ -16477,6 +16485,28 @@ impl<'a> Lowerer<'a> {
                 )
             }
         };
+        // A `stream fn` is a state machine, and this build drives none: calling
+        // one returns a placeholder while the body stops at its first `yield`
+        // (`stream fn s(x) -> u64 { yield x }` called as `s(1) + 1` printed 1,
+        // not 2). A silent wrong answer is the one failure the language promises
+        // never to produce, so the call is refused where the name is. The
+        // declaration stays legal: it is what §14.9 and
+        // `corpus/min/cap_in_stream_state.lat` measure (D-104).
+        if let Some(signature) = sig.as_ref() {
+            if signature.suspends {
+                return Err(Diagnostic::new(
+                    ErrorCode::Concurrency,
+                    span,
+                    format!(
+                        "`{}` is a `stream fn`: its body runs only to the first `yield` and no \
+                         driver in this build resumes it (D-104), so the call would return a \
+                         placeholder instead of the value the body computes",
+                        signature.symbol
+                    ),
+                )
+                .with_subcode("SUSPEND_UNEXECUTED"));
+            }
+        }
         // A trait associated function is a declaration, not a runtime symbol.
         // Once the expected result type identifies the implementing type,
         // dispatch to that type's ordinary impl method (for example

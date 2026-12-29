@@ -136,6 +136,13 @@ pub struct FnSignature {
     /// lets a caller prove a callee's preconditions and instantiate its
     /// postconditions instead of silently dropping the contract at a call.
     pub clauses: Clauses,
+    /// `stream fn`: the callee is a state machine whose body runs only to its
+    /// first `yield`, and nothing in this build drives the second poll.  The
+    /// flag is part of the signature so a *call* can be refused where the name
+    /// is (D-104); the declaration itself stays legal, because that is what the
+    /// capability and effect measurements of §14.9 and `cap_in_stream_state`
+    /// read.
+    pub suspends: bool,
 }
 
 impl FnSignature {
@@ -170,6 +177,7 @@ impl FnSignature {
             owner,
             symbol,
             clauses: clauses.clone(),
+            suspends: false,
         }
     }
 
@@ -711,17 +719,16 @@ impl TypeTable {
                     self.generics
                         .extend(f.generics.params.iter().map(|g| g.name()));
                     let symbol = qualified(module, &f.name.name);
-                    self.functions.insert(
+                    let mut signature = FnSignature::new_with_clauses(
+                        &f.generics,
+                        &f.params,
+                        &f.ret,
+                        &f.clauses,
+                        None,
                         symbol.clone(),
-                        FnSignature::new_with_clauses(
-                            &f.generics,
-                            &f.params,
-                            &f.ret,
-                            &f.clauses,
-                            None,
-                            symbol,
-                        ),
                     );
+                    signature.suspends = f.is_stream;
+                    self.functions.insert(symbol, signature);
                 }
                 ItemKind::Extern(b) => {
                     for f in &b.items {

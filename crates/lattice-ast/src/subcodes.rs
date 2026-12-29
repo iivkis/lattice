@@ -147,6 +147,7 @@ pub const ALL: &[&str] = &[
     "SOURCE_MISSING",
     "STDLIB_UNLINKED",
     "SUITE_FAILED",
+    "SUSPEND_UNEXECUTED",
     "TENSOR_SHAPE",
     "TERMINATOR_CONTEXT",
     "TEST_RESULT",
