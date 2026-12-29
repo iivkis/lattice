@@ -21,7 +21,7 @@
 предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
 со сравнением текста ловушки и числа шагов
 (`crates/lattice-vm/tests/op_semantics.rs`, 0.42 s). **Выборка** — прогон трёх
-исполнителей на девяти бенчмарках, 1305 тестах и 14 161 кейсе конформанса: она
+исполнителей на девяти бенчмарках, 1309 тестах и 14 161 кейсе конформанса: она
 ловит соединения (рёбра, кадры, арена, границы `Vec`), которых матрица не
 покрывает. Нативная нога держится на объявленном предположении, что LLVM верно
 реализует свой IR. Первый же прогон матрицы нашёл расхождение, которого не
@@ -30,9 +30,9 @@
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **197** `.rs` файлам |
+| `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **202** `.rs` файлам |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1305 passed, 0 failed, 88 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md` |
+| `cargo test --workspace --offline --all-targets` | **1309 passed, 0 failed, 88 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
 | `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |
@@ -42,9 +42,9 @@
 | `scripts/cross-check.sh` | **ok**: `lat test scripts/cross.lat --backend both` — 3/3 согласны, `tests/backend.rs` — 15 |
 | `cargo test -p lattice-vm --test op_semantics` | **2/2**: 11 операций × 169 пар операндов и 6 предикатов × 169 — машинный код против интерпретатора, равные значения, тексты ловушек и число шагов; `bit:Shl`/`bit:Shr` объявлены отказом эмиттера (`REFUSED`), а не совпадением |
 | `scripts/tri-check.sh` (выборка) | **ok**: девять бенчмарков, три исполнителя (`LAT_JIT=0`, `LAT_JIT=1`, `lat build --target llvm`) — stdout и статус совпали побайтово; машинный код обязателен у `arith`/`vec`/`vecset`/`deque`/`call`/`dom`/`fib` (`60000`/`80000`/`440002`/`20000`/`100000`/`79602`/`76616` шагов; `fib` — с J5), `string`/`structure` напечатаны непокрытыми; программа с переполнением умирает одинаково у vm и jit и сигналом у native (D-100) |
-| `scripts/cli-inventory.sh` | **ok**: `cli_inventory` 8/8, снятые флаги возвращают exit 2 |
-| `scripts/gates.sh` (полный прогон) | **passed=12 failed=0** за ~96 с |
-| Бюджет времени (2026-12-28) | **300 с — потолок на любую операцию**, и это проверяется, а не обещается: `tests/time_budget.rs` (4) читает лимиты из `scripts/gates.sh` и `.github/workflows/ci.yml` и падает на любом, что больше 300 с; `gates.sh` отказывает шагу с `GATE_SLOW_TIMEOUT=600` (exit 2). Замерено на двух ядрах: гейты **96 с**, CI job **87 с**, самый долгий единичный прогон — холодный `cargo test --workspace --all-targets` — **151 с** (87 с `rustc` + 64 с исполнения) |
+| `scripts/cli-inventory.sh` | **ok**: `cli_inventory` 9/9, снятые флаги возвращают exit 2 |
+| `scripts/gates.sh` (полный прогон) | **passed=12 failed=0** за **79–105 с** (два прогона 2026-12-29 на этой машине; на хосте с двумя ядрами было 96 с) |
+| Бюджет времени (2026-12-29) | **300 с — потолок на любую операцию**, и это проверяется, а не обещается: `tests/time_budget.rs` (4) читает лимиты из `scripts/gates.sh` и `.github/workflows/ci.yml` и падает на любом, что больше 300 с; `gates.sh` отказывает шагу с `GATE_SLOW_TIMEOUT=600` (exit 2). Замерено: гейты **79–105 с** на этой машине (2026-12-29) и **96 с** на хосте с двумя ядрами, CI job **87 с**, самый долгий единичный прогон — холодный `cargo test --workspace --all-targets` — **151 с** (87 с `rustc` + 64 с исполнения) |
 
 ## Доказательства по областям
 
@@ -98,7 +98,7 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 `both` называет несделанное сравнение. Сам вердикт `DIVERGED` закреплён
 юнит-тестом на `both_verdict`. Гейт: `scripts/cross-check.sh` (3/3 на
 `scripts/cross.lat` — арифметика, `String`, `Vec`), тесты
-`crates/lattice-cli/tests/backend.rs` (10).
+`crates/lattice-cli/tests/backend.rs` (15).
 
 ### CLI §15.2
 
@@ -169,11 +169,12 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 - «где scratch» — один ответ `lattice_tool::scratch::base` (`LAT_SCRATCH`
   переопределяет): в `lattice-cli/tests` ни одного `std::env::temp_dir` не
   осталось;
-- `expand/src/lower.rs` — **21524** строки в одном файле при 104 370 строках
+- `expand/src/lower.rs` — **21524** строки в одном файле при 107 187 строках
   `src/`, то есть по-прежнему вне §10.1 (файл за один контекст); распиловка —
   отдельная работа, а не побочный эффект правки;
-- хвосты D-89 на 2026-12-28: `_ => {}` — 92 места, `unwrap_or_default()` — 108,
-  глагол-подсказка в окне сообщения — у 55 из 277 мест `Diagnostic::new`.
+- хвосты D-89 на 2026-12-29: `_ => {}` — 93 места, `unwrap_or_default()` — 111,
+  глагол-подсказка в окне сообщения — у 55 из 277 мест (замер 2026-12-26; мест
+  `Diagnostic::new` на 2026-12-29 — 311, эвристика не перезамерялась).
 
 ## Что реализовано
 

@@ -57,7 +57,16 @@ architecture as a checked property rather than a review habit, and describes one
 language for both ends: validated C-ABI binds at the bottom, and — instead of a
 new syntax for HTML/CSS — a typed UI library whose layout invariants are
 obligations, delivered to a browser as `.latb` with an IDL-checked host ABI (the
-direction, not shipped: today the executor is the native one, D-49).
+direction, not shipped: one binary format and a host that grants rights, D-95;
+and no suspension driver yet, D-104).
+The language's own boundary is checked, not just declared: `lat audit-repo`
+runs `language-purity`, which requires the four crates §0.1(5) calls pure
+(`lattice-ast`, `lattice-parser`, `lattice-core`, `lattice-lir`) to contain
+none of ten consumer words — a framework or a product named in the core is a
+failed gate, not a style note. The domain *forms* the core does carry
+(`matmul` as an opcode, `#[diff]`, `chor` injecting `net`) are named in D-10,
+with the criterion that would close them (`docs/DIRECTION.md` §10.7).
+
 See [`docs/DIRECTION.md`](docs/DIRECTION.md) (Russian, like `STATUS.md`).
 
 ## Quick start

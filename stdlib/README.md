@@ -3,9 +3,11 @@
 The spec defines three layers with a strict dependency rule
 `core ← std ← stdx`.
 
-Measured 2026-12-27 on `main` (`47bca2e`): every existing `.lat` file in `core/`
-and `std/` passes `lat check`; `cargo test -p lattice-cli --test stdlib` and the
-full workspace run pass. The 20 `pow10` and 13 `factorial` valid table entries are
+Measured 2026-12-29 on `142a907`: all 12 `.lat` files in `core/` (7) and `std/`
+(5) pass `lat check`; `cargo test -p lattice-cli --test stdlib` and the full
+workspace run pass. (The first measurement of this table was 2026-12-27 on
+`main` at `47bca2e`; the numbers below have been re-checked against the current
+tree, not copied.) The 20 `pow10` and 13 `factorial` valid table entries are
 runtime-checked. This is not a claim of complete §12.4/§16 conformance.
 
 | Layer | Path | State in this repository |
@@ -26,6 +28,9 @@ that stops checking cannot be merged.
 | `core/result.lat` | `Result[T, E]`, `Either[L, R]`, `Ordering` |
 | `core/traits.lat` | `Copy`, `Send`, `Sync`, `Public`, `CAbi`, `Diff`, `Zeroize` (derived markers, §4.1) and `Clone`, `Free`, `Default`, `Eq`, `Ord`, `From`, `Into` |
 | `core/numeric.lat` | `is_even`, `is_odd`, `half`, `last_digit`, `abs_diff`, `mid`, `min_u64`, `max_u64` |
+| `core/fmt.lat` | `Formatter` and the `Display`/`Debug` contracts (§12.1); the sinks the formatting forms render into |
+| `core/hash.lat` | `Hasher`/`Hash` — deterministic structural hashing contracts (§12.1) |
+| `core/ser.lat` | `Serialize`/`Deserialize` and the `Serializer`/`Deserializer` sinks, plus `SerErrorKind`/`DeErrorKind` for the §12.2 data model |
 
 ## What `std` contains today
 
@@ -34,6 +39,8 @@ that stops checking cannot be merged.
 | `std/search.lat` | `linear_search`, `binary_search` — the halving loop is `meas(hi - lo, HALF)` over `inv(lo <= hi && hi <= n)` |
 | `std/sort.lat` | `swap_at`, `argmin`, `selection_sort` — two nested counting `fold`s, the inner one carrying the `m < n` fact that keeps `a[k]` in bounds |
 | `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table) |
+| `std/fmt.lat` | `to_string` — the derived `Debug` traversal wrapped as text (VM only today, D-65) |
+| `std/ser.lat` | `json` and `binary` — typed wrappers around the compiler's bounded `__lat_derive_*` traversal (leading comment says the empty schema is filled at the instantiated call) |
 
 Every loop that remains in this layer is verified: the invariant is proved at
 entry and proved inductive at each `next`, and the measure is proved non-negative

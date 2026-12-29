@@ -26,7 +26,7 @@ No result here is a §16 conformance claim.
 | 14.7 `uart_tx_byte` | `E5001/RAW_ESCAPE` (§7.1 refused, D-87) |
 | 14.8 `clean_users_service` | `E3005/CAP_MISSING` |
 | 14.9 `telegram_bot_step` | clean |
-| 14.10 `sqlite_zero_unsafe_basis` | clean |
+| 14.10 `sqlite_zero_unsafe_basis` | `unchecked` (the frontend accepts it; the §7.2 preflight cannot match a real `sqlite3.h` here — D-02/D-08) |
 | 14.11 | `E1002` (current parser gap) |
 | 14.12 | `E1002` (current parser gap) |
 
