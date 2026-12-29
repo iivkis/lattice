@@ -29,7 +29,7 @@ that stops checking cannot be merged.
 | `core/traits.lat` | `Copy`, `Send`, `Sync`, `Public`, `CAbi`, `Diff`, `Zeroize` (derived markers, §4.1) and `Clone`, `Free`, `Default`, `Eq`, `Ord`, `From`, `Into` |
 | `core/numeric.lat` | `is_even`, `is_odd`, `half`, `last_digit`, `abs_diff`, `mid`, `min_u64`, `max_u64` |
 | `core/fmt.lat` | `Formatter` and the `Display`/`Debug` contracts (§12.1); the sinks the formatting forms render into |
-| `core/hash.lat` | `Hasher`/`Hash` — deterministic structural hashing contracts (§12.1) — and `fnv1a32(&[u8]) -> u32`, the first pure §12.1 algorithm: a fold over the view whose accumulator is masked to 32 bits after every step, so the reduction is a mask and never an overflow (D-01.6, D-111) |
+| `core/hash.lat` | `Hasher`/`Hash` — deterministic structural hashing contracts (§12.1) — and `fnv1a32(&[u8]) -> u32`, the first pure §12.1 algorithm: a fold over the view whose accumulator is masked to 32 bits after every step, so the reduction is a mask and never an overflow (D-01.6, D-111, D-114: the final narrowing cast is discharged by the mask bound `x & m <= m` and needs no guard) |
 | `core/ser.lat` | `Serialize`/`Deserialize` and the `Serializer`/`Deserializer` sinks, plus `SerErrorKind`/`DeErrorKind` for the §12.2 data model |
 
 ## What `std` contains today

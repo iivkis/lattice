@@ -37,19 +37,20 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub fn fnv1a32(bytes: &[u8]) -> u32
   eff() cost(time <= 8 * (bytes.len() + 1), work <= 8 * (bytes.len() + 1), mem = 0)
 {
-  fold (i = 0u64, h = 2166136261u64)
+  let h = fold (i = 0u64, h = 2166136261u64)
     meas(bytes.len() - i, LINEAR) inv(i <= bytes.len()) init by lia
   {
     if i < bytes.len() {
       next i = i + 1u64,
            h = ((h ^ (bytes[i] as u64)) * 16777619u64) & 4294967295u64;
-    } else {
-      // `h` is masked after every step, so `h <= 4294967295` holds by
-      // construction and this guard always takes its first arm. The guard is
-      // written out because the checker cannot yet derive `x & m <= m` from a
-      // mask with a constant `m` (DEVIATIONS D-113); the narrowing cast inside it
-      // is discharged by the guard's own hypothesis.
-      done if h <= 4294967295u64 { h as u32 } else { 0u32 };
-    }
-  }
+    } else { done h; }
+  };
+  // The accumulator is already below `2^32` at the fold's exit — it is masked on
+  // every step — but the exit branch carries only the loop invariant, so the
+  // bound is *stated* here as the mask that produces it. Re-masking is exact
+  // (`h & 0xFFFF_FFFF == h` for an accumulator that was masked), and it makes the
+  // narrowing cast below discharge from the `x & m <= m` fact (D-114) instead of
+  // from a guard whose other arm would have to invent a value.
+  let masked = h & 4294967295u64;
+  masked as u32
 }

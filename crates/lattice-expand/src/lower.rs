@@ -9767,6 +9767,10 @@ impl<'a> Lowerer<'a> {
                 if self.lookup(&name.name).is_some() {
                     self.retire_value_facts(&name.name, name.span);
                 }
+                let value_ghost = match &op {
+                    Operand::Value(value) => Some(format!("#v{value}")),
+                    _ => None,
+                };
                 self.declare(&name.name, ty.clone(), op, label, false);
                 self.binding_span(&name.name, name.span);
                 self.push_binding_facts(&name.name, &ty);
@@ -9775,6 +9779,28 @@ impl<'a> Lowerer<'a> {
                         LinExpr::var(ghost_name(&name.name)),
                         LinExpr::var(format!("#v{projected}")),
                     );
+                }
+                // A binding of a computed value *is* that value, and when the
+                // value's ghost carries a bound narrower than its type's — the
+                // `x & m <= m` fact (D-114) — both the equality and the bound
+                // move to the name, so `let y = x & m; y as u32` and `a[y]` are
+                // provable. The equality is an ordinary ghost fact, so an
+                // assignment to the name retires it with everything else.
+                if let Some(symbol) = value_ghost {
+                    let propagated = self.ranges.get(&symbol).cloned();
+                    if let (Some((type_lo, type_hi)), Some(range)) =
+                        (fixed_integer_bounds(&ty), propagated)
+                    {
+                        let narrower = range.lo.is_some_and(|lo| lo > type_lo)
+                            || range.hi.is_some_and(|hi| hi < type_hi);
+                        if narrower {
+                            self.add_ghost_eq(
+                                LinExpr::var(ghost_name(&name.name)),
+                                LinExpr::var(symbol),
+                            );
+                            self.ranges.insert(ghost_name(&name.name), range);
+                        }
+                    }
                 }
             }
             Pattern::Wild(_) | Pattern::Range { .. } | Pattern::PathRange { .. } => {}
@@ -12592,6 +12618,32 @@ impl<'a> Lowerer<'a> {
                 let (ao, bo, oty) = self.unify_operands(&a, &b, span);
                 let kind = bit_kind_of(op).unwrap_or(lattice_ast::core::BitKind::And);
                 let v = self.emit(Op::Bit(kind, scalar_of(&oty)), vec![ao, bo], vec![]);
+                // `x & m <= m` for a constant mask `m`: `&` cannot set a bit that
+                // `m` clears, so the result is bounded by the mask whatever `x`
+                // is — a fact about the *operation*, not about the operands. It
+                // is stated about the SSA value, which is immutable, so it needs
+                // no invalidation. Without it a masked index (`w[i & 63]`) and a
+                // narrowing cast after a mask (`h & 0xFFFF_FFFF as u32`) were
+                // unprovable and had to be written as an explicit guard (D-114).
+                if BinOp::BitAnd == *op {
+                    if let Some(limit) = mask_limit(lhs, rhs, &oty) {
+                        let symbol = format!("#v{v}");
+                        let masked = LinExpr::var(symbol.clone());
+                        self.hyps.push(masked.clone().neg());
+                        if let Some(upper) = masked.checked_sub(&LinExpr::constant(limit)) {
+                            self.hyps.push(upper);
+                        }
+                        self.push_value_range_facts(symbol.clone(), &oty);
+                        self.ranges.insert(
+                            symbol,
+                            VarRange {
+                                lo: Some(0),
+                                hi: Some(limit),
+                                integer: true,
+                            },
+                        );
+                    }
+                }
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: oty,
@@ -21574,6 +21626,20 @@ fn bound_of(ty: &Type) -> Option<LinExpr> {
 /// underlying binding when it is a plain path.
 fn lin_of_expr(_recv: &Expr, index: &Expr) -> Option<LinExpr> {
     lin_of(index)
+}
+
+/// The upper bound a constant mask puts on `x & m`, when one operand of the
+/// `&` is a constant that fits the result type.
+///
+/// Only the constant side matters: `x & m <= m` holds for every bit pattern of
+/// `x`, signed or not, because `&` can only clear bits. A mask whose top bit is
+/// set for a *signed* type would make the signed value negative, so the bound is
+/// kept only while `m` is inside the type's own range.
+fn mask_limit(lhs: &Expr, rhs: &Expr, ty: &Type) -> Option<i128> {
+    let (_, max) = fixed_integer_bounds(ty)?;
+    let of = |e: &Expr| lin_of(e).and_then(|l| l.as_constant());
+    let mask = of(rhs).or_else(|| of(lhs))?;
+    (mask >= 0 && mask <= max).then_some(mask)
 }
 
 /// Short type name for debug dumps / diagnostics.
