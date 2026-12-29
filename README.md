@@ -258,6 +258,12 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   live `syntax` blocks, a capped build step, then the runtime seam — each hole
   with the output that shows it, plus the one state pattern the language can
   certify (Model–Msg–update–view) and a check per work item.
+- [`docs/AI.md`](docs/AI.md) — what "AI" is as a statement about a program: a
+  term whose cost, symmetry and derivative structure can be checked before a run.
+  It measures the three pillars against this tree today — the cost clause parses
+  and is not proved, quantified properties hold only over the arithmetic
+  fragment, and the differentiation crate has no pipeline stage — and it sets the
+  four stages that would make the claim checkable.
 - [`docs/JIT.md`](docs/JIT.md) — which kind of JIT this architecture can
   actually use (regional template JIT with registers, not copy-and-patch), what
   the literature says in numbers, and the staged plan with kill criteria.
