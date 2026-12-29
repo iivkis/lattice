@@ -263,6 +263,12 @@ pub struct TypeTable {
     /// enter this table as ordinary impl items, which lets the derive validator
     /// check field bounds without maintaining a second generator-specific list.
     pub trait_impls: std::collections::BTreeSet<(String, String)>,
+    /// `#[provider(k)]` traits, by capability kind (`docs/TESTABILITY.md` §2a).
+    ///
+    /// The trait of a kind is *declared*, not inferred from the kind's spelling:
+    /// the library already names them apart (`rand` is served by `Draw`), and a
+    /// naming rule would be a second convention to remember.
+    pub provider_traits: BTreeMap<String, String>,
     /// Traits requested on source declarations, used to distinguish a derived
     /// structural impl from a manual impl during instantiation checks.
     pub derived_impls: BTreeSet<(String, String)>,
@@ -760,6 +766,11 @@ impl TypeTable {
                     self.generics
                         .extend(tr.generics.params.iter().map(|g| g.name()));
                     let name = tr.name.name.clone();
+                    for attr in item.attrs.iter().filter(|a| a.name() == "provider") {
+                        for kind in provider_kinds(attr) {
+                            self.provider_traits.insert(kind, name.clone());
+                        }
+                    }
                     for item in &tr.items {
                         if let TraitItem::Fn(f) = item {
                             let mut generics = tr.generics.clone();
@@ -1901,6 +1912,25 @@ pub fn type_key(ty: &Type) -> String {
 }
 
 /// Name of the type constructor, ignoring arguments (`own`/`&` stripped).
+/// The kinds a `#[provider(k)]` attribute declares: one per flag or identifier
+/// argument, so `#[provider(fs, net)]` marks the trait as the provider of both.
+fn provider_kinds(attr: &lattice_ast::surface::Attr) -> Vec<String> {
+    use lattice_ast::surface::{AttrArg, AttrValue};
+    let lattice_ast::surface::Attr::Plain { args, .. } = attr else {
+        return Vec::new();
+    };
+    args.iter()
+        .filter_map(|a| match a {
+            AttrArg::Flag(id) => Some(id.name.clone()),
+            AttrArg::Lit(AttrValue::Ident(name)) => Some(name.clone()),
+            AttrArg::Lit(AttrValue::Str(name)) => Some(name.clone()),
+            AttrArg::Lit(AttrValue::Int(_))
+            | AttrArg::Lit(AttrValue::Float(_))
+            | AttrArg::NameValue(..) => None,
+        })
+        .collect()
+}
+
 pub fn head_name(ty: &Type) -> String {
     match &ty.kind {
         TypeKind::Own(inner) => head_name(inner),

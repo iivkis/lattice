@@ -3358,6 +3358,32 @@ impl Parser {
                 c.meas = self.parse_meas();
                 continue;
             }
+            if self.at_soft("provides") && self.nth(1).is_punct(Punct::LParen) {
+                self.bump();
+                self.expect(Punct::LParen);
+                while !self.at(Punct::RParen) && !self.at_eof() {
+                    let start = self.cur().span;
+                    let Some(kind) = self.ident() else {
+                        self.skip_to_sync();
+                        break;
+                    };
+                    self.expect(Punct::Eq);
+                    let Some(provider) = self.parse_path() else {
+                        self.skip_to_sync();
+                        break;
+                    };
+                    c.provides.push(Provide {
+                        span: start.join(provider.span),
+                        kind,
+                        provider,
+                    });
+                    if !self.eat(Punct::Comma) {
+                        break;
+                    }
+                }
+                self.expect(Punct::RParen);
+                continue;
+            }
             break;
         }
         c.span = start.join(self.cur().span);

@@ -280,6 +280,247 @@ fn walk_expr(
     }
 }
 
+/// The capability kinds a root provides: `provides(k = P, …)`.
+pub fn provided_kinds(decl: &FnDecl) -> EffectSet {
+    EffectSet::of(decl.clauses.provides.iter().map(|p| p.kind.name.clone()))
+}
+
+/// What `check_provides` needs to know, none of it derivable from the clause
+/// alone: whether the function is a root, the resolved trait/impl tables, and
+/// the declared effects of everything a call can name.
+pub struct ProvideContext<'a> {
+    pub is_root: bool,
+    pub types: &'a crate::types::TypeTable,
+    pub callees: &'a std::collections::BTreeMap<String, Vec<String>>,
+    pub binds: &'a std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// `provides` (`docs/TESTABILITY.md` §2a): the clause is allowed to lift the
+/// token requirement of a root, so it must pay for it. Four rejections, all
+/// `E3005`:
+///
+/// - `PROVIDES_SCOPE` — the clause is not on a root. A provider is a fact about
+///   the entry, not about a call: a non-root that could name one would be a
+///   second way to obtain a capability.
+/// - `PROVIDES_UNUSED` — the kind is not in the function's own `eff`. The clause
+///   would serve nothing.
+/// - `UNPROVIDED` — no trait is marked `#[provider(k)]`, the named type does not
+///   implement it, or the trait itself asks for `&Cap[k]` (a provider with the
+///   token it provides could reach the real world).
+/// - `PROVIDER_LEAK` — the root reaches `k` around the provider: it calls
+///   something whose declared effects contain `k` and that is not a method of the
+///   provider trait. The token is the only door to the world (`effects.rs`
+///   measurement in `docs/TESTABILITY.md` §2a), so a root that lifts its own
+///   token requirement *must* go through the provider, or the clause is a lie.
+pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnostic>) {
+    if decl.clauses.provides.is_empty() {
+        return;
+    }
+    if !ctx.is_root {
+        out.push(
+            Diagnostic::new(
+                ErrorCode::Capability,
+                decl.clauses.provides[0].span,
+                format!(
+                    "`provides` is only allowed on a root (`main`, `#[test]`, `#[export]`); `{}` is not one",
+                    decl.name.name
+                ),
+            )
+            .with_subcode("PROVIDES_SCOPE"),
+        );
+        return;
+    }
+    let declared: BTreeSet<String> = decl
+        .clauses
+        .eff
+        .as_ref()
+        .map(|e| e.caps.iter().map(|c| c.name.clone()).collect())
+        .unwrap_or_default();
+    let mut served: BTreeSet<String> = BTreeSet::new();
+    let mut traits: BTreeSet<String> = BTreeSet::new();
+    for entry in &decl.clauses.provides {
+        let kind = entry.kind.name.as_str();
+        if !declared.contains(kind) {
+            out.push(
+                Diagnostic::new(
+                    ErrorCode::Capability,
+                    entry.span,
+                    format!(
+                        "`provides({kind} = …)` names a kind `{}` does not declare in `eff`; nothing is served",
+                        decl.name.name
+                    ),
+                )
+                .with_subcode("PROVIDES_UNUSED"),
+            );
+            continue;
+        }
+        let Some(trait_name) = ctx.types.provider_traits.get(kind) else {
+            out.push(
+                Diagnostic::new(
+                    ErrorCode::Capability,
+                    entry.span,
+                    format!(
+                        "no trait is marked `#[provider({kind})]`, so no declaration in scope can serve `{kind}`"
+                    ),
+                )
+                .with_subcode("UNPROVIDED"),
+            );
+            continue;
+        };
+        let provider = entry
+            .provider
+            .segments
+            .last()
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        if !ctx
+            .types
+            .trait_impls
+            .contains(&(trait_name.clone(), provider.clone()))
+        {
+            out.push(
+                Diagnostic::new(
+                    ErrorCode::Capability,
+                    entry.span,
+                    format!(
+                        "`{provider}` does not implement `{trait_name}`, the provider trait of `{kind}`"
+                    ),
+                )
+                .with_subcode("UNPROVIDED"),
+            );
+            continue;
+        }
+        if let Some(methods) = ctx.types.trait_methods.get(trait_name) {
+            for (method, sig) in methods {
+                if sig
+                    .params
+                    .iter()
+                    .any(|p| p.ty().is_some_and(|ty| mentions_cap_of(ty, kind)))
+                {
+                    out.push(
+                        Diagnostic::new(
+                            ErrorCode::Capability,
+                            entry.span,
+                            format!(
+                                "`{trait_name}::{method}` takes `&Cap[{kind}]`, so a provider of `{kind}` could reach the real world; the provider trait may not take the token it provides"
+                            ),
+                        )
+                        .with_subcode("UNPROVIDED"),
+                    );
+                }
+            }
+            traits.insert(trait_name.clone());
+        }
+        served.insert(kind.to_string());
+    }
+    if served.is_empty() {
+        return;
+    }
+    // The provider is the only door: every call whose target declares a served
+    // kind must be a method of that kind's provider trait.
+    let method_of_trait = |name: &str| {
+        traits.iter().any(|t| {
+            ctx.types
+                .trait_methods
+                .get(t)
+                .is_some_and(|m| m.contains_key(name))
+        })
+    };
+    let body = &decl.body;
+    let mut effects_by_name: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (name, effs) in ctx.callees.iter().chain(ctx.binds.iter()) {
+        effects_by_name
+            .entry(name.clone())
+            .or_default()
+            .extend(effs.iter().cloned());
+    }
+    for sig in ctx.types.functions.values() {
+        let name = sig.symbol.rsplit("::").next().unwrap_or(&sig.symbol);
+        if let Some(eff) = &sig.clauses.eff {
+            effects_by_name
+                .entry(name.to_string())
+                .or_default()
+                .extend(eff.caps.iter().map(|c| c.name.clone()));
+        }
+    }
+    let mut leaks: Vec<(String, String, lattice_ast::Span)> = Vec::new();
+    crate::walk::visit_block(body, &mut |expr| {
+        let (name, span) = match &expr.kind {
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Path { path, .. } => match path.segments.last() {
+                    Some(last) => (last.name.clone(), expr.span),
+                    None => return,
+                },
+                _ => return,
+            },
+            ExprKind::MethodCall { name, .. } => (name.name.clone(), expr.span),
+            _ => return,
+        };
+        if method_of_trait(&name) {
+            return;
+        }
+        let Some(effs) = effects_by_name.get(&name) else {
+            return;
+        };
+        for kind in &served {
+            if effs.iter().any(|e| e == kind) {
+                leaks.push((name.clone(), kind.clone(), span));
+            }
+        }
+    });
+    for (name, kind, span) in leaks {
+        out.push(
+            Diagnostic::new(
+                ErrorCode::Capability,
+                span,
+                format!(
+                    "the root provides `{kind}` but calls `{name}`, which needs `{kind}` directly; a provided kind is reachable only through the methods of its provider trait"
+                ),
+            )
+            .with_subcode("PROVIDER_LEAK"),
+        );
+    }
+}
+
+/// Whether the type mentions `Cap[kind]` anywhere (a token for `kind`).
+fn mentions_cap_of(ty: &Type, kind: &str) -> bool {
+    match &ty.kind {
+        TypeKind::Own(inner) => mentions_cap_of(inner, kind),
+        TypeKind::Borrow { inner, .. } => mentions_cap_of(inner, kind),
+        TypeKind::Slice(inner) => mentions_cap_of(inner, kind),
+        TypeKind::Tuple(items) => items.iter().any(|t| mentions_cap_of(t, kind)),
+        TypeKind::Path { path, args } => {
+            let head = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+            if head == "Cap" {
+                return args.iter().any(|a| match a {
+                    lattice_ast::surface::TypeArg::Type(t) => match &t.kind {
+                        TypeKind::Path { path, args } => {
+                            args.is_empty() && path.segments.last().is_some_and(|s| s.name == kind)
+                        }
+                        _ => false,
+                    },
+                    _ => false,
+                });
+            }
+            args.iter().any(|a| match a {
+                lattice_ast::surface::TypeArg::Type(t) => mentions_cap_of(t, kind),
+                _ => false,
+            })
+        }
+        TypeKind::Impl(bounds) => bounds.iter().any(|b| {
+            b.args.iter().any(|a| match a {
+                lattice_ast::surface::TypeArg::Type(t) => mentions_cap_of(t, kind),
+                _ => false,
+            })
+        }),
+        TypeKind::Exists { ty, body, .. } => {
+            mentions_cap_of(ty, kind) || mentions_cap_of(body, kind)
+        }
+        TypeKind::Unit | TypeKind::Never => false,
+    }
+}
+
 /// Decide whether a declaration must declare `eff`.
 pub fn must_declare(entry: &ItemEntry, decl: &FnDecl) -> bool {
     if entry.vis.is_public() {

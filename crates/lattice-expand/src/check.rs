@@ -405,7 +405,24 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
             .find(module, &decl.name.name)
             .cloned()
             .unwrap_or_else(|| synth_entry(decl));
-        let reachable = effects::reachable_caps(decl);
+        // `provides` is the *root's* way to name what serves a kind: the kinds it
+        // provides count as reachable for that function, which is what lets a
+        // root declare `eff(k)` without a `&Cap[k]` — and `check_provides` (below)
+        // makes the clause pay for that by refusing any reach that bypasses the
+        // provider trait (`docs/TESTABILITY.md` §2a).
+        let mut reachable = effects::reachable_caps(decl);
+        let provided = item.has_attr("test") || item.has_attr("export") || decl.name.name == "main";
+        reachable.caps.extend(effects::provided_kinds(decl).caps);
+        effects::check_provides(
+            decl,
+            &effects::ProvideContext {
+                is_root: provided,
+                types: &types,
+                callees: &callees,
+                binds: &bind_effs,
+            },
+            &mut ex.diagnostics,
+        );
         let inferred = effects::infer_effects(decl, &callees, &bind_effs);
         let must = effects::must_declare(&entry, decl);
         match effects::check_fn_effects(decl, &inferred, &reachable, None, must, decl.span) {

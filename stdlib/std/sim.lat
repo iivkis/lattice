@@ -27,6 +27,11 @@ pub mod clock {
     /// A monotonic clock. Reading never mutates the provider, so the trait's
     /// receiver is `&self` and any provider that wants to advance keeps its own
     /// state.
+    ///
+    /// `#[provider(clock)]` is what makes this the trait a root's
+    /// `provides(clock = …)` may name (`docs/TESTABILITY.md` §2a): the kind and
+    /// its trait are associated by declaration, not by spelling.
+    #[provider(clock)]
     pub trait Clock {
         /// Nanoseconds since the epoch the provider was created with.
         fn now_nanos(&self) -> u64
@@ -71,7 +76,8 @@ pub fn main() -> i64
 pub mod rand {
     /// A source of pseudo-random words. The receiver is `&mut self` because a
     /// draw advances the source — the state is the provider's, not the
-    /// environment's.
+    /// environment's. `#[provider(rand)]`: served by `provides(rand = …)`.
+    #[provider(rand)]
     pub trait Draw {
         /// The next word.
         fn draw(&mut self) -> u64
