@@ -832,7 +832,7 @@ Soundness gates (§4–§7) are unconditional and are *not* part of this section
 | `E7009 PRIMITIVE_OBSESSION` | Float/int FSM state (`const` chains ≥3) instead of `enum`; >6 consecutive untyped scalar params without a struct/newtype. |
 | `E7012 DISCONNECTED` | Public function in a sealed module with no dataflow dependency on the module's anchor types/capability (ARCH-BASIS pass 2, dropped in 3.0.0; restored). |
 | `E7013 TRAP_SITE` | (3.0.4, §3.3) Undischarged operational trap site (`TRAP_OP`), or an explicit trap call (`trap`, `expect`, 3.0.6), reachable from a `pub` or `#[export]` function of a `kind = "lib"` package, or from any `#[export]` function (strict). The remedy is a checked form (`ok_or`, `unwrap_or_else`, `checked_*`, `get`). |
-| `E7014 TYPE_FORM` | (`docs/TYPES.md` §3 B) A type in a parameter, result or field position is in **normal form** when it is atomic (`()`, `bool`, `char`, `u8..u64`, `i8..i64`, `f16`, `bf16`, `f32`, `f64`, `Fin`, `Nat`, `Cap`, `Ptr`, `Region`, `LockLevel`, `CellTicket`, `Escrow`, `Mmio`, `&T`, `[T]`, `Arr[T, n]`, `Vec[T]`, `String`, a type parameter, `some`/`any` view) or a **name**: a `type`/`opaque type` declared in the module, applied to types. Anything else is one of two rejections: `/TYPE_BLOAT` when the canonical token count of the type text exceeds `[quality] type_budget` (default 24), `/TYPE_REPEAT` when the same canonical composite spelling is written more than once in one module. Both are POLICY (strict). The message MUST carry the patch — the `type` declaration that removes the finding, with parameters when the type mentions `Self` or a type parameter (an alias is expanded before checking, so the patch never changes the program, §2.4 `#H`) — and MUST NOT be raised when no declaration of the language could express the finding. |
+| `E7014 TYPE_FORM` | (`docs/TYPES.md` §3 B) A type in a parameter, result or field position is in **normal form** when it is atomic (`()`, `bool`, `char`, `u8..u64`, `i8..i64`, `f16`, `bf16`, `f32`, `f64`, `Fin`, `Nat`, `Cap`, `Ptr`, `Region`, `LockLevel`, `CellTicket`, `Escrow`, `Mmio`, `&T`, `[T]`, `Arr[T, n]`, `Vec[T]`, `String`, a type parameter, `some`/`any` view) or a **name**: a `type`/`opaque type` declared in the module, applied to types. Anything else is one of two rejections: `/TYPE_BLOAT` when the canonical token count of the type text exceeds `[quality] type_budget` (default 24), `/TYPE_REPEAT` when the same canonical composite spelling is written more than once in one module (a spelling that is nothing but a head applied to the enclosing item's own type parameters — `Result[T, E]` in two signatures of `fn a[T, E]` — is not a repetition: the only declaration for it renames parameters and hides no fact). Both are POLICY (strict). The message MUST carry the patch — the `type` declaration that removes the finding, with parameters when the type mentions `Self` or a type parameter (an alias is expanded before checking, so the patch never changes the program, §2.4 `#H`) — and MUST NOT be raised when no declaration of the language could express the finding. |
 
 Every linear memory type must implement `core::Free` (`eff ∅`); every OS/FFI handle `core::Close[Cap, Err]` or a consuming destructor under §7.2's drop contract. Returning `(err_enum, dummy)` instead of `Result` is `E7003`. **Traceability to ARCH-BASIS:** pass 1 (MEB) → `E7003`+`E7012`; pass 2 (TRIG) → `E7012`; pass 3 (DQFS) → `E7007`; pass 4 (skeleton) → `E7006`; pass 5 (AULE) → `E7004`+`E7008`. Normalisation tables are generated artifacts; two conforming implementations must produce identical verdicts for a given profile.
 
@@ -1509,6 +1509,7 @@ mod sql {
   opaque type Tx = SqliteDb;
 
   pub enum SqlErr { Busy, Constraint, IoErr, Schema }   // Schema: added in 3.0.6 (open_verified)
+  pub type SqlResult = Result[(), SqlErr];                 // §8: the spelling is written once
 
   #[bind(lib = "sqlite3", header = "sqlite3.h", cap = "sql")]
   extern "C" {
@@ -1551,7 +1552,7 @@ mod sql {
 
   fn exec_raw[const n: Nat](cap: &Cap[sql], db: own SqliteDb,
                             text: &Arr[u8, n])
-      -> (own SqliteDb, Result[(), SqlErr])
+      -> (own SqliteDb, SqlResult)
     requires n > 0 && n <= 2147483647
     eff(sql) cost(time <= 310200, work <= 310200, mem <= 3072)
   {
@@ -1585,7 +1586,7 @@ mod sql {
   }
 
   pub fn commit_tx(cap: &Cap[sql], tx: own Tx)
-      -> (own SqliteDb, Result[(), SqlErr])
+      -> (own SqliteDb, SqlResult)
     eff(sql) cost(time <= 310300, work <= 310300, mem <= 3072)
   {
     exec_raw(cap, tx.0, &Arr::from_static("COMMIT"))
