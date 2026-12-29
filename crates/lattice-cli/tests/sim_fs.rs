@@ -246,6 +246,43 @@ fn a_provided_kind_the_root_does_not_want_is_a_dead_clause() {
 }
 
 #[test]
+fn a_copy_field_of_an_entry_reads_without_spending_the_entry() {
+    // D-120: `is_dir` is a plain `bool`, so reading it is a copy, not a move of
+    // the entry — before the fix the read spent `e` and every later use was
+    // `E3001/DOUBLE_CONSUME`, which is why this provider's own code had to look
+    // at the flag through a borrowed method receiver. The nested form
+    // (`m.a.is_dir`) reads the same way through two owning aggregates.
+    let src = "use std::sim::fs::drop_mem;
+use std::sim::fs::file;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem <= 32)
+{
+  let e = file(\"a.txt\", 50u64);
+  let d = e.is_dir;
+  let n = e.bytes.len();
+  e.free();
+  let m = mem(
+    file(\"x\", 1u64),
+    file(\"y\", 2u64),
+    file(\"z\", 3u64),
+    file(\"w\", 4u64)
+  );
+  let slot_dir = m.a.is_dir;
+  drop_mem(m);
+  if d { 1 } else { if n == 50u64 && !slot_dir { 0 } else { 2 } }
+}
+";
+    let p = program("copy-field", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
+
+#[test]
 fn the_library_declares_the_kind_and_the_trait() {
     // The association is a declaration, not a spelling: nothing derives `fs`
     // from `Fs`, and nothing derives the provider type from the method name.

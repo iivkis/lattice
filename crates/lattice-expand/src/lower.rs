@@ -17547,6 +17547,26 @@ impl<'a> Lowerer<'a> {
         Some((variant.to_string(), index, substitute(field_ty, &subs)))
     }
 
+    /// The type a field read would produce, computed without lowering the
+    /// receiver: the declared field type with the receiver's generic arguments
+    /// substituted, or a named enum payload field. `None` means the checker
+    /// cannot name the field's type here (unknown receiver shape, ambiguous
+    /// enum field) — callers must not guess `Copy` from that.
+    fn field_result_type(&self, ty: &Type, name: &str) -> Option<Type> {
+        let head = head_name(ty);
+        if let Some(info) = self.table.structs.get(&head) {
+            let field = info.fields.iter().find(|(n, _)| n == name)?.1.clone();
+            let subs = info
+                .generic_arities
+                .iter()
+                .zip(type_args(ty))
+                .map(|(n, a)| (n.clone(), a.clone()))
+                .collect();
+            return Some(substitute(&field, &subs));
+        }
+        self.named_enum_field(ty, name).map(|(_, _, t)| t)
+    }
+
     fn lower_field(
         &mut self,
         recv: &Expr,
@@ -17554,11 +17574,20 @@ impl<'a> Lowerer<'a> {
         span: Span,
         borrow: bool,
     ) -> Result<Typed, Diagnostic> {
-        let t = if borrow
-            || self
-                .receiver_type(recv)
-                .is_some_and(|ty| !self.table.owns(&ty))
-        {
+        // Whether reading this field consumes the receiver is decided by the
+        // FIELD's type, not the receiver's (DEVIATIONS D-120): a `Copy` field
+        // (a scalar, a view, an all-`Copy` aggregate) is copied out and the
+        // owner stays live, even when another field owns a `Vec`. Only a field
+        // whose type itself owns a value moves — reading it is a partial move,
+        // after which the whole owner is spent, exactly as before. An unknown
+        // field type keeps the consuming path: reject-only means not guessing.
+        let copies_field = self.receiver_type(recv).is_some_and(|ty| {
+            !self.table.owns(&ty)
+                || self
+                    .field_result_type(&ty, name)
+                    .is_some_and(|f| !self.table.owns(&f))
+        });
+        let t = if borrow || copies_field {
             self.lower_borrowed_receiver(recv)?
         } else {
             self.lower_expr(recv)?

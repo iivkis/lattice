@@ -378,30 +378,111 @@ pub fn f(n: u64) -> u64
     );
 }
 
-/// A struct with an owned field is not `Copy`, so reading it twice is a double
-/// consume — the `Copy` derivation is not "structs are fine".
+/// Reading a `Copy` field copies it, even when a sibling field owns a value
+/// (DEVIATIONS D-120): whether a field read consumes the owner is decided by
+/// the field's type, not the receiver's. This used to reject the second read
+/// as a double consume (`E3001`), which forced `std::sim::fs::Entry` readers
+/// onto a method just to look at a `bool`.
 #[test]
-fn a_struct_with_an_owned_field_is_consumed_on_use() {
-    assert_rejected(
-        "own_field_struct",
+fn a_copy_field_of_a_struct_with_an_owned_field_copies() {
+    assert_accepted(
+        "copy_field_of_owning_struct",
         r#"
-pub struct Holder { buf: own StringBuf[16], n: u64 }
+#[derive(Free)]
+pub struct Q { pub flag: bool, pub n: u64, pub data: own Vec[u8] }
 
-pub fn mk() -> own Holder
-  eff() cost(time <= 4, work <= 4, mem = 0)
+pub fn f() -> i64
+  eff() cost(time <= 32, work <= 32, mem <= 32)
 {
-  Holder { buf: StringBuf::new(), n: 1 }
+  let mut d: own Vec[u8] = Vec::new();
+  d.push(3u8);
+  let q = Q { flag: true, n: 41u64, data: d };
+  let a = q.n;
+  let b = q.n;
+  let fl = q.flag;
+  let len = q.data.len();
+  q.free();
+  if fl && a + b + len == 83u64 { 1 } else { 0 }
+}
+"#,
+    );
 }
 
-pub fn f() -> u64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+/// The whole owner is still spent by a whole use: freeing twice rejects, even
+/// after a `Copy` field was read in between (D-120 changes field reads, not
+/// whole-value consumption).
+#[test]
+fn using_the_whole_owning_struct_twice_still_rejects() {
+    assert_rejected(
+        "owning_struct_twice",
+        r#"
+#[derive(Free)]
+pub struct Q { pub flag: bool, pub data: own Vec[u8] }
+
+pub fn f() -> i64
+  eff() cost(time <= 32, work <= 32, mem <= 32)
 {
-  let h = mk();
-  let a = h.n;
-  let b = h.n;
-  a + b
+  let mut d: own Vec[u8] = Vec::new();
+  d.push(3u8);
+  let q = Q { flag: true, data: d };
+  let fl = q.flag;
+  q.free();
+  q.free();
+  if fl { 1 } else { 0 }
 }
 "#,
         "E3001",
+    );
+}
+
+/// Moving an owned field out is a partial move and still spends the owner:
+/// after `let d = q.data` the aggregate no longer exists as a whole (D-120
+/// does not relax this — no disjoint-field tracking, reject-only).
+#[test]
+fn moving_an_owned_field_out_still_spends_the_owner() {
+    assert_rejected(
+        "partial_move_spends_owner",
+        r#"
+#[derive(Free)]
+pub struct Q { pub flag: bool, pub data: own Vec[u8] }
+
+pub fn f() -> i64
+  eff() cost(time <= 32, work <= 32, mem <= 32)
+{
+  let mut d: own Vec[u8] = Vec::new();
+  d.push(3u8);
+  let q = Q { flag: true, data: d };
+  let moved = q.data;
+  q.free();
+  let _ = moved;
+  0
+}
+"#,
+        "E3001",
+    );
+}
+
+/// A view field copies like any `Copy` field, but it is still a view: freeing
+/// the owner expires it (D-67, unchanged by D-120).
+#[test]
+fn a_view_field_read_still_expires_with_its_owner() {
+    assert_rejected(
+        "view_field_expiry",
+        r#"
+#[derive(Free)]
+pub struct Named { pub name: &str, pub data: own Vec[u8] }
+
+pub fn f() -> i64
+  eff() cost(time <= 32, work <= 32, mem <= 32)
+{
+  let mut d: own Vec[u8] = Vec::new();
+  d.push(3u8);
+  let q = Named { name: "hi", data: d };
+  let nm = q.name;
+  q.free();
+  if nm == "hi" { 1 } else { 0 }
+}
+"#,
+        "VIEW_EXPIRY",
     );
 }
