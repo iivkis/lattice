@@ -78,6 +78,26 @@ impl Analyzed {
 /// `Fin` return differently from the LIR backend.
 pub fn layout_env(expansion: &Expansion) -> LayoutEnv {
     let mut layout = LayoutEnv::default();
+    // Qualified keys first (D-119): erasure resolves a type by its rendered
+    // path before its head, so two same-spelled types in different modules
+    // carry different layouts. Bare entries follow for bare spellings, and
+    // standard types also fill their bare slot when a user type of the same
+    // name suppressed the bare fallback map — a bare spelling in a standard
+    // signature still denotes the standard type.
+    for (name, info) in &expansion.types.qualified_enums {
+        layout.add_enum(name.clone(), info.variants.clone());
+        layout.add_enum_generics(name.clone(), info.generics.clone());
+    }
+    for (name, s) in &expansion.types.qualified_structs {
+        layout.add_named_struct(
+            name.clone(),
+            if s.repr_c { Repr::C } else { Repr::None },
+            s.fields.clone(),
+        );
+        layout
+            .struct_generics
+            .insert(name.clone(), s.generic_arities.clone());
+    }
     for (name, info) in &expansion.types.enums {
         layout.add_enum(name.clone(), info.variants.clone());
         layout.add_enum_generics(name.clone(), info.generics.clone());
@@ -91,6 +111,31 @@ pub fn layout_env(expansion: &Expansion) -> LayoutEnv {
         layout
             .struct_generics
             .insert(name.clone(), s.generic_arities.clone());
+    }
+    for (name, info) in &expansion.types.qualified_enums {
+        if name.starts_with("std::") || name.starts_with("core::") {
+            let bare = name.rsplit("::").next().unwrap_or(name);
+            if !layout.enum_variants.contains_key(bare) {
+                layout.add_enum(bare.to_string(), info.variants.clone());
+                layout.add_enum_generics(bare.to_string(), info.generics.clone());
+            }
+        }
+    }
+    for (name, s) in &expansion.types.qualified_structs {
+        if name.starts_with("std::") || name.starts_with("core::") {
+            let bare = name.rsplit("::").next().unwrap_or(name);
+            if !layout.structs.contains_key(bare) {
+                layout.add_named_struct(
+                    bare.to_string(),
+                    if s.repr_c { Repr::C } else { Repr::None },
+                    s.fields.clone(),
+                );
+                layout
+                    .struct_generics
+                    .entry(bare.to_string())
+                    .or_insert_with(|| s.generic_arities.clone());
+            }
+        }
     }
     layout
 }

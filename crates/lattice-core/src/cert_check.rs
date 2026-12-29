@@ -1385,7 +1385,16 @@ pub struct EnumDef {
 fn render_type(ty: &lattice_ast::surface::Type) -> String {
     match &ty.kind {
         lattice_ast::surface::TypeKind::Path { path, .. } => {
-            path.last().map(|i| i.name.clone()).unwrap_or_default()
+            // The full rendered path, not the last segment (D-119): a
+            // declaration is found under the name its spelling renders to
+            // (`inner::Mem`), and two types that merely share a spelling in
+            // different modules derive different facts. Builtin heads are
+            // matched on the last segment by the callers.
+            path.segments
+                .iter()
+                .map(|i| i.name.clone())
+                .collect::<Vec<_>>()
+                .join("::")
         }
         lattice_ast::surface::TypeKind::Slice(_) => "[T]".into(),
         lattice_ast::surface::TypeKind::Tuple(_) => "(tuple)".into(),
@@ -1434,7 +1443,8 @@ pub fn derive_predicate(
 ) -> Option<PredicateCert> {
     use lattice_ast::surface::TypeKind;
     let head = render_type(ty);
-    let is_scalar = SCALARS.contains(&head.as_str());
+    let last = head.rsplit("::").next().unwrap_or(&head);
+    let is_scalar = SCALARS.contains(&last);
     if pred == "Copy" && matches!(&ty.kind, TypeKind::Borrow { mutable: true, .. }) {
         // §4.1/3.0.4: a unique mutable borrow is moved or implicitly
         // reborrowed; it is never copied like a shared `&T`.
@@ -1455,7 +1465,7 @@ pub fn derive_predicate(
                 if is_scalar {
                     return Some(PredicateCert::Scalar);
                 }
-                match head.as_str() {
+                match last {
                     // §4.2: `Result[T,E]` is linear exactly when `T` or `E` is;
                     // the same payload rule decides `Option[T]` and
                     // `Either[L,R]`. Without it a `Result[u64,u64]` binding was
@@ -1499,8 +1509,11 @@ pub fn derive_predicate(
                                 }
                             }
                             Some(PredicateCert::Enum(subs))
-                        } else if env.opaque_facts.contains_key(&head) {
-                            let facts = env.opaque_facts.get(&head)?;
+                        } else if let Some(facts) = env
+                            .opaque_facts
+                            .get(&head)
+                            .or_else(|| env.opaque_facts.get(last))
+                        {
                             if facts.iter().any(|f| f == pred) {
                                 Some(PredicateCert::OpaqueFact(pred.to_string()))
                             } else {
@@ -1527,14 +1540,14 @@ pub fn derive_predicate(
                 Some(PredicateCert::Aggregate(subs))
             }
             TypeKind::Path { args, .. } => {
-                if is_scalar || head == "&str" {
+                if is_scalar || last == "&str" {
                     return Some(PredicateCert::Scalar);
                 }
                 let arg0 = args.first().and_then(|a| match a {
                     lattice_ast::surface::TypeArg::Type(t) => Some(t),
                     _ => None,
                 });
-                match head.as_str() {
+                match last {
                     "Ptr" | "Region" | "LockLevel" | "Mmio" | "CellTicket" => None,
                     "Arc" => {
                         let inner = arg0?;
@@ -1554,8 +1567,11 @@ pub fn derive_predicate(
                                 subs.push((name.clone(), derive_predicate(env, fty, pred)?));
                             }
                             Some(PredicateCert::Aggregate(subs))
-                        } else if env.opaque_facts.contains_key(&head) {
-                            let facts = env.opaque_facts.get(&head)?;
+                        } else if let Some(facts) = env
+                            .opaque_facts
+                            .get(&head)
+                            .or_else(|| env.opaque_facts.get(last))
+                        {
                             if facts
                                 .iter()
                                 .any(|f| f == pred || (f == "thread_safe" && pred == "Send"))
@@ -1589,7 +1605,7 @@ fn type_contains(head: &str, env: &TypeDefEnv, needle: &str, depth: usize) -> bo
     if depth > 32 {
         return false;
     }
-    if head == needle {
+    if head.rsplit("::").next() == Some(needle) {
         return true;
     }
     if let Some(s) = env.structs.get(head) {

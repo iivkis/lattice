@@ -56,7 +56,10 @@ impl CStruct {
 fn c_structs(layout: &LayoutEnv) -> BTreeMap<String, CStruct> {
     let mut out = BTreeMap::new();
     for (name, (repr, fields)) in &layout.structs {
-        if *repr != Repr::C {
+        // A qualified layout key has no C spelling (`typedef struct
+        // inner::Mem` is not C); module `repr(C)` types keep their layout
+        // for erasure and execution but get no C declaration (D-119).
+        if *repr != Repr::C || name.contains("::") {
             continue;
         }
         let mut c_fields = Vec::new();

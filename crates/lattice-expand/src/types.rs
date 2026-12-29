@@ -238,6 +238,12 @@ pub struct TypeTable {
     pub own_methods: BTreeSet<String>,
     pub structs: BTreeMap<String, StructInfo>,
     pub enums: BTreeMap<String, EnumInfo>,
+    /// Declared structs/enums by qualified name (`inner::Mem`,
+    /// `std::sim::fs::Mem`, `Mem` at the root) — D-119. The bare maps above
+    /// keep only root declarations and bare standard fallbacks, so two types
+    /// that merely share a spelling are never one entry.
+    pub qualified_structs: BTreeMap<String, StructInfo>,
+    pub qualified_enums: BTreeMap<String, EnumInfo>,
     pub aliases: BTreeMap<String, Type>,
     /// `#[foreign(...)]` predicates for opaque handles: (thread_safe, c_type)
     pub foreign: BTreeMap<String, ForeignInfo>,
@@ -377,6 +383,85 @@ fn ret_type_of(ret: &Option<RetTy>) -> Type {
 }
 
 impl TypeTable {
+    /// Collect every declared struct/enum with the module it was declared in
+    /// (D-119): the qualified maps key by that module, and the bare-name maps
+    /// keep only root declarations, so a nested `Mem` and `std::sim::fs::Mem`
+    /// are different types instead of one first-wins entry. Derived-trait
+    /// registration uses the same qualified key.
+    fn collect_declared_types(&mut self, items: &[Item], module: &[String]) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Struct(s) => {
+                    let key = qualified(module, &s.name.name);
+                    let info = StructInfo {
+                        name: s.name.name.clone(),
+                        fields: s
+                            .fields
+                            .iter()
+                            .map(|f| (f.name.name.clone(), f.ty.clone()))
+                            .collect(),
+                        repr_c: has_repr_c(&item.attrs),
+                        is_opaque: false,
+                        generic_arities: s.generics.params.iter().map(|p| p.name()).collect(),
+                    };
+                    self.qualified_structs
+                        .entry(key.clone())
+                        .or_insert_with(|| info.clone());
+                    if module.is_empty() {
+                        self.structs.entry(key.clone()).or_insert(info);
+                    }
+                    for trait_name in crate::derive::derived_trait_names(item) {
+                        self.derived_impls.insert((trait_name, key.clone()));
+                    }
+                }
+                ItemKind::Enum(e) => {
+                    let key = qualified(module, &e.name.name);
+                    let info = EnumInfo {
+                        name: e.name.name.clone(),
+                        variants: e
+                            .variants
+                            .iter()
+                            .map(|v| (v.name.name.clone(), v.payload_types()))
+                            .collect(),
+                        repr_c: has_repr_c(&item.attrs),
+                        generics: e.generics.params.iter().map(|p| p.name()).collect(),
+                        variant_fields: e
+                            .variants
+                            .iter()
+                            .filter(|v| v.named)
+                            .map(|v| {
+                                (
+                                    v.name.name.clone(),
+                                    v.fields
+                                        .iter()
+                                        .map(|f| (f.name.name.clone(), f.ty.clone()))
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                    };
+                    self.qualified_enums
+                        .entry(key.clone())
+                        .or_insert_with(|| info.clone());
+                    if module.is_empty() {
+                        self.enums.entry(key.clone()).or_insert(info);
+                    }
+                    for trait_name in crate::derive::derived_trait_names(item) {
+                        self.derived_impls.insert((trait_name, key.clone()));
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        let mut child = module.to_vec();
+                        child.push(m.name.name.clone());
+                        self.collect_declared_types(inner, &child);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Builds the table from already-resolved items. Duplicate definitions are
     /// reported by name resolution (`E1004/DUPLICATE_ITEM`) before this runs, so
     /// the first definition wins here and nothing is diagnosed a second time.
@@ -384,6 +469,7 @@ impl TypeTable {
         let mut t = TypeTable::default();
         t.collect_functions(items, &[]);
         t.collect_diff_laws(items, &[]);
+        t.collect_declared_types(items, &[]);
         for item in items {
             if matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_)) {
                 let name = match &item.kind {
@@ -519,12 +605,10 @@ impl TypeTable {
                 ItemKind::Mod(m) => {
                     if let Some(inner) = &m.items {
                         let sub = TypeTable::build(inner);
-                        for (k, v) in sub.structs {
-                            t.structs.entry(k).or_insert(v);
-                        }
-                        for (k, v) in sub.enums {
-                            t.enums.entry(k).or_insert(v);
-                        }
+                        // Struct/enum declarations were already collected with
+                        // their modules by `collect_declared_types`; merging the
+                        // subtable's bare-name maps would flatten `inner::Mem`
+                        // and the standard fallback into one `Mem` (D-119).
                         for (k, v) in sub.aliases {
                             t.aliases.entry(k).or_insert(v);
                         }
@@ -579,19 +663,20 @@ impl TypeTable {
                     lattice_ast::surface::Ident::new(n, lattice_ast::Span::dummy()),
                 ))
             };
-            t.enums.insert(
-                name.to_string(),
-                EnumInfo {
-                    name: name.to_string(),
-                    variants: variants
-                        .into_iter()
-                        .map(|(v, ps)| (v.to_string(), ps.into_iter().map(ty).collect()))
-                        .collect(),
-                    repr_c: false,
-                    generics: generics.into_iter().map(String::from).collect(),
-                    variant_fields: BTreeMap::new(),
-                },
-            );
+            let info = EnumInfo {
+                name: name.to_string(),
+                variants: variants
+                    .into_iter()
+                    .map(|(v, ps)| (v.to_string(), ps.into_iter().map(ty).collect()))
+                    .collect(),
+                repr_c: false,
+                generics: generics.into_iter().map(String::from).collect(),
+                variant_fields: BTreeMap::new(),
+            };
+            t.qualified_enums
+                .entry(name.to_string())
+                .or_insert_with(|| info.clone());
+            t.enums.insert(name.to_string(), info);
         }
         let mut schema_builder = crate::derive_schema::SchemaBuilder::new(items);
         for item in items {
@@ -622,53 +707,83 @@ impl TypeTable {
 
     /// Standard sink/error types participate in layout even when the user
     /// program only mentions them through a standard function signature.
-    /// User declarations win: this is a fallback for names not already in the
-    /// current module, not a second definition of a user type.
+    /// They register under their real module (`std::sim::fs::Mem`), and under
+    /// the bare name only when the program declares no type of that name in
+    /// any module: the bare fallback must never become a user type that
+    /// merely shares the spelling, nor shadow one (D-119).
     fn register_standard_types(&mut self) {
-        for item in standard_type_items() {
+        // Linked standard items are part of `items` when the program is
+        // lowered whole; their declarations are not user names and must not
+        // suppress the bare fallback for themselves.
+        let is_user_key = |k: &String| {
+            !(k == "std" || k == "core" || k.starts_with("std::") || k.starts_with("core::"))
+        };
+        let user_struct_names: BTreeSet<String> = self
+            .qualified_structs
+            .keys()
+            .filter(|k| is_user_key(k))
+            .map(|k| k.rsplit("::").next().unwrap_or(k).to_string())
+            .collect();
+        let user_enum_names: BTreeSet<String> = self
+            .qualified_enums
+            .keys()
+            .filter(|k| is_user_key(k))
+            .map(|k| k.rsplit("::").next().unwrap_or(k).to_string())
+            .collect();
+        for (module, item) in standard_type_items() {
             match item.kind {
                 ItemKind::Enum(e) => {
-                    self.enums
-                        .entry(e.name.name.clone())
-                        .or_insert_with(|| EnumInfo {
-                            name: e.name.name.clone(),
-                            variants: e
-                                .variants
-                                .iter()
-                                .map(|v| (v.name.name.clone(), v.payload_types()))
-                                .collect(),
-                            repr_c: false,
-                            generics: e.generics.params.iter().map(|p| p.name()).collect(),
-                            variant_fields: e
-                                .variants
-                                .iter()
-                                .filter(|v| v.named)
-                                .map(|v| {
-                                    (
-                                        v.name.name.clone(),
-                                        v.fields
-                                            .iter()
-                                            .map(|f| (f.name.name.clone(), f.ty.clone()))
-                                            .collect(),
-                                    )
-                                })
-                                .collect(),
-                        });
+                    let info = EnumInfo {
+                        name: e.name.name.clone(),
+                        variants: e
+                            .variants
+                            .iter()
+                            .map(|v| (v.name.name.clone(), v.payload_types()))
+                            .collect(),
+                        repr_c: false,
+                        generics: e.generics.params.iter().map(|p| p.name()).collect(),
+                        variant_fields: e
+                            .variants
+                            .iter()
+                            .filter(|v| v.named)
+                            .map(|v| {
+                                (
+                                    v.name.name.clone(),
+                                    v.fields
+                                        .iter()
+                                        .map(|f| (f.name.name.clone(), f.ty.clone()))
+                                        .collect(),
+                                )
+                            })
+                            .collect(),
+                    };
+                    let bare = e.name.name.clone();
+                    self.qualified_enums
+                        .entry(qualified(&module, &bare))
+                        .or_insert_with(|| info.clone());
+                    if !user_enum_names.contains(&bare) {
+                        self.enums.entry(bare).or_insert(info);
+                    }
                 }
                 ItemKind::Struct(s) => {
-                    self.structs
-                        .entry(s.name.name.clone())
-                        .or_insert_with(|| StructInfo {
-                            name: s.name.name.clone(),
-                            fields: s
-                                .fields
-                                .iter()
-                                .map(|f| (f.name.name.clone(), f.ty.clone()))
-                                .collect(),
-                            repr_c: false,
-                            is_opaque: false,
-                            generic_arities: s.generics.params.iter().map(|p| p.name()).collect(),
-                        });
+                    let info = StructInfo {
+                        name: s.name.name.clone(),
+                        fields: s
+                            .fields
+                            .iter()
+                            .map(|f| (f.name.name.clone(), f.ty.clone()))
+                            .collect(),
+                        repr_c: false,
+                        is_opaque: false,
+                        generic_arities: s.generics.params.iter().map(|p| p.name()).collect(),
+                    };
+                    let bare = s.name.name.clone();
+                    self.qualified_structs
+                        .entry(qualified(&module, &bare))
+                        .or_insert_with(|| info.clone());
+                    if !user_struct_names.contains(&bare) {
+                        self.structs.entry(bare).or_insert(info);
+                    }
                 }
                 _ => {}
             }
@@ -1178,7 +1293,10 @@ impl TypeTable {
     /// Resolve a nominal type or alias for a constructor call.
     pub fn constructor(&self, path: &Path) -> Option<Type> {
         let name = path.segments.last()?.name.as_str();
-        if self.structs.contains_key(name)
+        let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
+        if self.struct_for_segments(&segs, &[]).is_some()
+            || self.enum_for_segments(&segs, &[]).is_some()
+            || self.structs.contains_key(name)
             || self.opaque.contains_key(name)
             || self.foreign.contains_key(name)
             || self.aliases.contains_key(name)
@@ -1199,6 +1317,227 @@ impl TypeTable {
             return Some(Type::path(path.clone()));
         }
         None
+    }
+
+    /// The qualified path a bare name was imported as in `module`
+    /// (`use std::sim::fs::Mem`, `use std::sim::fs::Mem as M`,
+    /// `use std::sim::fs::{Mem}`), if any. Hash-pinned imports do not
+    /// participate, matching function resolution.
+    fn use_path_for(&self, module: &[String], name: &str) -> Option<String> {
+        for u in self.uses.get(module)? {
+            if u.hash.is_some() {
+                continue;
+            }
+            if u.group.iter().any(|i| i.name == name) {
+                if let Some(p) = &u.path {
+                    return Some(format!("{}::{name}", p.text()));
+                }
+                continue;
+            }
+            if let Some(p) = &u.path {
+                let alias = u
+                    .alias
+                    .as_ref()
+                    .map(|i| i.name.as_str())
+                    .or_else(|| p.segments.last().map(|i| i.name.as_str()));
+                if alias == Some(name) {
+                    return Some(p.text());
+                }
+            }
+        }
+        None
+    }
+
+    /// The map key a type path resolves to as seen from `module` (D-119):
+    /// full qualified spelling; relative to the enclosing module; a `use`
+    /// import (whole path, or the first segment of one); the bare root /
+    /// standard fallback map; and, for a bare name only, the single qualified
+    /// declaration of that name when there is exactly one (the linked
+    /// standard type). Two declarations sharing a spelling are ambiguous —
+    /// never first-wins: that flattening is the mine this replaces.
+    fn resolve_type_key<T>(
+        &self,
+        segs: &[String],
+        module: &[String],
+        qualified: &BTreeMap<String, T>,
+        bare: &BTreeMap<String, T>,
+    ) -> Option<String> {
+        if segs.len() > 1 {
+            let full = segs.join("::");
+            if qualified.contains_key(&full) {
+                return Some(full);
+            }
+            if !module.is_empty() {
+                let key = format!("{}::{full}", module.join("::"));
+                if qualified.contains_key(&key) {
+                    return Some(key);
+                }
+            }
+            if let Some(base) = self.use_path_for(module, &segs[0]) {
+                let key = format!("{base}::{}", segs[1..].join("::"));
+                if qualified.contains_key(&key) {
+                    return Some(key);
+                }
+            }
+            return None;
+        }
+        let last = segs.first()?;
+        if !module.is_empty() {
+            let key = format!("{}::{last}", module.join("::"));
+            if qualified.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        if let Some(target) = self.use_path_for(module, last) {
+            if qualified.contains_key(&target) {
+                return Some(target);
+            }
+        }
+        if qualified.contains_key(last) {
+            return Some(last.clone());
+        }
+        if bare.contains_key(last) {
+            // A bare-map entry beyond the exact qualified key is a standard
+            // fallback: report the standard type's qualified key so identity
+            // agrees with qualified spellings of the same declaration
+            // (`JsonError` and `std::ser::json::JsonError` are one type).
+            let mut std_found: Option<String> = None;
+            for key in qualified.keys() {
+                if (key.starts_with("std::") || key.starts_with("core::"))
+                    && key.rsplit("::").next() == Some(last.as_str())
+                {
+                    if std_found.is_some() {
+                        return Some(last.clone());
+                    }
+                    std_found = Some(key.clone());
+                }
+            }
+            return std_found.or_else(|| Some(last.clone()));
+        }
+        // Ambiguous by spelling alone when several modules declare the
+        // name. A bare name in a standard signature still denotes the
+        // standard type it was written inside (`Mem` in `std::sim::fs`), so
+        // a unique standard candidate wins; user spellings in scope
+        // resolve earlier (module prefix, `use`), never here.
+        let mut total = 0usize;
+        let mut found: Option<String> = None;
+        let mut standard: Option<String> = None;
+        for key in qualified.keys() {
+            if key.rsplit("::").next() == Some(last.as_str()) {
+                total += 1;
+                found = Some(key.clone());
+                if key.starts_with("std::") || key.starts_with("core::") {
+                    if standard.is_some() {
+                        return None;
+                    }
+                    standard = Some(key.clone());
+                }
+            }
+        }
+        if total == 1 {
+            found
+        } else {
+            standard
+        }
+    }
+
+    /// The declared struct a type path refers to, as seen from `module`:
+    /// a qualified path (`inner::Mem`) by its full spelling, a bare name by
+    /// the enclosing module first (`Mem` inside `mod inner`), then the
+    /// bare-name fallback (root declarations and standard types). Bare
+    /// first-wins across modules is exactly the D-119 mine, so resolution
+    /// order lives here and nowhere else.
+    pub fn struct_for(&self, ty: &Type, module: &[String]) -> Option<&StructInfo> {
+        let ty = ty.strip_mode();
+        let TypeKind::Path { path, .. } = &ty.kind else {
+            return None;
+        };
+        let segs: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
+        self.struct_for_segments(&segs, module)
+    }
+
+    pub fn struct_for_segments(&self, segs: &[String], module: &[String]) -> Option<&StructInfo> {
+        let key = self.resolve_type_key(segs, module, &self.qualified_structs, &self.structs)?;
+        self.qualified_structs
+            .get(&key)
+            .or_else(|| self.structs.get(&key))
+    }
+
+    pub fn struct_for_name(&self, name: &str, module: &[String]) -> Option<&StructInfo> {
+        let segs = vec![name.to_string()];
+        self.struct_for_segments(&segs, module)
+    }
+
+    pub fn enum_for(&self, ty: &Type, module: &[String]) -> Option<&EnumInfo> {
+        let ty = ty.strip_mode();
+        let TypeKind::Path { path, .. } = &ty.kind else {
+            return None;
+        };
+        let segs: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
+        self.enum_for_segments(&segs, module)
+    }
+
+    pub fn enum_for_segments(&self, segs: &[String], module: &[String]) -> Option<&EnumInfo> {
+        let key = self.resolve_type_key(segs, module, &self.qualified_enums, &self.enums)?;
+        self.qualified_enums
+            .get(&key)
+            .or_else(|| self.enums.get(&key))
+    }
+
+    pub fn enum_for_name(&self, name: &str, module: &[String]) -> Option<&EnumInfo> {
+        let segs = vec![name.to_string()];
+        self.enum_for_segments(&segs, module)
+    }
+
+    /// The qualified declaration key a nominal type resolves to as seen
+    /// from `module` — its identity for type equality (D-119). Two
+    /// spellings of one declaration share a key; two declarations that
+    /// merely share a spelling never do.
+    pub fn nominal_key(&self, ty: &Type, module: &[String]) -> Option<String> {
+        let ty = ty.strip_mode();
+        let TypeKind::Path { path, .. } = &ty.kind else {
+            return None;
+        };
+        let segs: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
+        self.resolve_type_key(&segs, module, &self.qualified_structs, &self.structs)
+            .or_else(|| self.resolve_type_key(&segs, module, &self.qualified_enums, &self.enums))
+    }
+
+    /// Whether `trait_name` is derived for the type `ty` as seen from
+    /// `module`: qualified spelling, enclosing-module spelling, root key.
+    pub fn has_derived_impl(&self, trait_name: &str, ty: &Type, module: &[String]) -> bool {
+        let ty = ty.strip_mode();
+        let TypeKind::Path { path, .. } = &ty.kind else {
+            return false;
+        };
+        let segs: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
+        let Some(last) = segs.last() else {
+            return false;
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        if segs.len() > 1 {
+            candidates.push(segs.join("::"));
+        }
+        if !module.is_empty() {
+            candidates.push(format!("{}::{last}", module.join("::")));
+        }
+        candidates.push(last.clone());
+        candidates.iter().any(|c| {
+            self.derived_impls
+                .contains(&(trait_name.to_string(), c.clone()))
+        })
+    }
+
+    /// Legacy bare-name derived check for schema walks, whose type names are
+    /// schema strings without module context: the bare key, or any qualified
+    /// key ending in that name (nested declarations register qualified, D-119).
+    pub fn has_derived_impl_named(&self, trait_name: &str, name: &str) -> bool {
+        self.derived_impls
+            .contains(&(trait_name.to_string(), name.to_string()))
+            || self
+                .derived_impls
+                .iter()
+                .any(|(t, n)| t == trait_name && n.rsplit("::").next() == Some(name))
     }
 
     /// A known type can be linear without an explicit `own` (e.g. a struct
@@ -1222,10 +1561,10 @@ impl TypeTable {
                 if let Some(a) = self.aliases.get(&head) {
                     return self.owns(a);
                 }
-                if let Some(s) = self.structs.get(&head) {
+                if let Some(s) = self.struct_for(ty, &[]) {
                     return s.fields.iter().any(|(_, f)| self.owns(f));
                 }
-                if let Some(e) = self.enums.get(&head) {
+                if let Some(e) = self.enum_for(ty, &[]) {
                     return e
                         .variants
                         .iter()
@@ -1297,31 +1636,55 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
 
 /// Parse the standard declarations needed by layout and trait signatures.
 /// This is intentionally shared with the source-based signature index.
-fn standard_type_items() -> Vec<Item> {
+fn standard_type_items() -> Vec<(Vec<String>, Item)> {
     let mut out = Vec::new();
-    for src in [
-        include_str!("../../../stdlib/core/fmt.lat"),
-        include_str!("../../../stdlib/core/hash.lat"),
-        include_str!("../../../stdlib/core/ser.lat"),
-        include_str!("../../../stdlib/std/fmt.lat"),
-        include_str!("../../../stdlib/std/ser.lat"),
-        include_str!("../../../stdlib/std/sim.lat"),
+    for (module, src) in [
+        (
+            vec!["core".to_string(), "fmt".to_string()],
+            include_str!("../../../stdlib/core/fmt.lat"),
+        ),
+        (
+            vec!["core".to_string(), "hash".to_string()],
+            include_str!("../../../stdlib/core/hash.lat"),
+        ),
+        (
+            vec!["core".to_string(), "ser".to_string()],
+            include_str!("../../../stdlib/core/ser.lat"),
+        ),
+        (
+            vec!["std".to_string(), "fmt".to_string()],
+            include_str!("../../../stdlib/std/fmt.lat"),
+        ),
+        (
+            vec!["std".to_string(), "ser".to_string()],
+            include_str!("../../../stdlib/std/ser.lat"),
+        ),
+        (
+            vec!["std".to_string(), "sim".to_string()],
+            include_str!("../../../stdlib/std/sim.lat"),
+        ),
     ] {
         let parsed = lattice_parser::parse_program(0, src);
-        collect_standard_type_items(&parsed.program.items, &mut out);
+        collect_standard_type_items(&parsed.program.items, &module, &mut out);
     }
     out
 }
 
-fn collect_standard_type_items(items: &[Item], out: &mut Vec<Item>) {
+fn collect_standard_type_items(
+    items: &[Item],
+    module: &[String],
+    out: &mut Vec<(Vec<String>, Item)>,
+) {
     for item in items {
         match &item.kind {
             ItemKind::Mod(m) => {
                 if let Some(inner) = &m.items {
-                    collect_standard_type_items(inner, out);
+                    let mut child = module.to_vec();
+                    child.push(m.name.name.clone());
+                    collect_standard_type_items(inner, &child, out);
                 }
             }
-            ItemKind::Struct(_) | ItemKind::Enum(_) => out.push(item.clone()),
+            ItemKind::Struct(_) | ItemKind::Enum(_) => out.push((module.to_vec(), item.clone())),
             _ => {}
         }
     }
@@ -1589,7 +1952,11 @@ impl TypeTable {
     /// Environment consumed by the TCB's predicate derivation.
     pub fn def_env(&self) -> TypeDefEnv {
         let mut env = TypeDefEnv::default();
-        for (name, s) in &self.structs {
+        // Keyed by qualified name first (D-119): predicate derivation looks a
+        // type up by its rendered path (`inner::Mem`), so the environment must
+        // carry declarations under the names their spellings render to. The
+        // bare root/standard fallbacks follow for bare spellings.
+        for (name, s) in &self.qualified_structs {
             env.structs.insert(
                 name.clone(),
                 lattice_core::cert_check::StructDef {
@@ -1599,7 +1966,16 @@ impl TypeTable {
                 },
             );
         }
-        for (name, e) in &self.enums {
+        for (name, s) in &self.structs {
+            env.structs.entry(name.clone()).or_insert_with(|| {
+                lattice_core::cert_check::StructDef {
+                    name: name.clone(),
+                    fields: s.fields.clone(),
+                    repr_c: s.repr_c,
+                }
+            });
+        }
+        for (name, e) in &self.qualified_enums {
             env.enums.insert(
                 name.clone(),
                 lattice_core::cert_check::EnumDef {
@@ -1608,6 +1984,44 @@ impl TypeTable {
                     repr_c: e.repr_c,
                 },
             );
+        }
+        for (name, e) in &self.enums {
+            env.enums
+                .entry(name.clone())
+                .or_insert_with(|| lattice_core::cert_check::EnumDef {
+                    name: name.clone(),
+                    variants: e.variants.clone(),
+                    repr_c: e.repr_c,
+                });
+        }
+        // Bare spellings of standard types resolve to the standard
+        // declaration even when a user type of the same name suppressed the
+        // bare fallback map entry (D-119): predicate derivation keys on the
+        // rendered head, and a bare `Mem` in a standard signature is the
+        // standard `Mem`.
+        for (name, s) in &self.qualified_structs {
+            if name.starts_with("std::") || name.starts_with("core::") {
+                let bare = name.rsplit("::").next().unwrap_or(name);
+                env.structs.entry(bare.to_string()).or_insert_with(|| {
+                    lattice_core::cert_check::StructDef {
+                        name: bare.to_string(),
+                        fields: s.fields.clone(),
+                        repr_c: s.repr_c,
+                    }
+                });
+            }
+        }
+        for (name, e) in &self.qualified_enums {
+            if name.starts_with("std::") || name.starts_with("core::") {
+                let bare = name.rsplit("::").next().unwrap_or(name);
+                env.enums.entry(bare.to_string()).or_insert_with(|| {
+                    lattice_core::cert_check::EnumDef {
+                        name: bare.to_string(),
+                        variants: e.variants.clone(),
+                        repr_c: e.repr_c,
+                    }
+                });
+            }
         }
         for (name, f) in &self.foreign {
             let mut facts = vec!["Pod".to_string(), "Copy".to_string()];
@@ -1714,6 +2128,7 @@ impl TypeTable {
             TypeKind::Slice(_) => None,
             TypeKind::Path { path, args } => {
                 let name = path.segments.last()?.name.clone();
+                let segs: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
                 match name.as_str() {
                     "bool" => Some(Shape::Bool),
                     "char" => Some(Shape::Char),
@@ -1749,7 +2164,7 @@ impl TypeTable {
                         Some(Shape::Array(Box::new(self.shape(elem)?), n))
                     }
                     other => {
-                        if let Some(s) = self.structs.get(other) {
+                        if let Some(s) = self.struct_for_segments(&segs, &[]) {
                             let fields = s
                                 .fields
                                 .iter()
@@ -1760,7 +2175,7 @@ impl TypeTable {
                                 fields,
                                 repr_c: s.repr_c,
                             })
-                        } else if let Some(e) = self.enums.get(other) {
+                        } else if let Some(e) = self.enum_for_segments(&segs, &[]) {
                             Some(Shape::Enum {
                                 name: other.to_string(),
                                 variants: e.variants.len(),

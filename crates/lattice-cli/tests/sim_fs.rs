@@ -301,3 +301,128 @@ fn the_library_declares_the_kind_and_the_trait() {
         "content lives in the entry, and one method reads it"
     );
 }
+
+#[test]
+fn a_user_mem_does_not_shadow_the_standard_one() {
+    // D-119, the bare-name mine: a user `Mem` declared in a module and
+    // `std::sim::fs::Mem` share a spelling. Before qualified type keys the
+    // two flattened into one table entry — the standard `Mem`'s fields
+    // vanished inside its own impls (`Mem.a` unknown) and the derived
+    // `Free` owns overlapped. Both types must work in one program, each
+    // answering for its own fields.
+    let src = "mod inner {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+
+use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file_of;
+use std::sim::fs::mem;
+
+fn user_size(m: own inner::Mem) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let r = m.x;
+  m.free();
+  r
+}
+
+pub fn main() -> u8
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
+{
+  let m = mem(file_of(\"a.txt\", 0x2au8, 50u64), file_of(\"b.txt\", 0u8, 7u64), file_of(\"c.txt\", 0u8, 1u64), file_of(\"d.txt\", 0xffu8, 4096u64));
+  let ok = match m.stat(\"a.txt\") {
+    Result::Ok(s) => s.size == 50u64,
+    _ => false,
+  };
+  drop_mem(m);
+  let u = user_size(inner::Mem { x: 7u64 });
+  if ok && u == 7u64 { 0u8 } else { 1u8 }
+}
+";
+    let p = program("shadow", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
+
+#[test]
+fn the_standard_mem_is_not_a_user_mem() {
+    // The converse direction: the standard table is not a user `Mem`
+    // either. Passing `mem(…)` where `own inner::Mem` is declared is a
+    // plain type mismatch between two different types — before D-119 it
+    // surfaced as an overlap error about a flattened third type.
+    let src = "mod inner {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+
+use std::sim::fs::file_of;
+use std::sim::fs::mem;
+
+fn take_user(m: own inner::Mem) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let r = m.x;
+  m.free();
+  r
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 16, work <= 16, mem <= 16)
+{
+  let m = mem(file_of(\"a\", 1u8, 1u64), file_of(\"b\", 2u8, 2u64), file_of(\"c\", 3u8, 3u64), file_of(\"d\", 4u8, 4u64));
+  take_user(m);
+  0
+}
+";
+    let out = text(&check(&program("wrongmem", src)));
+    assert!(out.contains("E2001/TYPE_MISMATCH"), "{out}");
+    assert!(!out.contains("OVERLAP"), "{out}");
+}
+
+#[test]
+fn two_modules_may_each_have_a_mem() {
+    // Same spelling, same fields, different modules: two types. Each
+    // derives its own `Free` without overlapping the other, and a value of
+    // one is not a value of the other.
+    let head = "mod a {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+mod b {
+  #[derive(Free)]
+  pub struct Mem { pub x: u64 }
+}
+
+fn take_b(m: own b::Mem) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let r = m.x;
+  m.free();
+  r
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+";
+    let ok = format!(
+        "{head}  let r = take_b(b::Mem {{ x: 3u64 }});\n  if r == 3u64 {{ 0 }} else {{ 1 }}\n}}\n"
+    );
+    let p = program("twomems", &ok);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+
+    let bad = format!("{head}  take_b(a::Mem {{ x: 3u64 }});\n  0\n}}\n");
+    let out = text(&check(&program("twomemsbad", &bad)));
+    assert!(out.contains("E2001/TYPE_MISMATCH"), "{out}");
+    assert!(!out.contains("OVERLAP"), "{out}");
+}

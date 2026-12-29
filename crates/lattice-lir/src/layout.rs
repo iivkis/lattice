@@ -152,10 +152,19 @@ impl LayoutEnv {
                     "Nat" | "Fin" => None,
                     "Cap" | "LockLevel" | "Region" | "CellTicket" | "Escrow" | "Mmio" => None,
                     other => {
-                        if let Some(l) = self.fixed.get(other) {
+                        let full = path
+                            .segments
+                            .iter()
+                            .map(|i| i.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join("::");
+                        if let Some(l) = self.fixed.get(&full).or_else(|| self.fixed.get(other)) {
                             return Some(*l);
                         }
-                        let (repr, fields) = self.structs.get(other)?;
+                        let (repr, fields) = self
+                            .structs
+                            .get(&full)
+                            .or_else(|| self.structs.get(other))?;
                         if *repr != Repr::C {
                             // Non-`repr(C)` aggregates have no guaranteed layout.
                             return None;
@@ -198,7 +207,9 @@ impl LayoutEnv {
     pub fn static_asserts(&self) -> Vec<String> {
         let mut out = Vec::new();
         for (name, (repr, _)) in &self.structs {
-            if *repr != Repr::C {
+            // A qualified key cannot be spelled as a C identifier here; the
+            // layout still serves erasure and execution (D-119).
+            if *repr != Repr::C || name.contains("::") {
                 continue;
             }
             if let Some(l) = self.layout(&{
