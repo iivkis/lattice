@@ -2845,6 +2845,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
     let opts = rewrite::Options {
         derived: args.flag("derived"),
         contracts: args.flag("contracts"),
+        types: args.flag("types"),
     };
     if opts.any() {
         let outcome = rewrite::rewrite(&src, opts);
@@ -2856,15 +2857,18 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
             if !report.is_empty() {
                 print!("{report}");
             }
-            if outcome.changes.is_empty() {
+            let findings = outcome.changes.len() + outcome.types.len();
+            if findings == 0 {
                 return Ok(OK);
             }
             let d = tool_diagnostic(
                 ErrorCode::Parse,
                 "FORMAT",
                 format!(
-                    "`{path}` has {} change(s) available: `lat format --write` applies them",
-                    outcome.changes.len()
+                    "`{path}` is not in the normal form: {} change(s) and {} type finding(s) \
+                     (`constraints` in docs/TYPES.md §3 B/C)",
+                    outcome.changes.len(),
+                    outcome.types.len()
                 ),
             );
             return Ok(report_one(&path, &src, &d, args.flag("json")));

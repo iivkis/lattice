@@ -34,11 +34,16 @@ pub struct Options {
     pub derived: bool,
     /// Write `requires true` / `ensures true` where the clause is absent.
     pub contracts: bool,
+    /// Report the type normal form (`docs/TYPES.md` §3 B): composite type text
+    /// over the token budget, and the same composite type written twice in one
+    /// module. Reporting only — naming a type is a rewrite with its own proof
+    /// obligation, and it is not this mode yet.
+    pub types: bool,
 }
 
 impl Options {
     pub fn any(self) -> bool {
-        self.derived || self.contracts
+        self.derived || self.contracts || self.types
     }
 }
 
@@ -75,6 +80,30 @@ pub struct Change {
     pub why: String,
 }
 
+/// One finding of the type normal form check.
+#[derive(Clone, Debug)]
+pub struct TypeFinding {
+    pub line: u32,
+    pub kind: TypeFindingKind,
+    /// The type as written, whitespace normalised.
+    pub text: String,
+    /// Tokens in the type expression.
+    pub tokens: usize,
+    /// How many times this exact type is written in the file.
+    pub repeats: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TypeFindingKind {
+    /// Longer than the budget: it needs a name.
+    Bloat,
+    /// The same composite type is written more than once: one fact, one place.
+    Repeat,
+}
+
+/// The budget on type text, in tokens (`docs/TYPES.md` §3 B).
+pub const TYPE_BUDGET: usize = 24;
+
 /// The result of a rewrite: the new text and what changed.
 pub struct Outcome {
     pub text: String,
@@ -85,6 +114,8 @@ pub struct Outcome {
     /// Set when the file does not parse: nothing is rewritten then, because a
     /// formatter may not edit what it cannot read.
     pub refused: Option<String>,
+    /// Type normal form findings (`--types`).
+    pub types: Vec<TypeFinding>,
 }
 
 struct Edit {
@@ -102,6 +133,7 @@ pub fn rewrite(src: &str, opts: Options) -> Outcome {
             text: src.to_string(),
             changes: Vec::new(),
             skipped: Vec::new(),
+            types: Vec::new(),
             refused: Some(format!(
                 "line {}: {}",
                 line_of(src, d.span.start),
@@ -112,6 +144,11 @@ pub fn rewrite(src: &str, opts: Options) -> Outcome {
     let (tokens, _) = lattice_parser::lex(src);
     let mut edits: Vec<Edit> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    let types = if opts.types {
+        type_findings(src, &tokens, &parsed.program.items)
+    } else {
+        Vec::new()
+    };
     for item in &parsed.program.items {
         let ItemKind::Fn(decl) = &item.kind else {
             continue;
@@ -129,6 +166,7 @@ pub fn rewrite(src: &str, opts: Options) -> Outcome {
         changes: edits.into_iter().flat_map(|e| e.changes).collect(),
         skipped,
         refused: None,
+        types,
     }
 }
 
@@ -342,6 +380,160 @@ fn leading_ws(src: &str, at: u32) -> String {
         .collect()
 }
 
+/// The type normal form check: every type in a signature or a field is either
+/// atomic or a name, so the two ways of failing are "too long to read" and
+/// "written more than once".
+fn type_findings(
+    src: &str,
+    tokens: &[Token],
+    items: &[lattice_ast::surface::Item],
+) -> Vec<TypeFinding> {
+    use lattice_ast::surface::{ItemKind, Type};
+    let mut seen: Vec<(String, u32, usize)> = Vec::new();
+    let push = |src: &str, tokens: &[Token], ty: &Type, seen: &mut Vec<(String, u32, usize)>| {
+        let spellings = type_spellings(src, tokens, ty.span);
+        let n = spellings.len();
+        // `docs/TYPES.md` §3 B: a signature is atomic or a name. The atomic
+        // forms are exactly the ones the language gives a literal notation for,
+        // so they are never "a wall" and never a finding.
+        let atomic = matches!(
+            spellings.first().map(|s| s.as_str()),
+            Some("&") | Some("[") | Some("Arr") | Some("Vec") | Some("String") | Some("&str")
+        );
+        if n < 4 || atomic {
+            return;
+        }
+        let text = spellings.join(" ");
+        match seen.iter_mut().find(|(t, _, _)| *t == text) {
+            Some(entry) => entry.2 += 1,
+            None => seen.push((text, line_of(src, ty.span.start), 1)),
+        }
+    };
+    for item in items {
+        match &item.kind {
+            ItemKind::Fn(f) => {
+                for p in &f.params {
+                    if let Some(t) = p.ty() {
+                        push(src, tokens, t, &mut seen);
+                    }
+                }
+                if let Some(r) = &f.ret {
+                    for c in &r.components {
+                        push(src, tokens, &c.ty, &mut seen);
+                    }
+                }
+            }
+            ItemKind::Struct(st) => {
+                for field in &st.fields {
+                    push(src, tokens, &field.ty, &mut seen);
+                }
+            }
+            ItemKind::Enum(en) => {
+                for variant in &en.variants {
+                    for t in &variant.payload {
+                        push(src, tokens, t, &mut seen);
+                    }
+                }
+            }
+            ItemKind::Trait(tr) => {
+                if let Some(eff) = &tr.clauses.eff {
+                    let _ = eff;
+                }
+                for it in &tr.items {
+                    if let lattice_ast::surface::TraitItem::Fn(f) = it {
+                        for p in &f.params {
+                            if let Some(t) = p.ty() {
+                                push(src, tokens, t, &mut seen);
+                            }
+                        }
+                        if let Some(r) = &f.ret {
+                            for c in &r.components {
+                                push(src, tokens, &c.ty, &mut seen);
+                            }
+                        }
+                    }
+                }
+            }
+            ItemKind::Impl(im) => {
+                for it in &im.items {
+                    if let lattice_ast::surface::ImplItem::Fn(f) = it {
+                        for p in &f.params {
+                            if let Some(t) = p.ty() {
+                                push(src, tokens, t, &mut seen);
+                            }
+                        }
+                        if let Some(r) = &f.ret {
+                            for c in &r.components {
+                                push(src, tokens, &c.ty, &mut seen);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (text, line, repeats) in seen {
+        let n = text.split_whitespace().count();
+        if n > TYPE_BUDGET {
+            out.push(TypeFinding {
+                line,
+                kind: TypeFindingKind::Bloat,
+                text,
+                tokens: n,
+                repeats,
+            });
+        } else if repeats > 1 {
+            out.push(TypeFinding {
+                line,
+                kind: TypeFindingKind::Repeat,
+                text,
+                tokens: n,
+                repeats,
+            });
+        }
+    }
+    out
+}
+
+/// The spellings of a *type*: the tokens from the type's start up to the first
+/// separator at bracket depth zero.
+///
+/// The parser's type spans run past the type (into the following `,`, `)` or
+/// clause), so a plain slice of the span reports `&mut Self ,` as the type —
+/// which is why the walk stops at the first depth-zero `,`/`)`/`>` instead. A
+/// `)` or `,` *inside* brackets belongs to the type (tuple, `Arr[T, n]`), so the
+/// depth is tracked rather than the spelling.
+fn type_spellings(src: &str, tokens: &[Token], span: Span) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut depth: i32 = 0;
+    for t in tokens
+        .iter()
+        .filter(|t| t.span.start >= span.start && t.span.start < span.end)
+    {
+        let text = src
+            [(t.span.start as usize).min(src.len())..(t.span.end as usize).min(src.len())]
+            .to_string();
+        match text.as_str() {
+            "[" | "(" => depth += 1,
+            "]" | ")" => {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            }
+            "," if depth == 0 => break,
+            "requires" | "ensures" | "eff" | "cost" | "where" | "{" | "derived" if depth == 0 => {
+                break
+            }
+            _ => {}
+        }
+        out.push(text);
+    }
+    out
+}
+
 /// The spellings of the tokens that start inside `span`, with the clause
 /// punctuation that can only ever *follow* an expression removed from the end.
 ///
@@ -392,6 +584,16 @@ pub fn report(path: &str, outcome: &Outcome, include_skips: bool) -> String {
             c.why
         ));
     }
+    for f in &outcome.types {
+        let what = match f.kind {
+            TypeFindingKind::Bloat => format!("type is {} tokens (budget {TYPE_BUDGET})", f.tokens),
+            TypeFindingKind::Repeat => format!("type is written {} times in this file", f.repeats),
+        };
+        out.push_str(&format!(
+            "{path}:{}: type `{}` — {what}; name it with a `type` alias (docs/TYPES.md §3 B)\n",
+            f.line, f.text
+        ));
+    }
     if include_skips {
         for s in &outcome.skipped {
             out.push_str(&format!("{path}: skip — {s}\n"));
@@ -407,14 +609,17 @@ mod tests {
     const DERIVED: Options = Options {
         derived: true,
         contracts: false,
+        types: false,
     };
     const CONTRACTS: Options = Options {
         derived: false,
         contracts: true,
+        types: false,
     };
     const BOTH: Options = Options {
         derived: true,
         contracts: true,
+        types: false,
     };
 
     const DOUBLED: &str = "pub fn doubled(x: u64) -> ret: u64\n  requires x <= 1000u64\n  ensures ret == x + x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x + x\n}\n";
@@ -502,6 +707,49 @@ mod tests {
         let twice = rewrite(&once.text, BOTH);
         assert!(twice.changes.is_empty(), "{:?}", twice.changes);
         assert_eq!(twice.text, once.text);
+    }
+
+    #[test]
+    fn the_type_normal_form_reports_repeats_and_bloat_but_not_atomic_types() {
+        let src = "pub struct S {\n  a: Result[(), Self::Error],\n  b: Result[(), Self::Error],\n  c: &[u8],\n  d: &[u8],\n}\n";
+        let out = rewrite(
+            src,
+            Options {
+                types: true,
+                ..Options::default()
+            },
+        );
+        let repeats: Vec<&TypeFinding> = out
+            .types
+            .iter()
+            .filter(|f| f.kind == TypeFindingKind::Repeat)
+            .collect();
+        assert_eq!(repeats.len(), 1, "{:?}", out.types);
+        assert_eq!(repeats[0].text, "Result [ ( ) , Self :: Error ]");
+        assert_eq!(repeats[0].repeats, 2);
+        // `&[u8]` is atomic in `docs/TYPES.md` §3 B: no finding for it.
+        assert!(
+            !out.types.iter().any(|f| f.text.contains("u8")),
+            "{:?}",
+            out.types
+        );
+    }
+
+    #[test]
+    fn a_type_over_the_budget_is_reported_as_bloat() {
+        let src = "pub struct S {\n  a: (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64),\n}\n";
+        let out = rewrite(
+            src,
+            Options {
+                types: true,
+                ..Options::default()
+            },
+        );
+        assert!(
+            out.types.iter().any(|f| f.kind == TypeFindingKind::Bloat),
+            "{:?}",
+            out.types
+        );
     }
 
     #[test]
