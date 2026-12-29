@@ -638,6 +638,7 @@ fn error_code(code: &str) -> ErrorCode {
         "E7010" => UnreachableArm,
         "E7012" => Disconnected,
         "E7013" => TrapSite,
+        "E7014" => TypeForm,
         "E8001" => Bundle,
         "E8002" => RuntimeCap,
         "E8003" => LatrTooOld,

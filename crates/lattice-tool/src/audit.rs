@@ -42,6 +42,7 @@ pub const NAMES_ONLY: &[&str] = &[
     "E4006", // SEPARATION — region split/merge not implemented
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented
+    "E7014", // TYPE_FORM — the normal form of types is checked by `lat fmt --types` only
     "E1006", // PACKAGE — CLI-only package diagnostics; the scanner skips lattice-cli
     "E8005", // VENDOR — CLI-only vendor diagnostics; the scanner skips lattice-cli
     "E8006", // FETCH — CLI-only fetch diagnostics; the scanner skips lattice-cli

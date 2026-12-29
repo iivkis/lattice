@@ -67,6 +67,9 @@ pub enum ErrorCode {
     UnreachableArm,
     Disconnected,
     TrapSite,
+    /// §8 `E7014 TYPE_FORM`: a signature/field type is neither atomic nor an
+    /// applied `type` name (`docs/TYPES.md` §3 B).
+    TypeForm,
     // E8xxx
     Bundle,
     RuntimeCap,
@@ -131,6 +134,7 @@ impl ErrorCode {
         ErrorCode::UnreachableArm,
         ErrorCode::Disconnected,
         ErrorCode::TrapSite,
+        ErrorCode::TypeForm,
         ErrorCode::Bundle,
         ErrorCode::RuntimeCap,
         ErrorCode::LatrTooOld,
@@ -194,6 +198,7 @@ impl ErrorCode {
             UnreachableArm => "E7010",
             Disconnected => "E7012",
             TrapSite => "E7013",
+            TypeForm => "E7014",
             Bundle => "E8001",
             RuntimeCap => "E8002",
             LatrTooOld => "E8003",
@@ -258,6 +263,7 @@ impl ErrorCode {
             UnreachableArm => "UNREACHABLE_ARM",
             Disconnected => "DISCONNECTED",
             TrapSite => "TRAP_SITE",
+            TypeForm => "TYPE_FORM",
             Bundle => "BUNDLE",
             RuntimeCap => "RUNTIME_CAP",
             LatrTooOld => "LATR_TOO_OLD",
@@ -290,7 +296,7 @@ impl ErrorCode {
             ChorLocality | ChorKoc | ChorShape | DiffTarget => 6,
             DeadDecl | UselessValue | Hollow | VacuousWrapper | ExternInApp | Clone
             | SchemaCoupling | LossyError | PrimitiveObsession | UnreachableArm | Disconnected
-            | TrapSite => 7,
+            | TrapSite | TypeForm => 7,
             Backend | Erasure => 8,
             Bundle | RuntimeCap | LatrTooOld | Lock | Vendor | Fetch => 9,
         };

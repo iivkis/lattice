@@ -137,6 +137,7 @@ mod = "cache"              # "cache" (default) | "vendor" (§1.3.11); not in can
 | `arch.role` | no | `"app"` (`"std"` in a user manifest is `E1002/MANIFEST_FIELD`) |
 | `arch.layers` | no | `[]` |
 | `quality.profile` | no | `"strict"` |
+| `quality.type_budget` | no | `24` (the token budget of §8 `E7014/TYPE_BLOAT`; a non-integer or `< 1` is `E1002/MANIFEST_FIELD`) |
 | `runtime.executor` | no | `"multi"` |
 | `runtime.deterministic` | no | `false` |
 | `solver.budget_steps` | no | `20000` (§6.3) |
@@ -831,6 +832,7 @@ Soundness gates (§4–§7) are unconditional and are *not* part of this section
 | `E7009 PRIMITIVE_OBSESSION` | Float/int FSM state (`const` chains ≥3) instead of `enum`; >6 consecutive untyped scalar params without a struct/newtype. |
 | `E7012 DISCONNECTED` | Public function in a sealed module with no dataflow dependency on the module's anchor types/capability (ARCH-BASIS pass 2, dropped in 3.0.0; restored). |
 | `E7013 TRAP_SITE` | (3.0.4, §3.3) Undischarged operational trap site (`TRAP_OP`), or an explicit trap call (`trap`, `expect`, 3.0.6), reachable from a `pub` or `#[export]` function of a `kind = "lib"` package, or from any `#[export]` function (strict). The remedy is a checked form (`ok_or`, `unwrap_or_else`, `checked_*`, `get`). |
+| `E7014 TYPE_FORM` | (`docs/TYPES.md` §3 B) A type in a parameter, result or field position is in **normal form** when it is atomic (`()`, `bool`, `char`, `u8..u64`, `i8..i64`, `f16`, `bf16`, `f32`, `f64`, `Fin`, `Nat`, `Cap`, `Ptr`, `Region`, `LockLevel`, `CellTicket`, `Escrow`, `Mmio`, `&T`, `[T]`, `Arr[T, n]`, `Vec[T]`, `String`, a type parameter, `some`/`any` view) or a **name**: a `type`/`opaque type` declared in the module, applied to types. Anything else is one of two rejections: `/TYPE_BLOAT` when the canonical token count of the type text exceeds `[quality] type_budget` (default 24), `/TYPE_REPEAT` when the same canonical composite spelling is written more than once in one module. Both are POLICY (strict). The message MUST carry the patch — the `type` declaration that removes the finding, with parameters when the type mentions `Self` or a type parameter (an alias is expanded before checking, so the patch never changes the program, §2.4 `#H`) — and MUST NOT be raised when no declaration of the language could express the finding. |
 
 Every linear memory type must implement `core::Free` (`eff ∅`); every OS/FFI handle `core::Close[Cap, Err]` or a consuming destructor under §7.2's drop contract. Returning `(err_enum, dummy)` instead of `Result` is `E7003`. **Traceability to ARCH-BASIS:** pass 1 (MEB) → `E7003`+`E7012`; pass 2 (TRIG) → `E7012`; pass 3 (DQFS) → `E7007`; pass 4 (skeleton) → `E7006`; pass 5 (AULE) → `E7004`+`E7008`. Normalisation tables are generated artifacts; two conforming implementations must produce identical verdicts for a given profile.
 
@@ -1746,7 +1748,7 @@ Four-digit codes by domain; subcodes (`/TAG`) refine without changing parent or 
 | `E6002` | CHOR_KOC | missing `send_tag` on remotely observable split |
 | `E6003` | CHOR_SHAPE | escrow conservation failure; tensor/`grad` shape mismatch |
 | `E6004` | DIFF_TARGET | impure, non-`Diff`, or capturing closure as diff target |
-| `E7001`–`E7009`, `E7013` | POLICY | §8 table (profile-dependent; `E7013` added in 3.0.4) |
+| `E7001`–`E7009`, `E7013`, `E7014` | POLICY | §8 table (profile-dependent; `E7013` added in 3.0.4, `E7014` in this edition) |
 | `E7010` | UNREACHABLE_ARM | strict profile only (non-exhaustive is `E2004` in all profiles) |
 | `E7012` | DISCONNECTED | §8 `E7012` (ARCH-BASIS pass 2): public fn with no dataflow dependency on its sealed module's anchors (strict) |
 | `E8001` | BUNDLE | `.latb` signature/version/PCC failure |
