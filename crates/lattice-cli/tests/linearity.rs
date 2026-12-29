@@ -486,3 +486,71 @@ pub fn f() -> i64
         "VIEW_EXPIRY",
     );
 }
+
+#[test]
+fn a_mutating_method_on_a_field_updates_the_field() {
+    // The receiver of `self.inner.bump(..)` is a projection of `self`: the
+    // callee's exit writeback lands in the projected copy's slot, so without
+    // a rebuild the parent aggregate keeps the old field and the mutation
+    // vanishes — on the VM, while native (which can address the field)
+    // kept it. The rebuild makes the call reach the value the source
+    // denotes on every executor (D-79's receiver half).
+    let src = r#"
+pub struct C { pub at: u64 }
+
+pub trait B {
+  fn bump(&mut self, by: u64) -> u64
+    eff() cost(time <= 2, work <= 2, mem = 0);
+}
+
+impl B for C {
+  fn bump(&mut self, by: u64) -> u64
+    eff() cost(time <= 2, work <= 2, mem = 0)
+  {
+    self.at = self.at + by;
+    self.at
+  }
+}
+
+#[derive(Free)]
+pub struct Wrap { pub inner: C }
+
+impl B for Wrap {
+  fn bump(&mut self, by: u64) -> u64
+    eff() cost(time <= 4, work <= 4, mem = 0)
+  {
+    self.inner.bump(by)
+  }
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let mut w = Wrap { inner: C { at: 10u64 } };
+  let n = w.bump(5u64);
+  if n == 15u64 && w.inner.at == 15u64 { 0 } else { 1 }
+}
+"#;
+    let p = scratch("field_receiver", src);
+    let o = Command::new(BIN)
+        .args(["check", p.to_str().unwrap()])
+        .output()
+        .expect("run lat check");
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    let run = Command::new(BIN)
+        .args(["run", p.to_str().unwrap()])
+        .output()
+        .expect("run lat");
+    assert_eq!(
+        run.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "0");
+}

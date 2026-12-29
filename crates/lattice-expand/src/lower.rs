@@ -17592,6 +17592,127 @@ impl<'a> Lowerer<'a> {
         self.named_enum_field(ty, name).map(|(_, _, t)| t)
     }
 
+    /// Rebuild a field-chain receiver after a `&mut self` method call.
+    ///
+    /// The callee's exit writeback (D-79) lands in the receiver operand's
+    /// slot, and for a field receiver that operand is the projected copy the
+    /// borrow was taken on — the parent aggregate the source named keeps the
+    /// old field, so `self.inner.m()` mutated a copy and lost the update on
+    /// the VM while native (which can address the field) kept it. Rebuild
+    /// the chain around the updated receiver value and rebind the root,
+    /// exactly as a place assignment ends, so the call mutates the value
+    /// the source denotes on every executor. The explicit spelling
+    /// `&mut x.field` stays refused (D-79): a borrow that escapes the call
+    /// cannot be rebuilt afterwards, but a receiver borrow ends with the
+    /// call, so here it can. A receiver that is not a field chain rooted at
+    /// a binding, or whose field types cannot be named (a generic
+    /// receiver), keeps the old behaviour — the writeback already reached
+    /// its operand.
+    fn apply_field_receiver_writeback(
+        &mut self,
+        recv: &Expr,
+        receiver: ValueId,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let mut fields: Vec<String> = Vec::new();
+        let mut cur = recv;
+        let root = loop {
+            match &cur.kind {
+                ExprKind::Field { recv: base, name } => {
+                    fields.push(name.name.clone());
+                    cur = base;
+                }
+                ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+                    break path.segments[0].name.clone();
+                }
+                _ => return Ok(()),
+            }
+        };
+        if fields.is_empty() || self.lookup(&root).is_none() {
+            return Ok(());
+        }
+        fields.reverse();
+        let root_typed = self.use_binding(&root, span, false)?;
+        let Operand::Value(mut parent) = root_typed.op else {
+            return Ok(());
+        };
+        let mut parent_ty = root_typed.ty.clone();
+        // (parent value, parent type, replaced field index) per level.
+        let mut levels: Vec<(ValueId, Type, usize)> = Vec::new();
+        for field in &fields {
+            let head = head_name(&parent_ty);
+            let Some(info) = self.table.struct_for(&parent_ty, &self.module) else {
+                return Ok(());
+            };
+            let fields_decl: Vec<(String, Type)> = info.fields.clone();
+            let arities: Vec<String> = info.generic_arities.clone();
+            let Some(index) = fields_decl.iter().position(|(n, _)| n == field) else {
+                return Ok(());
+            };
+            let subs: BTreeMap<String, TypeArg> = arities
+                .iter()
+                .zip(type_args(&parent_ty))
+                .map(|(n, a)| (n.clone(), a.clone()))
+                .collect();
+            let field_ty = substitute(&fields_decl[index].1, &subs);
+            levels.push((parent, parent_ty.clone(), index));
+            let v = self.emit_typed(
+                Op::Field {
+                    index: index as u32,
+                    ty: head,
+                },
+                vec![parent],
+                vec![LitVal::Sym(field.clone())],
+                field_ty.clone(),
+            );
+            parent = v;
+            parent_ty = field_ty;
+        }
+        let mut updated = receiver;
+        for (parent_value, parent_type, index) in levels.into_iter().rev() {
+            let head = head_name(&parent_type);
+            let Some(info) = self.table.struct_for(&parent_type, &self.module) else {
+                return Ok(());
+            };
+            let fields_decl: Vec<(String, Type)> = info.fields.clone();
+            let arities: Vec<String> = info.generic_arities.clone();
+            let subs: BTreeMap<String, TypeArg> = arities
+                .iter()
+                .zip(type_args(&parent_type))
+                .map(|(n, a)| (n.clone(), a.clone()))
+                .collect();
+            let mut ops = Vec::with_capacity(fields_decl.len());
+            for (j, (fname, fty)) in fields_decl.iter().enumerate() {
+                if j == index {
+                    ops.push(updated);
+                } else {
+                    let v = self.emit_typed(
+                        Op::Field {
+                            index: j as u32,
+                            ty: head.clone(),
+                        },
+                        vec![parent_value],
+                        vec![LitVal::Sym(fname.clone())],
+                        substitute(fty, &subs),
+                    );
+                    ops.push(v);
+                }
+            }
+            updated = self.emit_typed(Op::Tuple(ops.len() as u32), ops, vec![], parent_type);
+        }
+        self.next_binding_generation += 1;
+        let generation = self.next_binding_generation;
+        for scope in self.env.iter_mut().rev() {
+            if let Some(entry) = scope.get_mut(&root) {
+                entry.op = Operand::Value(updated);
+                entry.generation = generation;
+                break;
+            }
+        }
+        self.invalidate_value_facts(&root);
+        Ok(())
+    }
+
     fn lower_field(
         &mut self,
         recv: &Expr,
@@ -18151,6 +18272,7 @@ impl<'a> Lowerer<'a> {
                     .collect();
                 let ret = self_substitute(&ret);
                 let generic_args = self.generic_substitutions(sig, type_args, &actual, Some(&r.ty));
+                let receiver_value = ops[0];
                 let v = self.emit(
                     Op::Call {
                         target: CallTarget::Builtin(target),
@@ -18160,6 +18282,31 @@ impl<'a> Lowerer<'a> {
                     vec![],
                 );
                 self.annotate_call(v, call_params, vec![ret.clone()], generic_args);
+                // A `&mut self` method on an aggregate with no address sends
+                // its update back through the exit terminator into the
+                // receiver operand's slot; for a field receiver that slot
+                // is the projected copy, so rebuild the chain into the
+                // root binding or the mutation is silently lost (D-79).
+                let self_writeback = borrows
+                    && sig.params.first().is_some_and(|p| match &p.kind {
+                        ParamKind::SelfRef { mutable: true } => {
+                            !self.value_has_address(&r.ty.strip_mode().clone())
+                        }
+                        ParamKind::Named { name, ty, .. } if name.name == "self" => {
+                            match &ty.kind {
+                                TypeKind::Borrow {
+                                    mutable: true,
+                                    inner,
+                                    ..
+                                } => !self.value_has_address(inner.as_ref()),
+                                _ => false,
+                            }
+                        }
+                        _ => false,
+                    });
+                if self_writeback {
+                    self.apply_field_receiver_writeback(recv, receiver_value, span)?;
+                }
                 return Ok(Typed {
                     op: Operand::Value(v),
                     ty: ret,

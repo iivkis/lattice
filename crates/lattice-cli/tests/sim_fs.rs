@@ -426,3 +426,261 @@ pub fn main() -> i64
     assert!(out.contains("E2001/TYPE_MISMATCH"), "{out}");
     assert!(!out.contains("OVERLAP"), "{out}");
 }
+
+#[test]
+fn write_replaces_the_bytes_and_the_size_follows() {
+    // `write` is the other half of the table: the bytes a test wrote are not
+    // only the bytes the program reads, they are the bytes it can replace —
+    // a program under test that creates its own output file needs somewhere
+    // for the output to go that the test can then read back.
+    let src = r#"use std::sim::fs::Fs;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut m = mem(
+    file("a.txt", 3u64),
+    file("b.txt", 0u64),
+    file("c.txt", 0u64),
+    file("d.txt", 0u64)
+  );
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(1u8);
+  data.push(2u8);
+  let written = match m.write("a.txt", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 0u64,
+  };
+  let size = match m.stat("a.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let byte = match m.read_at("a.txt", 1u64) {
+    Result::Ok(x) => x,
+    Result::Err(_) => 99u8,
+  };
+  data.free();
+  drop_mem(m);
+  if written == 2u64 && size == 2u64 && byte == 2u8 { 0 } else { 1 }
+}
+"#;
+    let p = program("write-replaces", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
+
+#[test]
+fn write_to_a_fresh_name_claims_a_free_slot_and_a_full_table_says_so() {
+    // A slot named `""` is unoccupied: the first write to a fresh name claims
+    // it (and the name sticks — a later `stat` finds the file), a write to a
+    // directory is `IsDir`, and with no free slot left the answer is
+    // `NotFound` rather than a silent overwrite of somebody else's file.
+    let src = r#"use std::sim::fs::Fs;
+use std::sim::fs::dir;
+use std::sim::fs::drop_mem;
+use std::sim::fs::file;
+use std::sim::fs::mem;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Mem)
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut m = mem(
+    file("a.txt", 3u64),
+    dir("logs"),
+    file("", 0u64),
+    file("", 0u64)
+  );
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(1u8);
+  data.push(2u8);
+  let claimed = match m.write("new.txt", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 0u64,
+  };
+  let newsize = match m.stat("new.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let isdir = match m.write("logs", &data) {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::IsDir) => true,
+    _ => false,
+  };
+  match m.write("x1.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  let full = match m.write("x2.txt", &data) {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::NotFound) => true,
+    _ => false,
+  };
+  data.free();
+  drop_mem(m);
+  if claimed == 2u64 && newsize == 2u64 && isdir && full { 0 } else { 1 }
+}
+"#;
+    let p = program("write-claims", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
+
+#[test]
+fn tmp_dir_starts_empty_and_fills_as_it_runs() {
+    // `Mem` is the table a test declares; `TmpDir` is the one it builds. A
+    // write through the wrapper must reach the table underneath — the name
+    // as well as the bytes — or every later `stat` would answer for a file
+    // that is not there.
+    let src = r#"use std::sim::fs::Fs;
+use std::sim::fs::tmp_dir;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::TmpDir)
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut t = tmp_dir();
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(7u8);
+  data.push(8u8);
+  let absent = match t.stat("a.txt") {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::NotFound) => true,
+    _ => false,
+  };
+  let written = match t.write("a.txt", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 0u64,
+  };
+  let size = match t.stat("a.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let byte = match t.read_at("a.txt", 1u64) {
+    Result::Ok(x) => x,
+    Result::Err(_) => 99u8,
+  };
+  match t.write("b.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  match t.write("c.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  match t.write("d.txt", &data) {
+    Result::Ok(_) => {},
+    Result::Err(_) => {},
+  }
+  let full = match t.write("e.txt", &data) {
+    Result::Ok(_) => false,
+    Result::Err(std::sim::fs::FsErr::NotFound) => true,
+    _ => false,
+  };
+  data.free();
+  t.free();
+  if absent && written == 2u64 && size == 2u64 && byte == 8u8 && full { 0 } else { 1 }
+}
+"#;
+    let p = program("tmpdir", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
+
+#[test]
+fn a_virtual_clock_moves_only_when_it_is_told() {
+    // No auto-advance: two reads answer the same number until `advance` is
+    // called, because a reading nobody chose would be an input the test
+    // never wrote down (`docs/TESTABILITY.md` §6).
+    let src = r#"use std::sim::clock::Clock;
+use std::sim::clock::virtual;
+
+pub fn main() -> i64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let mut v = virtual(100u64);
+  let a = v.now_nanos();
+  let b = v.now_nanos();
+  let c = v.advance(50u64);
+  let d = v.now_nanos();
+  if a == 100u64 && b == 100u64 && c == 150u64 && d == 150u64 { 0 } else { 1 }
+}
+"#;
+    let p = program("virtual", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
+
+#[test]
+fn trace_seals_to_a_latr_with_one_line_per_call() {
+    // Every call a provider answers is one `.latr` record, in the order it
+    // was asked: after `seal` the log is the runtime's format — a header
+    // (`LATR`, version, seed, count), then a line per call, 7 tabs and a
+    // newline each. Sealing twice changes nothing.
+    let src = r#"use std::sim::fs::Fs;
+use std::sim::fs::trace;
+
+pub fn main() -> i64
+  provides(fs = std::sim::fs::Trace)
+  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)
+{
+  let mut t = trace(42u64);
+  let mut data: own Vec[u8] = Vec::new();
+  data.push(7u8);
+  data.push(8u8);
+  let w = match t.write("a.txt", &data) {
+    Result::Ok(n) => n,
+    Result::Err(_) => 0u64,
+  };
+  let sz = match t.stat("a.txt") {
+    Result::Ok(s) => s.size,
+    Result::Err(_) => 0u64,
+  };
+  let b = match t.read_at("a.txt", 1u64) {
+    Result::Ok(x) => x,
+    Result::Err(_) => 99u8,
+  };
+  let n = t.seal();
+  let n2 = t.seal();
+  let mut tabs = 0u64;
+  let mut nls = 0u64;
+  let mut i = 0u64;
+  while i < t.log.len() as u64 {
+    match t.log.get(i as usize) {
+      Option::Some(x) => {
+        if x == 9u8 { tabs = tabs + 1u64; }
+        if x == 10u8 { nls = nls + 1u64; }
+      },
+      _ => {},
+    }
+    i = i + 1u64;
+  }
+  let head = match t.log.get(0) { Option::Some(x) => x == 76u8, _ => false };
+  data.free();
+  t.free();
+  if w == 2u64 && sz == 2u64 && b == 8u8 && n == 3u64 && n2 == 3u64 && tabs == 24u64 && nls == 4u64 && head { 0 } else { 1 }
+}
+"#;
+    let p = program("trace", src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(text(&run).trim(), "0", "{}", text(&run));
+}
