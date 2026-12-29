@@ -4,7 +4,7 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 54 записи `DEVIATIONS.md` (10 «не сделано», 36 «частично», 8 «осознанно»)
+> 56 записей `DEVIATIONS.md` (12 «не сделано», 36 «частично», 8 «осознанно»)
 > при 56 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
@@ -240,6 +240,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   specification.
 - [`AGENTS.md`](AGENTS.md) — how to build and test in a fresh sandbox, and the
   rules a change is reviewed against.
+- [`docs/WEB.md`](docs/WEB.md) — what the language still lacks before a
+  Next.js-shaped framework can be written in it (pages as `latb`, a host instead
+  of a browser): the eight measured holes, the one state pattern the language can
+  certify (Model–Msg–update–view), and the order of work with a check per step.
 - [`docs/JIT.md`](docs/JIT.md) — which kind of JIT this architecture can
   actually use (regional template JIT with registers, not copy-and-patch), what
   the literature says in numbers, and the staged plan with kill criteria.
