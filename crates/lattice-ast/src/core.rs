@@ -392,33 +392,21 @@ pub enum Op {
     SliceView,
     CopySlice,
     ArrLenSet,
-    CrispArr,
-    // --- tensor / vector ---
-    TensorShape,
-    Reshape,
-    SliceTensor,
-    MatMul {
-        model: ReduceOrder,
-    },
+    // --- tensor reduction ---
+    //
+    // `Reduce` is the one tensor operation the pipeline executes: lowering does
+    // not produce it from source yet (D-10), but erasure lowers it and both the
+    // interpreter and LLVM run it, and `lat conformance --op-matrix` generates
+    // cases for it. The rest of §5's tensor/vector group — `tensor_shape`,
+    // `reshape`, `slice_tensor`, `matmul`, `scan` and the `vec_*` operations —
+    // had no erasure arm, no construction site anywhere in the tree and no
+    // conformance case, so it was a name in the TCB that nothing could execute.
+    // It was removed on 2026-12-29 rather than kept as a placeholder: §5's
+    // group is a `stdx::linalg` task (D-10), and a primitive is only a
+    // language primitive when the compiler can certify something about it.
     Reduce {
         op: String,
         order: ReduceOrder,
-    },
-    Scan {
-        op: String,
-        order: ReduceOrder,
-    },
-    VecSplat,
-    VecLoad {
-        width: u32,
-    },
-    VecStore {
-        width: u32,
-    },
-    VecExtract,
-    VecInsert,
-    VecArith {
-        kind: ArithKind,
     },
     // --- raw / atomics ---
     PtrLoad {
@@ -427,8 +415,6 @@ pub enum Op {
     PtrStore {
         ty: String,
     },
-    PtrOffset,
-    PtrIsNull,
     VolatileLoad {
         ty: String,
     },
@@ -603,23 +589,9 @@ impl Op {
             SliceAt { .. } => "slice_at",
             CopySlice => "copy_slice",
             ArrLenSet => "arr_len_set",
-            CrispArr => "crisp_arr",
-            TensorShape => "tensor_shape",
-            Reshape => "reshape",
-            SliceTensor => "slice_tensor",
-            MatMul { .. } => "matmul",
             Reduce { .. } => "reduce",
-            Scan { .. } => "scan",
-            VecSplat => "vec_splat",
-            VecLoad { .. } => "vec_load",
-            VecStore { .. } => "vec_store",
-            VecExtract => "vec_extract",
-            VecInsert => "vec_insert",
-            VecArith { .. } => "vec_arith",
             PtrLoad { .. } => "ptr_load",
             PtrStore { .. } => "ptr_store",
-            PtrOffset => "ptr_offset",
-            PtrIsNull => "ptr_is_null",
             VolatileLoad { .. } => "volatile_load",
             VolatileStore { .. } => "volatile_store",
             Atomic { .. } => "atomic",
@@ -1020,11 +992,6 @@ pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
         llvm: "llvm.memcpy",
     },
     OpcodeFamilyInfo {
-        family: "matmul",
-        obligations: "shape equality (NbE); model admissibility",
-        llvm: "loops (seq) / blocked (span)",
-    },
-    OpcodeFamilyInfo {
         family: "reduce",
         obligations: "order specified; fast-mode monoid lemma",
         llvm: "tree/seq reduction",
@@ -1093,11 +1060,6 @@ pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
         family: "poll",
         obligations: "segment totality",
         llvm: "state machine dispatch",
-    },
-    OpcodeFamilyInfo {
-        family: "suspend",
-        obligations: "waker registration",
-        llvm: "return Pending",
     },
     OpcodeFamilyInfo {
         family: "spawn",

@@ -4,7 +4,7 @@
 > 0 отсутствуют. `lat mod`, `verify-bundle`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 48 из 58 кодов (10 объявлены
 > names-only, `lattice-cli` он не сканирует). Открытых расхождений со спекой —
-> 57 записей `DEVIATIONS.md` (13 «не сделано», 36 «частично», 8 «осознанно»)
+> 57 записей `DEVIATIONS.md` (14 «не сделано», 36 «частично», 7 «осознанно»)
 > при 56 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
@@ -63,9 +63,12 @@ The language's own boundary is checked, not just declared: `lat audit-repo`
 runs `language-purity`, which requires the four crates §0.1(5) calls pure
 (`lattice-ast`, `lattice-parser`, `lattice-core`, `lattice-lir`) to contain
 none of ten consumer words — a framework or a product named in the core is a
-failed gate, not a style note. The domain *forms* the core does carry
-(`matmul` as an opcode, `#[diff]`, `chor` injecting `net`) are named in D-10,
-with the criterion that would close them (`docs/DIRECTION.md` §10.7).
+failed gate, not a style note. The one domain *form* the core used to carry is
+gone: `matmul` was a declared `Op` that nothing could erase or execute, so it was
+removed on 2026-12-29 and §5's tensor group became a `stdx::linalg` task (D-10).
+`#[diff]`/`Diff` stay, because differentiation is a claimed capability of the
+language; `chor`'s injected `net` is what §9 mandates, with the transport itself
+in `stdx::chor` (`docs/DIRECTION.md` §10.7).
 
 See [`docs/DIRECTION.md`](docs/DIRECTION.md) (Russian, like `STATUS.md`).
 

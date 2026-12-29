@@ -118,13 +118,14 @@ impl OpcodeFamily {
             | "float" => OpcodeFamily::Float,
             "cast" => OpcodeFamily::Cast,
             "alloc" | "try_alloc" | "alloc_fill" | "free" => OpcodeFamily::Alloc,
-            "len" | "read" | "write" | "copy" | "slice_view" | "copy_slice" | "arr_len_set"
-            | "crisp_arr" => OpcodeFamily::Mem,
-            "matmul" | "reduce" | "scan" | "tensor_shape" | "reshape" | "slice_tensor"
-            | "vec_splat" | "vec_load" | "vec_store" | "vec_extract" | "vec_insert"
-            | "vec_arith" => OpcodeFamily::Algebraic,
-            "ptr_load" | "ptr_store" | "ptr_offset" | "ptr_is_null" | "volatile_load"
-            | "volatile_store" => OpcodeFamily::Raw,
+            "len" | "read" | "write" | "copy" | "slice_view" | "copy_slice" | "arr_len_set" => {
+                OpcodeFamily::Mem
+            }
+            // `reduce` is the whole tensor group after D-10: `matmul`, `scan`,
+            // `tensor_shape`, `reshape`, `slice_tensor` and the `vec_*` forms were
+            // declarations with no erasure and no executor, and are gone.
+            "reduce" => OpcodeFamily::Algebraic,
+            "ptr_load" | "ptr_store" | "volatile_load" | "volatile_store" => OpcodeFamily::Raw,
             "atomic" => OpcodeFamily::Atomic,
             "arc_new" | "arc_clone" | "arc_borrow" | "arc_drop" | "cell_new"
             | "cell_try_acquire" | "cell_release" | "cell_into_inner" | "box_new"
