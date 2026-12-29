@@ -5056,6 +5056,25 @@ impl<'a> Lowerer<'a> {
                     }
                 }
             }
+            // A view carries its own length, and a length is a count of
+            // elements: it is never negative. Without this fact a *parameter*
+            // view has a free length atom, so `inv(i <= v.len())` held at entry
+            // only for lengths the solver could not rule out as negative
+            // (`CE: #len(v) = -1`) and every loop over a slice was unprovable
+            // (D-111). `state_view_length` records the same floor for views
+            // built in the body; this is the entry case.
+            "[T]" | "str" => {
+                let len = LinExpr::var(format!("#len({name})"));
+                self.hyps.push(len.neg());
+                self.ranges.insert(
+                    format!("#len({name})"),
+                    VarRange {
+                        lo: Some(0),
+                        hi: None,
+                        integer: true,
+                    },
+                );
+            }
             "bool" => {}
             _ => {}
         }
@@ -10329,7 +10348,17 @@ impl<'a> Lowerer<'a> {
                         } else {
                             (1i128 << (tb - 1)) - 1
                         };
-                        let concl = LinExpr::var(ty_var(&t)).sub(&LinExpr::constant(limit));
+                        // Stated over the *source's* ghost when the source is a
+                        // plain variable: the SSA result's own ghost (`#v…`) is not
+                        // equated with it, so a bound that came from `requires`, from
+                        // the enclosing `if`, or from the mask a fold keeps its
+                        // accumulator under was invisible — and then no narrowing
+                        // cast could be discharged at all, not even
+                        // `requires x <= 4294967295u64; x as u32` (D-113).
+                        let subject = lin_of(expr)
+                            .filter(is_plain_variable)
+                            .unwrap_or_else(|| LinExpr::var(ty_var(&t)));
+                        let concl = subject.sub(&LinExpr::constant(limit));
                         let g =
                             self.make_goal(concl, &[], format!("narrowing cast {from} -> {to}"));
                         self.obligation(ObligationKind::Cast, g, e.span, "bit", None);

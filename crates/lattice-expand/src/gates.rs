@@ -337,9 +337,17 @@ fn collect_type_mentions(t: &Type, out: &mut BTreeSet<String>) {
 fn collect_block_mentions(b: &Block, out: &mut BTreeSet<String>, fields: &mut BTreeSet<String>) {
     for s in &b.stmts {
         match s {
-            Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::Expr(value) => {
-                collect_expr_mentions(value, out, fields)
-            }
+            // `Stmt::Value` is an expression statement whose expression is
+            // block-like (`if`/`while`/`match` used as a statement, §3.1 (a)), and
+            // `AssignPlace` stores through a field or an index. Both carry a call
+            // that keeps its callee alive: leaving them out made a private helper
+            // called only from an `if` condition `E7001/DEAD_DECL` — a legal
+            // program rejected by a reachability pass that did not see the call.
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::AssignPlace { value, .. }
+            | Stmt::Expr(value)
+            | Stmt::Value(value) => collect_expr_mentions(value, out, fields),
             Stmt::Assert { cond, .. } => collect_expr_mentions(cond, out, fields),
             Stmt::Return { values, .. } => {
                 for v in values {

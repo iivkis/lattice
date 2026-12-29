@@ -29,7 +29,18 @@ pub(crate) fn visit_block(block: &Block, f: &mut impl FnMut(&Expr)) {
                 visit_expr(value, f)
             }
             Stmt::Expr(e) | Stmt::Value(e) => visit_expr(e, f),
-            Stmt::Continue { .. } | Stmt::Next { .. } | Stmt::SendTag { .. } => {}
+            // A `next` clause is the fold's body: its right-hand sides are the
+            // expressions that run once per step, so a call written there is a
+            // call. Skipping the clause made `wrapping_mul`, whose only calls to
+            // `wrapping_add` are the two `next` values, look like a function that
+            // calls nothing — the link closure then spliced it alone and the
+            // program failed inside the library with `E1004/UNKNOWN_NAME` (D-110).
+            Stmt::Next { assigns, .. } => {
+                for assign in assigns {
+                    visit_expr(&assign.value, f);
+                }
+            }
+            Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
         }
     }
     if let Some(tail) = &block.tail {

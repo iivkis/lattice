@@ -248,3 +248,209 @@ pub fn pow2(n: u64) -> u64
 {
   1u64 << n
 }
+
+// -- §12.2 `std::num`: the three arithmetic modes, written as library code ----
+//
+// The surface has one arithmetic mode, `checked` (`a + b` traps on overflow,
+// §3.3); `wrapping_*`, `saturating_*` and `checked_*` are therefore ordinary
+// functions here rather than an intrinsic for each. Every branch keeps the
+// machine arithmetic inside the range the operands' type can hold, so the
+// checked operations never trap: `wrapping_add` decides on `a > MAX - b` and
+// subtracts in the other branch, and multiplication is the schoolbook
+// double-and-add over 64 steps, where each addition is `wrapping_add`.
+//
+// The width matters: these are the `u64` instances. `u32`/`u16`/`u8` instances
+// need the same code with the type and the boundary changed, which the surface
+// cannot factor into one generic body (arithmetic is not a trait here), so they
+// are separate functions rather than one polymorphic one — see DEVIATIONS
+// D-01.6 for the widths that still have no instance.
+//
+// The boundary is written out at each use rather than named by an `std::numeric`
+// constant: a `pub const` in a library module does not resolve from a program
+// that imports it (`E1004/UNKNOWN_NAME`, both `use std::numeric::U64_MAX;` and
+// the qualified path), so a constant here would be a name no caller could
+// write — DEVIATIONS D-112.
+
+/// `a + b` modulo `2^64`.
+#[example(r#"use std::numeric::wrapping_add;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_add(18446744073709551615u64, 1u64) == 0u64 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_add(a: u64, b: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > 18446744073709551615u64 - b { a - (18446744073709551615u64 - b) - 1u64 } else { a + b }
+}
+
+/// `a - b` modulo `2^64`.
+#[example(r#"use std::numeric::wrapping_sub;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_sub(0u64, 1u64) == 18446744073709551615u64 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_sub(a: u64, b: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a >= b { a - b } else { 18446744073709551615u64 - (b - a - 1u64) }
+}
+
+/// `a * b` modulo `2^64`, by double-and-add: at step `i` the accumulator holds
+/// `a * (b mod 2^i)` and `x` holds `a * 2^i`, both modulo `2^64`, so the
+/// equation is maintained by `wrapping_add` and the product is exact mod `2^64`
+/// after 64 steps. `x` doubles only while `b` still has higher bits, so the
+/// last doubling — the one that may leave the range without being needed — is
+/// not performed.
+#[example(r#"use std::numeric::wrapping_mul;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_mul(18446744073709551615u64, 2u64) == 18446744073709551614u64 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_mul(a: u64, b: u64) -> u64
+  eff() cost(time <= 4096, work <= 4096, mem = 0)
+{
+  fold (i = 0u64, r = 0u64, x = a, y = b)
+    meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia
+  {
+    if i < 64u64 {
+      next i = i + 1u64,
+           r = if (y & 1u64) == 1u64 { wrapping_add(r, x) } else { r },
+           x = if (y >> 1u64) == 0u64 { x } else { wrapping_add(x, x) },
+           y = y >> 1u64;
+    } else { done r; }
+  }
+}
+
+/// `Some(a + b)`, or `None` when the sum does not fit.
+#[example(r#"use std::numeric::checked_add;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_add(18446744073709551615u64, 1u64) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_add(a: u64, b: u64) -> Option[u64]
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > 18446744073709551615u64 - b { None } else { Some(a + b) }
+}
+
+/// `Some(a - b)`, or `None` when the difference would be negative.
+#[example(r#"use std::numeric::checked_sub;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_sub(1u64, 2u64) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_sub(a: u64, b: u64) -> Option[u64]
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a < b { None } else { Some(a - b) }
+}
+
+/// `Some(a * b)`, or `None` when the product does not fit. Same double-and-add
+/// as `wrapping_mul`, with a second accumulator: `ok` is cleared at the first
+/// step whose addition (or whose needed doubling of `x`) leaves the range, and
+/// both are real overflow signals — an addition past `2^64 - 1` means the
+/// product is larger than that, and a needed `x` past it means the same.
+#[example(r#"use std::numeric::checked_mul;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_mul(4611686018427387904u64, 4u64) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_mul(a: u64, b: u64) -> Option[u64]
+  eff() cost(time <= 4096, work <= 4096, mem = 0)
+{
+  fold (i = 0u64, r = 0u64, x = a, y = b, ok = 1u64)
+    meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia
+  {
+    if i < 64u64 {
+      next i = i + 1u64,
+           r = if (y & 1u64) == 1u64 {
+                 if r <= 18446744073709551615u64 - x { r + x } else { r }
+               } else { r },
+           ok = if (y & 1u64) == 1u64 {
+                  if r > 18446744073709551615u64 - x { 0u64 } else { ok }
+                } else if (y >> 1u64) != 0u64 {
+                  if x > 18446744073709551615u64 - x { 0u64 } else { ok }
+                } else { ok },
+           x = if (y >> 1u64) == 0u64 {
+                 x
+               } else if x > 18446744073709551615u64 - x { x } else { x + x },
+           y = y >> 1u64;
+    } else { done if ok == 1u64 { Some(r) } else { None }; }
+  }
+}
+
+/// `a + b`, or `18446744073709551615u64` when the sum does not fit.
+#[example(r#"use std::numeric::saturating_add;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_add(18446744073709551615u64, 1u64) == 18446744073709551615u64 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_add(a: u64, b: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > 18446744073709551615u64 - b { 18446744073709551615u64 } else { a + b }
+}
+
+/// `a - b`, or `0` when the difference would be negative.
+#[example(r#"use std::numeric::saturating_sub;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_sub(1u64, 2u64) == 0u64 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_sub(a: u64, b: u64) -> u64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a >= b { a - b } else { 0u64 }
+}
+
+/// `a * b`, or `18446744073709551615u64` when the product does not fit. Defined through
+/// `checked_mul` so the boundary is decided in one place.
+#[example(r#"use std::numeric::saturating_mul;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_mul(18446744073709551615u64, 2u64) == 18446744073709551615u64 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_mul(a: u64, b: u64) -> u64
+  eff() cost(time <= 4097, work <= 4097, mem = 0)
+{
+  match checked_mul(a, b) {
+    Some(v) => v,
+    None => 18446744073709551615u64,
+  }
+}
