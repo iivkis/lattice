@@ -12,8 +12,10 @@
 //! * only aliases **declared in scope** are expanded: an imported alias would
 //!   need the import resolved, and resolving the wrong one would silently change
 //!   a program;
-//! * only aliases **without parameters** and uses **without arguments** are
-//!   expanded: a generic alias needs substitution, and this pass does not guess;
+//! * a parameterised alias (`type Res[E] = Result[(), E]`) is expanded when the
+//!   use supplies one argument per parameter and every argument is a type; the
+//!   substitution is the only inference this pass does, and it is the definition
+//!   of the alias, not a guess about one;
 //! * the use keeps its own span, so a diagnostic still points at the text the
 //!   programmer wrote.
 
@@ -28,7 +30,14 @@ pub fn expand(items: &mut [Item]) {
     expand_scope(items, &inherited);
 }
 
-fn expand_scope(items: &mut [Item], inherited: &BTreeMap<String, Type>) {
+/// One alias: the names of its parameters and the type they stand in.
+#[derive(Clone, Debug)]
+struct Alias {
+    params: Vec<String>,
+    ty: Type,
+}
+
+fn expand_scope(items: &mut [Item], inherited: &BTreeMap<String, Alias>) {
     let mut aliases = inherited.clone();
     collect_aliases(items, &mut aliases);
     resolve_aliases(&mut aliases);
@@ -105,12 +114,16 @@ fn expand_scope(items: &mut [Item], inherited: &BTreeMap<String, Type>) {
     }
 }
 
-fn collect_aliases(items: &[Item], out: &mut BTreeMap<String, Type>) {
+fn collect_aliases(items: &[Item], out: &mut BTreeMap<String, Alias>) {
     for item in items {
         if let ItemKind::TypeAlias(a) = &item.kind {
-            if a.generics.params.is_empty() {
-                out.insert(a.name.name.clone(), a.ty.clone());
-            }
+            out.insert(
+                a.name.name.clone(),
+                Alias {
+                    params: a.generics.params.iter().map(|p| p.name()).collect(),
+                    ty: a.ty.clone(),
+                },
+            );
         }
     }
 }
@@ -118,14 +131,14 @@ fn collect_aliases(items: &[Item], out: &mut BTreeMap<String, Type>) {
 /// An alias may name another alias: resolve the table itself to a fixpoint, so
 /// the use site needs one substitution and not a loop (`type A = B; type B = u64`
 /// is `A` naming `u64`).
-fn resolve_aliases(aliases: &mut BTreeMap<String, Type>) {
+fn resolve_aliases(aliases: &mut BTreeMap<String, Alias>) {
     for _ in 0..8 {
         let snapshot = aliases.clone();
         let mut changed = false;
-        for ty in aliases.values_mut() {
-            let before = ty.clone();
-            dealias(ty, &snapshot);
-            changed |= *ty != before;
+        for alias in aliases.values_mut() {
+            let before = alias.ty.clone();
+            dealias(&mut alias.ty, &snapshot);
+            changed |= alias.ty != before;
         }
         if !changed {
             return;
@@ -133,7 +146,7 @@ fn resolve_aliases(aliases: &mut BTreeMap<String, Type>) {
     }
 }
 
-fn fn_types(f: &mut lattice_ast::surface::FnDecl, aliases: &BTreeMap<String, Type>) {
+fn fn_types(f: &mut lattice_ast::surface::FnDecl, aliases: &BTreeMap<String, Alias>) {
     for p in &mut f.params {
         if let ParamKind::Named { ty, .. } = &mut p.kind {
             dealias(ty, aliases);
@@ -156,7 +169,7 @@ fn params(
     params: Option<&mut Vec<Param>>,
     _unused: Option<&mut Vec<NamedType>>,
     ret: &mut Option<RetTy>,
-    aliases: &BTreeMap<String, Type>,
+    aliases: &BTreeMap<String, Alias>,
 ) {
     if let Some(ps) = params {
         for p in ps {
@@ -172,7 +185,7 @@ fn params(
     }
 }
 
-fn args_dealias(args: &mut [TypeArg], aliases: &BTreeMap<String, Type>) {
+fn args_dealias(args: &mut [TypeArg], aliases: &BTreeMap<String, Alias>) {
     for arg in args {
         if let TypeArg::Type(t) = arg {
             dealias(t, aliases);
@@ -180,7 +193,7 @@ fn args_dealias(args: &mut [TypeArg], aliases: &BTreeMap<String, Type>) {
     }
 }
 
-fn bounds_dealias(bounds: &mut [Bound], aliases: &BTreeMap<String, Type>) {
+fn bounds_dealias(bounds: &mut [Bound], aliases: &BTreeMap<String, Alias>) {
     for b in bounds {
         args_dealias(&mut b.args, aliases);
         if let Some((args, ret)) = &mut b.fn_sugar {
@@ -194,10 +207,14 @@ fn bounds_dealias(bounds: &mut [Bound], aliases: &BTreeMap<String, Type>) {
     }
 }
 
-/// Replace the type with what its name stands for, if the name is an alias in
-/// scope and the use has no arguments. The children are visited first, so
-/// `Vec[OptionU64]` becomes `Vec[Option[u64]]`.
-fn dealias(ty: &mut Type, aliases: &BTreeMap<String, Type>) {
+/// Replace the type with what its name stands for. The children are visited
+/// first, so `Vec[OptionU64]` becomes `Vec[Option[u64]]`.
+///
+/// A parameterised alias is substituted only when the arity matches and every
+/// argument is a type: a constant or lifetime argument would need a substitution
+/// this pass does not model, and expanding half of one would be worse than
+/// leaving the name alone.
+fn dealias(ty: &mut Type, aliases: &BTreeMap<String, Alias>) {
     match &mut ty.kind {
         TypeKind::Own(inner) => dealias(inner, aliases),
         TypeKind::Slice(inner) => dealias(inner, aliases),
@@ -218,16 +235,75 @@ fn dealias(ty: &mut Type, aliases: &BTreeMap<String, Type>) {
     let TypeKind::Path { path, args } = &ty.kind else {
         return;
     };
+    if path.segments.len() != 1 {
+        return;
+    }
+    let Some(alias) = aliases.get(&path.segments[0].name) else {
+        return;
+    };
+    if alias.params.len() != args.len() {
+        return;
+    }
+    let mut values: Vec<Type> = Vec::with_capacity(args.len());
+    for arg in args {
+        match arg {
+            TypeArg::Type(t) => values.push(t.clone()),
+            _ => return,
+        }
+    }
+    let span = ty.span;
+    let mut target = substitute(&alias.ty, &alias.params, &values);
+    target.span = span;
+    *ty = target;
+}
+
+/// Replace the alias's parameters by the arguments of the use.
+fn substitute(ty: &Type, params: &[String], values: &[Type]) -> Type {
+    let mut out = ty.clone();
+    substitute_in(&mut out, params, values);
+    out
+}
+
+fn substitute_in(ty: &mut Type, params: &[String], values: &[Type]) {
+    match &mut ty.kind {
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => substitute_in(inner, params, values),
+        TypeKind::Borrow { inner, .. } => substitute_in(inner, params, values),
+        TypeKind::Tuple(ts) => ts.iter_mut().for_each(|t| substitute_in(t, params, values)),
+        TypeKind::Path { args, .. } => {
+            for arg in args.iter_mut() {
+                if let TypeArg::Type(t) = arg {
+                    substitute_in(t, params, values);
+                }
+            }
+        }
+        TypeKind::Impl(bounds) => {
+            for b in bounds.iter_mut() {
+                for arg in b.args.iter_mut() {
+                    if let TypeArg::Type(t) = arg {
+                        substitute_in(t, params, values);
+                    }
+                }
+            }
+        }
+        TypeKind::Exists { ty, body, .. } => {
+            substitute_in(ty, params, values);
+            substitute_in(body, params, values);
+        }
+        TypeKind::Unit | TypeKind::Never => {}
+    }
+    let TypeKind::Path { path, args } = &ty.kind else {
+        return;
+    };
     if !args.is_empty() || path.segments.len() != 1 {
         return;
     }
-    let Some(target) = aliases.get(&path.segments[0].name) else {
-        return;
-    };
-    let span = ty.span;
-    let mut target = target.clone();
-    target.span = span;
-    *ty = target;
+    let name = &path.segments[0].name;
+    if let Some(i) = params.iter().position(|p| p == name) {
+        let span = ty.span;
+        let mut value = values[i].clone();
+        value.span = span;
+        *ty = value;
+    }
 }
 
 #[cfg(test)]
@@ -253,6 +329,7 @@ mod tests {
                     .collect();
                 format!("{}[{}]", path.segments[0].name, inner.join(", "))
             }
+            TypeKind::Unit => "()".to_string(),
             _ => "?".to_string(),
         }
     }
@@ -286,12 +363,20 @@ mod tests {
     }
 
     #[test]
-    fn a_parameterised_alias_is_not_expanded() {
-        // No substitution is attempted: the name stays, and the checker treats
-        // it the way it treated it before this pass existed.
+    fn a_parameterised_alias_is_substituted() {
         let items = expand_src(
-            "pub type Pair[T] = Option[T];\n\npub fn f(v: Pair[u64]) -> Pair[u64]\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  v\n}\n",
+            "pub type Res[E] = Result[(), E];\n\npub fn f(v: Res[FmtErr]) -> Res[FmtErr]\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  v\n}\n",
         );
-        assert_eq!(fn_ret(&items, "f"), "Pair[u64]");
+        assert_eq!(fn_ret(&items, "f"), "Result[(), FmtErr]");
+    }
+
+    #[test]
+    fn a_use_with_the_wrong_arity_is_left_alone() {
+        // `Pair` wants one argument; `Pair[u64, u64]` is not a use this pass can
+        // substitute, so the name stays and the checker treats it as before.
+        let items = expand_src(
+            "pub type Pair[T] = Option[T];\n\npub fn f(v: Pair[u64]) -> Pair[u64, u64]\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  v\n}\n",
+        );
+        assert_eq!(fn_ret(&items, "f"), "Pair[u64, u64]");
     }
 }
