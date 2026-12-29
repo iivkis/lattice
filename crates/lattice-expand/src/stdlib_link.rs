@@ -26,7 +26,7 @@
 
 use crate::walk::{visit_block, visit_blocks};
 use lattice_ast::span::Span;
-use lattice_ast::surface::{ExprKind, Ident, Item, ItemKind, ModDecl, Stmt, Vis};
+use lattice_ast::surface::{ExprKind, Ident, Item, ItemKind, ModDecl, Stmt, TypeKind, Vis};
 use std::collections::BTreeSet;
 
 /// The library sources, by module path. `lat check stdlib/…` and this table
@@ -61,6 +61,7 @@ pub const MODULES: &[(&str, &str)] = &[
         include_str!("../../../stdlib/std/search.lat"),
     ),
     ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
+    ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
     ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
 ];
 
@@ -69,6 +70,28 @@ fn source(module: &str) -> Option<&'static str> {
         .iter()
         .find(|(path, _)| *path == module)
         .map(|(_, src)| *src)
+}
+
+/// The key of a `core`/`std` struct, enum or alias that `key` names, when the
+/// standard files declare one.
+///
+/// A nominal type is linked the way a body is: a program that names it gets the
+/// declaration and nothing else, so the next expansion round can lay it out and
+/// check its fields. Before this, a program could call `core::numeric::is_even`
+/// but could not name `std::fmt::Pair` — the function path was linked and the
+/// type path was not, so every library type a program used had to be written in
+/// the program itself. `find_item` is the same resolver the body splice uses, so
+/// a nested module (`std::ser::json`) asks no new question.
+pub fn nominal(key: &str) -> Option<String> {
+    let (module, path) = locate(key)?;
+    let src = source(module)?;
+    let items = lattice_parser::parse_program(0, src).program.items;
+    let item = find_item(&items, &path)?;
+    matches!(
+        item.kind,
+        ItemKind::Struct(_) | ItemKind::Enum(_) | ItemKind::TypeAlias(_)
+    )
+    .then(|| key.to_string())
 }
 
 /// The module a standard key belongs to and the item path inside that file.
@@ -113,15 +136,33 @@ fn find_item(items: &[Item], path: &[String]) -> Option<Item> {
         .cloned()
 }
 
-/// Whether `path` names a trait method of this module (`Display::fmt`).
+/// Whether `path` names a trait method of this module (`Display::fmt`,
+/// `clock::Clock::now_nanos`).
+///
+/// A trait method is a declaration the implementing type supplies: there is no
+/// library body to link and its symbol is not a function this pass can emit. The
+/// trait may sit in a nested `mod`, so the name before the method is looked up at
+/// the depth the path names rather than at the file's top level.
 fn declares_trait(items: &[Item], path: &[String]) -> bool {
-    let Some(first) = path.first() else {
+    let Some((_, owner)) = path.split_last() else {
         return false;
     };
-    items.iter().any(|item| match &item.kind {
-        ItemKind::Trait(t) => t.name.name == *first,
-        _ => false,
-    })
+    let Some((trait_name, modules)) = owner.split_last() else {
+        return false;
+    };
+    let mut scope = items;
+    for step in modules {
+        let Some(next) = scope.iter().find_map(|item| match &item.kind {
+            ItemKind::Mod(m) if m.name.name == *step => m.items.as_deref(),
+            _ => None,
+        }) else {
+            return false;
+        };
+        scope = next;
+    }
+    scope
+        .iter()
+        .any(|item| matches!(&item.kind, ItemKind::Trait(t) if t.name.name == *trait_name))
 }
 
 /// Insert `item` at `path`, creating the `pub mod` blocks it needs.
@@ -220,6 +261,129 @@ fn module_segments(module: &str) -> Vec<String> {
     module.split("::").map(str::to_string).collect()
 }
 
+/// The name of a struct or enum item — what an `impl` spells as its self type.
+fn nominal_name(item: &Item) -> Option<String> {
+    match &item.kind {
+        ItemKind::Struct(s) => Some(s.name.name.clone()),
+        ItemKind::Enum(e) => Some(e.name.name.clone()),
+        _ => None,
+    }
+}
+
+/// The item a name refers to from `scope`, and the path it was found at.
+///
+/// `scope` is the module path *inside the file* (`["clock"]` for
+/// `std::sim::clock::fixed`). The scoped lookup comes first and the top-level one
+/// second, so a module that names a neighbour means its neighbour.
+fn find_scoped(file: &[Item], scope: &[String], name: &[String]) -> Option<(Vec<String>, Item)> {
+    let mut at = scope.to_vec();
+    at.extend(name.iter().cloned());
+    if let Some(item) = find_item(file, &at) {
+        return Some((at, item));
+    }
+    find_item(file, name).map(|item| (name.to_vec(), item))
+}
+
+/// Every `impl` in the file whose self type is `name`, through nested modules.
+///
+/// The declaration and its impls live in the same module, and `find_item`
+/// navigated to that module to find the declaration; the search here is the same
+/// depth rather than a second rule. An `impl` for a neighbour the program never
+/// named is not returned and stays in the library.
+fn impls_for(items: &[Item], name: &str) -> Vec<Item> {
+    fn walk(items: &[Item], name: &str, out: &mut Vec<Item>) {
+        for item in items {
+            match &item.kind {
+                ItemKind::Impl(_) => {
+                    if impl_self_name(item).as_deref() == Some(name) {
+                        out.push(item.clone());
+                    }
+                }
+                ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        walk(inner, name, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(items, name, &mut out);
+    out
+}
+
+/// The head name of an `impl`'s self type (`Fixed` for `impl Clock for Fixed`,
+/// `&Fixed` and `own Fixed` included).
+fn impl_self_name(item: &Item) -> Option<String> {
+    let ItemKind::Impl(im) = &item.kind else {
+        return None;
+    };
+    let ty = match &im.self_ty.kind {
+        TypeKind::Own(inner) => &**inner,
+        TypeKind::Borrow { inner, .. } => &**inner,
+        _ => &im.self_ty,
+    };
+    match &ty.kind {
+        TypeKind::Path { path, .. } => path.segments.last().map(|i| i.name.clone()),
+        _ => None,
+    }
+}
+
+/// Land an item that has no name of its own (`impl`) inside the module tree a
+/// spliced declaration lives in, creating the `pub mod` blocks as needed.
+///
+/// `insert` cannot be used: it keys on `Item::name()`, and an `impl`'s name is
+/// its self type, which the declaration already occupies.
+fn land_anonymous(items: &mut Vec<Item>, prefix: &[String], item: Item) {
+    let Some((first, rest)) = prefix.split_first() else {
+        if !items.iter().any(|existing| same_impl(existing, &item)) {
+            items.push(item);
+        }
+        return;
+    };
+    let index = match items
+        .iter()
+        .position(|existing| matches!(&existing.kind, ItemKind::Mod(m) if m.name.name == *first))
+    {
+        Some(index) => index,
+        None => {
+            items.push(Item {
+                attrs: Vec::new(),
+                vis: Vis::Pub,
+                kind: ItemKind::Mod(ModDecl {
+                    name: Ident::new(first.clone(), Span::dummy()),
+                    items: Some(Vec::new()),
+                    span: Span::dummy(),
+                }),
+                span: Span::dummy(),
+            });
+            items.len() - 1
+        }
+    };
+    let ItemKind::Mod(module) = &mut items[index].kind else {
+        return;
+    };
+    let Some(inner) = &mut module.items else {
+        return;
+    };
+    land_anonymous(inner, rest, item);
+}
+
+/// Whether two items are the same `impl`: the trait it implements and the type
+/// it implements it for. Splicing is idempotent — the same `impl` reached from
+/// two keys is one declaration, not `E1004` twice.
+fn same_impl(a: &Item, b: &Item) -> bool {
+    match (&a.kind, &b.kind) {
+        (ItemKind::Impl(x), ItemKind::Impl(y)) => {
+            x.self_ty.describe() == y.self_ty.describe()
+                && x.trait_ref.as_ref().map(|(p, _, _)| p.text())
+                    == y.trait_ref.as_ref().map(|(p, _, _)| p.text())
+        }
+        _ => false,
+    }
+}
+
 /// Splice `item` and, transitively, the same-file functions its body calls.
 ///
 /// A library body that calls a sibling (`std::numeric::bitlen` calls `clz`) used
@@ -258,21 +422,53 @@ fn splice_with_siblings(
         // A sibling that could not land is not the caller's `missing`: the key
         // the program named did land, and an unlinked callee would have been
         // reported by the round that spliced it.
+        //
+        // A dependency is resolved at the *depth the naming item sits at*, not at
+        // the file's top level: `std::sim::clock::fixed` returns `Fixed`, which is
+        // declared next to it inside `mod clock`. Looking the name up at the top
+        // level would miss it and splice a body whose type is unknown — that is
+        // how a module written with inline `mod` blocks lost its own neighbours.
+        let scope = at[..at.len().saturating_sub(1)].to_vec();
         for callee in called_paths(&next) {
-            if let Some(sibling) = find_item(file, &callee) {
-                pending.push((callee, sibling));
+            if let Some((found, sibling)) = find_scoped(file, &scope, &callee) {
+                pending.push((found, sibling));
             }
         }
         // A `type` alias named by the item's types is a dependency of the same
         // kind: `-> OptionU64` cannot be typed without the declaration that says
-        // what `OptionU64` is. An alias has no body and no layout, so bringing it
-        // adds a name and nothing else — unlike a struct or an enum, which would
-        // drag in a representation the program never asked for.
+        // what `OptionU64` is.
+        //
+        // A struct or an enum named by a spliced item's signature is the same
+        // dependency with a representation: a body that *returns* `Fixed`
+        // cannot be typed, laid out or executed unless the program has the
+        // declaration. It used to be excluded on the argument that a nominal
+        // type drags in a representation the program never asked for — but a
+        // body the program called asked for it by naming it, and a program that
+        // names a library type (`std::sim::clock::Fixed`) asks for it directly
+        // (`TypeTable::constructor`). What is *not* pulled in is the rest of the
+        // module: the closure is still item-granular.
         for named in named_type_paths(&next) {
-            if let Some(decl) = find_item(file, &named) {
-                if matches!(decl.kind, ItemKind::TypeAlias(_)) {
-                    pending.push((named, decl));
+            if let Some((found, decl)) = find_scoped(file, &scope, &named) {
+                if matches!(
+                    decl.kind,
+                    ItemKind::TypeAlias(_) | ItemKind::Struct(_) | ItemKind::Enum(_)
+                ) {
+                    pending.push((found, decl));
                 }
+            }
+        }
+        // A struct or enum carries its behaviour in `impl` blocks, which have no
+        // name to look up: `Tape` without `impl Draw for Tape` is a bag of fields
+        // and every method call on it is `E1004`. They are landed next to the
+        // declaration they belong to, and only the ones whose self type is this
+        // item — an `impl` for a neighbour the program never named stays in the
+        // library.
+        if let Some(name) = nominal_name(&next) {
+            // The impls belong where the declaration lives, which is the item's
+            // own module — not the module the key was spelled from.
+            let scope = &segments[..segments.len().saturating_sub(1)];
+            for im in impls_for(file, &name) {
+                land_anonymous(items, scope, im);
             }
         }
     }

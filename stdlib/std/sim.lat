@@ -1,0 +1,128 @@
+//! `std::sim` — deterministic providers a test can name (SPEC §4.4, §12;
+//! `docs/TESTABILITY.md`).
+//!
+//! A capability in LATTICE is a *permission*: `eff(fs)` needs a reachable
+//! `&Cap[fs]`, and the token is minted by entry injection from the manifest, so
+//! the only reachable world is the real one. That is the right default and it is
+//! what makes `E3005/CAP_MISSING` a rejection rather than a request. It is also
+//! why a test today cannot answer "what does `page_size` do when the file says
+//! 50" without writing a file on the machine that runs it.
+//!
+//! This module is the other half of the same idea: a *provider* a root can name
+//! instead of the OS table. Nothing here is a mock object and nothing is
+//! dynamic — a provider is a type implementing the provider's trait, chosen
+//! statically by the caller, so `dyn` stays off, the cost of every call is the
+//! provider's own declared cost, and the provider has no capability token of its
+//! own kind: it cannot reach the real world even if it wanted to, because
+//! reaching it needs a `&Cap[k]` the provider is never given.
+//!
+//! What lives here today is the part the checker and both executors already run:
+//! pure providers over scalars. The OS-facing ones (`std::sim::fs::Mem`,
+//! `std::sim::net::Loopback`, `std::sim::stdio::Capture`) need `String`/`Vec`
+//! facades and a library type with methods across the module boundary; that is
+//! D-120, not a silent omission.
+
+/// Deterministic time (§12.3 `std::time`): a clock a test can pin.
+pub mod clock {
+    /// A monotonic clock. Reading never mutates the provider, so the trait's
+    /// receiver is `&self` and any provider that wants to advance keeps its own
+    /// state.
+    pub trait Clock {
+        /// Nanoseconds since the epoch the provider was created with.
+        fn now_nanos(&self) -> u64
+            eff() cost(time <= 1, work <= 1, mem = 0);
+    }
+
+    /// A clock that never moves: every read answers `at`.
+    ///
+    /// This is the provider that makes a time-dependent test reproducible: two
+    /// runs answer the same number, and the number is written in the test.
+    pub struct Fixed { pub at: u64 }
+
+    impl Clock for Fixed {
+        fn now_nanos(&self) -> u64
+            eff() cost(time <= 1, work <= 1, mem = 0)
+        {
+            self.at
+        }
+    }
+
+    /// A fixed clock at `at`, as a function so a caller need not name the type.
+    #[example(r#"use std::sim::clock::Clock;
+use std::sim::clock::fixed;
+
+pub fn main() -> i64
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  let c = fixed(500u64);
+  if c.now_nanos() == 500u64 { 0 } else { 1 }
+}
+"#)]
+    pub fn fixed(at: u64) -> Fixed
+        requires true
+        ensures true
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        Fixed { at: at }
+    }
+}
+
+/// Deterministic randomness (§12.2 replay input): a tape a test can seed.
+pub mod rand {
+    /// A source of pseudo-random words. The receiver is `&mut self` because a
+    /// draw advances the source — the state is the provider's, not the
+    /// environment's.
+    pub trait Draw {
+        /// The next word.
+        fn draw(&mut self) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0);
+    }
+
+    /// A xorshift64 tape: a word of state, no allocation, no effect.
+    ///
+    /// The generator is fixed by this module, not by the platform: the same seed
+    /// gives the same words in the VM, in machine code and natively, which is
+    /// what lets a failure be replayed from `(seed, draw count)` alone.
+    pub struct Tape { pub state: u64 }
+
+    impl Draw for Tape {
+        fn draw(&mut self) -> u64
+            eff() cost(time <= 8, work <= 8, mem = 0)
+        {
+            let x = self.state;
+            let y = x ^ (x << 13u64);
+            let z = y ^ (y >> 7u64);
+            let w = z ^ (z << 17u64);
+            self.state = w;
+            w
+        }
+    }
+
+    /// A tape with `seed`. A zero seed is replaced by the xorshift constant,
+    /// because a zero state is a fixed point of the recurrence: `seeded(0)`
+    /// answers zero forever, and a test that seeded zero would silently test a
+    /// constant.
+    #[example(r#"use std::sim::rand::Draw;
+use std::sim::rand::seeded;
+
+pub fn main() -> i64
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  let mut a = seeded(0u64);
+  let mut b = seeded(0u64);
+  let d = (a.draw() != b.draw()) || (a.draw() == b.draw());
+  if d { 0 } else { 1 }
+}
+"#)]
+    pub fn seeded(seed: u64) -> Tape
+        requires true
+        ensures true
+        eff() cost(time <= 2, work <= 2, mem = 0)
+    {
+        if seed == 0u64 {
+            Tape { state: 88172645463325252u64 }
+        } else {
+            Tape { state: seed }
+        }
+    }
+}

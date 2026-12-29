@@ -208,6 +208,16 @@ impl FnSignature {
 pub struct TypeTable {
     pub functions: BTreeMap<String, FnSignature>,
     pub trait_methods: BTreeMap<String, BTreeMap<String, FnSignature>>,
+    /// `impl` methods by `Type::method`, without the module the impl was
+    /// written in.
+    ///
+    /// A method call names a receiver, not a module: `c.now_nanos()` must find
+    /// `impl Clock for Fixed` whether that impl sits next to the caller or inside
+    /// the library module that declares the type. `functions` keys an impl by the
+    /// module path it was written in (`std::sim::clock::Fixed::now_nanos`), which
+    /// is correct for *emission* — that symbol is the one body — and wrong for
+    /// *resolution*. Coherence in §3.3 is by type, so resolution is by type too.
+    pub impl_methods: BTreeMap<String, FnSignature>,
     pub uses: BTreeMap<Vec<String>, Vec<UseDecl>>,
     pub constants: BTreeMap<String, Type>,
     /// Initialisers of the module-level `const` items, by qualified name.
@@ -826,6 +836,18 @@ impl TypeTable {
                                     symbol.clone(),
                                 ),
                             );
+                            self.impl_methods
+                                .entry(format!("{owner}::{}", f.name.name))
+                                .or_insert_with(|| {
+                                    FnSignature::new_with_clauses(
+                                        &generics,
+                                        &f.params,
+                                        &f.ret,
+                                        &f.clauses,
+                                        Some(owner.clone()),
+                                        symbol.clone(),
+                                    )
+                                });
                             if arg.is_some() {
                                 // The unspecialised key is useful for receiver/type
                                 // resolution; runtime selection still uses the full key.
@@ -996,6 +1018,7 @@ impl TypeTable {
         self.functions
             .get(&qualified(module, &key))
             .or_else(|| self.functions.get(&key))
+            .or_else(|| self.impl_methods.get(&key))
     }
 
     pub fn trait_method(&self, trait_name: &str, name: &str) -> Option<&FnSignature> {
@@ -1144,6 +1167,19 @@ impl TypeTable {
         {
             return Some(Type::path(path.clone()));
         }
+        // A `core`/`std` declaration the program may *name* without writing it
+        // (`std::fmt::Pair`, `std::sim::clock::Fixed`). It is linked like a body:
+        // the key is recorded, the nominal type is answered, and the linking pass
+        // splices the declaration (`stdlib_link::nominal`), so the next expansion
+        // round finds a struct it can lay out and check fields against. Before
+        // this, a program could call `core::numeric::is_even` but not name a
+        // library *type*: the function path was linked and the type path was not,
+        // which is why every library type had to be written in the program that
+        // used it.
+        if let Some(key) = crate::stdlib_link::nominal(&path.text()) {
+            self.resolved_standard.borrow_mut().insert(key);
+            return Some(Type::path(path.clone()));
+        }
         None
     }
 
@@ -1231,6 +1267,7 @@ fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
                 "std::search",
                 include_str!("../../../stdlib/std/search.lat"),
             ),
+            ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
             ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
         ] {
             let parsed = lattice_parser::parse_program(0, src);
@@ -1250,6 +1287,7 @@ fn standard_type_items() -> Vec<Item> {
         include_str!("../../../stdlib/core/ser.lat"),
         include_str!("../../../stdlib/std/fmt.lat"),
         include_str!("../../../stdlib/std/ser.lat"),
+        include_str!("../../../stdlib/std/sim.lat"),
     ] {
         let parsed = lattice_parser::parse_program(0, src);
         collect_standard_type_items(&parsed.program.items, &mut out);
