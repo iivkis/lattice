@@ -605,7 +605,7 @@ pub(crate) fn is_lane(ty: &LirTy) -> bool {
 }
 
 /// The lane a value of this type occupies, or `None` when it is not one word.
-fn lane_of(ty: &LirTy) -> Option<Lane> {
+pub(crate) fn lane_of(ty: &LirTy) -> Option<Lane> {
     if is_u64(ty) {
         Some(Lane::Int)
     } else if matches!(ty, LirTy::Ptr { .. }) {

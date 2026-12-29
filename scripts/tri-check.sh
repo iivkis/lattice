@@ -51,7 +51,12 @@ PROGRAMS=(
 
 # The benchmarks whose loops the second executor actually compiles. Empty would
 # mean the whole gate is comparing the interpreter with itself.
-MUST_COVER=" arith vec vecset deque call dom "
+# `fib` joined this list with J5 (`docs/JIT.md` §6, `docs/BENCH.md` §2.29): the
+# recursion used to run in the interpreter because entering a body without a loop
+# in it cost more than it saved, and a machine call is what changed that. It is
+# here so that a future refusal of `fib` is a failure of this script, not a line
+# in the output that nobody reads.
+MUST_COVER=" arith vec vecset deque call dom fib "
 
 fail=0
 native_ran=0

@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # The second executor against the first, on the same program and the same
-# argument: `lat run f.lat --arg N` against `LAT_JIT=1 lat run f.lat --arg N`.
+# argument: `LAT_JIT=0 lat run f.lat --arg N` against `LAT_JIT=1 lat run f.lat
+# --arg N`. The zero is written out even though it is the older default: the JIT
+# is on by default now (DEVIATIONS D-100), and a "vm" column that quietly ran the
+# JIT would report every ratio as 1.000 — which is what happened the first time
+# this script met the new default.
 # Nothing else differs — same front end, same planner, same verifier, same
 # arena — so the ratio is the cost of the dispatcher, not of the toolchain.
 #
@@ -11,7 +15,8 @@
 #
 # What is measured
 #
-#   vm work        `lat run f.lat --arg N` minus `lat run f.lat --arg 1`: the
+#   vm work        `LAT_JIT=0 lat run f.lat --arg N` minus the same with
+#                  `--arg 1`: the
 #                  loop, not process start-up or the front end.
 #   jit work       the same with `LAT_JIT=1` set.
 #   ratio          jit work / vm work. 1.000 means the JIT changed nothing,
@@ -149,7 +154,7 @@ for entry in "${BENCHES[@]}"; do
     ((units < 1)) && units=1
 
     # 1. The answers must agree, byte for byte, before anything is timed.
-    time_once "$lat" run "$file" --arg "$n"
+    time_once env LAT_JIT=0 "$lat" run "$file" --arg "$n"
     if ((TIME_RC != 0)); then
         printf '%-10s %9s %s\n' "$name" "$n" "FAIL: the interpreter did not run it"
         failed=$((failed + 1))
@@ -169,7 +174,7 @@ for entry in "${BENCHES[@]}"; do
     : "${jit_steps:=?}" "${jit_entries:=?}"
 
     # 3. Timings: `--arg 1` is the same command with no work in it.
-    base=$(best_us "$repeat" "$lat" run "$file" --arg 1) || base=
+    base=$(best_us "$repeat" env LAT_JIT=0 "$lat" run "$file" --arg 1) || base=
     base_jit=$(best_us "$repeat" env LAT_JIT=1 "$lat" run "$file" --arg 1) || base_jit=
     if [[ -z $base || -z $base_jit ]]; then
         printf '%-10s %9s %s\n' "$name" "$n" "FAIL: the empty run did not exit cleanly"
@@ -182,14 +187,14 @@ for entry in "${BENCHES[@]}"; do
     pairs=
     for ((i = 0; i < repeat; i++)); do
         if ((i % 2 == 0)); then
-            time_once "$lat" run "$file" --arg "$n"
+            time_once env LAT_JIT=0 "$lat" run "$file" --arg "$n"
             a=$TIME_US rc_a=$TIME_RC
             time_once env LAT_JIT=1 "$lat" run "$file" --arg "$n"
             b=$TIME_US rc_b=$TIME_RC
         else
             time_once env LAT_JIT=1 "$lat" run "$file" --arg "$n"
             b=$TIME_US rc_b=$TIME_RC
-            time_once "$lat" run "$file" --arg "$n"
+            time_once env LAT_JIT=0 "$lat" run "$file" --arg "$n"
             a=$TIME_US rc_a=$TIME_RC
         fi
         ((rc_a != 0 || rc_b != 0)) && continue

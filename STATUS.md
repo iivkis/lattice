@@ -6,7 +6,7 @@
 История — `git log`, расхождения — [`DEVIATIONS.md`](DEVIATIONS.md), замеры —
 [`docs/BENCH.md`](docs/BENCH.md).
 
-Открытых расхождений со спекой — **52** записи (10 «не сделано», 35 «частично», 7 «осознанно»)
+Открытых расхождений со спекой — **53** записи (10 «не сделано», 35 «частично», 8 «осознанно»)
 при 56 закрытых. Это покрытие функциональности, а не классы тихих ошибок
 исполнителей: известных расхождений трёх исполнителей (интерпретатор, машинный
 код, native) в дереве нет, и это утверждение проверяется, а не заявляется —
@@ -21,7 +21,7 @@
 предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
 со сравнением текста ловушки и числа шагов
 (`crates/lattice-vm/tests/op_semantics.rs`, 0.42 s). **Выборка** — прогон трёх
-исполнителей на девяти бенчмарках, 1276 тестах и 14 161 кейсе конформанса: она
+исполнителей на девяти бенчмарках, 1282 тестах и 14 161 кейсе конформанса: она
 ловит соединения (рёбра, кадры, арена, границы `Vec`), которых матрица не
 покрывает. Нативная нога держится на объявленном предположении, что LLVM верно
 реализует свой IR. Первый же прогон матрицы нашёл расхождение, которого не
@@ -32,7 +32,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **197** `.rs` файлам |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1276 passed, 0 failed, 86 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md` |
+| `cargo test --workspace --offline --all-targets` | **1282 passed, 0 failed, 86 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
 | `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |
@@ -41,7 +41,7 @@
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm` на строках, строковых буферах, `Vec`, `VecDeque`, `derived`-телах, `format!` и deque; `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**: `lat test scripts/cross.lat --backend both` — 3/3 согласны, `tests/backend.rs` — 15 |
 | `cargo test -p lattice-vm --test op_semantics` | **2/2**: 11 операций × 169 пар операндов и 6 предикатов × 169 — машинный код против интерпретатора, равные значения, тексты ловушек и число шагов; `bit:Shl`/`bit:Shr` объявлены отказом эмиттера (`REFUSED`), а не совпадением |
-| `scripts/tri-check.sh` (выборка) | **ok**: девять бенчмарков, три исполнителя (`LAT_JIT=0`, `LAT_JIT=1`, `lat build --target llvm`) — stdout и статус совпали побайтово; машинный код обязателен у `arith`/`vec`/`vecset`/`deque`/`call`/`dom` (`60000`/`80000`/`440002`/`20000`/`100000`/`79602` шагов), `fib`/`string`/`structure` напечатаны непокрытыми; программа с переполнением умирает одинаково у vm и jit и сигналом у native (D-100) |
+| `scripts/tri-check.sh` (выборка) | **ok**: девять бенчмарков, три исполнителя (`LAT_JIT=0`, `LAT_JIT=1`, `lat build --target llvm`) — stdout и статус совпали побайтово; машинный код обязателен у `arith`/`vec`/`vecset`/`deque`/`call`/`dom`/`fib` (`60000`/`80000`/`440002`/`20000`/`100000`/`79602`/`76616` шагов; `fib` — с J5), `string`/`structure` напечатаны непокрытыми; программа с переполнением умирает одинаково у vm и jit и сигналом у native (D-100) |
 | `scripts/cli-inventory.sh` | **ok**: `cli_inventory` 8/8, снятые флаги возвращают exit 2 |
 | `scripts/gates.sh` (полный прогон) | **passed=12 failed=0** за ~110 с |
 

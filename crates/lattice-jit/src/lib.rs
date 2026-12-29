@@ -74,12 +74,22 @@ pub const TRAP_VEC_RANGE: u64 = 5;
 /// refused when the region is compiled, so a region never runs out of room.
 pub const CALL_ARGS: usize = 8;
 
+/// The value of [`JitState::child`] when no machine call is running below this
+/// frame.
+///
+/// It cannot be zero: the first frame a body calls sits at offset zero of the
+/// pool, so "zero means nothing" would call a trap two frames down this frame's
+/// own — which is what the first version of J5 step 2 did, and an overflowing
+/// multiplication inside a call reported the caller's operands.
+pub const NO_CHILD: usize = usize::MAX;
+
 /// The machine state generated code reads and writes.
 ///
 /// `#[repr(C)]` because the offsets are compiled into the emitted code as
 /// constants: `REGS_OFF`, `STEPS_OFF`, `BUDGET_OFF`, `EXIT_OFF`, `TARGET_OFF`,
 /// `TRAP_OFF`, `VALUE_OFF`, `ARENA_OFF`, `ARENA_LAST_OFF`.
 #[repr(C)]
+#[derive(Clone)]
 pub struct JitState {
     /// The register file: one `u64` per value id of the frame.
     pub regs: Regs,
@@ -176,7 +186,7 @@ pub struct JitState {
     /// being emitted, and a baked address would go stale when the cache evicts the
     /// body it names.
     pub entries: usize,
-    /// The byte offset of the innermost frame a trap came out of, or zero.
+    /// The byte offset of the innermost frame a trap came out of, or [`NO_CHILD`].
     ///
     /// A trap unwinds every machine frame above it, so by the time the VM sees
     /// `EXIT_TRAP` the published operands are in the most deeply nested frame's
@@ -207,7 +217,7 @@ impl Default for JitState {
             depth_limit: 0,
             body: 0,
             entries: 0,
-            child: 0,
+            child: NO_CHILD,
         }
     }
 }
@@ -1217,9 +1227,12 @@ impl Program {
         // VM when the block is full — so it is a call for this purpose even
         // though the fast path never leaves the body.
         let calls = regions.iter().any(|r| {
-            r.ops
-                .iter()
-                .any(|op| matches!(op, Op::Call { .. } | Op::VecPush { .. } | Op::VecSet { .. }))
+            r.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    Op::Call { .. } | Op::FnCall { .. } | Op::VecPush { .. } | Op::VecSet { .. }
+                )
+            })
         });
         asm.stack = calls;
         asm.prologue(calls);
@@ -2127,6 +2140,21 @@ impl Asm {
         let homes = &alloc.homes[..];
         let saved = alloc.saved_at(index as usize);
         let pad = saved.len() % 2 == 1;
+        // The depth, in the interpreter's unit and against the interpreter's own
+        // limit: a program half interpreted and half compiled must trap at the
+        // same call. It is checked *before* anything is pushed, because the stub
+        // leaves through the epilogue, which unwinds only the prologue's own
+        // frame — a stub that jumped with this call's saved registers still on the
+        // stack would return to a stale word. The child's depth is `rdx` from here
+        // to the header copy — the frame setup uses the other work registers — and
+        // the *parent's* depth is never written, so a body that returns leaves the
+        // depth where it found it.
+        let deep = self.stub(EXIT_TRAP, 0, TRAP_DEPTH, index, Recover::default());
+        self.mov_r_mem(RDX, RBX, DEPTH_OFF);
+        self.inc_r(RDX);
+        self.mov_r_mem(RCX, RBX, DEPTH_LIMIT_OFF);
+        self.cmp_r_r(RDX, RCX);
+        self.jcc(3, deep); // jae
         if pad {
             self.sub_rsp(8);
         }
@@ -2135,24 +2163,20 @@ impl Asm {
         }
         // One step is one instruction in both executors, so the count travels.
         self.mov_mem_r(RBX, STEPS_OFF, R12);
-        // The depth, in the interpreter's unit and against the interpreter's own
-        // limit: a program half interpreted and half compiled must trap at the
-        // same call.
-        let deep = self.stub(EXIT_TRAP, 0, TRAP_DEPTH, index, Recover::default());
-        self.mov_r_mem(RAX, RBX, DEPTH_OFF);
-        self.inc_r(RAX);
-        self.mov_r_mem(RCX, RBX, DEPTH_LIMIT_OFF);
-        self.cmp_r_r(RAX, RCX);
-        self.jcc(3, deep); // jae
-        self.mov_mem_r(RBX, DEPTH_OFF, RAX);
         // `rbp` carries the child frame across the call: it is callee-saved, so the
         // callee's prologue puts it back, and it is not a value's home.
+        // `frame_cur` is an offset from the start of the pool, in the emitted code
+        // as well as in the VM: the child is `base + frame_cur`, and the parent's
+        // next free slot is `frame_cur + FRAME_BYTES`. Mixing the units here put a
+        // grandchild at `base + base + ...`, which is where the first version of
+        // the two-level test broke.
         self.mov_r_mem(RBP, RBX, FRAME_CUR_OFF);
-        self.mov_r_mem(RAX, RBX, FRAME_BASE_OFF);
-        self.add_r_r(RBP, RAX);
         self.mov_r_imm32(RCX, FRAME_BYTES as u32);
+        self.mov_r_r(RAX, RBP);
         self.add_r_r(RAX, RCX);
         self.mov_mem_r(RBX, FRAME_CUR_OFF, RAX);
+        self.mov_r_mem(RAX, RBX, FRAME_BASE_OFF);
+        self.add_r_r(RBP, RAX);
         // The header — everything from the step counter on — is inherited, so the
         // pool bump, the arena, the budget and the depth travel with the call.
         self.lea_r_mem(RSI, RBX, HEADER_OFF);
@@ -2165,8 +2189,11 @@ impl Asm {
         self.mov_mem_imm32(RBP, TRAP_OFF, 0);
         self.mov_mem_imm32(RBP, VALUE_OFF, 0);
         self.mov_mem_imm32(RBP, FROM_OFF, 0);
-        self.mov_mem_imm32(RBP, CHILD_OFF, 0);
+        self.mov_r_imm64(RAX, NO_CHILD as u64);
+        self.mov_mem_r(RBP, CHILD_OFF, RAX);
         self.mov_mem_imm32(RBP, BODY_OFF, body as i32);
+        // What the copy brought in is the parent's depth; the child's is one more.
+        self.mov_mem_r(RBP, DEPTH_OFF, RDX);
         // The arguments, into the lanes the callee's plan names.
         for (arg, param) in args.iter().zip(params) {
             let at = 8 * (*param as i32);
@@ -2521,7 +2548,8 @@ impl Asm {
             // index. A child that unwound from a grandchild already wrote that
             // one's offset, which is relative to the same pool.
             self.mov_r_mem(RAX, RBP, CHILD_OFF);
-            self.test_r_r(RAX, RAX);
+            self.mov_r_imm64(RCX, NO_CHILD as u64);
+            self.cmp_r_r(RAX, RCX);
             let named = self.label();
             self.jcc(5, named); // jne: a deeper frame is already named
             self.mov_r_r(RAX, RBP);
@@ -3078,7 +3106,7 @@ mod tests {
             depth_limit: 0,
             body: 0,
             entries: 0,
-            child: 0,
+            child: NO_CHILD,
         });
         s.regs[0] = 7;
         s.regs[1] = 5;
@@ -3583,9 +3611,139 @@ mod tests {
             "the callee's answer, back in the caller's lane"
         );
         assert_eq!(s.steps, 2, "one instruction in each frame, one step each");
-        assert_eq!(s.depth, 1, "the call counted one frame");
+        // The child ran at depth one; the caller's own depth is where it was, or a
+        // body that returns would leave the count one higher each time and the
+        // limit would arrive early.
+        assert_eq!(s.depth, 0, "the depth came back with the frame");
         assert_eq!(s.frame_cur, 0, "the frame went back to the pool");
         assert_eq!(pool[0].exit, 0);
+    }
+
+    /// A call out of a frame that is itself a machine frame: the pool hands out
+    /// three frames deep, and what a child inherits (the table of entries, the
+    /// base, the capacity) has to survive being copied header to header.
+    #[test]
+    fn a_machine_frame_calls_too() {
+        // B(0) = 0 + 1
+        let b = Program::compile(&Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![Op::BinK {
+                dst: 1,
+                a: 0,
+                k: 1,
+                kind: BinKind::AddWrap,
+            }],
+            term: Term::Ret,
+        })
+        .expect("b compiles");
+        // A(0) = B(0), through a call made from inside a machine frame
+        let a = Program::compile(&Region {
+            id: 2,
+            params: vec![0],
+            ops: vec![Op::FnCall {
+                dst: 1,
+                callee: 0,
+                argc: 1,
+                args: [0, 0, 0, 0, 0, 0, 0, 0],
+                params: [0, 0, 0, 0, 0, 0, 0, 0],
+                ret: 1,
+                body: 1,
+            }],
+            term: Term::Ret,
+        })
+        .expect("a compiles");
+        let top = Program::compile(&Region {
+            id: 3,
+            params: vec![0],
+            ops: vec![Op::FnCall {
+                dst: 2,
+                callee: 1,
+                argc: 1,
+                args: [0, 0, 0, 0, 0, 0, 0, 0],
+                params: [0, 0, 0, 0, 0, 0, 0, 0],
+                ret: 1,
+                body: 2,
+            }],
+            term: Term::Ret,
+        })
+        .expect("top compiles");
+        let pool: Vec<JitState> = (0..4).map(|_| JitState::default()).collect();
+        let mut entries = vec![b.entry(), a.entry()];
+        let mut s = JitState {
+            frame_base: pool.as_ptr() as usize,
+            frame_cap: 4 * FRAME_BYTES,
+            depth_limit: 4,
+            body: 3,
+            entries: entries.as_mut_ptr() as usize,
+            ..Default::default()
+        };
+        s.regs[0] = 10;
+        assert_eq!(top.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[2], 11, "10 + 1, two frames down");
+        assert_eq!(s.depth, 0, "the depth came back with the frames");
+        assert_eq!(s.frame_cur, 0);
+    }
+
+    /// Two calls in a row out of one body: the second one takes the same frame the
+    /// first one gave back, which is where a pool bump that is restored at the
+    /// wrong moment shows up as a segfault instead of a wrong number.
+    #[test]
+    fn a_body_calls_twice_and_reuses_the_frame() {
+        let callee = Program::compile(&Region {
+            id: 1,
+            params: vec![0],
+            ops: vec![Op::BinK {
+                dst: 1,
+                a: 0,
+                k: 1,
+                kind: BinKind::AddWrap,
+            }],
+            term: Term::Ret,
+        })
+        .expect("the callee compiles");
+        let caller = Program::compile(&Region {
+            id: 2,
+            params: vec![0],
+            ops: vec![
+                Op::FnCall {
+                    dst: 1,
+                    callee: 0,
+                    argc: 1,
+                    args: [0, 0, 0, 0, 0, 0, 0, 0],
+                    params: [0, 0, 0, 0, 0, 0, 0, 0],
+                    ret: 1,
+                    body: 9,
+                },
+                Op::FnCall {
+                    dst: 2,
+                    callee: 0,
+                    argc: 1,
+                    args: [1, 0, 0, 0, 0, 0, 0, 0],
+                    params: [0, 0, 0, 0, 0, 0, 0, 0],
+                    ret: 1,
+                    body: 9,
+                },
+            ],
+            term: Term::Ret,
+        })
+        .expect("the caller compiles");
+        let pool: Vec<JitState> = (0..4).map(|_| JitState::default()).collect();
+        let mut entries = vec![callee.entry()];
+        let mut s = JitState {
+            frame_base: pool.as_ptr() as usize,
+            frame_cap: 4 * FRAME_BYTES,
+            depth_limit: 4,
+            body: 1,
+            entries: entries.as_mut_ptr() as usize,
+            ..Default::default()
+        };
+        s.regs[0] = 40;
+        assert_eq!(caller.run(&mut s), EXIT_RETURN);
+        assert_eq!(s.regs[2], 42, "40 + 1 + 1, through two calls");
+        // Four instructions ran: the two calls and the callee's one op each.
+        assert_eq!(s.steps, 4);
+        assert_eq!(s.frame_cur, 0, "both frames went back to the pool");
     }
 
     /// A trap two frames down reaches the top as the same trap, and it names the
