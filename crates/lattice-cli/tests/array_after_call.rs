@@ -264,7 +264,10 @@ fn the_native_executor_reads_the_array_after_a_call_too() {
     let p = scratch("three-legs", THREE_LEGS);
     for (backend, marker) in [
         ("vm", "ok      a_local_array_survives_a_call (vm)"),
-        ("native", "ok      a_local_array_survives_a_call (native, exit 0)"),
+        (
+            "native",
+            "ok      a_local_array_survives_a_call (native, exit 0)",
+        ),
         (
             "all",
             "ok      a_local_array_survives_a_call (vm+jit+native",

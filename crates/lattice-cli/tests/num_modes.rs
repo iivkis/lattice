@@ -152,9 +152,12 @@ fn modes_agree(cap: &Cap[stdio]) -> bool
 fn checked_reports_the_overflow_it_could_not_hold() {
     let src = r#"use core::numeric::{checked_add_u64, checked_mul_u64, checked_sub_u64};
 
-fn is_none(v: Option[u64]) -> bool { match v { Some(_) => false, None => true } }
+// §8: the spelling is written once, and the two predicates read one name.
+pub type OptionU64 = Option[u64];
 
-fn is_value(v: Option[u64], want: u64) -> bool {
+fn is_none(v: OptionU64) -> bool { match v { Some(_) => false, None => true } }
+
+fn is_value(v: OptionU64, want: u64) -> bool {
   match v {
     Some(x) => x == want,
     None => false,

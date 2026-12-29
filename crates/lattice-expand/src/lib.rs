@@ -22,6 +22,7 @@ pub mod monomorphise;
 pub mod name;
 pub mod sew;
 pub mod stdlib_link;
+pub mod typeform;
 pub mod types;
 pub mod visibility;
 pub mod walk;

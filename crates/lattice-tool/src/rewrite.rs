@@ -26,6 +26,7 @@
 use lattice_ast::span::Span;
 use lattice_ast::surface::{BinOp, Block, ExprKind, FnDecl, ItemKind};
 use lattice_ast::tok::Token;
+use lattice_expand::typeform::Kind;
 
 /// Which rewrites to apply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -87,30 +88,26 @@ pub struct Change {
 #[derive(Clone, Debug)]
 pub struct TypeFinding {
     pub line: u32,
-    pub kind: TypeFindingKind,
+    pub kind: lattice_expand::typeform::Kind,
     /// The type as written, whitespace normalised.
     pub text: String,
     /// Tokens in the type expression.
     pub tokens: usize,
     /// How many times this exact type is written in the file.
     pub repeats: usize,
+    /// Type parameters the spelling mentions: the declaration takes them as its
+    /// own parameters, and each occurrence is replaced by `Name[P, Q]`.
+    pub params: Vec<String>,
     /// Why naming this type at module scope would not resolve, when it would
-    /// not (`Self`, a generic parameter). `None` means "aliasable".
+    /// not (`Self`). `None` means "aliasable".
     pub blocked: Option<String>,
     /// The byte ranges of every occurrence, in source order.
     spans: Vec<Span>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TypeFindingKind {
-    /// Longer than the budget: it needs a name.
-    Bloat,
-    /// The same composite type is written more than once: one fact, one place.
-    Repeat,
-}
-
-/// The budget on type text, in tokens (`docs/TYPES.md` §3 B).
-pub const TYPE_BUDGET: usize = 24;
+/// The budget on type text, in tokens (`docs/TYPES.md` §3 B). It is the same
+/// number `lat check` uses when no manifest raises it.
+pub const TYPE_BUDGET: usize = lattice_expand::typeform::TYPE_BUDGET;
 
 /// The result of a rewrite: the new text and what changed.
 pub struct Outcome {
@@ -396,203 +393,49 @@ fn leading_ws(src: &str, at: u32) -> String {
 /// types the type table itself treats as leaves (`TypeTable::owns`), and
 /// `Fin`/`Nat` are scalars of §5 — none of them is a wall however often it is
 /// written.
-fn is_atomic_type(parts: &[(String, Span)]) -> bool {
-    let mut i = 0;
-    while matches!(
-        parts.get(i).map(|(s, _)| s.as_str()),
-        Some("&") | Some("own") | Some("mut")
-    ) {
-        i += 1;
-    }
-    matches!(
-        parts.get(i).map(|(s, _)| s.as_str()),
-        Some("[")
-            | Some("Arr")
-            | Some("Vec")
-            | Some("String")
-            | Some("&str")
-            | Some("Fin")
-            | Some("Nat")
-            | Some("Cap")
-            | Some("Ptr")
-            | Some("Region")
-            | Some("LockLevel")
-            | Some("CellTicket")
-            | Some("Escrow")
-            | Some("Mmio")
-    )
-}
-
-/// The type normal form check: every type in a signature or a field is either
-/// atomic or a name, so the two ways of failing are "too long to read" and
-/// "written more than once".
+/// The `E7014` findings of one file, with byte spans a rewrite can use.
+///
+/// The judgement is `lattice_expand::typeform` — the same code `lat check`
+/// rejects with — and this function only refines each occurrence's AST span to
+/// the exact token range: the parser's type spans run to the start of the next
+/// item, so an edit placed at `ty.span` would cut a clause in half.
 fn type_findings(
     src: &str,
     tokens: &[Token],
     items: &[lattice_ast::surface::Item],
 ) -> Vec<TypeFinding> {
-    use lattice_ast::surface::{GenericParam, ImplItem, ItemKind, TraitItem, Type};
-    /// One spelling, accumulated over the whole file.
-    struct Seen {
-        text: String,
-        tokens: usize,
-        line: u32,
-        spans: Vec<Span>,
-        blocked: Option<String>,
-    }
-    let mut seen: Vec<Seen> = Vec::new();
-    fn record(
-        src: &str,
-        tokens: &[Token],
-        ty: &Type,
-        generics: &std::collections::BTreeSet<String>,
-        seen: &mut Vec<Seen>,
-    ) {
-        let parts = type_parts(src, tokens, ty.span);
-        let n = parts.len();
-        // `docs/TYPES.md` §3 B: a signature is atomic or a name. The atomic
-        // forms are exactly the ones the language gives a literal notation for,
-        // so they are never "a wall" and never a finding; a borrow or an `own`
-        // in front of one does not make it a wall either.
-        if n < 4 || is_atomic_type(&parts) {
-            return;
-        }
-        // Canonical spelling, not the spaced token run: the report, the alias
-        // declaration and the replacement all have to say the same thing.
-        let text = render_from_text(
-            &parts
-                .iter()
-                .map(|(s, _)| s.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
-        );
-        let span = Span::new(
-            parts.first().map(|(_, s)| s.start).unwrap_or(ty.span.start),
-            parts.last().map(|(_, s)| s.end).unwrap_or(ty.span.end),
-        );
-        let blocked = if parts.iter().any(|(s, _)| s == "Self") {
-            Some("mentions `Self`, which a module-level `type` has no binding for".to_string())
-        } else if parts.iter().any(|(s, _)| generics.contains(s)) {
-            Some("mentions a generic parameter of its item".to_string())
-        } else {
-            None
-        };
-        match seen.iter_mut().find(|entry| entry.text == text) {
-            Some(entry) => entry.spans.push(span),
-            None => seen.push(Seen {
-                text,
-                tokens: n,
-                line: line_of(src, span.start),
-                spans: vec![span],
-                blocked,
-            }),
-        }
-    }
-    let names = |g: &lattice_ast::surface::Generics| {
-        g.params
-            .iter()
-            .map(|p| match p {
-                GenericParam::Type(id, _) | GenericParam::Const(id, _) => id.name.clone(),
-                GenericParam::Lifetime(l, _) => format!("'{l}"),
-            })
-            .collect::<std::collections::BTreeSet<String>>()
-    };
-    for item in items {
-        match &item.kind {
-            ItemKind::Fn(f) => {
-                let g = names(&f.generics);
-                for p in &f.params {
-                    if let Some(t) = p.ty() {
-                        record(src, tokens, t, &g, &mut seen);
-                    }
-                }
-                if let Some(r) = &f.ret {
-                    for c in &r.components {
-                        record(src, tokens, &c.ty, &g, &mut seen);
-                    }
-                }
-            }
-            ItemKind::Struct(st) => {
-                let g = names(&st.generics);
-                for field in &st.fields {
-                    record(src, tokens, &field.ty, &g, &mut seen);
-                }
-            }
-            ItemKind::Enum(en) => {
-                let g = names(&en.generics);
-                for variant in &en.variants {
-                    for t in &variant.payload {
-                        record(src, tokens, t, &g, &mut seen);
-                    }
-                }
-            }
-            ItemKind::Trait(tr) => {
-                let g = names(&tr.generics);
-                for it in &tr.items {
-                    if let TraitItem::Fn(f) = it {
-                        for p in &f.params {
-                            if let Some(t) = p.ty() {
-                                record(src, tokens, t, &g, &mut seen);
-                            }
-                        }
-                        if let Some(r) = &f.ret {
-                            for c in &r.components {
-                                record(src, tokens, &c.ty, &g, &mut seen);
-                            }
-                        }
-                    }
-                }
-            }
-            ItemKind::Impl(im) => {
-                let g = names(&im.generics);
-                for it in &im.items {
-                    if let ImplItem::Fn(f) = it {
-                        for p in &f.params {
-                            if let Some(t) = p.ty() {
-                                record(src, tokens, t, &g, &mut seen);
-                            }
-                        }
-                        if let Some(r) = &f.ret {
-                            for c in &r.components {
-                                record(src, tokens, &c.ty, &g, &mut seen);
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    use lattice_expand::typeform;
     let mut out = Vec::new();
-    for Seen {
-        text,
-        tokens,
-        line,
-        spans,
-        blocked,
-    } in seen
-    {
-        // The count is the token run's length, not the word count of the
-        // canonical spelling: `Option[u64]` is four tokens and one word
-        // (`docs/TYPES.md` §3 B counts tokens).
-        let kind = if tokens > TYPE_BUDGET {
-            Some(TypeFindingKind::Bloat)
-        } else if spans.len() > 1 {
-            Some(TypeFindingKind::Repeat)
-        } else {
-            None
+    for finding in typeform::findings(items, TYPE_BUDGET) {
+        let spans: Vec<Span> = finding
+            .spans
+            .iter()
+            .filter_map(|span| {
+                let parts = type_parts(src, tokens, *span);
+                let first = parts.first()?.1;
+                let last = parts.last()?.1;
+                Some(Span::new(first.start, last.end))
+            })
+            .collect();
+        let Some(first) = spans.first().copied() else {
+            continue;
         };
-        if let Some(kind) = kind {
-            out.push(TypeFinding {
-                line,
-                kind,
-                text,
-                tokens,
-                repeats: spans.len(),
-                blocked,
-                spans,
-            });
+        if spans.len() != finding.spans.len() {
+            // A span the token stream cannot bound is a span this mode may not
+            // edit; reporting it as a finding it will not rewrite would be a
+            // promise it cannot keep.
+            continue;
         }
+        out.push(TypeFinding {
+            line: line_of(src, first.start),
+            kind: finding.kind,
+            text: finding.text.clone(),
+            tokens: finding.tokens,
+            repeats: finding.repeats,
+            params: finding.params.clone(),
+            blocked: finding.blocked.map(|s| s.to_string()),
+            spans,
+        });
     }
     out
 }
@@ -643,20 +486,32 @@ fn plan_aliases(
         .collect();
     let mut declarations: Vec<String> = Vec::new();
     for finding in findings {
-        if finding.kind != TypeFindingKind::Repeat || finding.blocked.is_some() {
+        if finding.kind != Kind::Repeat || finding.blocked.is_some() {
             continue;
         }
-        // Already canonical: `type_findings` stores the spelling the whole
-        // mode speaks (`Result[(), FmtErr]`), so the declaration is that text.
+        // Already canonical: `typeform` stores the spelling the whole mode
+        // speaks (`Result[(), FmtErr]`), so the declaration is that text.
         let spelled = finding.text.clone();
-        let name = unique_name(&spelled, &taken);
+        let name = lattice_expand::typeform::name_for(&spelled, &taken, &finding.params);
         taken.push(name.clone());
-        declarations.push(format!("pub type {name} = {spelled};"));
+        let params = if finding.params.is_empty() {
+            String::new()
+        } else {
+            format!("[{}]", finding.params.join(", "))
+        };
+        declarations.push(format!("pub type {name}{params} = {spelled};"));
+        // The use is the name applied to the same parameters, in the order the
+        // declaration takes them.
+        let use_as = if finding.params.is_empty() {
+            name.clone()
+        } else {
+            format!("{name}[{}]", finding.params.join(", "))
+        };
         for span in &finding.spans {
             edits.push(Edit {
                 start: span.start,
                 end: span.end,
-                replacement: name.clone(),
+                replacement: use_as.clone(),
                 changes: vec![Change {
                     kind: ChangeKind::Alias,
                     line: line_of(src, span.start),
@@ -708,7 +563,7 @@ pub fn alias_only(src: &str, index: usize) -> Option<String> {
     let aliasable: Vec<usize> = findings
         .iter()
         .enumerate()
-        .filter(|(_, f)| f.kind == TypeFindingKind::Repeat && f.blocked.is_none())
+        .filter(|(_, f)| f.kind == Kind::Repeat && f.blocked.is_none())
         .map(|(i, _)| i)
         .collect();
     let one = findings.into_iter().nth(*aliasable.get(index)?)?;
@@ -720,87 +575,6 @@ pub fn alias_only(src: &str, index: usize) -> Option<String> {
         text.replace_range(edit.start as usize..edit.end as usize, &edit.replacement);
     }
     Some(text)
-}
-
-/// A mechanical alias name: the constructor followed by its arguments, so
-/// `Option[u64]` becomes `OptionU64` and `Result[(), FmtErr]` becomes
-/// `ResultFmtErr` (`docs/TYPES.md` §3 C: the name is derived from the type, never
-/// chosen). A nested argument contributes only its head, and a name that is
-/// still too long falls back to `<Constructor><n>`; a collision is resolved the
-/// same way. Both fallbacks keep the rule mechanical.
-fn unique_name(spelled: &str, taken: &[String]) -> String {
-    let head_len = spelled
-        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
-        .unwrap_or(spelled.len());
-    let (head, rest) = spelled.split_at(head_len);
-    let mut parts = vec![head.to_string()];
-    let inner = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']'));
-    if let Some(inner) = inner {
-        let mut depth = 0i32;
-        let mut arg = String::new();
-        let mut args: Vec<String> = Vec::new();
-        for c in inner.chars() {
-            match c {
-                '[' | '(' => depth += 1,
-                ']' | ')' => depth -= 1,
-                ',' if depth == 0 => {
-                    args.push(std::mem::take(&mut arg));
-                    continue;
-                }
-                _ => {}
-            }
-            arg.push(c);
-        }
-        args.push(arg);
-        for a in args {
-            let a = a.trim();
-            if a.is_empty() || a == "()" {
-                continue;
-            }
-            let head_end = a
-                .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
-                .unwrap_or(a.len());
-            let mut word = a[..head_end].to_string();
-            if let Some(last) = word.rsplit("::").next() {
-                word = last.to_string();
-            }
-            let mut chars = word.chars();
-            if let Some(first) = chars.next() {
-                parts.push(format!("{}{}", first.to_uppercase(), chars.as_str()));
-            }
-        }
-    }
-    let base: String = parts.concat();
-    let base = if base.len() <= 32 {
-        base
-    } else {
-        head.to_string()
-    };
-    if !taken.contains(&base) {
-        return base;
-    }
-    for n in 2.. {
-        let candidate = format!("{base}{n}");
-        if !taken.contains(&candidate) {
-            return candidate;
-        }
-    }
-    unreachable!("the ordinal loop always returns")
-}
-
-fn render_from_text(text: &str) -> String {
-    let mut out = String::new();
-    let mut prev: Option<&str> = None;
-    for s in text.split(' ') {
-        let word = s.chars().all(|c| c.is_alphanumeric() || c == '_');
-        let prev_word = prev.map(|p| p.chars().all(|c| c.is_alphanumeric() || c == '_'));
-        if (prev_word == Some(true) && word) || (prev == Some(",") && word) {
-            out.push(' ');
-        }
-        out.push_str(s);
-        prev = Some(s);
-    }
-    out
 }
 
 /// Where a `type` declaration goes: after the file's leading `//!` docs and
@@ -914,8 +688,8 @@ pub fn report(path: &str, outcome: &Outcome, include_skips: bool) -> String {
     }
     for f in &outcome.types {
         let what = match f.kind {
-            TypeFindingKind::Bloat => format!("type is {} tokens (budget {TYPE_BUDGET})", f.tokens),
-            TypeFindingKind::Repeat => format!("type is written {} times in this file", f.repeats),
+            Kind::Bloat => format!("type is {} tokens (budget {TYPE_BUDGET})", f.tokens),
+            Kind::Repeat => format!("type is written {} times in this file", f.repeats),
         };
         let tail = match &f.blocked {
             Some(why) => format!("not aliasable: {why}"),
@@ -1054,7 +828,7 @@ mod tests {
         let repeats: Vec<&TypeFinding> = out
             .types
             .iter()
-            .filter(|f| f.kind == TypeFindingKind::Repeat)
+            .filter(|f| f.kind == Kind::Repeat)
             .collect();
         assert_eq!(repeats.len(), 1, "{:?}", out.types);
         assert_eq!(repeats[0].text, "Result[(), Self::Error]");
@@ -1078,7 +852,7 @@ mod tests {
             },
         );
         assert!(
-            out.types.iter().any(|f| f.kind == TypeFindingKind::Bloat),
+            out.types.iter().any(|f| f.kind == Kind::Bloat),
             "{:?}",
             out.types
         );

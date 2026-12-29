@@ -123,13 +123,13 @@ fn prelude_result_constructs_and_matches() {
 
 #[test]
 fn question_mark_propagates_result_and_option() {
-    let src = "pub enum AppErr {\n    Bad(i64),\n}\n\n\
-pub fn parse(n: i64) -> Result[i64, AppErr] {\n    if n > 0 { Ok(n * 2) } else { Err(AppErr::Bad(n)) }\n}\n\n\
-pub fn twice(n: i64) -> Result[i64, AppErr] {\n    let v = parse(n)?;\n    Ok(v + 1)\n}\n\n\
-pub fn code(r: Result[i64, AppErr]) -> i64 {\n    match r {\n        Ok(v) => v,\n        Err(AppErr::Bad(k)) => 100 + k,\n    }\n}\n\n\
-pub fn opt(n: i64) -> Option[i64] {\n    if n > 5 { Some(n) } else { None }\n}\n\n\
-pub fn first(n: i64) -> Option[i64] {\n    let v = opt(n)?;\n    Some(v * 10)\n}\n\n\
-pub fn getor(o: Option[i64]) -> i64 {\n    match o {\n        Some(v) => v,\n        None => 77,\n    }\n}\n\n\
+    let src = "pub enum AppErr {\n    Bad(i64),\n}\n\npub type ResultI64AppErr = Result[i64, AppErr];\n\npub type OptionI64 = Option[i64];\n\n\
+pub fn parse(n: i64) -> ResultI64AppErr {\n    if n > 0 { Ok(n * 2) } else { Err(AppErr::Bad(n)) }\n}\n\n\
+pub fn twice(n: i64) -> ResultI64AppErr {\n    let v = parse(n)?;\n    Ok(v + 1)\n}\n\n\
+pub fn code(r: ResultI64AppErr) -> i64 {\n    match r {\n        Ok(v) => v,\n        Err(AppErr::Bad(k)) => 100 + k,\n    }\n}\n\n\
+pub fn opt(n: i64) -> OptionI64 {\n    if n > 5 { Some(n) } else { None }\n}\n\n\
+pub fn first(n: i64) -> OptionI64 {\n    let v = opt(n)?;\n    Some(v * 10)\n}\n\n\
+pub fn getor(o: OptionI64) -> i64 {\n    match o {\n        Some(v) => v,\n        None => 77,\n    }\n}\n\n\
 pub fn main() -> i64 {\n    code(twice(4)) + code(twice(0)) * 1000 + getor(first(9)) + getor(first(2)) * 10000\n}\n";
     // twice(4) = 9; twice(0) = Err(Bad(0)) -> 100; first(9) = 90; first(2) = None -> 77.
     assert_eq!(run("question", src), (0, "870099".to_string()));
@@ -404,10 +404,12 @@ fn native_result_main_uses_caller_owned_status() {
     // This also exercises an internal function returning a Result aggregate,
     // not just the literal construction in `main`.
     let helper = r#"
-fn choose(flag: bool) -> Result[u64, u32] {
+pub type ResultU64U32 = Result[u64, u32];
+
+fn choose(flag: bool) -> ResultU64U32 {
   if flag { Ok(9) } else { Err(7) }
 }
-pub fn main() -> Result[u64, u32] {
+pub fn main() -> ResultU64U32 {
   let r = choose(true);
   match r { Ok(v) => Ok(v + 1), Err(e) => Err(e) }
 }

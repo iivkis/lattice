@@ -49,6 +49,11 @@ pub struct ExpandConfig {
     pub policy: bool,
     /// Features enabled for `#[cfg(feature = "…")]`.
     pub features: Vec<String>,
+    /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
+    /// (`docs/TYPES.md` §3 B). A budget, not a heuristic: it is declared in the
+    /// manifest, printed in the message, and the patch the message carries is
+    /// what brings the type under it.
+    pub type_budget: usize,
     /// Module paths that came from packages (§1.3.9): each is a full path
     /// (`["h"]` at the root, `["a", "b"]` for one inside module `a`). Only these
     /// are held to "a package is its `pub` surface" — see `visibility.rs` and
@@ -66,6 +71,7 @@ impl Default for ExpandConfig {
             policy: true,
             features: Vec::new(),
             externs: Vec::new(),
+            type_budget: crate::typeform::TYPE_BUDGET,
         }
     }
 }
@@ -475,6 +481,15 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // 9. Policy.
     if config.policy {
         ex.policy = gates::run(&expanded, &tree, &types, &config.shape);
+        // `E7014` is judged on the items *as written*: `alias::expand` (step 2b)
+        // has already replaced names by their expansions, and after that a
+        // program that obeyed the rule would look like one that broke it.
+        gates::check_type_form(
+            &user_items,
+            &config.shape,
+            config.type_budget,
+            &mut ex.policy,
+        );
         if config
             .shape
             .enables(lattice_ast::diag::ErrorCode::UselessValue)

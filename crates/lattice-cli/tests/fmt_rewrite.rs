@@ -60,6 +60,40 @@ fn lat(args: &[&str]) -> Output {
     Command::new(BIN).args(args).output().expect("run lat")
 }
 
+/// A directory of its own: a manifest in it applies to the files in it
+/// (`lat` reads `lat.toml` next to the program), so two tests may not share one.
+fn dir(name: &str) -> PathBuf {
+    let d = lattice_tool::scratch::base().join(format!("lat-fmt-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// The same file, in a package whose `[quality] profile = "standard"`.
+///
+/// `E7014` is POLICY, and `standard` enables only `E7001`–`E7003`/`E7005`, so the
+/// file that is *not yet* in normal form still has a Core — which is the thing
+/// the rewrite has to preserve. Under `strict` the file is rejected and there is
+/// no Core to compare with.
+fn policy_off(d: &Path, name: &str, src: &str) -> PathBuf {
+    std::fs::write(
+        d.join("lat.toml"),
+        "[package]\nname = \"fmt\"\nversion = \"0.1.0\"\nedition = \"3.0.6\"\n\
+         [quality]\nprofile = \"standard\"\n",
+    )
+    .unwrap();
+    let p = d.join(format!("{name}.lat"));
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
+/// The same program in a directory with no manifest: the defaults, i.e. `strict`.
+fn policy_on(name: &str, src: &str) -> PathBuf {
+    let d = dir(name);
+    let p = d.join(format!("{name}.lat"));
+    std::fs::write(&p, src).unwrap();
+    p
+}
+
 fn text(o: &Output) -> String {
     format!(
         "{}{}",
@@ -124,7 +158,10 @@ fn the_derived_body_and_the_written_one_are_the_same_program() {
     );
     // The program did not change.
     assert_eq!(ssmf(&p), before_core, "the SSMF changed: {after}");
-    let check_after = lat(&["check", p.to_str().unwrap()]);
+    // Under `strict` — the defaults, no manifest — the rewritten file is a
+    // program again: the gate that rejected the spelling accepts the name.
+    let strict = policy_on("types_strict", &after);
+    let check_after = lat(&["check", strict.to_str().unwrap()]);
     assert_eq!(check_after.status.code(), Some(0), "{}", text(&check_after));
     assert_eq!(run(&p), before_out);
 }
@@ -211,7 +248,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
   0
 }
 "#;
-    let p = scratch("types", TYPES);
+    let d = dir("types");
+    let p = policy_off(&d, "types", TYPES);
     let before_core = ssmf(&p);
     let check = lat(&["format", "--types", "--check", p.to_str().unwrap()]);
     assert_eq!(check.status.code(), Some(1), "{}", text(&check));
@@ -233,7 +271,10 @@ pub fn main(cap: &Cap[stdio]) -> i64
         "{after}"
     );
     assert_eq!(ssmf(&p), before_core, "the SSMF changed: {after}");
-    let check_after = lat(&["check", p.to_str().unwrap()]);
+    // Under `strict` — the defaults, no manifest — the rewritten file is a
+    // program again: the gate that rejected the spelling accepts the name.
+    let strict = policy_on("types_strict", &after);
+    let check_after = lat(&["check", strict.to_str().unwrap()]);
     assert_eq!(check_after.status.code(), Some(0), "{}", text(&check_after));
     // Idempotent: the second pass has nothing to do.
     let again = lat(&["format", "--types", "--check", p.to_str().unwrap()]);
@@ -270,7 +311,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#;
-    let p = scratch("types_enum", MATCHED);
+    let d = dir("types_enum");
+    let p = policy_off(&d, "types_enum", MATCHED);
     let before_core = ssmf(&p);
     let before_out = run(&p);
     let w = lat(&["format", "--types", "--write", p.to_str().unwrap()]);
@@ -282,9 +324,10 @@ pub fn main(cap: &Cap[stdio]) -> i64
     );
     assert!(after.contains("-> OptionU64\n"), "{after}");
     assert_eq!(ssmf(&p), before_core, "the SSMF changed: {after}");
-    let check = lat(&["check", p.to_str().unwrap()]);
-    assert_eq!(check.status.code(), Some(0), "{}", text(&check));
     assert_eq!(run(&p), before_out);
+    let strict = policy_on("types_enum_strict", &after);
+    let check = lat(&["check", strict.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check));
     let again = lat(&["format", "--types", "--check", p.to_str().unwrap()]);
     assert_eq!(again.status.code(), Some(0), "{}", text(&again));
 }

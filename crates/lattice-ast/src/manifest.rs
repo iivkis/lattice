@@ -434,6 +434,10 @@ pub struct Manifest {
     pub profile: QualityProfile,
     /// `[quality] fp`: `strict` (default) or `fast` (§11.3, D-84).
     pub fp: FpContract,
+    /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
+    /// (`docs/TYPES.md` §3 B). A package that raises it is declaring that it
+    /// accepts type text a reader has to parse rather than read.
+    pub type_budget: usize,
     pub executor: Executor,
     pub deterministic: bool,
     pub capabilities: Vec<String>,
@@ -469,6 +473,19 @@ pub struct Manifest {
 /// calls a defect of the obligation rather than a hard program.
 pub const DEFAULT_LOCAL_CONTEXT: usize = 64;
 
+/// Default `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
+/// (`docs/TYPES.md` §3 B).
+///
+/// Twenty-four tokens is twice what a signature carries before the reader starts
+/// parsing instead of reading: the longest composite this repository writes is
+/// 17 tokens (`Result[Option[(own K, own V)], Self::Error]`, `stdlib/core/ser.lat`,
+/// measured over `corpus/` and `stdlib/` with `typeform::findings`), and the one
+/// that repeats most (`Result[(), Self::Error]`, 8 tokens) is not a budget
+/// problem at all — it is a *repeat* problem, which is the other half of `E7014`.
+/// The number lives in the manifest so a package can raise it and be seen doing
+/// so.
+pub const TYPE_BUDGET: usize = 24;
+
 /// §1.2 closed manifest schemas; an unknown field is `E1002/MANIFEST_UNKNOWN_FIELD`.
 const SECTIONS: &[&str] = &[
     "package",
@@ -488,7 +505,7 @@ const FIELDS: &[(&str, &[&str])] = &[
         &["module", "name", "version", "edition", "kind", "entry"],
     ),
     ("arch", &["role", "layers"]),
-    ("quality", &["profile", "fp"]),
+    ("quality", &["profile", "fp", "type_budget"]),
     ("runtime", &["executor", "deterministic"]),
     ("solver", &["budget_steps", "local_context"]),
     ("capabilities", &["allowed"]),
@@ -577,6 +594,7 @@ impl Manifest {
             layers: vec![],
             profile: QualityProfile::Strict,
             fp: FpContract::Strict,
+            type_budget: TYPE_BUDGET,
             executor: Executor::Multi,
             deterministic: false,
             capabilities: vec![],
@@ -710,6 +728,15 @@ impl Manifest {
                     )),
                     other => return Err(err(0, format!("unknown profile \"{other}\""))),
                 };
+        }
+        if let Some(v) = toml.int("quality", "type_budget") {
+            if v < 1 {
+                return Err(err(
+                    0,
+                    format!("type_budget must be a positive integer, found {v} (MANIFEST_FIELD)"),
+                ));
+            }
+            m.type_budget = v as usize;
         }
         if let Some(v) = toml.str("quality", "fp") {
             m.fp = match v.as_str() {
@@ -893,6 +920,7 @@ impl Manifest {
         }
         e.str(self.profile.name());
         e.str(self.fp.name());
+        e.u64(self.type_budget as u64);
         e.u8(match self.executor {
             Executor::Multi => 0,
             Executor::Single => 1,
