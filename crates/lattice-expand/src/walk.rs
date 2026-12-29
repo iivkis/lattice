@@ -14,21 +14,34 @@ use lattice_ast::surface::{Block, Expr, ExprKind, Stmt};
 /// block-like forms. A construct the walk does not model is skipped, so a caller
 /// sees fewer sites rather than a wrong one.
 pub(crate) fn visit_block(block: &Block, f: &mut impl FnMut(&Expr)) {
+    walk_block(block, &mut |_| {}, f)
+}
+
+/// Pre-order walk over the *blocks* of a body, the same traversal one level up:
+/// a pass that asks "which `let` annotations does this body write" needs the
+/// blocks, and a second hand-written traversal would be the second place to
+/// forget a new construct (see the module note).
+pub(crate) fn visit_blocks(block: &Block, f: &mut impl FnMut(&Block)) {
+    walk_block(block, f, &mut |_| {})
+}
+
+fn walk_block(block: &Block, on_block: &mut impl FnMut(&Block), f: &mut impl FnMut(&Expr)) {
+    on_block(block);
     for stmt in &block.stmts {
         match stmt {
-            Stmt::Let { value, .. } => visit_expr(value, f),
-            Stmt::Assign { value, .. } => visit_expr(value, f),
-            Stmt::AssignPlace { value, .. } => visit_expr(value, f),
-            Stmt::Assert { cond, .. } => visit_expr(cond, f),
+            Stmt::Let { value, .. } => walk_expr(value, on_block, f),
+            Stmt::Assign { value, .. } => walk_expr(value, on_block, f),
+            Stmt::AssignPlace { value, .. } => walk_expr(value, on_block, f),
+            Stmt::Assert { cond, .. } => walk_expr(cond, on_block, f),
             Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
                 for v in values {
-                    visit_expr(v, f);
+                    walk_expr(v, on_block, f);
                 }
             }
             Stmt::Done { value, .. } | Stmt::Yield { value, .. } | Stmt::Stop { value, .. } => {
-                visit_expr(value, f)
+                walk_expr(value, on_block, f)
             }
-            Stmt::Expr(e) | Stmt::Value(e) => visit_expr(e, f),
+            Stmt::Expr(e) | Stmt::Value(e) => walk_expr(e, on_block, f),
             // A `next` clause is the fold's body: its right-hand sides are the
             // expressions that run once per step, so a call written there is a
             // call. Skipping the clause made `wrapping_mul`, whose only calls to
@@ -37,47 +50,51 @@ pub(crate) fn visit_block(block: &Block, f: &mut impl FnMut(&Expr)) {
             // program failed inside the library with `E1004/UNKNOWN_NAME` (D-110).
             Stmt::Next { assigns, .. } => {
                 for assign in assigns {
-                    visit_expr(&assign.value, f);
+                    walk_expr(&assign.value, on_block, f);
                 }
             }
             Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
         }
     }
     if let Some(tail) = &block.tail {
-        visit_expr(tail, f);
+        walk_expr(tail, on_block, f);
     }
 }
 
 pub(crate) fn visit_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
+    walk_expr(e, &mut |_| {}, f)
+}
+
+fn walk_expr(e: &Expr, on_block: &mut impl FnMut(&Block), f: &mut impl FnMut(&Expr)) {
     f(e);
     match &e.kind {
-        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => visit_block(b, f),
+        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => walk_block(b, on_block, f),
         ExprKind::If {
             cond,
             then_block,
             else_block,
         } => {
-            visit_expr(cond, f);
-            visit_block(then_block, f);
+            walk_expr(cond, on_block, f);
+            walk_block(then_block, on_block, f);
             if let Some(els) = else_block {
-                visit_expr(els, f);
+                walk_expr(els, on_block, f);
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            visit_expr(scrutinee, f);
+            walk_expr(scrutinee, on_block, f);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    visit_expr(g, f);
+                    walk_expr(g, on_block, f);
                 }
-                visit_block(&arm.body, f);
+                walk_block(&arm.body, on_block, f);
             }
         }
         // A loop is both a site to record and a body to walk: a loop inside a
         // loop is two loops, and both trip counts matter.
         ExprKind::For { lo, hi, body, .. } => {
-            visit_expr(lo, f);
-            visit_expr(hi, f);
-            visit_block(body, f);
+            walk_expr(lo, on_block, f);
+            walk_expr(hi, on_block, f);
+            walk_block(body, on_block, f);
         }
         ExprKind::While {
             cond,
@@ -86,75 +103,77 @@ pub(crate) fn visit_expr(e: &Expr, f: &mut impl FnMut(&Expr)) {
             else_block,
             ..
         } => {
-            visit_expr(cond, f);
+            walk_expr(cond, on_block, f);
             if let Some((m, _)) = meas {
-                visit_expr(m, f);
+                walk_expr(m, on_block, f);
             }
-            visit_block(body, f);
+            walk_block(body, on_block, f);
             if let Some(b) = else_block {
-                visit_block(b, f);
+                walk_block(b, on_block, f);
             }
         }
         ExprKind::Fold { meas, body, .. } => {
             if let Some((m, _)) = meas {
-                visit_expr(m, f);
+                walk_expr(m, on_block, f);
             }
-            visit_block(body, f);
+            walk_block(body, on_block, f);
         }
         ExprKind::Par { lanes, .. } => {
             for lane in lanes {
-                visit_expr(&lane.value, f);
+                walk_expr(&lane.value, on_block, f);
             }
         }
-        ExprKind::Closure { body, .. } => visit_expr(body, f),
+        ExprKind::Closure { body, .. } => walk_expr(body, on_block, f),
         ExprKind::TryElse { expr, handler, .. } => {
-            visit_expr(expr, f);
-            visit_block(handler, f);
+            walk_expr(expr, on_block, f);
+            walk_block(handler, on_block, f);
         }
-        ExprKind::Propagate(inner) | ExprKind::Await(inner) => visit_expr(inner, f),
+        ExprKind::Propagate(inner) | ExprKind::Await(inner) => walk_expr(inner, on_block, f),
         ExprKind::Call { callee, args } => {
-            visit_expr(callee, f);
+            walk_expr(callee, on_block, f);
             for a in args {
-                visit_expr(a, f);
+                walk_expr(a, on_block, f);
             }
         }
         ExprKind::MethodCall {
             recv, call_args, ..
         } => {
-            visit_expr(recv, f);
+            walk_expr(recv, on_block, f);
             for a in call_args {
-                visit_expr(a, f);
+                walk_expr(a, on_block, f);
             }
         }
         ExprKind::Binary { lhs, rhs, .. } => {
-            visit_expr(lhs, f);
-            visit_expr(rhs, f);
+            walk_expr(lhs, on_block, f);
+            walk_expr(rhs, on_block, f);
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => visit_expr(expr, f),
+        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => walk_expr(expr, on_block, f),
         ExprKind::Index {
             recv,
             index,
             range_end,
             ..
         } => {
-            visit_expr(recv, f);
-            visit_expr(index, f);
+            walk_expr(recv, on_block, f);
+            walk_expr(index, on_block, f);
             if let Some(Some(end)) = range_end {
-                visit_expr(end, f);
+                walk_expr(end, on_block, f);
             }
         }
-        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => visit_expr(recv, f),
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            walk_expr(recv, on_block, f)
+        }
         ExprKind::StructLit { fields, base, .. } => {
             for field in fields {
-                visit_expr(&field.value, f);
+                walk_expr(&field.value, on_block, f);
             }
             if let Some(b) = base {
-                visit_expr(b, f);
+                walk_expr(b, on_block, f);
             }
         }
         ExprKind::Tuple(es) | ExprKind::Array { elems: es } => {
             for e in es {
-                visit_expr(e, f);
+                walk_expr(e, on_block, f);
             }
         }
         _ => {}

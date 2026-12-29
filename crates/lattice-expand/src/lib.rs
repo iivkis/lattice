@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod alias;
 pub mod bind;
 pub mod capture;
 pub mod cfg;

@@ -275,6 +275,12 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // Expression-level invocations are expanded where they are lowered.
     expanded.retain(|i| !matches!(&i.kind, ItemKind::Macro(_) | ItemKind::Syntax(_)));
 
+    // 2b. `type` aliases expand before anything looks at a type (§3 B
+    // `docs/TYPES.md`): a name for a type is that type, so the name may not
+    // reach the type table, the lowering or the content hash — that is what
+    // makes "introducing a name does not change the program" checkable.
+    crate::alias::expand(&mut expanded);
+
     // 3. Items, modules and visibility.
     let mut name_diags = Vec::new();
     let tree = name::collect(&expanded, &[], &mut name_diags);

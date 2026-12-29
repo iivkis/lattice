@@ -24,9 +24,9 @@
 //! The spliced items keep their own spans, so a diagnostic inside a library body
 //! points into the library file it came from, not into the program.
 
-use crate::walk::visit_block;
+use crate::walk::{visit_block, visit_blocks};
 use lattice_ast::span::Span;
-use lattice_ast::surface::{ExprKind, Ident, Item, ItemKind, ModDecl, Vis};
+use lattice_ast::surface::{ExprKind, Ident, Item, ItemKind, ModDecl, Stmt, Vis};
 use std::collections::BTreeSet;
 
 /// The library sources, by module path. `lat check stdlib/…` and this table
@@ -263,8 +263,140 @@ fn splice_with_siblings(
                 pending.push((callee, sibling));
             }
         }
+        // A `type` alias named by the item's types is a dependency of the same
+        // kind: `-> OptionU64` cannot be typed without the declaration that says
+        // what `OptionU64` is. An alias has no body and no layout, so bringing it
+        // adds a name and nothing else — unlike a struct or an enum, which would
+        // drag in a representation the program never asked for.
+        for named in named_type_paths(&next) {
+            if let Some(decl) = find_item(file, &named) {
+                if matches!(decl.kind, ItemKind::TypeAlias(_)) {
+                    pending.push((named, decl));
+                }
+            }
+        }
     }
     root_landed
+}
+
+/// Single-segment type names the item's types mention, in source order.
+///
+/// Only names the item itself spells: a signature, a field, a `let` annotation
+/// and the right-hand side of an alias. A qualified path (`mod::T`) names
+/// another module's declaration, and resolving one here would be guessing which
+/// module the spliced item now lives in.
+fn named_type_paths(item: &Item) -> Vec<Vec<String>> {
+    use lattice_ast::surface::{ImplItem, ParamKind, TraitItem, Type, TypeArg, TypeKind};
+
+    fn walk(ty: &Type, out: &mut Vec<Vec<String>>) {
+        match &ty.kind {
+            TypeKind::Own(inner) | TypeKind::Slice(inner) => walk(inner, out),
+            TypeKind::Borrow { inner, .. } => walk(inner, out),
+            TypeKind::Tuple(ts) => ts.iter().for_each(|t| walk(t, out)),
+            TypeKind::Impl(bounds) => {
+                for b in bounds {
+                    for arg in &b.args {
+                        if let TypeArg::Type(t) = arg {
+                            walk(t, out);
+                        }
+                    }
+                }
+            }
+            TypeKind::Exists { ty, body, .. } => {
+                walk(ty, out);
+                walk(body, out);
+            }
+            TypeKind::Path { path, args } => {
+                if args.is_empty() && path.segments.len() == 1 {
+                    let name = vec![path.segments[0].name.clone()];
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+                for arg in args {
+                    if let TypeArg::Type(t) = arg {
+                        walk(t, out);
+                    }
+                }
+            }
+            TypeKind::Unit | TypeKind::Never => {}
+        }
+    }
+
+    fn walk_params(params: &[lattice_ast::surface::Param], out: &mut Vec<Vec<String>>) {
+        for p in params {
+            if let ParamKind::Named { ty, .. } = &p.kind {
+                walk(ty, out);
+            }
+        }
+    }
+
+    fn walk_sig(
+        params: &[lattice_ast::surface::Param],
+        ret: &Option<lattice_ast::surface::RetTy>,
+        out: &mut Vec<Vec<String>>,
+    ) {
+        walk_params(params, out);
+        if let Some(ret) = ret {
+            for c in &ret.components {
+                walk(&c.ty, out);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    match &item.kind {
+        ItemKind::Fn(f) => {
+            walk_sig(&f.params, &f.ret, &mut out);
+            walk_params(&f.state, &mut out);
+            visit_blocks(&f.body, &mut |b| {
+                for stmt in &b.stmts {
+                    if let Stmt::Let { ty: Some(ty), .. } = stmt {
+                        walk(ty, &mut out);
+                    }
+                }
+            });
+        }
+        ItemKind::TypeAlias(a) => walk(&a.ty, &mut out),
+        ItemKind::Const(c) => walk(&c.ty, &mut out),
+        ItemKind::Struct(s) => s.fields.iter().for_each(|f| walk(&f.ty, &mut out)),
+        ItemKind::Enum(e) => {
+            for v in &e.variants {
+                for t in &v.payload {
+                    walk(t, &mut out);
+                }
+                for f in &v.fields {
+                    walk(&f.ty, &mut out);
+                }
+            }
+        }
+        ItemKind::Trait(t) => {
+            for it in &t.items {
+                match it {
+                    TraitItem::Fn(f) => walk_sig(&f.params, &f.ret, &mut out),
+                    TraitItem::Const(c) => walk(&c.ty, &mut out),
+                    _ => {}
+                }
+            }
+        }
+        ItemKind::Impl(im) => {
+            walk(&im.self_ty, &mut out);
+            for it in &im.items {
+                match it {
+                    ImplItem::Fn(f) => walk_sig(&f.params, &f.ret, &mut out),
+                    ImplItem::Const(c) => walk(&c.ty, &mut out),
+                    _ => {}
+                }
+            }
+        }
+        ItemKind::Extern(blk) => {
+            for f in &blk.items {
+                walk_sig(&f.params, &f.ret, &mut out);
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// The paths a function body calls directly (`clz(…)`, `json::to_json(…)`).
@@ -303,6 +435,24 @@ mod tests {
     /// The sweep is over *symbols*, not keys: the table also answers under bare
     /// names (`is_even`) and trait paths (`Display::fmt_display`), and a trait
     /// method is a declaration the impl supplies rather than a body to link.
+    /// A signature that names a `type` alias links the alias with the function:
+    /// `-> OptionU64` cannot be typed without the declaration of the name, and an
+    /// alias brings no body and no layout (unlike a struct, which would drag a
+    /// representation the program never asked for).
+    #[test]
+    fn a_signature_that_names_an_alias_links_the_alias() {
+        let items = lattice_parser::parse_program(
+            0,
+            "pub type OptionU64 = Option[u64];\n\npub fn f() -> OptionU64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  None\n}\n",
+        )
+        .program
+        .items;
+        let named = named_type_paths(&items[1]);
+        assert!(named.contains(&vec!["OptionU64".to_string()]), "{named:?}");
+        let decl = find_item(&items, &named[0]).expect("the alias is in the file");
+        assert!(matches!(decl.kind, ItemKind::TypeAlias(_)));
+    }
+
     #[test]
     fn every_standard_symbol_names_a_body() {
         let mut missing = Vec::new();

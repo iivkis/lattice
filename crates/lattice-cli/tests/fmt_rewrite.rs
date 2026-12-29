@@ -241,11 +241,13 @@ pub fn main(cap: &Cap[stdio]) -> i64
     assert_eq!(std::fs::read_to_string(&p).unwrap(), after);
 }
 
-/// The type normal form, refused: naming this type would not keep `lat check`
-/// clean (the checker does not see variants through a `type` name), so the mode
-/// reports the finding and writes nothing.
+/// Naming an **enum** type is the case the checker used to refuse: a `match` by
+/// the old name could not see the variants. With the alias expanded before the
+/// type table (`lattice-expand::alias`), the named program and the spelled one
+/// are one program — otherwise the formatter would have no right to write it
+/// (`docs/TYPES.md` §3 C item 2).
 #[test]
-fn a_rewrite_that_would_break_the_check_is_reported_not_written() {
+fn a_named_enum_type_still_matches_and_is_the_same_program() {
     const MATCHED: &str = r#"/// Two functions returning the same composite type, and a `match` on it.
 pub fn maybe(x: u64) -> Option[u64]
   eff() cost(time <= 1, work <= 1, mem = 0)
@@ -268,11 +270,21 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#;
-    let p = scratch("types_refused", MATCHED);
+    let p = scratch("types_enum", MATCHED);
+    let before_core = ssmf(&p);
+    let before_out = run(&p);
     let w = lat(&["format", "--types", "--write", p.to_str().unwrap()]);
     assert_eq!(w.status.code(), Some(0), "{}", text(&w));
-    assert_eq!(std::fs::read_to_string(&p).unwrap(), MATCHED);
-    let out = text(&w);
-    assert!(out.contains("not aliasable"), "{out}");
-    assert!(out.contains("`lat check` rejects it"), "{out}");
+    let after = std::fs::read_to_string(&p).unwrap();
+    assert!(
+        after.starts_with("pub type OptionU64 = Option[u64];\n"),
+        "{after}"
+    );
+    assert!(after.contains("-> OptionU64\n"), "{after}");
+    assert_eq!(ssmf(&p), before_core, "the SSMF changed: {after}");
+    let check = lat(&["check", p.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check));
+    assert_eq!(run(&p), before_out);
+    let again = lat(&["format", "--types", "--check", p.to_str().unwrap()]);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
 }

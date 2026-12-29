@@ -5,6 +5,9 @@
 //! the straight-line count of the operations in the body. Division by a literal
 //! is decided at lowering, so no runtime check remains (§5).
 
+pub type OptionU64 = Option[u64];
+pub type OptionU32 = Option[u32];
+
 /// Whether `n` is even.
 #[example(r#"use core::numeric::is_even;
 
@@ -250,7 +253,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#)]
-pub fn checked_add_u64(a: u64, b: u64) -> Option[u64]
+pub fn checked_add_u64(a: u64, b: u64) -> OptionU64
   requires true
   ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
@@ -270,7 +273,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#)]
-pub fn checked_sub_u64(a: u64, b: u64) -> Option[u64]
+pub fn checked_sub_u64(a: u64, b: u64) -> OptionU64
   requires true
   ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
@@ -294,7 +297,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#)]
-pub fn checked_mul_u64(a: u64, b: u64) -> Option[u64]
+pub fn checked_mul_u64(a: u64, b: u64) -> OptionU64
   requires true
   ensures true
   eff() cost(time <= 4096, work <= 4096, mem = 0)
@@ -455,7 +458,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#)]
-pub fn checked_add_u32(a: u32, b: u32) -> Option[u32]
+pub fn checked_add_u32(a: u32, b: u32) -> OptionU32
   requires true
   ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
@@ -475,7 +478,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#)]
-pub fn checked_sub_u32(a: u32, b: u32) -> Option[u32]
+pub fn checked_sub_u32(a: u32, b: u32) -> OptionU32
   requires true
   ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
@@ -497,7 +500,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 "#)]
-pub fn checked_mul_u32(a: u32, b: u32) -> Option[u32]
+pub fn checked_mul_u32(a: u32, b: u32) -> OptionU32
   requires true
   ensures true
   eff() cost(time <= 2048, work <= 2048, mem = 0)

@@ -610,6 +610,9 @@ fn plan_aliases(
     edits: &mut Vec<Edit>,
 ) {
     use lattice_ast::surface::ItemKind;
+    // A name is taken if it *resolves* in this module, not only if the module
+    // declares it: an import brings a name into scope too, and an alias that
+    // shadows one would silently change what the rest of the file means.
     let mut taken: Vec<String> = items
         .iter()
         .filter_map(|i| match &i.kind {
@@ -618,6 +621,23 @@ fn plan_aliases(
             ItemKind::Enum(e) => Some(e.name.name.clone()),
             ItemKind::Trait(t) => Some(t.name.name.clone()),
             ItemKind::TypeAlias(a) => Some(a.name.name.clone()),
+            ItemKind::Mod(m) => Some(m.name.name.clone()),
+            ItemKind::Use(u) => Some(
+                u.alias
+                    .clone()
+                    .or_else(|| u.group.last().cloned())
+                    .or_else(|| {
+                        u.path
+                            .as_ref()
+                            .and_then(|p| p.segments.last().cloned())
+                            .map(|s| lattice_ast::surface::Ident {
+                                name: s.name,
+                                span: s.span,
+                            })
+                    })
+                    .map(|i| i.name),
+            )
+            .flatten(),
             _ => None,
         })
         .collect();
