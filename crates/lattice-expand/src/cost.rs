@@ -30,9 +30,10 @@
 //! condition is evaluated at least once, and its body maybe zero times. A missed
 //! construct costs a missed refusal, never a false one.
 
+use crate::walk::{visit_block, visit_expr};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    Block, CostDim, Expr, ExprKind, FnDecl, Item, ItemKind, Param, ParamKind, Stmt,
+    Block, CostDim, Expr, ExprKind, FnDecl, Item, ItemKind, Param, ParamKind,
 };
 use std::collections::BTreeSet;
 
@@ -148,7 +149,7 @@ fn param_names(params: &[Param]) -> BTreeSet<String> {
 /// trip count is the parameter that shrinks (or does not).
 fn recursion_params(decl: &FnDecl, params: &BTreeSet<String>) -> Option<Loop> {
     let mut found: Option<Loop> = None;
-    walk_exprs(&decl.body, &mut |e| {
+    visit_block(&decl.body, &mut |e| {
         if found.is_some() {
             return;
         }
@@ -177,7 +178,7 @@ fn recursion_params(decl: &FnDecl, params: &BTreeSet<String>) -> Option<Loop> {
 }
 
 fn collect_loops(block: &Block, out: &mut Vec<Loop>) {
-    walk_exprs(block, &mut |e| {
+    visit_block(block, &mut |e| {
         // A declared measure is the trip count; without one, the condition
         // itself is what the parameter has to appear in.
         let (kind, counted): (&'static str, Option<&Expr>) = match &e.kind {
@@ -208,153 +209,13 @@ fn collect_loops(block: &Block, out: &mut Vec<Loop>) {
 /// `x`, so the loop over `len(a)` is attributed to `a` — a refusal names the
 /// parameter the bound forgot, and `len` itself never matches one.
 fn identifiers(e: &Expr, out: &mut BTreeSet<String>) {
-    walk_exprs_in(e, &mut |e| {
+    visit_expr(e, &mut |e| {
         if let ExprKind::Path { path, .. } = &e.kind {
             if let Some(root) = path.segments.first() {
                 out.insert(root.name.clone());
             }
         }
     });
-}
-
-/// Pre-order walk over the expressions of a block, including the bodies of
-/// block-like forms. Constructs this pass does not model are skipped: a missed
-/// loop is a missed refusal, never a false one.
-fn walk_exprs(block: &Block, f: &mut impl FnMut(&Expr)) {
-    for stmt in &block.stmts {
-        match stmt {
-            Stmt::Let { value, .. } => walk_exprs_in(value, f),
-            Stmt::Assign { value, .. } => walk_exprs_in(value, f),
-            Stmt::AssignPlace { value, .. } => walk_exprs_in(value, f),
-            Stmt::Assert { cond, .. } => walk_exprs_in(cond, f),
-            Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
-                for v in values {
-                    walk_exprs_in(v, f);
-                }
-            }
-            Stmt::Done { value, .. } | Stmt::Yield { value, .. } | Stmt::Stop { value, .. } => {
-                walk_exprs_in(value, f)
-            }
-            Stmt::Expr(e) | Stmt::Value(e) => walk_exprs_in(e, f),
-            Stmt::Continue { .. } | Stmt::Next { .. } | Stmt::SendTag { .. } => {}
-        }
-    }
-    if let Some(tail) = &block.tail {
-        walk_exprs_in(tail, f);
-    }
-}
-
-fn walk_exprs_in(e: &Expr, f: &mut impl FnMut(&Expr)) {
-    f(e);
-    match &e.kind {
-        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => walk_exprs(b, f),
-        ExprKind::If {
-            cond,
-            then_block,
-            else_block,
-        } => {
-            walk_exprs_in(cond, f);
-            walk_exprs(then_block, f);
-            if let Some(els) = else_block {
-                walk_exprs_in(els, f);
-            }
-        }
-        ExprKind::Match { scrutinee, arms } => {
-            walk_exprs_in(scrutinee, f);
-            for arm in arms {
-                if let Some(g) = &arm.guard {
-                    walk_exprs_in(g, f);
-                }
-                walk_exprs(&arm.body, f);
-            }
-        }
-        // A loop is both a site to record and a body to walk: a loop inside a
-        // loop is two loops, and both trip counts matter.
-        ExprKind::For { lo, hi, body, .. } => {
-            walk_exprs_in(lo, f);
-            walk_exprs_in(hi, f);
-            walk_exprs(body, f);
-        }
-        ExprKind::While {
-            cond,
-            meas,
-            body,
-            else_block,
-            ..
-        } => {
-            walk_exprs_in(cond, f);
-            if let Some((m, _)) = meas {
-                walk_exprs_in(m, f);
-            }
-            walk_exprs(body, f);
-            if let Some(b) = else_block {
-                walk_exprs(b, f);
-            }
-        }
-        ExprKind::Fold { meas, body, .. } => {
-            if let Some((m, _)) = meas {
-                walk_exprs_in(m, f);
-            }
-            walk_exprs(body, f);
-        }
-        ExprKind::Par { lanes, .. } => {
-            for lane in lanes {
-                walk_exprs_in(&lane.value, f);
-            }
-        }
-        ExprKind::Closure { body, .. } => walk_exprs_in(body, f),
-        ExprKind::TryElse { expr, handler, .. } => {
-            walk_exprs_in(expr, f);
-            walk_exprs(handler, f);
-        }
-        ExprKind::Propagate(inner) | ExprKind::Await(inner) => walk_exprs_in(inner, f),
-        ExprKind::Call { callee, args } => {
-            walk_exprs_in(callee, f);
-            for a in args {
-                walk_exprs_in(a, f);
-            }
-        }
-        ExprKind::MethodCall {
-            recv, call_args, ..
-        } => {
-            walk_exprs_in(recv, f);
-            for a in call_args {
-                walk_exprs_in(a, f);
-            }
-        }
-        ExprKind::Binary { lhs, rhs, .. } => {
-            walk_exprs_in(lhs, f);
-            walk_exprs_in(rhs, f);
-        }
-        ExprKind::Unary { expr, .. } | ExprKind::Cast { expr, .. } => walk_exprs_in(expr, f),
-        ExprKind::Index {
-            recv,
-            index,
-            range_end,
-            ..
-        } => {
-            walk_exprs_in(recv, f);
-            walk_exprs_in(index, f);
-            if let Some(Some(end)) = range_end {
-                walk_exprs_in(end, f);
-            }
-        }
-        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => walk_exprs_in(recv, f),
-        ExprKind::StructLit { fields, base, .. } => {
-            for field in fields {
-                walk_exprs_in(&field.value, f);
-            }
-            if let Some(b) = base {
-                walk_exprs_in(b, f);
-            }
-        }
-        ExprKind::Tuple(es) | ExprKind::Array { elems: es } => {
-            for e in es {
-                walk_exprs_in(e, f);
-            }
-        }
-        _ => {}
-    }
 }
 
 #[cfg(test)]

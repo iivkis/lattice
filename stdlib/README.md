@@ -38,7 +38,7 @@ that stops checking cannot be merged.
 |---|---|
 | `std/search.lat` | `linear_search`, `binary_search` — the halving loop is `meas(hi - lo, HALF)` over `inv(lo <= hi && hi <= n)` |
 | `std/sort.lat` | `swap_at`, `argmin`, `selection_sort` — two nested counting `fold`s, the inner one carrying the `m < n` fact that keeps `a[k]` in bounds |
-| `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table) |
+| `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table), and the §12.4 `std::num` bit functions `popcount`/`clz`/`ctz`/`bitlen`/`pow2` — constant 64-step folds, `meas(64 - i)` (D-01.6) |
 | `std/fmt.lat` | `to_string` — the derived `Debug` traversal wrapped as text (VM only today, D-65) |
 | `std/ser.lat` | `json` and `binary` — typed wrappers around the compiler's bounded `__lat_derive_*` traversal (leading comment says the empty schema is filled at the instantiated call) |
 
@@ -96,13 +96,13 @@ measured by `lat audit-repo` (2026-12-27):
 
 * **signatures** — every public item is reachable by `GET_SIGNATURE` (`lat doc`,
   and `lat check` on the files themselves);
-* **examples** — 18 of 23 public functions carry an `#[example]` program, and all
-  19 programs check **and run**: the library is linked into the program that names
+* **examples** — 23 of 28 public functions carry an `#[example]` program, and all
+  24 programs check **and run**: the library is linked into the program that names
   it, so each example is executed in the VM and must return its documented answer
   (`tests/stdlib_link.rs`). The five `std::search`/`std::sort` functions cannot
   have an example yet because `Arr[u32, n]` is not instantiated at a call site,
   so nothing can call them (D-30);
-* **`cost`/`eff`** — 18 claims are *derived* rather than trusted: `mem = 0` and
+* **`cost`/`eff`** — 23 claims are *derived* rather than trusted: `mem = 0` and
   `eff()` by construction (no allocation, no effectful call reachable), `time`
   and `work` by call substitution. Per-instruction derivation and the five
   wrappers around the `__lat_derive_*` traversal builtin are reported as not

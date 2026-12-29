@@ -23,6 +23,7 @@ pub mod sew;
 pub mod stdlib_link;
 pub mod types;
 pub mod visibility;
+pub mod walk;
 
 pub use cfg::TargetFacts;
 

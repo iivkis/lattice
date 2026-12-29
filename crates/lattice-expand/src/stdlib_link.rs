@@ -24,8 +24,9 @@
 //! The spliced items keep their own spans, so a diagnostic inside a library body
 //! points into the library file it came from, not into the program.
 
+use crate::walk::visit_block;
 use lattice_ast::span::Span;
-use lattice_ast::surface::{Ident, Item, ItemKind, ModDecl, Vis};
+use lattice_ast::surface::{ExprKind, Ident, Item, ItemKind, ModDecl, Vis};
 use std::collections::BTreeSet;
 
 /// The library sources, by module path. `lat check stdlib/…` and this table
@@ -207,13 +208,88 @@ pub fn splice(items: &mut Vec<Item>, keys: &BTreeSet<String>) -> Vec<String> {
             missing.push(key.clone());
             continue;
         };
-        let mut segments: Vec<String> = module.split("::").map(str::to_string).collect();
-        segments.extend(path);
-        if !insert(items, &segments, item) {
+        if !splice_with_siblings(items, module, file, path, item) {
             missing.push(key.clone());
         }
     }
     missing
+}
+
+/// Module segments of a file, as the `pub mod` prefix every spliced item gets.
+fn module_segments(module: &str) -> Vec<String> {
+    module.split("::").map(str::to_string).collect()
+}
+
+/// Splice `item` and, transitively, the same-file functions its body calls.
+///
+/// A library body that calls a sibling (`std::numeric::bitlen` calls `clz`) used
+/// to be spliced alone, and the round then failed with `E1004/UNKNOWN_NAME`:
+/// expansion records the standard keys the *program* consults, and a call inside
+/// a spliced body is not one of them, so the fixed point never asked for the
+/// sibling. The closure is computed here, over the file the item came from, and
+/// it stays function-granular: nothing of the module is pulled in that the body
+/// does not name.
+/// Returns `false` when the program already owns the name the item must land
+/// under (its own `mod core;`), which is the caller's `missing` case.
+fn splice_with_siblings(
+    items: &mut Vec<Item>,
+    module: &str,
+    file: &[Item],
+    path: Vec<String>,
+    item: Item,
+) -> bool {
+    let prefix = module_segments(module);
+    let mut spliced: BTreeSet<Vec<String>> = BTreeSet::new();
+    let mut pending: Vec<(Vec<String>, Item)> = vec![(path, item)];
+    let mut root_landed = true;
+    let mut first = true;
+    while let Some((at, next)) = pending.pop() {
+        if !spliced.insert(at.clone()) {
+            first = false;
+            continue;
+        }
+        let mut segments = prefix.clone();
+        segments.extend(at.iter().cloned());
+        let landed = insert(items, &segments, next.clone());
+        if first {
+            root_landed = landed;
+            first = false;
+        }
+        // A sibling that could not land is not the caller's `missing`: the key
+        // the program named did land, and an unlinked callee would have been
+        // reported by the round that spliced it.
+        for callee in called_paths(&next) {
+            if let Some(sibling) = find_item(file, &callee) {
+                pending.push((callee, sibling));
+            }
+        }
+    }
+    root_landed
+}
+
+/// The paths a function body calls directly (`clz(…)`, `json::to_json(…)`).
+///
+/// Method calls are not paths and are left out: their receiver names the module,
+/// which is what `find_item` would have to resolve, and no library body calls a
+/// sibling that way today.
+fn called_paths(item: &Item) -> Vec<Vec<String>> {
+    let mut out = Vec::new();
+    let ItemKind::Fn(f) = &item.kind else {
+        return out;
+    };
+    visit_block(&f.body, &mut |e| {
+        let ExprKind::Call { callee, .. } = &e.kind else {
+            return;
+        };
+        let ExprKind::Path { path, .. } = &callee.kind else {
+            return;
+        };
+        let segments: Vec<String> = path.segments.iter().map(|s| s.name.clone()).collect();
+        if !segments.is_empty() && !out.contains(&segments) {
+            out.push(segments);
+        }
+    });
+    out
 }
 
 #[cfg(test)]
@@ -298,6 +374,47 @@ mod tests {
             .map(|n| Box::leak(n.into_boxed_str()) as &str)
             .collect();
         assert_eq!(linked, ["is_even"]);
+    }
+
+    /// A spliced body that calls a sibling brings the sibling with it: the
+    /// program names `bitlen`, whose body calls `clz`, and only that pair is
+    /// linked — the rest of `std::numeric` stays out (D-110).
+    #[test]
+    fn a_linked_body_brings_the_sibling_it_calls() {
+        let mut items = Vec::new();
+        let keys: BTreeSet<String> = ["std::numeric::bitlen".to_string()].into();
+        assert!(splice(&mut items, &keys).is_empty());
+        let linked = linked_names(&items, "numeric");
+        let has = |name: &str| linked.iter().any(|n| n == name);
+        assert!(has("bitlen"), "{linked:?}");
+        assert!(has("clz"), "the callee must be spliced: {linked:?}");
+        assert!(
+            !has("factorial") && !has("sum_to"),
+            "the rest of the module must stay out: {linked:?}"
+        );
+        assert!(
+            !has("popcount"),
+            "an unused bit function must stay out: {linked:?}"
+        );
+    }
+
+    /// The names spliced under the module called `module`.
+    fn linked_names(items: &[Item], module: &str) -> Vec<String> {
+        fn walk(items: &[Item], module: &str, out: &mut Vec<String>) {
+            for item in items {
+                if let ItemKind::Mod(m) = &item.kind {
+                    if let Some(inner) = &m.items {
+                        if m.name.name == module {
+                            out.extend(inner.iter().filter_map(|i| i.name()));
+                        }
+                        walk(inner, module, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(items, module, &mut out);
+        out
     }
 
     /// A program that declares `mod core;` owns that name; linking does not

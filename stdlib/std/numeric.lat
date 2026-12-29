@@ -126,3 +126,125 @@ pub fn factorial(n: u32) -> u64
     _ => 0,
   }
 }
+
+// ── §12.4 `std::num`: the bit-count functions ────────────────────────────────
+//
+// These are the members of the spec's `std::num` list (`clz`/`ctz`/`popcount`/
+// `bitlen`/`pow2`) that are expressible in the surface today: each is a constant
+// 64-step `fold` over bitwise operators, so the measure is a constant, the guard
+// is `i < 64`, and the shift amount is bounded by that same guard (`shift <
+// width`, §3.3). No bit-blasting is asked of the verifier: it is asked for the
+// measure and the shift bound only, and both are linear. `wrapping_*`,
+// `saturating_*` and `checked_*` from the same §12.4 list are *not* here — the
+// surface has no way to ask for `ArithMode::Wrap`/`Sat`/`Flag` yet, and a
+// `.lat` `+` that cannot prove overflow-free is a checked trap, not a wrap
+// (DEVIATIONS D-01.6).
+
+/// Number of one-bits in `x` (`popcnt`).
+#[example(r#"use std::numeric::popcount;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if popcount(11u64) == 3u64 { 0 } else { 1 }
+}
+"#)]
+pub fn popcount(x: u64) -> u64
+  eff() cost(time <= 512, work <= 512, mem = 0)
+{
+  fold (i = 0u64, acc = 0u64)
+    meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia
+  {
+    if i < 64u64 { next i = i + 1u64, acc = acc + ((x >> i) & 1u64); }
+    else { done acc; }
+  }
+}
+
+/// Number of leading zero bits; `64` for `x == 0` (as `u64::leading_zeros`).
+#[example(r#"use std::numeric::clz;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if clz(1u64) == 63u64 && clz(0u64) == 64u64 { 0 } else { 1 }
+}
+"#)]
+pub fn clz(x: u64) -> u64
+  eff() cost(time <= 512, work <= 512, mem = 0)
+{
+  // `seen` is the first one-bit: `n` counts the zeros before it, and after it
+  // the count stops. `63 - i` is an `u64` subtraction whose underflow
+  // obligation is discharged by the guard `i < 64`.
+  fold (i = 0u64, n = 0u64, seen = 0u64)
+    meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia
+  {
+    if i < 64u64 {
+      let bit = (x >> (63u64 - i)) & 1u64;
+      next i = i + 1u64,
+           n = if seen == 0u64 && bit == 0u64 { n + 1u64 } else { n },
+           seen = if bit == 1u64 { 1u64 } else { seen };
+    } else { done n; }
+  }
+}
+
+/// Number of trailing zero bits; `64` for `x == 0` (as `u64::trailing_zeros`).
+#[example(r#"use std::numeric::ctz;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if ctz(8u64) == 3u64 && ctz(0u64) == 64u64 { 0 } else { 1 }
+}
+"#)]
+pub fn ctz(x: u64) -> u64
+  eff() cost(time <= 512, work <= 512, mem = 0)
+{
+  fold (i = 0u64, n = 0u64, seen = 0u64)
+    meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia
+  {
+    if i < 64u64 {
+      let bit = (x >> i) & 1u64;
+      next i = i + 1u64,
+           n = if seen == 0u64 && bit == 0u64 { n + 1u64 } else { n },
+           seen = if bit == 1u64 { 1u64 } else { seen };
+    } else { done n; }
+  }
+}
+
+/// Number of significant bits: `0` for `x == 0`, otherwise `floor(log2 x) + 1`.
+///
+/// The measure facts the `std::num` list wants (`bitlen`/`pow2` as `cong`
+/// lemmas) are a verifier feature; here the function is defined by the checked
+/// loop, and the name is `bitlen` because that is what §3.3/§12.4 call it.
+#[example(r#"use std::numeric::bitlen;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if bitlen(255u64) == 8u64 && bitlen(0u64) == 0u64 { 0 } else { 1 }
+}
+"#)]
+pub fn bitlen(x: u64) -> u64
+  eff() cost(time <= 520, work <= 520, mem = 0)
+{
+  64u64 - clz(x)
+}
+
+/// `2^n` for `n < 64`.
+///
+/// The shift amount is the only obligation (§3.3: the *value*'s discarded bits
+/// are defined, not checked), and it is the precondition.
+#[example(r#"use std::numeric::pow2;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if pow2(5u64) == 32u64 && pow2(0u64) == 1u64 { 0 } else { 1 }
+}
+"#)]
+pub fn pow2(n: u64) -> u64
+  requires n < 64u64
+  eff() cost(time <= 4, work <= 4, mem = 0)
+{
+  1u64 << n
+}
