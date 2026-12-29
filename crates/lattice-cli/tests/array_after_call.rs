@@ -15,17 +15,17 @@
 //! back to all eight calls in one function because that shape is now the one
 //! under test.
 //!
-//! Two things about the legs, both measured rather than assumed:
+//! Three things about the legs, all measured rather than assumed:
 //!
 //! - The recorded program itself produces **no machine code** — `LAT_JIT=1
 //!   LAT_JIT_STATS=1` says `entries 0 compiled 0` for it, so `LAT_JIT=1` runs the
 //!   interpreter a second time. The record's "both executors are wrong" therefore
-//!   never covered codegen; the last test here uses a program the generator does
-//!   compile (`compiled 1`) and insists the counters say so, or the comparison
-//!   would again be the interpreter with itself.
-//! - The native leg is not covered: `lat test --backend native` needs a C
-//!   compiler, and this sandbox has none (`E5005`), so D-117 records the
-//!   measurement on two of the three executors.
+//!   never covered codegen; `machine_code_reads_the_array_after_a_call` uses a
+//!   program the generator does compile (`compiled 1`) and insists the counters
+//!   say so, or the comparison would again be the interpreter with itself.
+//! - The native leg goes through `lat test --backend native`, which needs a C
+//!   compiler; the last test asks the program of all three executors and of
+//!   `--backend all`, so a missing leg is a failure rather than a silence.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -224,4 +224,62 @@ fn machine_code_reads_the_array_after_a_call() {
         entries > 0 && compiled > 0,
         "the second leg did not leave the interpreter: entries {entries}, compiled {compiled}"
     );
+}
+
+/// The third executor. `lat run` reaches the interpreter and the generator; the
+/// native leg is behind `lat test --backend native`, which needs a C compiler
+/// (`clang`, here a `zig cc` driver — `scripts/native-check.sh` proves it works).
+/// The same program is asked of all three, and `--backend all` must accept it as
+/// `vm+jit+native` rather than quietly dropping the leg that is missing.
+const THREE_LEGS: &str = r#"pub fn sum(xs: &[u8]) -> u64
+  requires true
+  ensures true
+  eff() cost(time <= 8 * (xs.len() + 1), work <= 8 * (xs.len() + 1), mem = 0)
+{
+  fold (i = 0u64, acc = 0u64)
+    meas(xs.len() - i, LINEAR) inv(i <= xs.len()) init by lia
+  {
+    if i < xs.len() {
+      next i = i + 1u64, acc = acc + (xs[i] as u64);
+    } else { done acc; }
+  }
+}
+
+#[test]
+pub fn a_local_array_survives_a_call() -> bool
+  eff() cost(time <= 4096, work <= 4096, mem <= 64)
+{
+  let a: Arr[u8, 3] = [1u8, 2u8, 3u8];
+  let b: Arr[u8, 9] = [9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8];
+  let first_ok = a[0] == 1u8 && a[1] == 2u8 && a[2] == 3u8;
+  let s = sum(&a[0..3]);
+  let t = sum(&b[0..9]);
+  let after_ok = a[0] == 1u8 && a[1] == 2u8 && a[2] == 3u8;
+  first_ok && after_ok && s == 6u64 && t == 81u64
+}
+"#;
+
+#[test]
+fn the_native_executor_reads_the_array_after_a_call_too() {
+    let p = scratch("three-legs", THREE_LEGS);
+    for (backend, marker) in [
+        ("vm", "ok      a_local_array_survives_a_call (vm)"),
+        ("native", "ok      a_local_array_survives_a_call (native, exit 0)"),
+        (
+            "all",
+            "ok      a_local_array_survives_a_call (vm+jit+native",
+        ),
+    ] {
+        let o = Command::new(BIN)
+            .args(["test", p.to_str().unwrap(), "--backend", backend])
+            .output()
+            .expect("run lat");
+        let out = text(&o);
+        assert_eq!(o.status.code(), Some(0), "--backend {backend}: {out}");
+        assert!(out.contains(marker), "--backend {backend}: {out}");
+        assert!(
+            out.contains("1 passed, 0 failed"),
+            "--backend {backend}: {out}"
+        );
+    }
 }
