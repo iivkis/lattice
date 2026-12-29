@@ -3,10 +3,10 @@
 //!
 //! The answers are `hashlib.sha256`'s, so a wrong rotation amount, a wrong round
 //! constant or a wrong length word shows up as a different number rather than as
-//! a passing `lat check`. Each vector is its own program with one `sha256_word`
-//! call per function: within one program a returned array read *after* another
-//! call can still be the wrong value (D-117), and a test that trips that would
-//! say "SHA-256 is wrong" when the arithmetic is right.
+//! a passing `lat check`. Each vector is one program with all eight
+//! `sha256_word` calls in one function and the same message array read between
+//! them, which is the shape D-117 claimed was unsafe: a vector split into one
+//! call per helper would pass whether or not the array survived the call.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -56,73 +56,25 @@ fn sha256_of_the_empty_input() {
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
 {
-  println!("{}", w0(cap));
-  println!("{}", w1(cap));
-  println!("{}", w2(cap));
-  println!("{}", w3(cap));
-  println!("{}", w4(cap));
-  println!("{}", w5(cap));
-  println!("{}", w6(cap));
-  println!("{}", w7(cap));
+  let m: Arr[u8, 1] = [0u8];
+  let w0 = sha256_word(&m[0..0], 0u64);
+  let w1 = sha256_word(&m[0..0], 1u64);
+  let w2 = sha256_word(&m[0..0], 2u64);
+  let w3 = sha256_word(&m[0..0], 3u64);
+  let w4 = sha256_word(&m[0..0], 4u64);
+  let w5 = sha256_word(&m[0..0], 5u64);
+  let w6 = sha256_word(&m[0..0], 6u64);
+  let w7 = sha256_word(&m[0..0], 7u64);
+  println!("{}", w0);
+  println!("{}", w1);
+  println!("{}", w2);
+  println!("{}", w3);
+  println!("{}", w4);
+  println!("{}", w5);
+  println!("{}", w6);
+  println!("{}", w7);
   0
-}
-
-fn w0(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 1] = [0u8];
-  sha256_word(&m[0..0], 0u64)
-}
-
-fn w1(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 1] = [0u8];
-  sha256_word(&m[0..0], 1u64)
-}
-
-fn w2(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 1] = [0u8];
-  sha256_word(&m[0..0], 2u64)
-}
-
-fn w3(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 1] = [0u8];
-  sha256_word(&m[0..0], 3u64)
-}
-
-fn w4(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 1] = [0u8];
-  sha256_word(&m[0..0], 4u64)
-}
-
-fn w5(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 1] = [0u8];
-  sha256_word(&m[0..0], 5u64)
-}
-
-fn w6(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 1] = [0u8];
-  sha256_word(&m[0..0], 6u64)
-}
-
-fn w7(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 1] = [0u8];
-  sha256_word(&m[0..0], 7u64)
-}
-"#;
+}"#;
     run_vector(
         "sha256_of_the_empty_input",
         src,
@@ -138,73 +90,25 @@ fn sha256_of_abc() {
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
 {
-  println!("{}", w0(cap));
-  println!("{}", w1(cap));
-  println!("{}", w2(cap));
-  println!("{}", w3(cap));
-  println!("{}", w4(cap));
-  println!("{}", w5(cap));
-  println!("{}", w6(cap));
-  println!("{}", w7(cap));
+  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
+  let w0 = sha256_word(&m[0..3], 0u64);
+  let w1 = sha256_word(&m[0..3], 1u64);
+  let w2 = sha256_word(&m[0..3], 2u64);
+  let w3 = sha256_word(&m[0..3], 3u64);
+  let w4 = sha256_word(&m[0..3], 4u64);
+  let w5 = sha256_word(&m[0..3], 5u64);
+  let w6 = sha256_word(&m[0..3], 6u64);
+  let w7 = sha256_word(&m[0..3], 7u64);
+  println!("{}", w0);
+  println!("{}", w1);
+  println!("{}", w2);
+  println!("{}", w3);
+  println!("{}", w4);
+  println!("{}", w5);
+  println!("{}", w6);
+  println!("{}", w7);
   0
-}
-
-fn w0(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  sha256_word(&m[0..3], 0u64)
-}
-
-fn w1(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  sha256_word(&m[0..3], 1u64)
-}
-
-fn w2(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  sha256_word(&m[0..3], 2u64)
-}
-
-fn w3(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  sha256_word(&m[0..3], 3u64)
-}
-
-fn w4(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  sha256_word(&m[0..3], 4u64)
-}
-
-fn w5(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  sha256_word(&m[0..3], 5u64)
-}
-
-fn w6(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  sha256_word(&m[0..3], 6u64)
-}
-
-fn w7(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 3] = [97u8, 98u8, 99u8];
-  sha256_word(&m[0..3], 7u64)
-}
-"#;
+}"#;
     run_vector(
         "sha256_of_abc",
         src,
@@ -222,73 +126,25 @@ fn sha256_of_a_55_byte_message() {
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
 {
-  println!("{}", w0(cap));
-  println!("{}", w1(cap));
-  println!("{}", w2(cap));
-  println!("{}", w3(cap));
-  println!("{}", w4(cap));
-  println!("{}", w5(cap));
-  println!("{}", w6(cap));
-  println!("{}", w7(cap));
+  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
+  let w0 = sha256_word(&m[0..55], 0u64);
+  let w1 = sha256_word(&m[0..55], 1u64);
+  let w2 = sha256_word(&m[0..55], 2u64);
+  let w3 = sha256_word(&m[0..55], 3u64);
+  let w4 = sha256_word(&m[0..55], 4u64);
+  let w5 = sha256_word(&m[0..55], 5u64);
+  let w6 = sha256_word(&m[0..55], 6u64);
+  let w7 = sha256_word(&m[0..55], 7u64);
+  println!("{}", w0);
+  println!("{}", w1);
+  println!("{}", w2);
+  println!("{}", w3);
+  println!("{}", w4);
+  println!("{}", w5);
+  println!("{}", w6);
+  println!("{}", w7);
   0
-}
-
-fn w0(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
-  sha256_word(&m[0..55], 0u64)
-}
-
-fn w1(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
-  sha256_word(&m[0..55], 1u64)
-}
-
-fn w2(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
-  sha256_word(&m[0..55], 2u64)
-}
-
-fn w3(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
-  sha256_word(&m[0..55], 3u64)
-}
-
-fn w4(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
-  sha256_word(&m[0..55], 4u64)
-}
-
-fn w5(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
-  sha256_word(&m[0..55], 5u64)
-}
-
-fn w6(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
-  sha256_word(&m[0..55], 6u64)
-}
-
-fn w7(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 55] = [97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8, 97u8];
-  sha256_word(&m[0..55], 7u64)
-}
-"#;
+}"#;
     run_vector(
         "sha256_of_a_55_byte_message",
         src,
@@ -305,73 +161,25 @@ fn sha256_of_a_56_byte_message() {
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
 {
-  println!("{}", w0(cap));
-  println!("{}", w1(cap));
-  println!("{}", w2(cap));
-  println!("{}", w3(cap));
-  println!("{}", w4(cap));
-  println!("{}", w5(cap));
-  println!("{}", w6(cap));
-  println!("{}", w7(cap));
+  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
+  let w0 = sha256_word(&m[0..56], 0u64);
+  let w1 = sha256_word(&m[0..56], 1u64);
+  let w2 = sha256_word(&m[0..56], 2u64);
+  let w3 = sha256_word(&m[0..56], 3u64);
+  let w4 = sha256_word(&m[0..56], 4u64);
+  let w5 = sha256_word(&m[0..56], 5u64);
+  let w6 = sha256_word(&m[0..56], 6u64);
+  let w7 = sha256_word(&m[0..56], 7u64);
+  println!("{}", w0);
+  println!("{}", w1);
+  println!("{}", w2);
+  println!("{}", w3);
+  println!("{}", w4);
+  println!("{}", w5);
+  println!("{}", w6);
+  println!("{}", w7);
   0
-}
-
-fn w0(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
-  sha256_word(&m[0..56], 0u64)
-}
-
-fn w1(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
-  sha256_word(&m[0..56], 1u64)
-}
-
-fn w2(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
-  sha256_word(&m[0..56], 2u64)
-}
-
-fn w3(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
-  sha256_word(&m[0..56], 3u64)
-}
-
-fn w4(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
-  sha256_word(&m[0..56], 4u64)
-}
-
-fn w5(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
-  sha256_word(&m[0..56], 5u64)
-}
-
-fn w6(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
-  sha256_word(&m[0..56], 6u64)
-}
-
-fn w7(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 56] = [98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8, 98u8];
-  sha256_word(&m[0..56], 7u64)
-}
-"#;
+}"#;
     run_vector(
         "sha256_of_a_56_byte_message",
         src,
@@ -387,73 +195,25 @@ fn sha256_of_a_64_byte_message() {
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
 {
-  println!("{}", w0(cap));
-  println!("{}", w1(cap));
-  println!("{}", w2(cap));
-  println!("{}", w3(cap));
-  println!("{}", w4(cap));
-  println!("{}", w5(cap));
-  println!("{}", w6(cap));
-  println!("{}", w7(cap));
+  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
+  let w0 = sha256_word(&m[0..64], 0u64);
+  let w1 = sha256_word(&m[0..64], 1u64);
+  let w2 = sha256_word(&m[0..64], 2u64);
+  let w3 = sha256_word(&m[0..64], 3u64);
+  let w4 = sha256_word(&m[0..64], 4u64);
+  let w5 = sha256_word(&m[0..64], 5u64);
+  let w6 = sha256_word(&m[0..64], 6u64);
+  let w7 = sha256_word(&m[0..64], 7u64);
+  println!("{}", w0);
+  println!("{}", w1);
+  println!("{}", w2);
+  println!("{}", w3);
+  println!("{}", w4);
+  println!("{}", w5);
+  println!("{}", w6);
+  println!("{}", w7);
   0
-}
-
-fn w0(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
-  sha256_word(&m[0..64], 0u64)
-}
-
-fn w1(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
-  sha256_word(&m[0..64], 1u64)
-}
-
-fn w2(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
-  sha256_word(&m[0..64], 2u64)
-}
-
-fn w3(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
-  sha256_word(&m[0..64], 3u64)
-}
-
-fn w4(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
-  sha256_word(&m[0..64], 4u64)
-}
-
-fn w5(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
-  sha256_word(&m[0..64], 5u64)
-}
-
-fn w6(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
-  sha256_word(&m[0..64], 6u64)
-}
-
-fn w7(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 64] = [100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8, 100u8];
-  sha256_word(&m[0..64], 7u64)
-}
-"#;
+}"#;
     run_vector(
         "sha256_of_a_64_byte_message",
         src,
@@ -470,73 +230,25 @@ fn sha256_of_a_119_byte_message() {
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
 {
-  println!("{}", w0(cap));
-  println!("{}", w1(cap));
-  println!("{}", w2(cap));
-  println!("{}", w3(cap));
-  println!("{}", w4(cap));
-  println!("{}", w5(cap));
-  println!("{}", w6(cap));
-  println!("{}", w7(cap));
+  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
+  let w0 = sha256_word(&m[0..119], 0u64);
+  let w1 = sha256_word(&m[0..119], 1u64);
+  let w2 = sha256_word(&m[0..119], 2u64);
+  let w3 = sha256_word(&m[0..119], 3u64);
+  let w4 = sha256_word(&m[0..119], 4u64);
+  let w5 = sha256_word(&m[0..119], 5u64);
+  let w6 = sha256_word(&m[0..119], 6u64);
+  let w7 = sha256_word(&m[0..119], 7u64);
+  println!("{}", w0);
+  println!("{}", w1);
+  println!("{}", w2);
+  println!("{}", w3);
+  println!("{}", w4);
+  println!("{}", w5);
+  println!("{}", w6);
+  println!("{}", w7);
   0
-}
-
-fn w0(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
-  sha256_word(&m[0..119], 0u64)
-}
-
-fn w1(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
-  sha256_word(&m[0..119], 1u64)
-}
-
-fn w2(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
-  sha256_word(&m[0..119], 2u64)
-}
-
-fn w3(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
-  sha256_word(&m[0..119], 3u64)
-}
-
-fn w4(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
-  sha256_word(&m[0..119], 4u64)
-}
-
-fn w5(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
-  sha256_word(&m[0..119], 5u64)
-}
-
-fn w6(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
-  sha256_word(&m[0..119], 6u64)
-}
-
-fn w7(cap: &Cap[stdio]) -> u32
-  eff(stdio) cost(time <= 67108864, work <= 67108864, mem <= 1024)
-{
-  let m: Arr[u8, 119] = [99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8, 99u8];
-  sha256_word(&m[0..119], 7u64)
-}
-"#;
+}"#;
     run_vector(
         "sha256_of_a_119_byte_message",
         src,
