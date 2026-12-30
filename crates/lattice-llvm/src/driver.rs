@@ -84,7 +84,11 @@ const HOSTED_RUNTIME_C: &str = r#"#if defined(__linux__)
 #include <unistd.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/resource.h>
 #include <netinet/in.h>
+#include <linux/io_uring.h>
 #endif
 
 #define LAT_ALIGN 64u
@@ -971,20 +975,28 @@ void lat_sleep_ns(uint64_t ns) {
   lat_pend_b = 0;
 }
 
-/* --- reactor: epoll backend (REACTOR.md §2/§3/§6, phase R2) ----------
+/* --- reactor (REACTOR.md §2/§3/§4/§6; R2 epoll, R3 io_uring) ----------
    The native leg of the Pending-source contract the VM fake models
-   (`Machine::net_call`). Semantics mirror the fake term for term:
-   handles pack (generation, conn_idx); pool slots are borrowed for
-   at most one segment, then evicted into the connection's
-   accumulator or released (§3); harvesting stops at K_BURST ready
-   slots per connection per pump (the kernel-burst budget, §3);
-   a connection facing an empty pool is disarmed in epoll and
-   re-armed when evict/release returns a slot — the R2 cycle.
-   Direct send is gated on no send in flight and a free output
-   slot (§6); the remainder copies out to the bounded send
-   accumulator and flushes on EPOLLOUT (the native SendDone).
-   Policy stays in Lattice; this layer is mechanics only. */
-enum { LAT_NET_OP_ACCEPT = 0, LAT_NET_OP_RECV = 1, LAT_NET_OP_SEND = 2 };
+   (`Machine::net_call`). One state machine, two harvest engines:
+   epoll (level-triggered, R2) and io_uring (provided-buffer
+   multishot recv, R3, selected at lat_net_setup; LAT_NET_BACKEND
+   forces one backend, uring falls back to epoll where the kernel
+   lacks it). Semantics mirror the fake term for term: handles pack
+   (generation, conn_idx); pool slots are borrowed for at most one
+   segment, then evicted into the connection's accumulator or
+   released (§3), and a consumed buffer is returned to its ring
+   unconditionally, stale generation or not (§2/§9). Harvesting
+   honours the §3 kernel-burst budget (K_BURST unconsumed portions
+   per connection; the watermark gates re-arm rounds, and re-arms
+   post single-shot — see the kernel 6.1 hazard note at the arm
+   sites);
+   disarmed connections re-arm FIFO, quota-limited per pump round,
+   at the §4 watermark — never a thundering herd. Direct send is
+   gated on no send in flight and a free output slot (§6); SEND
+   completions are harvested before new send decisions. Policy
+   stays in Lattice; this layer is mechanics only. */
+enum { LAT_NET_OP_ACCEPT = 0, LAT_NET_OP_RECV = 1, LAT_NET_OP_SEND = 2, LAT_NET_OP_CANCEL = 3 };
+enum { LAT_NET_BACKEND_NONE = 0, LAT_NET_BACKEND_EPOLL = 1, LAT_NET_BACKEND_URING = 2 };
 
 typedef struct {
   unsigned char *buf;
@@ -998,9 +1010,12 @@ typedef struct {
   uint64_t generation;
   int live; /* struct occupied (cleared by lat_net_close) */
   int eof; /* peer drained: recv answers None */
-  int want_in; /* EPOLLIN registered */
-  int want_out; /* EPOLLOUT registered */
-  int in_flight; /* bytes are sitting in send_acc */
+  int want_in; /* epoll: EPOLLIN registered */
+  int want_out; /* epoll: EPOLLOUT registered */
+  int in_flight; /* send side busy: bytes queued in send_acc */
+  int recv_out; /* uring: 0 none, 1 single-shot SQE out, 2 multishot out */
+  int send_out; /* uring: send SQE outstanding */
+  int in_armq; /* uring: queued in the disarmed FIFO */
   unsigned char *acc;
   uint64_t acc_len;
   unsigned char *send_acc;
@@ -1024,7 +1039,10 @@ static uint64_t lat_net_cap_acc;
 static uint64_t lat_net_cap_acc_out;
 static uint64_t lat_net_k_burst;
 static uint64_t lat_net_slot_bytes;
+static uint64_t lat_net_watermark;
 static int lat_net_configured;
+static int lat_net_backend;
+static int lat_net_listen_fd = -1;
 
 #ifndef __linux__
 static void lat_net_die(const char *msg) {
@@ -1038,30 +1056,29 @@ int lat_net_wakeable(uint64_t pend_a, uint64_t pend_b) {
 }
 void lat_net_setup(uint64_t a, uint64_t b, uint64_t c, uint64_t d, uint64_t e) {
   (void)a; (void)b; (void)c; (void)d; (void)e;
-  lat_net_die("reactor backend needs Linux epoll (REACTOR.md R2)");
+  lat_net_die("reactor backend needs Linux (epoll R2 / io_uring R3)");
 }
-int64_t lat_net_listen(uint64_t port) { (void)port; lat_net_die("needs Linux epoll"); return -1; }
-int lat_net_accept(uint64_t h, uint64_t *o, int b) { (void)h; (void)o; (void)b; lat_net_die("needs Linux epoll"); return 2; }
-int lat_net_recv(uint64_t h, uint64_t *o, int b) { (void)h; (void)o; (void)b; lat_net_die("needs Linux epoll"); return 2; }
+int64_t lat_net_listen(uint64_t port) { (void)port; lat_net_die("needs Linux"); return -1; }
+int lat_net_accept(uint64_t h, uint64_t *o, int b) { (void)h; (void)o; (void)b; lat_net_die("needs Linux"); return 2; }
+int lat_net_recv(uint64_t h, uint64_t *o, int b) { (void)h; (void)o; (void)b; lat_net_die("needs Linux"); return 2; }
 int lat_net_send(uint64_t h, const unsigned char *p, uint64_t n, int b, uint64_t *o) {
-  (void)h; (void)p; (void)n; (void)b; (void)o; lat_net_die("needs Linux epoll"); return 2;
+  (void)h; (void)p; (void)n; (void)b; (void)o; lat_net_die("needs Linux"); return 2;
 }
-uint64_t lat_net_slot_len(uint64_t s) { (void)s; lat_net_die("needs Linux epoll"); return 0; }
-unsigned char *lat_net_slot_ptr(uint64_t s, uint64_t o, uint64_t n) { (void)s; (void)o; (void)n; lat_net_die("needs Linux epoll"); return NULL; }
-uint64_t lat_net_evict(uint64_t h, uint64_t s, uint64_t f, uint64_t t) { (void)h; (void)s; (void)f; (void)t; lat_net_die("needs Linux epoll"); return 0; }
-void lat_net_release(uint64_t s) { (void)s; lat_net_die("needs Linux epoll"); }
-uint64_t lat_net_acc_len(uint64_t h) { (void)h; lat_net_die("needs Linux epoll"); return 0; }
-uint64_t lat_net_acc_free(uint64_t h) { (void)h; lat_net_die("needs Linux epoll"); return 0; }
-uint64_t lat_net_send_acc_len(uint64_t h) { (void)h; lat_net_die("needs Linux epoll"); return 0; }
-unsigned char *lat_net_acc_ptr(uint64_t h, uint64_t o, uint64_t n) { (void)h; (void)o; (void)n; lat_net_die("needs Linux epoll"); return NULL; }
-void lat_net_acc_drop(uint64_t h, uint64_t n) { (void)h; (void)n; lat_net_die("needs Linux epoll"); }
-void lat_net_close(uint64_t h) { (void)h; lat_net_die("needs Linux epoll"); }
+uint64_t lat_net_slot_len(uint64_t s) { (void)s; lat_net_die("needs Linux"); return 0; }
+unsigned char *lat_net_slot_ptr(uint64_t s, uint64_t o, uint64_t n) { (void)s; (void)o; (void)n; lat_net_die("needs Linux"); return NULL; }
+uint64_t lat_net_evict(uint64_t h, uint64_t s, uint64_t f, uint64_t t) { (void)h; (void)s; (void)f; (void)t; lat_net_die("needs Linux"); return 0; }
+void lat_net_release(uint64_t s) { (void)s; lat_net_die("needs Linux"); }
+uint64_t lat_net_acc_len(uint64_t h) { (void)h; lat_net_die("needs Linux"); return 0; }
+uint64_t lat_net_acc_free(uint64_t h) { (void)h; lat_net_die("needs Linux"); return 0; }
+uint64_t lat_net_send_acc_len(uint64_t h) { (void)h; lat_net_die("needs Linux"); return 0; }
+unsigned char *lat_net_acc_ptr(uint64_t h, uint64_t o, uint64_t n) { (void)h; (void)o; (void)n; lat_net_die("needs Linux"); return NULL; }
+void lat_net_acc_drop(uint64_t h, uint64_t n) { (void)h; (void)n; lat_net_die("needs Linux"); }
+void lat_net_close(uint64_t h) { (void)h; lat_net_die("needs Linux"); }
 uint64_t lat_net_pool_free(void) { return 0; }
 uint64_t lat_net_conn_generation(uint64_t i) { (void)i; return 0; }
 #else /* __linux__ */
 
 static int lat_net_ep = -1;
-static int lat_net_listen_fd = -1;
 
 static void lat_net_die(const char *msg) {
   fprintf(stderr, "lat: net: %s (REACTOR.md §3)\n", msg);
@@ -1088,52 +1105,6 @@ static LatNetConn *lat_net_live_or_die(uint64_t packed, const char *prim) {
   }
   return cn;
 }
-static int lat_net_free_slot(void) {
-  if (lat_net_pool_free_n == 0) return -1;
-  for (uint64_t i = 0; i < lat_net_pool_n; i++)
-    if (!lat_net_pool[i].used) return (int)i;
-  return -1;
-}
-static void lat_net_slot_release_at(uint64_t slot) {
-  LatNetSlot *s = &lat_net_pool[slot];
-  if (!s->used) return;
-  s->used = 0;
-  s->borrowed = 0;
-  s->len = 0;
-  lat_net_pool_free_n += 1;
-}
-static LatNetSlot *lat_net_slot_checked(uint64_t slot, const char *prim) {
-  if (slot >= lat_net_pool_n || !lat_net_pool[slot].used) {
-    fprintf(stderr, "lat: %s: no such pool slot %llu (REACTOR.md §3)\n", prim,
-            (unsigned long long)slot);
-    abort();
-  }
-  return &lat_net_pool[slot];
-}
-static void lat_net_arm(uint64_t idx) {
-  LatNetConn *cn = &lat_net_conns[idx];
-  struct epoll_event ev;
-  memset(&ev, 0, sizeof(ev));
-  ev.events = EPOLLRDHUP;
-  if (cn->want_in) ev.events |= EPOLLIN;
-  if (cn->want_out) ev.events |= EPOLLOUT;
-  ev.data.u64 = idx;
-  if (epoll_ctl(lat_net_ep, EPOLL_CTL_MOD, cn->fd, &ev) < 0 && errno == ENOENT)
-    epoll_ctl(lat_net_ep, EPOLL_CTL_ADD, cn->fd, &ev);
-}
-/* A slot came back: connections disarmed on an empty pool re-arm
-   (level-triggered epoll re-reports readable fds, so no byte is
-   lost in the disarmed window — the R2 done-criterion). */
-static void lat_net_rearm_sweep(void) {
-  if (!lat_net_configured || lat_net_pool_free_n == 0) return;
-  for (uint64_t i = 0; i < lat_net_conns_n; i++) {
-    LatNetConn *cn = &lat_net_conns[i];
-    if (cn->live && !cn->eof && !cn->want_in) {
-      cn->want_in = 1;
-      lat_net_arm(i);
-    }
-  }
-}
 static void lat_net_ready_push(LatNetConn *cn, uint64_t slot) {
   if (cn->ready_len == cn->ready_cap) {
     cn->ready_cap = cn->ready_cap ? cn->ready_cap * 2 : 8;
@@ -1147,9 +1118,227 @@ static uint64_t lat_net_ready_pop(LatNetConn *cn) {
   cn->ready_len -= 1;
   return s;
 }
+static LatNetSlot *lat_net_slot_checked(uint64_t slot, const char *prim) {
+  if (slot >= lat_net_pool_n || !lat_net_pool[slot].used) {
+    fprintf(stderr, "lat: %s: no such pool slot %llu (REACTOR.md §3)\n", prim,
+            (unsigned long long)slot);
+    abort();
+  }
+  return &lat_net_pool[slot];
+}
+
+/* --- io_uring shared ring state (R3) --- */
+static int lat_net_uring_fd = -1;
+static unsigned char *lat_net_sq_ring;
+static unsigned char *lat_net_cq_ring;
+static void *lat_net_ring_map; /* single-mmap base when FEAT_SINGLE_MMAP */
+static size_t lat_net_sq_ring_sz;
+static size_t lat_net_cq_ring_sz;
+static size_t lat_net_sqes_sz;
+static struct io_uring_sqe *lat_net_sqes;
+static unsigned int lat_net_sq_mask;
+static unsigned int lat_net_cq_mask;
+static unsigned int *lat_net_sq_tailp;
+static unsigned int *lat_net_sq_array;
+static unsigned int *lat_net_cq_headp;
+static unsigned int *lat_net_cq_tailp;
+static struct io_uring_cqe *lat_net_cqes;
+static unsigned int lat_net_sq_seq; /* next SQE index to fill */
+static unsigned int lat_net_submitted; /* SQEs pushed since last enter */
+static struct io_uring_buf *lat_net_bufs; /* provided-buffer ring array */
+static uint64_t lat_net_ring_entries; /* pow2 ring size */
+static uint64_t lat_net_ring_prod; /* next producer index into the ring */
+static size_t lat_net_bufs_sz;
+static uint64_t lat_net_ring_avail; /* bids currently in the ring */
+static uint64_t *lat_net_armq;
+static uint64_t lat_net_armq_len;
+static uint64_t lat_net_armq_cap;
+static int lat_net_accept_out;
+static int lat_net_accept_multi_ok = 0; /* multishot accept is 6.9+; 6.1 answers EBADF or keeps a hidden starved state */
+static int lat_net_accept_blocked; /* EMFILE latch until a conn closes */
+
+static uint64_t lat_net_ud_pack(uint64_t op, uint64_t idx, uint64_t gen) {
+  return (op << 62) | ((gen & 0x3fffffffu) << 32) | (idx & 0xffffffffu);
+}
+static void lat_net_ring_provide(uint64_t bid) {
+  /* The kernel consumes ring entries in producer order, so a
+     returned buffer is rewritten at the next producer index (which
+     coincides with its bid only on the first pass) and only then
+     does the tail — bufs[0].resv, the UAPI overlay — advance. */
+  uint64_t slot = lat_net_ring_prod & (lat_net_ring_entries - 1);
+  lat_net_bufs[slot].addr = (unsigned long)lat_net_pool[bid].buf;
+  lat_net_bufs[slot].len = (unsigned int)lat_net_slot_bytes;
+  lat_net_bufs[slot].bid = (unsigned short)bid;
+  __sync_synchronize();
+  lat_net_ring_prod += 1;
+  lat_net_bufs[0].resv = (unsigned short)lat_net_ring_prod;
+  __sync_synchronize();
+  lat_net_ring_avail += 1;
+}
+static void lat_net_arm_ep(uint64_t idx);
+static void lat_net_rearm_sweep_ep(void);
+static void lat_net_slot_return(uint64_t slot) {
+  LatNetSlot *s = &lat_net_pool[slot];
+  if (!s->used) return;
+  s->used = 0;
+  s->borrowed = 0;
+  s->len = 0;
+  lat_net_pool_free_n += 1;
+  if (lat_net_backend == LAT_NET_BACKEND_URING) {
+    lat_net_ring_provide(slot);
+  } else {
+    /* epoll: a returned slot may re-arm a disarmed connection */
+    lat_net_rearm_sweep_ep();
+  }
+}
+static int lat_net_free_slot(void) {
+  if (lat_net_pool_free_n == 0) return -1;
+  for (uint64_t i = 0; i < lat_net_pool_n; i++)
+    if (!lat_net_pool[i].used) return (int)i;
+  return -1;
+}
+
+/* Register a freshly accepted fd as connection state (both
+   backends): bump generation, reset lens, queue the packed handle
+   for `net.accept`, register with the backend engine. */
+static uint64_t lat_net_conn_new(int fd) {
+  uint64_t idx = lat_net_conns_n;
+  for (uint64_t i = 0; i < lat_net_conns_n; i++)
+    if (!lat_net_conns[i].live) { idx = i; break; }
+  if (idx == lat_net_conns_n) {
+    uint64_t nc = lat_net_conns_cap ? lat_net_conns_cap * 2 : 16;
+    lat_net_conns = (LatNetConn *)lat_xrealloc(lat_net_conns, nc * sizeof(LatNetConn));
+    lat_net_gens = (uint64_t *)lat_xrealloc(lat_net_gens, nc * sizeof(uint64_t));
+    memset(lat_net_conns + lat_net_conns_cap, 0,
+           (nc - lat_net_conns_cap) * sizeof(LatNetConn));
+    memset(lat_net_gens + lat_net_conns_cap, 0,
+           (nc - lat_net_conns_cap) * sizeof(uint64_t));
+    for (uint64_t i = lat_net_conns_cap; i < nc; i++) lat_net_conns[i].fd = -1;
+    lat_net_conns_cap = nc;
+    lat_net_conns_n = nc;
+  }
+  LatNetConn *cn = &lat_net_conns[idx];
+  lat_net_gens[idx] += 1;
+  cn->fd = fd;
+  cn->generation = lat_net_gens[idx];
+  cn->live = 1;
+  cn->eof = 0;
+  cn->want_in = 1;
+  cn->want_out = 0;
+  cn->in_flight = 0;
+  cn->recv_out = 0;
+  cn->send_out = 0;
+  cn->in_armq = 0;
+  cn->acc_len = 0;
+  cn->send_len = 0;
+  cn->ready_len = 0;
+  if (cn->acc == NULL) cn->acc = (unsigned char *)lat_xmalloc(lat_net_cap_acc ? lat_net_cap_acc : 1);
+  if (cn->send_acc == NULL)
+    cn->send_acc = (unsigned char *)lat_xmalloc(lat_net_cap_acc_out ? lat_net_cap_acc_out : 1);
+  if (lat_net_backend == LAT_NET_BACKEND_EPOLL) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLRDHUP;
+    ev.data.u64 = idx;
+    epoll_ctl(lat_net_ep, EPOLL_CTL_ADD, fd, &ev);
+  } else {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  }
+  uint64_t packed = lat_net_pack(idx, cn->generation);
+  if (lat_net_accept_len == lat_net_accept_cap) {
+    lat_net_accept_cap = lat_net_accept_cap ? lat_net_accept_cap * 2 : 16;
+    lat_net_accept_q = (uint64_t *)lat_xrealloc(lat_net_accept_q,
+                                                lat_net_accept_cap * sizeof(uint64_t));
+  }
+  lat_net_accept_q[lat_net_accept_len++] = packed;
+  return packed;
+}
+
+static struct io_uring_sqe *lat_net_sqe_next(void) {
+  unsigned int idx = lat_net_sq_seq & lat_net_sq_mask;
+  struct io_uring_sqe *sqe = &lat_net_sqes[idx];
+  memset(sqe, 0, sizeof(*sqe));
+  lat_net_sq_array[idx] = idx;
+  lat_net_sq_seq += 1;
+  __sync_synchronize();
+  *lat_net_sq_tailp = lat_net_sq_seq;
+  lat_net_submitted += 1;
+  return sqe;
+}
+static void lat_net_armq_push(uint64_t idx) {
+  LatNetConn *cn = &lat_net_conns[idx];
+  if (cn->in_armq) return;
+  cn->in_armq = 1;
+  if (lat_net_armq_len == lat_net_armq_cap) {
+    lat_net_armq_cap = lat_net_armq_cap ? lat_net_armq_cap * 2 : 16;
+    lat_net_armq = (uint64_t *)lat_xrealloc(lat_net_armq, lat_net_armq_cap * sizeof(uint64_t));
+  }
+  lat_net_armq[lat_net_armq_len++] = idx;
+}
+static void lat_net_post_recv(uint64_t idx, int multi) {
+  LatNetConn *cn = &lat_net_conns[idx];
+  struct io_uring_sqe *sqe = lat_net_sqe_next();
+  sqe->opcode = IORING_OP_RECV;
+  sqe->fd = cn->fd;
+  sqe->flags = (unsigned char)(IOSQE_BUFFER_SELECT | (multi ? IORING_RECV_MULTISHOT : 0));
+  sqe->buf_group = 0;
+  sqe->user_data = lat_net_ud_pack(LAT_NET_OP_RECV, idx, cn->generation);
+  cn->recv_out = multi ? 2 : 1;
+
+}
+static void lat_net_post_send(uint64_t idx) {
+  LatNetConn *cn = &lat_net_conns[idx];
+  if (cn->send_out || cn->send_len == 0) return;
+  struct io_uring_sqe *sqe = lat_net_sqe_next();
+  sqe->opcode = IORING_OP_SEND;
+  sqe->fd = cn->fd;
+  sqe->addr = (unsigned long)cn->send_acc;
+  sqe->len = (unsigned int)cn->send_len;
+  sqe->msg_flags = MSG_NOSIGNAL;
+  sqe->user_data = lat_net_ud_pack(LAT_NET_OP_SEND, idx, cn->generation);
+  cn->send_out = 1;
+}
+static void lat_net_post_accept(void) {
+  if (lat_net_accept_out || lat_net_listen_fd < 0 || lat_net_accept_blocked) return;
+  struct io_uring_sqe *sqe = lat_net_sqe_next();
+  sqe->opcode = IORING_OP_ACCEPT;
+  sqe->fd = lat_net_listen_fd;
+  sqe->accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+  /* Multishot accept where the kernel has it (≥6.9); the first error
+     CQE latches lat_net_accept_multi_ok off and the sweep re-posts
+     single-shot — the 6.1 sandbox kernel answers -EBADF here. */
+  sqe->flags = lat_net_accept_multi_ok ? (unsigned char)IORING_ACCEPT_MULTISHOT : 0;
+  sqe->user_data = lat_net_ud_pack(LAT_NET_OP_ACCEPT, 0, 0);
+  lat_net_accept_out = 1;
+}
+static void lat_net_try_arm(uint64_t idx) {
+  LatNetConn *cn = &lat_net_conns[idx];
+  if (!cn->live || cn->eof || cn->recv_out > 0) return;
+  if (cn->ready_len >= lat_net_k_burst) return; /* §3 burst gate */
+  if (lat_net_ring_avail == 0) {
+    lat_net_armq_push(idx); /* §4: disarmed until a buffer returns */
+    return;
+  }
+  /* Arm single-shot always. Multishot recv is only safe here when
+     no data is ready yet and no accept is dangling; Linux 6.1
+     loses a re-armed multishot recv whose data is already queued
+     next to a pending accept (probe-verified), and a re-arm
+     almost by definition faces queued data. One SQE per portion
+     is the price; §3's burst budget already bounds portions. */
+  lat_net_post_recv(idx, 0);
+}
+static void lat_net_post_cancel(uint64_t idx, uint64_t op) {
+  LatNetConn *cn = &lat_net_conns[idx];
+  struct io_uring_sqe *sqe = lat_net_sqe_next();
+  sqe->opcode = IORING_OP_ASYNC_CANCEL;
+  sqe->addr = lat_net_ud_pack(op, idx, cn->generation); /* key: user_data */
+  sqe->user_data = lat_net_ud_pack(LAT_NET_OP_CANCEL, idx, cn->generation);
+}
+
 static void lat_net_conn_teardown(uint64_t idx) {
   LatNetConn *cn = &lat_net_conns[idx];
-  for (uint64_t i = 0; i < cn->ready_len; i++) lat_net_slot_release_at(cn->ready[i]);
+  for (uint64_t i = 0; i < cn->ready_len; i++) lat_net_slot_return(cn->ready[i]);
   cn->ready_len = 0;
   cn->acc_len = 0;
   cn->send_len = 0;
@@ -1157,14 +1346,46 @@ static void lat_net_conn_teardown(uint64_t idx) {
   cn->want_in = 0;
   cn->want_out = 0;
   cn->eof = 0;
+  if (lat_net_backend == LAT_NET_BACKEND_URING) {
+    if (cn->recv_out) lat_net_post_cancel(idx, LAT_NET_OP_RECV);
+    if (cn->send_out) lat_net_post_cancel(idx, LAT_NET_OP_SEND);
+    cn->recv_out = 0;
+    cn->send_out = 0;
+    lat_net_accept_blocked = 0; /* a table slot just freed */
+  }
+  cn->in_armq = 0;
   if (cn->fd >= 0) {
-    epoll_ctl(lat_net_ep, EPOLL_CTL_DEL, cn->fd, NULL);
+    if (lat_net_backend == LAT_NET_BACKEND_EPOLL)
+      epoll_ctl(lat_net_ep, EPOLL_CTL_DEL, cn->fd, NULL);
     close(cn->fd);
     cn->fd = -1;
   }
   cn->live = 0;
 }
-static void lat_net_flush(uint64_t idx) {
+
+/* --- epoll engine (R2, unchanged semantics) --- */
+static void lat_net_arm_ep(uint64_t idx) {
+  LatNetConn *cn = &lat_net_conns[idx];
+  struct epoll_event ev;
+  memset(&ev, 0, sizeof(ev));
+  ev.events = EPOLLRDHUP;
+  if (cn->want_in) ev.events |= EPOLLIN;
+  if (cn->want_out) ev.events |= EPOLLOUT;
+  ev.data.u64 = idx;
+  if (epoll_ctl(lat_net_ep, EPOLL_CTL_MOD, cn->fd, &ev) < 0 && errno == ENOENT)
+    epoll_ctl(lat_net_ep, EPOLL_CTL_ADD, cn->fd, &ev);
+}
+static void lat_net_rearm_sweep_ep(void) {
+  if (!lat_net_configured || lat_net_pool_free_n == 0) return;
+  for (uint64_t i = 0; i < lat_net_conns_n; i++) {
+    LatNetConn *cn = &lat_net_conns[i];
+    if (cn->live && !cn->eof && !cn->want_in) {
+      cn->want_in = 1;
+      lat_net_arm_ep(i);
+    }
+  }
+}
+static void lat_net_flush_ep(uint64_t idx) {
   LatNetConn *cn = &lat_net_conns[idx];
   while (cn->send_len > 0) {
     ssize_t w = send(cn->fd, cn->send_acc, (size_t)cn->send_len, MSG_NOSIGNAL);
@@ -1175,30 +1396,28 @@ static void lat_net_flush(uint64_t idx) {
     }
     if (w < 0 && errno == EINTR) continue;
     if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
-    /* EPIPE and friends: the peer is gone. Drop the accumulator so a
-       parked send re-polls and answers against the dead connection. */
     cn->send_len = 0;
     cn->eof = 1;
     break;
   }
   if (cn->send_len == 0) {
-    cn->in_flight = 0; /* the native SendDone: in-flight slot returned */
+    cn->in_flight = 0;
     if (cn->want_out) {
       cn->want_out = 0;
-      lat_net_arm(idx);
+      lat_net_arm_ep(idx);
     }
   }
 }
-static void lat_net_harvest_reads(uint64_t idx) {
+static void lat_net_harvest_reads_ep(uint64_t idx) {
   LatNetConn *cn = &lat_net_conns[idx];
   uint64_t budget = lat_net_k_burst;
   while (budget > 0 && cn->live && !cn->eof) {
-    if (cn->ready_len >= lat_net_k_burst) break; /* burst budget (§3) */
+    if (cn->ready_len >= lat_net_k_burst) break;
     int slot = lat_net_free_slot();
     if (slot < 0) {
       if (cn->want_in) {
-        cn->want_in = 0; /* pool empty: disarm until a slot returns */
-        lat_net_arm(idx);
+        cn->want_in = 0;
+        lat_net_arm_ep(idx);
       }
       break;
     }
@@ -1210,78 +1429,33 @@ static void lat_net_harvest_reads(uint64_t idx) {
       lat_net_pool_free_n -= 1;
       lat_net_ready_push(cn, (uint64_t)slot);
       budget -= 1;
-      if ((uint64_t)r < lat_net_slot_bytes) break; /* short read: drained */
+      if ((uint64_t)r < lat_net_slot_bytes) break;
       continue;
     }
     if (r == 0) {
       cn->eof = 1;
-      if (cn->want_in) { cn->want_in = 0; lat_net_arm(idx); }
+      if (cn->want_in) { cn->want_in = 0; lat_net_arm_ep(idx); }
       break;
     }
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK) break;
     cn->eof = 1;
-    if (cn->want_in) { cn->want_in = 0; lat_net_arm(idx); }
+    if (cn->want_in) { cn->want_in = 0; lat_net_arm_ep(idx); }
     break;
   }
 }
-static void lat_net_harvest_accepts(void) {
+static void lat_net_harvest_accepts_ep(void) {
   for (;;) {
     int fd = accept4(lat_net_listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (fd < 0) {
       if (errno == EINTR) continue;
-      break; /* EAGAIN: accept queue drained */
+      break;
     }
-    uint64_t idx = lat_net_conns_n;
-    for (uint64_t i = 0; i < lat_net_conns_n; i++)
-      if (!lat_net_conns[i].live) { idx = i; break; }
-    if (idx == lat_net_conns_n) {
-      uint64_t nc = lat_net_conns_cap ? lat_net_conns_cap * 2 : 16;
-      lat_net_conns = (LatNetConn *)lat_xrealloc(lat_net_conns, nc * sizeof(LatNetConn));
-      lat_net_gens = (uint64_t *)lat_xrealloc(lat_net_gens, nc * sizeof(uint64_t));
-      memset(lat_net_conns + lat_net_conns_cap, 0,
-             (nc - lat_net_conns_cap) * sizeof(LatNetConn));
-      memset(lat_net_gens + lat_net_conns_cap, 0,
-             (nc - lat_net_conns_cap) * sizeof(uint64_t));
-      for (uint64_t i = lat_net_conns_cap; i < nc; i++) lat_net_conns[i].fd = -1;
-      lat_net_conns_cap = nc;
-      lat_net_conns_n = nc;
-    }
-    LatNetConn *cn = &lat_net_conns[idx];
-    lat_net_gens[idx] += 1;
-    cn->fd = fd;
-    cn->generation = lat_net_gens[idx];
-    cn->live = 1;
-    cn->eof = 0;
-    cn->want_in = 1;
-    cn->want_out = 0;
-    cn->in_flight = 0;
-    cn->acc_len = 0;
-    cn->send_len = 0;
-    cn->ready_len = 0;
-    if (cn->acc == NULL) cn->acc = (unsigned char *)lat_xmalloc(lat_net_cap_acc ? lat_net_cap_acc : 1);
-    if (cn->send_acc == NULL)
-      cn->send_acc = (unsigned char *)lat_xmalloc(lat_net_cap_acc_out ? lat_net_cap_acc_out : 1);
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN | EPOLLRDHUP;
-    ev.data.u64 = idx;
-    epoll_ctl(lat_net_ep, EPOLL_CTL_ADD, fd, &ev);
-    if (lat_net_accept_len == lat_net_accept_cap) {
-      lat_net_accept_cap = lat_net_accept_cap ? lat_net_accept_cap * 2 : 16;
-      lat_net_accept_q = (uint64_t *)lat_xrealloc(lat_net_accept_q,
-                                                  lat_net_accept_cap * sizeof(uint64_t));
-    }
-    lat_net_accept_q[lat_net_accept_len++] = lat_net_pack(idx, cn->generation);
+    lat_net_conn_new(fd);
   }
 }
-
-/* Harvest ready fds. `timeout_ms` < 0 blocks (the scheduler's idle
-   point); 0 is a non-blocking sweep. Returns 1 when anything was
-   harvested. Mirrors the VM reactor advance: only ever called when
-   no strand can run. */
-int lat_net_pump(int timeout_ms) {
-  if (!lat_net_configured || lat_net_ep < 0) return 0;
+static int lat_net_pump_ep(int timeout_ms) {
+  if (lat_net_ep < 0) return 0;
   struct epoll_event evs[64];
   int n;
   do {
@@ -1291,61 +1465,318 @@ int lat_net_pump(int timeout_ms) {
   for (int i = 0; i < n; i++) {
     uint64_t tag = evs[i].data.u64;
     if (tag == UINT64_MAX) {
-      lat_net_harvest_accepts();
+      lat_net_harvest_accepts_ep();
       continue;
     }
     uint64_t idx = tag;
     if (idx >= lat_net_conns_n) continue;
-    LatNetConn *cn = &lat_net_conns[idx];
-    if (!cn->live) continue;
+    if (!lat_net_conns[idx].live) continue;
     if (evs[i].events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR))
-      lat_net_harvest_reads(idx);
+      lat_net_harvest_reads_ep(idx);
     if (lat_net_conns[idx].live && (evs[i].events & EPOLLOUT))
-      lat_net_flush(idx);
+      lat_net_flush_ep(idx);
   }
   return 1;
 }
-int lat_net_active(void) { return lat_net_configured && lat_net_ep >= 0; }
 
-/* Wakeup test for a strand parked on a net op (mirrors the VM
-   `net_wakeable`): accept queue nonempty, ready slot present (or the
-   connection closed, so the re-poll answers None), send accumulator
-   drained. */
-int lat_net_wakeable(uint64_t pend_a, uint64_t pend_b) {
-  if (pend_b == LAT_NET_OP_ACCEPT) return lat_net_accept_len > 0;
-  uint64_t idx = lat_net_idx(pend_a);
-  if (idx >= lat_net_conns_n || !lat_net_conns[idx].live) return 1;
+/* --- io_uring engine (R3) --- */
+static void lat_net_sweep_uring(void) {
+  /* §4 re-arm: FIFO over the disarmed queue, at most K_BURST re-arms
+     per round, gated at the watermark so a pool boundary cannot
+     thrash. Burst-full entries stay queued (consumption re-arms
+     them from lat_net_recv); stale entries drop out. */
+  uint64_t budget = lat_net_k_burst;
+  uint64_t out = 0;
+  for (uint64_t i = 0; i < lat_net_armq_len; i++) {
+    uint64_t idx = lat_net_armq[i];
+    LatNetConn *cn = &lat_net_conns[idx];
+    if (!cn->live || cn->eof || cn->recv_out > 0) {
+      cn->in_armq = 0;
+      continue;
+    }
+    if (budget > 0 && cn->ready_len < lat_net_k_burst &&
+        lat_net_ring_avail >= lat_net_watermark) {
+      cn->in_armq = 0;
+      lat_net_post_recv(idx, 0); /* re-arm single-shot: see try_arm */
+      budget -= 1;
+      continue;
+    }
+    lat_net_armq[out++] = idx;
+  }
+  lat_net_armq_len = out;
+  /* Sends left queued by an EAGAIN completion re-post here (§6:
+     this sweep runs after every SEND CQE of the round was taken). */
+  for (uint64_t i = 0; i < lat_net_conns_n; i++) {
+    LatNetConn *cn = &lat_net_conns[i];
+    if (cn->live && cn->send_len > 0 && !cn->send_out) lat_net_post_send(i);
+  }
+  lat_net_post_accept();
+}
+static void lat_net_process_cqe(struct io_uring_cqe *cqe) {
+  uint64_t ud = cqe->user_data;
+  uint64_t op = ud >> 62;
+  uint64_t idx = ud & 0xffffffffu;
+  uint64_t gen = (ud >> 32) & 0x3fffffffu;
+  int more = (cqe->flags & IORING_CQE_F_MORE) != 0;
+  if (op == LAT_NET_OP_CANCEL) return;
+  if (op == LAT_NET_OP_ACCEPT) {
+    if (cqe->res >= 0) {
+      uint64_t packed = lat_net_conn_new(cqe->res);
+      lat_net_try_arm(lat_net_idx(packed));
+    } else if (cqe->res == -EMFILE || cqe->res == -ENFILE) {
+      lat_net_accept_blocked = 1; /* cleared when a conn closes */
+    } else if (lat_net_accept_multi_ok) {
+      lat_net_accept_multi_ok = 0; /* kernel lacks multishot accept */
+    }
+    if (!more) lat_net_accept_out = 0;
+    return;
+  }
+  if (idx >= lat_net_conns_n) return;
   LatNetConn *cn = &lat_net_conns[idx];
-  if (pend_b == LAT_NET_OP_RECV) return cn->ready_len > 0 || cn->eof;
-  return cn->send_len == 0;
+  int current = cn->live && cn->generation == gen;
+  if (op == LAT_NET_OP_RECV) {
+    if (!more && current) cn->recv_out = 0;
+    int has_bid = (cqe->flags & IORING_CQE_F_BUFFER) != 0;
+    uint64_t bid = has_bid ? (uint64_t)(cqe->flags >> IORING_CQE_BUFFER_SHIFT) : 0;
+    if (cqe->res > 0 && has_bid) {
+      lat_net_ring_avail -= 1; /* the kernel consumed this bid */
+      if (current && bid < lat_net_pool_n && !lat_net_pool[bid].used) {
+        lat_net_pool[bid].used = 1;
+        lat_net_pool[bid].borrowed = 0;
+        lat_net_pool[bid].len = (uint64_t)cqe->res;
+        lat_net_pool_free_n -= 1;
+        lat_net_ready_push(cn, bid);
+      } else {
+        /* §2/§9: a completion we do not deliver still returns its
+           buffer to the ring, unconditionally. */
+        if (bid < lat_net_pool_n && current && lat_net_pool[bid].used)
+          lat_net_slot_return(bid);
+        else if (bid < lat_net_pool_n)
+          lat_net_ring_provide(bid);
+      }
+    } else if (cqe->res == -ENOBUFS) {
+      if (current) lat_net_armq_push(idx); /* §4: disarmed */
+    } else if (cqe->res == 0) {
+      if (current) cn->eof = 1;
+    } else if (cqe->res < 0 && cqe->res != -EAGAIN && cqe->res != -ECANCELED) {
+      if (current) cn->eof = 1;
+    }
+    return;
+  }
+  if (op == LAT_NET_OP_SEND) {
+    if (!current) return;
+    cn->send_out = 0;
+    if (cqe->res > 0) {
+      uint64_t n = (uint64_t)cqe->res;
+      if (n >= cn->send_len) {
+        cn->send_len = 0;
+        cn->in_flight = 0; /* the slot is returned (§6 harvest) */
+      } else {
+        memmove(cn->send_acc, cn->send_acc + n, cn->send_len - n);
+        cn->send_len -= n;
+      }
+    } else if (cqe->res < 0 && cqe->res != -EAGAIN && cqe->res != -EINTR &&
+               cqe->res != -ECANCELED) {
+      cn->eof = 1;
+      cn->send_len = 0;
+      cn->in_flight = 0;
+    }
+    /* EAGAIN/ECANCELED: bytes stay queued; the sweep re-posts. */
+    return;
+  }
+}
+static int lat_net_pump_uring(int timeout_ms) {
+  /* Post decisions first when nothing is in flight to flush: an
+     accept/recv/send SQE pushed here is what the blocking enter
+     below will wait on. */
+  if (lat_net_submitted == 0) lat_net_sweep_uring();
+  unsigned int wait_nr = timeout_ms < 0 ? 1u : 0u;
+  int r;
+  do {
+    r = (int)syscall(SYS_io_uring_enter, lat_net_uring_fd, lat_net_submitted,
+                     wait_nr, (unsigned int)IORING_ENTER_GETEVENTS, NULL, 0);
+  } while (r < 0 && errno == EINTR);
+  lat_net_submitted = 0;
+  unsigned int head = *lat_net_cq_headp;
+  unsigned int tail = *(volatile unsigned int *)lat_net_cq_tailp;
+  int acted = 0;
+  while (head != tail) {
+    lat_net_process_cqe(&lat_net_cqes[head & lat_net_cq_mask]);
+    head += 1;
+    acted = 1;
+    tail = *(volatile unsigned int *)lat_net_cq_tailp;
+  }
+  if (acted) {
+    __sync_synchronize();
+    *lat_net_cq_headp = head;
+    /* §6 harvest-before-decide: every SEND CQE of this round is
+       taken above before any new send is posted here. */
+    lat_net_sweep_uring();
+  }
+  return acted;
+}
+static int lat_net_uring_init(int forced) {
+  struct io_uring_params p;
+  memset(&p, 0, sizeof(p));
+  /* Plain setup flags (0): SINGLE_ISSUER/DEFER_TASKRUN need
+     fallback plumbing for older kernels and bought nothing here;
+     the multishot re-arm hazard they interacted with is handled
+     at the post_recv sites instead. */
+  p.flags = 0;
+  p.cq_entries = 2048;
+  int fd = (int)syscall(SYS_io_uring_setup, 1024, &p);
+  if (fd < 0) {
+    memset(&p, 0, sizeof(p));
+    p.cq_entries = 2048;
+    fd = (int)syscall(SYS_io_uring_setup, 1024, &p);
+  }
+  if (fd < 0) {
+    if (forced) {
+      fprintf(stderr, "lat: net: io_uring_setup failed: %s (LAT_NET_BACKEND=uring)\n",
+              strerror(errno));
+      abort();
+    }
+    return 0;
+  }
+  size_t sq_ring_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned int);
+  size_t cq_ring_sz = p.cq_off.cqes + p.cq_entries * sizeof(struct io_uring_cqe);
+  void *map = NULL;
+  unsigned char *sq_ring, *cq_ring;
+  if (p.features & IORING_FEAT_SINGLE_MMAP) {
+    size_t sz = sq_ring_sz > cq_ring_sz ? sq_ring_sz : cq_ring_sz;
+    map = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd,
+               IORING_OFF_SQ_RING);
+    if (map == MAP_FAILED) { close(fd); return 0; }
+    sq_ring = (unsigned char *)map;
+    cq_ring = (unsigned char *)map;
+  } else {
+    sq_ring = (unsigned char *)mmap(NULL, sq_ring_sz, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
+    cq_ring = (unsigned char *)mmap(NULL, cq_ring_sz, PROT_READ | PROT_WRITE,
+                                     MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
+    if (sq_ring == (unsigned char *)MAP_FAILED || cq_ring == (unsigned char *)MAP_FAILED) {
+      if (sq_ring != (unsigned char *)MAP_FAILED) munmap(sq_ring, sq_ring_sz);
+      close(fd);
+      return 0;
+    }
+    map = sq_ring; /* dropped at teardown by size bookkeeping below */
+  }
+  void *sqes = mmap(NULL, p.sq_entries * sizeof(struct io_uring_sqe),
+                    PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+  if (sqes == MAP_FAILED) { close(fd); return 0; }
+  /* Provided-buffer ring: entries span the next pow2 at/above the
+     pool (kernel wants pow2); only pool_n bids are ever provided. */
+  uint64_t ring_entries = 8;
+  while (ring_entries < lat_net_pool_n) ring_entries *= 2;
+  lat_net_bufs_sz = (size_t)ring_entries * sizeof(struct io_uring_buf);
+  struct io_uring_buf *bufs = (struct io_uring_buf *)mmap(
+      NULL, lat_net_bufs_sz, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_SHARED, -1, 0);
+  if (bufs == MAP_FAILED) { close(fd); return 0; }
+  for (uint64_t i = 0; i < lat_net_pool_n; i++) {
+    bufs[i].addr = (unsigned long)lat_net_pool[i].buf;
+    bufs[i].len = (unsigned int)lat_net_slot_bytes;
+    bufs[i].bid = (unsigned short)i;
+    bufs[i].resv = 0;
+  }
+  struct io_uring_buf_reg bg;
+  memset(&bg, 0, sizeof(bg));
+  bg.ring_addr = (unsigned long)bufs;
+  bg.ring_entries = (unsigned int)ring_entries;
+  bg.bgid = 0;
+  long rr = syscall(SYS_io_uring_register, fd, (unsigned int)IORING_REGISTER_PBUF_RING,
+                    &bg, 1u);
+  if (rr < 0) { close(fd); return 0; }
+  __sync_synchronize();
+  bufs[0].resv = (unsigned short)lat_net_pool_n; /* provide the pool */
+  lat_net_ring_entries = ring_entries;
+  lat_net_ring_prod = lat_net_pool_n;
+  lat_net_uring_fd = fd;
+  lat_net_bufs = bufs;
+  lat_net_ring_map = map;
+  lat_net_sq_ring = sq_ring;
+  lat_net_cq_ring = cq_ring;
+  lat_net_sq_ring_sz = sq_ring_sz;
+  lat_net_cq_ring_sz = cq_ring_sz;
+  lat_net_sqes_sz = p.sq_entries * sizeof(struct io_uring_sqe);
+  lat_net_sqes = (struct io_uring_sqe *)sqes;
+  lat_net_sq_mask = *(unsigned int *)(sq_ring + p.sq_off.ring_mask);
+  lat_net_cq_mask = *(unsigned int *)(cq_ring + p.cq_off.ring_mask);
+  lat_net_sq_tailp = (unsigned int *)(sq_ring + p.sq_off.tail);
+  lat_net_sq_array = (unsigned int *)(sq_ring + p.sq_off.array);
+  lat_net_cq_headp = (unsigned int *)(cq_ring + p.cq_off.head);
+  lat_net_cq_tailp = (unsigned int *)(cq_ring + p.cq_off.tail);
+  lat_net_cqes = (struct io_uring_cqe *)(cq_ring + p.cq_off.cqes);
+  lat_net_sq_seq = 0;
+  lat_net_submitted = 0;
+  lat_net_ring_avail = lat_net_pool_n;
+  return 1;
+}
+static void lat_net_uring_teardown(void) {
+  if (lat_net_uring_fd < 0) return;
+  munmap(lat_net_sqes, lat_net_sqes_sz);
+  munmap(lat_net_bufs, lat_net_bufs_sz);
+  if (lat_net_ring_map != NULL &&
+      lat_net_sq_ring == (unsigned char *)lat_net_ring_map &&
+      lat_net_cq_ring == (unsigned char *)lat_net_ring_map) {
+    size_t sz = lat_net_sq_ring_sz > lat_net_cq_ring_sz ? lat_net_sq_ring_sz
+                                                        : lat_net_cq_ring_sz;
+    munmap(lat_net_ring_map, sz);
+  } else {
+    munmap(lat_net_sq_ring, lat_net_sq_ring_sz);
+    munmap(lat_net_cq_ring, lat_net_cq_ring_sz);
+  }
+  close(lat_net_uring_fd);
+  lat_net_uring_fd = -1;
+  lat_net_ring_map = NULL;
+  lat_net_sq_ring = NULL;
+  lat_net_cq_ring = NULL;
+  lat_net_sqes = NULL;
+  lat_net_bufs = NULL;
+  lat_net_ring_avail = 0;
+  lat_net_armq_len = 0;
+  lat_net_accept_out = 0;
+  lat_net_accept_multi_ok = 0; /* multishot accept: 6.9+ only, see post_accept */
+  lat_net_accept_blocked = 0;
 }
 
-static void lat_net_set_pend(uint64_t pend_a, uint64_t op) {
-  lat_pend_kind = LAT_PEND_NET;
-  lat_pend_a = pend_a;
-  lat_pend_b = op;
+static void lat_net_reset(void) {
+  if (!lat_net_configured) return;
+  for (uint64_t i = 0; i < lat_net_conns_n; i++)
+    if (lat_net_conns[i].live) lat_net_conn_teardown(i);
+  for (uint64_t i = 0; i < lat_net_conns_n; i++) {
+    free(lat_net_conns[i].acc);
+    free(lat_net_conns[i].send_acc);
+    free(lat_net_conns[i].ready);
+  }
+  for (uint64_t i = 0; i < lat_net_pool_n; i++) free(lat_net_pool[i].buf);
+  if (lat_net_listen_fd >= 0) close(lat_net_listen_fd);
+  if (lat_net_backend == LAT_NET_BACKEND_URING) lat_net_uring_teardown();
+  if (lat_net_ep >= 0) close(lat_net_ep);
+  free(lat_net_conns); free(lat_net_gens); free(lat_net_accept_q); free(lat_net_armq);
+  free(lat_net_pool);
+  lat_net_conns = NULL; lat_net_gens = NULL; lat_net_conns_n = 0; lat_net_conns_cap = 0;
+  lat_net_accept_q = NULL; lat_net_accept_len = 0; lat_net_accept_cap = 0;
+  lat_net_armq = NULL; lat_net_armq_len = 0; lat_net_armq_cap = 0;
+  lat_net_pool = NULL; lat_net_pool_n = 0; lat_net_pool_free_n = 0;
+  lat_net_ep = -1; lat_net_listen_fd = -1; lat_net_backend = LAT_NET_BACKEND_NONE;
+  lat_net_configured = 0;
 }
 
 void lat_net_setup(uint64_t pool_slots, uint64_t slot_bytes, uint64_t cap_acc,
                    uint64_t cap_acc_out, uint64_t k_burst) {
-  if (lat_net_configured) { /* VM reset semantics */
-    for (uint64_t i = 0; i < lat_net_conns_n; i++)
-      if (lat_net_conns[i].live) lat_net_conn_teardown(i);
-    for (uint64_t i = 0; i < lat_net_conns_n; i++) {
-      free(lat_net_conns[i].acc);
-      free(lat_net_conns[i].send_acc);
-      free(lat_net_conns[i].ready);
+  /* A server runtime should not be the thing that caps accepted
+     connections at the inherited soft fd limit when the hard
+     limit allows more (Slowloris-scale tests live far past 1024).
+     Best effort: failure just leaves the inherited limit. */
+  {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < rl.rlim_max) {
+      struct rlimit want = rl;
+      want.rlim_cur = rl.rlim_max;
+      setrlimit(RLIMIT_NOFILE, &want);
     }
-    for (uint64_t i = 0; i < lat_net_pool_n; i++) free(lat_net_pool[i].buf);
-    if (lat_net_listen_fd >= 0) close(lat_net_listen_fd);
-    if (lat_net_ep >= 0) close(lat_net_ep);
-    free(lat_net_conns); free(lat_net_gens); free(lat_net_accept_q); free(lat_net_pool);
-    memset(&lat_net_conns, 0, sizeof(lat_net_conns));
-    lat_net_conns_n = 0; lat_net_conns_cap = 0; lat_net_gens = NULL;
-    lat_net_accept_q = NULL; lat_net_accept_len = 0; lat_net_accept_cap = 0;
-    lat_net_pool = NULL; lat_net_pool_n = 0; lat_net_pool_free_n = 0;
-    lat_net_ep = -1; lat_net_listen_fd = -1; lat_net_configured = 0;
   }
+  lat_net_reset(); /* VM reset semantics */
   lat_net_cap_acc = cap_acc;
   lat_net_cap_acc_out = cap_acc_out;
   lat_net_k_burst = k_burst;
@@ -1355,8 +1786,18 @@ void lat_net_setup(uint64_t pool_slots, uint64_t slot_bytes, uint64_t cap_acc,
     lat_net_pool[i].buf = (unsigned char *)lat_xmalloc(slot_bytes ? slot_bytes : 1);
   lat_net_pool_n = pool_slots;
   lat_net_pool_free_n = pool_slots;
-  lat_net_ep = epoll_create1(EPOLL_CLOEXEC);
-  if (lat_net_ep < 0) lat_net_die("epoll_create1 failed");
+  lat_net_watermark = pool_slots / 8;
+  if (lat_net_watermark < 1) lat_net_watermark = 1;
+  const char *want = getenv("LAT_NET_BACKEND");
+  int forced_uring = want != NULL && strcmp(want, "uring") == 0;
+  int forced_epoll = want != NULL && strcmp(want, "epoll") == 0;
+  if (!forced_epoll && lat_net_uring_init(forced_uring)) {
+    lat_net_backend = LAT_NET_BACKEND_URING;
+  } else {
+    lat_net_ep = epoll_create1(EPOLL_CLOEXEC);
+    if (lat_net_ep < 0) lat_net_die("epoll_create1 failed");
+    lat_net_backend = LAT_NET_BACKEND_EPOLL;
+  }
   lat_net_configured = 1;
 }
 
@@ -1376,12 +1817,14 @@ int64_t lat_net_listen(uint64_t port) {
   if (listen(fd, 128) < 0) lat_net_die("listen failed");
   int fl = fcntl(fd, F_GETFL, 0);
   if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-  struct epoll_event ev;
-  memset(&ev, 0, sizeof(ev));
-  ev.events = EPOLLIN;
-  ev.data.u64 = UINT64_MAX; /* the listener tag */
-  if (epoll_ctl(lat_net_ep, EPOLL_CTL_ADD, fd, &ev) < 0)
-    lat_net_die("epoll_ctl(listen) failed");
+  if (lat_net_backend == LAT_NET_BACKEND_EPOLL) {
+    struct epoll_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN;
+    ev.data.u64 = UINT64_MAX; /* the listener tag */
+    if (epoll_ctl(lat_net_ep, EPOLL_CTL_ADD, fd, &ev) < 0)
+      lat_net_die("epoll_ctl(listen) failed");
+  }
   lat_net_listen_fd = fd;
   return 0; /* the single reactor's listener handle, as in the VM leg */
 }
@@ -1399,7 +1842,9 @@ int lat_net_accept(uint64_t handle, uint64_t *out, int blocking) {
     return 0;
   }
   if (blocking) {
-    lat_net_set_pend(UINT64_MAX, LAT_NET_OP_ACCEPT);
+    lat_pend_kind = LAT_PEND_NET;
+    lat_pend_a = UINT64_MAX;
+    lat_pend_b = LAT_NET_OP_ACCEPT;
     return 1;
   }
   return 2;
@@ -1412,35 +1857,43 @@ int lat_net_recv(uint64_t packed, uint64_t *out, int blocking) {
     uint64_t slot = lat_net_ready_pop(cn);
     lat_net_pool[slot].borrowed = 1;
     *out = slot;
+    if (lat_net_backend == LAT_NET_BACKEND_URING && cn->recv_out == 0 && !cn->eof)
+      lat_net_try_arm(lat_net_idx(packed)); /* consumption may unblock arming */
     return 0;
   }
   if (cn->eof) return 2;
   if (blocking) {
-    lat_net_set_pend(packed, LAT_NET_OP_RECV);
+    lat_pend_kind = LAT_PEND_NET;
+    lat_pend_a = packed;
+    lat_pend_b = LAT_NET_OP_RECV;
     return 1;
   }
   return 2;
 }
 
-int lat_net_send(uint64_t packed, const unsigned char *data, uint64_t len,
-                 int blocking, uint64_t *out) {
+static void lat_net_set_pend_send(uint64_t packed) {
+  lat_pend_kind = LAT_PEND_NET;
+  lat_pend_a = packed;
+  lat_pend_b = LAT_NET_OP_SEND;
+}
+
+static int lat_net_send_ep(uint64_t packed, const unsigned char *data, uint64_t len,
+                           int blocking, uint64_t *out) {
   LatNetConn *cn = lat_net_live(packed);
   if (cn == NULL) return 2;
   uint64_t idx = lat_net_idx(packed);
   if (blocking && cn->send_len > 0) {
-    lat_net_set_pend(packed, LAT_NET_OP_SEND);
+    lat_net_set_pend_send(packed);
     return 1;
   }
   int has_slot = lat_net_pool_free_n > 0;
   if (!cn->in_flight && cn->send_len == 0 && has_slot) {
-    /* Direct attempt (§6): the syscall now; any remainder copies out
-       to the send accumulator, exactly the VM copy-out accounting. */
     uint64_t sent = 0;
     while (sent < len) {
       ssize_t w = send(cn->fd, data + sent, (size_t)(len - sent), MSG_NOSIGNAL);
       if (w > 0) { sent += (uint64_t)w; continue; }
       if (w < 0 && errno == EINTR) continue;
-      break; /* EAGAIN or error: the remainder copies out */
+      break;
     }
     if (sent == len) {
       *out = len;
@@ -1463,8 +1916,8 @@ int lat_net_send(uint64_t packed, const unsigned char *data, uint64_t len,
     if (cn->send_len > 0) {
       cn->in_flight = 1;
       cn->want_out = 1;
-      lat_net_arm(idx);
-      lat_net_flush(idx);
+      lat_net_arm_ep(idx);
+      lat_net_flush_ep(idx);
     }
     *out = sent + rem;
     return 0;
@@ -1478,8 +1931,8 @@ int lat_net_send(uint64_t packed, const unsigned char *data, uint64_t len,
     cn->send_len += len;
     cn->in_flight = 1;
     cn->want_out = 1;
-    lat_net_arm(idx);
-    lat_net_flush(idx);
+    lat_net_arm_ep(idx);
+    lat_net_flush_ep(idx);
     *out = len;
     return 0;
   }
@@ -1495,12 +1948,100 @@ int lat_net_send(uint64_t packed, const unsigned char *data, uint64_t len,
     if (take > 0) {
       cn->in_flight = 1;
       cn->want_out = 1;
-      lat_net_arm(idx);
-      lat_net_flush(idx);
+      lat_net_arm_ep(idx);
+      lat_net_flush_ep(idx);
     }
     *out = take;
     return 0;
   }
+}
+
+static int lat_net_send_uring(uint64_t packed, const unsigned char *data, uint64_t len,
+                              int blocking, uint64_t *out) {
+  LatNetConn *cn = lat_net_live(packed);
+  if (cn == NULL) return 2;
+  uint64_t idx = lat_net_idx(packed);
+  if (blocking && cn->send_len > 0) {
+    lat_net_set_pend_send(packed);
+    return 1;
+  }
+  int has_slot = lat_net_pool_free_n > 0;
+  /* Fast path mirrors epoll: an inline send() reads the caller's
+     buffer synchronously inside this call, so nothing is held
+     across a cut (§6) and accepted bytes reach the kernel socket
+     buffer before the prim returns — including when the program
+     then exits. Only the unaccepted remainder takes the async
+     path, and it copies into send_acc first: an io_uring SEND
+     SQE reads conn-owned storage, held until its SEND CQE (§3
+     symmetry), never the caller's segment buffer. */
+  if (!cn->in_flight && cn->send_len == 0 && has_slot) {
+    uint64_t sent = 0;
+    while (sent < len) {
+      ssize_t w = send(cn->fd, data + sent, (size_t)(len - sent), MSG_NOSIGNAL);
+      if (w > 0) { sent += (uint64_t)w; continue; }
+      if (w < 0 && errno == EINTR) continue;
+      break;
+    }
+    if (sent == len) {
+      *out = len;
+      return 0;
+    }
+    uint64_t rem = len - sent;
+    cn = &lat_net_conns[idx];
+    if (blocking) {
+      if (rem > lat_net_cap_acc_out - cn->send_len)
+        lat_net_die("send remainder exceeds CAP_ACC_OUT; chunk the write");
+      memcpy(cn->send_acc + cn->send_len, data + sent, (size_t)rem);
+      cn->send_len += rem;
+    } else {
+      uint64_t space = lat_net_cap_acc_out - cn->send_len;
+      uint64_t take = rem < space ? rem : space;
+      memcpy(cn->send_acc + cn->send_len, data + sent, (size_t)take);
+      cn->send_len += take;
+      rem = take;
+    }
+    if (cn->send_len > 0) {
+      cn->in_flight = 1;
+      lat_net_post_send(idx);
+    }
+    *out = sent + rem;
+    return 0;
+  }
+  if (blocking) {
+    if (len > lat_net_cap_acc_out)
+      lat_net_die("send exceeds CAP_ACC_OUT; chunk the write");
+    if (!has_slot)
+      lat_net_die("no output slot and nothing in flight to wait for — pool discipline bug");
+    memcpy(cn->send_acc + cn->send_len, data, (size_t)len);
+    cn->send_len += len;
+    cn->in_flight = 1;
+    lat_net_post_send(idx);
+    *out = len;
+    return 0;
+  }
+  if (!has_slot) {
+    *out = 0;
+    return 0;
+  }
+  {
+    uint64_t space = lat_net_cap_acc_out - cn->send_len;
+    uint64_t take = len < space ? len : space;
+    memcpy(cn->send_acc + cn->send_len, data, (size_t)take);
+    cn->send_len += take;
+    if (take > 0) {
+      cn->in_flight = 1;
+      lat_net_post_send(idx);
+    }
+    *out = take;
+    return 0;
+  }
+}
+
+int lat_net_send(uint64_t packed, const unsigned char *data, uint64_t len,
+                 int blocking, uint64_t *out) {
+  if (lat_net_backend == LAT_NET_BACKEND_URING)
+    return lat_net_send_uring(packed, data, len, blocking, out);
+  return lat_net_send_ep(packed, data, len, blocking, out);
 }
 
 uint64_t lat_net_slot_len(uint64_t slot) {
@@ -1523,15 +2064,13 @@ uint64_t lat_net_evict(uint64_t packed, uint64_t slot, uint64_t from, uint64_t t
     lat_net_die("net.evict: acc overflow — check acc_free and answer 431/413 first");
   memcpy(cn->acc + cn->acc_len, s->buf + from, (size_t)(to - from));
   cn->acc_len += (to - from);
-  lat_net_slot_release_at(slot);
-  lat_net_rearm_sweep();
+  lat_net_slot_return(slot);
   return to - from;
 }
 void lat_net_release(uint64_t slot) {
   LatNetSlot *s = lat_net_slot_checked(slot, "net.release");
   if (!s->borrowed) lat_net_die("net.release: pool slot is not borrowed (double release?)");
-  lat_net_slot_release_at(slot);
-  lat_net_rearm_sweep();
+  lat_net_slot_return(slot);
 }
 uint64_t lat_net_acc_len(uint64_t packed) {
   return lat_net_live_or_die(packed, "net.acc_len")->acc_len;
@@ -1561,6 +2100,33 @@ void lat_net_close(uint64_t packed) {
 uint64_t lat_net_pool_free(void) { return lat_net_pool_free_n; }
 uint64_t lat_net_conn_generation(uint64_t idx) {
   return (lat_net_configured && idx < lat_net_conns_n) ? lat_net_gens[idx] : 0;
+}
+
+/* Harvest ready fds. `timeout_ms` < 0 blocks (the scheduler's idle
+   point); 0 is a non-blocking sweep. Returns 1 when anything was
+   harvested. Mirrors the VM reactor advance: only ever called when
+   no strand can run. */
+int lat_net_pump(int timeout_ms) {
+  if (!lat_net_configured) return 0;
+  if (lat_net_backend == LAT_NET_BACKEND_URING) return lat_net_pump_uring(timeout_ms);
+  return lat_net_pump_ep(timeout_ms);
+}
+int lat_net_active(void) {
+  if (!lat_net_configured) return 0;
+  return lat_net_backend == LAT_NET_BACKEND_URING ? lat_net_uring_fd >= 0 : lat_net_ep >= 0;
+}
+
+/* Wakeup test for a strand parked on a net op (mirrors the VM
+   `net_wakeable`): accept queue nonempty, ready slot present (or the
+   connection closed, so the re-poll answers None), send accumulator
+   drained. */
+int lat_net_wakeable(uint64_t pend_a, uint64_t pend_b) {
+  if (pend_b == LAT_NET_OP_ACCEPT) return lat_net_accept_len > 0;
+  uint64_t idx = lat_net_idx(pend_a);
+  if (idx >= lat_net_conns_n || !lat_net_conns[idx].live) return 1;
+  LatNetConn *cn = &lat_net_conns[idx];
+  if (pend_b == LAT_NET_OP_RECV) return cn->ready_len > 0 || cn->eof;
+  return cn->send_len == 0;
 }
 #endif /* __linux__ */
 

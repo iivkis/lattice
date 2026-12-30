@@ -18,6 +18,15 @@
 //! one-slot pool; the delayed-reader test drives the copy-out +
 //! EPOLLOUT path for real. `script_*` scripting is fake-only and the
 //! native emitter refuses it.
+//!
+//! R3 native leg: the io_uring backend (provided-buffer ring,
+//! single-shot recv re-arm — see the kernel 6.1 multishot hazard
+//! note in the runtime) behind the same ABI, selected by
+//! `LAT_NET_BACKEND`. Every native test below runs under the
+//! default (uring-first where the kernel has it), `epoll`, and
+//! forced `uring` where usable. The pipelining test keeps client
+//! bytes queued across re-arms; the Slowloris test holds 10k
+//! partial-header connections against a small pool.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -55,11 +64,142 @@ fn build_native(name: &str, src: &str, port: u16) -> PathBuf {
     exe
 }
 
-fn spawn_server(exe: &PathBuf) -> std::process::Child {
-    std::process::Command::new(exe)
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn server")
+fn spawn_server_backend(exe: &PathBuf, backend: Option<&str>) -> std::process::Child {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.stderr(std::process::Stdio::piped());
+    if let Some(b) = backend {
+        cmd.env("LAT_NET_BACKEND", b);
+    }
+    cmd.spawn().expect("spawn server")
+}
+
+/// Whether this kernel lets the runtime create an io_uring ring:
+/// forced-uring setup aborts when it cannot, so a probe server
+/// still parked in accept after a beat proves the backend usable.
+fn uring_usable(exe: &PathBuf) -> bool {
+    let mut child = spawn_server_backend(exe, Some("uring"));
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let alive = child.try_wait().ok().flatten().is_none();
+    let _ = child.kill();
+    let _ = child.wait();
+    alive
+}
+
+/// Backends every native loopback test runs under: the default
+/// (uring-first where the kernel has it), epoll, and forced uring
+/// when the kernel provides it.
+fn backends(exe: &PathBuf) -> Vec<Option<&'static str>> {
+    let mut v = vec![None, Some("epoll")];
+    if uring_usable(exe) {
+        v.push(Some("uring"));
+    }
+    v
+}
+
+/// Raise this process's soft RLIMIT_NOFILE to its hard limit (the
+/// slowloris client lives in the test process). Raw `prlimit64`
+/// (syscall 302 on x86_64 and aarch64); returns the new soft limit,
+/// or 0 where unsupported/failed — callers fall back to a count
+/// that fits the inherited limit.
+#[cfg(all(unix, target_arch = "x86_64"))]
+fn raise_nofile() -> u64 {
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+    let mut old = Rlimit { cur: 0, max: 0 };
+    let mut rc: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") 302i64 => rc,
+            in("rdi") 0i64,
+            in("rsi") 7i64,
+            in("rdx") core::ptr::null::<Rlimit>(),
+            in("r10") &mut old as *mut Rlimit,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+        if rc != 0 {
+            return 0;
+        }
+        if old.cur >= old.max {
+            return old.cur;
+        }
+        let new = Rlimit {
+            cur: old.max,
+            max: old.max,
+        };
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") 302i64 => rc,
+            in("rdi") 0i64,
+            in("rsi") 7i64,
+            in("rdx") &new as *const Rlimit,
+            in("r10") core::ptr::null_mut::<Rlimit>(),
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    if rc == 0 {
+        old.max
+    } else {
+        old.cur
+    }
+}
+
+#[cfg(all(unix, target_arch = "aarch64"))]
+fn raise_nofile() -> u64 {
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+    let mut old = Rlimit { cur: 0, max: 0 };
+    let mut rc: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("x8") 302i64 => _,
+            inlateout("x0") 0i64 => rc,
+            in("x1") 7i64,
+            in("x2") core::ptr::null::<Rlimit>(),
+            in("x3") &mut old as *mut Rlimit,
+            options(nostack),
+        );
+        if rc != 0 {
+            return 0;
+        }
+        if old.cur >= old.max {
+            return old.cur;
+        }
+        let new = Rlimit {
+            cur: old.max,
+            max: old.max,
+        };
+        core::arch::asm!(
+            "syscall",
+            inlateout("x8") 302i64 => _,
+            inlateout("x0") 0i64 => rc,
+            in("x1") 7i64,
+            in("x2") &new as *const Rlimit,
+            in("x3") core::ptr::null::<Rlimit>(),
+            options(nostack),
+        );
+    }
+    if rc == 0 {
+        old.max
+    } else {
+        old.cur
+    }
+}
+
+#[cfg(not(all(unix, any(target_arch = "x86_64", target_arch = "aarch64"))))]
+fn raise_nofile() -> u64 {
+    0
 }
 
 fn connect(port: u16) -> std::net::TcpStream {
@@ -426,10 +566,10 @@ fn native_refuses_fake_scripting() {
 #[test]
 fn native_loopback_rearm_cycle_no_byte_loss() {
     // §10 R2 done-criterion, literally: pool of ONE slot. The first
-    // chunk fills it; the connection is disarmed in epoll while the
-    // second chunk waits in the kernel buffer; evicting the first
-    // chunk returns the slot and re-arms the connection — the second
-    // chunk must arrive intact.
+    // chunk fills it; the connection is disarmed while the second
+    // chunk waits in the kernel buffer; evicting the first chunk
+    // returns the slot and re-arms the connection — the second
+    // chunk must arrive intact. Runs under every backend (R3).
     let src = r#"pub fn main() -> i64
   eff() cost(time <= 1000000, work <= 1000000, mem <= 8192)
 {
@@ -459,14 +599,20 @@ fn native_loopback_rearm_cycle_no_byte_loss() {
 "#;
     let port = next_port();
     let exe = build_native("rearm_cycle", src, port);
-    let mut child = spawn_server(&exe);
-    let mut client = connect(port);
-    use std::io::Write;
-    client.write_all(b"A".repeat(12).as_slice()).unwrap();
-    // Let the server read chunk one into its only slot and disarm.
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    client.write_all(b"B".repeat(12).as_slice()).unwrap();
-    assert_eq!(wait_code(&mut child, "rearm cycle"), 7);
+    for backend in backends(&exe) {
+        let mut child = spawn_server_backend(&exe, backend);
+        let mut client = connect(port);
+        use std::io::Write;
+        client.write_all(b"A".repeat(12).as_slice()).unwrap();
+        // Let the server read chunk one into its only slot and disarm.
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        client.write_all(b"B".repeat(12).as_slice()).unwrap();
+        assert_eq!(
+            wait_code(&mut child, "rearm cycle"),
+            7,
+            "backend {backend:?}"
+        );
+    }
 }
 
 #[test]
@@ -512,14 +658,20 @@ fn native_loopback_burst_contents_and_reply() {
 "#;
     let port = next_port();
     let exe = build_native("burst_loopback", src, port);
-    let mut child = spawn_server(&exe);
-    let mut client = connect(port);
-    use std::io::{Read, Write};
-    client.write_all(&vec![b'x'; 4096]).unwrap();
-    let mut reply = [0u8; 5];
-    client.read_exact(&mut reply).unwrap();
-    assert_eq!(&reply, b"done!");
-    assert_eq!(wait_code(&mut child, "burst loopback"), 7);
+    for backend in backends(&exe) {
+        let mut child = spawn_server_backend(&exe, backend);
+        let mut client = connect(port);
+        use std::io::{Read, Write};
+        client.write_all(&vec![b'x'; 4096]).unwrap();
+        let mut reply = [0u8; 5];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"done!", "backend {backend:?}");
+        assert_eq!(
+            wait_code(&mut child, "burst loopback"),
+            7,
+            "backend {backend:?}"
+        );
+    }
 }
 
 #[test]
@@ -527,7 +679,7 @@ fn native_loopback_copyout_flushes_on_epollout() {
     // §6 write side against a real slow reader: the client connects
     // and reads nothing for a second, so the server's kernel buffer
     // fills, sends copy out to the (bounded) send accumulator, and
-    // further sends park until EPOLLOUT drains the accumulator —
+    // further sends park until the backend drains the accumulator —
     // the native SendDone. All 250 chunks plus the tail must arrive.
     let chunk = "x".repeat(8192);
     let src = format!(
@@ -559,15 +711,150 @@ fn native_loopback_copyout_flushes_on_epollout() {
     );
     let port = next_port();
     let exe = build_native("copyout_loopback", &src, port);
-    let mut child = spawn_server(&exe);
-    let mut client = connect(port);
-    // The slow reader: let the server fill its buffers and park.
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    use std::io::Read;
-    let mut data = Vec::new();
-    client.read_to_end(&mut data).unwrap();
-    assert_eq!(data.len(), 250 * 8192 + 3);
-    assert!(data[..250 * 8192].iter().all(|b| *b == b'x'));
-    assert_eq!(&data[250 * 8192..], b"end");
-    assert_eq!(wait_code(&mut child, "copyout loopback"), 7);
+    for backend in backends(&exe) {
+        let mut child = spawn_server_backend(&exe, backend);
+        let mut client = connect(port);
+        // The slow reader: let the server fill its buffers and park.
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        use std::io::Read;
+        let mut data = Vec::new();
+        client.read_to_end(&mut data).unwrap();
+        assert_eq!(data.len(), 250 * 8192 + 3, "backend {backend:?}");
+        assert!(data[..250 * 8192].iter().all(|b| *b == b'x'));
+        assert_eq!(&data[250 * 8192..], b"end");
+        assert_eq!(
+            wait_code(&mut child, "copyout loopback"),
+            7,
+            "backend {backend:?}"
+        );
+    }
+}
+
+#[test]
+fn native_loopback_pipelined_requests_reply_in_order() {
+    // §10 R3 pipelining: all nine client bytes are queued before the
+    // server reads anything, and its 4-byte slots force three
+    // recv/evict cycles with data already waiting at every re-arm
+    // (the exact shape a multishot re-arm loses on kernel 6.1 —
+    // see the runtime note). One reply per portion, then close,
+    // which also posts the teardown cancel on the uring backend.
+    let src = r#"pub fn main() -> i64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 16384)
+{
+  net::setup(2u64, 4u64, 64u64, 64u64, 2u64);
+  let listener = net::listen(__PORT__u16);
+  match listener.accept() {
+    Some(conn) => {
+      let mut total = 0u64;
+      let mut sent = 0u64;
+      while total < 9u64 {
+        match conn.recv() {
+          Some(slot) => {
+            let n = conn.slot_len(slot);
+            conn.evict(slot, 0u64, n);
+            total += n;
+            match conn.send("R") {
+              Some(m) => { if m == 1u64 { sent += 1u64; } }
+              None => { sent = 999u64; }
+            }
+          }
+          None => { total = 999u64; }
+        }
+      }
+      conn.close();
+      if total == 9u64 && sent == 3u64 { 7 } else { 1 }
+    }
+    None => 4,
+  }
+}
+"#;
+    let port = next_port();
+    let exe = build_native("pipelined_loopback", src, port);
+    for backend in backends(&exe) {
+        let mut child = spawn_server_backend(&exe, backend);
+        let mut client = connect(port);
+        use std::io::{Read, Write};
+        client.write_all(b"abcdefghi").unwrap();
+        let mut replies = [0u8; 3];
+        client.read_exact(&mut replies).unwrap();
+        assert_eq!(&replies, b"RRR", "backend {backend:?}");
+        assert_eq!(
+            wait_code(&mut child, "pipelined loopback"),
+            7,
+            "backend {backend:?}"
+        );
+    }
+}
+
+#[test]
+fn native_loopback_slowloris_partial_headers() {
+    // §10 R3 Slowloris shape: many connections each holding a partial
+    // header (no terminating blank line) against a small pool. Every
+    // connection must be accepted and its bytes evicted into its own
+    // accumulator, slots returning to the pool each time — the count
+    // the server exits 7 on is the full 10k when the fd limit allows
+    // (raised here; the server binary raises its own in setup).
+    let soft = raise_nofile();
+    let n: u64 = if soft >= 20000 { 10000 } else { 900 };
+    let src = r#"pub fn main() -> i64
+  eff() cost(time <= 100000000, work <= 100000000, mem <= 16777216)
+{
+  net::setup(64u64, 64u64, 256u64, 256u64, 8u64);
+  let listener = net::listen(__PORT__u16);
+  let mut accepted = 0u64;
+  let mut i = 0u64;
+  while i < __N__u64 {
+    match listener.accept() {
+      Some(conn) => {
+        accepted += 1u64;
+        match conn.recv() {
+          Some(slot) => {
+            let n = conn.slot_len(slot);
+            conn.evict(slot, 0u64, n);
+          }
+          None => { }
+        }
+        i += 1u64;
+      }
+      None => { i = 99999u64; }
+    }
+  }
+  if accepted == __N__u64 { 7 } else { 3 }
+}
+"#
+    .replace("__N__", &n.to_string());
+    let port = next_port();
+    let exe = build_native("slowloris_loopback", &src, port);
+    for backend in backends(&exe) {
+        let mut child = spawn_server_backend(&exe, backend);
+        use std::io::Write;
+        let mut clients = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            // The listen backlog is small; a racing connect can be
+            // refused while the server drains its accept queue.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let mut c = loop {
+                match std::net::TcpStream::connect(("127.0.0.1", port)) {
+                    Ok(c) => break c,
+                    Err(e) => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "slowloris connect never succeeded: {e}"
+                        );
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+            };
+            // Partial header, never terminated: this connection must
+            // sit in the server's table holding just these bytes.
+            c.write_all(b"GET / HTTP/1.1\r\nHost: x").unwrap();
+            clients.push(c);
+        }
+        assert_eq!(
+            wait_code(&mut child, "slowloris loopback"),
+            7,
+            "backend {backend:?} after {n} partial-header connections"
+        );
+        drop(clients);
+    }
 }

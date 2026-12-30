@@ -405,7 +405,22 @@ arm/disarm/re-arm с watermark, direct send с per-fd счётчиком, wakeup
 epoll-реактор в hosted runtime, тот же контракт `net.*`; disarm/re-arm на
 пустом пуле и copy-out по EPOLLOUT проверены на loopback в
 `reactor_driver.rs`; `script_*` — только фейк, native отказывает).
-R3–R4 открыты.
+R3 приземлилась (io_uring-бэкенд рядом с epoll в том же hosted runtime,
+один `net.*` ABI; provided-buffer ring строится поверх пула слотов,
+`LAT_NET_BACKEND=epoll|uring` форсит бэкенд, отсутствие io_uring в ядре —
+откат на epoll, если не зафорсен). Два факта ядра 6.1 пойманы зондами и
+закрыты политикой, а не надеждой: multishot accept там не работает
+честно (single-shot accept), а multishot recv, перевзведённый при уже
+готовых данных рядом с висящим accept, молча не завершается — поэтому
+re-arm всегда single-shot (§4 FIFO/watermark-квоты при этом те же, что
+у disarm при пустом пуле; искусственный `ENOBUFS` детерминированно на
+loopback не форсируется, путь armq покрыт тестом пула из одного слота).
+Проверено на loopback под default/epoll/uring: pipelining с готовыми
+данными на re-arm и ответами по порядку, Slowloris — 10k частичных
+заголовков на пуле из 64 слотов, burst/copy-out из R2. Smoke-замер
+pipelined echo 200KB: оба бэкенда ~5 мс — на loopback-масштабе разница
+неразличима, настоящего стенда по классам нагрузки (1M idle и т.д.)
+песочница не тянет. R4 открыта.
 
 ## 11. Открытые вопросы
 
