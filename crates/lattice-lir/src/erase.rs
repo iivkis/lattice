@@ -219,6 +219,17 @@ fn float_ty(f: FloatTy) -> LirTy {
 /// `own`/`&` forms) keep the 8-byte opaque slot they had, which the backend
 /// passes as `ptr`.
 fn elem_lir_ty(key: &str) -> LirTy {
+    // An enum tag's stored form is the symbol pointer the constructor
+    // writes (`constructor_parts` spells it `Ptr`): a read must load that
+    // pointer back. Spelling it as an opaque `Struct` here made the LLVM
+    // inline arm take the slot's address instead, and every tag
+    // comparison read false (D-31 successor fix, 2026-12-30).
+    if key == "variant" {
+        return LirTy::Ptr {
+            to: Box::new(LirTy::int(8, false)),
+            mutable: false,
+        };
+    }
     const PRIMS: &[&str] = &[
         "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "bf16",
         "f32", "f64", "bool", "char",
@@ -1012,6 +1023,42 @@ pub fn result_layout(ty: &Type, env: &LayoutEnv) -> Option<ResultLayout> {
         error_offset,
         error_ty,
     })
+}
+
+/// Whether a field projection's result is the field's *address* rather
+/// than its stored value. Taking a borrow of a field (`&h.inner`,
+/// `&mut h.items`) declares a reference to the field's own type; reading
+/// a reference-typed field as a value (`s.p` for `p: &Inner`) declares
+/// the reference type itself. Both erase to a `Ptr` result, and the VM
+/// cannot tell them apart — its image representation conflates a
+/// subobject handle with a stored pointer — but LLVM storage does: an
+/// inline subobject has no stored word to load. The comparison is on
+/// stored LIR types, which are span-free (D-31 successor fix).
+fn field_is_address(
+    declared: Option<&Type>,
+    field_ty: Option<&Type>,
+    env: &LayoutEnv,
+    result_ty: &LirTy,
+) -> bool {
+    // Only a `Ptr` result can be ambiguous: a scalar or aggregate result
+    // already says whether to load or address. The lowering also
+    // annotates value reads through a borrowed base with the
+    // borrow-of-field type (derived `cmp` over `&self`, `Option` payload
+    // extraction) — those erase to scalar results and must load, so the
+    // declared-type test below is only consulted for `Ptr` results.
+    if !matches!(result_ty, LirTy::Ptr { .. }) {
+        return false;
+    }
+    let (Some(declared), Some(field_ty)) = (declared, field_ty) else {
+        return false;
+    };
+    let TypeKind::Borrow { inner, .. } = &declared.kind else {
+        return false;
+    };
+    match (stored_lir_ty(inner, env), stored_lir_ty(field_ty, env)) {
+        (Some(pointee), Some(stored)) => pointee == stored,
+        _ => false,
+    }
 }
 
 /// Resolve a field projection against the declared aggregate, including its
@@ -2010,12 +2057,15 @@ fn translate(
                     .unwrap_or(0);
                 (fallback, offset, *index)
             });
+            let address =
+                field_is_address(declared, source_field_ty.as_ref(), &opts.layout, &result_ty);
             (
                 LirInstr::Field {
                     base: a(ctx, 0)?,
                     index: retained_index,
                     ty: result_ty,
                     offset,
+                    address,
                 },
                 true,
             )
@@ -2086,12 +2136,15 @@ fn translate(
                     return None;
                 }
             };
+            let address =
+                field_is_address(declared, source_field_ty.as_ref(), &opts.layout, &result_ty);
             (
                 LirInstr::Field {
                     base: a(ctx, 0)?,
                     index: retained_index,
                     ty: result_ty,
                     offset,
+                    address,
                 },
                 true,
             )

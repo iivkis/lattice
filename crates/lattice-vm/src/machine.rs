@@ -2070,6 +2070,7 @@ impl<'p> Machine<'p> {
                 index,
                 ty,
                 offset,
+                address: _,
             } => {
                 // The aggregate is read by reference: cloning the whole value to
                 // read one field is an allocation per access, and `structure`
@@ -4817,6 +4818,7 @@ mod tests {
                 index: 0,
                 ty: ty(),
                 offset: 0,
+                address: false,
             }],
             LirTerm::Ret(vec![12], Vec::new()),
         );

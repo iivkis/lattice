@@ -329,6 +329,17 @@ pub enum LirInstr {
         ty: LirTy,
         /// Byte offset in the declared aggregate layout (L4).
         offset: u32,
+        /// The result is the field's *address*, not its stored value:
+        /// this `Field` erases a borrow of the field (`&h.inner`). A
+        /// value read of a reference-typed field (`s.p` for `p: &Inner`)
+        /// has the same `Ptr` result type but loads the stored pointer.
+        /// The VM cannot tell them apart — its image representation
+        /// conflates a subobject handle with a stored pointer — and
+        /// ignores the flag; the LLVM emitter must not, because inline
+        /// storage has no stored word to load for a borrow (D-31). Only
+        /// ever set on a `Ptr` result, the one shape where borrow and
+        /// value read are otherwise indistinguishable.
+        address: bool,
     },
     /// Static field replacement (§3.4 `p.f = e`): `value` becomes field
     /// `index` of `base`, at the same L4 offset `Field` reads it from. The

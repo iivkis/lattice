@@ -50,8 +50,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// loader never has to guess which form it holds. Version 3 encodes a float
 /// type by its format (`FloatTy`), not by width: version 2's width byte could
 /// not tell binary16 from bfloat16 apart (D-13), so a v2 body is refused
-/// rather than guessed at.
-pub const MAGIC: &[u8] = b"LATTICE_LIR=3\n";
+/// rather than guessed at. Version 4 appends an `address` flag to `Field`
+/// (opcode 18): whether the result is the field's address (a borrow) or
+/// its stored value — v3 spelled the two identically (D-31 successor fix,
+/// 2026-12-30), so a v3 body is refused rather than guessed at.
+pub const MAGIC: &[u8] = b"LATTICE_LIR=4\n";
 
 fn float_tag(kind: FloatTy) -> u8 {
     match kind {
@@ -460,12 +463,14 @@ impl W {
                 index,
                 ty,
                 offset,
+                address,
             } => {
                 self.u8(18);
                 self.u32(*base);
                 self.u32(*index);
                 self.ty(ty)?;
                 self.u32(*offset);
+                self.bool(*address);
             }
             LirInstr::FieldStore {
                 base,
@@ -989,6 +994,7 @@ impl<'a> R<'a> {
                 index: self.u32()?,
                 ty: self.ty()?,
                 offset: self.u32()?,
+                address: self.bool()?,
             },
             19 => LirInstr::FieldStore {
                 base: self.u32()?,

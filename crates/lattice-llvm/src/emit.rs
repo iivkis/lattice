@@ -1625,6 +1625,36 @@ fn emit_io_write(e: &mut Emitter, args: &[(u32, LirTy)], dst: Option<u32>) {
     }
 }
 
+/// Whether `ty` is stored inline inside its parent aggregate. A struct
+/// field — and an array field too — lives in the parent's storage: a
+/// read of such a field yields the subobject's address (GEP, no load)
+/// and a write copies the bytes (memcpy), because loading or storing
+/// the first word instead dereferences the subobject's first element
+/// as an address (D-31). Standalone aggregates differ: a standalone
+/// array value is the address of word slots whose elements are stored
+/// as words (a pointer for an aggregate element), which is what
+/// `Load`/`Store`/`Update` and element borrows already assume — an
+/// aggregate element therefore reaches `Field` as an image pointer
+/// already, and inline addressing applies from there. The C-export
+/// prologue spells the same thing from the other side: a by-value
+/// aggregate parameter is stored into an alloca whose address is the
+/// value.
+fn is_inline_aggregate(ty: &LirTy) -> bool {
+    matches!(ty, LirTy::Struct { .. } | LirTy::Arr { .. })
+}
+
+fn emit_memcpy(e: &mut Emitter, dst: &str, src: &str, size: u64) {
+    let f = e.need_intrinsic(
+        "llvm.memcpy.p0.p0.i64",
+        "void",
+        &["ptr", "ptr", "i64", "i1"],
+    );
+    let _ = writeln!(
+        e.out,
+        "  call void @{f}(ptr {dst}, ptr {src}, i64 {size}, i1 false)"
+    );
+}
+
 /// The address an operand denotes. A slice is a `{ ptr, i64 }` value whose
 /// first field is the address, so every consumer of the address extracts it —
 /// the length rides in the value instead of beside it (DEVIATIONS D-01.4).
@@ -2539,12 +2569,21 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     "  %aggfield{tag}_{field_index} = getelementptr inbounds i8, ptr {v}, i64 {}",
                     field.offset
                 );
-                let _ = writeln!(
-                    e.out,
-                    "  store {} %v{value}, ptr %aggfield{tag}_{field_index}, align {}",
-                    ir_ty(field_ty),
-                    field_ty.align().unwrap_or(1).max(1)
-                );
+                if is_inline_aggregate(field_ty) {
+                    emit_memcpy(
+                        e,
+                        &format!("%aggfield{tag}_{field_index}"),
+                        &format!("%v{value}"),
+                        u64::from(field_ty.size().unwrap_or(8)),
+                    );
+                } else {
+                    let _ = writeln!(
+                        e.out,
+                        "  store {} %v{value}, ptr %aggfield{tag}_{field_index}, align {}",
+                        ir_ty(field_ty),
+                        field_ty.align().unwrap_or(1).max(1)
+                    );
+                }
             }
         }
         LirInstr::MakeSlice {
@@ -2621,24 +2660,37 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             index,
             ty,
             offset,
+            address,
         } => {
             let v = d("field");
             if let Some(dst) = dst {
                 e.types.insert(dst, ty.clone());
             }
-            let _ = writeln!(
-                e.out,
-                "  %foff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {off}",
-                tag = tag,
-                off = offset
-            );
-            let _ = writeln!(
-                e.out,
-                "  {v} = load {}, ptr %foff{tag}, align {}",
-                ir_ty(ty),
-                ty.align().unwrap_or(1).max(1),
-                tag = tag
-            );
+            if *address || is_inline_aggregate(ty) {
+                // The subobject stays where it was constructed; a chained
+                // field reads through this address. `address` is a borrow
+                // of the field (`&h.inner`): the result is the field's
+                // storage itself, never the word stored in it (D-31).
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = getelementptr inbounds i8, ptr %v{base}, i64 {off}",
+                    off = offset
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  %foff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {off}",
+                    tag = tag,
+                    off = offset
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = load {}, ptr %foff{tag}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1),
+                    tag = tag
+                );
+            }
             let _ = index; // the source index is retained for the VM's Agg view
         }
         LirInstr::FieldStore {
@@ -2662,12 +2714,21 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.out,
                 "  %fsoff{tag} = getelementptr inbounds i8, ptr %v{base}, i64 {offset}"
             );
-            let _ = writeln!(
-                e.out,
-                "  store {} %v{value}, ptr %fsoff{tag}, align {}",
-                ir_ty(ty),
-                ty.align().unwrap_or(1).max(1)
-            );
+            if is_inline_aggregate(ty) {
+                emit_memcpy(
+                    e,
+                    &format!("%fsoff{tag}"),
+                    &format!("%v{value}"),
+                    u64::from(ty.size().unwrap_or(8)),
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %v{value}, ptr %fsoff{tag}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1)
+                );
+            }
             let _ = index; // the source index is retained for the VM's Agg view
             let _ = writeln!(
                 e.out,
