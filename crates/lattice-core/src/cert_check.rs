@@ -1801,6 +1801,14 @@ pub struct StrandCert {
     pub token_confined: bool,
     pub guard_across_await: bool,
     pub blocking_in_async: bool,
+    /// Certified slice bound B in PRAM steps (D-104 phase 2, ASYNC.md §5):
+    /// the longest stretch of this strand a peer can be made to wait
+    /// behind one segment — `max(F, body_max)` while cuts live at `fold`
+    /// iteration boundaries. Zero is not a bound: a strand whose longest
+    /// unsliceable stretch was never measured certifies nothing, and
+    /// `check_strand` refuses it. Fairness (invariant 8) is the claim
+    /// that a ready strand waits at most `n_runnable * B`.
+    pub slice_bound: u64,
 }
 
 pub fn check_strand(cert: &StrandCert) -> Result<(), CertError> {
@@ -1827,6 +1835,11 @@ pub fn check_strand(cert: &StrandCert) -> Result<(), CertError> {
     if cert.blocking_in_async {
         return Err(CertError::new(
             "blocking primitive inside an async segment (E3007/BLOCKING_IN_ASYNC)",
+        ));
+    }
+    if cert.slice_bound == 0 {
+        return Err(CertError::new(
+            "strand has no certified slice bound: B must be a positive step count (D-104 phase 2)",
         ));
     }
     Ok(())
@@ -2523,8 +2536,14 @@ mod tests {
             token_confined: true,
             guard_across_await: false,
             blocking_in_async: false,
+            slice_bound: 64,
         };
         assert!(check_strand(&strand).is_ok());
+        let unsliced = StrandCert {
+            slice_bound: 0,
+            ..strand.clone()
+        };
+        assert!(check_strand(&unsliced).is_err());
         let escaping = StrandCert {
             token_confined: false,
             ..strand

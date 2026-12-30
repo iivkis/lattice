@@ -379,7 +379,13 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 "i16" => LirTy::int(16, true),
                 "u32" => LirTy::int(32, false),
                 "i32" | "c_int" | "c_uint" => LirTy::int(32, true),
-                "u64" | "c_size_t" | "c_ssize_t" | "usize" => LirTy::int(64, false),
+                // Channel endpoints (D-104 phase 2) are machine-int handles
+                // below LIR, exactly like `Fin`/`Nat` below `stored_lir_ty`:
+                // without a slot type here, erasure would drop every
+                // parameter and operand that mentions them.
+                "u64" | "c_size_t" | "c_ssize_t" | "usize" | "Sender" | "Receiver" => {
+                    LirTy::int(64, false)
+                }
                 "i64" | "isize" | "c_long" | "c_ulong" => LirTy::int(64, true),
                 "u128" => LirTy::int(128, false),
                 "i128" => LirTy::int(128, true),

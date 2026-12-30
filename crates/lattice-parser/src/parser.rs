@@ -2555,9 +2555,26 @@ impl Parser {
         let mut args = Vec::new();
         if self.at(Punct::LBracket) {
             let save = self.pos;
+            // A module-qualified path followed by `(...)` reads its brackets
+            // as generic arguments (`chan::bounded[u64, 16](...)`, D-104
+            // phase 2): indexing a module path and immediately calling the
+            // element is not a shape the language has, so the generic
+            // reading wins there. A single-segment path keeps the index
+            // reading (`handlers[i](x)`), and a trailing `(` after a
+            // capitalised last segment (a module constant) also stays an
+            // index. Struct literals and `::` continuations keep their
+            // existing readings on every path.
+            let generic_call = path.segments.len() >= 2
+                && path
+                    .segments
+                    .last()
+                    .is_some_and(|seg| seg.name.starts_with(|c: char| c.is_lowercase()));
             let attempt = self.eval_silent(|p| {
                 let a = p.parse_type_args();
-                if (!p.no_struct_lit && p.at(Punct::LBrace)) || p.at(Punct::ColonColon) {
+                if (!p.no_struct_lit && p.at(Punct::LBrace))
+                    || p.at(Punct::ColonColon)
+                    || (generic_call && p.at(Punct::LParen))
+                {
                     Some(a)
                 } else {
                     None

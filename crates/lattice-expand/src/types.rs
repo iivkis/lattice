@@ -654,6 +654,13 @@ impl TypeTable {
                 vec![],
                 vec![("Less", vec![]), ("Equal", vec![]), ("Greater", vec![])],
             ),
+            // §4.6.4 channel failure kinds (D-104 phase 2): the value a
+            // failed `send` hands back travels with this tag.
+            (
+                "ChanErr",
+                vec![],
+                vec![("Closed", vec![]), ("Full", vec![])],
+            ),
         ] {
             if t.enums.contains_key(name) {
                 continue;

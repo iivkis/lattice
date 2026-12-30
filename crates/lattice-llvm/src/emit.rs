@@ -2835,6 +2835,25 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 emit_io_write(e, args, dst);
                 return;
             }
+            if target.starts_with("chan.") {
+                // Channel primitives are driver-owned VM state (D-104
+                // phase 2): there is no native channel runtime to link
+                // against yet, so refuse here instead of emitting a call
+                // to an undefined `lat_chan_*` symbol.
+                if e.error.is_none() {
+                    e.error = Some(
+                        Diagnostic::new(
+                            ErrorCode::Backend,
+                            Span::dummy(),
+                            format!(
+                                "channel operation `{target}` has no native leg yet (D-104 phase 2): the VM driver owns the channel table, and the LLVM backend refuses instead of linking against a runtime that does not exist"
+                            ),
+                        )
+                        .with_subcode("SEGMENT_NATIVE"),
+                    );
+                }
+                return;
+            }
             if let Some(operation) = target.strip_prefix("__lat_derive_") {
                 let operation = operation
                     .split_once(':')

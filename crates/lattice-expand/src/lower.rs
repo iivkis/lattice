@@ -13549,6 +13549,52 @@ fn path_type(name: &str, span: Span) -> Type {
     )
 }
 
+/// Channel endpoint types (§4.6.4, D-104 phase 2): `Sender[T]`/`Receiver[T]`
+/// are opaque handles; the VM carries them as small integers into its
+/// channel table. The element type rides the type so `recv` can be typed
+/// `Option[T]` and `send` can hand a failed value back typed.
+fn chan_elem_type(name: &str, elem: &Type, span: Span) -> Type {
+    named_type(name, vec![TypeArg::Type(elem.clone())], span)
+}
+
+/// The error kind of a failed channel `send` (seeded beside `Option` in
+/// `types.rs`): `Closed` when the receiver is gone, `Full` for `try_send`.
+fn chan_err_type(span: Span) -> Type {
+    path_type("ChanErr", span)
+}
+
+/// The type a resume parameter is spelled with across a segment cut.
+/// Channel handles are machine integers below LIR (D-104 phase 2):
+/// erasure has no slot type for `Sender[T]`, and a parameter it cannot
+/// store would vanish across the cut. The *binding* keeps its
+/// `Sender[T]` type (typing is unaffected); only the parameter — and the
+/// operand the channel primitive reads — is spelled `u64`.
+fn cut_param_ty(ty: &Type) -> Type {
+    match head_name(ty).as_str() {
+        "Sender" | "Receiver" => path_type("u64", ty.span),
+        _ => ty.clone(),
+    }
+}
+
+/// `send`'s result (SPEC §4.6.4, direct style): the value comes back on
+/// failure, so nothing is silently lost when the peer is gone.
+fn chan_send_result_type(elem: &Type, span: Span) -> Type {
+    named_type(
+        "Result",
+        vec![
+            TypeArg::Type(Type::unit(span)),
+            TypeArg::Type(Type::new(
+                TypeKind::Tuple(vec![
+                    Type::new(TypeKind::Own(Box::new(elem.clone())), span),
+                    chan_err_type(span),
+                ]),
+                span,
+            )),
+        ],
+        span,
+    )
+}
+
 fn is_plain_type_name(name: &str) -> bool {
     !name.is_empty()
         && name
@@ -16841,7 +16887,7 @@ impl<'a> Lowerer<'a> {
             return Err(Diagnostic::new(
                 ErrorCode::Concurrency,
                 span,
-                "`task::sleep` suspends: it is legal only in a segmented entry                  function (`main`/`#[test]` root, D-104 phase 2a); nursery spawn for helpers arrives with the strand driver (phase 3)",
+                "`task::sleep` suspends: it is legal only in a segmented entry function (`main`/`#[test]` root, D-104 phase 2a); nursery spawn for helpers arrives with the strand driver (phase 3)",
             )
             .with_subcode("SUSPEND_CONTEXT"));
         }
@@ -16867,11 +16913,334 @@ impl<'a> Lowerer<'a> {
         Ok(Typed::unit(span))
     }
 
-    /// End the current region with `Suspend(resume, live)` and continue
-    /// lowering in the resume region, whose parameters are the live
-    /// bindings (D-104 phase 2 cut protocol). The VM frame stays alive
-    /// across the cut, so resume inputs are the values the driver rebinds.
-    fn split_segment(&mut self) -> Result<(), Diagnostic> {
+    /// `chan::bounded[T, CAP]()` (SPEC §4.6.4, D-104 phase 2): create a
+    /// bounded channel in the VM's channel table and hand back both
+    /// endpoints. The capacity is a const generic, exactly as the spec
+    /// spells it; a non-literal capacity is refused rather than guessed.
+    fn lower_chan_bounded(
+        &mut self,
+        type_args: &[TypeArg],
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        if !args.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`chan::bounded[T, CAP]()` takes no value arguments; the capacity is a const generic",
+            ));
+        }
+        let elem = match type_args.first() {
+            Some(TypeArg::Type(t)) => t.clone(),
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`chan::bounded` needs an element type: `chan::bounded[u64, 16]()`",
+                ));
+            }
+        };
+        let cap_lit = match type_args.get(1) {
+            Some(TypeArg::Const(e)) => match &e.kind {
+                ExprKind::Lit(lit @ Lit::Int { .. }) => lit.clone(),
+                _ => {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`chan::bounded` capacity must be an integer literal for now",
+                    ));
+                }
+            },
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    "`chan::bounded` needs a capacity: `chan::bounded[u64, 16]()`",
+                ));
+            }
+        };
+        let cap_typed = self.lower_lit(&cap_lit, span);
+        let cap = self.materialise(&cap_typed);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("chan.bounded".into()),
+                nargs: 1,
+            },
+            vec![cap],
+            vec![],
+        );
+        let ty = Type::new(
+            TypeKind::Tuple(vec![
+                Type::new(
+                    TypeKind::Own(Box::new(chan_elem_type("Sender", &elem, span))),
+                    span,
+                ),
+                Type::new(
+                    TypeKind::Own(Box::new(chan_elem_type("Receiver", &elem, span))),
+                    span,
+                ),
+            ]),
+            span,
+        );
+        self.set_result_ty(v, ty.clone());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label: Label::Public,
+        })
+    }
+
+    /// Channel operations on `Sender[T]`/`Receiver[T]` handles (SPEC
+    /// §4.6.4, D-104 phase 2). `send`/`recv` are direct-style suspending
+    /// operations: in a segmented entry they cut the segment, poll the
+    /// channel in a wait region, and re-poll from a `Pending` region
+    /// until the operation is ready. `try_send`/`try_recv` never suspend
+    /// and are legal anywhere. `close`/`free` consume the endpoint;
+    /// `clone` duplicates a `Sender` only.
+    fn lower_chan_op(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        recv_ty: &Type,
+    ) -> Result<Typed, Diagnostic> {
+        let head = head_name(recv_ty);
+        let elem = match type_args(recv_ty).first() {
+            Some(TypeArg::Type(t)) => t.clone(),
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`{head}` without an element type: write `{head}[T]`"),
+                ));
+            }
+        };
+        let send_ty = chan_send_result_type(&elem, span);
+        let recv_result_ty = named_type("Option", vec![TypeArg::Type(elem.clone())], span);
+        let suspend_refusal = |op: &str| {
+            Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                format!(
+                    "`{op}` suspends: it is legal only in a segmented entry function (`main`/`#[test]` root, D-104 phase 2); `try_send`/`try_recv` never suspend"
+                ),
+            )
+            .with_subcode("SUSPEND_CONTEXT")
+        };
+        let arity = |want: usize| -> Result<(), Diagnostic> {
+            if args.len() == want {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`{name}` takes {want} argument(s), got {}", args.len()),
+                ))
+            }
+        };
+        match name {
+            "clone" => {
+                arity(0)?;
+                if head != "Sender" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Receiver[T]` is single-consumer (SPEC §4.6.4) and cannot be cloned",
+                    ));
+                }
+                let r = self.lower_borrowed_receiver(recv)?;
+                let rval = self.materialise(&r);
+                // The handle's erased operand type is the machine int it
+                // is (see `cut_param_ty`): erasure drops a call whose
+                // operand it cannot store.
+                self.set_result_ty(rval, path_type("u64", span));
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("chan.clone_tx".into()),
+                        nargs: 1,
+                    },
+                    vec![rval],
+                    vec![],
+                );
+                let ty = Type::new(
+                    TypeKind::Own(Box::new(chan_elem_type("Sender", &elem, span))),
+                    span,
+                );
+                self.set_result_ty(v, ty.clone());
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty,
+                    label: Label::Public,
+                })
+            }
+            "close" | "free" => {
+                arity(0)?;
+                // Consuming the endpoint decrements the channel's sender
+                // count (or kills the receiver): that is what lets a
+                // drained `recv` answer `None` instead of blocking.
+                let r = match &recv.kind {
+                    ExprKind::Path { path, args: pargs }
+                        if pargs.is_empty()
+                            && path.segments.len() == 1
+                            && self.lookup(&path.segments[0].name).is_some() =>
+                    {
+                        let nm = path.segments[0].name.clone();
+                        self.use_binding(&nm, recv.span, true)?
+                    }
+                    _ => self.lower_expr(recv)?,
+                };
+                let rval = self.materialise(&r);
+                // The handle's erased operand type is the machine int it
+                // is (see `cut_param_ty`): erasure drops a call whose
+                // operand it cannot store.
+                self.set_result_ty(rval, path_type("u64", span));
+                let prim = if head == "Sender" {
+                    "chan.close_tx"
+                } else {
+                    "chan.close_rx"
+                };
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(prim.into()),
+                        nargs: 1,
+                    },
+                    vec![rval],
+                    vec![],
+                );
+                self.set_result_ty(v, Type::unit(span));
+                Ok(Typed::unit(span))
+            }
+            "send" | "try_send" => {
+                arity(1)?;
+                let blocking = name == "send";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Sender::send"));
+                }
+                let r = self.lower_borrowed_receiver(recv)?;
+                let rval = self.materialise(&r);
+                // The handle's erased operand type is the machine int it
+                // is (see `cut_param_ty`): erasure drops a call whose
+                // operand it cannot store.
+                self.set_result_ty(rval, path_type("u64", span));
+                let own_elem = Type::new(TypeKind::Own(Box::new(elem.clone())), span);
+                let varg = self.lower_call_argument(&args[0], Some(&own_elem))?;
+                let vval = self.materialise(&varg);
+                if !blocking {
+                    let st = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("chan.try_send".into()),
+                            nargs: 2,
+                        },
+                        vec![rval, vval],
+                        vec![],
+                    );
+                    self.set_result_ty(st, send_ty.clone());
+                    return Ok(Typed {
+                        op: Operand::Value(st),
+                        ty: send_ty,
+                        label: Label::Public,
+                    });
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) =
+                    self.cut_to_wait_region(&[(rval, recv_mode_ty), (vval, own_elem)], "chan.wait");
+                let base = pids.len() - 2;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("chan.send".into()),
+                        nargs: 2,
+                    },
+                    vec![pids[base], pids[base + 1]],
+                    vec![],
+                );
+                self.set_result_ty(st, send_ty.clone());
+                let pend_id = self.new_region("chan.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("chan.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: send_ty,
+                    label: Label::Public,
+                })
+            }
+            "recv" | "try_recv" => {
+                arity(0)?;
+                let blocking = name == "recv";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Receiver::recv"));
+                }
+                let r = self.lower_borrowed_receiver(recv)?;
+                let rval = self.materialise(&r);
+                // The handle's erased operand type is the machine int it
+                // is (see `cut_param_ty`): erasure drops a call whose
+                // operand it cannot store.
+                self.set_result_ty(rval, path_type("u64", span));
+                if !blocking {
+                    let st = self.emit(
+                        Op::Call {
+                            target: CallTarget::Builtin("chan.try_recv".into()),
+                            nargs: 1,
+                        },
+                        vec![rval],
+                        vec![],
+                    );
+                    self.set_result_ty(st, recv_result_ty.clone());
+                    return Ok(Typed {
+                        op: Operand::Value(st),
+                        ty: recv_result_ty,
+                        label: Label::Public,
+                    });
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) = self.cut_to_wait_region(&[(rval, recv_mode_ty)], "chan.wait");
+                let base = pids.len() - 1;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("chan.recv".into()),
+                        nargs: 1,
+                    },
+                    vec![pids[base]],
+                    vec![],
+                );
+                self.set_result_ty(st, recv_result_ty.clone());
+                let pend_id = self.new_region("chan.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("chan.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: recv_result_ty,
+                    label: Label::Public,
+                })
+            }
+            _ => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{head}` has no `{name}` operation"),
+            )),
+        }
+    }
+
+    /// The live-binding set a segment cut must carry (D-104 phase 2):
+    /// every non-moved binding, innermost scope winning, plus any extra
+    /// values the caller needs across the cut (a channel value being sent).
+    /// Returns the resume region's parameters, the `Suspend` arguments in
+    /// the current region, and the `(scope, name, param)` rebindings.
+    #[allow(clippy::type_complexity)] // (params, suspend args, env rebindings) — one cut, three views of it
+    fn live_params(
+        &mut self,
+        extras: &[(ValueId, Type)],
+    ) -> (
+        Vec<(ValueId, Type)>,
+        Vec<ValueId>,
+        Vec<(usize, String, ValueId)>,
+    ) {
         // Innermost scope wins, exactly as `lookup` resolves a name.
         let mut live: BTreeMap<String, usize> = BTreeMap::new();
         for (ix, scope) in self.env.iter().enumerate() {
@@ -16900,10 +17269,24 @@ impl<'a> Lowerer<'a> {
             };
             let value = self.materialise(&typed);
             let pid = self.fresh_value();
-            params.push((pid, ty));
+            params.push((pid, cut_param_ty(&ty)));
             args.push(value);
             rebind.push((*ix, name.clone(), pid));
         }
+        for (value, ty) in extras {
+            let pid = self.fresh_value();
+            params.push((pid, cut_param_ty(ty)));
+            args.push(*value);
+        }
+        (params, args, rebind)
+    }
+
+    /// End the current region with `Suspend(resume, live)` and continue
+    /// lowering in the resume region, whose parameters are the live
+    /// bindings (D-104 phase 2 cut protocol). The VM frame stays alive
+    /// across the cut, so resume inputs are the values the driver rebinds.
+    fn split_segment(&mut self) -> Result<(), Diagnostic> {
+        let (params, args, rebind) = self.live_params(&[]);
         let resume_id = self.new_region("resume");
         let resume_ix = self.index_of(resume_id);
         for (ix, name, pid) in &rebind {
@@ -16917,6 +17300,36 @@ impl<'a> Lowerer<'a> {
         Ok(())
     }
 
+    /// Cut to a wait region for a blocking channel operation (D-104 phase
+    /// 2): like `split_segment`, but the caller continues lowering in the
+    /// wait region — it emits the channel primitive there, branches on a
+    /// `Pending` tag back to a re-poll region, and resumes the programme
+    /// in the ready region. Returns the wait region id and its parameter
+    /// ids (live bindings first, then `extras`).
+    fn cut_to_wait_region(
+        &mut self,
+        extras: &[(ValueId, Type)],
+        label: &str,
+    ) -> (RegionId, Vec<ValueId>) {
+        let (params, args, rebind) = self.live_params(extras);
+        let wait_id = self.new_region(label);
+        let wait_ix = self.index_of(wait_id);
+        for (ix, name, pid) in &rebind {
+            if let Some(b) = self.env[*ix].get_mut(name) {
+                b.op = Operand::Value(*pid);
+            }
+        }
+        self.regions[wait_ix].params = params;
+        self.regions[self.cur].term = Terminator::Suspend(wait_id, args);
+        self.cur = wait_ix;
+        let pids = self.regions[wait_ix]
+            .params
+            .iter()
+            .map(|(pid, _)| *pid)
+            .collect();
+        (wait_id, pids)
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
@@ -16927,6 +17340,15 @@ impl<'a> Lowerer<'a> {
             let segs: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
             if segs == ["task", "sleep"] {
                 return self.lower_sleep(args, span);
+            }
+            if segs == ["chan", "bounded"] {
+                // `chan::bounded[T, CAP]()` (SPEC §4.6.4): the element type
+                // and capacity are type arguments; there is no value arg.
+                let targs = match &callee.kind {
+                    ExprKind::Path { args: explicit, .. } => explicit.clone(),
+                    _ => Vec::new(),
+                };
+                return self.lower_chan_bounded(&targs, args, span);
             }
         }
         if let Some(derived) = self.lower_derived_call(callee, args, span)? {
@@ -18595,6 +19017,26 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("TYPE_MISMATCH"));
             }
             _ => {}
+        }
+        // Channel endpoints (SPEC §4.6.4, D-104 phase 2): `Sender[T]` /
+        // `Receiver[T]` are builtin handle types with no declared methods,
+        // so their operations lower here, by head name. A user type that
+        // happens to reuse the name keeps its own methods (the table
+        // guards), and UFCS (a prelowered receiver) is not intercepted.
+        if prelowered.is_none() && resolved.is_none() {
+            if let Some(rty) = self.receiver_type(recv) {
+                let head = head_name(&rty);
+                if (head == "Sender" || head == "Receiver")
+                    && matches!(
+                        name,
+                        "send" | "recv" | "try_send" | "try_recv" | "clone" | "close" | "free"
+                    )
+                    && self.table.enum_for_name(&head, &self.module).is_none()
+                    && self.table.struct_for(&rty, &self.module).is_none()
+                {
+                    return self.lower_chan_op(recv, name, args, span, &rty);
+                }
+            }
         }
         let preliminary = resolved.or_else(|| {
             self.receiver_type(recv)

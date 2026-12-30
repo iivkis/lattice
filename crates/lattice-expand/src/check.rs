@@ -1990,7 +1990,7 @@ fn check_const_int_range(c: &lattice_ast::surface::ConstDecl, diags: &mut Vec<Di
 /// Does this body call `task::sleep` directly (D-104 phase 2)? A purely
 /// syntactic scan: a sleep hidden by a macro is missed here and then
 /// refused by lowering (`SUSPEND_CONTEXT`) — the safe direction.
-fn contains_task_sleep(block: &lattice_ast::surface::Block) -> bool {
+fn contains_suspending_op(block: &lattice_ast::surface::Block) -> bool {
     fn expr_sleep(e: &lattice_ast::surface::Expr) -> bool {
         use lattice_ast::surface::ExprKind as K;
         match &e.kind {
@@ -2004,8 +2004,20 @@ fn contains_task_sleep(block: &lattice_ast::surface::Block) -> bool {
                 expr_sleep(callee) || args.iter().any(expr_sleep)
             }
             K::MethodCall {
-                recv, call_args, ..
-            } => expr_sleep(recv) || call_args.iter().any(expr_sleep),
+                recv,
+                name,
+                call_args,
+                ..
+            } => {
+                // `send`/`recv` on a channel endpoint suspend (D-104 phase
+                // 2). The scan is syntactic: a user method of the same name
+                // segments the entry unnecessarily, which is harmless on
+                // the VM leg, and a macro-hidden suspend is refused later
+                // at lowering — both safe directions.
+                matches!(name.name.as_str(), "send" | "recv")
+                    || expr_sleep(recv)
+                    || call_args.iter().any(expr_sleep)
+            }
             K::Block(b) | K::UnsafeBlock(b) => block_sleep(b),
             K::If {
                 cond,
@@ -2077,7 +2089,7 @@ fn lower_one(
         lattice_ast::core::FnKind::Stream
     } else if decl.chor.is_some() {
         lattice_ast::core::FnKind::Chor
-    } else if is_entry && self_ty.is_none() && contains_task_sleep(&decl.body) {
+    } else if is_entry && self_ty.is_none() && contains_suspending_op(&decl.body) {
         // Segmented entry (D-104 phase 2): the body suspends directly, so
         // erasure cuts it into a poll function and the VM driver runs it.
         lattice_ast::core::FnKind::Async

@@ -16,7 +16,8 @@ use lattice_ast::Span;
 use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -302,6 +303,17 @@ impl RuntimeHook for RecordingRuntime {
     }
 }
 
+/// One bounded channel (SPEC §4.6.4, D-104 phase 2): a FIFO of at most
+/// `cap` values with a sender census — `recv` answers `None` once the
+/// queue is drained and the census reaches zero, and a dead receiver
+/// fails every later `send` with the value handed back.
+struct ChanState {
+    cap: usize,
+    queue: VecDeque<Value>,
+    senders: u32,
+    receiver_alive: bool,
+}
+
 /// What a run produced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunOutcome {
@@ -495,6 +507,9 @@ pub struct Stats {
     /// Entries into a region, i.e. the transitions `docs/design/EXECUTION.md` §2
     /// prices separately from instructions.
     pub region_entries: u64,
+    /// Certified slices taken inside poll segments (D-104 phase 2): the
+    /// counter that proves `LAT_SLICE` actually cut.
+    pub slices: u64,
     /// `Machine::call`s, i.e. how many frames were built.
     pub calls: u64,
     /// The largest number of bound value slots any one frame reached.
@@ -516,10 +531,11 @@ impl Stats {
         let _ = writeln!(
             out,
             "lat stats: {total} instructions, {} region entries, {} calls, max frame {} slots, \
-             {} steps{}",
+             {} slices, {} steps{}",
             self.region_entries,
             self.calls,
             self.max_frame_slots,
+            self.slices,
             total,
             if self.timed {
                 format!(" (timed, {} ms)", self.elapsed.as_millis())
@@ -897,6 +913,26 @@ pub struct Machine<'p> {
     /// Virtual clock in nanoseconds (§12.6): only the poll driver advances
     /// it, by declared sleep durations. Deterministic by construction.
     virtual_now_ns: u64,
+    /// The channel table (D-104 phase 2): `chan.*` primitives are
+    /// driver-owned like `task.sleep`, and handles are indices here.
+    /// Shared behind `Rc` so the phase-3 scheduler can give several
+    /// strand machines one table.
+    chans: Rc<RefCell<Vec<ChanState>>>,
+    /// A channel operation that answered `Pending` in the current poll
+    /// segment: `(channel id, was_send)`. The poll driver reads it at the
+    /// cut to decide between resuming and the deadlock trap.
+    pending_chan: Option<(usize, bool)>,
+    /// Certified-slicing budget F (D-104 phase 2): inside a poll segment,
+    /// a loop back-edge after F steps cuts the segment into a slice.
+    /// `None` (the default) runs whole segments.
+    slice_budget: Option<u64>,
+    /// Step counter at the start of the current poll segment.
+    seg_start_steps: u64,
+    /// The last cut was a certified slice, not a suspension.
+    pending_slice: bool,
+    /// Certified slices taken by this machine (stats and tests; the
+    /// programme cannot observe them).
+    slices_taken: u64,
     /// The call stack: `frames.last()` is the frame `exec` is running in.
     frames: Vec<Frame>,
     /// Every live frame's slots, in one array: frame `i` owns
@@ -1083,6 +1119,10 @@ impl<'p> Machine<'p> {
                 regions
             })
             .collect();
+        // Certified slicing (D-104 phase 2): `LAT_SLICE=F` bounds poll
+        // segments to F steps between loop back-edges. Unset: no slicing.
+        let slice_budget: Option<u64> =
+            std::env::var("LAT_SLICE").ok().and_then(|v| v.parse().ok());
         let jit_env = std::env::var_os("LAT_JIT");
         let jit_on = jit_env.as_ref().is_none_or(|v| v != "0");
         let jit_eager = jit_env.as_ref().is_some_and(|v| v == "1");
@@ -1107,6 +1147,12 @@ impl<'p> Machine<'p> {
             pending_args: Vec::new(),
             pending_sleep_ns: None,
             virtual_now_ns: 0,
+            chans: Rc::new(RefCell::new(Vec::new())),
+            pending_chan: None,
+            slice_budget,
+            seg_start_steps: 0,
+            pending_slice: false,
+            slices_taken: 0,
             frames: Vec::new(),
             slots: Vec::new(),
             widths: Vec::new(),
@@ -1324,6 +1370,20 @@ impl<'p> Machine<'p> {
     pub fn with_runtime(mut self, runtime: Box<dyn RuntimeHook>) -> Machine<'p> {
         self.runtime = runtime;
         self
+    }
+
+    /// Set the certified-slicing budget F (D-104 phase 2): poll segments
+    /// cut at loop back-edges once they exceed F steps. `None` disables
+    /// slicing (the phase-2a whole-segment behaviour).
+    pub fn with_slice_budget(mut self, budget: Option<u64>) -> Machine<'p> {
+        self.slice_budget = budget;
+        self
+    }
+
+    /// Certified slices taken so far. Tests use it to show the cut
+    /// happened; programmes cannot observe a slice.
+    pub fn slices_done(&self) -> u64 {
+        self.slices_taken
     }
 
     pub fn with_budget(mut self, budget: u64) -> Machine<'p> {
@@ -1548,6 +1608,143 @@ impl<'p> Machine<'p> {
         Ok(outcome)
     }
 
+    /// Bounded channels (SPEC §4.6.4, D-104 phase 2): the machine owns
+    /// the channel table — handles are indices into it, carried as `Int`
+    /// values in `Sender[T]`/`Receiver[T]` slots (the type system keeps
+    /// the two apart; erasure does not need to). Results use the ordinary
+    /// enum representations: `Some(v)`/`None` for recv,
+    /// `Ok(())`/`Err((v, ChanErr))` for send, and a `Pending` tag the
+    /// lowering branched on before the segment ended. A refused blocking
+    /// operation registers `pending_chan` for the poll driver.
+    fn chan_call(&mut self, primitive: &str, vals: &[Value]) -> Result<Value, Trap> {
+        fn arg(vals: &[Value], i: usize, prim: &str) -> Result<Value, Trap> {
+            vals.get(i)
+                .cloned()
+                .ok_or_else(|| Trap::Runtime(format!("{prim} called with too few arguments")))
+        }
+        fn handle(vals: &[Value], prim: &str) -> Result<usize, Trap> {
+            match arg(vals, 0, prim)? {
+                Value::Int(i) if i >= 0 => Ok(i as usize),
+                _ => Err(Trap::Runtime("channel handle is not a machine int".into())),
+            }
+        }
+        fn tag1(name: &str, payload: Value) -> Value {
+            Value::Agg(vec![Value::Sym(name.to_string()), payload])
+        }
+        fn send_err(v: Value, kind: &str) -> Value {
+            // The `ChanErr` payload is an enum value like any other: a
+            // unit variant is the one-slot aggregate `[tag]`, not a bare
+            // symbol (matching on it projects slot 0).
+            tag1(
+                "Err",
+                Value::Agg(vec![v, Value::Agg(vec![Value::Sym(kind.to_string())])]),
+            )
+        }
+        fn pending() -> Value {
+            Value::Agg(vec![Value::Sym("Pending".to_string())])
+        }
+        let mut chans = self.chans.borrow_mut();
+        match primitive {
+            "chan.bounded" => {
+                let cap = match arg(vals, 0, primitive)? {
+                    Value::Int(n) => n.max(0) as usize,
+                    _ => return Err(Trap::Runtime("chan.bounded needs a capacity".into())),
+                };
+                chans.push(ChanState {
+                    cap,
+                    queue: VecDeque::new(),
+                    senders: 1,
+                    receiver_alive: true,
+                });
+                let id = Value::Int((chans.len() - 1) as i128);
+                Ok(Value::Agg(vec![id.clone(), id]))
+            }
+            "chan.send" | "chan.try_send" => {
+                let blocking = primitive == "chan.send";
+                let id = handle(vals, primitive)?;
+                let v = arg(vals, 1, primitive)?;
+                let Some(c) = chans.get_mut(id) else {
+                    return Ok(send_err(v, "Closed"));
+                };
+                if !c.receiver_alive {
+                    return Ok(send_err(v, "Closed"));
+                }
+                if c.queue.len() < c.cap {
+                    c.queue.push_back(v);
+                    return Ok(tag1("Ok", Value::Unit));
+                }
+                if blocking {
+                    self.pending_chan = Some((id, true));
+                    Ok(pending())
+                } else {
+                    Ok(send_err(v, "Full"))
+                }
+            }
+            "chan.recv" | "chan.try_recv" => {
+                let blocking = primitive == "chan.recv";
+                let id = handle(vals, primitive)?;
+                let Some(c) = chans.get_mut(id) else {
+                    return Ok(Value::Agg(vec![Value::Sym("None".to_string())]));
+                };
+                if let Some(v) = c.queue.pop_front() {
+                    return Ok(tag1("Some", v));
+                }
+                if c.senders == 0 || !c.receiver_alive {
+                    return Ok(Value::Agg(vec![Value::Sym("None".to_string())]));
+                }
+                if blocking {
+                    self.pending_chan = Some((id, false));
+                    Ok(pending())
+                } else {
+                    Ok(Value::Agg(vec![Value::Sym("None".to_string())]))
+                }
+            }
+            "chan.clone_tx" => {
+                let id = handle(vals, primitive)?;
+                if let Some(c) = chans.get_mut(id) {
+                    c.senders = c.senders.saturating_add(1);
+                }
+                Ok(Value::Int(id as i128))
+            }
+            "chan.close_tx" => {
+                let id = handle(vals, primitive)?;
+                if let Some(c) = chans.get_mut(id) {
+                    c.senders = c.senders.saturating_sub(1);
+                }
+                Ok(Value::Unit)
+            }
+            "chan.close_rx" => {
+                let id = handle(vals, primitive)?;
+                if let Some(c) = chans.get_mut(id) {
+                    c.receiver_alive = false;
+                    c.queue.clear();
+                }
+                Ok(Value::Unit)
+            }
+            _ => Err(Trap::Runtime(format!(
+                "unknown channel primitive {primitive}"
+            ))),
+        }
+    }
+
+    /// Whether a strand blocked on channel `id` could make progress if
+    /// resumed now (D-104 phase 2). The single-strand poll driver uses it
+    /// to tell a spurious re-poll from a genuine deadlock.
+    fn chan_wakeable(&self, id: usize, is_send: bool) -> bool {
+        let chans = self.chans.borrow();
+        match chans.get(id) {
+            // A vanished channel cannot block forever; the retry answers.
+            None => true,
+            Some(c) => {
+                if is_send {
+                    !c.receiver_alive || c.queue.len() < c.cap
+                } else {
+                    !c.queue.is_empty() || c.senders == 0 || !c.receiver_alive
+                }
+            }
+        }
+    }
+
     /// The instruction loop of one call, generic over the instrumentation.
     /// Drive a poll function (D-104 phase 2): run segments until `Ret`,
     /// honouring `Suspend` cuts. This is the single-entry driver — the
@@ -1559,21 +1756,51 @@ impl<'p> Machine<'p> {
         let mut resume: Option<(u32, Vec<Value>)> = None;
         let mut polls: u64 = 0;
         loop {
-            polls += 1;
-            if polls > POLL_BUDGET {
-                return Err(Trap::Runtime(
-                    "poll budget exhausted: segmented function did not reach                      Ret (D-104 phase 2)"
-                        .into(),
-                ));
-            }
             self.pending_args.clear();
             self.pending_sleep_ns = None;
+            self.pending_chan = None;
+            self.pending_slice = false;
+            self.seg_start_steps = self.steps;
             let out = self.run_body::<false, false>(index, resume.take())?;
             if out.pending.is_none() {
                 return Ok(out);
             }
+            if self.pending_slice {
+                // Certified slice (D-104 phase 2): the continuation is
+                // immediately ready — no waker, no clock advance, no
+                // cancellation check, and no charge against the poll
+                // budget (the step budget still bounds the whole run).
+                // The programme cannot observe the cut.
+                self.slices_taken += 1;
+                if let Some(stats) = &mut self.stats {
+                    stats.slices += 1;
+                }
+                resume = Some((
+                    out.pending.expect("checked above"),
+                    std::mem::take(&mut self.pending_args),
+                ));
+                continue;
+            }
+            polls += 1;
+            if polls > POLL_BUDGET {
+                return Err(Trap::Runtime(
+                    "poll budget exhausted: segmented function did not reach Ret (D-104 phase 2)"
+                        .into(),
+                ));
+            }
             if let Some(ns) = self.pending_sleep_ns.take() {
                 self.virtual_now_ns = self.virtual_now_ns.saturating_add(ns);
+            } else if let Some((id, is_send)) = self.pending_chan {
+                if !self.chan_wakeable(id, is_send) {
+                    // One strand, blocked, nothing left to wake it: the
+                    // deterministic deadlock the spec refuses to exclude
+                    // by theorem (§4.6.4) is caught here instead of
+                    // spinning. The multi-strand scheduler (phase 3)
+                    // generalises this to "every strand blocked".
+                    return Err(Trap::Runtime(format!(
+                        "deadlock: strand blocked on channel {id} with nothing able to wake it (D-104 phase 2)"
+                    )));
+                }
             }
             resume = Some((
                 out.pending.expect("checked above"),
@@ -1600,6 +1827,12 @@ impl<'p> Machine<'p> {
             region_id = *region;
         }
         let mut zeroized = 0usize;
+        // Certified slicing (D-104 phase 2) watches region re-entries: a
+        // region entered twice within one segment is a loop back-edge, the
+        // only cut points phase 2 certifies. Untracked (and free) unless a
+        // slice budget is set.
+        let slicing = self.slice_budget.is_some();
+        let mut visited: Vec<u32> = Vec::new();
         let outcome = loop {
             if start.is_none()
                 && FAST
@@ -1643,6 +1876,43 @@ impl<'p> Machine<'p> {
                 }
             }
             let region = r.region;
+            if slicing && visited.contains(&region_id) {
+                let over = self
+                    .slice_budget
+                    .is_some_and(|f| self.steps.saturating_sub(self.seg_start_steps) > f);
+                if over {
+                    // Certified slice at a back-edge: the region's
+                    // parameters are the loop-carried state (SSA), so they
+                    // are the whole continuation; frame slots outside them
+                    // stay alive in this frame untouched.
+                    let mut pending_args = Vec::with_capacity(region.params.len());
+                    for (p, _) in &region.params {
+                        pending_args.push(
+                            self.slots
+                                .get(self.at(*p))
+                                .and_then(|slot| slot.as_ref())
+                                .cloned()
+                                .unwrap_or(Value::Unit),
+                        );
+                    }
+                    self.pending_args = pending_args;
+                    self.pending_slice = true;
+                    let mut updates = Vec::new();
+                    for (index, (param, _)) in f.params.iter().enumerate() {
+                        updates.push((index, self.value(*param)?));
+                    }
+                    break Ok(RunOutcome {
+                        rets: Vec::new(),
+                        updates,
+                        steps: self.steps,
+                        zeroized,
+                        pending: Some(region_id),
+                    });
+                }
+            }
+            if slicing {
+                visited.push(region_id);
+            }
             if self.trace_vm {
                 let bound: Vec<String> = region
                     .params
@@ -2309,6 +2579,16 @@ impl<'p> Machine<'p> {
                     }
                     return Ok(Some(Value::Unit));
                 }
+                if target.starts_with("chan.") {
+                    // Driver-owned channel primitives (D-104 phase 2): the
+                    // call-plan cursor still advances exactly once.
+                    self.cursor += 1;
+                    let mut vals = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        vals.push(self.value(*a)?);
+                    }
+                    return Ok(Some(self.chan_call(target, &vals)?));
+                }
                 // The classification was made when the machine was built; a
                 // target it could not classify is classified here, once, and
                 // written back so the next call through this site is planned.
@@ -2539,6 +2819,9 @@ impl<'p> Machine<'p> {
                         self.pending_sleep_ns = Some((*ns).max(0) as u64);
                     }
                     Some(Value::Unit)
+                } else if primitive.starts_with("chan.") {
+                    // Driver-owned channel primitives (D-104 phase 2).
+                    Some(self.chan_call(primitive, &vals)?)
                 } else {
                     Some(self.runtime.call(primitive, &vals)?)
                 }
