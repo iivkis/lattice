@@ -476,11 +476,12 @@ fn const_substituted(
     let rebuilt = |kind: ExprKind| Some(Expr::new(kind, term.span));
     match &term.kind {
         ExprKind::Path { path, args } => {
-            if !args.is_empty() || path.segments.len() != 1 {
+            if !args.is_empty() {
                 return None;
             }
-            let name = &path.segments[0].name;
-            if bound.contains(name) {
+            // A multi-segment path cannot be shadowed by a local binding;
+            // only a bare name can, and there the binding wins (D-74).
+            if path.segments.len() == 1 && bound.contains(&path.segments[0].name) {
                 return None;
             }
             let value = table.const_value(module, path)?;
@@ -10444,10 +10445,11 @@ impl<'a> Lowerer<'a> {
                     // An integer constant is its value, everywhere: a symbol here
                     // would leave `ret` opaque to the solver, so `requires x <= M`
                     // would say nothing about the number `M` stands for (D-74).
-                    if path.segments.len() == 1 {
-                        if let Some(value) = self.table.const_value(&self.module, path) {
-                            return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
-                        }
+                    // Every spelling of the const reaches its value the same
+                    // way — bare, qualified in the program, imported from the
+                    // standard library, or by full standard path (D-115).
+                    if let Some(value) = self.table.const_value(&self.module, path) {
+                        return Ok(Typed::lit(LitVal::Int(value), ty.clone()));
                     }
                     return Ok(Typed {
                         op: Operand::Lit(LitVal::Sym(path.text())),

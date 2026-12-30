@@ -7,7 +7,7 @@ use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
     Attr, AttrArg, BinOp, Clauses, Expr, ExprKind, GenericParam, Generics, Ident, ImplItem, Item,
     ItemKind, Lit, Param, ParamKind, Path, RetTy, TraitItem, Type, TypeArg, TypeKind, UnOp,
-    UseDecl,
+    UseDecl, Vis,
 };
 use lattice_core::{check_predicate, derive_predicate, PredicateCert, Shape, TypeDefEnv};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1165,11 +1165,17 @@ impl TypeTable {
     /// simply stops resolving (`None`), which is the same answer as "not an
     /// integer constant" and keeps the contract opaque rather than wrong.
     pub fn const_value(&self, module: &[String], path: &Path) -> Option<i128> {
-        let expr = self
+        if let Some(expr) = self
             .const_exprs
             .get(&qualified(module, &path.text()))
-            .or_else(|| self.const_exprs.get(&path.text()))?;
-        self.eval_const(expr, module, 32)
+            .or_else(|| self.const_exprs.get(&path.text()))
+        {
+            return self.eval_const(expr, module, 32);
+        }
+        // A `pub const` of the standard library, named by import or full
+        // path, is its value exactly like a program's own constant (D-115).
+        self.standard_constant_in(module, path)
+            .and_then(|c| c.int_value)
     }
 
     fn eval_const(&self, expr: &Expr, module: &[String], depth: usize) -> Option<i128> {
@@ -1217,6 +1223,71 @@ impl TypeTable {
         self.constants
             .get(&qualified(module, &path.text()))
             .or_else(|| self.constants.get(&path.text()))
+            .or_else(|| self.standard_constant_in(module, path).map(|c| &c.ty))
+    }
+
+    /// Resolve a standard-library constant the way `standard_in` resolves
+    /// a standard function: by its full path, or through a `use` of this
+    /// module (bare name, group member, or alias), with the `core::*`
+    /// bare-name alias for `pub` constants. A private constant resolves
+    /// only in its defining module's own context (a spliced body naming a
+    /// sibling); from a program it stays `E1004` (D-115).
+    fn standard_constant_in(
+        &self,
+        module: &[String],
+        path: &Path,
+    ) -> Option<&'static StandardConst> {
+        let table = standard_constants();
+        if path.segments.len() == 1 {
+            let name = &path.segments[0].name;
+            // The defining module's own context (a spliced standard body
+            // lowers under its module): a sibling constant resolves here
+            // whatever its visibility.
+            if let Some(c) = table.get(&qualified(module, name)) {
+                return Some(c);
+            }
+            // The bare `core::*` alias, inserted for `pub` constants only.
+            if let Some(c) = table.get(name) {
+                return Some(c);
+            }
+        } else if let Some(c) = table.get(&path.text()).filter(|c| c.public) {
+            return Some(c);
+        }
+        let segs: Vec<String> = path.segments.iter().map(|i| i.name.clone()).collect();
+        let first = segs.first()?;
+        for u in self
+            .uses
+            .get(module)
+            .into_iter()
+            .flatten()
+            .chain(self.uses.get(&Vec::new()).into_iter().flatten())
+        {
+            let Some(p) = &u.path else {
+                continue;
+            };
+            let last = p.segments.last().map(|i| i.name.as_str()).unwrap_or("");
+            let alias = u.alias.as_ref().map(|i| i.name.as_str()).unwrap_or(last);
+            if segs.len() == 1 && u.group.iter().any(|i| &i.name == first) {
+                if let Some(c) = table
+                    .get(&format!("{}::{first}", p.text()))
+                    .filter(|c| c.public)
+                {
+                    return Some(c);
+                }
+            }
+            if alias == first && u.hash.is_none() {
+                let mut parts = p
+                    .segments
+                    .iter()
+                    .map(|i| i.name.clone())
+                    .collect::<Vec<_>>();
+                parts.extend(segs.iter().skip(1).cloned());
+                if let Some(c) = table.get(&parts.join("::")).filter(|c| c.public) {
+                    return Some(c);
+                }
+            }
+        }
+        None
     }
 
     /// Resolve core/std signatures from the actual library files, rather than
@@ -1593,45 +1664,189 @@ fn qualified(module: &[String], name: &str) -> String {
     }
 }
 
+/// The library files the standard tables are built from: `module::path`
+/// keys over the same sources for signatures and constants alike.
+fn standard_sources() -> [(&'static str, &'static str); 12] {
+    [
+        (
+            "core::numeric",
+            include_str!("../../../stdlib/core/numeric.lat"),
+        ),
+        (
+            "core::option",
+            include_str!("../../../stdlib/core/option.lat"),
+        ),
+        (
+            "core::traits",
+            include_str!("../../../stdlib/core/traits.lat"),
+        ),
+        ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
+        ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
+        ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
+        ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
+        ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
+        (
+            "std::numeric",
+            include_str!("../../../stdlib/std/numeric.lat"),
+        ),
+        (
+            "std::search",
+            include_str!("../../../stdlib/std/search.lat"),
+        ),
+        ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
+        ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
+    ]
+}
+
 fn standard_signatures() -> &'static BTreeMap<String, FnSignature> {
     static STANDARD: std::sync::OnceLock<BTreeMap<String, FnSignature>> =
         std::sync::OnceLock::new();
     STANDARD.get_or_init(|| {
         let mut out = BTreeMap::new();
-        for (module, src) in [
-            (
-                "core::numeric",
-                include_str!("../../../stdlib/core/numeric.lat"),
-            ),
-            (
-                "core::option",
-                include_str!("../../../stdlib/core/option.lat"),
-            ),
-            (
-                "core::traits",
-                include_str!("../../../stdlib/core/traits.lat"),
-            ),
-            ("core::fmt", include_str!("../../../stdlib/core/fmt.lat")),
-            ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
-            ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
-            ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
-            ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
-            (
-                "std::numeric",
-                include_str!("../../../stdlib/std/numeric.lat"),
-            ),
-            (
-                "std::search",
-                include_str!("../../../stdlib/std/search.lat"),
-            ),
-            ("std::sim", include_str!("../../../stdlib/std/sim.lat")),
-            ("std::sort", include_str!("../../../stdlib/std/sort.lat")),
-        ] {
+        for (module, src) in standard_sources() {
             let parsed = lattice_parser::parse_program(0, src);
             collect_standard_items(module, &parsed.program.items, &mut out);
         }
         out
     })
+}
+
+/// A `pub const` of the standard library, under its full `module::NAME`
+/// key: its type everywhere, and its integer value where it has one
+/// (computed at collection, in the defining module's own context, so a
+/// constant defined from a sibling resolves without the program's table).
+#[derive(Clone)]
+pub struct StandardConst {
+    pub ty: Type,
+    pub int_value: Option<i128>,
+    /// A `pub` constant is the interface: it resolves by import, by full
+    /// path, and (for `core::*`) by bare name. A private one is in the
+    /// table only so a spliced body can name its own module's constants —
+    /// from a program it stays `E1004`.
+    pub public: bool,
+}
+
+fn standard_constants() -> &'static BTreeMap<String, StandardConst> {
+    static STANDARD: std::sync::OnceLock<BTreeMap<String, StandardConst>> =
+        std::sync::OnceLock::new();
+    STANDARD.get_or_init(|| {
+        let mut out = BTreeMap::new();
+        for (module, src) in standard_sources() {
+            let parsed = lattice_parser::parse_program(0, src);
+            let mut file_consts: BTreeMap<String, Expr> = BTreeMap::new();
+            collect_file_const_exprs(module, &parsed.program.items, &mut file_consts);
+            collect_standard_consts(module, &parsed.program.items, &file_consts, &mut out);
+        }
+        out
+    })
+}
+
+/// Every `const` of one library file (any visibility), by qualified and by
+/// bare name — the map a sibling reference inside the file evaluates over.
+fn collect_file_const_exprs(module: &str, items: &[Item], out: &mut BTreeMap<String, Expr>) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Const(c) => {
+                let name = c.name.name.clone();
+                out.entry(format!("{module}::{name}"))
+                    .or_insert_with(|| c.value.clone());
+                out.entry(name).or_insert_with(|| c.value.clone());
+            }
+            ItemKind::Mod(m) => {
+                if let Some(inner) = &m.items {
+                    collect_file_const_exprs(&format!("{module}::{}", m.name.name), inner, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_standard_consts(
+    module: &str,
+    items: &[Item],
+    file_consts: &BTreeMap<String, Expr>,
+    out: &mut BTreeMap<String, StandardConst>,
+) {
+    for item in items {
+        match &item.kind {
+            ItemKind::Const(c) => {
+                let name = c.name.name.clone();
+                let int_value = eval_standard_const(&c.value, module, file_consts, 32);
+                let entry = StandardConst {
+                    ty: c.ty.clone(),
+                    int_value,
+                    public: item.vis == Vis::Pub,
+                };
+                if entry.public && module.starts_with("core::") && module.matches("::").count() == 1
+                {
+                    // The bare-name reach `core::*` functions have
+                    // (`collect_standard_items`): spliced bodies name their
+                    // own module's constants bare, and a program may too.
+                    out.entry(name.clone()).or_insert_with(|| entry.clone());
+                }
+                out.insert(format!("{module}::{name}"), entry);
+            }
+            ItemKind::Mod(m) => {
+                if let Some(inner) = &m.items {
+                    collect_standard_consts(
+                        &format!("{module}::{}", m.name.name),
+                        inner,
+                        file_consts,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `eval_const` over one library file's own constants: the same fragment,
+/// the same depth limit, sibling names resolved inside the file.
+fn eval_standard_const(
+    expr: &Expr,
+    module: &str,
+    consts: &BTreeMap<String, Expr>,
+    depth: usize,
+) -> Option<i128> {
+    if depth == 0 {
+        return None;
+    }
+    match &expr.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => eval_standard_const(expr, module, consts, depth - 1)?.checked_neg(),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let a = eval_standard_const(lhs, module, consts, depth - 1)?;
+            let b = eval_standard_const(rhs, module, consts, depth - 1)?;
+            match op {
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b),
+                BinOp::Rem => a.checked_rem(b),
+                _ => None,
+            }
+        }
+        ExprKind::Cast { expr, .. } => eval_standard_const(expr, module, consts, depth - 1),
+        ExprKind::Path { path, args } => {
+            if let Some((_, value)) = crate::lower::primitive_bound(path, args) {
+                return Some(value);
+            }
+            if !args.is_empty() {
+                return None;
+            }
+            let text = path.text();
+            let sibling = consts
+                .get(&text)
+                .or_else(|| consts.get(&format!("{module}::{text}")))?;
+            eval_standard_const(sibling, module, consts, depth - 1)
+        }
+        _ => None,
+    }
 }
 
 /// Parse the standard declarations needed by layout and trait signatures.
