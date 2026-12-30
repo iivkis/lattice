@@ -7,8 +7,8 @@
 # single `cargo test -p … --test …` / one `lat run`), and run this once before a
 # commit.
 #
-#   scripts/gates.sh            all gates (~2 minutes warm)
-#   scripts/gates.sh --quick    the cheap subset (~15 s): build, fmt, clippy,
+#   scripts/gates.sh            all gates (~100 s warm, 2-core sandbox)
+#   scripts/gates.sh --quick    the cheap subset (~25 s warm): build, fmt, clippy,
 #                               VM unit tests, audit-repo, native-check
 #   GATE_TIMEOUT=60 ...         per-step limit (default 240 s); a step that hits
 #                               it stops the run, because a hung binary pins a
@@ -24,32 +24,24 @@
 # minutes; the ceiling is now inside `run()`, so a caller that passes 600 is
 # refused with the reason instead of being obeyed.
 #
-# The profile of the full run on this machine (2 cores, warm target directory),
-# so the cost is not a surprise. After the suite runner was deduplicated and
-# parallelised:
+# The profile of the full run (2 cores, warm target directory), so the cost
+# is not a surprise. Measured 2026-12-30 in the sandbox, after the dev
+# profile moved to `opt-level = 1` (root `Cargo.toml`): 101 s total —
+# workspace tests 48 s (every CLI test spawns a `lat` process; at
+# `opt-level = 0` the same step measured 159 s on this machine, the
+# `derive` binary alone 5.3 s -> 1.5 s, one `lat run scripts/vecbuf.lat`
+# 110 ms -> 53 ms), semantic suites 19 s, clippy 16 s, cli-inventory 8 s,
+# the rest ≤ 3 s each. `--quick` is 25 s warm here (clippy dominates it).
+# The suite runner deduplication (67 checks over 38 distinct targets, each
+# run once on a pool of `LAT_SUITE_JOBS` workers, default one per core) and
+# the dropped duplicate VM-only run are already in these numbers; on the
+# author's hardware the pre-`opt-level = 1` warm run measured 89 s.
 #
-#   workspace tests    ~55 s   every CLI test spawns a `lat` process (it also
-#                              runs the VM unit tests, so the full profile does
-#                              not run them twice); the test
-#                              binaries already run two at a time (`cargo test`
-#                              defaults to one thread per core, which measures at
-#                              the floor here: `--test-threads=1/2/4/8` on
-#                              `--test derive` is 20.0/9.7/10.9/10.4 s)
-#   semantic suites    ~23 s   was ~190 s before the runner deduplicated the
-#                              targets: the 33 suites name 67 checks over 38
-#                              distinct targets, so each target now runs once
-#                              and the checks run on a pool of `LAT_SUITE_JOBS`
-#                              workers (default: one per core, `1` = serial)
-#   vm unit tests        ~7 s   (quick profile only)
-#   cli-inventory        ~6 s
-#   build                ~4 s
-#   audit/native/cross/conformance/fmt   ≤ 2 s each
-#
-# Full profile warm, measured after the duplicate VM run was dropped: 89 s total
-# (build 1 s, fmt 1 s, clippy 1 s, workspace tests 54 s, audit/native/cross ≤ 2 s
-# each, semantic suites 23 s, cli-inventory 6 s, conformance ≤ 1 s).
-#
-# A cold target directory adds the build: ~2 min for the workspace in debug.
+# A cold target directory adds the compile: ~100 s for
+# `cargo build --workspace` and ~175 s to compile and link every test
+# target in the sandbox — the cold workspace-test step (compile + run)
+# lands at ~225 s, under the 300 s ceiling. (At `opt-level = 0` on the
+# author's hardware that step was 151 s: 87 s of `rustc`, 64 s of running.)
 # A run that is much slower than this is not the gate set — check for leftovers
 # first (`ps -eo pid,etimes,pcpu,args --sort=-pcpu | head`). Two orphaned test
 # binaries from a killed run have been observed holding both cores at 80 % and
@@ -57,10 +49,7 @@
 #
 # What is *not* free: the two heavy steps run the same targets twice by design
 # (`cargo test --workspace` for every target, then the §16 suites for their own
-# evidence), and both saturate two cores, so overlapping them buys nothing. The
-# remaining lever is building the tool at `opt-level = 1`, which makes each `lat`
-# invocation ~3x faster (40 ms -> 14 ms on `scripts/vecbuf.lat`) but needs a
-# separate profile and target directory, so it is not on by default.
+# evidence), and both saturate two cores, so overlapping them buys nothing.
 #
 # Targeted alternatives while iterating (what to reach for instead):
 #   cargo test --offline -p lattice-vm --lib strbuf       # one module, < 1 s
