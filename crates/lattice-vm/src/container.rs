@@ -55,7 +55,7 @@ pub fn payload_of_source(source: &str) -> Vec<u8> {
 /// A payload carrying a decode-ready LIR program (`lattice_lir::payload`).
 ///
 /// It is the same container, the same claims and the same mask: only the kind of
-/// payload changes (`docs/DIRECTION.md` §11, D-95). The kind line sits inside the
+/// payload changes (`docs/design/DIRECTION.md` §11, D-95). The kind line sits inside the
 /// `FORMAT_VERSION=3` payload that §11.4 reserves, and it cannot collide with a
 /// source payload: no program's first line is `LATTICE_LIR=…`, because that is not
 /// Lattice syntax.
@@ -80,7 +80,7 @@ pub enum Payload<'a> {
 /// The LIR form is decoded and *verified* here, because the decode alone answers
 /// "can these bytes be read", not "is this a program": `lattice_lir::payload::verify`
 /// is the trust step for this form, and a caller that ran a program without it
-/// would be trusting the sender (`docs/BENCH.md` §2.16).
+/// would be trusting the sender (`docs/perf/BENCH.md` §2.16).
 pub fn payload_of(bytes: &[u8]) -> Result<Payload<'_>, Diagnostic> {
     let Some(rest) = bytes.strip_prefix(PAYLOAD_VERSION) else {
         return Err(bundle_error(

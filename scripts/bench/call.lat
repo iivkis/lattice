@@ -1,8 +1,8 @@
 // Benchmark: a loop whose body calls a function. This is the shape J3 exists
-// for (`docs/JIT.md`): the loop reaches a cycle, so the second executor enters
+// for (`docs/perf/JIT.md`): the loop reaches a cycle, so the second executor enters
 // it, but every iteration also has to leave the machine code for a call. What
 // that costs — and whether the interpreter's own call arm is the right thing to
-// delegate to — is the question `docs/BENCH.md` §2.22 answers.
+// delegate to — is the question `docs/perf/BENCH.md` §2.22 answers.
 //
 // The callee is deliberately the cheapest possible one: one `u64` argument, one
 // `u64` result, one addition. A more expensive callee would only hide the cost

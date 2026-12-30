@@ -1116,7 +1116,7 @@ pub const ATTRIBUTES: &[&str] = &[
     "example",
     "builtin",
     // `#[provider(k)]` on a trait: the trait is the provider trait of capability
-    // kind `k` (`docs/TESTABILITY.md` §2a). The name is declared rather than
+    // kind `k` (`docs/design/TESTABILITY.md` §2a). The name is declared rather than
     // derived from the kind, because the library already spells them differently
     // (`rand` → `Draw`).
     "provider",

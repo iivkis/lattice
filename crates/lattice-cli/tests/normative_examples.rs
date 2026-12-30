@@ -100,7 +100,7 @@ fn first_code(path: &Path) -> String {
 #[test]
 fn normative_examples_have_current_frontend_verdicts() {
     let spec_path =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/LATTICE_v3.0.6_SPEC.md");
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/spec/LATTICE_v3.0.6_SPEC.md");
     let spec = std::fs::read_to_string(spec_path).expect("read normative specification");
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("lat-normative-examples");
     std::fs::create_dir_all(&dir).unwrap();

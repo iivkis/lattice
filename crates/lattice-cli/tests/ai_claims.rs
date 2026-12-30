@@ -1,4 +1,4 @@
-//! The three pillars of `docs/AI.md`, held to the tree.
+//! The three pillars of `docs/design/AI.md`, held to the tree.
 //!
 //! The document makes claims about what this compiler does *today*: a cost
 //! clause that does not grow with its loop is refused and one that does grow is
@@ -7,7 +7,7 @@
 //! in its cost parses. A document that says "checked"
 //! while the checker stays silent reads like an answer, so each claim has a case
 //! here. When one of these starts failing, the right move is to fix
-//! `docs/AI.md` §2 — that is the whole point: the framing is measurable.
+//! `docs/design/AI.md` §2 — that is the whole point: the framing is measurable.
 //!
 //! Measured 2026-12-29 against commit `893be66`; §2.1 re-measured after stage B
 //! (D-109), when the first of its two rows became a refusal.
@@ -50,7 +50,7 @@ fn a_budget_can_be_stated() {
     let out = check("matmul-shape", MATMUL_SHAPE);
     assert!(
         out.status.success(),
-        "docs/AI.md §2.1 says a matmul-shaped signature with `time <= m * k * n` \
+        "docs/design/AI.md §2.1 says a matmul-shaped signature with `time <= m * k * n` \
          checks clean; it no longer does — fix the document or the refusal: {}",
         text(&out)
     );
@@ -103,7 +103,7 @@ fn a_growing_bound_is_not_proved_yet() {
     let out = check("growing-budget", GROWING_BUDGET);
     assert!(
         out.status.success(),
-        "docs/AI.md §2.1 records that a `cost` which mentions the parameter is \
+        "docs/design/AI.md §2.1 records that a `cost` which mentions the parameter is \
          accepted without proof, and that a call's cost is not substituted. If \
          that changed, the document is out of date (and the news is good): {}",
         text(&out)
@@ -123,7 +123,7 @@ fn a_quantified_arithmetic_property_is_proved() {
     let out = check("forall-arithmetic", QUANTIFIED_ARITHMETIC);
     assert!(
         out.status.success(),
-        "docs/AI.md §2.2 says the arithmetic quantifier fragment is proved: {}",
+        "docs/design/AI.md §2.2 says the arithmetic quantifier fragment is proved: {}",
         text(&out)
     );
 }

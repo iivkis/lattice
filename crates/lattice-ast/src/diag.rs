@@ -68,7 +68,7 @@ pub enum ErrorCode {
     Disconnected,
     TrapSite,
     /// §8 `E7014 TYPE_FORM`: a signature/field type is neither atomic nor an
-    /// applied `type` name (`docs/TYPES.md` §3 B).
+    /// applied `type` name (`docs/design/TYPES.md` §3 B).
     TypeForm,
     // E8xxx
     Bundle,

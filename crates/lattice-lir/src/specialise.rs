@@ -1,6 +1,6 @@
 //! Compile-time specialisation of erased LIR.
 //!
-//! The first entry here is `S1` from `docs/SPECIALISATION.md`: a literal that
+//! The first entry here is `S1` from `docs/design/SPECIALISATION.md`: a literal that
 //! only ever feeds a binary operation becomes part of that operation
 //! (`LirInstr::BinK`), instead of being materialised in a slot by a `Const` that
 //! the interpreter then dispatches, writes and reads.
@@ -170,7 +170,7 @@ fn term_reads(term: &LirTerm) -> Vec<LirValue> {
 
 /// Inline a region whose whole body is one pure instruction into each of its
 /// predecessors, so the edge into it stops being an edge (`S2` in
-/// `docs/SPECIALISATION.md`).
+/// `docs/design/SPECIALISATION.md`).
 ///
 /// The shape this targets is the one every `while` loop erases to: a header
 /// region whose only instruction is the comparison and whose terminator is the

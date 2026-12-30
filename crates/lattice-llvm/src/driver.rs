@@ -978,7 +978,7 @@ pub fn build(
     let mut cmd = Command::new(clang);
     // Optimise what we emit. Without a flag clang compiles at `-O0`, so every
     // native artefact this backend produced was unoptimised code: the measured
-    // price was 1.6-2.9x on `arith`, `structure` and `vec` (`docs/BENCH.md` §3,
+    // price was 1.6-2.9x on `arith`, `structure` and `vec` (`docs/perf/BENCH.md` §3,
     // item 4), which is the difference between "native is the fast path" and
     // "native is a different slow path". The reason `-O` was absent was never a
     // decision, and the one defect that lived here - D-91, an `alloca` inside a

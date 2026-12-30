@@ -48,7 +48,7 @@ pub const NAMES_ONLY: &[&str] = &[
 ];
 
 /// The normative domain constants (§2.4, §1.3.7), in the order printed by
-/// `lat hash --domain constants` and checked against `docs/constants.md`.
+/// `lat hash --domain constants` and checked against `docs/tools/constants.md`.
 pub fn constants_table() -> Vec<(&'static str, String)> {
     vec![
         ("FORMAT_VERSION", lattice_ast::FORMAT_VERSION.to_string()),
@@ -723,9 +723,9 @@ pub fn audit_repo(root: &Path) -> AuditReport {
                 .count()
         })
         .unwrap_or(0);
-    // 8. Binary domain constants agree with docs/constants.md (§2.4, §13).
+    // 8. Binary domain constants agree with docs/tools/constants.md (§2.4, §13).
     let expected = constants_table();
-    let doc = std::fs::read_to_string(root.join("docs/constants.md")).unwrap_or_default();
+    let doc = std::fs::read_to_string(root.join("docs/tools/constants.md")).unwrap_or_default();
     let mismatches: Vec<String> = expected
         .iter()
         .filter(|(name, value)| {
@@ -736,7 +736,7 @@ pub fn audit_repo(root: &Path) -> AuditReport {
         .collect();
     report.checks.push(Check {
         id: "domain-constants",
-        claim: "binary domain constants agree with docs/constants.md (§2.4, §1.3.7)".into(),
+        claim: "binary domain constants agree with docs/tools/constants.md (§2.4, §1.3.7)".into(),
         ok: mismatches.is_empty(),
         detail: if mismatches.is_empty() {
             format!("{} constants agree", expected.len())
@@ -868,7 +868,7 @@ mod tests {
             "crates/lattice-parser/Cargo.toml",
             "[package]\nname = \"lattice-parser\"\n\n[dependencies]\nlattice-ast.workspace = true\n",
         );
-        t.write("docs/constants.md", &constants_doc());
+        t.write("docs/tools/constants.md", &constants_doc());
         for i in 0..10 {
             t.write(&format!("corpus/min/{i:02}.lat"), "fn f() {}\n");
         }

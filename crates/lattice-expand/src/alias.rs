@@ -1,6 +1,6 @@
 //! `type` aliases: a name for a type, expanded before anything looks at types.
 //!
-//! `docs/TYPES.md` §3 B states the promise this module implements: an alias
+//! `docs/design/TYPES.md` §3 B states the promise this module implements: an alias
 //! *names* a type rather than hiding it, so `` — the program that writes
 //! `OptionU64` and the program that writes `Option[u64]` are one program, with
 //! one Core and one `#H`. That is what makes `lat format --types` allowed to

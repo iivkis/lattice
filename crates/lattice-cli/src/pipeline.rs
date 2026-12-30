@@ -265,10 +265,10 @@ pub struct Options {
     pub budget_steps: u64,
     /// `[solver] local_context`: how many facts one obligation may be built
     /// over. Past this the obligation is refused with the place to split it,
-    /// before the solver is asked (D-72, §3.3 of `docs/DIRECTION.md`).
+    /// before the solver is asked (D-72, §3.3 of `docs/design/DIRECTION.md`).
     pub local_context: usize,
     /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
-    /// (`docs/TYPES.md` §3 B).
+    /// (`docs/design/TYPES.md` §3 B).
     pub type_budget: usize,
     /// `[quality] providers = "strict"`: roots must provide every kind they
     /// transitively need (`E3005/UNPROVIDED` otherwise).

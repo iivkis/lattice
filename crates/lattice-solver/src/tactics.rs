@@ -213,7 +213,7 @@ fn solve_inner(ob: &Obligation) -> SolveOutcome {
     }
 }
 
-/// Discharge log for the ordering experiment (`docs/ML.md` A): one JSON line
+/// Discharge log for the ordering experiment (`docs/design/ML.md` A): one JSON line
 /// per obligation when `LAT_SOLVE_LOG=<path>` is set, nothing otherwise. The
 /// log never changes a verdict - the matrix below is computed after the real
 /// solve, standalone, and only recorded. Counterfactual by construction: any
@@ -236,7 +236,7 @@ fn solve_log() -> Option<&'static std::sync::Mutex<std::io::LineWriter<std::fs::
         .as_ref()
 }
 
-/// Feature schema v1 (`docs/ML.md` §2): all integers, extracted from the goal
+/// Feature schema v1 (`docs/design/ML.md` §2): all integers, extracted from the goal
 /// alone. A ranker adopted from this experiment consumes exactly this vector.
 const SOLVE_FEATURES: [&str; 17] = [
     "n_hyp",
@@ -307,7 +307,7 @@ fn goal_features(ob: &Obligation) -> [u64; 17] {
 }
 
 /// FNV-1a over the goal's canonical structure: the group-split key for the
-/// offline experiment (`docs/ML.md` §2). Stable across runs and processes,
+/// offline experiment (`docs/design/ML.md` §2). Stable across runs and processes,
 /// unlike `DefaultHasher`.
 fn goal_key(ob: &Obligation) -> String {
     let goal = &ob.goal;

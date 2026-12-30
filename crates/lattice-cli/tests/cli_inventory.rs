@@ -1,4 +1,4 @@
-//! The §15.2 inventory (`docs/cli-inventory.md`) is measured, not described.
+//! The §15.2 inventory (`docs/tools/cli-inventory.md`) is measured, not described.
 //!
 //! Every row of that file is one assertion here: a command or flag the document
 //! calls *present* has to work, and one it calls *absent* has to be rejected
@@ -44,7 +44,7 @@ pub fn t_add() -> bool
 }
 "#;
 
-const DOC: &str = include_str!("../../../docs/cli-inventory.md");
+const DOC: &str = include_str!("../../../docs/tools/cli-inventory.md");
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Cmd {
@@ -168,7 +168,7 @@ fn the_categories_are_a_partition() {
     ] {
         assert!(
             DOC.contains(&line),
-            "docs/cli-inventory.md does not state `{line}`"
+            "docs/tools/cli-inventory.md does not state `{line}`"
         );
     }
 }

@@ -329,7 +329,7 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
         };
         // The payload decides whether the frontend runs at all: a LIR payload was
         // decoded and linearly verified by the container, so there is nothing to
-        // analyse and nothing to re-derive (`docs/BENCH.md` §2.16).
+        // analyse and nothing to re-derive (`docs/perf/BENCH.md` §2.16).
         return match lattice_vm::container::payload_of(&container.payload) {
             Ok(lattice_vm::container::Payload::Source(src)) => {
                 let a = pipeline::analyze(path, src, &opts);
@@ -535,7 +535,7 @@ fn core_program_hash(core: &lattice_ast::core::CoreProgram, providers: &[String]
     lattice_ast::hash::domain_hash(lattice_ast::DOMAIN_CANON, strs.join("|").as_bytes()).hex
 }
 
-/// The provider set a program names (`docs/TESTABILITY.md` §2 rule 4):
+/// The provider set a program names (`docs/design/TESTABILITY.md` §2 rule 4):
 /// `kind=WrittenPath` per `provides` entry on any root, sorted and deduped.
 /// The spelling is the written clause expression (Block 8) — conservative in
 /// the safe direction: two spellings of one provider hash differently rather
@@ -784,8 +784,8 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
     };
     // The payload is the executable program, not the source it was derived from:
     // a reader then decodes and validates linearly instead of running the frontend
-    // (`docs/BENCH.md` §2.16). The container, the claims and the mask are the same
-    // for both forms (`docs/DIRECTION.md` §11).
+    // (`docs/perf/BENCH.md` §2.16). The container, the claims and the mask are the same
+    // for both forms (`docs/design/DIRECTION.md` §11).
     let payload = match lattice_vm::container::payload_of_lir(&lir) {
         Ok(p) => p,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
@@ -1506,7 +1506,7 @@ fn cmd_test_acceptance(suite: &str, numbers: &[usize], json: bool) -> Result<i32
 ///
 /// `All` is the default: the project has three ways to answer the same question —
 /// the interpreter, the interpreter with machine code on, and the native backend —
-/// and a test nobody compared is a test that was not verified (docs/DIRECTION.md
+/// and a test nobody compared is a test that was not verified (docs/design/DIRECTION.md
 /// §3.1, D-70). Leaving one of the three out has to be an explicit request.
 ///
 /// The single-executor modes are not a weakening of that rule: `vm` is the
@@ -1649,7 +1649,7 @@ fn jit_verdict(name: &str, jit: &Option<VmAnswer>, steps: u64) -> Verdict {
 /// One executor's answer, normalized so that three of them can be compared
 /// pairwise: did it pass, what did it print, and — when it rejected — which
 /// diagnostic. The diagnostic is compared by code, subcode and message because a
-/// trap is an answer too (`docs/JIT.md` §7): an overflow that machine code wraps
+/// trap is an answer too (`docs/perf/JIT.md` §7): an overflow that machine code wraps
 /// and the interpreter traps is a divergence, not a difference of reporting.
 struct Observed {
     executor: &'static str,
@@ -2079,7 +2079,7 @@ impl NativeSide {
     /// function of the program, the triple and the FP contract: the third executor
     /// is the expensive one (≈285 ms of a 305 ms `lat test`, all of it clang), and
     /// paying it once per distinct program instead of once per run is a cost fix,
-    /// not a weaker comparison (`docs/JIT.md` §7.2).
+    /// not a weaker comparison (`docs/perf/JIT.md` §7.2).
     fn prepare(
         a: &pipeline::Analyzed,
         lir: &LirProgram,
@@ -2293,7 +2293,7 @@ impl NativeSide {
         // signatures, so the *linked executable* is cacheable too. That is what
         // makes the third executor free on a re-run: a gate that runs the same
         // program twice pays clang once, and an unchanged test file pays it never
-        // (`docs/JIT.md` §7.2).
+        // (`docs/perf/JIT.md` §7.2).
         let key = lattice_ast::hash::hash_bytes(
             format!("{}\0{}\0{}", self.clang.display(), self.key, src).as_bytes(),
         )
@@ -2541,7 +2541,7 @@ fn cmd_test_source(args: &Args, suite: &str, suite_index: Option<usize>) -> Resu
         let mut vm_printed: (Vec<u8>, Vec<u8>) = (Vec::new(), Vec::new());
         // The interpreter is the oracle, so its machine says so: machine code is
         // on by default and a VM that quietly ran it would be comparing the
-        // second executor against itself (`docs/JIT.md` §7).
+        // second executor against itself (`docs/perf/JIT.md` §7).
         let vm = if backend.runs_vm() {
             let mut machine = lattice_vm::machine::Machine::new(&lir).with_caps(rs.caps.clone());
             machine.disable_jit();
@@ -2660,7 +2660,7 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
         // The middle layer, made observable: Core → LIR is where ghost erasure
         // can drop a value the backend still needs (D-28). `format --ssmf` shows
         // Core, `build` shows LLVM; without this there was no way to see the
-        // layer in between except `LAT_DUMP_ERASE` on stderr (`docs/DEBUGGING.md`).
+        // layer in between except `LAT_DUMP_ERASE` on stderr (`docs/tools/DEBUGGING.md`).
         let (lir, templates) = match erase_for_view(&a) {
             Ok(value) => value,
             Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
@@ -2871,7 +2871,7 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
 }
 
 /// `--types --write` may not write a rewrite it cannot prove
-/// (`docs/TYPES.md` §3 C item 2). The proof is the one the mode promises: the
+/// (`docs/design/TYPES.md` §3 C item 2). The proof is the one the mode promises: the
 /// rewritten program has the same SSMF, byte for byte, and `lat check` is still
 /// clean. When either fails, the alias edits are dropped and every finding is
 /// reported with the reason — a refusal, not a silent partial rewrite.
@@ -2968,7 +2968,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         return Ok(OK);
     }
     let src = std::fs::read_to_string(&path).map_err(|e| io_error(&path, "read", &e))?;
-    // `--derived` / `--contracts` are the *semantic* modes (`docs/TYPES.md` §3
+    // `--derived` / `--contracts` are the *semantic* modes (`docs/design/TYPES.md` §3
     // D/E): they write the parts the pipeline already knows into the source. The
     // default path stays the token-stream formatter, which by construction only
     // moves whitespace.
@@ -2993,7 +2993,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
             // Only a change the mode is willing to make is a rejection: a
             // finding it has already refused to name (``blocked``) is reported
             // above, but `--check` may not demand a rewrite the same run would
-            // decline to write (`docs/TYPES.md` §3 C item 2).
+            // decline to write (`docs/design/TYPES.md` §3 C item 2).
             let findings = outcome.changes.len()
                 + outcome.types.iter().filter(|f| f.blocked.is_none()).count();
             if findings == 0 {
@@ -3004,7 +3004,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
                 "FORMAT",
                 format!(
                     "`{path}` is not in the normal form: {} change(s) and {} type finding(s) \
-                     (`constraints` in docs/TYPES.md §3 B/C)",
+                     (`constraints` in docs/design/TYPES.md §3 B/C)",
                     outcome.changes.len(),
                     outcome.types.len()
                 ),

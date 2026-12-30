@@ -11341,7 +11341,7 @@ impl<'a> Lowerer<'a> {
                     "`.await` needs an executor, and no leg of this build attaches one \
                      (D-104): the poll erases to `PollPending`, the machine returns `pending`, \
                      and the next poll never happens. Run the work synchronously, or wait for \
-                     the suspension driver named in `docs/WEB.md` P4",
+                     the suspension driver named in `docs/design/WEB.md` P4",
                 )
                 .with_subcode("SUSPEND_UNEXECUTED"))
             }
@@ -12001,7 +12001,7 @@ impl<'a> Lowerer<'a> {
     ///
     /// An element that owns a value is refused: replacing it would have to run
     /// the element's `Free` first, and the runtime cannot call a program's glue
-    /// (`docs/BENCH.md` §2.24 records the same boundary for `Vec`'s `drop`).
+    /// (`docs/perf/BENCH.md` §2.24 records the same boundary for `Vec`'s `drop`).
     fn lower_vector_element_assign(
         &mut self,
         root: &str,

@@ -363,7 +363,7 @@ impl QualityProfile {
 }
 
 /// `[quality] providers`: how strictly a root must name a provider for every
-/// capability kind it transitively needs (`docs/TESTABILITY.md` §2 rules 4
+/// capability kind it transitively needs (`docs/design/TESTABILITY.md` §2 rules 4
 /// and 6, SPEC §4.4). `open` is the clause checked at every root and nothing
 /// more — a kind may still be reached with a real `&Cap[k]` token. `strict`
 /// rejects a root (`E3005/UNPROVIDED`) whose transitive needs include a kind
@@ -462,7 +462,7 @@ pub struct Manifest {
     /// `[quality] fp`: `strict` (default) or `fast` (§11.3, D-84).
     pub fp: FpContract,
     /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
-    /// (`docs/TYPES.md` §3 B). A package that raises it is declaring that it
+    /// (`docs/design/TYPES.md` §3 B). A package that raises it is declaring that it
     /// accepts type text a reader has to parse rather than read.
     pub type_budget: usize,
     /// `[quality] providers`: `open` (default) or `strict` — see
@@ -499,12 +499,12 @@ pub struct Manifest {
 /// The number is a *budget*, not a heuristic: the obligation pipeline already
 /// attaches only the cone of influence of the goal (D-68), so a neighbourhood
 /// this large is not "a big function" — it is a goal whose proof would have to
-/// read a stretch of the program, which is what §3.3 of `docs/DIRECTION.md`
+/// read a stretch of the program, which is what §3.3 of `docs/design/DIRECTION.md`
 /// calls a defect of the obligation rather than a hard program.
 pub const DEFAULT_LOCAL_CONTEXT: usize = 64;
 
 /// Default `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
-/// (`docs/TYPES.md` §3 B).
+/// (`docs/design/TYPES.md` §3 B).
 ///
 /// Twenty-four tokens is twice what a signature carries before the reader starts
 /// parsing instead of reading: the longest composite this repository writes is
@@ -1483,7 +1483,7 @@ version = "v2.1.0"
 
     #[test]
     fn providers_mode_enters_both_hashes() {
-        // Rule 4 (`docs/TESTABILITY.md` §2): the provider discipline is part of
+        // Rule 4 (`docs/design/TESTABILITY.md` §2): the provider discipline is part of
         // the program's identity and of the lock's fingerprint — a lock cut
         // under `open` must not silently govern a `strict` package.
         let open = Manifest::parse("[package]\nname = \"d\"\nedition = \"3.0.6\"\n").unwrap();

@@ -7,7 +7,7 @@ below. A clean result and a rejection are both useful: they pin the behaviour
 that must not change silently.
 
 The normative §14 programs remain in
-[`docs/LATTICE_v3.0.6_SPEC.md`](../docs/LATTICE_v3.0.6_SPEC.md). The integration
+[`docs/spec/LATTICE_v3.0.6_SPEC.md`](../docs/spec/LATTICE_v3.0.6_SPEC.md). The integration
 test `crates/lattice-cli/tests/normative_examples.rs` extracts their current
 `lat` blocks directly from that document and records the current frontend
 verdict. For the policy-root convention only, the test adds root `pub` in memory;

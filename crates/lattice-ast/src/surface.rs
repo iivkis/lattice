@@ -373,7 +373,7 @@ pub struct Clauses {
     pub cost: Vec<CostBound>,
     pub meas: Option<(Box<Expr>, String)>,
     /// `provides(k = path, …)` — a root names what serves a capability kind
-    /// (§4.4, `docs/TESTABILITY.md` §2a). Only a root may write it, and only
+    /// (§4.4, `docs/design/TESTABILITY.md` §2a). Only a root may write it, and only
     /// for a kind it declares in its own `eff`.
     pub provides: Vec<Provide>,
     pub span: Span,

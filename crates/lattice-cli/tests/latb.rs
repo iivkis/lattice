@@ -1,7 +1,7 @@
 //! `lat build --target lbc` and `lat run x.latb` (§11.4, §15.2): the producer and
 //! the consumer of the VM's own artifact.
 //!
-//! The payload is the executable LIR program (`docs/BENCH.md` §2.16), so the trust
+//! The payload is the executable LIR program (`docs/perf/BENCH.md` §2.16), so the trust
 //! step is linear: the container decodes it, re-encodes it to prove the bytes are
 //! canonical, recomputes each function's content address, and validates SSA, edges,
 //! types and the aggregate table (`lattice_lir::payload::verify`). The `lir_hash`

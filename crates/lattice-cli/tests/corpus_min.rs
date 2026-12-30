@@ -72,7 +72,7 @@ fn minimal_reproductions_pin_their_cause() {
         // D-87 P0: §7.1 surface is refused instead of lowered to `Op::Ghost`.
         ("min/raw_escape_refused.lat", "E5001:RAW_ESCAPE"),
         ("min/cap_in_stream_state.lat", "clean"),
-        // docs/AI.md stage B (D-109): a flat bound over a parameter loop is a
+        // docs/design/AI.md stage B (D-109): a flat bound over a parameter loop is a
         // growth claim that is false, so `time` and `work` are refused; the same
         // body with `time <= n` is accepted, in the same file.
         ("min/cost_unbounded.lat", "E4007:COST_UNBOUNDED"),

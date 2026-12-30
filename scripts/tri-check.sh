@@ -4,7 +4,7 @@
 #
 # `lat test --backend all` compares the three on `#[test]` functions, but a test
 # whose body has no loop never enters machine code, so the comparison there is
-# vacuous — and `docs/JIT.md` §7 says what the project thinks of a comparison that
+# vacuous — and `docs/perf/JIT.md` §7 says what the project thinks of a comparison that
 # did not happen (D-70). This script is the gate form of the guarantee on programs
 # that *do* enter machine code: for every benchmark in `scripts/bench/` it runs the
 # same program three ways and compares stdout byte for byte:
@@ -36,7 +36,7 @@ work=$(mktemp -d "${TMPDIR:-/tmp}/lat-tri.XXXXXX") || exit 2
 trap 'rm -rf "$work"' EXIT
 
 # name:argument — the sizes are small on purpose: this gate asks "same answer",
-# not "how fast", and the numbers live in docs/BENCH.md.
+# not "how fast", and the numbers live in docs/perf/BENCH.md.
 PROGRAMS=(
     "arith:20000"
     "fib:20"
@@ -51,7 +51,7 @@ PROGRAMS=(
 
 # The benchmarks whose loops the second executor actually compiles. Empty would
 # mean the whole gate is comparing the interpreter with itself.
-# `fib` joined this list with J5 (`docs/JIT.md` §6, `docs/BENCH.md` §2.29): the
+# `fib` joined this list with J5 (`docs/perf/JIT.md` §6, `docs/perf/BENCH.md` §2.29): the
 # recursion used to run in the interpreter because entering a body without a loop
 # in it cost more than it saved, and a machine call is what changed that. It is
 # here so that a future refusal of `fib` is a failure of this script, not a line

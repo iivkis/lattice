@@ -21,7 +21,7 @@ const ERASE: &str = include_str!("../../lattice-lir/src/erase.rs");
 
 /// Variants the spec names as lowering-internal forms that no lowering produces
 /// yet. Each entry is a named gap in D-10, not a licence: the list may only
-/// shrink. `arr_len_set` is `docs/LATTICE_v3.0.6_SPEC.md:727` (`DynArr` repack);
+/// shrink. `arr_len_set` is `docs/spec/LATTICE_v3.0.6_SPEC.md:727` (`DynArr` repack);
 /// `inject` is `:731`, the sum-injection dual of `project`, which *is* erased.
 const DECLARED_BUT_UNERASED: &[&str] = &["ArrLenSet", "Inject"];
 

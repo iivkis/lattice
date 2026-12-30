@@ -36,5 +36,5 @@ pub const ARENA_ALIGN: usize = 64;
 /// representation or the capacity shrinks, and a benchmark that used to fit in the
 /// old arena would start trapping on `E5005` for a change that made it smaller.
 /// Eight MiB is the headroom the two vector benchmarks need at their documented
-/// sizes (`docs/BENCH.md` §4).
+/// sizes (`docs/perf/BENCH.md` §4).
 pub const ARENA_BYTES: usize = 8 << 20;

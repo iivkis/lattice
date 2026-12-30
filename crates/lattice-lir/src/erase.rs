@@ -1291,7 +1291,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     };
     // S2: a header region whose body is the comparison stops being a region, so
     // a loop pays one entry per iteration instead of two
-    // (`docs/SPECIALISATION.md`). This is still erasure: the program the
+    // (`docs/design/SPECIALISATION.md`). This is still erasure: the program the
     // executors run and the `.latb` claim describes is the shorter one.
     crate::specialise::inline_single_instruction_regions(&mut f);
     f.compute_hash();

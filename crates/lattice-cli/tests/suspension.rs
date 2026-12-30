@@ -67,7 +67,7 @@ fn await_is_refused_by_the_frontend() {
     assert!(!out.status.success(), "`.await` was accepted: {t}");
     assert!(t.contains("E3007/SUSPEND_UNEXECUTED"), "got: {t}");
     assert!(
-        t.contains("docs/WEB.md"),
+        t.contains("docs/design/WEB.md"),
         "the refusal must name the plan that closes it: {t}"
     );
 }

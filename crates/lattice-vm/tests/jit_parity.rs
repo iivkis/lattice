@@ -1,4 +1,4 @@
-//! The two executors of `docs/JIT.md` §7 must agree.
+//! The two executors of `docs/perf/JIT.md` §7 must agree.
 //!
 //! A compiled body is only enabled when the whole loop is in it — the check
 //! `fast::plan_function` makes — but "the plan was accepted" is not evidence that
@@ -536,7 +536,7 @@ fn a_trap_inside_machine_code_reports_the_interpreters_trap() {
     );
 }
 
-/// A call from the interpreter into a compiled body (J5, `docs/JIT.md` §6), and
+/// A call from the interpreter into a compiled body (J5, `docs/perf/JIT.md` §6), and
 /// the recursion that call starts: both executors answer the same, and the JIT's
 /// counters say the *whole* recursion stayed in machine code.
 ///
@@ -584,7 +584,7 @@ fn a_call_into_a_compiled_body_answers_what_the_interpreter_answers() {
 /// limit was checked (DEVIATIONS D-102). So only the compiled side is asserted
 /// here — the parity that matters, that the trap is the interpreter's own, is the
 /// `Trap::CallDepth` it reports.
-/// Smart tier-up (`LAT_JIT` unset, `docs/JIT.md` J4): a loop with a handful
+/// Smart tier-up (`LAT_JIT` unset, `docs/perf/JIT.md` J4): a loop with a handful
 /// of iterations interprets to the same answer and compiles nothing - the
 /// compilation would cost more than the loop it could save.
 #[test]

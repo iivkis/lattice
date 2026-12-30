@@ -1,5 +1,5 @@
-//! The binary payload that carries a checked LIR program (`docs/BENCH.md` §2.16,
-//! `docs/DIRECTION.md` §11).
+//! The binary payload that carries a checked LIR program (`docs/perf/BENCH.md` §2.16,
+//! `docs/design/DIRECTION.md` §11).
 //!
 //! A `.latb` payload is defined by its producer (§11.4 fixes only the version
 //! prefix). Two forms exist and they are the same container:
@@ -15,7 +15,7 @@
 //! table, and everything derived from the bytes — each function's content address,
 //! the call list, the surface types behind the aggregate table — is recomputed at
 //! load instead of transported. A tampered body therefore changes its derived
-//! address, and the container's `lir_hash` claim stops matching (`docs/BENCH.md`
+//! address, and the container's `lir_hash` claim stops matching (`docs/perf/BENCH.md`
 //! §2.17 measures what this is worth).
 //!
 //! The anchor moves from "recompute `erase(core)`" to "validate what arrived", so
@@ -74,7 +74,7 @@ fn unknown(tag: u8, what: &str) -> Diagnostic {
 /// into a table and every occurrence becomes an index. Instruction names
 /// (`addNocheck`), region labels (`y1`), types' struct names and call targets are
 /// the same few dozen strings over and over, so this is where most of the payload
-/// used to go (`docs/BENCH.md` §2.17).
+/// used to go (`docs/perf/BENCH.md` §2.17).
 ///
 /// The table is in first-seen order, which is a property of the traversal and not
 /// of a hash map: re-encoding a decoded program visits the same fields in the same
@@ -594,7 +594,7 @@ impl W {
     /// regions: all three are functions of the bytes below, so carrying them is
     /// carrying the same information twice. The addresses are two of the largest
     /// fields in a function — 64 bytes — which is why leaving them out is most of
-    /// the size win (`docs/BENCH.md` §2.17).
+    /// the size win (`docs/perf/BENCH.md` §2.17).
     fn function(&mut self, f: &LirFn) -> Result<(), Diagnostic> {
         self.str(&f.name);
         self.slots(&f.params)?;

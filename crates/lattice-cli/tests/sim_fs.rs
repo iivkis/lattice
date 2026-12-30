@@ -1,5 +1,5 @@
 //! `std::sim::fs::Mem` — the filesystem a test writes down
-//! (`docs/TESTABILITY.md` §2a, D-119).
+//! (`docs/design/TESTABILITY.md` §2a, D-119).
 //!
 //! The question this provider exists to answer is a plain one: *what does this
 //! program do when the file says 50?* Until now the honest answer was "write a
@@ -595,7 +595,7 @@ pub fn main() -> i64
 fn a_virtual_clock_moves_only_when_it_is_told() {
     // No auto-advance: two reads answer the same number until `advance` is
     // called, because a reading nobody chose would be an input the test
-    // never wrote down (`docs/TESTABILITY.md` §6).
+    // never wrote down (`docs/design/TESTABILITY.md` §6).
     let src = r#"use std::sim::clock::Clock;
 use std::sim::clock::virtual;
 

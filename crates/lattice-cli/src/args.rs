@@ -221,7 +221,7 @@ pub const JSON_WHITELIST: &[&str] = &[
     "--help",
 ];
 
-/// Implementation-local extra flags, kept visible in `docs/cli-inventory.md`
+/// Implementation-local extra flags, kept visible in `docs/tools/cli-inventory.md`
 /// rather than hidden or silently accepted as normative.
 const EXTRA_FLAGS: &[(&str, &[&str])] = &[
     ("check", &["--first"]),

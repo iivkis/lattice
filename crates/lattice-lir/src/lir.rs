@@ -196,7 +196,7 @@ pub enum LirInstr {
     /// operation. A literal is data, not a value: it has no address, nothing to
     /// take ownership of, and nothing to move across an edge, so it can travel
     /// inside the instruction instead of being materialised in a slot first
-    /// (`docs/SPECIALISATION.md`, S1 — the class called "operand from the
+    /// (`docs/design/SPECIALISATION.md`, S1 — the class called "operand from the
     /// instruction" in the literature).
     ///
     /// This is not a peephole that two backends may spell differently: both
@@ -599,7 +599,7 @@ impl LirFn {
 /// executor needs the answer, not the derivation — the byte offset and the stored
 /// type of every field. Keeping the answer on the program is also what lets a
 /// bundle carry a program without carrying the frontend (`lattice_lir::payload`,
-/// `docs/DIRECTION.md` §11).
+/// `docs/design/DIRECTION.md` §11).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Agg {
     /// Whether the aggregate has an L4 layout at all. Only a `repr(C)` aggregate

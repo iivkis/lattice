@@ -95,7 +95,7 @@ fn write_u64(host: &mut dyn DerivedHost, ptr: u32, offset: usize, value: u64) ->
 /// Every element operation needs several of them, and each `Arena::read` is a
 /// lookup of the block that contains the pointer — so reading the header once and
 /// passing it down is what keeps a `push` (the shape a renderer spends its time in,
-/// `docs/BENCH.md` §2.23) from paying for the same lookup four times. Measured:
+/// `docs/perf/BENCH.md` §2.23) from paying for the same lookup four times. Measured:
 /// asking the object separately for `len`, `elem_size` and `data` cost `vec`
 /// 3 %/9 % in the interpreter and the JIT before this snapshot existed.
 #[derive(Clone, Copy, Debug)]

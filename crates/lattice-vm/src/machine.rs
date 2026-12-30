@@ -477,7 +477,7 @@ impl JitStats {
     }
 }
 
-/// What `LAT_STATS` measures (`docs/DEBUGGING.md`), and nothing else.
+/// What `LAT_STATS` measures (`docs/tools/DEBUGGING.md`), and nothing else.
 ///
 /// The counters are a developer aid, not part of the language or of the CLI
 /// contract: they are silent unless the switch is set, and the report says which
@@ -492,7 +492,7 @@ pub struct Stats {
     pub runtime: BTreeMap<String, u64>,
     /// `Call` targets by symbol, for the same reason.
     pub callees: BTreeMap<String, u64>,
-    /// Entries into a region, i.e. the transitions `docs/EXECUTION.md` §2
+    /// Entries into a region, i.e. the transitions `docs/design/EXECUTION.md` §2
     /// prices separately from instructions.
     pub region_entries: u64,
     /// `Machine::call`s, i.e. how many frames were built.
@@ -598,7 +598,7 @@ struct Frame {
 ///
 /// Computed once, in `Machine::new`. A frame is sized from it at call entry, so
 /// the interpreter's slot access is an index and not a "is the frame long
-/// enough" decision per store (`docs/BENCH.md` §2.9).
+/// enough" decision per store (`docs/perf/BENCH.md` §2.9).
 fn frame_width(f: &LirFn) -> usize {
     let mut top: LirValue = 0;
     let mut note = |v: LirValue| top = top.max(v);
@@ -723,7 +723,7 @@ fn takes(mask: u64, i: usize) -> bool {
 /// Whether a `Value` of this type owns a `Vec` (or a `String`/byte buffer) that a
 /// clone has to duplicate. Only those are worth moving: for an `Int` a move and
 /// a copy cost the same, and `fib` — which moves nothing but scalars — got
-/// slower when the plan moved everything (`docs/EXECUTION.md` §3).
+/// slower when the plan moved everything (`docs/design/EXECUTION.md` §3).
 fn copies_an_allocation(ty: &LirTy) -> bool {
     matches!(ty, LirTy::Struct { .. } | LirTy::Arr { .. })
 }
@@ -734,7 +734,7 @@ fn copies_an_allocation(ty: &LirTy) -> bool {
 /// A region's exit is a read like any other: `jmp R [v]` reads `v`. Copying it
 /// is what the SSA form makes unnecessary — the value is dead unless something
 /// else reads it — and for an aggregate a copy is an allocation, which is where
-/// `structure` and `vec` spend their time (`docs/EXECUTION.md` §3).
+/// `structure` and `vec` spend their time (`docs/design/EXECUTION.md` §3).
 ///
 /// The rule is deliberately local and conservative. A value may be moved on an
 /// exit argument when *all* of the following hold:
@@ -868,12 +868,12 @@ pub struct Machine<'p> {
     caps: Vec<String>,
     /// The trace sink (§12.6): capability checks are recorded when present.
     trace: Option<Arc<Recorder>>,
-    /// `LAT_STATS` counters (`docs/DEBUGGING.md`). `None` means the switch is
+    /// `LAT_STATS` counters (`docs/tools/DEBUGGING.md`). `None` means the switch is
     /// off, which is the only difference the hot loop can see.
     stats: Option<Stats>,
     /// The debug switches the loop reads, resolved once in `Machine::new`
     /// (`lattice_ast::debug::switches`): reading them is a `getenv`, and doing
-    /// that per region entry cost 41 % of `fib` (`docs/BENCH.md` §2.8).
+    /// that per region entry cost 41 % of `fib` (`docs/perf/BENCH.md` §2.8).
     trace_vm: bool,
     derive_values: bool,
     /// Every function's region table and resolved name: built once, in
@@ -928,17 +928,17 @@ pub struct Machine<'p> {
     /// Compiled regions (`lattice-jit`), by function and region. `None` is "not
     /// tried yet", `Some(None)` is "the generator refused this region", and
     /// `Some(Some(_))` is machine code. Machine code is on by default in
-    /// smart tier-up mode (`Machine::new`, `docs/JIT.md` J4): a region is
+    /// smart tier-up mode (`Machine::new`, `docs/perf/JIT.md` J4): a region is
     /// compiled only after banking `tier_threshold` interpreted steps.
     /// `LAT_JIT=1` compiles at first entry; `LAT_JIT=0` — or `disable_jit` —
     /// makes the machine
-    /// the interpreter of `docs/JIT.md` §7, which is the oracle.
+    /// the interpreter of `docs/perf/JIT.md` §7, which is the oracle.
     jit: Vec<Vec<Option<Option<Rc<lattice_jit::Program>>>>>,
     /// The register file and counters generated code works on, kept across calls
     /// so a compiled region costs no allocation.
     jit_state: Box<lattice_jit::JitState>,
     /// The frame pool a [`lattice_jit::Op::FnCall`] takes its frames from
-    /// (`docs/JIT.md` §6, J5).
+    /// (`docs/perf/JIT.md` §6, J5).
     ///
     /// One `JitState` per call depth, allocated once and never moved: the emitted
     /// code computes a frame's address from the pool's base, so a `Vec` that
@@ -952,7 +952,7 @@ pub struct Machine<'p> {
     /// has one: the emitted code holds its address.
     jit_entries: Vec<usize>,
     /// The compiled body of a function, by function index: `None` is "not tried
-    /// yet", `Some(None)` is "refused, do not try again" (`docs/JIT.md` §7, D-70).
+    /// yet", `Some(None)` is "refused, do not try again" (`docs/perf/JIT.md` §7, D-70).
     jit_fn: Vec<Option<Option<Rc<lattice_jit::Program>>>>,
     /// Interpreted steps banked per region chain while a smart tier-up
     /// decision is pending (see `tier_threshold`). Parallel to `jit`.
@@ -979,7 +979,7 @@ pub struct Machine<'p> {
     /// Default when `LAT_JIT` is unset: compile a region/function only once
     /// the interpreted steps banked for it clear `tier_threshold` - the
     /// breakeven point of compiling versus interpreting, in the language's
-    /// own step currency (`docs/JIT.md` §6, J4).
+    /// own step currency (`docs/perf/JIT.md` §6, J4).
     jit_smart: bool,
     /// `LAT_JIT_STATS`: regions run, edges taken, steps executed in machine
     /// code, and how many plans were refused. Counted only when the variable is
@@ -1366,7 +1366,7 @@ impl<'p> Machine<'p> {
     /// The equivalence claim counts on this number: a compiled region must charge
     /// exactly one step per instruction it stands in for, so the same program run
     /// by the interpreter and by machine code must report the same count
-    /// (`tests/op_semantics.rs`, `docs/JIT.md` §7.3). `LAT_STATS` prints it; this is
+    /// (`tests/op_semantics.rs`, `docs/perf/JIT.md` §7.3). `LAT_STATS` prints it; this is
     /// the same counter, for the gate.
     pub fn steps(&self) -> u64 {
         self.steps
@@ -1386,7 +1386,7 @@ impl<'p> Machine<'p> {
     ///
     /// `LAT_JIT` is the switch a run uses, but a test cannot set a process-wide
     /// variable without racing every other test in the binary, and the two
-    /// executors of `docs/JIT.md` §7 have to be compared inside one process: the
+    /// executors of `docs/perf/JIT.md` §7 have to be compared inside one process: the
     /// same program, interpreted and compiled, is the only thing that proves a
     /// body computes what the interpreter computes.
     pub fn enable_jit(&mut self) {
@@ -1410,7 +1410,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Turn machine code off: this machine is the interpreter, and the
-    /// interpreter is the oracle (`docs/JIT.md` §7).
+    /// interpreter is the oracle (`docs/perf/JIT.md` §7).
     ///
     /// Machine code is on by default, so "the two executors agree" needs a way
     /// to *name* the interpreter inside one process — a test that compares
@@ -1490,7 +1490,7 @@ impl<'p> Machine<'p> {
         // the plain interpreter has no `LAT_STATS` code in it at all: branching
         // over `self.stats` on every instruction and every region entry measured
         // 4 % on `arith` and 8 % on the call-heavy benchmarks
-        // (`docs/BENCH.md` §2.6). Two instantiations of one source, which is the
+        // (`docs/perf/BENCH.md` §2.6). Two instantiations of one source, which is the
         // same trade the docs already make for the timed mode: the instrumented
         // interpreter is a different program.
         // Three instantiations, not four: the instrumented one never runs a chain
@@ -1498,7 +1498,7 @@ impl<'p> Machine<'p> {
         // function with no enterable region gets a loop with the chain code
         // compiled out entirely — that is what keeps a program whose regions are
         // not chains from paying for the feature at all (`fib` and `structure`:
-        // 4–5% before this split, `docs/BENCH.md` §2.19).
+        // 4–5% before this split, `docs/perf/BENCH.md` §2.19).
         let chains = self
             .fast_enter
             .get(index)
@@ -1607,7 +1607,7 @@ impl<'p> Machine<'p> {
                 }
                 // Compiled out when the machine is not reporting: a `const`
                 // generic leaves the plain interpreter with no counter, no clock
-                // and no branch (`docs/BENCH.md` §2.6).
+                // and no branch (`docs/perf/BENCH.md` §2.6).
                 let family = if STATS {
                     self.stats.as_ref().map(|_| ins.family())
                 } else {
@@ -1675,7 +1675,7 @@ impl<'p> Machine<'p> {
                     // Copying every other parameter back as well was pure waste:
                     // it costs a clone, a `Value` in a `Vec` and a slot store per
                     // parameter on every return, and it measured **96 ns per
-                    // parameter** (`docs/BENCH.md` §2.5). A parameter that is not
+                    // parameter** (`docs/perf/BENCH.md` §2.5). A parameter that is not
                     // `&mut` cannot be observed by the caller at all, so writing
                     // its incoming value back into the slot it came from changes
                     // nothing.
@@ -1811,7 +1811,7 @@ impl<'p> Machine<'p> {
     ///
     /// Reading a slot out of the frame is a `clone`, and for an aggregate that
     /// clone is an allocation — `structure` and `vec` paid one per operand read
-    /// (`docs/EXECUTION.md` §3.2, P1 lever 1). An instruction that only *looks*
+    /// (`docs/design/EXECUTION.md` §3.2, P1 lever 1). An instruction that only *looks*
     /// at a value borrows it instead and lets the value it produces own what it
     /// needs.
     fn value_ref(&self, v: LirValue) -> Result<&Value, Trap> {
@@ -2073,7 +2073,7 @@ impl<'p> Machine<'p> {
             } => {
                 // The aggregate is read by reference: cloning the whole value to
                 // read one field is an allocation per access, and `structure`
-                // does 2.8M of them (`docs/EXECUTION.md` §3.2).
+                // does 2.8M of them (`docs/design/EXECUTION.md` §3.2).
                 if let Value::Agg(vs) = self.value_ref(*base)? {
                     return vs
                         .get(*index as usize)
@@ -2358,7 +2358,7 @@ impl<'p> Machine<'p> {
                     }
                     CallPlan::User(index) => {
                         // A function with a compiled body runs in machine code, in a
-                        // frame of its own (`docs/JIT.md` §6, J5). A refusal — an
+                        // frame of its own (`docs/perf/JIT.md` §6, J5). A refusal — an
                         // aggregate parameter, a second result, a region the planner
                         // declined — is not an error: the interpreter runs it, which
                         // is what it did before this existed.
@@ -3537,7 +3537,7 @@ impl<'p> Machine<'p> {
     /// the chain defined is written to its slot before control leaves.
     ///
     /// `LAT_STATS` and `LAT_TRACE_VM` never come here: the instrumented
-    /// interpreter is a different program by design (`docs/BENCH.md` §2.6), and
+    /// interpreter is a different program by design (`docs/perf/BENCH.md` §2.6), and
     /// the trace observes every region entry.
     fn try_fast(&mut self, index: usize, region_id: u32) -> Result<Option<FastExit>, Trap> {
         let Some(entry) = self
@@ -3736,7 +3736,7 @@ impl<'p> Machine<'p> {
                     // place the chain and machine code disagreed on a value's kind:
                     // `pub fn main(n: u64) -> bool` with a loop in it printed `0`
                     // under `LAT_JIT=0` and `false` under `LAT_JIT=1` (found by
-                    // `tests/op_semantics.rs`, `docs/JIT.md` §7.3).
+                    // `tests/op_semantics.rs`, `docs/perf/JIT.md` §7.3).
                     let mut values = Vec::with_capacity(rets.len());
                     for v in rets {
                         values.push(Self::lane(&current, *v, locals[*v as usize]));
@@ -3856,7 +3856,7 @@ fn bits_of(ty: &LirTy) -> Option<(u8, bool)> {
 
 /// Whether an integer `add`/`sub`/`mul` computes the machine result without
 /// asking about overflow: `*Wrap` by definition, `*Nocheck` because a discharged
-/// certificate excluded the case (§3.3, §11.2, P3 of `docs/EXECUTION.md`).
+/// certificate excluded the case (§3.3, §11.2, P3 of `docs/design/EXECUTION.md`).
 ///
 /// The mode is a *suffix*, so it is read with `ends_with` and stays inlined: a
 /// substring search for `Wrap` on every arithmetic instruction, and outlining a
@@ -4044,7 +4044,7 @@ fn round_to_width(v: Value, ty: &LirTy) -> Value {
 ///
 /// The general path below answers identically; what this skips is the *decoding*
 /// of the opcode string and the widening to `i128` on an operation whose width
-/// is already the machine's (`docs/SPECIALISATION.md` §3: a `Const` dispatch
+/// is already the machine's (`docs/design/SPECIALISATION.md` §3: a `Const` dispatch
 /// costs ~4 ns, so a `Bin` spending tens of nanoseconds on `strip_prefix` and
 /// `ends_with` before it adds two numbers is where the loop's time went).
 #[inline]
@@ -5467,7 +5467,7 @@ mod tests {
         let mut m = Machine::new(&prog);
         // `exec` reads the frame `call` pushed; this test drives one instruction
         // directly, so it pushes a frame the same way.
-        // The frame is a range of the machine's slots (`docs/BENCH.md` §2.9), so
+        // The frame is a range of the machine's slots (`docs/perf/BENCH.md` §2.9), so
         // the slots are pushed the same way `call` pushes them.
         m.slots = vec![Some(Value::Int(100)), Some(Value::Int(100))];
         m.frames.push(Frame { base: 0, width: 2 });

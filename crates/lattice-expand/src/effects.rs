@@ -304,7 +304,7 @@ pub struct ProvideContext<'a> {
     pub decls: &'a std::collections::BTreeMap<String, &'a FnDecl>,
 }
 
-/// `provides` (`docs/TESTABILITY.md` §2a): the clause is allowed to lift the
+/// `provides` (`docs/design/TESTABILITY.md` §2a): the clause is allowed to lift the
 /// token requirement of a root, so it must pay for it. Four rejections, all
 /// `E3005`:
 ///
@@ -322,7 +322,7 @@ pub struct ProvideContext<'a> {
 /// - `PROVIDER_LEAK` — the root reaches `k` around the provider: it calls
 ///   something whose declared effects contain `k` and that is not a method of the
 ///   provider trait. The token is the only door to the world (`effects.rs`
-///   measurement in `docs/TESTABILITY.md` §2a), so a root that lifts its own
+///   measurement in `docs/design/TESTABILITY.md` §2a), so a root that lifts its own
 ///   token requirement *must* go through the provider, or the clause is a lie.
 pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnostic>) {
     // Under strict the check also runs on roots with no clause at all: a kind
@@ -545,7 +545,7 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
     }
 }
 
-/// `[quality] providers = "strict"` (`docs/TESTABILITY.md` §2 rule 6): every
+/// `[quality] providers = "strict"` (`docs/design/TESTABILITY.md` §2 rule 6): every
 /// kind the root transitively needs must be provided — or arrive as the
 /// root's own `&Cap[k]` parameter, which is the native provider an
 /// `#[export]` root names by signature. Needs are the declared effects of

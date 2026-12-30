@@ -1,5 +1,5 @@
 //! `lat format --derived` / `--contracts`: the semantic modes of `lat fmt`
-//! (`docs/TYPES.md` §3 C–E, `DEVIATIONS.md` D-118).
+//! (`docs/design/TYPES.md` §3 C–E, `DEVIATIONS.md` D-118).
 //!
 //! The claim these tests pin is not "the text changed" — it is that the text
 //! changed **and the program did not**: the SSMF of the rewritten file is
@@ -231,7 +231,7 @@ fn the_default_mode_is_still_the_whitespace_canonicaliser() {
 
 /// The type normal form, accepted: two fields spelled the same composite type
 /// become one name, and the program is the same program — same SSMF, `lat check`
-/// clean, same answer (`docs/TYPES.md` §3 C item 2).
+/// clean, same answer (`docs/design/TYPES.md` §3 C item 2).
 #[test]
 fn a_repeated_type_becomes_one_name_and_the_program_is_unchanged() {
     const TYPES: &str = r#"/// Two fields that spell the same composite type.
@@ -286,7 +286,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 /// the old name could not see the variants. With the alias expanded before the
 /// type table (`lattice-expand::alias`), the named program and the spelled one
 /// are one program — otherwise the formatter would have no right to write it
-/// (`docs/TYPES.md` §3 C item 2).
+/// (`docs/design/TYPES.md` §3 C item 2).
 #[test]
 fn a_named_enum_type_still_matches_and_is_the_same_program() {
     const MATCHED: &str = r#"/// Two functions returning the same composite type, and a `match` on it.

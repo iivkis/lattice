@@ -1,5 +1,5 @@
 //! `lat format --derived` / `--contracts`: the parts of a function that the
-//! pipeline already knows, written into the source (`docs/TYPES.md` §3 D/E,
+//! pipeline already knows, written into the source (`docs/design/TYPES.md` §3 D/E,
 //! `DEVIATIONS.md` D-118).
 //!
 //! Two rules decide everything here, and both are rejections rather than
@@ -15,7 +15,7 @@
 //!   absence of `requires`/`ensures` means exactly "no obligation"; writing
 //!   `true` makes that visible and changes nothing, which is why the rewritten
 //!   program must have the same SSMF and pass the same `lat check`. Anything
-//!   derived from the body's obligations would be a new claim (`docs/TYPES.md`
+//!   derived from the body's obligations would be a new claim (`docs/design/TYPES.md`
 //!   §3 D tier 2/3), and it is not this mode.
 //!
 //! The rewrite is a pure function of `(source, options)`: no file system, no
@@ -35,7 +35,7 @@ pub struct Options {
     pub derived: bool,
     /// Write `requires true` / `ensures true` where the clause is absent.
     pub contracts: bool,
-    /// Report the type normal form (`docs/TYPES.md` §3 B): composite type text
+    /// Report the type normal form (`docs/design/TYPES.md` §3 B): composite type text
     /// over the token budget, and the same composite type written twice in one
     /// module. Reporting only — naming a type is a rewrite with its own proof
     /// obligation, and it is not this mode yet.
@@ -105,7 +105,7 @@ pub struct TypeFinding {
     spans: Vec<Span>,
 }
 
-/// The budget on type text, in tokens (`docs/TYPES.md` §3 B). It is the same
+/// The budget on type text, in tokens (`docs/design/TYPES.md` §3 B). It is the same
 /// number `lat check` uses when no manifest raises it.
 pub const TYPE_BUDGET: usize = lattice_expand::typeform::TYPE_BUDGET;
 
@@ -388,7 +388,7 @@ fn leading_ws(src: &str, at: u32) -> String {
         .collect()
 }
 
-/// `docs/TYPES.md` §3 B: the forms the language spells without a name.
+/// `docs/design/TYPES.md` §3 B: the forms the language spells without a name.
 /// `Cap`/`Ptr`/`Region`/`LockLevel`/`CellTicket`/`Escrow`/`Mmio` are the handle
 /// types the type table itself treats as leaves (`TypeTable::owns`), and
 /// `Fin`/`Nat` are scalars of §5 — none of them is a wall however often it is
@@ -540,7 +540,7 @@ fn plan_aliases(
             kind: ChangeKind::Alias,
             line: line_of(src, at),
             function: format!("{} declaration(s)", declarations.lines().count()),
-            why: "the named types follow `docs/TYPES.md` §3 B: a signature is atomic or a name"
+            why: "the named types follow `docs/design/TYPES.md` §3 B: a signature is atomic or a name"
                 .to_string(),
         }],
     });
@@ -693,7 +693,7 @@ pub fn report(path: &str, outcome: &Outcome, include_skips: bool) -> String {
         };
         let tail = match &f.blocked {
             Some(why) => format!("not aliasable: {why}"),
-            None => "name it with a `type` alias (docs/TYPES.md §3 B)".to_string(),
+            None => "name it with a `type` alias (docs/design/TYPES.md §3 B)".to_string(),
         };
         out.push_str(&format!(
             "{path}:{}: type `{}` — {what}; {tail}\n",
@@ -833,7 +833,7 @@ mod tests {
         assert_eq!(repeats.len(), 1, "{:?}", out.types);
         assert_eq!(repeats[0].text, "Result[(), Self::Error]");
         assert_eq!(repeats[0].repeats, 2);
-        // `&[u8]` is atomic in `docs/TYPES.md` §3 B: no finding for it.
+        // `&[u8]` is atomic in `docs/design/TYPES.md` §3 B: no finding for it.
         assert!(
             !out.types.iter().any(|f| f.text.contains("u8")),
             "{:?}",
@@ -890,7 +890,7 @@ mod tests {
     #[test]
     fn a_type_that_mentions_self_is_reported_but_not_named() {
         // A module-level `type` has no binding for `Self`, so naming this one
-        // would not compile; the finding says so instead (`docs/TYPES.md` §3 C).
+        // would not compile; the finding says so instead (`docs/design/TYPES.md` §3 C).
         let src =
             "pub struct S {\n  a: Result[(), Self::Error],\n  b: Result[(), Self::Error],\n}\n";
         let out = rewrite(

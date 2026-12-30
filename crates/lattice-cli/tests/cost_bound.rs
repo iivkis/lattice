@@ -1,4 +1,4 @@
-//! `docs/AI.md` stage B, measured: a declared `time`/`work` bound that does not
+//! `docs/design/AI.md` stage B, measured: a declared `time`/`work` bound that does not
 //! grow with a parameter the body loops over is refused
 //! (`E4007/COST_UNBOUNDED`, `DEVIATIONS.md` D-109).
 //!

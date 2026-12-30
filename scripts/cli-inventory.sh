@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# §15.2 inventory — the table in `docs/cli-inventory.md`, re-measured.
+# §15.2 inventory — the table in `docs/tools/cli-inventory.md`, re-measured.
 #
 #   scripts/cli-inventory.sh            # check every row, exit 1 on a drift
 #
@@ -15,7 +15,7 @@ cd "$root" || exit 1
 
 echo "== the table, as pinned by tests/cli_inventory.rs =="
 if ! cargo test -q -p lattice-cli --test cli_inventory 2>&1 | tail -5; then
-  echo "inventory drift: docs/cli-inventory.md and the CLI disagree" >&2
+  echo "inventory drift: docs/tools/cli-inventory.md and the CLI disagree" >&2
   exit 1
 fi
 
@@ -54,4 +54,4 @@ probe "$lat" doc "$f"
 probe "$lat" format "$f" --surface
 probe "$lat" view "$f" --skel
 echo
-echo "see docs/cli-inventory.md for the status of every command and flag"
+echo "see docs/tools/cli-inventory.md for the status of every command and flag"

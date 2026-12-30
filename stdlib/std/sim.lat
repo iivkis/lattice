@@ -1,5 +1,5 @@
 //! `std::sim` — deterministic providers a test can name (SPEC §4.4, §12;
-//! `docs/TESTABILITY.md`).
+//! `docs/design/TESTABILITY.md`).
 //!
 //! A capability in LATTICE is a *permission*: `eff(fs)` needs a reachable
 //! `&Cap[fs]`, and the token is minted by entry injection from the manifest, so
@@ -39,7 +39,7 @@ pub mod clock {
     /// state.
     ///
     /// `#[provider(clock)]` is what makes this the trait a root's
-    /// `provides(clock = …)` may name (`docs/TESTABILITY.md` §2a): the kind and
+    /// `provides(clock = …)` may name (`docs/design/TESTABILITY.md` §2a): the kind and
     /// its trait are associated by declaration, not by spelling.
     #[provider(clock)]
     pub trait Clock {
@@ -68,7 +68,7 @@ pub mod clock {
     /// it was advanced to. There is no auto-advance: a clock that moved on
     /// its own would be an input the test never wrote down, and a failure
     /// caused by a reading nobody chose cannot be replayed from the test
-    /// alone (`docs/TESTABILITY.md` §6).
+    /// alone (`docs/design/TESTABILITY.md` §6).
     pub struct Virtual {
         /// The current reading, in nanoseconds.
         pub at: u64,
@@ -208,7 +208,7 @@ pub fn main() -> i64
 /// content — or claims a free slot for a new name, a slot named `""` being
 /// unoccupied — and answers the new size; `TmpDir` is the empty table a test
 /// fills as it runs, and `Trace` wraps either provider and records every call
-/// it answers as one `.latr` line (`docs/TESTABILITY.md` §4), so a test can
+/// it answers as one `.latr` line (`docs/design/TESTABILITY.md` §4), so a test can
 /// assert not only what a program saw but the order it asked in.
 ///
 /// Two shapes below are forced, not chosen, and both are named so the next
@@ -378,7 +378,7 @@ pub fn main() -> i64
     }
 
     /// The filesystem facade a root names with `provides(fs = …)`
-    /// (`docs/TESTABILITY.md` §2a). No method takes `&Cap[fs]`: a provider that
+    /// (`docs/design/TESTABILITY.md` §2a). No method takes `&Cap[fs]`: a provider that
     /// held its own token could reach the real world, which is the one thing the
     /// clause must not buy (§4.4, `E3005/UNPROVIDED`).
     ///

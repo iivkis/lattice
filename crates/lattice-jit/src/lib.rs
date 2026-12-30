@@ -1,6 +1,6 @@
 //! A baseline code generator for `lattice-vm`'s unboxed integer chains.
 //!
-//! This crate exists because `docs/JIT.md` says the honest form of a JIT in this
+//! This crate exists because `docs/perf/JIT.md` says the honest form of a JIT in this
 //! project is a **separate crate outside the TCB**: `lattice-vm` keeps
 //! `#![forbid(unsafe_code)]`, and every `unsafe` byte of executable memory, of
 //! patched code and of the raw call into it lives here.
@@ -12,7 +12,7 @@
 //! verified, not a second semantics: the arithmetic below is written once here and
 //! checked against the interpreter's `bin_u64` by the VM's differential test.
 //!
-//! Design, in the shape `docs/JIT.md` §6 asks for:
+//! Design, in the shape `docs/perf/JIT.md` §6 asks for:
 //!
 //! * **One region per code unit**, with its self-loop compiled into a jump back
 //!   to the entry label. A loop therefore runs entirely in machine code; leaving
@@ -62,7 +62,7 @@ pub const NO_VALUE: u32 = u32::MAX;
 pub const TRAP_CALL: u64 = 3;
 /// The call-depth limit was reached. The VM's `MAX_DEPTH` counts interpreter and
 /// machine frames in one number, so this trap is the interpreter's own
-/// `Trap::CallDepth`, taken at the same call (`docs/JIT.md` §6, J5).
+/// `Trap::CallDepth`, taken at the same call (`docs/perf/JIT.md` §6, J5).
 pub const TRAP_DEPTH: u64 = 6;
 /// An inline element read (`Op::VecAt`) failed its bound. The stub publishes the
 /// handle and the index, and the VM re-answers through the runtime's own
@@ -128,7 +128,7 @@ pub struct JitState {
     /// An element of a `Vec[u64]` is a packed eight-byte lane in the arena
     /// (DEVIATIONS D-98 step 3), so a read is `[arena + data + i * 8]` — one
     /// instruction instead of a call into the runtime, which is what made a
-    /// document walk cost half a microsecond per element (`docs/BENCH.md` §2.23).
+    /// document walk cost half a microsecond per element (`docs/perf/BENCH.md` §2.23).
     /// The VM rewrites this **after every callback**: the arena grows inside a
     /// `push` and its buffer moves when it does, so the address is only valid
     /// until the next call out of machine code.
@@ -139,7 +139,7 @@ pub struct JitState {
     /// compares its address against it and leaves for the trap stub, so a stale or
     /// foreign handle cannot make machine code read outside the arena.
     pub arena_last: usize,
-    /// The first byte of the frame pool (`docs/JIT.md` §6, J5).
+    /// The first byte of the frame pool (`docs/perf/JIT.md` §6, J5).
     ///
     /// A call between compiled functions does not build an interpreter frame: the
     /// caller takes the next [`FRAME_BYTES`] of pooled memory, copies its own
@@ -427,7 +427,7 @@ pub enum Op {
         site: u32,
     },
     /// A call to a function this crate has *also* compiled: the second frame ABI
-    /// (`docs/JIT.md` §6, J5).
+    /// (`docs/perf/JIT.md` §6, J5).
     ///
     /// Nothing here goes back to Rust. The caller takes the next frame from the
     /// pool, copies its header into it, writes the arguments into the callee's
@@ -2111,7 +2111,7 @@ impl Asm {
     /// register — including the ones values live in. They are pushed around the
     /// call instead of being spilled to their slots, which keeps the region's
     /// allocation intact and costs two instructions per live register per call.
-    /// A call to another compiled body: the second frame ABI (`docs/JIT.md` §6,
+    /// A call to another compiled body: the second frame ABI (`docs/perf/JIT.md` §6,
     /// J5).
     ///
     /// The frame comes out of the pool the VM owns, the arguments go straight into
@@ -2335,7 +2335,7 @@ impl Asm {
                 // parameters, the pool is eight registers, so most edges could not
                 // take it anyway — and the walk is now a sixth of what the same
                 // loop costs out of machine code, so there is nothing to buy
-                // (`docs/BENCH.md` §2.23). One shape, proven by the parity tests,
+                // (`docs/perf/BENCH.md` §2.23). One shape, proven by the parity tests,
                 // is worth more than a second one nobody measured.
                 for (param, _) in &pairs {
                     if !self.written_params.contains(param) {
@@ -3075,7 +3075,7 @@ mod tests {
     use super::*;
 
     /// The Rust function each comparison and each arithmetic operation is
-    /// checked against: the same table shape `docs/JIT.md` §7 asks for, written
+    /// checked against: the same table shape `docs/perf/JIT.md` §7 asks for, written
     /// as aliases so the tables stay readable.
     type PredFn = fn(u64, u64) -> bool;
     type BinFn = fn(u64, u64) -> Option<u64>;
@@ -3557,7 +3557,7 @@ mod tests {
 
     /// The second frame ABI, end to end: one compiled body calls another, both
     /// run in machine code, and the result comes back in a lane of the caller's
-    /// frame (`docs/JIT.md` §6, J5).
+    /// frame (`docs/perf/JIT.md` §6, J5).
     ///
     /// Three things are asserted, and the third is the one that matters: the
     /// answer, the step count (one instruction, one step, in both frames — the
@@ -4068,7 +4068,7 @@ mod tests {
     /// The step counter crosses the boundary in both directions: the callee sees
     /// what the region has charged, and what the callee charges survives the
     /// region's own cached copy. Without the flush the budget leaks; a leaked
-    /// budget is a program that runs past its limit (`docs/JIT.md` §9).
+    /// budget is a program that runs past its limit (`docs/perf/JIT.md` §9).
     #[test]
     fn the_step_counter_crosses_the_call_boundary() {
         let region = Region {

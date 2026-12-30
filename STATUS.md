@@ -4,7 +4,7 @@
 перезапускается одной командой, и число из его вывода; датированные числа в
 доказательствах по областям — снимки на том дереве, где их снимали (`D-14`).
 История — `git log`, расхождения — [`DEVIATIONS.md`](DEVIATIONS.md), замеры —
-[`docs/BENCH.md`](docs/BENCH.md).
+[`docs/perf/BENCH.md`](docs/perf/BENCH.md).
 
 Открытых расхождений со спекой — **61** запись (12 «не сделано», 42 «частично», 7 «осознанно») при 67 закрытых. Это покрытие функциональности, а не классы тихих ошибок
 исполнителей: известных расхождений трёх исполнителей (интерпретатор, машинный
@@ -15,7 +15,7 @@
 дают и печатаются как непокрытые, вход у гейта один на программу.
 
 Три исполнителя сравниваются на двух уровнях, и они названы по-разному
-(`docs/JIT.md` §7.2), потому что цена у них разная. **Доказательство формы** —
+(`docs/perf/JIT.md` §7.2), потому что цена у них разная. **Доказательство формы** —
 матрица по операциям: каждая из 13 целочисленных операций и каждый из 6
 предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
 со сравнением текста ловушки и числа шагов
@@ -31,7 +31,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **219** `.rs` файлам |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1408 passed, 0 failed, 101 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
+| `cargo test --workspace --offline --all-targets` | **1408 passed, 0 failed, 101 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/tools/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
 | `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |
@@ -103,10 +103,10 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 
 | Что | Текущее состояние | Где проверяется |
 |---|---|---|
-| Команды | **3 полностью** (`check`, `view`, `hash`), **13 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/cli-inventory.md`](docs/cli-inventory.md) |
+| Команды | **3 полностью** (`check`, `view`, `hash`), **13 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/tools/cli-inventory.md`](docs/tools/cli-inventory.md) |
 | Измеренные пары команда+флаг | **30 present / 0 stub / 4 absent** из 34 | тот же тест; четыре absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` и `build --fp-mode` (retired: настройка переехала в `[quality] fp`, D-84; usage error, exit 2) |
 | Мета-флаги | `--help [--json]` и `--version`; это не команды §15.2 | unit-тесты CLI |
-| Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write/--derived/--contracts` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/cli-inventory.md`](docs/cli-inventory.md) |
+| Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write/--derived/--contracts` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/tools/cli-inventory.md`](docs/tools/cli-inventory.md) |
 
 `lat --version` печатает `lat 3.0.6`; старые команды `lat version` и `lat help`
 больше не являются поддерживаемой поверхностью. `lat mod replace`,
@@ -140,10 +140,10 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 длинному префиксу модуля в build list, пакет (каталог) разбирается и
 привязывается к программе как `mod c { … }`, поэтому `c::call()` — настоящий
 вызов, одинаково видимый интерпретатору, машинному коду и native-ноге
-(`crates/lattice-cli/tests/pkg_load.rs`, 19 тестов; `docs/BENCH.md` §2.30,
+(`crates/lattice-cli/tests/pkg_load.rs`, 19 тестов; `docs/perf/BENCH.md` §2.30,
 `DEVIATIONS.md` D-39).
 
-Измерено (`docs/BENCH.md` §2.30, release, минимум из 7): `lat check` пустой
+Измерено (`docs/perf/BENCH.md` §2.30, release, минимум из 7): `lat check` пустой
 программы — 4.8 мс; 300 функций в самой программе — 35.2 мс; те же 300 функций в
 зависимости — 35.1 мс. То есть привязка стоит разбор плюс splice, а не второй
 проход: цена зависимости — цена её функций. 3000 функций через загрузчик — 363.8 мс
@@ -163,7 +163,7 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 приватные поля не проверяются (для `mod` нужна идентичность крейта, для полей —
 типы получателей); оба случая закреплены тестами, которые упадут в день закрытия.
 
-### Гигиена кода (`docs/DIRECTION.md` §10)
+### Гигиена кода (`docs/design/DIRECTION.md` §10)
 
 Только то, что держится проверкой; хвосты с датой замера — в D-89.
 
@@ -244,7 +244,7 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
    исполняет: payload — предвычисленный LIR, проверяемый линейным валидатором
    (`canonical_hash`, `lir_hash`, `caps ⊆ манифест`; D-07 закрыт, D-95/D-96),
    поэтому понижение на старте не повторяется: 2.8–15.5 мс вместо 302.8 мс
-   фронтенда (`docs/BENCH.md` §2.17). Открыто другое — payload не доказывается
+   фронтенда (`docs/perf/BENCH.md` §2.17). Открыто другое — payload не доказывается
    как результат стирания объявленной Core-программы, это сделка D-96;
    `run --fp-mode`,
    `run --trusted-pubkey` и `build --sign-key` отвергаются с usage error

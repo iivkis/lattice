@@ -4,7 +4,7 @@
 //! *for*, because that is reference knowledge, not a property of one program.
 //! An LLM (or a person) reading `E3002/BORROW_ESCAPE` needs the same two things
 //! every time: what the checker is enforcing, and the moves that satisfy it.
-//! That knowledge lives here, once, and is published as `docs/DIAGNOSTICS.md`
+//! That knowledge lives here, once, and is published as `docs/tools/DIAGNOSTICS.md`
 //! (checked against this table by `crates/lattice-cli/tests/docs.rs`) and as the
 //! MCP `EXPLAIN` tool.
 //!
@@ -111,7 +111,7 @@ pub fn entry(code: ErrorCode) -> &'static Entry {
         .expect("every code in `ErrorCode::ALL` has an entry")
 }
 
-/// `docs/DIAGNOSTICS.md`'s table, generated from [`TABLE`] and compared with
+/// `docs/tools/DIAGNOSTICS.md`'s table, generated from [`TABLE`] and compared with
 /// the document by `crates/lattice-cli/tests/docs.rs`, so the two cannot drift.
 pub fn markdown() -> String {
     let mut out = String::from(

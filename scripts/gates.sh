@@ -355,7 +355,7 @@ run "native-check (vm == llvm)" bash scripts/native-check.sh
 run "cross (vm == native)" bash scripts/cross-check.sh
 # Девять бенчмарков тремя способами — это **выборка**, и здесь она так и названа.
 # Улика «на каждой форме» — матрица по операциям в `workspace tests`
-# (`crates/lattice-vm/tests/op_semantics.rs`, `docs/JIT.md` §7.2): 13 операций и 6
+# (`crates/lattice-vm/tests/op_semantics.rs`, `docs/perf/JIT.md` §7.2): 13 операций и 6
 # предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
 # со сравнением текста ловушки и числа шагов. Выборка ловит то, чего матрица не
 # видит по построению, — соединения: рёбра, кадры, арену, границы `Vec` — и

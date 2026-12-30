@@ -13,7 +13,7 @@ runtime-checked. This is not a claim of complete §12.4/§16 conformance.
 | Layer | Path | State in this repository |
 |---|---|---|
 | `core` (Layer 0 — types, fundamental traits, pure algorithms, `eff ∅`) | `stdlib/core/` | **partially written** — the type universe, the fundamental traits and the pure numeric helpers |
-| `std` (Layer 1 — collections, text, iterators, sync, tasks, OS services behind traits) | `stdlib/std/` | **partially written** — the pure `fold` algorithms whose termination the verifier proves (`search`, `sort`, `numeric`) and `sim` (deterministic test providers, [`docs/TESTABILITY.md`](../docs/TESTABILITY.md)) |
+| `std` (Layer 1 — collections, text, iterators, sync, tasks, OS services behind traits) | `stdlib/std/` | **partially written** — the pure `fold` algorithms whose termination the verifier proves (`search`, `sort`, `numeric`) and `sim` (deterministic test providers, [`docs/design/TESTABILITY.md`](../docs/design/TESTABILITY.md)) |
 | `stdx` (Layer 2 — databases, protocols, drivers, chor transport) | `stdlib/stdx/` | not written (DEVIATIONS D-01) |
 
 Files are ordinary `.lat` units; `lat check stdlib/*/*.lat` must stay green, and
@@ -36,7 +36,7 @@ that stops checking cannot be merged.
 
 | File | Contents |
 |---|---|
-| `std/sim.lat` | `sim::clock` (`Clock`, `Fixed`, `fixed`) and `sim::rand` (`Draw`, `Tape` over xorshift64, `seeded`) — providers a test can name instead of the OS table, chosen statically so no `dyn` is involved (D-119, `docs/TESTABILITY.md`) |
+| `std/sim.lat` | `sim::clock` (`Clock`, `Fixed`, `fixed`) and `sim::rand` (`Draw`, `Tape` over xorshift64, `seeded`) — providers a test can name instead of the OS table, chosen statically so no `dyn` is involved (D-119, `docs/design/TESTABILITY.md`) |
 | `std/search.lat` | `linear_search`, `binary_search` — the halving loop is `meas(hi - lo, HALF)` over `inv(lo <= hi && hi <= n)` |
 | `std/sort.lat` | `swap_at`, `argmin`, `selection_sort` — two nested counting `fold`s, the inner one carrying the `m < n` fact that keeps `a[k]` in bounds |
 | `std/numeric.lat` | `pow10` (table), `sum_to`, `gcd` (by subtraction, measure `a + b`), `factorial` (table), and the §12.4 `std::num` bit functions `popcount`/`clz`/`ctz`/`bitlen`/`pow2` — constant 64-step folds, `meas(64 - i)`. The §12.2 arithmetic modes live in `core/numeric.lat`: a `core` algorithm (`sha256`) needs them and `core` cannot import `std` |

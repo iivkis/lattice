@@ -269,7 +269,7 @@ pub struct TypeTable {
     /// enter this table as ordinary impl items, which lets the derive validator
     /// check field bounds without maintaining a second generator-specific list.
     pub trait_impls: std::collections::BTreeSet<(String, String)>,
-    /// `#[provider(k)]` traits, by capability kind (`docs/TESTABILITY.md` §2a).
+    /// `#[provider(k)]` traits, by capability kind (`docs/design/TESTABILITY.md` §2a).
     ///
     /// The trait of a kind is *declared*, not inferred from the kind's spelling:
     /// the library already names them apart (`rand` is served by `Draw`), and a

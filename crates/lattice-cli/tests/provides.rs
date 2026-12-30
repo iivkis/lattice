@@ -1,10 +1,10 @@
 //! `provides(k = <expr>)` — a root materialises what serves a capability kind
-//! (`docs/TESTABILITY.md` §2a, SPEC §4.4).
+//! (`docs/design/TESTABILITY.md` §2a, SPEC §4.4).
 //!
 //! A capability in LATTICE is a permission, and the only door to the real world
 //! is the linear `&Cap[k]` token: a `#[bind(cap = "k")]` primitive takes its
 //! capability from the block attribute, so *anything that holds the token can
-//! call it* — and anything that does not, cannot. Measured (`docs/TESTABILITY.md`
+//! call it* — and anything that does not, cannot. Measured (`docs/design/TESTABILITY.md`
 //! §2a): `fn touch() eff(fs) { probe_read() }` is `E3005/CAP_MISSING`, the same
 //! body with `cap: &Cap[fs]` is accepted.
 //!
@@ -170,7 +170,7 @@ fn a_type_that_does_not_implement_the_trait_is_unprovided() {
 #[test]
 fn a_provider_trait_may_not_take_the_token_it_provides() {
     // Otherwise the provider could reach the real world with the very capability
-    // it is supposed to replace (`docs/TESTABILITY.md` §2a).
+    // it is supposed to replace (`docs/design/TESTABILITY.md` §2a).
     let src = root(
         "provides(clock = Fixed { at: 5u64 })",
         "clock",

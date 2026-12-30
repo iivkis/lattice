@@ -1,10 +1,10 @@
 //! Cost as a certificate, first step: a declared bound may not ignore an input
-//! that bounds a loop (stage B of `docs/AI.md`).
+//! that bounds a loop (stage B of `docs/design/AI.md`).
 //!
 //! `cost(time <= 1)` on a body with a loop over a parameter is false for every
 //! large enough argument, no matter what the unit of `time` is — the loop runs as
 //! many times as the parameter, and the bound does not grow with it. That is the
-//! one case this module decides, and it is the case `docs/AI.md` §2.1 measured as
+//! one case this module decides, and it is the case `docs/design/AI.md` §2.1 measured as
 //! silently accepted.
 //!
 //! What it deliberately does **not** do, and why (recorded in D-109):

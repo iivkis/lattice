@@ -1,4 +1,4 @@
-//! §8 `E7014 TYPE_FORM` — the normal form of a type (`docs/TYPES.md` §3 B).
+//! §8 `E7014 TYPE_FORM` — the normal form of a type (`docs/design/TYPES.md` §3 B).
 //!
 //! Two halves. The **gate** rejects a spelling that costs the reader more than a
 //! name would (`/TYPE_BLOAT` over `[quality] type_budget`, `/TYPE_REPEAT` for a

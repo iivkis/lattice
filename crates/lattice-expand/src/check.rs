@@ -52,7 +52,7 @@ pub struct ExpandConfig {
     /// Features enabled for `#[cfg(feature = "…")]`.
     pub features: Vec<String>,
     /// `[quality] type_budget`: the token budget of §8 `E7014/TYPE_BLOAT`
-    /// (`docs/TYPES.md` §3 B). A budget, not a heuristic: it is declared in the
+    /// (`docs/design/TYPES.md` §3 B). A budget, not a heuristic: it is declared in the
     /// manifest, printed in the message, and the patch the message carries is
     /// what brings the type under it.
     pub type_budget: usize,
@@ -289,7 +289,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     expanded.retain(|i| !matches!(&i.kind, ItemKind::Macro(_) | ItemKind::Syntax(_)));
 
     // 2b. `type` aliases expand before anything looks at a type (§3 B
-    // `docs/TYPES.md`): a name for a type is that type, so the name may not
+    // `docs/design/TYPES.md`): a name for a type is that type, so the name may not
     // reach the type table, the lowering or the content hash — that is what
     // makes "introducing a name does not change the program" checkable.
     crate::alias::expand(&mut expanded);
@@ -331,7 +331,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         .extend(visibility::check(&flat, &tree, &config.externs));
     let flat_items: Vec<Item> = flat.iter().map(|(_, item)| item.clone()).collect();
 
-    // 4c. `docs/AI.md` stage B: a declared `time`/`work` bound may not ignore an
+    // 4c. `docs/design/AI.md` stage B: a declared `time`/`work` bound may not ignore an
     // input that bounds a loop. The claim is asymptotic, so a bound that does not
     // grow with the parameter is false for a large enough argument whatever the
     // unit of `time` is — the one case that needs no unit to decide (D-109).
@@ -433,7 +433,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         // provides count as reachable for that function, which is what lets a
         // root declare `eff(k)` without a `&Cap[k]` — and `check_provides` (below)
         // makes the clause pay for that by refusing any reach that bypasses the
-        // provider trait (`docs/TESTABILITY.md` §2a).
+        // provider trait (`docs/design/TESTABILITY.md` §2a).
         let mut reachable = effects::reachable_caps(decl);
         let provided = item.has_attr("test") || item.has_attr("export") || decl.name.name == "main";
         reachable.caps.extend(effects::provided_kinds(decl).caps);
