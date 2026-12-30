@@ -1452,6 +1452,26 @@ impl TypeTable {
         Some(sig)
     }
 
+    /// A standard signature by tail segment (`serve_http` for
+    /// `std::net::serve_http`), for the positions that name a task by
+    /// its last segment only: `scope.spawn` / `pump_stream` targets.
+    /// A spawn argument is a *transfer*, not an ordinary call, so the
+    /// checker never resolves it through `standard()` and the body
+    /// would never be linked — without this, no library worker could
+    /// be spawned at all (R4). Records the symbol exactly like
+    /// `standard_key`, so the link loop splices the body before the
+    /// lowering that needs it runs again. Map order (sorted keys)
+    /// decides between two modules exporting the same tail.
+    pub fn standard_by_tail(&self, tail: &str) -> Option<&'static FnSignature> {
+        let sig = standard_signatures()
+            .values()
+            .find(|sig| sig.symbol.rsplit("::").next() == Some(tail))?;
+        self.resolved_standard
+            .borrow_mut()
+            .insert(sig.symbol.clone());
+        Some(sig)
+    }
+
     pub fn standard_in(&self, module: &[String], path: &Path) -> Option<&'static FnSignature> {
         if let Some(sig) = self.standard(path) {
             return Some(sig);
@@ -1864,7 +1884,7 @@ fn qualified(module: &[String], name: &str) -> String {
 
 /// The library files the standard tables are built from: `module::path`
 /// keys over the same sources for signatures and constants alike.
-fn standard_sources() -> [(&'static str, &'static str); 12] {
+fn standard_sources() -> [(&'static str, &'static str); 14] {
     [
         (
             "core::numeric",
@@ -1882,6 +1902,8 @@ fn standard_sources() -> [(&'static str, &'static str); 12] {
         ("core::hash", include_str!("../../../stdlib/core/hash.lat")),
         ("core::ser", include_str!("../../../stdlib/core/ser.lat")),
         ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
+        ("std::http", include_str!("../../../stdlib/std/http.lat")),
+        ("std::net", include_str!("../../../stdlib/std/net.lat")),
         ("std::ser", include_str!("../../../stdlib/std/ser.lat")),
         (
             "std::numeric",

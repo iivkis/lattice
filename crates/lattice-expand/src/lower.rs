@@ -17548,19 +17548,39 @@ impl<'a> Lowerer<'a> {
     }
 
     fn nursery_target_signature(&self, target: &str) -> Option<FnSignature> {
-        self.table.functions.get(target).cloned().or_else(|| {
-            self.table
-                .functions
-                .values()
-                .find(|sig| {
-                    sig.symbol == target
-                        || sig
-                            .symbol
-                            .strip_prefix(target)
-                            .is_some_and(|rest| rest.starts_with('@'))
-                })
-                .cloned()
-        })
+        // A spawn target names a function, and users name library
+        // workers (`std::net::serve_http`) by tail segment after a
+        // `use` — or by full path. Both spellings take the last
+        // segment above, so resolution tries the bare key and the
+        // exact symbol first, then a monomorphised `@` suffix, then
+        // any module-qualified symbol ending in `::{target}`. A
+        // program-local definition wins through the bare key, so the
+        // suffix rule only ever reaches module-nested items (the
+        // linked standard library); between two such, map order
+        // decides, deterministically.
+        self.table
+            .functions
+            .get(target)
+            .cloned()
+            .or_else(|| {
+                self.table
+                    .functions
+                    .values()
+                    .find(|sig| {
+                        sig.symbol == target
+                            || sig
+                                .symbol
+                                .strip_prefix(target)
+                                .is_some_and(|rest| rest.starts_with('@'))
+                            || sig
+                                .symbol
+                                .rsplit("::")
+                                .next()
+                                .is_some_and(|tail| tail == target)
+                    })
+                    .cloned()
+            })
+            .or_else(|| self.table.standard_by_tail(target).cloned())
     }
 
     /// Lower spawn/pump call arguments with transfer semantics: a
@@ -17681,7 +17701,7 @@ impl<'a> Lowerer<'a> {
         vals.extend(argvals);
         let v = self.emit(
             Op::Call {
-                target: CallTarget::Builtin(format!("nursery.pump:{target}")),
+                target: CallTarget::Builtin(format!("nursery.pump:{}", sig.symbol)),
                 nargs: vals.len() as u32,
             },
             vals,
@@ -17806,7 +17826,7 @@ impl<'a> Lowerer<'a> {
                 };
                 let v = self.emit(
                     Op::Call {
-                        target: CallTarget::Builtin(format!("nursery.spawn:{target}")),
+                        target: CallTarget::Builtin(format!("nursery.spawn:{}", sig.symbol)),
                         nargs: vals.len() as u32,
                     },
                     vals,

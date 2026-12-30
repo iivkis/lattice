@@ -54,6 +54,8 @@ pub const MODULES: &[(&str, &str)] = &[
         include_str!("../../../stdlib/core/traits.lat"),
     ),
     ("std::fmt", include_str!("../../../stdlib/std/fmt.lat")),
+    ("std::http", include_str!("../../../stdlib/std/http.lat")),
+    ("std::net", include_str!("../../../stdlib/std/net.lat")),
     (
         "std::numeric",
         include_str!("../../../stdlib/std/numeric.lat"),

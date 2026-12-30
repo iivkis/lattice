@@ -3140,7 +3140,13 @@ impl<'p> Machine<'p> {
                         .map(|t| t.strand.pending)
                         .unwrap_or(None),
                 },
-                Some(PendReason::YieldBreak)
+                // A certified slice cut offers the turn like a yield
+                // does: otherwise a strand burning pure steps keeps
+                // it through every cut and a ready light strand waits
+                // out the whole burn — the §5 bound (wait <= n*B)
+                // would be vacuous for compute-heavy handlers. With
+                // no LAT_SLICE there are no cuts and nothing changes.
+                Some(PendReason::YieldBreak) | Some(PendReason::Slice)
             );
             if must_offer_turn || !self.strand_runnable(current, &body) {
                 match self.next_runnable(current, &body) {
@@ -3232,6 +3238,21 @@ impl<'p> Machine<'p> {
                     match out {
                         Ok(o) => o,
                         Err(t) => {
+                            // A task that traps mid-segment leaves its
+                            // frames on the stack (nothing parked them).
+                            // Restoring the body's snapshot on top of
+                            // them trips restore_strand's boundary
+                            // assert and masks the real trap behind a
+                            // panic (found by net.evict consuming its
+                            // slot, R4). Drop the leftovers back to the
+                            // body's boundary first: the first leftover
+                            // frame's slot base is exactly the prefix
+                            // length the body's snapshot reattaches to.
+                            if self.frames.len() > body.frame0 {
+                                let prefix = self.frames[body.frame0].base;
+                                self.frames.truncate(body.frame0);
+                                self.slots.truncate(prefix);
+                            }
                             if let Some(snap) = body.snap.take() {
                                 self.restore_strand(snap, body.frame0);
                             }

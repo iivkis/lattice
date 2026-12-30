@@ -783,6 +783,11 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, D
     Ok(e.out)
 }
 
+/// Per-region-parameter incoming edge values for poll phi construction:
+/// target region → parameter index → `(value, predecessor region, block
+/// label)` triples (the label differs from the region for slice guards).
+type PollIncoming = std::collections::BTreeMap<u32, Vec<Vec<(u32, u32, String)>>>;
+
 /// The native poll-protocol signature of one segmented (or spawnable)
 /// function (D-104): buffer sizes the call sites and the scheduler need,
 /// derived once per module so every site packs identically.
@@ -843,7 +848,112 @@ fn poll_resume_regions(f: &LirFn) -> Vec<u32> {
             }
         }
     }
+    for t in poll_slice_regions(f) {
+        if !targets.contains(&t) {
+            targets.push(t);
+        }
+    }
     targets
+}
+
+/// Regions a loop back-edge jumps to: the landing pads where a slice cut
+/// may return control to the scheduler (REACTOR.md §5, native leg). A
+/// back-edge is an edge R→T where T dominates R; dominators are the
+/// standard iterative dataflow over the region graph. The entry region is
+/// excluded — its dispatch word (0) is the fresh-entry sentinel.
+fn poll_slice_regions(f: &LirFn) -> std::collections::BTreeSet<u32> {
+    let mut slice = std::collections::BTreeSet::new();
+    let entry = f.entry;
+    let ids: std::collections::BTreeSet<u32> = f.regions.iter().map(|r| r.id).collect();
+    if !ids.contains(&entry) {
+        return slice;
+    }
+    let mut preds: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    let mut succs: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
+    for r in &f.regions {
+        for (t, _) in edges(&r.term) {
+            if ids.contains(&t) {
+                preds.entry(t).or_default().push(r.id);
+                succs.entry(r.id).or_default().push(t);
+            }
+        }
+    }
+    // Roots are the entry region plus every segment landing pad: a
+    // Suspend/Yield target is entered from the dispatch switch, never by
+    // an edge, so plain edge-reachability from the entry would stop at
+    // the first cut. Dominators are computed over a virtual root above
+    // all roots (sentinel id u32::MAX).
+    let virt = u32::MAX;
+    let mut roots: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    roots.insert(entry);
+    for r in &f.regions {
+        if let LirTerm::Suspend { target, .. } | LirTerm::Yield { target, .. } = &r.term {
+            if ids.contains(target) {
+                roots.insert(*target);
+            }
+        }
+    }
+    let mut reachable: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut work: Vec<u32> = roots.iter().copied().collect();
+    while let Some(n) = work.pop() {
+        if reachable.insert(n) {
+            if let Some(ss) = succs.get(&n) {
+                work.extend(ss.iter().copied());
+            }
+        }
+    }
+    let mut dom: std::collections::BTreeMap<u32, std::collections::BTreeSet<u32>> =
+        std::collections::BTreeMap::new();
+    dom.insert(virt, std::collections::BTreeSet::from([virt]));
+    for id in &reachable {
+        let mut init: std::collections::BTreeSet<u32> = reachable.clone();
+        init.insert(virt);
+        if roots.contains(id) {
+            init = std::collections::BTreeSet::from([virt, *id]);
+        }
+        dom.insert(*id, init);
+    }
+    loop {
+        let mut changed = false;
+        for id in &reachable {
+            if roots.contains(id) {
+                continue;
+            }
+            let mut meet: Option<std::collections::BTreeSet<u32>> = None;
+            if let Some(ps) = preds.get(id) {
+                for p in ps {
+                    if !reachable.contains(p) {
+                        continue;
+                    }
+                    match &meet {
+                        None => meet = Some(dom[p].clone()),
+                        Some(m) => meet = Some(m.intersection(&dom[p]).copied().collect()),
+                    }
+                }
+            }
+            if let Some(mut m) = meet {
+                m.insert(*id);
+                if dom[id] != m {
+                    dom.insert(*id, m);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for r in &f.regions {
+        if !reachable.contains(&r.id) {
+            continue;
+        }
+        for (t, _) in edges(&r.term) {
+            if t != entry && reachable.contains(&t) && dom[&r.id].contains(&t) {
+                slice.insert(t);
+            }
+        }
+    }
+    slice
 }
 
 fn poll_state_size(f: &LirFn) -> u32 {
@@ -1286,37 +1396,67 @@ fn emit_poll_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
     // unbound slot, the native leg materialises a zero instead — a
     // documented trap-path divergence) must be defined there: the dispatch
     // block dominates every region a resume can enter.
-    let mut incoming: std::collections::BTreeMap<u32, Vec<Vec<(u32, u32)>>> =
+    let slice_regions = poll_slice_regions(f);
+    // Predecessors are keyed by (region, block label): a slice-guarded
+    // conditional edge reaches its target through a guard block, and that
+    // guard block — not the branching region — is the phi predecessor
+    // LLVM sees. Unconditional jumps keep the region block as predecessor
+    // (the guard is inline there).
+    let mut incoming: PollIncoming = std::collections::BTreeMap::new();
+    let mut preds_of: std::collections::BTreeMap<u32, Vec<(u32, String)>> =
         std::collections::BTreeMap::new();
     for p in &f.regions {
-        for (target, args) in edges(&p.term) {
+        let es: Vec<(u32, Vec<u32>, String)> = match &p.term {
+            LirTerm::Jmp { target, args } => {
+                vec![(*target, args.clone(), format!("R{}", p.id))]
+            }
+            LirTerm::Br {
+                then_region,
+                then_args,
+                else_region,
+                else_args,
+                ..
+            } => {
+                let then_label = if slice_regions.contains(then_region) {
+                    format!("lat.bt{}", p.id)
+                } else {
+                    format!("R{}", p.id)
+                };
+                let else_label = if slice_regions.contains(else_region) {
+                    format!("lat.be{}", p.id)
+                } else {
+                    format!("R{}", p.id)
+                };
+                vec![
+                    (*then_region, then_args.clone(), then_label),
+                    (*else_region, else_args.clone(), else_label),
+                ]
+            }
+            _ => Vec::new(),
+        };
+        for (target, args, label) in es {
+            let preds = preds_of.entry(target).or_default();
+            if !preds.iter().any(|(_, l)| *l == label) {
+                preds.push((p.id, label.clone()));
+            }
             let slot = incoming.entry(target).or_default();
             for (k, arg) in args.iter().enumerate() {
                 while slot.len() <= k {
                     slot.push(Vec::new());
                 }
-                slot[k].push((*arg, p.id));
-            }
-        }
-    }
-    let mut preds_of: std::collections::BTreeMap<u32, Vec<u32>> = std::collections::BTreeMap::new();
-    for p in &f.regions {
-        for (target, _) in edges(&p.term) {
-            let preds = preds_of.entry(target).or_default();
-            if !preds.contains(&p.id) {
-                preds.push(p.id);
+                slot[k].push((*arg, p.id, label.clone()));
             }
         }
     }
     let mut missing_zero: Vec<(u32, LirTy)> = Vec::new();
     for r in &f.regions {
-        let no_preds: Vec<u32> = Vec::new();
+        let no_preds: Vec<(u32, String)> = Vec::new();
         let preds = preds_of.get(&r.id).unwrap_or(&no_preds);
         for (k, (v, t)) in r.params.iter().enumerate() {
             let list = incoming.get(&r.id).and_then(|l| l.get(k));
-            let lacks = preds
-                .iter()
-                .any(|pred| list.is_none_or(|l| !l.iter().any(|(_, p)| p == pred)));
+            let lacks = preds.iter().any(|(pred, label)| {
+                list.is_none_or(|l| !l.iter().any(|(_, p, lb)| p == pred && lb == label))
+            });
             if lacks {
                 missing_zero.push((*v, t.clone()));
             }
@@ -1384,9 +1524,9 @@ fn emit_poll_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
     regions.sort_by_key(|r| r.id);
     for r in &regions {
         let _ = writeln!(e.out, "R{}:", r.id);
-        let empty: Vec<Vec<(u32, u32)>> = Vec::new();
+        let empty: Vec<Vec<(u32, u32, String)>> = Vec::new();
         let ins_for = incoming.get(&r.id).unwrap_or(&empty);
-        let no_preds: Vec<u32> = Vec::new();
+        let no_preds: Vec<(u32, String)> = Vec::new();
         let preds = preds_of.get(&r.id).unwrap_or(&no_preds);
         for (k, (v, t)) in r.params.iter().enumerate() {
             e.types.insert(*v, t.clone());
@@ -1395,13 +1535,13 @@ fn emit_poll_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
             if resume_regions.contains(&r.id) {
                 parts.push(format!("[ %lat.slot{}_{v}, %Rlat.dispatch ]", r.id));
             }
-            for pred in preds {
+            for (pred, label) in preds {
                 let supplied = ins_for
                     .get(k)
-                    .and_then(|list| list.iter().find(|(_, p)| p == pred))
-                    .map(|(arg, _)| format!("%v{arg}"))
+                    .and_then(|list| list.iter().find(|(_, p, lb)| p == pred && lb == label))
+                    .map(|(arg, _, _)| format!("%v{arg}"))
                     .unwrap_or_else(|| format!("%lat.zero{v}"));
-                parts.push(format!("[ {supplied}, %R{pred} ]"));
+                parts.push(format!("[ {supplied}, %{label} ]"));
             }
             if parts.is_empty() {
                 let _ = writeln!(e.out, "  %v{v} = add {} 0, 0", it);
@@ -1413,7 +1553,7 @@ fn emit_poll_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
             let dst = r.result_of(i);
             emit_instr(e, ins, dst);
         }
-        emit_term_poll(e, &r.term, r.id, f, &slots);
+        emit_term_poll(e, &r.term, r.id, f, &slots, &slice_regions);
     }
     let spills = std::mem::take(&mut e.spills);
     if !spills.is_empty() {
@@ -1730,6 +1870,7 @@ fn emit_term_poll(
     region: u32,
     f: &LirFn,
     slots: &[(u32, u32, u32, LirTy)],
+    slice_regions: &std::collections::BTreeSet<u32>,
 ) {
     match t {
         LirTerm::Ret(vs, _) => {
@@ -1842,19 +1983,90 @@ fn emit_term_poll(
             );
             let _ = writeln!(e.out, "  ret i32 1");
         }
-        LirTerm::Jmp { target, .. } => {
-            let _ = writeln!(e.out, "  br label %R{target}");
+        LirTerm::Jmp { target, args } => {
+            if slice_regions.contains(target) {
+                // Loop back-edge: when the LAT_SLICE budget runs out, pack
+                // the landing pad's parameters and return the slice code
+                // so the scheduler offers the turn (REACTOR.md §5).
+                let cut = e.need_intrinsic("lat_slice_cut", "i32", &[]);
+                let _ = writeln!(e.out, "  %lat.sc{region} = call i32 @{cut}()");
+                let _ = writeln!(e.out, "  %lat.scx{region} = icmp ne i32 %lat.sc{region}, 0");
+                let _ = writeln!(
+                    e.out,
+                    "  br i1 %lat.scx{region}, label %lat.cut{region}, label %R{target}"
+                );
+                let _ = writeln!(e.out, "lat.cut{region}:");
+                store_cut_args(e, f, slots, *target, args);
+                let _ = writeln!(e.out, "  ret i32 3");
+            } else {
+                let _ = writeln!(e.out, "  br label %R{target}");
+            }
         }
         LirTerm::Br {
             cond,
             then_region,
+            then_args,
             else_region,
-            ..
+            else_args,
         } => {
-            let _ = writeln!(
-                e.out,
-                "  br i1 %v{cond}, label %R{then_region}, label %R{else_region}"
-            );
+            let then_slice = slice_regions.contains(then_region);
+            let else_slice = slice_regions.contains(else_region);
+            if !then_slice && !else_slice {
+                let _ = writeln!(
+                    e.out,
+                    "  br i1 %v{cond}, label %R{then_region}, label %R{else_region}"
+                );
+            } else {
+                // A taken slice arm detours through a guard block that
+                // asks the runtime whether the budget is spent; the guard
+                // block is the phi predecessor `emit_poll_fn` records.
+                let then_dst = if then_slice {
+                    format!("%lat.bt{region}")
+                } else {
+                    format!("%R{then_region}")
+                };
+                let else_dst = if else_slice {
+                    format!("%lat.be{region}")
+                } else {
+                    format!("%R{else_region}")
+                };
+                let _ = writeln!(
+                    e.out,
+                    "  br i1 %v{cond}, label {then_dst}, label {else_dst}"
+                );
+                if then_slice {
+                    let cut = e.need_intrinsic("lat_slice_cut", "i32", &[]);
+                    let _ = writeln!(e.out, "lat.bt{region}:");
+                    let _ = writeln!(e.out, "  %lat.sc{region}t = call i32 @{cut}()");
+                    let _ = writeln!(
+                        e.out,
+                        "  %lat.scx{region}t = icmp ne i32 %lat.sc{region}t, 0"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  br i1 %lat.scx{region}t, label %lat.cut{region}t, label %R{then_region}"
+                    );
+                    let _ = writeln!(e.out, "lat.cut{region}t:");
+                    store_cut_args(e, f, slots, *then_region, then_args);
+                    let _ = writeln!(e.out, "  ret i32 3");
+                }
+                if else_slice {
+                    let cut = e.need_intrinsic("lat_slice_cut", "i32", &[]);
+                    let _ = writeln!(e.out, "lat.be{region}:");
+                    let _ = writeln!(e.out, "  %lat.sc{region}e = call i32 @{cut}()");
+                    let _ = writeln!(
+                        e.out,
+                        "  %lat.scx{region}e = icmp ne i32 %lat.sc{region}e, 0"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  br i1 %lat.scx{region}e, label %lat.cut{region}e, label %R{else_region}"
+                    );
+                    let _ = writeln!(e.out, "lat.cut{region}e:");
+                    store_cut_args(e, f, slots, *else_region, else_args);
+                    let _ = writeln!(e.out, "  ret i32 3");
+                }
+            }
         }
         LirTerm::Unreachable => {
             let _ = writeln!(e.out, "  unreachable");

@@ -858,3 +858,341 @@ fn native_loopback_slowloris_partial_headers() {
         drop(clients);
     }
 }
+
+// --- R4: `std::net` / `std::http` over reactor slots -------------------
+// The reference workers live in the standard library (`stdlib/std/
+// net.lat`); these tests drive them end to end: the VM fake (400/431
+// policy answers counted in-program), the §5 slice fairness bound
+// (P13: a certified slice cut must offer the turn), and real loopback
+// keep-alive on both native backends.
+
+fn run_env(args: &[&str], name: &str, src: &str, env: &[(&str, &str)]) -> Output {
+    let dir = lattice_tool::scratch::base().join(format!("lat-reactor-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p: PathBuf = dir.join(format!("{name}.lat"));
+    std::fs::write(&p, src).unwrap();
+    let mut argv: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    argv.push(p.to_str().unwrap().to_string());
+    let argv: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
+    let mut cmd = Command::new(BIN);
+    cmd.args(&argv);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run lat")
+}
+
+#[test]
+fn vm_fake_stdlib_serve_http_answers_400() {
+    // Malformed request line (no spaces, terminator present) → the
+    // worker answers the canned 400 head (47 bytes) and closes.
+    // (The two-connection variant — 400 then 200 in sequence — is
+    // blocked on the VM by DEVIATIONS D-122: `serve_http` as a
+    // non-first task deadlocks in the fake reactor; the native leg
+    // runs both connections in parallel, see
+    // `native_stdlib_serve_http_two_conns_in_parallel`.)
+    let src = r#"use std::net::serve_http;
+
+pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 16384)
+{
+  net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
+  let listener = net::listen(8080u16);
+  net::script_accept();
+  net::script_arrive(0u64, 1u64, "GARBAGE\r\n\r\n");
+  let out = task::scope(|scope, held| {
+    match listener.accept() {
+      Some(conn) => {
+        let h = scope.spawn(serve_http(conn, 4u64));
+        scope.join(h)
+      }
+      None => 0u64,
+    }
+  });
+  if out == 47u64 { 7 } else { 1 }
+}
+"#;
+    expect_run_ok("stdlib-http-400", src, "7");
+}
+
+#[test]
+fn vm_fake_stdlib_serve_http_answers_431_when_acc_too_small() {
+    // §3 overflow policy: the accumulator holds 32 bytes, the first
+    // arrival is 38 → the worker answers 431 (67 bytes) instead of
+    // evicting past capacity, and closes.
+    let src = r#"use std::net::serve_http;
+
+pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 16384)
+{
+  net::setup(4u64, 64u64, 32u64, 4096u64, 4u64);
+  let listener = net::listen(8080u16);
+  net::script_accept();
+  net::script_arrive(0u64, 1u64, "GET / HTTP/1.1\r\nHost: example.test\r\n\r\n");
+  let out = task::scope(|scope, held| {
+    match listener.accept() {
+      Some(conn) => {
+        let h = scope.spawn(serve_http(conn, 4u64));
+        scope.join(h)
+      }
+      None => 0u64,
+    }
+  });
+  if out == 67u64 { 7 } else { 1 }
+}
+"#;
+    expect_run_ok("stdlib-http-431", src, "7");
+}
+
+#[test]
+fn vm_fake_slice_cut_offers_the_turn() {
+    // REACTOR.md §5 fairness, the P13 discriminator: a compute-heavy
+    // handler burns 200k iterations in one segment while a light
+    // handler on another connection could answer at once. With
+    // `LAT_SLICE` the heavy strand's cuts offer the turn, so the
+    // light handler finishes while heavy has burned only a few
+    // hundred steps (it reports progress on a channel every 500).
+    // Without the slice-aware turn offer this verdict is 100+ticks
+    // (the heavy handler monopolises the scheduler), which is how the
+    // bug was found.
+    let src = include_str!("p13_fixture.lat");
+    let out = run_env(&["run"], "slice-fairness", src, &[("LAT_SLICE", "200")]);
+    let t = text(&out);
+    assert!(out.status.success(), "run failed: {t}");
+    assert_eq!(t.trim(), "7", "slice fairness verdict: {t}");
+}
+
+#[test]
+fn native_slice_cut_offers_the_turn() {
+    // The native leg of REACTOR.md §5: with LAT_SLICE set, a heavy
+    // connection loop is cut at back-edges and the light connection
+    // finishes after only a few of the heavy worker's channel ticks
+    // (verdict 7), as on the VM fake — the bound is loose (32 of 400
+    // ticks) because loopback wakeup timing is not deterministic the
+    // way the fake reactor is. Without the budget the heavy worker
+    // runs its whole loop first (400 ticks, verdict 8).
+    // The fixture is the loopback twin of `p13_fixture.lat`.
+    let src = r#"fn heavy(conn: Conn, tx: own Sender[u64]) -> u64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 8192)
+{
+  match conn.recv() {
+    Some(slot) => {
+      let n = conn.slot_len(slot);
+      conn.evict(slot, 0u64, n);
+    }
+    None => { }
+  }
+  let mut acc = 0u64;
+  let mut i = 0u64;
+  while i < 200000u64 {
+    if i % 500u64 == 0u64 {
+      let _r = tx.try_send(i);
+    }
+    acc += i % 7u64;
+    i += 1u64;
+  }
+  let sent = match conn.send("H") { Some(m) => m, None => 0u64 };
+  tx.release();
+  sent + acc % 2u64
+}
+
+fn light(conn: Conn) -> u64
+  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
+{
+  match conn.recv() {
+    Some(slot) => {
+      let n = conn.slot_len(slot);
+      conn.evict(slot, 0u64, n);
+    }
+    None => { }
+  }
+  match conn.send("L") { Some(m) => m, None => 0u64 }
+}
+
+pub fn main() -> i64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 16384)
+{
+  net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
+  let listener = net::listen(__PORT__u16);
+  let (tx, rx) = chan::bounded[u64, 4096]();
+  let out = task::scope(|scope, held| {
+    let mut verdict = 0u64;
+    match listener.accept() {
+      Some(c1) => {
+        let hh = scope.spawn(heavy(c1, tx));
+        match listener.accept() {
+          Some(c2) => {
+            let hl = scope.spawn(light(c2));
+            let lr = scope.join(hl);
+            let mut ticks = 0u64;
+            let mut done = false;
+            while !done {
+              match rx.try_recv() {
+                Some(_v) => { ticks += 1u64; }
+                None => { done = true; }
+              }
+            }
+            let hr = scope.join(hh);
+            rx.close();
+            if lr == 1u64 && hr >= 1u64 && ticks <= 32u64 { verdict = 7u64; } else { verdict = 8u64; }
+          }
+          None => { rx.close(); verdict = 900u64; }
+        }
+      }
+      None => { tx.release(); rx.close(); verdict = 901u64; }
+    }
+    verdict
+  });
+  out as i64
+}
+"#;
+    let port = next_port();
+    let exe = build_native("slice-turn", src, port);
+    use std::io::{Read, Write};
+    for slice in [Some("50"), None] {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.stderr(std::process::Stdio::piped());
+        if let Some(budget) = slice {
+            cmd.env("LAT_SLICE", budget);
+        }
+        let mut child = cmd.spawn().expect("spawn server");
+        let mut heavy_client = connect(port);
+        heavy_client
+            .write_all(b"GET /heavy HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let mut light_client = connect(port);
+        light_client.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+        let mut hb = [0u8; 1];
+        heavy_client.read_exact(&mut hb).unwrap();
+        assert_eq!(&hb, b"H", "LAT_SLICE={slice:?}");
+        let mut lb = [0u8; 1];
+        light_client.read_exact(&mut lb).unwrap();
+        assert_eq!(&lb, b"L", "LAT_SLICE={slice:?}");
+        let expected = if slice.is_some() { 7 } else { 8 };
+        assert_eq!(
+            wait_code(&mut child, "native slice cut"),
+            expected,
+            "LAT_SLICE={slice:?}"
+        );
+    }
+}
+
+#[test]
+fn native_stdlib_serve_http_keepalive_both_backends() {
+    // The reference worker over real sockets: three keep-alive GETs
+    // (0-byte bodies → 38-byte 200 heads) and one POST whose 5-byte
+    // body is echoed after a 38-byte head — 157 bytes total, every
+    // reply byte-checked. Runs on every backend `backends()` offers.
+    let src = r#"use std::net::serve_http;
+
+pub fn main() -> i64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 16384)
+{
+  net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
+  let listener = net::listen(__PORT__u16);
+  let out = task::scope(|scope, held| {
+    match listener.accept() {
+      Some(conn) => {
+        let h = scope.spawn(serve_http(conn, 4u64));
+        scope.join(h)
+      }
+      None => 0u64,
+    }
+  });
+  if out == 157u64 { 7 } else { 1 }
+}
+"#;
+    let port = next_port();
+    let exe = build_native("stdlib-http-keepalive", src, port);
+    for backend in backends(&exe) {
+        let mut child = spawn_server_backend(&exe, backend);
+        let mut client = connect(port);
+        use std::io::{Read, Write};
+        let head_ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        for _ in 0..3 {
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: example.test\r\n\r\n")
+                .unwrap();
+            let mut buf = vec![0u8; 38];
+            client.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf, head_ok, "backend {backend:?}");
+        }
+        client
+            .write_all(
+                b"POST /submit HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\n\r\nhello",
+            )
+            .unwrap();
+        let mut head = vec![0u8; 38];
+        client.read_exact(&mut head).unwrap();
+        assert_eq!(
+            &head, b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\n",
+            "backend {backend:?}"
+        );
+        let mut body = vec![0u8; 5];
+        client.read_exact(&mut body).unwrap();
+        assert_eq!(&body, b"hello", "backend {backend:?}");
+        assert_eq!(
+            wait_code(&mut child, "stdlib http keep-alive"),
+            7,
+            "backend {backend:?}"
+        );
+    }
+}
+
+#[test]
+fn native_stdlib_serve_http_two_conns_in_parallel() {
+    // Two connections accepted back to back, one worker strand each;
+    // both requests are sent before either reply is read, so the
+    // handlers genuinely overlap (the second accept must not wait
+    // for the first handler to finish — §8 spawn-per-connection).
+    let src = r#"use std::net::serve_http;
+
+pub fn main() -> i64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 16384)
+{
+  net::setup(4u64, 64u64, 4096u64, 4096u64, 4u64);
+  let listener = net::listen(__PORT__u16);
+  let out = task::scope(|scope, held| {
+    let mut total = 0u64;
+    match listener.accept() {
+      Some(c1) => {
+        let h1 = scope.spawn(serve_http(c1, 1u64));
+        match listener.accept() {
+          Some(c2) => {
+            let h2 = scope.spawn(serve_http(c2, 1u64));
+            total += scope.join(h1);
+            total += scope.join(h2);
+          }
+          None => { total = 999u64; }
+        }
+      }
+      None => { total = 998u64; }
+    }
+    total
+  });
+  if out == 76u64 { 7 } else { 1 }
+}
+"#;
+    let port = next_port();
+    let exe = build_native("stdlib-http-parallel", src, port);
+    for backend in backends(&exe) {
+        let mut child = spawn_server_backend(&exe, backend);
+        use std::io::{Read, Write};
+        let mut a = connect(port);
+        let mut b = connect(port);
+        a.write_all(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        b.write_all(b"GET /b HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let head_ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+        let mut ra = vec![0u8; 38];
+        let mut rb = vec![0u8; 38];
+        a.read_exact(&mut ra).unwrap();
+        b.read_exact(&mut rb).unwrap();
+        assert_eq!(&ra, head_ok, "backend {backend:?} conn a");
+        assert_eq!(&rb, head_ok, "backend {backend:?} conn b");
+        assert_eq!(
+            wait_code(&mut child, "stdlib http parallel"),
+            7,
+            "backend {backend:?}"
+        );
+    }
+}

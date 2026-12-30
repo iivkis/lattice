@@ -87,6 +87,7 @@ const HOSTED_RUNTIME_C: &str = r#"#if defined(__linux__)
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/resource.h>
+#include <time.h>
 #include <netinet/in.h>
 #include <linux/io_uring.h>
 #endif
@@ -806,7 +807,8 @@ typedef int (*LatTick)(void *state, void *args, void *out, void *yielded);
 enum {
   LAT_POLL_READY = 0, /* tick completed: `out` holds the results */
   LAT_POLL_PENDING = 1, /* tick cut a segment: pend globals say why */
-  LAT_POLL_YIELDED = 2 /* stream yield: `yielded` holds [u64 len][values] */
+  LAT_POLL_YIELDED = 2, /* stream yield: `yielded` holds [u64 len][values] */
+  LAT_POLL_SLICE = 3 /* slice cut at a loop back-edge: runnable, offer the turn */
 };
 enum {
   LAT_PEND_NONE = 0, /* runnable now (fresh, or a slice-like cut) */
@@ -844,6 +846,35 @@ static uint64_t lat_vnow_ns;
 static int lat_pend_kind;
 static uint64_t lat_pend_a;
 static int lat_pend_b;
+
+/* Slice budget (REACTOR.md §5): `LAT_SLICE` back-edge crossings per
+   segment, counted per strand through `lat_slice_cursor` (pointed at the
+   running strand by `lat_tick_strand` around the tick call; NULL when a
+   tick runs outside the scheduler, which then never cuts). The budget
+   resets at every segment entry, mirroring the VM's per-segment slice.
+   Unset/0 disables slicing: the tick then runs its loops to completion,
+   exactly as before this mechanism existed. */
+static long lat_slice_budget = -1;
+static long *lat_slice_cursor = NULL;
+
+static void lat_slice_init(void) {
+  const char *env = getenv("LAT_SLICE");
+  long budget = env ? atol(env) : 0;
+  lat_slice_budget = budget > 0 ? budget : 0;
+}
+
+/* Called by poll ticks at loop back-edges when slicing may apply.
+   Returns 1 exactly when the budget is spent: the tick then packs the
+   landing pad and returns LAT_POLL_SLICE. */
+int lat_slice_cut(void) {
+  if (lat_slice_budget < 0) lat_slice_init();
+  if (lat_slice_budget <= 0 || lat_slice_cursor == NULL) return 0;
+  if (--*lat_slice_cursor <= 0) {
+    *lat_slice_cursor = lat_slice_budget;
+    return 1;
+  }
+  return 0;
+}
 
 typedef struct {
   uint64_t cap; /* element capacity (SPEC §4.6.4) */
@@ -1013,6 +1044,7 @@ typedef struct {
   int want_in; /* epoll: EPOLLIN registered */
   int want_out; /* epoll: EPOLLOUT registered */
   int in_flight; /* send side busy: bytes queued in send_acc */
+  int closing; /* close requested: teardown once send_acc drains (§6) */
   int recv_out; /* uring: 0 none, 1 single-shot SQE out, 2 multishot out */
   int send_out; /* uring: send SQE outstanding */
   int in_armq; /* uring: queued in the disarmed FIFO */
@@ -1343,6 +1375,7 @@ static void lat_net_conn_teardown(uint64_t idx) {
   cn->acc_len = 0;
   cn->send_len = 0;
   cn->in_flight = 0;
+  cn->closing = 0;
   cn->want_in = 0;
   cn->want_out = 0;
   cn->eof = 0;
@@ -1361,6 +1394,18 @@ static void lat_net_conn_teardown(uint64_t idx) {
     cn->fd = -1;
   }
   cn->live = 0;
+}
+
+/* Graceful close (§6): a close requested while bytes are still queued
+   in send_acc (or a SEND is outstanding on uring) takes effect only
+   once the accumulator drains — discarding accepted bytes made the
+   last response of a short-lived handler (std::net::serve_http's
+   closing reply) vanish on the uring backend. The drain paths call
+   this when send_len reaches 0. */
+static void lat_net_maybe_teardown(uint64_t idx) {
+  LatNetConn *cn = &lat_net_conns[idx];
+  if (cn->live && cn->closing && cn->send_len == 0 && !cn->send_out)
+    lat_net_conn_teardown(idx);
 }
 
 /* --- epoll engine (R2, unchanged semantics) --- */
@@ -1407,6 +1452,7 @@ static void lat_net_flush_ep(uint64_t idx) {
       lat_net_arm_ep(idx);
     }
   }
+  lat_net_maybe_teardown(idx);
 }
 static void lat_net_harvest_reads_ep(uint64_t idx) {
   LatNetConn *cn = &lat_net_conns[idx];
@@ -1582,6 +1628,7 @@ static void lat_net_process_cqe(struct io_uring_cqe *cqe) {
       cn->in_flight = 0;
     }
     /* EAGAIN/ECANCELED: bytes stay queued; the sweep re-posts. */
+    lat_net_maybe_teardown(idx);
     return;
   }
 }
@@ -2095,7 +2142,26 @@ void lat_net_acc_drop(uint64_t packed, uint64_t n) {
   cn->acc_len -= drop;
 }
 void lat_net_close(uint64_t packed) {
-  if (lat_net_live(packed) != NULL) lat_net_conn_teardown(lat_net_idx(packed));
+  LatNetConn *cn = lat_net_live(packed);
+  if (cn == NULL) return;
+  uint64_t idx = lat_net_idx(packed);
+  if (cn->send_len == 0 && !cn->send_out) {
+    lat_net_conn_teardown(idx);
+    return;
+  }
+  /* Bytes are still queued or in flight: deliver them first (§6),
+     then tear down from the drain path. Recv is disarmed (eof makes
+     a parked recv answer None and stops re-arming). */
+  cn->closing = 1;
+  cn->eof = 1;
+  if (lat_net_backend == LAT_NET_BACKEND_URING) {
+    if (cn->recv_out) lat_net_post_cancel(idx, LAT_NET_OP_RECV);
+    cn->recv_out = 0;
+  } else {
+    cn->want_in = 0;
+    cn->want_out = 1;
+    lat_net_arm_ep(idx);
+  }
 }
 uint64_t lat_net_pool_free(void) { return lat_net_pool_free_n; }
 uint64_t lat_net_conn_generation(uint64_t idx) {
@@ -2114,6 +2180,43 @@ int lat_net_pump(int timeout_ms) {
 int lat_net_active(void) {
   if (!lat_net_configured) return 0;
   return lat_net_backend == LAT_NET_BACKEND_URING ? lat_net_uring_fd >= 0 : lat_net_ep >= 0;
+}
+
+static int lat_net_pending_out(void) {
+  if (!lat_net_configured) return 0;
+  for (uint64_t i = 0; i < lat_net_conns_n; i++) {
+    LatNetConn *cn = &lat_net_conns[i];
+    if (cn->live && (cn->send_len > 0 || cn->send_out)) return 1;
+  }
+  return 0;
+}
+
+/* Exit drain (§6): the scheduler must not return while bytes accepted
+   by `send` sit in a send accumulator or an unentered SEND ring entry
+   — process exit would silently drop them. This bit the uring
+   backend, which queues where epoll's inline send had already
+   flushed: a handler that sent its last reply and closed returned
+   from its strand, the join woke the body, and the process exited
+   with the SEND never entered. Pump until the accumulators empty; a
+   round that harvests nothing (peer stalled on a full buffer) stops
+   the drain instead of hanging the exit forever. */
+static void lat_net_drain_out(void) {
+  /* pump with a positive timeout never blocks (wait_nr is 0), so a
+     plain pump loop would harvest nothing and give up instantly;
+     spin briefly between non-blocking pumps instead, bounded so a
+     peer stalled on a full buffer cannot hang the exit. */
+  uint64_t spins = 0;
+  while (lat_net_pending_out()) {
+    if (lat_net_pump(0)) {
+      spins = 0;
+      continue;
+    }
+    struct timespec ts;
+    ts.tv_sec = 0;
+    ts.tv_nsec = 1000000; /* 1 ms */
+    nanosleep(&ts, NULL);
+    if (++spins > 2000) break; /* ~2 s without progress: give up */
+  }
 }
 
 /* Wakeup test for a strand parked on a net op (mirrors the VM
@@ -2150,6 +2253,7 @@ typedef struct LatStrand {
   int pend_kind;
   uint64_t pend_a;
   int pend_b;
+  long slice_left; /* LAT_SLICE crossings left in this segment */
 } LatStrand;
 
 typedef struct {
@@ -2399,7 +2503,15 @@ static int lat_tick_strand(LatStrand *s) {
   lat_pend_kind = LAT_PEND_NONE;
   lat_pend_a = 0;
   lat_pend_b = 0;
-  int code = s->tick(s->state, s->args, s->out, s->yielded);
+  if (lat_slice_budget < 0) lat_slice_init();
+  s->slice_left = lat_slice_budget;
+  int code;
+  {
+    long *saved_cursor = lat_slice_cursor;
+    lat_slice_cursor = &s->slice_left;
+    code = s->tick(s->state, s->args, s->out, s->yielded);
+    lat_slice_cursor = saved_cursor;
+  }
   if (code == LAT_POLL_READY) {
     s->done = 1;
     s->pend_kind = LAT_PEND_NONE;
@@ -2437,6 +2549,12 @@ static int lat_tick_strand(LatStrand *s) {
     s->pend_b = 1;
     return 0;
   }
+  if (code == LAT_POLL_SLICE) {
+    /* Budget spent at a back-edge: still runnable, but the turn is
+       offered — the same scheduling state as a stream yield break. */
+    s->pend_kind = LAT_PEND_YIELDBREAK;
+    return 0;
+  }
   /* A segment cut (or a yield with no pump to feed: resume, discard). */
   s->pend_kind = lat_pend_kind;
   s->pend_a = lat_pend_a;
@@ -2465,6 +2583,12 @@ void lat_run_poll(LatTick tick, void *state, void *args, void *out, void *yielde
     LatStrand *cur = current < 0 ? &body : (fr && (uint64_t)current < fr->ntasks ? fr->tasks[(uint64_t)current] : NULL);
     int must_offer = cur && cur->pend_kind == LAT_PEND_YIELDBREAK;
     if (must_offer || cur == NULL || !lat_strand_runnable(cur, fr)) {
+      /* Reactor round at every offer point (REACTOR.md §5: the next
+         reactor round is due within n_runnable × B steps, not only when
+         every strand is blocked — otherwise a perpetually runnable
+         strand starves NET-pended ones of their wakeups). Non-blocking
+         harvest: wakeability only, no ticks run here. */
+      lat_net_pump(0);
       int64_t next = lat_next_runnable(&body, current);
       if (next != -2) {
         current = next;
@@ -2492,12 +2616,14 @@ void lat_run_poll(LatTick tick, void *state, void *args, void *out, void *yielde
             if (n4 != -2) {
               current = n4;
             } else if (body_outcome_saved) {
+              lat_net_drain_out();
               return;
             } else {
               lat_deadlock_abort(&body);
               return; /* unreachable: abort does not return */
             }
           } else if (body_outcome_saved) {
+            lat_net_drain_out();
             return;
           } else {
             lat_deadlock_abort(&body);
@@ -2521,10 +2647,14 @@ void lat_run_poll(LatTick tick, void *state, void *args, void *out, void *yielde
           body_outcome_saved = 1;
           current = 0;
         } else {
+          lat_net_drain_out();
           return;
         }
       } else {
-        if (body_outcome_saved && !lat_nursery_has_unfinished()) return;
+        if (body_outcome_saved && !lat_nursery_has_unfinished()) {
+          lat_net_drain_out();
+          return;
+        }
         current = -1;
       }
     }
