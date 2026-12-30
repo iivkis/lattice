@@ -5,8 +5,17 @@
 //! instantiated call; it is not an opaque runtime format.
 pub mod json {
     pub enum JsonError {
-        BufferFull, InvalidValue, DepthLimit, MissingField, DuplicateField, UnknownVariant, InvalidType, UnexpectedEnd, TrailingBytes,
-    } #[example(r"use std::ser::json::to_json;
+        BufferFull,
+        InvalidValue,
+        DepthLimit,
+        MissingField,
+        DuplicateField,
+        UnknownVariant,
+        InvalidType,
+        UnexpectedEnd,
+        TrailingBytes,
+    }
+    #[example(r"use std::ser::json::to_json;
 
 #[derive(Serialize)]
 pub struct Point { x: u64, y: u64 }
@@ -27,7 +36,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 ")]
     pub fn to_json[T: Serialize](value: &T) -> Result[own String, JsonError] eff() cost(time <= 1, work <= 1, mem = 0) {
         __lat_derive_to_json(value, "")
-    } #[example(r#"use std::ser::json::{from_json, JsonError};
+    }
+    #[example(r#"use std::ser::json::{from_json, JsonError};
 
 #[derive(Serialize, Deserialize, Free)]
 pub struct Point { x: u64, y: u64 }
@@ -48,8 +58,17 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 pub mod binary {
     pub enum BinaryError {
-        BufferFull, InvalidValue, DepthLimit, MissingField, DuplicateField, UnknownVariant, InvalidType, UnexpectedEnd, TrailingBytes,
-    } #[example(r"use std::ser::binary::to_bytes;
+        BufferFull,
+        InvalidValue,
+        DepthLimit,
+        MissingField,
+        DuplicateField,
+        UnknownVariant,
+        InvalidType,
+        UnexpectedEnd,
+        TrailingBytes,
+    }
+    #[example(r"use std::ser::binary::to_bytes;
 
 #[derive(Serialize)]
 pub struct Point { x: u64, y: u64 }
@@ -69,7 +88,8 @@ pub fn main(cap: &Cap[stdio]) -> i64
 ")]
     pub fn to_bytes[T: Serialize](value: &T) -> Result[own Vec[u8], BinaryError] eff() cost(time <= 1, work <= 1, mem = 0) {
         __lat_derive_to_bytes(value, "")
-    } #[example(r"use std::ser::binary::{from_bytes, BinaryError};
+    }
+    #[example(r"use std::ser::binary::{from_bytes, BinaryError};
 
 #[derive(Serialize, Deserialize, Free)]
 pub struct Point { x: u64, y: u64 }

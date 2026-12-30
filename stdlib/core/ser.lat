@@ -1,9 +1,18 @@
 //! `core::ser` — data-model token sink/source contracts (§12.1).
 pub enum SerErrorKind {
-    BufferFull, InvalidValue, DepthLimit
+    BufferFull,
+    InvalidValue,
+    DepthLimit
 }
 pub enum DeErrorKind {
-    MissingField, DuplicateField, UnknownVariant, InvalidType, InvalidValue, UnexpectedEnd, TrailingBytes, DepthLimit,
+    MissingField,
+    DuplicateField,
+    UnknownVariant,
+    InvalidType,
+    InvalidValue,
+    UnexpectedEnd,
+    TrailingBytes,
+    DepthLimit,
 }
 pub trait Serialize {
     fn serialize[F: Serializer](&self, out: &mut F) -> Result[(), F::Error] eff() cost(time <= 1, work <= 1, mem = 0);

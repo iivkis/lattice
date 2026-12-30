@@ -1,6 +1,7 @@
 //! `std::fmt` — owned-string rendering through the derived Debug contract.
 pub enum FmtErr {
-    OutOfMemory, InvalidValue
+    OutOfMemory,
+    InvalidValue
 }
 #[example(r"use std::fmt::to_string;
 

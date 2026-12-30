@@ -17,15 +17,19 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 ")]
 pub enum Result[T, E] {
-    Ok(T), Err(E),
+    Ok(T),
+    Err(E),
 }
 
 /// Either of two values, with no failure meaning attached.
 pub enum Either[L, R] {
-    Left(L), Right(R),
+    Left(L),
+    Right(R),
 }
 
 /// The comparison result of `Ord::cmp` (§12.1: `Less`, `Equal`, `Greater`).
 pub enum Ordering {
-    Less, Equal, Greater,
+    Less,
+    Equal,
+    Greater,
 }

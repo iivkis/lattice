@@ -5,7 +5,8 @@
 
 /// A value that may be absent.
 pub enum Option[T] {
-    Some(T), None,
+    Some(T),
+    None,
 }
 
 /// The value if present, otherwise `fallback`.

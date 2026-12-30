@@ -4,7 +4,8 @@ pub struct Formatter {
     buffer: Ptr, len: u64, capacity: u64,
 }
 pub enum FmtErr {
-    OutOfMemory, InvalidValue
+    OutOfMemory,
+    InvalidValue
 }
 pub trait Display {
     fn fmt_display(&self, out: &mut Formatter) -> ResultFmtErr eff() cost(time <= 1, work <= 1, mem = 0);

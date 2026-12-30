@@ -261,13 +261,16 @@ pub fn format_source(src: &str) -> Formatted {
 
 /// What a `{` means, decided from its neighbours. `Literal` (struct
 /// literal / enum-variant fields written on one line) is printed on one
-/// line; the others open an indented block. `Match` additionally breaks
-/// its arms onto their own lines.
+/// line; the others open an indented block. `Match` breaks its arms onto
+/// their own lines; `Enum` does the same for variants (a nine-variant
+/// error enum crammed onto one 134-column line is the failure that
+/// motivated the kind — `std::ser::JsonError`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BraceKind {
     Literal,
     Block,
     Match,
+    Enum,
 }
 
 /// The identifier or keyword a token spells, if any.
@@ -308,6 +311,28 @@ fn is_match_brace(tokens: &[Token], brace: usize) -> bool {
     false
 }
 
+/// Is the `{` at `brace` an enum declaration body? The header before it
+/// is `enum Name`, `enum Name[T]` or `pub enum ...`: scan back over
+/// balanced `[...]`/`(...)` groups (generics) to the name, then require
+/// the `enum` keyword right before it.
+fn is_enum_brace(tokens: &[Token], brace: usize) -> bool {
+    let mut lvl = 0i32;
+    let mut j = brace;
+    while j > 0 {
+        j -= 1;
+        match &tokens[j].kind {
+            TokenKind::P(Punct::RBracket) | TokenKind::P(Punct::RParen) => lvl += 1,
+            TokenKind::P(Punct::LBracket) | TokenKind::P(Punct::LParen) => lvl -= 1,
+            TokenKind::Ident(_) if lvl == 0 => {
+                return j > 0 && matches!(&tokens[j - 1].kind, TokenKind::Kw("enum"));
+            }
+            _ if lvl == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn classify_brace(tokens: &[Token], i: usize) -> BraceKind {
     let kind_at = |j: isize| -> Option<&TokenKind> {
         if j < 0 {
@@ -327,6 +352,9 @@ fn classify_brace(tokens: &[Token], i: usize) -> BraceKind {
     }
     if is_p(prev, Punct::FatArrow) {
         return BraceKind::Block;
+    }
+    if is_enum_brace(tokens, i) {
+        return BraceKind::Enum;
     }
     // `ident { field :` — struct literal, enum-variant fields, or a
     // struct declaration header (a `pub` on the field is allowed).
@@ -700,8 +728,17 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
                         | Some(TokenKind::Kw("type"))
                         | Some(TokenKind::Kw("unsafe"))
                 );
+                // An attribute after a closing brace decorates the NEXT
+                // item (`} #[example(...)] pub fn ...` in `std::ser`):
+                // it starts a line of its own at this level, never glued
+                // to the previous item's `}`.
+                let attr_start = matches!(next_kind, Some(TokenKind::P(Punct::Hash)))
+                    && matches!(
+                        toks.get(i + 2).map(|t| &t.kind),
+                        Some(TokenKind::P(Punct::LBracket))
+                    );
                 let has_next = matches!(next_kind, Some(k) if !matches!(k, TokenKind::Eof));
-                if has_next && (braces.is_empty() || statement_start) {
+                if has_next && (braces.is_empty() || statement_start || attr_start) {
                     out.push('\n');
                     at_line_start = true;
                 }
@@ -709,6 +746,13 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
             Some(Punct::Comma)
                 if braces.last() == Some(&BraceKind::Match) && arm_comma(&toks, i) =>
             {
+                out.push('\n');
+                at_line_start = true;
+            }
+            // Enum variants one per line. Commas inside a variant payload
+            // (`First(u64, u64)`, `Arr[u8, 4]`) sit at depth > 0 or under a
+            // nested literal brace, so they never reach this arm.
+            Some(Punct::Comma) if braces.last() == Some(&BraceKind::Enum) && depth == 0 => {
                 out.push('\n');
                 at_line_start = true;
             }
@@ -949,6 +993,48 @@ pub mod m {
         assert!(!out.contains("] pub"), "attribute glued to item:\n{out}");
         assert!(!out.contains("} fn two"), "item glued after block:\n{out}");
         assert!(!out.contains("} impl"), "item glued after block:\n{out}");
+        assert_eq!(token_values(&out), token_values(src), "{out}");
+        assert_eq!(format_source(&out).text, out, "idempotent");
+    }
+
+    #[test]
+    fn enum_variants_break_one_per_line() {
+        // `std::ser::JsonError` before this kind existed: nine variants
+        // crammed onto one line at the wrong visual level, payload commas
+        // indistinguishable from variant separators.
+        let src = r#"pub mod m {
+    pub enum JsonError { BufferFull, InvalidValue, DepthLimit }
+    pub enum Pair { First(u64, u64), Second { x: u64, y: u64 } }
+}
+"#;
+        let out = format_source(src).text;
+        assert!(
+            out.contains("pub enum JsonError {\n        BufferFull,\n        InvalidValue,\n        DepthLimit\n    }"),
+            "{out}"
+        );
+        // Payload commas do not break; a struct-variant stays a literal.
+        assert!(out.contains("First(u64, u64),\n"), "{out}");
+        assert!(out.contains("Second { x: u64, y: u64 }"), "{out}");
+        assert_eq!(token_values(&out), token_values(src), "{out}");
+        assert_eq!(format_source(&out).text, out, "idempotent");
+    }
+
+    #[test]
+    fn attribute_after_closing_brace_starts_own_line() {
+        // `} #[example(...)]` glued the next item's attribute to the
+        // previous item's closing brace (`std::ser` inside `pub mod`).
+        let src = r##"pub mod m {
+    pub fn f(x: u64) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {
+        x
+    } #[example(r"pub fn main() -> i64 { 0 }")]
+    pub fn g(x: u64) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {
+        x
+    }
+}
+"##;
+        let out = format_source(src).text;
+        assert!(!out.contains("} #["), "attribute glued after brace:\n{out}");
+        assert!(out.contains("    }\n    #[example("), "{out}");
         assert_eq!(token_values(&out), token_values(src), "{out}");
         assert_eq!(format_source(&out).text, out, "idempotent");
     }
