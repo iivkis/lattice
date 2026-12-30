@@ -6,7 +6,7 @@
 История — `git log`, расхождения — [`DEVIATIONS.md`](DEVIATIONS.md), замеры —
 [`docs/perf/BENCH.md`](docs/perf/BENCH.md).
 
-Открытых расхождений со спекой — **55** записей (9 «не сделано», 37 «частично», 7 «осознанно») при 73 закрытых. Это покрытие функциональности, а не классы тихих ошибок
+Открытых расхождений со спекой — **53** записи (9 «не сделано», 37 «частично», 7 «осознанно») при 72 закрытых. Это покрытие функциональности, а не классы тихих ошибок
 исполнителей: известных расхождений трёх исполнителей (интерпретатор, машинный
 код, native) в дереве нет, и это утверждение проверяется, а не заявляется —
 `scripts/cross-check.sh`, `scripts/tri-check.sh` и `lat test --backend all`
@@ -20,7 +20,7 @@
 предикатов на решётке 13 × 13 операндов, в машинном коде против интерпретатора,
 со сравнением текста ловушки и числа шагов
 (`crates/lattice-vm/tests/op_semantics.rs`, 0.42 s). **Выборка** — прогон трёх
-исполнителей на девяти бенчмарках, 1408 тестах и 14 161 кейсе конформанса: она
+исполнителей на девяти бенчмарках, 1584 тестах и 27 510 кейсах конформанса (strict): она
 ловит соединения (рёбра, кадры, арена, границы `Vec`), которых матрица не
 покрывает. Нативная нога держится на объявленном предположении, что LLVM верно
 реализует свой IR. Первый же прогон матрицы нашёл расхождение, которого не
@@ -29,21 +29,21 @@
 
 | Проверка | Результат |
 |---|---|
-| `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **219** `.rs` файлам |
+| `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **228** `.rs` файлам в `crates/` |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1408 passed, 0 failed, 101 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/tools/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
+| `cargo test --workspace --offline --all-targets` | **1584 passed, 0 failed, 108 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/tools/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **27510/27510**, `native_checked = 27510` |
 | `lat conformance --op-matrix all --fp-mode fast` | **28434/28434**, `native_checked = 28434` |
-| `lat audit-repo` | **16 checks, 0 failed**: бюджеты LoC, запрет `unsafe` (одно объявленное исключение — `lattice-jit`, D-97), отсутствие внешних зависимостей и relaxation-флагов, константы формата (§2.4), `language-purity` (§0.1(5): четыре чистых крейта без слов потребителя), `corpus/min`, четыре проверки §12.4 и метрика `contract-vacuity` (**101 клауза в 13 файлах `stdlib`: `requires` 39/51 `true`, `ensures` 47/50 `true` — 85 % вакуумны**) |
+| `lat audit-repo` | **16 checks, 0 failed**: бюджеты LoC, запрет `unsafe` (одно объявленное исключение — `lattice-jit`, D-97), отсутствие внешних зависимостей и relaxation-флагов, константы формата (§2.4), `language-purity` (§0.1(5): четыре чистых крейта без слов потребителя), `corpus/min`, четыре проверки §12.4 и метрика `contract-vacuity` (**119 клауз в 13 файлах `stdlib`: `requires` 48/60 `true`, `ensures` 56/59 `true` — 87 % вакуумны**) |
 | §12.4, библиотека (D-01.7) | у **46 из 52** функций есть `#[example]` (шесть заблокированы и названы в отчёте: `core::hash::sha256` — длина возвращённого `Arr[u8, 32]` не переживает вызов, `D-30`/`D-55`; `std::search`/`std::sort` — `D-30`), **47** примеров проходят `lat check` **и исполняются** до документированного ответа, у всех **52** объявлены `eff` и три измерения `cost`, **45** утверждений выведено, **7** функций помечены «не выводится» с причиной (в отчёте `audit-repo`) |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm` на строках, строковых буферах, `Vec`, `VecDeque`, `derived`-телах, `format!` и deque; `llvm-as` отсутствует (optional) |
 | `scripts/cross-check.sh` | **ok**: `lat test scripts/cross.lat --backend both` — 3/3 согласны, `tests/backend.rs` — 15 |
 | `cargo test -p lattice-vm --test op_semantics` | **2/2**: 11 операций × 169 пар операндов и 6 предикатов × 169 — машинный код против интерпретатора, равные значения, тексты ловушек и число шагов; `bit:Shl`/`bit:Shr` объявлены отказом эмиттера (`REFUSED`), а не совпадением |
 | `scripts/tri-check.sh` (выборка) | **ok**: девять бенчмарков, три исполнителя (`LAT_JIT=0`, `LAT_JIT=1`, `lat build --target llvm`) — stdout и статус совпали побайтово; машинный код обязателен у `arith`/`vec`/`vecset`/`deque`/`call`/`dom`/`fib` (`60000`/`80000`/`440002`/`20000`/`100000`/`79602`/`76616` шагов; `fib` — с J5), `string`/`structure` напечатаны непокрытыми; программа с переполнением умирает одинаково у vm и jit и сигналом у native (D-100) |
 | `scripts/cli-inventory.sh` | **ok**: `cli_inventory` 9/9, снятые флаги возвращают exit 2 |
-| `scripts/gates.sh` (полный прогон) | **passed=12 failed=0** за **79–105 с** (два прогона 2026-12-29 на этой машине; на хосте с двумя ядрами было 96 с) |
-| Бюджет времени (2026-12-29) | **300 с — потолок на любую операцию**, и это проверяется, а не обещается: `tests/time_budget.rs` (4) читает лимиты из `scripts/gates.sh` и `.github/workflows/ci.yml` и падает на любом, что больше 300 с; `gates.sh` отказывает шагу с `GATE_SLOW_TIMEOUT=600` (exit 2). Замерено: гейты **79–105 с** на этой машине (2026-12-29) и **96 с** на хосте с двумя ядрами, CI job **87 с**, самый долгий единичный прогон — холодный `cargo test --workspace --all-targets` — **151 с** (87 с `rustc` + 64 с исполнения) |
+| `scripts/gates.sh` (полный прогон) | **passed=12 failed=0** за **88–176 с** (пять прогонов 2026-12-30 на этой машине; разброс — от состояния `target/`; 2026-12-29 было 79–105 с) |
+| Бюджет времени (2026-12-29) | **300 с — потолок на любую операцию**, и это проверяется, а не обещается: `tests/time_budget.rs` (4) читает лимиты из `scripts/gates.sh` и `.github/workflows/ci.yml` и падает на любом, что больше 300 с; `gates.sh` отказывает шагу с `GATE_SLOW_TIMEOUT=600` (exit 2). Замерено: гейты **79–176 с** на этой машине (2026-12-29–30) и **96 с** на хосте с двумя ядрами, CI job **87 с**, самый долгий единичный прогон — холодный `cargo test --workspace --all-targets` — **151 с** (87 с `rustc` + 64 с исполнения) |
 
 ## Доказательства по областям
 
@@ -52,8 +52,9 @@
 
 - Нативный драйвер в этом снимке — clang-совместимый `zig cc` (`clang 22.1.8`).
   `llvm-as` отсутствует, это optional-проверка: текстовый IR проверяется
-  in-process. Прогон host target не закрывает cross-target/`bf16`, TSan/ASan
-  stress и весь обязательный корпус §16 (D-02, D-49).
+  in-process. Прогон host target не закрывает cross-target (aarch64), настоящий
+  многопоточный stress и весь обязательный корпус §16 (D-02, D-49); bf16 на
+  хосте закрыт (D-13), TSan/ASan-прогоны native-ноги измерены (D-02).
 - CI — `.github/workflows/ci.yml`: `fmt --check` → clippy (`-D warnings`) →
   `cargo test --workspace` → `lat audit-repo` → `scripts/native-check.sh`. На
   каждом PR job зелёный целиком, включая fmt и clippy: с
@@ -103,7 +104,7 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 
 | Что | Текущее состояние | Где проверяется |
 |---|---|---|
-| Команды | **3 полностью** (`check`, `view`, `hash`), **13 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/tools/cli-inventory.md`](docs/tools/cli-inventory.md) |
+| Команды | **4 полностью** (`check`, `view`, `hash`, `verify-bundle`), **12 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/tools/cli-inventory.md`](docs/tools/cli-inventory.md) |
 | Измеренные пары команда+флаг | **30 present / 0 stub / 4 absent** из 34 | тот же тест; четыре absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` и `build --fp-mode` (retired: настройка переехала в `[quality] fp`, D-84; usage error, exit 2) |
 | Мета-флаги | `--help [--json]` и `--version`; это не команды §15.2 | unit-тесты CLI |
 | Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write/--derived/--contracts` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/tools/cli-inventory.md`](docs/tools/cli-inventory.md) |
@@ -172,7 +173,7 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 - «где scratch» — один ответ `lattice_tool::scratch::base` (`LAT_SCRATCH`
   переопределяет): в `lattice-cli/tests` ни одного `std::env::temp_dir` не
   осталось;
-- `expand/src/lower.rs` — **21524** строки в одном файле при 107 187 строках
+- `expand/src/lower.rs` — **22989** строк в одном файле при 118 781 строке
   `src/`, то есть по-прежнему вне §10.1 (файл за один контекст); распиловка —
   отдельная работа, а не побочный эффект правки;
 - хвосты D-89 на 2026-12-29: `_ => {}` — 93 места, `unwrap_or_default()` — 111,
@@ -195,9 +196,9 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
   plain operations. Contractual violations и solver-budget exhaustion
   остаются statically rejected. Trap marker входит в Core display и canonical/
   skeleton hashes (D-58).
-- `lat check`, `build`, `run`, `test`, `view`, `hash`, `doc`, `format`, `mcp`,
-  `lsp` (базовый JSON-RPC/diagnostics), `audit-repo` и частичные package,
-  bundle, replay и conformance команды.
+- `lat check`, `build`, `run`, `test`, `view`, `hash`, `verify-bundle`, `doc`,
+  `format`, `mcp`, `lsp` (базовый JSON-RPC/diagnostics), `audit-repo` и частичные
+  package, replay и conformance команды.
 - `lat.lock`/manifest loader, local path requirements и root `[replace]` —
   частично; загрузка исходников импортированных модулей из кэша, `vendor/` и
   path-каталогов (§1.3.9) — есть, с названными остатками D-39; `#[derive]` —
@@ -221,8 +222,10 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
    «выведено против объявлено» и инстансы размерностей (`mm` на `m,k,n`) не
    сделаны.
 2. Полные semantic suites §16 не покрыты; 33/33 dispatcher не заменяет их
-   Required evidence. Открыты TSan/ASan stress, byte-identical replay для
-   suites 23–24 и source-level tensor/`par_map`/`par_reduce` lowering.
+   Required evidence. Byte-identical replay для suites 23–24 измерен
+   (трёх-parный трейс), TSan/ASan-прогоны native-ноги чисты, но native `par`
+   последователен: настоящего многопоточного stress нет. Открыты source-level
+   tensor/`par_map`/`par_reduce` lowering и полный Required evidence остальных сьютов.
 3. Импорты из кэша и `vendor/` грузятся (2026-12-26, `pkg::load`), но полная
    семантика §1.3 и сьюта 33 остаются неполными (D-39: замыкание импортов в
    `download`/`vendor`, контент-импорт как пакет корня модуля, spans, загрузка
@@ -237,9 +240,9 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
    для suites 23–24 измерен на трёх-parном трейсе, TSan/ASan-прогон native-ноги
    чист, но native `par` пока последователен — настоящего многопоточного
    стресса нет (D-48/D-54).
-6. `conformance` green на host не закрывает aarch64/bf16, source tensor
-   lowering и моноидные `AxiomApp` certificate для source reduction functions
-   (D-49). D-51 закрыт для host Core/LIR/VM/LLVM, но не для cross-target или
+6. `conformance` green на host не закрывает aarch64 (bf16 на хосте закрыт,
+   D-13), source tensor lowering и моноидные `AxiomApp` certificate для source
+   reduction functions (D-49). D-51 закрыт для host Core/LIR/VM/LLVM, но не для cross-target или
    полной §16 conformance.
 7. `lsp` частичен: framing, initialize, full-sync и diagnostics есть;
    hover/completion и остальные LSP-возможности не анонсируются.
