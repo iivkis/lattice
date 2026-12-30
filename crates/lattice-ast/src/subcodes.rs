@@ -123,6 +123,7 @@ pub const ALL: &[&str] = &[
     "NO_MANIFEST",
     "NO_TESTS",
     "OFFLINE_MISSING",
+    "OPEN_SET",
     "OVERLAP",
     "PACKAGE",
     "PACKAGE_CYCLE",

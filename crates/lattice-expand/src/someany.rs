@@ -15,12 +15,15 @@
 //!   against the bound there, and substituted by monomorphisation
 //!   (`Lowerer::solve_some_return`).
 //! * `any T` is the closed existential over the program's
-//!   implementations of `T` (D-118 step 4); until it lands, every
-//!   remaining position refuses with the step named.
+//!   implementations of `T` (D-118 step 4): a whole parameter or a
+//!   single result component desugars to the synthetic enum the type
+//!   table builds (`__AnyT`, one variant per implementor), which
+//!   lowering packs into and dispatches on. A `bind` signature
+//!   refuses with `OPEN_SET` — the set cannot stay closed there.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    FnDecl, GenericParam, Ident, ImplItem, Item, ItemKind, Param, ParamKind, Path, RetTy,
+    Bound, FnDecl, GenericParam, Ident, ImplItem, Item, ItemKind, Param, ParamKind, Path, RetTy,
     TraitItem, Type, TypeKind,
 };
 use lattice_ast::Span;
@@ -47,6 +50,28 @@ fn fresh_name(taken: &mut BTreeSet<String>, counter: &mut usize, span: Span) -> 
             return Ident::new(&candidate, span);
         }
     }
+}
+
+/// The synthetic enum type a whole-parameter `any T` desugars to;
+/// the type table registers its variants from the program's
+/// implementations of `T` (`TypeTable::any_sets`).
+fn any_path_type(bound: &Bound, span: Span) -> Type {
+    let trait_name = bound
+        .path
+        .segments
+        .last()
+        .map(|seg| seg.name.clone())
+        .unwrap_or_default();
+    Type::new(
+        TypeKind::Path {
+            path: Path::new(
+                vec![Ident::new(crate::types::any_enum_name(&trait_name), span)],
+                span,
+            ),
+            args: vec![],
+        },
+        span,
+    )
 }
 
 fn walk_item(item: &mut Item, counter: &mut usize, diags: &mut Vec<Diagnostic>) {
@@ -101,11 +126,20 @@ fn walk_item(item: &mut Item, counter: &mut usize, diags: &mut Vec<Diagnostic>) 
         }
         ItemKind::Extern(blk) => {
             for f in &mut blk.items {
-                scan_sig(Some(&f.params), f.ret.as_ref(), "a `bind` signature", diags);
+                scan_bind_sig(&f.params, f.ret.as_ref(), diags);
             }
         }
         ItemKind::Const(c) => scan_type(&c.ty, "a constant", diags),
-        ItemKind::TypeAlias(a) => scan_type(&a.ty, "a `type` alias", diags),
+        ItemKind::TypeAlias(a) => {
+            // An alias *to* a whole `any T` is the spelling the type
+            // form policy asks for (`pub type AnyReader = any Reader;`):
+            // alias expansion runs first, so signatures see the
+            // existential and the rewrite below applies. Nested `any`
+            // inside an alias still refuses.
+            if !matches!(peel_core_ref(&a.ty).kind, TypeKind::Any(_)) {
+                scan_type(&a.ty, "a `type` alias", diags);
+            }
+        }
         ItemKind::Struct(s) => {
             for field in &mut s.fields {
                 scan_type(&field.ty, "a struct field", diags);
@@ -162,7 +196,14 @@ fn desugar_fn(f: &mut FnDecl, counter: &mut usize, diags: &mut Vec<Diagnostic>) 
     if let Some(ret) = &mut f.ret {
         if ret.components.len() == 1 {
             let core = peel_core_mut(&mut ret.components[0].ty);
-            if let TypeKind::Some(bound) = &core.kind {
+            if let TypeKind::Any(bound) = &core.kind {
+                // `-> any T`: the closed existential; the synthetic
+                // enum is built by the type table (D-118 step 4).
+                let bound = bound.clone();
+                let span = core.span;
+                *core = any_path_type(&bound, span);
+                ret_done = true;
+            } else if let TypeKind::Some(bound) = &core.kind {
                 let bound = bound.clone();
                 let span = core.span;
                 let name = fresh_name(&mut taken, counter, span);
@@ -213,23 +254,31 @@ fn desugar_param(
             );
             return Some(GenericParam::Type(Ident::new(&name, span), vec![bound]));
         }
-        TypeKind::Any(_) => {
-            diags.push(interim_diag(core.span, "`any`", "an argument"));
+        TypeKind::Any(bound) => {
+            // A whole-parameter `any T` desugars to the synthetic
+            // enum head; packing and dispatch live in lowering.
+            let bound = bound.clone();
+            let span = core.span;
+            *core = any_path_type(&bound, span);
         }
         _ => {
             if let Some((word, span)) = find_some_any(ty) {
-                diags.push(
-                    Diagnostic::new(
-                        ErrorCode::Type,
-                        span,
-                        format!(
-                            "`{word}` nested inside a larger type is not a hidden parameter \
+                let message = if word == "any" {
+                    "`any` nested inside a larger type is not supported yet (D-118 step 4): \
+                     the closed existential is a whole parameter type — under `own`, `&` or \
+                     `&mut` — or a single result component; name the concrete type in this \
+                     position"
+                        .to_string()
+                } else {
+                    format!(
+                        "`{word}` nested inside a larger type is not a hidden parameter \
                          (D-118): only a whole parameter type — under `own`, `&` or \
                          `&mut` — carries the hidden parameter; name it with an \
                          explicit generic instead"
-                        ),
                     )
-                    .with_subcode("TYPE_MISMATCH"),
+                };
+                diags.push(
+                    Diagnostic::new(ErrorCode::Type, span, message).with_subcode("TYPE_MISMATCH"),
                 );
             }
         }
@@ -270,25 +319,51 @@ fn scan_type(ty: &Type, where_: &str, diags: &mut Vec<Diagnostic>) {
     }
 }
 
-fn interim_diag(span: Span, word: &str, where_: &str) -> Diagnostic {
-    interim_diag_at(span, word.trim_matches('`'), where_)
+/// A `bind` signature is where an outside type can enter the
+/// program, so an `any` there cannot keep its set closed: that is
+/// the `OPEN_SET` refusal, not a missing feature (D-118 §3A).
+fn scan_bind_sig(params: &[Param], ret: Option<&RetTy>, diags: &mut Vec<Diagnostic>) {
+    let mut tys: Vec<&Type> = params.iter().filter_map(|p| p.ty()).collect();
+    if let Some(ret) = ret {
+        for c in &ret.components {
+            tys.push(&c.ty);
+        }
+    }
+    for ty in tys {
+        if let Some((word, span)) = find_some_any(ty) {
+            if word == "any" {
+                diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`any` in a `bind` signature leaves the implementation set open: \
+                         a type loaded from outside the program may enter it, and a closed \
+                         existential cannot admit one (D-118, `OPEN_SET`); use the concrete \
+                         type there, or `some T`",
+                    )
+                    .with_subcode("OPEN_SET"),
+                );
+            } else {
+                diags.push(interim_diag_at(span, word, "a `bind` signature"));
+            }
+        }
+    }
 }
 
 fn interim_diag_at(span: Span, word: &str, where_: &str) -> Diagnostic {
     let what = if word == "any" {
-        "the closed existential over the program's implementations of the trait \
-         (`OPEN_SET` on an open set) lands in D-118 step 4 (`docs/design/TYPES.md` §A)"
+        "the closed existential `any T` is supported as a whole function \
+         parameter or a single result component (D-118 step 4, \
+         `docs/design/TYPES.md` §A); in this position name the concrete type"
     } else {
-        "the body-solved hidden result parameter lands in D-118 step 3 \
-         (`docs/design/TYPES.md` §A)"
+        "the hidden parameter `some T` is supported as a whole argument or a \
+         single result component (D-118 step 3); in this position name it \
+         with an explicit generic"
     };
     Diagnostic::new(
         ErrorCode::Type,
         span,
-        format!(
-            "`{word}` in {where_} has no semantics in this build yet (D-118): {what}; \
-             use an explicit generic parameter, which is what `some` desugars to"
-        ),
+        format!("`{word}` in {where_} is not supported (D-118): {what}"),
     )
     .with_subcode("TYPE_MISMATCH")
 }
@@ -307,6 +382,13 @@ fn find_some_any(ty: &Type) -> Option<(&'static str, Span)> {
             _ => None,
         }),
         _ => None,
+    }
+}
+
+fn peel_core_ref(ty: &Type) -> &Type {
+    match &ty.kind {
+        TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => peel_core_ref(inner),
+        _ => ty,
     }
 }
 

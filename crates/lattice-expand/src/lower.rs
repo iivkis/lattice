@@ -9595,6 +9595,10 @@ impl<'a> Lowerer<'a> {
                     }
                     None => self.lower_expr(t)?,
                 };
+                let r = match &fn_ret {
+                    Some(ret) => self.pack_any_value(r, ret, t.span),
+                    None => r,
+                };
                 if let Some(ret) = &fn_ret {
                     match self.check_typed(ret, &r, t) {
                         Ok(()) => self.solve_some_return(ret.clone(), &r.ty, t.span),
@@ -9634,6 +9638,10 @@ impl<'a> Lowerer<'a> {
                 let lowered = self.lower_expr_expected(value, ty.as_ref());
                 self.destination_pattern = None;
                 let v = lowered?;
+                let v = match ty.as_ref() {
+                    Some(t) => self.pack_any_value(v, t, *span),
+                    None => v,
+                };
                 if let Some(t) = ty {
                     self.check_typed(t, &v, value)?;
                 }
@@ -9646,6 +9654,13 @@ impl<'a> Lowerer<'a> {
                     }
                 });
                 let ty = ty.unwrap_or_else(|| Type::unit(*span));
+                // An `any T` annotation (or an alias to it) binds the
+                // desugared enum head: slot layout keys off the binding
+                // type, and only `__AnyT` is registered (D-118).
+                let ty = match self.table.any_enum_name_of(&ty) {
+                    Some(enum_name) if head_name(&ty) != enum_name => path_type(&enum_name, *span),
+                    _ => ty,
+                };
                 self.bind_pattern(pattern, ty.clone(), v.op.clone(), v.label)?;
                 // A view keeps its owner's bytes, so the owner's death is the view's
                 // death. Recorded at the binding because that is where a place gets a
@@ -9876,10 +9891,15 @@ impl<'a> Lowerer<'a> {
                         check_literal_against(ret, v)?;
                     }
                     let t = self.lower_expr_expected(v, ret.as_ref())?;
-                    if let Some(ret) = ret {
-                        self.check_typed(&ret, &t, v)?;
-                        self.solve_some_return(ret.clone(), &t.ty, v.span);
-                    }
+                    let t = match &ret {
+                        Some(ret) => {
+                            let packed = self.pack_any_value(t, ret, v.span);
+                            self.check_typed(ret, &packed, v)?;
+                            self.solve_some_return(ret.clone(), &packed.ty, v.span);
+                            packed
+                        }
+                        None => t,
+                    };
                     if tuple_ret.is_some() && matches!(t.ty.kind, TypeKind::Tuple(_)) {
                         args.extend(self.value_list(&t));
                     } else {
@@ -10696,7 +10716,13 @@ impl<'a> Lowerer<'a> {
                 }
             }
         }
-        self.lower_expr_expected(e, expected)
+        let t = self.lower_expr_expected(e, expected)?;
+        // Closed existential (D-118 step 4): a concrete member packs
+        // into the synthetic enum where the formal parameter is `any`.
+        match expected {
+            Some(want) => Ok(self.pack_any_value(t, want, e.span)),
+            None => Ok(t),
+        }
     }
 
     /// The `Result`/`Option` shape that a `?`/`try` operand must have, derived
@@ -18995,6 +19021,47 @@ impl<'a> Lowerer<'a> {
     /// produces, and it must implement the bound. Conflicting
     /// solutions are a type error — one hidden type per function; a
     /// result that really varies is a generic parameter, not a `some`.
+    /// The closed set behind an existential type: `(enum head,
+    /// members)` when `ty` is `any T` (surface) or its desugared
+    /// `__AnyT` path (D-118 step 4).
+    fn any_members_of(&self, ty: &Type) -> Option<(String, Vec<String>)> {
+        let enum_name = self.table.any_enum_name_of(ty)?;
+        let trait_name = enum_name.strip_prefix("__Any")?;
+        let members = self.table.any_sets.get(trait_name)?.clone();
+        Some((enum_name, members))
+    }
+
+    /// Pack a concrete member value into the synthetic existential
+    /// enum where `expected` is one (D-118 step 4): tag the value
+    /// with its concrete type's name. Only whole own values pack —
+    /// a borrowed `any` has no slot to construct into yet, so those
+    /// flows pass through and `check_typed` judges them.
+    fn pack_any_value(&mut self, t: Typed, expected: &Type, span: Span) -> Typed {
+        if matches!(expected.kind, TypeKind::Borrow { .. })
+            || matches!(t.ty.kind, TypeKind::Borrow { .. })
+        {
+            return t;
+        }
+        let Some((enum_name, members)) = self.any_members_of(expected) else {
+            return t;
+        };
+        let actual_head = head_name(t.ty.strip_mode());
+        if actual_head == enum_name || !members.contains(&actual_head) {
+            return t;
+        }
+        let value = self.materialise(&t);
+        let result_ty = path_type(&enum_name, span);
+        let label = t.label;
+        self.construct_variant_typed(
+            &enum_name,
+            &actual_head,
+            result_ty,
+            vec![value],
+            label,
+            span,
+        )
+    }
+
     fn solve_some_return(&mut self, declared: Type, actual: &Type, span: Span) {
         let core = declared.strip_mode();
         let TypeKind::Path { path, args } = &core.kind else {
@@ -19038,9 +19105,7 @@ impl<'a> Lowerer<'a> {
             // Record the solution anyway: the bound diagnostic above
             // is the refusal; a second "could not be solved" cascade
             // would only bury it.
-            if !self.some_solved.contains_key(&name) {
-                self.some_solved.insert(name, actual_core);
-            }
+            self.some_solved.entry(name).or_insert(actual_core);
             return;
         }
         match self.some_solved.get(&name) {
@@ -19080,6 +19145,32 @@ impl<'a> Lowerer<'a> {
             TypeKind::Borrow { .. } => &t.ty,
             _ => read.as_ref().unwrap_or(&t.ty),
         };
+        // A declared closed existential admits exactly its enum and
+        // its members; anything else is refused here rather than
+        // passing through the permissive unknown-type matching below
+        // (an `Any` head reads as `?` and would match anything).
+        if let Some((enum_name, members)) = self.any_members_of(declared) {
+            let actual_head = head_name(t.ty.strip_mode());
+            if actual_head == enum_name
+                || members.contains(&actual_head)
+                || self.table.any_enum_name_of(&t.ty).as_deref() == Some(enum_name.as_str())
+                || self.unknown_type(&t.ty)
+            {
+                return Ok(());
+            }
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                e.span,
+                format!(
+                    "expression has type `{}`, but `{}` is declared: only a member \
+                     of the closed `any` set — a type implementing the trait in \
+                     this program — can be packed into it (D-118)",
+                    type_key(&t.ty),
+                    type_key(declared)
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
         if self.types_match(declared, actual) {
             return Ok(());
         }
@@ -19120,6 +19211,15 @@ impl<'a> Lowerer<'a> {
     }
 
     fn types_match(&self, a: &Type, b: &Type) -> bool {
+        // Two spellings of one closed existential — the surface
+        // `any T` and the desugared `__AnyT` — are the same type;
+        // different existentials are not (D-118 step 4).
+        if let (Some(x), Some(y)) = (
+            self.table.any_enum_name_of(a),
+            self.table.any_enum_name_of(b),
+        ) {
+            return x == y;
+        }
         if self.unknown_type(a)
             || self.unknown_type(b)
             || matches!(a.kind, TypeKind::Never)
@@ -19755,6 +19855,219 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Dispatch a method call through a closed existential (D-118
+    /// step 4): branch on the tag, project the payload, call the
+    /// concrete method on it, and join the results. Every member of
+    /// the closed set must provide the method. `&mut self` methods
+    /// cannot write back through the existential yet and refuse.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_any_method(
+        &mut self,
+        recv: &Expr,
+        r: &Typed,
+        base: ValueId,
+        enum_name: &str,
+        members: &[String],
+        name: &str,
+        type_args: &[TypeArg],
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        if members.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`any` over `{enum_name}` has an empty implementation set; \
+                     method `{name}` cannot be dispatched (D-118)"
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let mut sigs: Vec<FnSignature> = Vec::with_capacity(members.len());
+        for m in members {
+            let mty = path_type(m, span);
+            let Some(sig) = self.method_signature(&mty, name) else {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{m}` has no method `{name}` to dispatch through `any` \
+                         (D-118): every member of the closed set must provide it"
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            };
+            let mut_self = matches!(
+                sig.params.first().map(|p| &p.kind),
+                Some(ParamKind::SelfRef { mutable: true })
+            ) || matches!(
+                sig.params.first().map(|p| &p.kind),
+                Some(ParamKind::Named { name, ty, .. })
+                    if name.name == "self"
+                        && matches!(ty.kind, TypeKind::Borrow { mutable: true, .. })
+            );
+            if mut_self {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`&mut self` method `{name}` cannot be called through an \
+                         `any` value yet (D-118): the concrete value cannot be \
+                         written back into the existential; call it on the \
+                         narrowed concrete value instead"
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"));
+            }
+            sigs.push(sig);
+        }
+        // Branch-local state, as in `lower_match`: arguments are
+        // lowered once per branch, and only the taken branch runs.
+        let saved_env = self.env.clone();
+        let saved_hyps = self.hyps.clone();
+        let saved_ranges = self.ranges.clone();
+        let saved_contract_defs = self.contract_defs.clone();
+        let saved_quantified_requires = self.quantified_requires.clone();
+        let saved_entry_ghost = self.entry_ghost.clone();
+        let join = self.new_region("any.join");
+        let mut chain = self.regions[self.cur].id;
+        let mut arm_envs: Vec<(bool, Vec<BTreeMap<String, Bind>>)> = Vec::new();
+        let mut contexts: Vec<ContractJoinContext> = Vec::new();
+        let mut ret_ty: Option<Type> = None;
+        let mut ret_label = r.label;
+        let mut any_open = false;
+        for (member, sig) in members.iter().zip(&sigs) {
+            let arm_reg = self.new_region("any.arm");
+            let next_reg = self.new_region("any.next");
+            self.cur = self.index_of(chain);
+            self.tag_branch(base, member, span, arm_reg, next_reg);
+            chain = next_reg;
+            self.cur = self.index_of(arm_reg);
+            self.env = saved_env.clone();
+            self.hyps.assign(saved_hyps.clone());
+            self.ranges = saved_ranges.clone();
+            self.contract_defs = saved_contract_defs.clone();
+            self.quantified_requires = saved_quantified_requires.clone();
+            let payload = self.emit(
+                Op::Project {
+                    index: 0,
+                    variants: 2,
+                },
+                vec![base],
+                vec![LitVal::Sym(member.clone())],
+            );
+            let member_ty = path_type(member, span);
+            self.set_result_ty(payload, member_ty.clone());
+            let recv_typed = Typed {
+                op: Operand::Value(payload),
+                ty: member_ty,
+                label: r.label,
+            };
+            let call = self.lower_method_inner(
+                recv,
+                name,
+                type_args,
+                args,
+                span,
+                Some(recv_typed),
+                Some(sig.clone()),
+            )?;
+            ret_label = ret_label.join(call.label);
+            let open = matches!(self.regions[self.cur].term, Terminator::Unreachable)
+                && !matches!(call.ty.kind, TypeKind::Never);
+            arm_envs.push((open, self.env.clone()));
+            contexts.push((
+                self.hyps.clone(),
+                self.ranges.clone(),
+                self.contract_defs.clone(),
+                self.quantified_requires.clone(),
+            ));
+            if open {
+                any_open = true;
+                match &ret_ty {
+                    None => ret_ty = Some(call.ty.clone()),
+                    Some(prev) => {
+                        if !self.types_match(prev, &call.ty) {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                span,
+                                format!(
+                                    "dispatch of `{name}` through `any` returns both \
+                                     `{}` and `{}` (D-118)",
+                                    type_key(prev),
+                                    type_key(&call.ty)
+                                ),
+                            )
+                            .with_subcode("TYPE_MISMATCH"));
+                        }
+                        ret_ty = Some(merge_type(prev, &call.ty, span));
+                    }
+                }
+                let v = self.materialise(&call);
+                let end = self.regions[self.cur].id;
+                self.set_term(
+                    end,
+                    Terminator::Jmp {
+                        target: join,
+                        args: vec![v],
+                    },
+                );
+            }
+        }
+        self.preserve_entry_facts_for_join(
+            &saved_hyps,
+            &saved_ranges,
+            &saved_quantified_requires,
+            &saved_entry_ghost,
+            &mut contexts,
+        );
+        if let Some(first) = contexts.first() {
+            self.hyps = first
+                .0
+                .iter()
+                .filter(|h| contexts[1..].iter().all(|ctx| ctx.0.contains(h)))
+                .cloned()
+                .collect();
+            self.ranges = first
+                .1
+                .iter()
+                .filter(|(key, range)| {
+                    contexts[1..]
+                        .iter()
+                        .all(|ctx| ctx.1.get(*key) == Some(range))
+                })
+                .map(|(key, range)| (key.clone(), range.clone()))
+                .collect();
+            let defs: Vec<_> = contexts.iter().map(|ctx| ctx.2.clone()).collect();
+            self.contract_defs = intersect_contract_defs(&defs);
+            let quantified: Vec<_> = contexts.iter().map(|ctx| ctx.3.clone()).collect();
+            self.quantified_requires = intersect_exprs(&quantified);
+        } else {
+            self.hyps.assign(saved_hyps);
+            self.ranges = saved_ranges;
+            self.contract_defs = saved_contract_defs;
+            self.quantified_requires = saved_quantified_requires;
+        }
+        self.env = merge_branch_envs(&saved_env, &arm_envs);
+        self.cur = self.index_of(join);
+        if !any_open {
+            return Ok(Typed {
+                op: Operand::Lit(LitVal::Unit),
+                ty: Type::new(TypeKind::Never, span),
+                label: ret_label,
+            });
+        }
+        let ty = ret_ty.unwrap_or_else(|| Type::unit(span));
+        let pv = self.fresh_value();
+        self.regions[self.cur].params.push((pv, ty.clone()));
+        Ok(Typed {
+            op: Operand::Value(pv),
+            ty,
+            label: ret_label,
+        })
+    }
+
     fn lower_method(
         &mut self,
         recv: &Expr,
@@ -19905,6 +20218,15 @@ impl<'a> Lowerer<'a> {
             ) {
                 return Err(diagnostic);
             }
+        }
+        // Closed existential dispatch (D-118 step 4): a method on an
+        // `any T` value branches on the tag and calls the concrete
+        // method on the projected payload.
+        if let Some((enum_name, members)) = self.any_members_of(&r.ty) {
+            let base = self.materialise(&r);
+            return self.lower_any_method(
+                recv, &r, base, &enum_name, &members, name, type_args, args, span,
+            );
         }
         let sig = preliminary.or_else(|| self.method_signature(&r.ty, name));
         let primitive_receiver = scalar_primitive(r.ty.strip_mode()).is_some();
@@ -20991,7 +21313,7 @@ impl<'a> Lowerer<'a> {
         } else {
             Some(t.ty.clone())
         };
-        let e = match else_block {
+        let mut e = match else_block {
             Some(Expr {
                 kind: ExprKind::Block(b),
                 ..
@@ -21041,6 +21363,24 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("TYPE_MISMATCH"),
             );
+        }
+        // Closed existential (D-118 step 4): a concrete branch value
+        // packs into the enum where the `if` itself is expected to
+        // produce one, so the branches agree on the synthetic enum.
+        if !missing_else_value {
+            if let Some(want) = self.expected.clone() {
+                if self.any_members_of(&want).is_some() {
+                    if then_open {
+                        let cur = self.cur;
+                        self.cur = self.index_of(then_end);
+                        t = self.pack_any_value(t, &want, span);
+                        self.cur = cur;
+                    }
+                    if else_open {
+                        e = self.pack_any_value(e, &want, span);
+                    }
+                }
+            }
         }
         let else_v = if else_open && !missing_else_value {
             Some(self.materialise(&e))
@@ -21291,7 +21631,15 @@ impl<'a> Lowerer<'a> {
         arms: &[lattice_ast::surface::Arm],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
-        let s = self.lower_expr(scrutinee)?;
+        let mut s = self.lower_expr(scrutinee)?;
+        // A binding annotated `any T` (or an alias to it) carries the
+        // surface type; the match machinery works on the desugared
+        // enum head (D-118).
+        if let Some(enum_name) = self.table.any_enum_name_of(&s.ty) {
+            if head_name(&s.ty) != enum_name {
+                s.ty = path_type(&enum_name, s.ty.span);
+            }
+        }
         let sval = self.materialise(&s);
         let scrutinee_enum = head_name(&s.ty);
         let comparison = self.comparison_sources.get(&sval).cloned();
@@ -21471,6 +21819,7 @@ impl<'a> Lowerer<'a> {
             let arm_context_region = self.regions[self.cur].id;
             self.capture_region_context(arm_context_region);
             let body = self.lower_block(&arm.body);
+            let outer_expected = old.clone();
             self.expected = old;
             let body = body?;
             // Literal assignments still need concrete edge values if another
@@ -21478,6 +21827,10 @@ impl<'a> Lowerer<'a> {
             // before this arm's terminator in the final region.
             self.materialise_arm_literals(&saved_env);
             self.pop_scope();
+            let body = match &outer_expected {
+                Some(want) => self.pack_any_value(body, want, arm.span),
+                None => body,
+            };
             label = label.join(body.label);
             let open = matches!(self.current_term(), Terminator::Unreachable)
                 && !matches!(body.ty.kind, TypeKind::Never);

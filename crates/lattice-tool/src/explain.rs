@@ -40,7 +40,7 @@ pub const TABLE: &[Entry] = &[
     ),
     e(ErrorCode::Cfg, "`#[cfg]` asks about a fact this build does not define.", "add the fact to `[features]` in `lat.toml` or drop the guard."),
     e(ErrorCode::Package, "a package operation cannot be completed: module missing, version conflict, unsupported edition.", "`lat mod why <module>` shows the requirement chain, then adjust `[dependencies]`."),
-    e(ErrorCode::Type, "two types are not the same, or a type is uninhabited where a value is needed.", "make the expected type explicit (`let x: T = …`); `lat view --core` shows the inferred types."),
+    e(ErrorCode::Type, "two types are not the same, a type is uninhabited where a value is needed, or a closed existential `any T` would need an open implementation set (`OPEN_SET`, D-118 §3A).", "make the expected type explicit (`let x: T = …`); `lat view --core` shows the inferred types. For `OPEN_SET`: use `some T` (a hidden, monomorphised parameter), or keep every implementor of `T` in the program and never load one through `bind`."),
     e(ErrorCode::NotCopy, "a non-`Copy` value is copied: a `own` binding, a resource, or a `&mut`.", "move it instead of copying, or take `&T`/`&mut T` where the value is only read/mutated."),
     e(ErrorCode::NotPodCabi, "a `repr`/`#[export]`/bind position requires `Pod` or `CAbi` and the type is not.", "give the type `#[repr(\"C\")]` and only `Pod` fields, or move it out of the C surface."),
     e(ErrorCode::Exhaustive, "a `match` does not cover every variant of the scrutinee.", "add the missing arms, or a final `_ => …` if the default is genuinely the intent."),

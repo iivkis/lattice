@@ -853,11 +853,8 @@ impl Parser {
 
     fn parse_bounds(&mut self) -> Vec<Bound> {
         let mut bounds = Vec::new();
-        loop {
-            match self.parse_one_bound() {
-                Some(bound) => bounds.push(bound),
-                None => break,
-            }
+        while let Some(bound) = self.parse_one_bound() {
+            bounds.push(bound);
             if !self.eat(Punct::Plus) {
                 break;
             }

@@ -238,6 +238,10 @@ pub struct TypeTable {
     /// through these bounds in any function, including ones that
     /// never mention the parameter in their own generics.
     pub some_bounds: BTreeMap<String, Vec<lattice_ast::surface::Bound>>,
+    /// Closed-existential lowering (D-118 §3A): each distinct `any T`
+    /// bound in a signature maps to its synthetic enum name and the
+    /// ordered set of concrete types implementing `T` in this program.
+    pub any_sets: BTreeMap<String, Vec<String>>,
     /// Method names declared with `&self`/`&mut self` (a borrow of the
     /// receiver), and those declared with `self` (a move of it). A call of a
     /// name in `ref_methods` but not in `own_methods` does not consume its
@@ -489,6 +493,125 @@ impl TypeTable {
                             .entry(n.name.clone())
                             .or_insert_with(|| bounds.clone());
                     }
+                }
+            }
+        }
+        // Closed existentials (D-118 step 4): every `any T` in a
+        // signature names the program's whole implementation set of
+        // `T`. The existential is lowered to a synthetic enum whose
+        // variants are the concrete types, tagged by their names.
+        {
+            // `someany::desugar` rewrites a whole-parameter `any T` to
+            // the synthetic enum head `__AnyT` before the table is
+            // built; collect those heads (and any residual `Any` in
+            // refused positions) over the recorded signatures.
+            fn collect_any_heads(
+                ty: &lattice_ast::Type,
+                out: &mut BTreeMap<String, lattice_ast::Span>,
+            ) {
+                match &ty.kind {
+                    lattice_ast::surface::TypeKind::Any(b) => {
+                        let name = b
+                            .path
+                            .segments
+                            .last()
+                            .map(|seg| seg.name.clone())
+                            .unwrap_or_default();
+                        out.entry(name).or_insert(ty.span);
+                    }
+                    lattice_ast::surface::TypeKind::Path { path, args } => {
+                        let head = path
+                            .segments
+                            .last()
+                            .map(|seg| seg.name.clone())
+                            .unwrap_or_default();
+                        if let Some(trait_name) = head.strip_prefix("__Any") {
+                            if !trait_name.is_empty() {
+                                out.entry(trait_name.to_string()).or_insert(ty.span);
+                            }
+                        }
+                        for a in args {
+                            if let TypeArg::Type(t) = a {
+                                collect_any_heads(t, out);
+                            }
+                        }
+                    }
+                    lattice_ast::surface::TypeKind::Borrow { inner, .. }
+                    | lattice_ast::surface::TypeKind::Own(inner)
+                    | lattice_ast::surface::TypeKind::Slice(inner) => {
+                        collect_any_heads(inner, out);
+                    }
+                    lattice_ast::surface::TypeKind::Some(b) => {
+                        for a in &b.args {
+                            if let TypeArg::Type(t) = a {
+                                collect_any_heads(t, out);
+                            }
+                        }
+                        if let Some(fs) = &b.fn_sugar {
+                            for t in &fs.0 {
+                                collect_any_heads(t, out);
+                            }
+                            if let Some(r) = &fs.1 {
+                                collect_any_heads(r, out);
+                            }
+                        }
+                    }
+                    lattice_ast::surface::TypeKind::Tuple(ts) => {
+                        for t in ts {
+                            collect_any_heads(t, out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let mut traits: BTreeMap<String, lattice_ast::Span> = BTreeMap::new();
+            for sig in t.functions.values() {
+                let mut tys: Vec<lattice_ast::Type> = sig
+                    .params
+                    .iter()
+                    .filter_map(|p| match &p.kind {
+                        ParamKind::Named { ty, .. } => Some(ty.clone()),
+                        ParamKind::SelfRef { .. }
+                        | ParamKind::SelfValue
+                        | ParamKind::AttrOnly(_) => None,
+                    })
+                    .collect();
+                tys.push(sig.ret.clone());
+                for ty in &tys {
+                    collect_any_heads(ty, &mut traits);
+                }
+            }
+            for (trait_name, span) in &traits {
+                let mut members: Vec<String> = t
+                    .trait_impls
+                    .iter()
+                    .filter(|(tr, _)| tr == trait_name)
+                    .map(|(_, owner)| owner.clone())
+                    .collect();
+                members.sort();
+                members.dedup();
+                let enum_name = any_enum_name(trait_name);
+                t.any_sets.insert(trait_name.clone(), members.clone());
+                if !t.enums.contains_key(&enum_name) {
+                    let info = EnumInfo {
+                        name: enum_name.clone(),
+                        variants: members
+                            .iter()
+                            .map(|m| {
+                                (
+                                    m.clone(),
+                                    vec![Type::path(Path::single(Ident::new(m, *span)))],
+                                )
+                            })
+                            .collect(),
+                        repr_c: false,
+                        generics: vec![],
+                        variant_fields: BTreeMap::new(),
+                    };
+                    t.qualified_enums
+                        .entry(enum_name.clone())
+                        .or_insert_with(|| info.clone());
+                    t.enums.insert(enum_name, info);
                 }
             }
         }
@@ -1578,6 +1701,43 @@ impl TypeTable {
         self.enum_for_segments(&segs, module)
     }
 
+    /// The synthetic enum head for a closed existential (`any T` surface
+    /// type or its desugared `__AnyT` path), when the trait's
+    /// implementation set was collected. Two spellings of one existential
+    /// share a head, which is what type equality compares.
+    pub fn any_enum_name_of(&self, ty: &Type) -> Option<String> {
+        match &ty.strip_mode().kind {
+            TypeKind::Any(bound) => {
+                let trait_name = bound
+                    .path
+                    .segments
+                    .last()
+                    .map(|seg| seg.name.clone())
+                    .unwrap_or_default();
+                Some(any_enum_name(&trait_name))
+            }
+            TypeKind::Path { .. } => {
+                let head = head_name(ty);
+                if let Some(trait_name) = head.strip_prefix("__Any") {
+                    return if self.any_sets.contains_key(trait_name) {
+                        Some(head)
+                    } else {
+                        None
+                    };
+                }
+                // An alias *to* an existential (`type AnyReader = any
+                // Reader;`) denotes the same closed set. Alias
+                // expansion rewrites signatures, but a `let`
+                // annotation keeps the alias name.
+                match self.aliases.get(&head) {
+                    Some(target) => self.any_enum_name_of(target),
+                    None => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// The qualified declaration key a nominal type resolves to as seen
     /// from `module` — its identity for type equality (D-119). Two
     /// spellings of one declaration share a key; two declarations that
@@ -2026,7 +2186,6 @@ pub fn substitute_const_expr(
 
 /// Substitute function or type parameters recursively; const parameters can
 /// appear in type positions in the surface parser, so they are handled too.
-
 fn substitute_bound(
     bound: &lattice_ast::surface::Bound,
     map: &BTreeMap<String, TypeArg>,
@@ -2510,7 +2669,23 @@ pub fn const_int(e: &lattice_ast::surface::Expr) -> Option<i128> {
     }
 }
 
-/// Canonical textual key of a type, used for monomorphisation and diagnostics.
+/// The synthetic enum name for the closed existential over `trait_name`
+/// (D-118 step 4). One name per trait: the implementation set is computed
+/// over the whole program, so every `any T` occurrence agrees.
+pub fn any_enum_name(trait_name: &str) -> String {
+    format!("__Any{trait_name}")
+}
+
+/// The synthetic enum type for `any <bound>` (wrapped head `__Any...`).
+pub fn any_type_of(bound: &lattice_ast::surface::Bound, span: lattice_ast::Span) -> Type {
+    let trait_name = bound
+        .path
+        .segments
+        .last()
+        .map(|seg| seg.name.clone())
+        .unwrap_or_default();
+    Type::path(Path::single(Ident::new(any_enum_name(&trait_name), span)))
+}
 
 /// Canonical spelling of one bound (`Reader`, `Iterator[u64]`,
 /// `Fn(u64) -> bool`): the trait path, its arguments, its sugar.
@@ -2551,6 +2726,7 @@ pub fn bound_key(bound: &lattice_ast::surface::Bound) -> String {
     out
 }
 
+/// Canonical textual key of a type, used for monomorphisation and diagnostics.
 pub fn type_key(ty: &Type) -> String {
     match &ty.kind {
         TypeKind::Own(inner) => format!("own {}", type_key(inner)),

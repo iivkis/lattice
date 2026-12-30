@@ -321,6 +321,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
 
     // 4. Types, predicates and layout.
     let types = TypeTable::build(&expanded);
+    check_any_sets(&expanded, &types, &mut ex.diagnostics);
     derive::validate_derived_items(&user_items, &types, &mut ex.diagnostics);
     copy_clone_overlap(&user_items, &types, &mut ex.diagnostics);
 
@@ -649,6 +650,152 @@ fn synth_entry(decl: &FnDecl) -> name::ItemEntry {
 /// §3.2: a `Copy` type MUST NOT have a manual `Clone` impl; `Clone` for it is
 /// compiler-provided. Only the programmer's own impls are checked (derived ones
 /// are generated, not written).
+/// Closed existentials (D-118 §3A step 4): every `any T` in a signature
+/// names the whole implementation set of `T` in this program. The set
+/// must be closable — `T` declared here, every implementor declared
+/// here, and at least one implementor — or the program refuses with
+/// `OPEN_SET` (or an empty-set `TYPE_MISMATCH`) instead of silently
+/// virtualising over a set it cannot enumerate.
+fn check_any_sets(
+    items: &[lattice_ast::surface::Item],
+    types: &TypeTable,
+    diags: &mut Vec<Diagnostic>,
+) {
+    use lattice_ast::surface::TypeArg;
+    use lattice_ast::Span;
+
+    fn collect(ty: &lattice_ast::Type, out: &mut BTreeMap<String, Span>) {
+        match &ty.kind {
+            lattice_ast::surface::TypeKind::Path { path, args } => {
+                let head = path
+                    .segments
+                    .last()
+                    .map(|seg| seg.name.clone())
+                    .unwrap_or_default();
+                if let Some(trait_name) = head.strip_prefix("__Any") {
+                    if !trait_name.is_empty() {
+                        out.entry(trait_name.to_string()).or_insert(ty.span);
+                    }
+                }
+                for a in args {
+                    if let TypeArg::Type(t) = a {
+                        collect(t, out);
+                    }
+                }
+            }
+            lattice_ast::surface::TypeKind::Borrow { inner, .. }
+            | lattice_ast::surface::TypeKind::Own(inner)
+            | lattice_ast::surface::TypeKind::Slice(inner) => collect(inner, out),
+            lattice_ast::surface::TypeKind::Tuple(ts) => {
+                for t in ts {
+                    collect(t, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn sig_tys(f: &FnDecl, out: &mut BTreeMap<String, Span>) {
+        for p in &f.params {
+            if let Some(ty) = p.ty() {
+                collect(ty, out);
+            }
+        }
+        if let Some(ret) = &f.ret {
+            for c in &ret.components {
+                collect(&c.ty, out);
+            }
+        }
+    }
+
+    fn walk(items: &[lattice_ast::surface::Item], out: &mut BTreeMap<String, Span>) {
+        for item in items {
+            match &item.kind {
+                lattice_ast::surface::ItemKind::Mod(m) => {
+                    if let Some(inner) = &m.items {
+                        walk(inner, out);
+                    }
+                }
+                lattice_ast::surface::ItemKind::Fn(f) => sig_tys(f, out),
+                lattice_ast::surface::ItemKind::Impl(imp) => {
+                    for it in &imp.items {
+                        if let lattice_ast::surface::ImplItem::Fn(f) = it {
+                            sig_tys(f, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let declared_locally = |name: &str| {
+        types.structs.contains_key(name)
+            || types.enums.contains_key(name)
+            || types
+                .qualified_structs
+                .keys()
+                .any(|k| k == name || k.ends_with(&format!("::{name}")))
+            || types
+                .qualified_enums
+                .keys()
+                .any(|k| k == name || k.ends_with(&format!("::{name}")))
+    };
+
+    let mut traits: BTreeMap<String, Span> = BTreeMap::new();
+    walk(items, &mut traits);
+    for (trait_name, span) in traits {
+        if !types.trait_methods.contains_key(&trait_name) {
+            diags.push(
+                Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{trait_name}` is not declared in this program, so the \
+                         implementation set of `any {trait_name}` cannot be closed \
+                         (D-118, `OPEN_SET`); declare the trait here, or name a concrete type"
+                    ),
+                )
+                .with_subcode("OPEN_SET"),
+            );
+            continue;
+        }
+        let members = types.any_sets.get(&trait_name).cloned().unwrap_or_default();
+        if members.is_empty() {
+            diags.push(
+                Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`any {trait_name}` has an empty implementation set: no type \
+                         in this program implements `{trait_name}` (D-118); implement \
+                         it here, or name a concrete type"
+                    ),
+                )
+                .with_subcode("TYPE_MISMATCH"),
+            );
+            continue;
+        }
+        for m in &members {
+            if !declared_locally(m) {
+                diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`{m}` implements `{trait_name}` but is not declared in \
+                             this program — it enters through `bind`, so the \
+                             `any {trait_name}` set is open (D-118, `OPEN_SET`); \
+                             keep every implementor of `{trait_name}` in the program"
+                        ),
+                    )
+                    .with_subcode("OPEN_SET"),
+                );
+            }
+        }
+    }
+}
+
 fn copy_clone_overlap(items: &[Item], types: &TypeTable, out: &mut Vec<Diagnostic>) {
     for item in items {
         let ItemKind::Impl(imp) = &item.kind else {
