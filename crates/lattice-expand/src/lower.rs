@@ -15,6 +15,7 @@
 //! * Terminator contexts are checked, never repaired (`E1004/TERMINATOR_CONTEXT`).
 
 use crate::capture;
+use crate::macros::MacroTable;
 use crate::types::{
     head_name, index_bound, infer_types, named_type, scalar_primitive, substitute, type_arg_expr,
     type_args, type_key, FnSignature, TypeTable,
@@ -26,7 +27,7 @@ use lattice_ast::core::{
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
     BinOp, Block, Clauses, CostBound, Expr, ExprKind, FieldInit, FnDecl, GenericParam, Ident, Lit,
-    Mode, ParamKind, Path, Pattern, Stmt, Type, TypeArg, TypeKind, UnOp,
+    Mode, ParamKind, Path, Pattern, Stmt, TokenTree, Type, TypeArg, TypeKind, UnOp,
 };
 use lattice_ast::Span;
 use lattice_core::cert_check::{AxiomApp, Farkas, LiaTree, ProofCert};
@@ -4079,6 +4080,14 @@ type SummaryPool = std::rc::Rc<lattice_core::term::SummaryPool>;
 
 pub struct Lowerer<'a> {
     table: &'a TypeTable,
+    /// Declarative macros, for expression-position expansion (D-25). The
+    /// table `check` collected before item expansion; `expand_items` has
+    /// already run on items, this is the same table consulted again here.
+    macros: &'a MacroTable,
+    /// Live macro-expansion nesting inside this lowering, so a macro whose
+    /// expansion invokes itself burns the shared depth budget instead of
+    /// recursing forever (§3.4, `MACRO_DEPTH`).
+    macro_depth: usize,
     module: Vec<String>,
     fn_name: String,
     /// The self type of the enclosing `impl`, for `self`, `&self` and `Self`
@@ -4235,9 +4244,16 @@ pub struct Lowerer<'a> {
 }
 
 impl<'a> Lowerer<'a> {
-    pub fn new(table: &'a TypeTable, module: Vec<String>, fn_name: String) -> Lowerer<'a> {
+    pub fn new(
+        table: &'a TypeTable,
+        macros: &'a MacroTable,
+        module: Vec<String>,
+        fn_name: String,
+    ) -> Lowerer<'a> {
         Lowerer {
             table,
+            macros,
+            macro_depth: 0,
             module,
             fn_name,
             self_ty: None,
@@ -11421,15 +11437,23 @@ impl<'a> Lowerer<'a> {
                 if lattice_parser::builtin_fmt::is_builtin(&name.name) {
                     return self.lower_builtin_fmt(name, tokens, e.span);
                 }
-                self.diags.push(
-                    Diagnostic::new(
-                        ErrorCode::Macro,
-                        name.span,
-                        format!("macro `{}` was not expanded before lowering", name.name),
-                    )
-                    .with_subcode("UNEXPANDED"),
-                );
-                Ok(Typed::unit(e.span))
+                // A user macro in expression position (§3.1 (c), D-25):
+                // expand it under the same budgets as an item invocation
+                // and lower the fragment in place. The depth counter is
+                // shared across the re-entry, so a self-invoking expansion
+                // burns the §3.4 budget (`MACRO_DEPTH`) instead of looping.
+                match self.expand_macro_expr(&name.name, tokens, e.span) {
+                    Ok(expr) => {
+                        self.macro_depth += 1;
+                        let lowered = self.lower_expr(&expr);
+                        self.macro_depth -= 1;
+                        lowered
+                    }
+                    Err(diag) => {
+                        self.diags.push(diag);
+                        Ok(Typed::unit(e.span))
+                    }
+                }
             }
             ExprKind::Builtin(b) => self.lower_builtin(b, e.span),
             ExprKind::Quantified { .. } | ExprKind::Implies { .. } => {
@@ -11448,6 +11472,48 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("UNPROVABLE"))
             }
         }
+    }
+
+    /// Expand one expression-position macro invocation to an `Expr`
+    /// (D-25): the shared token expander (budgets + hygiene marks), then
+    /// the real expression grammar over the expanded trees. A body with
+    /// statements (`{ let tmp = $e; tmp + tmp }`) flattens to a bare token
+    /// stream that is not one expression, so the braced re-parse is tried
+    /// when the bare one fails. An unknown name keeps the honest
+    /// `UNEXPANDED` refusal — never a guess.
+    fn expand_macro_expr(
+        &self,
+        name: &str,
+        tokens: &[TokenTree],
+        span: Span,
+    ) -> Result<Expr, Diagnostic> {
+        if !self.macros.is_macro(name) {
+            return Err(Diagnostic::new(
+                ErrorCode::Macro,
+                span,
+                format!("macro `{name}` was not expanded before lowering"),
+            )
+            .with_subcode("UNEXPANDED"));
+        }
+        let expanded = self
+            .macros
+            .expand_tokens(name, tokens, self.macro_depth, span)?;
+        if let Ok(expr) = lattice_parser::parse_expr_tokens(&expanded, false, false) {
+            return Ok(expr);
+        }
+        let braced = vec![TokenTree::Delimited {
+            delim: lattice_ast::Punct::LBrace,
+            inner: expanded,
+            span,
+        }];
+        lattice_parser::parse_expr_tokens(&braced, false, false).map_err(|at| {
+            Diagnostic::new(
+                ErrorCode::Macro,
+                at,
+                format!("in expansion of `{name}!`: the expanded tokens are not an expression"),
+            )
+            .with_subcode("MACRO_NO_RULE")
+        })
     }
 
     fn lower_lit(&mut self, l: &Lit, span: Span) -> Typed {
@@ -22273,7 +22339,13 @@ impl<'a> Lowerer<'a> {
             vec![],
             vec![LitVal::Sym(analysis.free.join(","))],
         );
-        let mut probe = Lowerer::new(self.table, self.module.clone(), self.fn_name.clone());
+        let mut probe = Lowerer::new(
+            self.table,
+            self.macros,
+            self.module.clone(),
+            self.fn_name.clone(),
+        );
+        probe.macro_depth = self.macro_depth;
         let entry = probe.new_region("closure.probe");
         probe.cur = probe.index_of(entry);
         probe.env = self.env.clone();

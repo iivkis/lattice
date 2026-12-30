@@ -1,5 +1,4 @@
-// §3.1 (c) recognises an expression-level invocation; expansion of one is
-// missing (D-25), and the invocation is rejected rather than guessed at.
+// §3.1 (c) recognises an expression-level invocation, and it expands (D-25).
 macro twice {
   ($e:expr) => { $e + $e };
 }

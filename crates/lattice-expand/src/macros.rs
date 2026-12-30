@@ -400,7 +400,7 @@ fn match_fixed_consumed(
             if pat.get(i + 2).and_then(punct_of) != Some(Punct::Colon) {
                 return None;
             }
-            match pat.get(i + 3) {
+            let frag = match pat.get(i + 3) {
                 Some(TokenTree::Leaf(Token {
                     kind: TokenKind::Ident(f),
                     ..
@@ -416,8 +416,36 @@ fn match_fixed_consumed(
                         | "group"
                         | "literal"
                         | "lit"
-                ) => {}
+                ) =>
+                {
+                    f.clone()
+                }
                 _ => return None,
+            };
+            if frag == "expr" {
+                // An expression fragment is not one token tree: capture the
+                // longest prefix that parses as a single expression and
+                // still lets the rest of the pattern match (so
+                // `twice!(n + 1u64)` and a nested `twice!(twice!(n))` bind
+                // whole expressions, as §3.4's `$e:expr` promises).
+                if j >= input.len() {
+                    return None;
+                }
+                let saved = binds.clone();
+                let mut end = input.len();
+                while end > j {
+                    if lattice_parser::parse_expr_tokens(&input[j..end], false, false).is_ok() {
+                        binds.insert(name.clone(), Fragment::Tokens(input[j..end].to_vec()));
+                        if let Some(total) =
+                            match_fixed_consumed(&pat[i + 4..], &input[end..], binds)
+                        {
+                            return Some(end + total);
+                        }
+                        *binds = saved.clone();
+                    }
+                    end -= 1;
+                }
+                return None;
             }
             if j >= input.len() {
                 return None;
@@ -510,43 +538,88 @@ pub fn substitute(rhs: &TokenTree, binds: &Bindings) -> Vec<TokenTree> {
 /// alone: renaming them would change the meaning of the expanded program rather
 /// than protect it.
 fn hygienic(ts: &[TokenTree], depth: usize) -> Vec<TokenTree> {
-    let mut after_binder = false;
-    hygienic_inner(ts, depth, &mut after_binder)
+    let mut introduced = BTreeMap::new();
+    hygienic_inner(ts, depth, &mut introduced)
 }
 
-fn hygienic_inner(ts: &[TokenTree], depth: usize, after_binder: &mut bool) -> Vec<TokenTree> {
-    let mut out = Vec::with_capacity(ts.len());
-    for t in ts {
+fn hygienic_inner(
+    ts: &[TokenTree],
+    depth: usize,
+    introduced: &mut BTreeMap<String, String>,
+) -> Vec<TokenTree> {
+    // `fn`/`for` lex as hard keywords; `let`/`own` are soft and arrive as
+    // plain identifiers — both spellings introduce the binder that follows.
+    fn is_binder_kw(t: &TokenTree) -> bool {
         match t {
             TokenTree::Leaf(Token {
                 kind: TokenKind::Kw(k),
                 ..
-            }) => {
-                *after_binder = matches!(*k, "fn" | "let" | "for" | "own");
-                out.push(t.clone());
-            }
+            }) => matches!(*k, "fn" | "let" | "for" | "own"),
             TokenTree::Leaf(Token {
                 kind: TokenKind::Ident(n),
                 ..
-            }) if *after_binder && !n.starts_with('#') => {
-                *after_binder = false;
-                out.push(TokenTree::Leaf(Token {
-                    kind: TokenKind::Ident(format!("{n}__m{depth}")),
-                    span: t.span(),
-                    unicode_alias: false,
-                }));
+            }) => matches!(n.as_str(), "let" | "own"),
+            _ => false,
+        }
+    }
+    fn renamed(t: &TokenTree, name: &str) -> TokenTree {
+        TokenTree::Leaf(Token {
+            kind: TokenKind::Ident(name.to_string()),
+            span: t.span(),
+            unicode_alias: false,
+        })
+    }
+    let mut out = Vec::with_capacity(ts.len());
+    let mut after_binder = false;
+    let mut prev_dot = false;
+    for (idx, t) in ts.iter().enumerate() {
+        match t {
+            TokenTree::Leaf(Token {
+                kind: TokenKind::Ident(n),
+                ..
+            }) => {
+                // A field name after `.` or a field/type name before `:`
+                // is not a variable use, whatever binders share its spelling.
+                let before_colon = matches!(
+                    ts.get(idx + 1),
+                    Some(TokenTree::Leaf(Token {
+                        kind: TokenKind::P(Punct::Colon),
+                        ..
+                    }))
+                );
+                if is_binder_kw(t) && !prev_dot {
+                    after_binder = true;
+                    out.push(t.clone());
+                } else if after_binder && !n.starts_with('#') {
+                    let name = format!("{n}__m{depth}");
+                    introduced.insert(n.clone(), name.clone());
+                    out.push(renamed(t, &name));
+                    after_binder = false;
+                } else {
+                    match introduced.get(n) {
+                        Some(r) if !prev_dot && !before_colon => out.push(renamed(t, r)),
+                        _ => out.push(t.clone()),
+                    }
+                    after_binder = false;
+                }
+                prev_dot = false;
             }
-            TokenTree::Leaf(_) => {
-                *after_binder = false;
+            TokenTree::Leaf(tok) => {
+                after_binder = is_binder_kw(t);
+                prev_dot = matches!(tok.kind, TokenKind::P(Punct::Dot));
                 out.push(t.clone());
             }
             TokenTree::Delimited { delim, inner, span } => {
-                let mut inner_after = false;
+                // Uses inside a nested group still see the introduced
+                // binders; binders introduced inside do not leak back out.
+                let mut child = introduced.clone();
                 out.push(TokenTree::Delimited {
                     delim: *delim,
-                    inner: hygienic_inner(inner, depth, &mut inner_after),
+                    inner: hygienic_inner(inner, depth, &mut child),
                     span: *span,
                 });
+                after_binder = false;
+                prev_dot = false;
             }
         }
     }

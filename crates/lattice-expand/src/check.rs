@@ -477,7 +477,16 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                 } else {
                     format!("{}::{}", module.join("::"), decl.name.name)
                 };
-                lower_one(decl, &name, None, None, module, &types, &mut lowered);
+                lower_one(
+                    decl,
+                    &name,
+                    None,
+                    None,
+                    module,
+                    &types,
+                    &macro_table,
+                    &mut lowered,
+                );
             }
             ItemKind::Impl(imp) => {
                 // A method is called as `Type::name` (`lower_method`), so it is
@@ -511,6 +520,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                             Some(&imp.generics),
                             module,
                             &types,
+                            &macro_table,
                             &mut lowered,
                         );
                     }
@@ -1864,6 +1874,7 @@ fn lattice_expand_head(ty: &lattice_ast::surface::Type) -> String {
     crate::types::head_name(ty)
 }
 
+#[allow(clippy::too_many_arguments)] // each parameter is one lowering input, passed explicitly
 fn lower_one(
     decl: &FnDecl,
     name: &str,
@@ -1871,6 +1882,7 @@ fn lower_one(
     impl_generics: Option<&lattice_ast::surface::Generics>,
     module: &[String],
     types: &TypeTable,
+    macros: &MacroTable,
     out: &mut Lowered,
 ) {
     let kind = if decl.is_stream {
@@ -1880,7 +1892,7 @@ fn lower_one(
     } else {
         lattice_ast::core::FnKind::Sync
     };
-    let mut lowerer = lower::Lowerer::new(types, module.to_vec(), name.to_string());
+    let mut lowerer = lower::Lowerer::new(types, macros, module.to_vec(), name.to_string());
     if let Some(t) = self_ty {
         lowerer.set_self_ty(t.clone());
     }
