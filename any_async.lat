@@ -1,0 +1,102 @@
+// `some`/`any` внутри асинхронной модели (D-104 + D-118):
+//   * воркеры спавнятся только через nursery `task::scope`;
+//   * канал `chan::bounded` между воркером и телом;
+//   * `some Reader` — скрытый параметр, решённый из тела (FileReader);
+//   * `any Reader` — закрытый набор {FileReader, MemReader}: диспетчеризация
+//     вызовов по тегу и сужение `match` по варианту-участнику.
+
+pub trait Reader eff() cost(time <= 4, work <= 4, mem = 0) {
+  fn read(&self) -> u64;
+}
+
+pub struct FileReader { v: u64 }
+
+impl Reader for FileReader {
+  fn read(&self) -> u64 {
+    self.v
+  }
+}
+
+pub struct MemReader { v: u64 }
+
+impl Reader for MemReader {
+  fn read(&self) -> u64 {
+    self.v + 100
+  }
+}
+
+// Закрытый экзистенциал: набор — замыкание по программе.
+pub type AnyReader = any Reader;
+
+// `some`: конкретный тип решат тело (FileReader{v:41} -> read() == 41).
+pub fn make_file() -> some Reader
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  FileReader { v: 41 }
+}
+
+// `any`: фабрика с двумя ветвями — обе упаковываются в __AnyReader.
+pub fn make_any(k: u64) -> AnyReader
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  if k == 0 { FileReader { v: 1 } } else { MemReader { v: 2 } }
+}
+
+// Сужение: match по вариантам закрытого набора.
+pub fn narrow(r: AnyReader) -> u64
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  match r {
+    FileReader(f) => f.v,
+    MemReader(m) => m.v + 100,
+  }
+}
+
+// Воркер nursery: диспетчеризация r.read() по тегу `any`, результат — в канал.
+fn produce(tx: own Sender[u64], r: AnyReader) -> u64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let v = r.read();
+  let code = match tx.send(v) {
+    Ok(()) => 1,
+    Err((w, ChanErr::Closed)) => w,
+    Err((w, ChanErr::Full)) => w
+  };
+  // `release` отпускает этот endpoint (refcount): канал закроется,
+  // когда отпустятся все Sender, и дренированный recv ответит None.
+  tx.release();
+  code
+}
+
+pub fn main() -> u64
+  eff() cost(time <= 256, work <= 256, mem = 0)
+{
+  // `some` в главном потоке: 41.
+  let made = make_file();
+  let direct = made.read();
+  // `any` + сужение: make_any(0) = FileReader{1} -> 1.
+  let narrowed = narrow(make_any(0));
+  // Nursery: два воркера с `any`-значениями, канал на двоих.
+  let (tx, rx) = chan::bounded[u64, 4]();
+  let tx2 = tx.clone();
+  let total = task::scope(|scope, held| {
+    let h1 = scope.spawn(produce(tx, make_any(1)));
+    let h2 = scope.spawn(produce(tx2, make_any(0)));
+    // Сначала дренируем канал, потом join: `send` блокируется на полной
+    // очереди, поэтому join до recv при capacity < workers — deadlock.
+    let a = match rx.recv() {
+      Some(v) => v,
+      None => 0
+    };
+    let b = match rx.recv() {
+      Some(v) => v,
+      None => 0
+    };
+    let j1 = scope.join(h1);
+    let j2 = scope.join(h2);
+    rx.close();
+    a + b + j1 + j2
+  });
+  // 41 (some) + 1 (narrow) + (102 + 1 + 1 + 1) (канал + джойны) = 147
+  direct + narrowed + total
+}

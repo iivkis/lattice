@@ -1,21 +1,7 @@
 // Bodies the contracts already state: both executors must agree on them, which
 // they do by construction (`derived;` is replaced by a block before typing).
-pub fn doubled(x: u64) -> ret: u64
-  requires x <= 1000u64
-  ensures ret == x + x
-  eff() cost(time <= 1, work <= 1, mem = 0)
-derived;
-
-pub fn sum3(a: u64, b: u64, c: u64) -> ret: u64
-  requires a <= 1000u64
-  requires b <= 1000u64
-  requires c <= 1000u64
-  ensures ret == a + b + c
-  eff() cost(time <= 2, work <= 2, mem = 0)
-derived;
-
-pub fn main() -> u64
-  eff() cost(time <= 8, work <= 8, mem = 0)
-{
-  doubled(21u64) + sum3(1u64, 2u64, 3u64)
+pub fn doubled(x: u64) -> ret: u64 requires x <= 1000u64 ensures ret == x + x eff() cost(time <= 1, work <= 1, mem = 0) derived;
+pub fn sum3(a: u64, b: u64, c: u64) -> ret: u64 requires a <= 1000u64 requires b <= 1000u64 requires c <= 1000u64 ensures ret == a + b + c eff() cost(time <= 2, work <= 2, mem = 0) derived;
+pub fn main() -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    doubled(21u64) + sum3(1u64, 2u64, 3u64)
 }

@@ -22,7 +22,6 @@
 //! a large bound makes a long-lived worker; the accept loops pass
 //! theirs through.
 
-
 /// Echo one arrival back at its sender and report the byte count
 /// sent (0 when the connection is already at end-of-stream). The
 /// minimal spawn target: one `recv`, one `send`, one `release`.
@@ -47,14 +46,15 @@ pub fn main() -> i64
   if out == 5u64 { 0 } else { 1 }
 }
 "#)]
-pub fn echo_once(conn: Conn) -> u64
-    eff() cost(time <= 8192, work <= 8192, mem <= 4096)
-{
+pub fn echo_once(conn: Conn) -> u64 eff() cost(time <= 8KiB, work <= 8KiB, mem <= 4KiB) {
     match conn.recv() {
         Some(slot) => {
             let n = conn.slot_len(slot);
             let view = conn.slot_at(slot, 0u64, n);
-            let sent = match conn.send(view) { Some(m) => m, None => 0u64 };
+            let sent = match conn.send(view) {
+                Some(m) => m,
+                None => 0u64
+            };
             conn.release(slot);
             sent
         }
@@ -91,9 +91,7 @@ pub fn main() -> i64
   if out == 38u64 { 0 } else { 1 }
 }
 "#)]
-pub fn serve_http(conn: Conn, max_requests: u64) -> u64
-    eff() cost(time <= max_requests * 1048576 + 1048576, work <= max_requests * 1048576 + 1048576, mem <= 16384)
-{
+pub fn serve_http(conn: Conn, max_requests: u64) -> u64 eff() cost(time <= max_requests * 1MiB + 1MiB, work <= max_requests * 1MiB + 1MiB, mem <= 16KiB) {
     let mut total: u64 = 0u64;
     let mut done_req: u64 = 0u64;
     let mut live = true;
@@ -106,24 +104,34 @@ pub fn serve_http(conn: Conn, max_requests: u64) -> u64
             if h.ok && held >= h.head_len + h.content_length {
                 let reply = std::http::head_for(h.content_length);
                 match conn.send(reply.as_bytes()) {
-                    Some(m) => { total += m; },
-                    None => { live = false; },
+                    Some(m) => {
+                        total + = m;
+                    },
+                    None => {
+                        live = false;
+                    },
                 }
                 if live {
                     let body = conn.acc_at(h.head_len, h.content_length);
                     match conn.send(body) {
-                        Some(m) => { total += m; },
-                        None => { live = false; },
+                        Some(m) => {
+                            total + = m;
+                        },
+                        None => {
+                            live = false;
+                        },
                     }
                 }
                 if live {
                     conn.acc_drop(h.head_len + h.content_length);
-                    done_req += 1u64;
+                    done_req + = 1u64;
                 }
             } else if h.head_len > 0u64 && !h.ok {
                 match conn.send(std::http::bad_request_head().as_bytes()) {
-                    Some(m) => { total += m; },
-                    None => { },
+                    Some(m) => {
+                        total + = m;
+                    },
+                    None => {},
                 }
                 live = false;
             } else {
@@ -131,9 +139,14 @@ pub fn serve_http(conn: Conn, max_requests: u64) -> u64
                     Some(slot) => {
                         let n = conn.slot_len(slot);
                         if n > conn.acc_free() {
-                            match conn.send("HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: 0\r\n\r\n") {
-                                Some(m) => { total += m; },
-                                None => { },
+                            match conn.send(r"HTTP/1.1 431 Request Header Fields Too Large
+content-length: 0
+
+") {
+                                Some(m) => {
+                                    total + = m;
+                                },
+                                None => {},
                             }
                             conn.release(slot);
                             live = false;
@@ -141,7 +154,9 @@ pub fn serve_http(conn: Conn, max_requests: u64) -> u64
                             let _e = conn.evict(slot, 0u64, n);
                         }
                     }
-                    None => { live = false; },
+                    None => {
+                        live = false;
+                    },
                 }
             }
         }

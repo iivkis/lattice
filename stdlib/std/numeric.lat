@@ -8,41 +8,38 @@
 /// `10^n` for `n <= 19` (the range where `u64` does not overflow).
 /// The exhaustive table is deliberate: every valid input has an exact,
 /// checkable result without a nonlinear loop invariant.
-#[example(r#"use std::numeric::pow10;
+#[example(r"use std::numeric::pow10;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
 {
   if pow10(3u32) == 1000u64 { 0 } else { 1 }
 }
-"#)]
-pub fn pow10(n: u32) -> u64
-  requires n <= 19
-  eff() cost(time <= 2 * (n + 1), work <= 2 * (n + 1), mem = 0)
-{
-  match n {
-    0 => 1,
-    1 => 10,
-    2 => 100,
-    3 => 1000,
-    4 => 10000,
-    5 => 100000,
-    6 => 1000000,
-    7 => 10000000,
-    8 => 100000000,
-    9 => 1000000000,
-    10 => 10000000000,
-    11 => 100000000000,
-    12 => 1000000000000,
-    13 => 10000000000000,
-    14 => 100000000000000,
-    15 => 1000000000000000,
-    16 => 10000000000000000,
-    17 => 100000000000000000,
-    18 => 1000000000000000000,
-    19 => 10000000000000000000,
-    _ => 0,
-  }
+")]
+pub fn pow10(n: u32) -> u64 requires n <= 19 eff() cost(time <= 2 * (n + 1), work <= 2 * (n + 1), mem = 0) {
+    match n {
+        0 => 1,
+        1 => 10,
+        2 => 100,
+        3 => 1K,
+        4 => 10K,
+        5 => 100K,
+        6 => 1M,
+        7 => 10M,
+        8 => 100M,
+        9 => 1G,
+        10 => 10G,
+        11 => 100G,
+        12 => 1000000000000,
+        13 => 10000000000000,
+        14 => 100000000000000,
+        15 => 1000000000000000,
+        16 => 10000000000000000,
+        17 => 100000000000000000,
+        18 => 1000000000000000000,
+        19 => 10000000000000000000,
+        _ => 0,
+    }
 }
 
 // `base^exp` by repeated squaring is *not* here: its measure halves, but the
@@ -50,23 +47,24 @@ pub fn pow10(n: u32) -> u64
 // cannot be stated for it yet (see stdlib/README.md).
 
 /// `0 + 1 + … + n`, as the running example of a counting loop's invariant.
-#[example(r#"use std::numeric::sum_to;
+#[example(r"use std::numeric::sum_to;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
 {
   if sum_to(4u32) == 10u64 { 0 } else { 1 }
 }
-"#)]
-pub fn sum_to(n: u32) -> u64
-  eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
-{
-  // `acc <= (2^32-1)*i` is preserved because the guard gives `i < n`.
-  // It also bounds each checked addition by the `u64` endpoint.
-  fold (acc = 0, i = 0) meas(n - i, LINEAR) inv(i <= n && acc <= 4294967295 * i) init by lia {
-    if i < n { next acc = acc + i, i = i + 1; }
-    else { done acc; }
-  }
+")]
+pub fn sum_to(n: u32) -> u64 eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0) {
+    // `acc <= (2^32-1)*i` is preserved because the guard gives `i < n`.
+    // It also bounds each checked addition by the `u64` endpoint.
+    fold(acc = 0, i = 0) meas(n - i, LINEAR) inv(i <= n && acc <= 4294967295 * i) init by lia {
+        if i < n {
+            next acc = acc + i, i = i + 1;
+        } else {
+            done acc;
+        }
+    }
 }
 
 /// Greatest common divisor by subtraction.
@@ -74,24 +72,24 @@ pub fn sum_to(n: u32) -> u64
 /// The measure is `a + b`: each step replaces the larger of the two by its
 /// difference, so the sum strictly decreases while both stay below the
 /// invariant's floor of 1.
-#[example(r#"use std::numeric::gcd;
+#[example(r"use std::numeric::gcd;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 16, work <= 16, mem <= 16)
 {
   if gcd(12u64, 18u64) == 6u64 { 0 } else { 1 }
 }
-"#)]
-pub fn gcd(x: u64, y: u64) -> u64
-  requires x >= 1
-  requires y >= 1
-  eff() cost(time <= 8 * (x + y), work <= 8 * (x + y), mem = 0)
-{
-  fold (a = x, b = y) meas(a + b, LINEAR) inv(a >= 1 && b >= 1) init by lia {
-    if a > b { next a = a - b, b = b; }
-    else if b > a { next a = a, b = b - a; }
-    else { done a; }
-  }
+")]
+pub fn gcd(x: u64, y: u64) -> u64 requires x >= 1 requires y >= 1 eff() cost(time <= 8 * (x + y), work <= 8 * (x + y), mem = 0) {
+    fold(a = x, b = y) meas(a + b, LINEAR) inv(a >= 1 && b >= 1) init by lia {
+        if a > b {
+            next a = a - b, b = b;
+        } else if b > a {
+            next a = a, b = b - a;
+        } else {
+            done a;
+        }
+    }
 }
 
 /// Extended greatest common divisor by subtraction: `(g, s, t)` with
@@ -105,7 +103,7 @@ pub fn gcd(x: u64, y: u64) -> u64
 /// `requires` says so instead of letting the checked subtraction trap.
 /// (`%`-based Euclid would need the nonlinear remainder axioms of D-01.6;
 /// subtraction needs none, at a linear-in-value cost, stated.)
-#[example(r#"use std::numeric::egcd;
+#[example(r"use std::numeric::egcd;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
@@ -113,54 +111,47 @@ pub fn main(cap: &Cap[stdio]) -> i64
   let (g, s, t) = egcd(30u64, 18u64);
   if g == 6u64 && s == 2i64 && t == -3i64 { 0 } else { 1 }
 }
-"#)]
-pub fn egcd(x: u64, y: u64) -> (u64, i64, i64)
-  requires x >= 1
-  requires y >= 1
-  requires x <= 9223372036854775807
-  requires y <= 9223372036854775807
-  eff() cost(time <= 16 * (x + y), work <= 16 * (x + y), mem = 0)
-{
-  fold (a = x, b = y, sa = 1i64, ta = 0i64, sb = 0i64, tb = 1i64)
-    meas(a + b, LINEAR) inv(a >= 1 && b >= 1) init by lia
-  {
-    if a > b { next a = a - b, b = b, sa = sa - sb, ta = ta - tb, sb = sb, tb = tb; }
-    else if b > a { next a = a, b = b - a, sa = sa, ta = ta, sb = sb - sa, tb = tb - ta; }
-    else { done (a, sa, ta); }
-  }
+")]
+pub fn egcd(x: u64, y: u64) -> (u64, i64, i64) requires x >= 1 requires y >= 1 requires x <= 9223372036854775807 requires y <= 9223372036854775807 eff() cost(time <= 16 * (x + y), work <= 16 * (x + y), mem = 0) {
+    fold(a = x, b = y, sa = 1i64, ta = 0i64, sb = 0i64, tb = 1i64) meas(a + b, LINEAR) inv(a >= 1 && b >= 1) init by lia {
+        if a > b {
+            next a = a - b, b = b, sa = sa - sb, ta = ta - tb, sb = sb, tb = tb;
+        } else if b > a {
+            next a = a, b = b - a, sa = sa, ta = ta, sb = sb - sa, tb = tb - ta;
+        } else {
+            done(a, sa, ta);
+        }
+    }
 }
 
 /// `n!` for `n <= 12`.  Like `pow10`, this uses an exhaustive table so the
 /// public function remains inside the verified fragment without weakening its
 /// checked-arithmetic obligations.
-#[example(r#"use std::numeric::factorial;
+#[example(r"use std::numeric::factorial;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
 {
   if factorial(5u32) == 120u64 { 0 } else { 1 }
 }
-"#)]
-pub fn factorial(n: u32) -> u64
-  requires n <= 12
-  eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
-{
-  match n {
-    0 => 1,
-    1 => 1,
-    2 => 2,
-    3 => 6,
-    4 => 24,
-    5 => 120,
-    6 => 720,
-    7 => 5040,
-    8 => 40320,
-    9 => 362880,
-    10 => 3628800,
-    11 => 39916800,
-    12 => 479001600,
-    _ => 0,
-  }
+")]
+pub fn factorial(n: u32) -> u64 requires n <= 12 eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0) {
+    match n {
+        0 => 1,
+        1 => 1,
+        2 => 2,
+        3 => 6,
+        4 => 24,
+        5 => 120,
+        6 => 720,
+        7 => 5040,
+        8 => 40320,
+        9 => 362880,
+        10 => 3628800,
+        11 => 39916800,
+        12 => 479001600,
+        _ => 0,
+    }
 }
 
 // ── §12.4 `std::num`: the bit-count functions ────────────────────────────────
@@ -177,74 +168,81 @@ pub fn factorial(n: u32) -> u64
 // (DEVIATIONS D-01.6).
 
 /// Number of one-bits in `x` (`popcnt`).
-#[example(r#"use std::numeric::popcount;
+#[example(r"use std::numeric::popcount;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
 {
   if popcount(11u64) == 3u64 { 0 } else { 1 }
 }
-"#)]
-pub fn popcount(x: u64) -> u64
-  eff() cost(time <= 512, work <= 512, mem = 0)
-{
-  fold (i = 0u64, acc = 0u64)
-    meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia
-  {
-    if i < 64u64 { next i = i + 1u64, acc = acc + ((x >> i) & 1u64); }
-    else { done acc; }
-  }
+")]
+pub fn popcount(x: u64) -> u64 eff() cost(time <= 512, work <= 512, mem = 0) {
+    fold(i = 0u64, acc = 0u64) meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia {
+        if i < 64u64 {
+            next i = i + 1u64, acc = acc + ((x >> i) & 1u64);
+        } else {
+            done acc;
+        }
+    }
 }
 
 /// Number of leading zero bits; `64` for `x == 0` (as `u64::leading_zeros`).
-#[example(r#"use std::numeric::clz;
+#[example(r"use std::numeric::clz;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
 {
   if clz(1u64) == 63u64 && clz(0u64) == 64u64 { 0 } else { 1 }
 }
-"#)]
-pub fn clz(x: u64) -> u64
-  eff() cost(time <= 512, work <= 512, mem = 0)
-{
-  // `seen` is the first one-bit: `n` counts the zeros before it, and after it
-  // the count stops. `63 - i` is an `u64` subtraction whose underflow
-  // obligation is discharged by the guard `i < 64`.
-  fold (i = 0u64, n = 0u64, seen = 0u64)
-    meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia
-  {
-    if i < 64u64 {
-      let bit = (x >> (63u64 - i)) & 1u64;
-      next i = i + 1u64,
-           n = if seen == 0u64 && bit == 0u64 { n + 1u64 } else { n },
-           seen = if bit == 1u64 { 1u64 } else { seen };
-    } else { done n; }
-  }
+")]
+pub fn clz(x: u64) -> u64 eff() cost(time <= 512, work <= 512, mem = 0) {
+    // `seen` is the first one-bit: `n` counts the zeros before it, and after it
+    // the count stops. `63 - i` is an `u64` subtraction whose underflow
+    // obligation is discharged by the guard `i < 64`.
+    fold(i = 0u64, n = 0u64, seen = 0u64) meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia {
+        if i < 64u64 {
+            let bit = (x >> (63u64 - i)) & 1u64;
+            next i = i + 1u64, n = if seen == 0u64 && bit == 0u64 {
+                n + 1u64
+            } else {
+                n
+            }, seen = if bit == 1u64 {
+                1u64
+            } else {
+                seen
+            };
+        } else {
+            done n;
+        }
+    }
 }
 
 /// Number of trailing zero bits; `64` for `x == 0` (as `u64::trailing_zeros`).
-#[example(r#"use std::numeric::ctz;
+#[example(r"use std::numeric::ctz;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
 {
   if ctz(8u64) == 3u64 && ctz(0u64) == 64u64 { 0 } else { 1 }
 }
-"#)]
-pub fn ctz(x: u64) -> u64
-  eff() cost(time <= 512, work <= 512, mem = 0)
-{
-  fold (i = 0u64, n = 0u64, seen = 0u64)
-    meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia
-  {
-    if i < 64u64 {
-      let bit = (x >> i) & 1u64;
-      next i = i + 1u64,
-           n = if seen == 0u64 && bit == 0u64 { n + 1u64 } else { n },
-           seen = if bit == 1u64 { 1u64 } else { seen };
-    } else { done n; }
-  }
+")]
+pub fn ctz(x: u64) -> u64 eff() cost(time <= 512, work <= 512, mem = 0) {
+    fold(i = 0u64, n = 0u64, seen = 0u64) meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia {
+        if i < 64u64 {
+            let bit = (x >> i) & 1u64;
+            next i = i + 1u64, n = if seen == 0u64 && bit == 0u64 {
+                n + 1u64
+            } else {
+                n
+            }, seen = if bit == 1u64 {
+                1u64
+            } else {
+                seen
+            };
+        } else {
+            done n;
+        }
+    }
 }
 
 /// Number of significant bits: `0` for `x == 0`, otherwise `floor(log2 x) + 1`.
@@ -252,35 +250,30 @@ pub fn ctz(x: u64) -> u64
 /// The measure facts the `std::num` list wants (`bitlen`/`pow2` as `cong`
 /// lemmas) are a verifier feature; here the function is defined by the checked
 /// loop, and the name is `bitlen` because that is what §3.3/§12.4 call it.
-#[example(r#"use std::numeric::bitlen;
+#[example(r"use std::numeric::bitlen;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
 {
   if bitlen(255u64) == 8u64 && bitlen(0u64) == 0u64 { 0 } else { 1 }
 }
-"#)]
-pub fn bitlen(x: u64) -> u64
-  eff() cost(time <= 520, work <= 520, mem = 0)
-{
-  64u64 - clz(x)
+")]
+pub fn bitlen(x: u64) -> u64 eff() cost(time <= 520, work <= 520, mem = 0) {
+    64u64 - clz(x)
 }
 
 /// `2^n` for `n < 64`.
 ///
 /// The shift amount is the only obligation (§3.3: the *value*'s discarded bits
 /// are defined, not checked), and it is the precondition.
-#[example(r#"use std::numeric::pow2;
+#[example(r"use std::numeric::pow2;
 
 pub fn main(cap: &Cap[stdio]) -> i64
   eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
 {
   if pow2(5u64) == 32u64 && pow2(0u64) == 1u64 { 0 } else { 1 }
 }
-"#)]
-pub fn pow2(n: u64) -> u64
-  requires n < 64u64
-  eff() cost(time <= 4, work <= 4, mem = 0)
-{
-  1u64 << n
+")]
+pub fn pow2(n: u64) -> u64 requires n < 64u64 eff() cost(time <= 4, work <= 4, mem = 0) {
+    1u64 << n
 }

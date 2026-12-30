@@ -26,15 +26,8 @@
 /// exactly as long as the underlying buffer is — for `acc_at` views,
 /// until the next evict/drop on that connection.
 pub struct Head {
-    pub method: &[u8],
-    pub target: &[u8],
-    pub version: &[u8],
-    pub head_len: u64,
-    pub content_length: u64,
-    pub has_content_length: bool,
-    pub ok: bool,
+    pub method: &[u8], pub target: &[u8], pub version: &[u8], pub head_len: u64, pub content_length: u64, pub has_content_length: bool, pub ok: bool,
 }
-
 #[example(r#"
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
@@ -42,12 +35,13 @@ pub fn main() -> i64
   if std::http::at("abc".as_bytes(), 1u64) == 98u8 { 0 } else { 1 }
 }
 "#)]
-pub fn at(v: &[u8], i: u64) -> u8
-    eff() cost(time <= 8, work <= 8, mem = 0)
-{
-    if i < v.len() { v[i] } else { 0u8 }
+pub fn at(v: &[u8], i: u64) -> u8 eff() cost(time <= 8, work <= 8, mem = 0) {
+    if i < v.len() {
+        v[i]
+    } else {
+        0u8
+    }
 }
-
 #[example(r#"
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
@@ -55,23 +49,26 @@ pub fn main() -> i64
   if std::http::sub("abcd".as_bytes(), 1u64, 3u64).len() == 2u64 { 0 } else { 1 }
 }
 "#)]
-pub fn sub(v: &[u8], a: u64, b: u64) -> &[u8]
-    eff() cost(time <= 8, work <= 8, mem = 0)
-{
-    if a <= b && b <= v.len() { &v[a..b] } else { &v[0..0] }
+pub fn sub(v: &[u8], a: u64, b: u64) -> &[u8] eff() cost(time <= 8, work <= 8, mem = 0) {
+    if a <= b && b <= v.len() {
+        &v[a..b]
+    } else {
+        &v[0..0]
+    }
 }
-
-#[example(r#"
+#[example(r"
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
 {
   if std::http::lower(65u8) == 97u8 { 0 } else { 1 }
 }
-"#)]
-pub fn lower(b: u8) -> u8
-    eff() cost(time <= 8, work <= 8, mem = 0)
-{
-    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+")]
+pub fn lower(b: u8) -> u8 eff() cost(time <= 8, work <= 8, mem = 0) {
+    if b >= 65u8 && b <= 90u8 {
+        b + 32u8
+    } else {
+        b
+    }
 }
 
 /// The head terminator's end: bytes through the blank line, or 0
@@ -85,17 +82,19 @@ pub fn main() -> i64
   if find_head_end(v) == 6u64 { 0 } else { 1 }
 }
 "#)]
-pub fn find_head_end(v: &[u8]) -> u64
-    eff() cost(time <= (#len(v) + 1) * 8, work <= (#len(v) + 1) * 8, mem = 0)
-{
+pub fn find_head_end(v: &[u8]) -> u64 eff() cost(time <= (#len(v) + 1) * 8, work <= (#len(v) + 1) * 8, mem = 0) {
     let mut win: u64 = 0u64;
     let mut idx: u64 = 0u64;
     let mut end: u64 = 0u64;
     for b in v {
         win = ((win << 8) | (b as u64)) & 4294967295u64;
-        idx += 1u64;
-        if end == 0u64 && idx >= 4u64 && win == 218762506u64 { end = idx; }
-        if end == 0u64 && idx >= 2u64 && (win & 65535u64) == 2570u64 { end = idx; }
+        idx + = 1u64;
+        if end == 0u64 && idx >= 4u64 && win == 218762506u64 {
+            end = idx;
+        }
+        if end == 0u64 && idx >= 2u64 && (win & 65535u64) == 2570u64 {
+            end = idx;
+        }
     }
     end
 }
@@ -113,17 +112,17 @@ pub fn main() -> i64
   if a && !b { 0 } else { 1 }
 }
 "#)]
-pub fn eq_bytes(a: &[u8], b: &[u8]) -> bool
-    eff() cost(time <= (#len(a) + #len(b) + 2) * 8, work <= (#len(a) + #len(b) + 2) * 8, mem = 0)
-{
+pub fn eq_bytes(a: &[u8], b: &[u8]) -> bool eff() cost(time <= (#len(a) + #len(b) + 2) * 8, work <= (#len(a) + #len(b) + 2) * 8, mem = 0) {
     if a.len() != b.len() {
         false
     } else {
         let mut ok = true;
         let mut j: u64 = 0u64;
         for x in a {
-            if x != at(b, j) { ok = false; }
-            j += 1u64;
+            if x != at(b, j) {
+                ok = false;
+            }
+            j + = 1u64;
         }
         ok
     }
@@ -142,9 +141,7 @@ pub fn main() -> i64
   if host.len() == 12u64 { 0 } else { 1 }
 }
 "#)]
-pub fn header_value(v: &[u8], name: &[u8]) -> &[u8]
-    eff() cost(time <= (#len(v) + #len(name) + 2) * 16, work <= (#len(v) + #len(name) + 2) * 16, mem = 0)
-{
+pub fn header_value(v: &[u8], name: &[u8]) -> &[u8] eff() cost(time <= (#len(v) + #len(name) + 2) * 16, work <= (#len(v) + #len(name) + 2) * 16, mem = 0) {
     let m = name.len();
     let mut line_lo: u64 = 0u64;
     let mut idx: u64 = 0u64;
@@ -155,19 +152,27 @@ pub fn header_value(v: &[u8], name: &[u8]) -> &[u8]
         if b == 10u8 {
             if !found {
                 let mut lend = idx;
-                if lend > line_lo && at(v, lend - 1u64) == 13u8 { lend -= 1u64; }
+                if lend > line_lo && at(v, lend - 1u64) == 13u8 {
+                    lend - = 1u64;
+                }
                 if lend - line_lo > m && at(v, line_lo + m) == 58u8 {
                     let mut j: u64 = 0u64;
                     let mut match_ok = true;
                     for nb in name {
-                        if lower(at(v, line_lo + j)) != lower(nb) { match_ok = false; }
-                        j += 1u64;
+                        if lower(at(v, line_lo + j)) != lower(nb) {
+                            match_ok = false;
+                        }
+                        j + = 1u64;
                     }
                     if match_ok {
                         let mut s = line_lo + m + 1u64;
-                        while s < lend && (at(v, s) == 32u8 || at(v, s) == 9u8) { s += 1u64; }
+                        while s < lend && (at(v, s) == 32u8 || at(v, s) == 9u8) {
+                            s + = 1u64;
+                        }
                         let mut e = lend;
-                        while e > s && (at(v, e - 1u64) == 32u8 || at(v, e - 1u64) == 9u8) { e -= 1u64; }
+                        while e > s && (at(v, e - 1u64) == 32u8 || at(v, e - 1u64) == 9u8) {
+                            e - = 1u64;
+                        }
                         vlo = s;
                         vhi = e;
                         found = true;
@@ -176,11 +181,14 @@ pub fn header_value(v: &[u8], name: &[u8]) -> &[u8]
             }
             line_lo = idx + 1u64;
         }
-        idx += 1u64;
+        idx + = 1u64;
     }
-    if found { sub(v, vlo, vhi) } else { sub(v, 0u64, 0u64) }
+    if found {
+        sub(v, vlo, vhi)
+    } else {
+        sub(v, 0u64, 0u64)
+    }
 }
-
 #[example(r#"
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
@@ -188,9 +196,7 @@ pub fn main() -> i64
   if std::http::content_length_of("Content-Length: 42\r\n\r\n".as_bytes()) == 42u64 { 0 } else { 1 }
 }
 "#)]
-pub fn content_length_of(v: &[u8]) -> u64
-    eff() cost(time <= (#len(v) + 34) * 24, work <= (#len(v) + 34) * 24, mem = 0)
-{
+pub fn content_length_of(v: &[u8]) -> u64 eff() cost(time <= (#len(v) + 34) * 24, work <= (#len(v) + 34) * 24, mem = 0) {
     let raw = header_value(v, "content-length".as_bytes());
     let mut acc: u64 = 0u64;
     let mut seen = false;
@@ -198,16 +204,23 @@ pub fn content_length_of(v: &[u8]) -> u64
     for b in raw {
         if b >= 48u8 && b <= 57u8 {
             seen = true;
-            if acc > 100000000000000u64 { acc = 100000000000000u64; }
-            else {
+            if acc > 100000000000000u64 {
+                acc = 100000000000000u64;
+            } else {
                 acc = acc * 10u64 + (b - 48u8) as u64;
-                if acc > 1000000000000000u64 { acc = 1000000000000000u64; }
+                if acc > 1000000000000000u64 {
+                    acc = 1000000000000000u64;
+                }
             }
         } else {
             bad = true;
         }
     }
-    if seen && !bad { acc } else { 0u64 }
+    if seen && !bad {
+        acc
+    } else {
+        0u64
+    }
 }
 
 /// Parse a complete request head. `ok` requires a three-word request
@@ -223,9 +236,7 @@ pub fn main() -> i64
   if h.ok && h.method.len() == 4u64 && h.target.len() == 11u64 && h.head_len == 68u64 && h.content_length == 5u64 { 0 } else { 1 }
 }
 "#)]
-pub fn parse_head(v: &[u8]) -> Head
-    eff() cost(time <= (#len(v) + 2) * 48, work <= (#len(v) + 2) * 48, mem = 0)
-{
+pub fn parse_head(v: &[u8]) -> Head eff() cost(time <= (#len(v) + 2) * 48, work <= (#len(v) + 2) * 48, mem = 0) {
     let mut idx: u64 = 0u64;
     let mut sp1: u64 = 0u64;
     let mut sp2: u64 = 0u64;
@@ -244,68 +255,64 @@ pub fn parse_head(v: &[u8]) -> Head
             le = idx;
             fle = true;
         }
-        idx += 1u64;
+        idx + = 1u64;
     }
     let cl = content_length_of(v);
     let has_cl = header_value(v, "content-length".as_bytes()).len() > 0u64;
     let hend = find_head_end(v);
     let line_ok = f1 && f2 && fle && sp1 > 0u64 && sp2 > sp1 + 1u64 && le > sp2 + 1u64;
     Head {
-        method: sub(v, 0u64, sp1),
-        target: sub(v, sp1 + 1u64, sp2),
-        version: sub(v, sp2 + 1u64, le),
-        head_len: hend,
-        content_length: cl,
-        has_content_length: has_cl,
-        ok: line_ok && hend > 0u64,
+        method: sub(v, 0u64, sp1), target: sub(v, sp1 + 1u64, sp2), version: sub(v, sp2 + 1u64, le), head_len: hend, content_length: cl, has_content_length: has_cl, ok: line_ok && hend > 0u64,
     }
 }
 
 /// The canned empty-body 200 head.
-#[example(r#"use std::http::ok_head;
+#[example(r"use std::http::ok_head;
 
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
 {
   if ok_head().len() == 38u64 { 0 } else { 1 }
 }
-"#)]
-pub fn ok_head() -> &str
-    eff() cost(time <= 4, work <= 4, mem = 0)
-{
-    "HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n"
+")]
+pub fn ok_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
+    r"HTTP/1.1 200 OK
+content-length: 0
+
+"
 }
 
 /// The canned empty-body 404 head.
-#[example(r#"use std::http::not_found_head;
+#[example(r"use std::http::not_found_head;
 
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
 {
   if not_found_head().len() == 45u64 { 0 } else { 1 }
 }
-"#)]
-pub fn not_found_head() -> &str
-    eff() cost(time <= 4, work <= 4, mem = 0)
-{
-    "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n"
+")]
+pub fn not_found_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
+    r"HTTP/1.1 404 Not Found
+content-length: 0
+
+"
 }
 
 /// The canned empty-body 400 head.
-#[example(r#"use std::http::bad_request_head;
+#[example(r"use std::http::bad_request_head;
 
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
 {
   if bad_request_head().len() == 47u64 { 0 } else { 1 }
 }
-"#)]
-pub fn bad_request_head() -> &str
-    eff() cost(time <= 4, work <= 4, mem = 0)
-{
-    "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\n\r\n"
-}
+")]
+pub fn bad_request_head() -> &str eff() cost(time <= 4, work <= 4, mem = 0) {
+    r"HTTP/1.1 400 Bad Request
+content-length: 0
 
+"
+}
 #[example(r#"
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
@@ -313,9 +320,7 @@ pub fn main() -> i64
   if std::http::eq_bytes(std::http::digit_str(7u64).as_bytes(), "7".as_bytes()) { 0 } else { 1 }
 }
 "#)]
-pub fn digit_str(d: u64) -> &str
-    eff() cost(time <= 16, work <= 16, mem = 0)
-{
+pub fn digit_str(d: u64) -> &str eff() cost(time <= 16, work <= 16, mem = 0) {
     match d {
         0u64 => "0",
         1u64 => "1",
@@ -329,7 +334,6 @@ pub fn digit_str(d: u64) -> &str
         _ => "9",
     }
 }
-
 #[example(r#"
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
@@ -339,18 +343,18 @@ pub fn main() -> i64
   if s.as_bytes().len() == 4u64 { 0 } else { 1 }
 }
 "#)]
-pub fn push_decimal(s: &mut String, n: u64) -> u64
-    eff() cost(time <= n * 64 + #len(s) * 8 + 1024, work <= n * 64 + #len(s) * 8 + 1024, mem <= 64)
-{
+pub fn push_decimal(s: &mut String, n: u64) -> u64 eff() cost(time <= n * 64 + #len(s) * 8 + 1KiB, work <= n * 64 + #len(s) * 8 + 1KiB, mem <= 64) {
     let mut count = 1u64;
-    if n >= 10u64 { count += push_decimal(s, n / 10u64); }
+    if n >= 10u64 {
+        count + = push_decimal(s, n / 10u64);
+    }
     s.push_str(digit_str(n % 10u64));
     count
 }
 
 /// A 200 head for a body of `body_len` bytes, ready to `send`
 /// (followed by the body itself, typically a view of the request).
-#[example(r#"use std::http::head_for;
+#[example(r"use std::http::head_for;
 
 pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
@@ -358,12 +362,13 @@ pub fn main() -> i64
   let h = head_for(42u64);
   if h.as_bytes().len() == 39u64 { 0 } else { 1 }
 }
-"#)]
-pub fn head_for(body_len: u64) -> own String
-    eff() cost(time <= 2048, work <= 2048, mem <= 512)
-{
-    let mut s = String::from_str("HTTP/1.1 200 OK\r\ncontent-length: ");
+")]
+pub fn head_for(body_len: u64) -> own String eff() cost(time <= 2KiB, work <= 2KiB, mem <= 512) {
+    let mut s = String::from_str(r"HTTP/1.1 200 OK
+content-length: ");
     let _n = push_decimal(&mut s, body_len);
-    s.push_str("\r\n\r\n");
+    s.push_str(r"
+
+");
     s
 }
