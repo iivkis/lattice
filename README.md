@@ -250,6 +250,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   operands, an aggregate moved across a region edge rather than copied, the
   pre-computed payload, certificates — and the closed JIT last, plus the
   measurement that rejected each of the eight things that did not work.
+- [`docs/design/REACTOR.md`](docs/design/REACTOR.md) — the network reactor: per-core
+  share-nothing io_uring rings, provided-buffer pools with unconditional `bid`
+  return, certified slicing from ASYNC carried into the harvest loop, and the
+  R1 fake → R2 epoll → R3 io_uring build order.
 - [`stdlib/README.md`](stdlib/README.md) — which §12 layers exist (`core`, `std`),
   which do not (`stdx`), and the test that keeps every library file checking.
 - [`corpus/CASES.md`](corpus/CASES.md) — minimal checker reproductions and the

@@ -276,12 +276,13 @@ fn the_u32_boundary_resolves_like_the_u64_one() {
 
 /// A name that is not a constant of any standard module is still
 /// `E1004/UNKNOWN_NAME` — the standard table answers only for what the
-/// library actually declares.
+/// library actually declares. (`U16_MAX`/`U32_MAX`/`U64_MAX` all exist;
+/// there is no 24-bit width.)
 #[test]
 fn an_undeclared_library_const_stays_unknown() {
     let (code, text) = check(
         "lib-const-absent",
-        "pub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if core::numeric::U16_MAX == 65535u16 { 0 } else { 1 }\n}\n",
+        "pub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0)\n{\n  if core::numeric::U24_MAX == 65535u16 { 0 } else { 1 }\n}\n",
     );
     assert_eq!(code, Some(1), "{text}");
     assert!(text.contains("E1004/UNKNOWN_NAME"), "{text}");

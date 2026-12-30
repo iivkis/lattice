@@ -71,7 +71,7 @@ struct Parser {
     in_contract: bool,
     no_struct_lit: bool,
     depth: usize,
-    /// > 0 inside a `fold` body: `next`/`done` are contextual terminators
+    /// Nonzero inside a `fold` body: `next`/`done` are contextual terminators
     /// there (§2.2, §3.4) and ordinary identifiers everywhere else.
     fold_depth: usize,
 }
