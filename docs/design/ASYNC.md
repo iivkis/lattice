@@ -71,7 +71,7 @@ spawn требует `'static + Send`; race/timeout — комбинаторы �
 Минусы — концептуальные, и они бьют именно по нашим инвариантам:
 
 - **Два цвета функций.** `.await` легален только в `async fn`; каждый
-  помощник на пути обязан стать async (classiс «function coloring»,
+  помощник на пути обязан стать async (классическая «function coloring»,
   Yao 2011; неймановский анализ эффекта async в Rust-stdlib оценивает
   ~65% API как взаимодействующих с ним). В Lattice цвет дублирует то, что
   уже выражает `eff()`: у нас эффектная система есть, а ключевое слово
@@ -156,5 +156,307 @@ scoped nursery), но **без пользовательских handler'ов в 
   глобальный такт через сеть — это либо локальные часы с протоколом
   синхронизации (исследовательская сложность мульти-часов Lustre), либо
   отказ от распределённости.
-- **Ожидание внеш
-...[truncated 11083 chars]
+- **Ожидание внешней среды не ложится на такт.** Accept/recv-цикл (§4.6.7)
+  ждёт события неизвестной задержки; такт обязан быть событийным
+  (мульти-часы), а это второй исследовательский проект поверх первого.
+- **Реакция за такт ограничена по работе.** Дренирование неограниченной
+  очереди за один такт не имеет статической cost-границы — либо backpressure
+  меняет семантику каналов, либо инвариант 1 нарушен.
+
+Что берём: детерминированное логическое время — но как режим исполнителя
+(уже есть: Deterministic + VirtualClock в `lattice-exec`), а не как
+семантику языка.
+
+### 3.5. E. Kahn process networks
+
+Процессы + неограниченные FIFO = детерминизм по теореме Kahn–MacQueen:
+истории токенов не зависят от расписания. Для чистых сетей (без caps) это
+сильнее replay: порядок вообще не нужно записывать.
+
+Не подходит как модель тасков:
+
+- Теорема требует **неограниченных** очередей. Наши каналы bounded (§4.6.4),
+  и статически ограниченная память — часть cost-модели. Bounded-версия
+  (Parks, 1995) вводит artificial deadlock и рост ёмкости в рантайме —
+  рост против объявленного `mem <= …` не проходит.
+- Kahn запрещает проверку пустоты и `select`; нам нужны race/timeout
+  (§4.6.4) и `try_recv`.
+- Процессы Кана бесконечны (потоки токенов); strand'ы Lattice —
+  конечные вычисления с результатом, который nursery забирает через join.
+
+Что берём: для pure-страндов результат не зависит от расписания уже сейчас
+(§4.6.5, непересекающиеся footprint'ы `par`); рекордер нужен только в
+точках касания caps — глобальный номер §12.6 это уже выражает.
+
+## 4. Сравнение
+
+| Критерий | A: futures | B: Go-горутины | C: handlers | D: SR-такты | E: Kahn |
+|---|---|---|---|---|---|
+| Цвет функций | async ключевые слова | нет | нет (eff) | нет | нет |
+| Сегмент total + статический cost | да | нет (квант) | да, если сегментно | да (реакция) | нет гарантии |
+| Паритет VM/LLVM | да (стейтмашины) | сложно | CPS или heap-стеки | да | да |
+| Отмена/аборт структурно | комбинаторы | context вручную | scoped handlers | preemption в такте | нет |
+| Цена в TCB | StrandCert (есть) | новая машина стеков | continuation cert | causality checker | boundedness нерешаема |
+| Совместимость с §9 chor | слабо | нейтрально | хорошо | нет глобальных часов | нейтрально |
+
+## 5. Предлагаемая концепция: strands, not futures
+
+**Принцип.** Приостановка — эффект (`wait`), а не цвет функции и не тип
+значения. Функция сегментируется (компилируется в poll-протокол), если её
+транзитивный `eff` содержит приостанавливающие операции: recv/send по
+каналу, sleep/таймер, join ребёнка, poll-обёртки сокетов (§4.6.7). Такие
+операции помечены в таблице ops как suspending — зеркально нынешнему
+`BLOCKING_IN_ASYNC`. `async fn`, `Future[T]`, `.await` из поверхности
+убираются; `main` может приостанавливаться декларированным `eff`.
+
+**Единственная поверхность spawn — nursery.** `task::scope` (§4.6.4):
+дети не переживают scope; выход из scope гасит cancel-токен, ждёт границы
+сегментов, чистит захваты через `Cleanup` и только потом даёт результат.
+`spawn` принимает вызов сегментируемой функции; линты/проверки:
+захваты `'static`+`Send` (существующий `StrandCert`), абортабельность
+(`Cleanup`), `&mut`-захваты — только если сегментная граница внутри
+child'а их не разделяет с родителем (иначе `E3007` на границе, а не
+молчаливая потеря writeback).
+
+**Сегмент = квант.** Исполнитель вытесняет strand только на границах
+сегментов; длина кванта ограничена объявленным cost сегмента (инвариант
+1) — Go-механика асинхронной преэмпции не нужна, BEAM-счётчик не нужен:
+totality и есть лицензия на вытеснение. Внутри сегмента — обычные вызовы,
+поэтому VM не нуждается в explicit-stack рефакторе: сегментное стирание
+уже режет тело на `$poll`-функции, а `Machine` получает `run_poll` поверх
+существующего `pending`-исхода.
+
+**Stream — тот же протокол.** `stream fn` остаётся объявлением шага
+(`yield`/`stop`); драйвер — nursery, который поллит шаг как strand и
+отдаёт значения в bounded-канал. `AsyncStream::next()` как пользовательская
+поверхность исчезает: потребитель читает канал.
+
+### 5.1. Как это выглядит в коде
+
+Ниже — целевая поверхность (фаза 3). Синтаксис nursery/`scope.spawn`
+соответствует §4.6.4; отличаются только отсутствие `async`/`Future`/`.await`
+и прямые вызовы приостанавливающих операций. Сейчас ни один пример не
+компилируется — это фиксирует цель, а D-104 остаётся открыт до фазы 4.
+
+**1) Последовательное ожидание (аналог примера D-104).** Ожидание видно в
+теле как вызов операции; сегментируемость функции выводится из
+транзитивного eff:
+
+```lat
+fn fetch(ep: &Cap[net], q: &str) -> Result[u64, IoErr]
+  eff(net) cost(time <= 2000, work <= 2000, mem <= 4096)
+{
+  scope {
+    let mut sock = try connect(ep, q) else |e| return Err(e);
+    let mut buf: ByteBuf[1024] = empty();
+    // ← recv_into приостанавливает strand: это сегментная граница.
+    try sock.recv_into(&mut buf[0..], ep) else |e| return Err(e);
+    Ok(parse_u64(&buf))
+  }
+}
+
+// main сегментируется сам: транзитивно содержит recv.
+pub fn main(ep: &Cap[net]) -> u64
+  eff(net) cost(time <= 4000, work <= 4000, mem <= 8192)
+{
+  match fetch(ep, "answer") {
+    Ok(v) => v + 1,
+    Err(_) => 0,
+  }
+}
+```
+
+**2) Параллель: nursery вместо двух future и двух `.await`:**
+
+```lat
+pub fn main(ep: &Cap[net]) -> u64
+  eff(net) cost(time <= 8000, work <= 8000, mem <= 16384)
+{
+  task::scope(|scope, held| -> u64 {
+    let a = scope.spawn(fetch(ep, "a"));   // strand ребёнка
+    let b = scope.spawn(fetch(ep, "b"));
+    let x = a.join();                      // приостановка до готовности a
+    let y = b.join();
+    x + y
+    // выход из scope: все дети присоединены или абортированы на границах
+    // сегментов (Cleanup), токен held возвращён, ничего не утекло.
+  })
+}
+```
+
+**3) Канал и backpressure (bounded ⇒ send может уснуть):**
+
+```lat
+fn producer(tx: Sender[u64]) eff() cost(time <= 100000, work <= 100000, mem <= 1024) {
+  for i in 0..100 {
+    tx.send(i);              // при полной очереди strand спит, а не теряет данные
+  }
+}
+
+pub fn main() -> u64 eff() cost(...) {
+  task::scope(|scope, held| -> u64 {
+    let (tx, rx) = chan::bounded[u64, 16]();
+    scope.spawn(producer(tx));
+    let mut total = 0u64;
+    while true {
+      match rx.recv() {      // прямой стиль: recv возвращает значение
+        Some(v) => { total += v; }
+        None => break total, // все Sender отпущены: producer завершён
+      }
+    }
+  })
+}
+```
+
+**4) Timeout/race — scoped-примитивы nursery, а не комбинаторы над future:**
+
+```lat
+fn fastest(ep: &Cap[net]) -> Result[u64, Timeout]
+  eff(net, clock) cost(...)
+{
+  task::scope(|scope, held| -> Result[u64, Timeout] {
+    let a = scope.spawn(fetch(ep, "a"));
+    let b = scope.spawn(fetch(ep, "b"));
+    // первый готовый join выигрывает; второй ребёнок абортируется
+    // на ближайшей сегментной границе с Cleanup захватов.
+    race_join([a, b])
+  })
+}
+```
+
+**5) Stream-драйвер: `stream fn` шагает как strand, потребитель читает канал:**
+
+```lat
+pub stream fn step(...) -> u64 state(...) inv true eff(...) cost(...) {
+  // ... тело шага как раньше (§14.9): yield/stop без изменений ...
+}
+
+pub fn run_prices(...) -> u64 eff(...) cost(...) {
+  task::scope(|scope, held| -> u64 {
+    let (tx, rx) = chan::bounded[u64, 32]();
+    scope.spawn(pump_stream(tx));  // адаптер: poll шага -> send в канал, stop -> закрыть tx
+    let mut sum = 0u64;
+    while true {
+      match rx.recv() {
+        Some(v) => { sum += v; }
+        None => break sum,
+      }
+    }
+  })
+}
+```
+
+**6) Серверный цикл (§14.11): продуктивная петля без `async fn`:**
+
+```lat
+pub fn udp_echo(cap_net: &Cap[net]) -> Result[(), IoErr]
+  eff(net) cost(time <= 4096, work <= 4096, mem <= 8192)  // цена — за сегмент/итерацию
+{
+  scope {
+    let mut sock = try bind_udp(ep, 9000) else |e| return Err(e);
+    let mut buf: ByteBuf[2048] = empty();
+    while true {  // без meas: разрешено, т.к. каждая итерация содержит recv (приостановку)
+      let (n, src) = try sock.recv_into(&mut buf[0..], cap_net) else |e| return Err(e);
+      try sock.send_all_to(&buf[0..n], src, cap_net) else |e| return Err(e);
+    }
+  }
+}
+```
+
+Transcript соответствия старой и новой поверхностей:
+
+| §4.6.3 сегодня | strands |
+|---|---|
+| `async fn f()` | `fn f()` с транзитивным wait-eff |
+| `f(args) : Future[Out]` | `scope.spawn(f(args)) -> Handle[Out]` только внутри nursery |
+| `expr.await` | прямой вызов `f(args)` / `recv()` / `join()` |
+| `task::spawn(fut)` detached | запрещён; только `spawn_blocking` для блокирующих тел |
+| `task::race(a, b)`, `timeout(d, fut)` | scoped-примитивы nursery |
+| `AsyncStream::next().await` | bounded-канал от pump-адаптера |
+
+## 6. Фазы реализации
+
+Критерий закрытия D-104 (из записи): `tri-check` включает async-программу,
+`lat test --backend all` даёт одинаковый результат на трёх ногах, `stream fn`
+исполняется драйвером, события пишутся в `.latr`.
+
+1. **VM-драйвер сегментов (поверхность §4.6.3 временно сохраняется).**
+   Lower режет тела `async fn` на сегменты в точках `.await` (регионы
+   продолжения с параметрами = будущие `state_slots`); стирание собирает
+   `$poll` по-настоящему; VM получает `run_poll(...)-> Ready|Pending`;
+   `lat run`/`lat test` гоняют главный strand через `lattice-exec::Single`
+   (segment-as-Job). Вложенные `.await` работают: Pending внутреннего
+   poll'а становится Pending внешнего, исполнитель переpoll'ит.
+   Источников Pending, кроме вложенности, ещё нет — поэтому «ready» всегда.
+   Пины: suspension.rs переписывается с отказа на исполнение (42,
+   вложенность, отброшенное future не исполняет тело — ленивость проверяется
+   трапом в теле).
+2. **Pending-источники и waker'ы.** Таймер (`sleep`/`sleep_until`, виртуальные
+   часы детерминированного режима) и async-концы каналов регистрируют waker;
+   исполнитель не крутит пустой цикл. Native-нога: poll-протокол в LLVM
+   (текущий `ret i32 {state}` эволюционирует до tagged return), JIT
+   отказывается от сегментов с poll честно, а не молча.
+3. **Смена поверхности (фаза «strands»).** Nursery как единственный spawn;
+   прямые приостанавливающие вызовы; удаление `Future`/`async`/`.await` из
+   §4.6.3, §12.1, §12.3 и программ §14.9/§14.11; сегментируемость выводится
+   из suspending-ops. `StrandCert` расширяется сегментной частью
+   (транзитивная сегментируемость, типы state-слотов, абортабельность
+   захватов на spawn).
+4. **Stream-драйвер и события.** Pump-адаптер `stream fn`→канал в nursery;
+   `(poll|timer|clock)` события в `.latr` с глобальным номером; `tri-check`
+   включает async-программу; D-104 закрывается.
+
+Фаза 3 — единственная ломающая поверхность; фазы 1–2 не выбрасываются при
+любом исходе голосования по концепции: сегментный протокол нужен и
+futures-модели.
+
+## 7. Риски и открытые вопросы
+
+- **Рекурсия сегментируемых функций.** Poll-протокол на каждый вызов
+  рекурсии — как в Rust (future рекурсивного async ограничен). Nursery-spawn
+  самого себя — естественный выход; прямая рекурсия через сегментную границу
+  запрещается checker'ом с диагностикой, а не падением.
+- **`&mut` через сегментную границу.** В сегментной модели `&mut`-значение —
+  слот состояния; writeback после resume обязан быть виден следующей
+  границе. В фазе 1 VM-семантика «копии аргументов» требует либо запрета
+  `&mut`-аргументов async-вызовов, либо проброса обновлений из poll-исхода
+  в слоты вызывающего — выбирается при реализации, молча терять нельзя.
+- **Generic-сегментация.** Мономорфизация до сегментирования (как сейчас для
+  тел): poll-протокол строится на инстанцированном теле.
+- **Trait-методы.** В strands-модели suspending trait-метод — просто метод
+  с wait-eff; статическая диспетчеризация сегментирует конкретный impl.
+  Это проще, чем per-impl future-типы §4.6.3 (3.0.5).
+- **Chor-проекция сегментов.** Endpoint-проекция `chor fn` получает
+  сегменты наравне с локальными функциями узла; send/recv хореографии —
+  suspending ops на проекции. Нужна проверка, что проекция не режет
+  хореографию посреди взаимодействия (сегментная граница = точка
+  взаимодействия или локальное нетронутое место).
+
+## Библиография
+
+- Leijen, D. *Structured Asynchrony with Algebraic Effects.* MSR-TR-2017-21,
+  TyDe 2017. https://www.microsoft.com/en-us/research/publication/structured-asynchrony-algebraic-effects/
+- Xie, N., Brachthäuser, J. I., Hillerström, D., Schuster, P., Leijen, D.
+  *Effect Handlers, Evidently.* ICFP 2020.
+  https://www.microsoft.com/en-us/research/publication/effect-handlers-evidently-extended-version/
+- Yang, Z., Paviotti, M., Wu, N., van den Berg, B., Schrijvers, T.
+  *Structured Handling of Scoped Effects.* ESOP 2022 (arXiv:2201.10287).
+- Plotkin, G., Power, J. *Notions of Computation Determine the Algebra of
+  Effects.* 2002; Brachthäuser et al., *Effects as Capabilities* и OCaml 5
+  handlers (Dolan et al., *Multicore OCaml*).
+- Bobbett, E., Michaels, M., Pinter, T., Tate, R. Работы по structured
+  concurrency и её верификации (OOPSLA-серия 2022–2023); Sústrik/Smith —
+  термин и манифест structured concurrency (Trio nursery-модель).
+- Hoare, C. A. R. *Communicating Sequential Processes.* 1978.
+  Pike, R. *Go Concurrency Patterns.* 2012; Go runtime: GMP, async
+  preemption (1.14), netpoller. https://go.dev/doc/effective_go#concurrency
+- Erlang/BEAM: Armstrong, J. *Making reliable distributed systems in the
+  presence of software errors* (2003) — reduction counting как квант.
+- Berry, G., Gonthier, G. *The Esterel Synchronous Programming Language.*
+  1992; Caspi et al., синхронно-реактивная модель (Lustre): такты, гипотеза
+  синхронности, детерминизм по построению.
+- Kahn, G., MacQueen, D. *The Semantics of a Simple Language for Parallel
+  Programming.* 1977; Parks, T. *Bounded Sorting Networks and Standstill*
+  (диссертация, 1995) — bounded KPN и artificial deadlock.
+- Yao, J. *How to use a nexus…* — «color of a function» (2011), популярное
+  изложение проблемы цвета async/await.
