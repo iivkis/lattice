@@ -4,8 +4,9 @@
 //! with a fixed Ed25519 key, written to disk and checked by the CLI. Scope:
 //! the signature against `--trusted-pubkey`, and the §11.4 certificate TCB
 //! step for LIR-form bundles — exercised on a real `lat build --target lbc`
-//! artifact, whose receipts verify without any key (D-96). The
-//! capability-against-manifest step is not part of this command (D-38).
+//! artifact, whose receipts verify without any key (D-96). Without a key the
+//! full §11.4 step also runs its capability mask against the manifest resolved
+//! for the bundle (D-38).
 
 use lattice_vm::container::{Claim, Container};
 use lattice_vm::ed25519::SecretKey;
@@ -206,4 +207,78 @@ fn a_signed_certified_bundle_verifies_by_signature_and_certs_are_tamper_evident(
         text.contains("E8001") && text.contains("signature"),
         "{text}"
     );
+}
+
+fn project_with_caps(name: &str, allowed: &[&str]) -> PathBuf {
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-vb-proj-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = allowed
+        .iter()
+        .map(|c| format!("\"{c}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    std::fs::write(
+        dir.join("lat.toml"),
+        format!(
+            "[package]\nname = \"vb\"\nedition = \"3.0.6\"\n\n[capabilities]\nallowed = [{list}]\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(dir.join("prog.lat"), PROGRAM).unwrap();
+    let out = dir.join("prog.latb");
+    let o = lat(&[
+        "build".into(),
+        "--target".into(),
+        "lbc".into(),
+        "-o".into(),
+        out.to_string_lossy().to_string(),
+        dir.join("prog.lat").to_string_lossy().to_string(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    dir
+}
+
+#[test]
+fn the_capability_mask_is_checked_against_the_bundles_manifest() {
+    // Built under a manifest allowing `sql`: the bundle declares it, the same
+    // manifest resolves for the bundle, and the no-key step passes.
+    let project = project_with_caps("allow-sql", &["sql"]);
+    let bundle = project.join("prog.latb");
+    let (code, text) = run(&bundle, &[]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Tcb"), "{text}");
+
+    // The same bundle under a manifest that allows nothing: the mask step
+    // refuses it (E8002) even though the certificates check out.
+    let other = lattice_tool::scratch::base().join(format!("lat-vb-deny-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&other);
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(
+        other.join("lat.toml"),
+        "[package]\nname = \"vb\"\nedition = \"3.0.6\"\n\n[capabilities]\nallowed = []\n",
+    )
+    .unwrap();
+    let moved = other.join("prog.latb");
+    std::fs::copy(&bundle, &moved).unwrap();
+    let (code, text) = run(&moved, &[]);
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("E8002"), "{text}");
+
+    // And outside any project the default manifest allows nothing either:
+    // fail-closed, never trusted blind.
+    let bare = lattice_tool::scratch::base().join(format!("lat-vb-bare-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&bare);
+    std::fs::create_dir_all(&bare).unwrap();
+    let stray = bare.join("prog.latb");
+    std::fs::copy(&bundle, &stray).unwrap();
+    let (code, text) = run(&stray, &[]);
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("E8002"), "{text}");
 }

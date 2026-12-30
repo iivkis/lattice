@@ -3461,7 +3461,22 @@ fn cmd_verify_bundle(args: &Args) -> Result<i32, CliError> {
         Some(pk) => lattice_vm::container::Trust::Pubkey(pk),
         None => lattice_vm::container::Trust::Tcb(&check),
     };
-    match lattice_vm::container::establish_trust(&container, trust) {
+    // §11.4: with a key the signature alone establishes trust. Without one the
+    // full TCB step runs — the certificates above *plus* the capability mask
+    // against the manifest resolved for this bundle (the same upward search
+    // `run` uses, §1.2; no manifest found means the default manifest, which
+    // allows nothing, so a bundle declaring capabilities outside a project is
+    // refused `E8002` rather than trusted blind). D-38.
+    let outcome = if key.is_some() {
+        lattice_vm::container::establish_trust(&container, trust)
+    } else {
+        match settings_for(args) {
+            Ok(st) => lattice_vm::container::verify(&container, trust, &st.manifest, &[])
+                .map(|verified| verified.by),
+            Err(d) => Err(d),
+        }
+    };
+    match outcome {
         Ok(by) => {
             println!("{path}: bundle trust established ({by:?})");
             Ok(OK)
