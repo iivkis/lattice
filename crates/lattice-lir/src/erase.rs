@@ -161,7 +161,7 @@ fn prim_ty(p: PrimTy) -> LirTy {
 fn lit_ty(l: &LitVal) -> LirTy {
     match l {
         LitVal::Int(_) => LirTy::int(64, true),
-        LitVal::Float(_) => LirTy::Float { bits: 64 },
+        LitVal::Float(_) => LirTy::float(FloatTy::F64),
         LitVal::Bool(_) => LirTy::Bool,
         LitVal::Char(_) => LirTy::int(32, false),
         LitVal::Unit => LirTy::Unit,
@@ -196,9 +196,10 @@ fn ty_name(name: &str) -> LirTy {
         "u16" => LirTy::int(16, false),
         "u32" => LirTy::int(32, false),
         "u64" | "usize" => LirTy::int(64, false),
-        "f16" | "bf16" => LirTy::Float { bits: 16 },
-        "f32" => LirTy::Float { bits: 32 },
-        "f64" => LirTy::Float { bits: 64 },
+        "f16" => LirTy::float(FloatTy::F16),
+        "bf16" => LirTy::float(FloatTy::BF16),
+        "f32" => LirTy::float(FloatTy::F32),
+        "f64" => LirTy::float(FloatTy::F64),
         "bool" => LirTy::Bool,
         "char" => LirTy::int(32, false),
         _ => LirTy::u64(),
@@ -206,11 +207,7 @@ fn ty_name(name: &str) -> LirTy {
 }
 
 fn float_ty(f: FloatTy) -> LirTy {
-    match f {
-        FloatTy::F16 | FloatTy::BF16 => LirTy::Float { bits: 16 },
-        FloatTy::F32 => LirTy::Float { bits: 32 },
-        FloatTy::F64 => LirTy::Float { bits: 64 },
-    }
+    LirTy::float(f)
 }
 
 /// The LIR type of a Core type *key* (`Op::Read { ty }` carries
@@ -375,8 +372,10 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 "i64" | "isize" | "c_long" | "c_ulong" => LirTy::int(64, true),
                 "u128" => LirTy::int(128, false),
                 "i128" => LirTy::int(128, true),
-                "f32" => LirTy::Float { bits: 32 },
-                "f64" => LirTy::Float { bits: 64 },
+                "f16" => LirTy::float(FloatTy::F16),
+                "bf16" => LirTy::float(FloatTy::BF16),
+                "f32" => LirTy::float(FloatTy::F32),
+                "f64" => LirTy::float(FloatTy::F64),
                 // `&str` is a view of bytes, with the one bit that says the
                 // bytes are text (D-01.4/D-01.5).
                 "Str" | "str" => LirTy::Slice {
@@ -2926,7 +2925,7 @@ mod tests {
                 assert_eq!(op, "fsub");
                 assert_eq!(args, &vec![0, 1]);
                 assert_eq!(*order, lattice_ast::core::ReduceOrder::Tree);
-                assert_eq!(ty, &LirTy::Float { bits: 64 });
+                assert_eq!(ty, &LirTy::float(FloatTy::F64));
             }
             other => panic!("expected structured reduce, got {other:?}"),
         }
@@ -3261,7 +3260,7 @@ mod tests {
             lhs: 0,
             rhs: 1,
             addend: 999,
-            ty: LirTy::Float { bits: 64 },
+            ty: LirTy::float(FloatTy::F64),
         };
         let error = validate_program(&LirProgram {
             functions: vec![invalid],

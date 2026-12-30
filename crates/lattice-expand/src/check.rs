@@ -469,6 +469,14 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
             }
         }
     }
+    // §2.2: a module constant's float literal must fit its format
+    // (`E1001/FLOAT_LIT_RANGE`). Constants reach uses by symbol, so no
+    // instruction ever carries the literal to the lowering sweep.
+    for (_, item) in &flat {
+        if let ItemKind::Const(c) = &item.kind {
+            check_const_float_range(c, &mut ex.diagnostics);
+        }
+    }
     for (module, item) in &flat {
         match &item.kind {
             ItemKind::Fn(decl) => {
@@ -1872,6 +1880,50 @@ fn impl_cost_fits_trait(
 
 fn lattice_expand_head(ty: &lattice_ast::surface::Type) -> String {
     crate::types::head_name(ty)
+}
+
+/// §2.2 (`E1001/FLOAT_LIT_RANGE`) for module constants: the literal must fit
+/// its suffix format when it has one, else the declared format. A leading
+/// negation is part of the literal as written and rounds with it.
+fn check_const_float_range(c: &lattice_ast::surface::ConstDecl, diags: &mut Vec<Diagnostic>) {
+    use lattice_ast::core::FloatTy;
+    let float_kind = |name: &str| match name {
+        "f16" => Some(FloatTy::F16),
+        "bf16" => Some(FloatTy::BF16),
+        "f32" => Some(FloatTy::F32),
+        "f64" => Some(FloatTy::F64),
+        _ => None,
+    };
+    let (value, suffix) = match &c.value.kind {
+        ExprKind::Lit(Lit::Float { value, suffix }) => (*value, suffix.as_deref()),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Lit(Lit::Float { value, suffix }) => (-*value, suffix.as_deref()),
+            _ => return,
+        },
+        _ => return,
+    };
+    let kind = match suffix.and_then(float_kind) {
+        Some(kind) => Some(kind),
+        None => float_kind(&crate::types::head_name(c.ty.strip_mode())),
+    };
+    if let Some(kind) = kind {
+        if value.is_finite() && kind.round(value).is_infinite() {
+            diags.push(
+                Diagnostic::new(
+                    ErrorCode::Lex,
+                    c.value.span,
+                    format!(
+                        "float literal `{value}` is not representable as `{}`",
+                        kind.name()
+                    ),
+                )
+                .with_subcode("FLOAT_LIT_RANGE"),
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // each parameter is one lowering input, passed explicitly

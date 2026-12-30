@@ -12,6 +12,7 @@
 //! crosses an edge on every iteration) with a call inside it (so the body cannot
 //! be a single region and the call's answer has to come back into a lane).
 
+use lattice_ast::core::FloatTy;
 use lattice_ast::Hash;
 use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
 use lattice_vm::machine::Machine;
@@ -368,7 +369,7 @@ fn a_loop_that_leaks_into_an_uncompiled_region_is_not_entered() {
                 vec![(2, u64ty())],
                 vec![LirInstr::Const(
                     lattice_ast::core::LitVal::Float(2.5),
-                    LirTy::Float { bits: 64 },
+                    LirTy::float(FloatTy::F64),
                 )],
                 vec![Some(9)],
                 LirTerm::Jmp {

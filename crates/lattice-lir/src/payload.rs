@@ -41,14 +41,36 @@
 //! the same guarantee a wasm validator gives.
 
 use crate::lir::{Agg, LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
-use lattice_ast::core::{Decay, LitVal, ReduceOrder, RegionId};
+use lattice_ast::core::{Decay, FloatTy, LitVal, ReduceOrder, RegionId};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The payload prefix of the LIR form. Distinct from `FORMAT_VERSION=3`, so a
-/// loader never has to guess which form it holds.
-pub const MAGIC: &[u8] = b"LATTICE_LIR=2\n";
+/// loader never has to guess which form it holds. Version 3 encodes a float
+/// type by its format (`FloatTy`), not by width: version 2's width byte could
+/// not tell binary16 from bfloat16 apart (D-13), so a v2 body is refused
+/// rather than guessed at.
+pub const MAGIC: &[u8] = b"LATTICE_LIR=3\n";
+
+fn float_tag(kind: FloatTy) -> u8 {
+    match kind {
+        FloatTy::F16 => 0,
+        FloatTy::BF16 => 1,
+        FloatTy::F32 => 2,
+        FloatTy::F64 => 3,
+    }
+}
+
+fn float_kind(tag: u8) -> Result<FloatTy, Diagnostic> {
+    Ok(match tag {
+        0 => FloatTy::F16,
+        1 => FloatTy::BF16,
+        2 => FloatTy::F32,
+        3 => FloatTy::F64,
+        other => return Err(unknown(other, "float kind")),
+    })
+}
 
 fn bad(message: impl Into<String>) -> Diagnostic {
     Diagnostic::new(ErrorCode::Bundle, Span::dummy(), message.into()).with_subcode("PAYLOAD")
@@ -164,9 +186,9 @@ impl W {
                 self.u8(*bits);
                 self.bool(*signed);
             }
-            LirTy::Float { bits } => {
+            LirTy::Float { kind } => {
                 self.u8(3);
-                self.u8(*bits);
+                self.u8(float_tag(*kind));
             }
             LirTy::Ptr { to, mutable } => {
                 self.u8(4);
@@ -793,7 +815,9 @@ impl<'a> R<'a> {
                 bits: self.u8()?,
                 signed: self.bool()?,
             },
-            3 => LirTy::Float { bits: self.u8()? },
+            3 => LirTy::Float {
+                kind: float_kind(self.u8()?)?,
+            },
             4 => {
                 let to = Box::new(self.ty()?);
                 LirTy::Ptr {
@@ -1429,7 +1453,7 @@ fn check_types_sized(program: &LirProgram) -> Result<(), Diagnostic> {
                     }
                     Ok(())
                 }
-                LirTy::Int { bits, .. } | LirTy::Float { bits } => {
+                LirTy::Int { bits, .. } => {
                     if *bits == 0 || *bits % 8 != 0 {
                         return Err(bad(format!("scalar width {bits} is not a whole byte"))
                             .with_subcode("PAYLOAD_TYPE"));

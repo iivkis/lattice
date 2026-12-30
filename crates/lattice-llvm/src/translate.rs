@@ -22,6 +22,7 @@
 //! * a cell that is not in the table is a **refusal**, not "a similar instruction":
 //!   the backend fails closed with `E5005/TRANSLATION`.
 
+use lattice_ast::core::FloatTy;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 
@@ -191,15 +192,31 @@ pub fn integer_cast(
     }
 }
 
-/// A cast between float widths.
-pub fn float_cast(from_bits: u8, to_bits: u8, ir: Cast<'_>) -> Option<Expected> {
-    if to_bits < from_bits {
-        Some(Expected::new("fptrunc").with_ty(ir.from).with_to(ir.to))
-    } else if to_bits > from_bits {
+/// A cast between float formats. Widening is exact only along
+/// `f16`/`bf16` → `f32`/`f64` and `f32` → `f64`; every other change of
+/// format rounds (`fptrunc`). The two 16-bit formats are incomparable —
+/// neither holds the other's values — so `f16` ↔ `bf16` has no single
+/// instruction and the emitter routes it through `f32` instead (D-13).
+pub fn float_cast(from: FloatTy, to: FloatTy, ir: Cast<'_>) -> Option<Expected> {
+    if from == to {
+        Some(Expected::new("bitcast").with_ty(ir.from).with_to(ir.to))
+    } else if float_widens(from, to) {
         Some(Expected::new("fpext").with_ty(ir.from).with_to(ir.to))
     } else {
-        Some(Expected::new("bitcast").with_ty(ir.from).with_to(ir.to))
+        Some(Expected::new("fptrunc").with_ty(ir.from).with_to(ir.to))
     }
+}
+
+/// Whether every `from` value is exactly representable in `to`.
+pub fn float_widens(from: FloatTy, to: FloatTy) -> bool {
+    matches!(
+        (from, to),
+        (FloatTy::F16, FloatTy::F32)
+            | (FloatTy::F16, FloatTy::F64)
+            | (FloatTy::BF16, FloatTy::F32)
+            | (FloatTy::BF16, FloatTy::F64)
+            | (FloatTy::F32, FloatTy::F64)
+    )
 }
 
 /// Compare one emitted instruction with what the LIR operation means.
@@ -425,22 +442,34 @@ mod tests {
                 }
             }
         }
-        let float_bits = |name: &str| match name {
-            "float" => 32u8,
-            _ => 64,
+        let float_kind = |name: &str| match name {
+            "half" => FloatTy::F16,
+            "bfloat" => FloatTy::BF16,
+            "float" => FloatTy::F32,
+            _ => FloatTy::F64,
         };
+        // Every format pair, including the two 16-bit formats that share a
+        // width and differ only in meaning (D-13): `f16`↔`bf16` has no
+        // one-instruction cell, so the table refuses it rather than
+        // describing a `bitcast` that reinterprets the bits.
         for (from, to) in [
             ("float", "double"),
             ("double", "float"),
             ("double", "double"),
+            ("half", "double"),
+            ("double", "half"),
+            ("bfloat", "float"),
+            ("float", "bfloat"),
+            ("half", "half"),
+            ("bfloat", "bfloat"),
         ] {
             let ir = Cast { from, to };
-            let expected = float_cast(float_bits(from), float_bits(to), ir)
+            let expected = float_cast(float_kind(from), float_kind(to), ir)
                 .unwrap_or_else(|| panic!("{from} -> {to} is not in the table"));
-            let body = match (float_bits(from), float_bits(to)) {
-                (f, t) if t < f => format!("fptrunc {from} %v to {to}"),
-                (f, t) if t > f => format!("fpext {from} %v to {to}"),
-                _ => format!("bitcast {from} %v to {to}"),
+            let body = match (float_kind(from), float_kind(to)) {
+                (f, t) if f == t => format!("bitcast {from} %v to {to}"),
+                (f, t) if float_widens(f, t) => format!("fpext {from} %v to {to}"),
+                _ => format!("fptrunc {from} %v to {to}"),
             };
             validate(&format!("v0 = {body}"), &expected)
                 .unwrap_or_else(|problem| panic!("`{body}`: {problem}"));

@@ -174,12 +174,11 @@ impl SchemaBuilder {
                 }
             }
             "f16" | "bf16" | "f32" | "f64" => schema::DeriveType::Float {
-                bits: if matches!(name, "f16" | "bf16") {
-                    16
-                } else if name == "f32" {
-                    32
-                } else {
-                    64
+                kind: match name {
+                    "f16" => lattice_ast::core::FloatTy::F16,
+                    "bf16" => lattice_ast::core::FloatTy::BF16,
+                    "f32" => lattice_ast::core::FloatTy::F32,
+                    _ => lattice_ast::core::FloatTy::F64,
                 },
             },
             "Option" => {

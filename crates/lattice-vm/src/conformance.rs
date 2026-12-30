@@ -12,7 +12,7 @@
 
 use crate::machine::{bin_op, cast_op, reduce_trace, tern_op, un_op, Trap};
 use crate::value::Value;
-use lattice_ast::core::ReduceOrder;
+use lattice_ast::core::{FloatTy, ReduceOrder};
 use lattice_lir::lir::LirTy;
 use lattice_llvm::toolchain::Toolchain;
 
@@ -89,15 +89,39 @@ impl Report {
     }
 }
 
-const F64: LirTy = LirTy::Float { bits: 64 };
-const F32: LirTy = LirTy::Float { bits: 32 };
+// The f64/f32 LirTy aliases used by the unit tests below; the op-matrix
+// itself works off FLOAT_KINDS (D-13).
+#[cfg(test)]
+const F64: LirTy = LirTy::float(FloatTy::F64);
+#[cfg(test)]
+const F32: LirTy = LirTy::float(FloatTy::F32);
+
+/// Every floating-point format, widest first. The two 16-bit formats are
+/// separate citizens (D-13): they share a width and nothing else.
+const FLOAT_KINDS: [FloatTy; 4] = [FloatTy::F64, FloatTy::F32, FloatTy::F16, FloatTy::BF16];
 
 fn int(bits: u8, signed: bool) -> LirTy {
     LirTy::Int { bits, signed }
 }
 
-/// Edge operands for a float type (§11.4).
-fn float_edges(bits: u8) -> Vec<f64> {
+/// Edge operands for a float format (§11.4). Each format's own extremes:
+/// binary16 tops out at 65504 with a 2^-24 subnormal step, bfloat16 keeps
+/// the f32 exponent range (D-13).
+fn float_edges(kind: FloatTy) -> Vec<f64> {
+    let (min_subnormal, min_normal, max_finite) = match kind {
+        FloatTy::F16 => (FloatTy::F16.from_bits(1), 2f64.powi(-14), 65504.0),
+        FloatTy::BF16 => (
+            FloatTy::BF16.from_bits(1),
+            2f64.powi(-126),
+            FloatTy::BF16.from_bits(0x7f7f),
+        ),
+        FloatTy::F32 => (
+            f32::from_bits(1) as f64,
+            f32::MIN_POSITIVE as f64,
+            f32::MAX as f64,
+        ),
+        FloatTy::F64 => (f64::from_bits(1), f64::MIN_POSITIVE, f64::MAX),
+    };
     let mut v = vec![
         0.0,
         -0.0,
@@ -109,27 +133,11 @@ fn float_edges(bits: u8) -> Vec<f64> {
         f64::INFINITY,
         f64::NEG_INFINITY,
         f64::NAN,
-        // A subnormal in the target width.
-        if bits == 32 {
-            f32::from_bits(1) as f64
-        } else {
-            f64::from_bits(1)
-        },
-        if bits == 32 {
-            f32::MIN_POSITIVE as f64
-        } else {
-            f64::MIN_POSITIVE
-        },
-        if bits == 32 {
-            f32::MAX as f64
-        } else {
-            f64::MAX
-        },
-        if bits == 32 {
-            -(f32::MAX as f64)
-        } else {
-            -f64::MAX
-        },
+        // A subnormal in the target format.
+        min_subnormal,
+        min_normal,
+        max_finite,
+        -max_finite,
     ];
     // Ensure the NaN edge is the canonical qNaN; sNaN is covered by a
     // signalling bit pattern that the VM must canonicalise.
@@ -150,15 +158,6 @@ fn int_edges(bits: u8, signed: bool) -> Vec<i128> {
         v.push(min);
     }
     v
-}
-
-/// Round an `f64` to the operation width, matching the VM contract.
-fn to_width(x: f64, bits: u8) -> f64 {
-    if bits == 32 {
-        x as f32 as f64
-    } else {
-        x
-    }
 }
 
 /// Bit-level equality for floats, with every NaN treated as one value: the VM
@@ -363,7 +362,7 @@ fn record_float(
     report: &mut Report,
     native: &mut Native,
     op: Op,
-    bits: u8,
+    kind: FloatTy,
     operands: Vec<f64>,
     expected: f64,
     actual: Option<Value>,
@@ -372,7 +371,7 @@ fn record_float(
         Op::Bin(name, _) | Op::Tern(name, _) | Op::Un(name, _) => family_name(name),
         _ => "float",
     };
-    let ty = format!("f{bits}");
+    let ty = kind.name().to_string();
     let shown: Vec<String> = operands.iter().map(|x| format!("{x:?}")).collect();
     let x = operands.first().copied().unwrap_or(0.0);
     let y = operands.get(1).copied().unwrap_or(x);
@@ -380,17 +379,17 @@ fn record_float(
         native.record3(
             report.cases.len(),
             op,
-            float_bits(x, bits),
-            float_bits(y, bits),
-            float_bits(z, bits),
+            float_bits(x, kind),
+            float_bits(y, kind),
+            float_bits(z, kind),
             actual.as_ref(),
         );
     } else {
         native.record(
             report.cases.len(),
             op,
-            float_bits(x, bits),
-            float_bits(y, bits),
+            float_bits(x, kind),
+            float_bits(y, kind),
             actual.as_ref(),
         );
     }
@@ -428,10 +427,10 @@ impl IntInput {
         }
     }
 
-    fn float(x: f64, bits: u8) -> Self {
+    fn float(x: f64, kind: FloatTy) -> Self {
         Self {
             shown: vec![format!("{x:?}")],
-            raw: (float_bits(x, bits), 0),
+            raw: (float_bits(x, kind), 0),
         }
     }
 }
@@ -475,9 +474,9 @@ fn record_int(
 }
 
 /// Float arithmetic, comparison and unary families.
-fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
-    let ty = if bits == 32 { F32 } else { F64 };
-    let edges = float_edges(bits);
+fn float_family(report: &mut Report, native: &mut Native, kind: FloatTy) {
+    let ty = LirTy::float(kind);
+    let edges = float_edges(kind);
 
     for &x in &edges {
         for &y in &edges {
@@ -490,13 +489,13 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
                 ("fmax", ieee_max(x, y)),
             ];
             for (name, want) in ops {
-                let want = to_width(want, bits);
+                let want = kind.round(want);
                 let got = bin_op(name, &ty, &Value::float(x), &Value::float(y));
                 record_float(
                     report,
                     native,
                     Op::Bin(name, ty.clone()),
-                    bits,
+                    kind,
                     vec![x, y],
                     want,
                     got.ok(),
@@ -516,8 +515,8 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
                 native.record(
                     report.cases.len(),
                     Op::FloatCmp(pred, ty.clone()),
-                    float_bits(x, bits),
-                    float_bits(y, bits),
+                    float_bits(x, kind),
+                    float_bits(y, kind),
                     got.as_ref(),
                 );
                 let actual = got.and_then(|v| match v {
@@ -526,7 +525,7 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
                 });
                 report.cases.push(Case {
                     family: "fcmp",
-                    ty: format!("f{bits}"),
+                    ty: kind.name().to_string(),
                     operands: vec![format!("{x:?}"), format!("{y:?}")],
                     expected: want.to_string(),
                     actual: actual.map_or("trap".into(), |b| b.to_string()),
@@ -544,13 +543,13 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
             ("fceil", x.ceil()),
             ("ftrunc", x.trunc()),
         ] {
-            let want = to_width(want, bits);
+            let want = kind.round(want);
             let got = un_op(name, &ty, &Value::float(x));
             record_float(
                 report,
                 native,
                 Op::Un(name, ty.clone()),
-                bits,
+                kind,
                 vec![x],
                 want,
                 got.ok(),
@@ -563,10 +562,13 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
     for &x in &edges {
         for &y in &edges {
             for &z in &edges {
-                let want = if bits == 32 {
-                    (x as f32).mul_add(y as f32, z as f32) as f64
-                } else {
-                    x.mul_add(y, z)
+                let want = match kind {
+                    FloatTy::F32 => (x as f32).mul_add(y as f32, z as f32) as f64,
+                    FloatTy::F64 => x.mul_add(y, z),
+                    // Widened exactly to f32, fused there, rounded once to
+                    // the 16-bit format: at 24 intermediate bits that double
+                    // rounding is innocuous (2p + 2 <= 24, Roux 2014).
+                    other => other.round((x as f32).mul_add(y as f32, z as f32) as f64),
                 };
                 let got = tern_op(
                     "ffma",
@@ -579,9 +581,9 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
                     report,
                     native,
                     Op::Tern("ffma", ty.clone()),
-                    bits,
+                    kind,
                     vec![x, y, z],
-                    to_width(want, bits),
+                    kind.round(want),
                     got.ok(),
                 );
             }
@@ -591,13 +593,13 @@ fn float_family(report: &mut Report, native: &mut Native, bits: u8) {
     for &x in &edges {
         let unary = [("fneg", -x), ("fabs", x.abs()), ("fsqrt", x.sqrt())];
         for (name, want) in unary {
-            let want = to_width(want, bits);
+            let want = kind.round(want);
             let got = un_op(name, &ty, &Value::float(x));
             record_float(
                 report,
                 native,
                 Op::Un(name, ty.clone()),
-                bits,
+                kind,
                 vec![x],
                 want,
                 got.ok(),
@@ -851,12 +853,12 @@ const CAST_INTS: [(u8, bool); 4] = [(8, true), (32, true), (64, true), (64, fals
 /// otherwise truncate toward zero and saturate at the bounds of the TARGET
 /// type. The reference uses exact `f64` truncation and an `i128` clamp, not the
 /// VM's code path.
-fn cast_family(report: &mut Report, native: &mut Native, bits: u8) {
-    let ft = if bits == 32 { F32 } else { F64 };
+fn cast_family(report: &mut Report, native: &mut Native, kind: FloatTy) {
+    let ft = LirTy::float(kind);
     for (ib, signed) in CAST_INTS {
         let (lo, hi) = int_bounds(ib, signed);
-        let name = format!("f{bits}->{}{ib}", if signed { "i" } else { "u" });
-        for &x in &float_edges(bits) {
+        let name = format!("{}->{}{ib}", kind.name(), if signed { "i" } else { "u" });
+        for &x in &float_edges(kind) {
             let want = if x.is_nan() {
                 0
             } else {
@@ -869,7 +871,7 @@ fn cast_family(report: &mut Report, native: &mut Native, bits: u8) {
                 native,
                 Op::Cast(ft.clone(), target),
                 name.clone(),
-                IntInput::float(x, bits),
+                IntInput::float(x, kind),
                 Some(want),
                 got.ok(),
             );
@@ -883,9 +885,14 @@ fn int_to_float_family(report: &mut Report, native: &mut Native) {
     for (ib, signed) in CAST_INTS {
         let src = if signed { "i" } else { "u" };
         for &i in &int_edges(ib, signed) {
-            for fb in [32u8, 64] {
-                let fty = if fb == 32 { F32 } else { F64 };
-                let want = if fb == 32 { i as f32 as f64 } else { i as f64 };
+            for kind in FLOAT_KINDS {
+                let fty = LirTy::float(kind);
+                let want = match kind {
+                    FloatTy::F32 => i as f32 as f64,
+                    FloatTy::F64 => i as f64,
+                    // Rounded once from the integer (D-13), not via f64.
+                    other => other.from_int(i),
+                };
                 let source = int(ib, signed);
                 let got = cast_op(&source, &fty, &Value::Int(i)).ok();
                 native.record(
@@ -901,7 +908,7 @@ fn int_to_float_family(report: &mut Report, native: &mut Native) {
                     .is_some_and(|g| same_float(g, want));
                 report.cases.push(Case {
                     family: "cast",
-                    ty: format!("{src}{ib}->f{fb}"),
+                    ty: format!("{src}{ib}->{}", kind.name()),
                     operands: vec![i.to_string()],
                     expected: format!("{want:?}"),
                     actual: got.as_ref().map_or("trap".into(), show_value),
@@ -920,15 +927,20 @@ fn int_to_float_family(report: &mut Report, native: &mut Native) {
 /// overflow the target width (no intermediate overflow) are outside the bound's
 /// hypotheses and are not sampled. The overflow limit is `MAX·(1−u)`: values
 /// above it may round to infinity.
-fn fast_bound_family(report: &mut Report, native: &mut Native, bits: u8) {
-    let ty = if bits == 32 { F32 } else { F64 };
-    let (u, min_normal, max_finite) = if bits == 32 {
-        (2f64.powi(-24), f32::MIN_POSITIVE as f64, f32::MAX as f64)
-    } else {
-        (2f64.powi(-53), f64::MIN_POSITIVE, f64::MAX)
+fn fast_bound_family(report: &mut Report, native: &mut Native, kind: FloatTy) {
+    let ty = LirTy::float(kind);
+    let (u, min_normal, max_finite) = match kind {
+        FloatTy::F16 => (2f64.powi(-11), 2f64.powi(-14), 65504.0),
+        FloatTy::BF16 => (
+            2f64.powi(-8),
+            2f64.powi(-126),
+            FloatTy::BF16.from_bits(0x7f7f),
+        ),
+        FloatTy::F32 => (2f64.powi(-24), f32::MIN_POSITIVE as f64, f32::MAX as f64),
+        FloatTy::F64 => (2f64.powi(-53), f64::MIN_POSITIVE, f64::MAX),
     };
     let overflow_limit = max_finite * (1.0 - u);
-    let edges = float_edges(bits);
+    let edges = float_edges(kind);
     let push = |report: &mut Report,
                 native: &mut Native,
                 op: Op,
@@ -946,13 +958,13 @@ fn fast_bound_family(report: &mut Report, native: &mut Native, bits: u8) {
         native.record(
             report.cases.len(),
             op,
-            float_bits(x, bits),
-            float_bits(y, bits),
+            float_bits(x, kind),
+            float_bits(y, kind),
             got.as_ref(),
         );
         report.cases.push(Case {
             family: "fast-bound",
-            ty: format!("f{bits}"),
+            ty: kind.name().to_string(),
             operands: operands.iter().map(|x| format!("{x:?}")).collect(),
             expected: format!("{name} exact {exact:?} within 2u"),
             actual: got.as_ref().map_or("trap".into(), show_value),
@@ -1015,46 +1027,72 @@ fn exact_reduction(values: &[f64], op: &str) -> Option<(BinaryRational, BinaryRa
 /// distinguishes Σ|y_i| from the exact sum. Product inputs use a 31-bit
 /// significand for f64 (and 24 bits for f32), so four exact products still fit
 /// the checked i128 reference while rounding in the operation width.
-fn gamma_samples(bits: u8, op: &str, len: usize, variant: usize) -> Vec<f64> {
-    let eps = if bits == 32 {
-        2f64.powi(-23)
-    } else if op == "fmul" {
-        // Keeping the significand to 31 bits keeps four products within i128.
-        2f64.powi(-30)
+fn gamma_samples(kind: FloatTy, op: &str, len: usize, variant: usize) -> Vec<f64> {
+    // True precision of the format, and the sample significand width: f64
+    // samples stay at 31 bits so four exact products fit the i128 reference;
+    // the narrower formats keep their own whole significand.
+    let p: i32 = match kind {
+        FloatTy::F16 => 11,
+        FloatTy::BF16 => 8,
+        FloatTy::F32 => 24,
+        FloatTy::F64 => 53,
+    };
+    let sp: i32 = match kind {
+        FloatTy::F64 => 31,
+        _ => p,
+    };
+    let eps = if op == "fmul" {
+        2f64.powi(-(sp - 1))
     } else {
-        2f64.powi(-53)
+        2f64.powi(-p)
     };
     let raw: Vec<f64> = match (op, variant) {
         // At four inputs, these make the left fold and the balanced tree
         // round differently. Keeping the first three cases ordinary also
         // exercises the shorter plans without changing their sample count.
         ("fadd", 0) if len == 4 => {
-            let large = 2f64.powi(if bits == 32 { 24 } else { 53 });
+            let large = 2f64.powi(p);
             vec![large, 1.0, -large, -1.0]
         }
         ("fadd", 0) => vec![0.1, 0.2, 0.3, 0.4][..len].to_vec(),
         ("fadd", _) => {
-            let half_ulp = if bits == 32 { 2f64.powi(-24) } else { eps };
+            let half_ulp = 2f64.powi(-p);
             vec![1.0, half_ulp, -1.0, half_ulp][..len].to_vec()
         }
         // These dyadic inputs have at most 24 (f32) or 31 (f64) significand
         // bits. Their fourfold exact product still fits the i128 reference,
         // while the two evaluation orders produce different rounded results.
         ("fmul", _) if len == 4 => {
-            if bits == 32 {
-                vec![
-                    1.0 + 2f64.powi(-23),
-                    1.0 + 2f64.powi(-23),
-                    1.0 + 3.0 * 2f64.powi(-23),
-                    1.0 + 1_048_575.0 * 2f64.powi(-23),
-                ]
-            } else {
-                vec![
+            // Hand-tuned per format: the products must round differently in
+            // the two orders (the unit test below pins that), which is a
+            // property of the exact constants, not of a formula. The 16-bit
+            // constants were found the same way the f32/f64 ones were —
+            // searched, then pinned.
+            match kind {
+                FloatTy::F64 => vec![
                     1.0 + 2f64.powi(-30),
                     1.0 + 2f64.powi(-30),
                     1.0 + 2f64.powi(-30),
                     1.0 + 63.0 * 2f64.powi(-30),
-                ]
+                ],
+                FloatTy::F32 => vec![
+                    1.0 + 2f64.powi(-23),
+                    1.0 + 2f64.powi(-23),
+                    1.0 + 3.0 * 2f64.powi(-23),
+                    1.0 + 1_048_575.0 * 2f64.powi(-23),
+                ],
+                FloatTy::F16 => vec![
+                    1.0 + 2f64.powi(-10),
+                    1.0 + 2f64.powi(-10),
+                    1.0 + 2f64.powi(-10),
+                    1.0 + 171.0 * 2f64.powi(-10),
+                ],
+                FloatTy::BF16 => vec![
+                    1.0 + 2f64.powi(-7),
+                    1.0 + 2f64.powi(-7),
+                    1.0 + 2f64.powi(-7),
+                    1.0 + 22.0 * 2f64.powi(-7),
+                ],
             }
         }
         ("fmul", _) => {
@@ -1064,7 +1102,7 @@ fn gamma_samples(bits: u8, op: &str, len: usize, variant: usize) -> Vec<f64> {
         }
         _ => return Vec::new(),
     };
-    raw.into_iter().map(|x| to_width(x, bits)).collect()
+    raw.into_iter().map(|x| kind.round(x)).collect()
 }
 
 /// Every intermediate result of the selected order, in evaluation order.
@@ -1086,16 +1124,16 @@ fn reduction_intermediates(
 fn gamma_reduction_family(
     report: &mut Report,
     native: &mut Native,
-    bits: u8,
+    kind: FloatTy,
     op: &'static str,
     order: ReduceOrder,
 ) {
-    let ty = if bits == 32 { F32 } else { F64 };
-    let p = if bits == 32 { 24 } else { 53 };
-    let min_normal = if bits == 32 {
-        f32::MIN_POSITIVE as f64
-    } else {
-        f64::MIN_POSITIVE
+    let ty = LirTy::float(kind);
+    let (p, min_normal) = match kind {
+        FloatTy::F16 => (11, 2f64.powi(-14)),
+        FloatTy::BF16 => (8, 2f64.powi(-126)),
+        FloatTy::F32 => (24, f32::MIN_POSITIVE as f64),
+        FloatTy::F64 => (53, f64::MIN_POSITIVE),
     };
     let order_name = match order {
         ReduceOrder::Seq => "seq",
@@ -1104,7 +1142,7 @@ fn gamma_reduction_family(
     let variants = if op == "fadd" { 2 } else { 1 };
     for variant in 0..variants {
         for len in 2..=4usize {
-            let values = gamma_samples(bits, op, len, variant);
+            let values = gamma_samples(kind, op, len, variant);
             let input_values: Vec<Value> = values.iter().map(|x| Value::float(*x)).collect();
             let trace = reduction_intermediates(op, &ty, &input_values, order).ok();
             let actual = trace
@@ -1141,7 +1179,7 @@ fn gamma_reduction_family(
             let ok = gamma_within(actual_rational, exact, abs_sum, len - 1, p);
             let mut raw = [0u64; 4];
             for (i, value) in values.iter().enumerate() {
-                raw[i] = float_bits(*value, bits);
+                raw[i] = float_bits(*value, kind);
             }
             native.record4(
                 report.cases.len(),
@@ -1156,7 +1194,7 @@ fn gamma_reduction_family(
             );
             report.cases.push(Case {
                 family: "gamma-reduction",
-                ty: format!("f{bits}"),
+                ty: kind.name().to_string(),
                 operands: values.iter().map(|x| format!("{x:?}")).collect(),
                 expected: format!(
                     "{order_name} {op} exact {:?} within γ_{}·Σ|y_i|",
@@ -1205,21 +1243,31 @@ fn reference_reduce<T: Copy>(
     }
 }
 
-fn strict_reference(values: &[f64], op: &str, bits: u8, order: ReduceOrder) -> Option<f64> {
-    if bits == 32 {
-        let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
-        reference_reduce(&values, order, |a, b| match op {
-            "fadd" => a + b,
-            "fmul" => a * b,
-            _ => f32::NAN,
-        })
-        .map(|x| x as f64)
-    } else {
-        reference_reduce(values, order, |a, b| match op {
+fn strict_reference(values: &[f64], op: &str, kind: FloatTy, order: ReduceOrder) -> Option<f64> {
+    match kind {
+        FloatTy::F32 => {
+            let values: Vec<f32> = values.iter().map(|x| *x as f32).collect();
+            reference_reduce(&values, order, |a, b| match op {
+                "fadd" => a + b,
+                "fmul" => a * b,
+                _ => f32::NAN,
+            })
+            .map(|x| x as f64)
+        }
+        FloatTy::F64 => reference_reduce(values, order, |a, b| match op {
             "fadd" => a + b,
             "fmul" => a * b,
             _ => f64::NAN,
-        })
+        }),
+        // The 16-bit formats ride the f64 carrier: operands are exact there
+        // and each step rounds once to the format, as the VM does.
+        other => reference_reduce(values, order, |a, b| {
+            other.round(match op {
+                "fadd" => a + b,
+                "fmul" => a * b,
+                _ => f64::NAN,
+            })
+        }),
     }
 }
 
@@ -1227,8 +1275,8 @@ fn strict_reference(values: &[f64], op: &str, bits: u8, order: ReduceOrder) -> O
 /// The native request is the same structured scalar operation as in fast mode;
 /// VM and LLVM both lower it through `reduction_plan`.
 fn strict_reduction_family(report: &mut Report, native: &mut Native) {
-    for bits in [64, 32] {
-        let ty = if bits == 32 { F32 } else { F64 };
+    for kind in FLOAT_KINDS {
+        let ty = LirTy::float(kind);
         for op in ["fadd", "fmul"] {
             for order in [ReduceOrder::Seq, ReduceOrder::Tree] {
                 let order_name = match order {
@@ -1238,20 +1286,20 @@ fn strict_reduction_family(report: &mut Report, native: &mut Native) {
                 let variants = if op == "fadd" { 2 } else { 1 };
                 for variant in 0..variants {
                     for len in 2..=4usize {
-                        let values = gamma_samples(bits, op, len, variant);
+                        let values = gamma_samples(kind, op, len, variant);
                         let input_values: Vec<Value> =
                             values.iter().map(|x| Value::float(*x)).collect();
                         let actual = reduction_intermediates(op, &ty, &input_values, order)
                             .ok()
                             .and_then(|trace| trace.last().cloned());
-                        let expected = strict_reference(&values, op, bits, order);
+                        let expected = strict_reference(&values, op, kind, order);
                         let ok = match (actual.as_ref().and_then(|v| v.as_float()), expected) {
                             (Some(actual), Some(expected)) => same_float(actual, expected),
                             _ => false,
                         };
                         let mut raw = [0u64; 4];
                         for (i, value) in values.iter().enumerate() {
-                            raw[i] = float_bits(*value, bits);
+                            raw[i] = float_bits(*value, kind);
                         }
                         native.record4(
                             report.cases.len(),
@@ -1266,7 +1314,7 @@ fn strict_reduction_family(report: &mut Report, native: &mut Native) {
                         );
                         report.cases.push(Case {
                             family: "reduction-strict",
-                            ty: format!("f{bits}"),
+                            ty: kind.name().to_string(),
                             operands: values.iter().map(|x| format!("{x:?}")).collect(),
                             expected: format!(
                                 "{order_name} {op} ordered IEEE {:?}",
@@ -1303,8 +1351,10 @@ fn run_with_toolchain(
         ..Report::default()
     };
     let mut native = Native::default();
-    float_family(&mut report, &mut native, 64);
-    float_family(&mut report, &mut native, 32);
+    float_family(&mut report, &mut native, FloatTy::F64);
+    float_family(&mut report, &mut native, FloatTy::F32);
+    float_family(&mut report, &mut native, FloatTy::F16);
+    float_family(&mut report, &mut native, FloatTy::BF16);
     int_family(&mut report, &mut native, 8, true);
     int_family(&mut report, &mut native, 8, false);
     int_family(&mut report, &mut native, 32, true);
@@ -1323,20 +1373,24 @@ fn run_with_toolchain(
     int_shift_family(&mut report, &mut native, 32, true);
     int_shift_family(&mut report, &mut native, 64, true);
     int_shift_family(&mut report, &mut native, 64, false);
-    cast_family(&mut report, &mut native, 64);
-    cast_family(&mut report, &mut native, 32);
+    cast_family(&mut report, &mut native, FloatTy::F64);
+    cast_family(&mut report, &mut native, FloatTy::F32);
+    cast_family(&mut report, &mut native, FloatTy::F16);
+    cast_family(&mut report, &mut native, FloatTy::BF16);
     int_to_float_family(&mut report, &mut native);
     if mode == FpMode::Strict {
         strict_reduction_family(&mut report, &mut native);
     }
     if mode == FpMode::Fast {
-        fast_bound_family(&mut report, &mut native, 64);
-        fast_bound_family(&mut report, &mut native, 32);
+        fast_bound_family(&mut report, &mut native, FloatTy::F64);
+        fast_bound_family(&mut report, &mut native, FloatTy::F32);
+        fast_bound_family(&mut report, &mut native, FloatTy::F16);
+        fast_bound_family(&mut report, &mut native, FloatTy::BF16);
         let before_gamma = report.cases.len();
-        for bits in [64, 32] {
+        for kind in FLOAT_KINDS {
             for op in ["fadd", "fmul"] {
                 for order in [ReduceOrder::Seq, ReduceOrder::Tree] {
-                    gamma_reduction_family(&mut report, &mut native, bits, op, order);
+                    gamma_reduction_family(&mut report, &mut native, kind, op, order);
                 }
             }
         }
@@ -1493,10 +1547,10 @@ mod tests {
         // The four-input samples must be sensitive to evaluation order;
         // otherwise a backend could accidentally use the same order for both
         // `Seq` and `Tree` and still pass every gamma comparison.
-        for bits in [32, 64] {
-            let ty = if bits == 32 { F32 } else { F64 };
+        for kind in FLOAT_KINDS {
+            let ty = LirTy::float(kind);
             for op in ["fadd", "fmul"] {
-                let values = gamma_samples(bits, op, 4, 0);
+                let values = gamma_samples(kind, op, 4, 0);
                 let inputs: Vec<Value> = values.iter().map(|x| Value::float(*x)).collect();
                 let seq = reduction_intermediates(op, &ty, &inputs, ReduceOrder::Seq)
                     .expect("sequential reduction")
@@ -1507,8 +1561,10 @@ mod tests {
                     .last()
                     .cloned();
                 assert_ne!(
-                    seq, tree,
-                    "{bits}-bit {op} samples do not distinguish orders"
+                    seq,
+                    tree,
+                    "{} {op} samples do not distinguish orders",
+                    kind.name()
                 );
             }
         }
@@ -1521,8 +1577,8 @@ mod tests {
             .collect();
         assert_eq!(
             gamma.len(),
-            36,
-            "both widths, operations, orders and samples"
+            72,
+            "all four formats, operations, orders and samples"
         );
         assert!(gamma.iter().all(|c| c.ok), "{gamma:?}");
         let toolchain = Toolchain::detect();

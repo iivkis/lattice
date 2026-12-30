@@ -391,6 +391,39 @@ fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
         )
         .with_subcode("LITERAL_MISMATCH"));
     }
+    // A float literal must fit the format it solves to — its suffix when it
+    // has one, otherwise this annotation (§2.2, `E1001/FLOAT_LIT_RANGE`).
+    // Suffixed literals are also judged in `lower_lit` (they can stand where
+    // no annotation governs them); this is the annotation funnel, and it
+    // runs whether or not the binding is ever used.
+    if let ExprKind::Lit(Lit::Float { value, suffix }) = &e.kind {
+        let kind = match suffix.as_deref() {
+            Some("f16") => Some(lattice_ast::core::FloatTy::F16),
+            Some("bf16") => Some(lattice_ast::core::FloatTy::BF16),
+            Some("f32") => Some(lattice_ast::core::FloatTy::F32),
+            Some("f64") => Some(lattice_ast::core::FloatTy::F64),
+            _ => match head.as_str() {
+                "f16" => Some(lattice_ast::core::FloatTy::F16),
+                "bf16" => Some(lattice_ast::core::FloatTy::BF16),
+                "f32" => Some(lattice_ast::core::FloatTy::F32),
+                "f64" => Some(lattice_ast::core::FloatTy::F64),
+                _ => None,
+            },
+        };
+        if let Some(kind) = kind {
+            if value.is_finite() && kind.round(*value).is_infinite() {
+                return Err(Diagnostic::new(
+                    ErrorCode::Lex,
+                    e.span,
+                    format!(
+                        "float literal `{value}` is not representable as `{}`",
+                        kind.name()
+                    ),
+                )
+                .with_subcode("FLOAT_LIT_RANGE"));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -4604,6 +4637,63 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The instruction that produced `value`, by the emitter's index.
+    /// A float literal must be representable in its solved type (§2.2:
+    /// `E1001/FLOAT_LIT_RANGE`). The lexer can only bound the `f64` range;
+    /// the format is known once lowering has solved the literal's type —
+    /// from its suffix, its annotation, or the `f64` default — so the check
+    /// runs over the finished instructions, whose `result_ty` carries that
+    /// solved type. A finite literal that would round to infinity in its
+    /// format is refused here instead of silently becoming an infinity the
+    /// source never wrote; ordinary rounding (including underflow to a
+    /// subnormal or zero) is the value's own business, as it is for `0.1f32`.
+    fn float_lit_range_diag(&mut self, span: Span, value: f64, kind: lattice_ast::core::FloatTy) {
+        if !value.is_finite() || !kind.round(value).is_infinite() {
+            return;
+        }
+        // The suffixed-literal check and the post-lowering sweep can both
+        // see one literal; report it once.
+        if self
+            .diags
+            .iter()
+            .any(|d| d.span == span && d.subcode == Some("FLOAT_LIT_RANGE"))
+        {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::new(
+                ErrorCode::Lex,
+                span,
+                format!(
+                    "float literal `{value}` is not representable as `{}`",
+                    kind.name()
+                ),
+            )
+            .with_subcode("FLOAT_LIT_RANGE"),
+        );
+    }
+
+    fn check_float_literal_ranges(&mut self, f: &CoreFn) {
+        for region in &f.regions {
+            for ins in &region.instrs {
+                let Some(rt) = &ins.result_ty else {
+                    continue;
+                };
+                let kind = match head_name(rt).as_str() {
+                    "f16" => lattice_ast::core::FloatTy::F16,
+                    "bf16" => lattice_ast::core::FloatTy::BF16,
+                    "f32" => lattice_ast::core::FloatTy::F32,
+                    "f64" => lattice_ast::core::FloatTy::F64,
+                    _ => continue,
+                };
+                for lit in &ins.lits {
+                    if let LitVal::Float(value) = lit {
+                        self.float_lit_range_diag(rt.span, *value, kind);
+                    }
+                }
+            }
+        }
+    }
+
     fn instruction_of(&self, value: ValueId) -> Option<&CoreInstr> {
         let (region, slot) = *self.value_site.get(&value)?;
         self.regions[region].instrs.get(slot)
@@ -8853,6 +8943,7 @@ impl<'a> Lowerer<'a> {
         }
         crate::sew::thread_region_params(&mut f, &self.value_ty);
         self.finalize_metadata(&mut f);
+        self.check_float_literal_ranges(&f);
         if lattice_ast::debug::dump("CORE") {
             eprintln!(
                 "fn {} params {:?}",
@@ -11539,6 +11630,19 @@ impl<'a> Lowerer<'a> {
                     Some("f32") => "f32",
                     _ => "f64",
                 };
+                // A suffixed literal is judged here, suffix in hand, so even
+                // an unused binding is refused; the post-lowering sweep in
+                // `check_float_literal_ranges` covers the types solved from
+                // annotations, and the two deduplicate by span.
+                if let Some(kind) = match suffix.as_deref() {
+                    Some("f16") => Some(lattice_ast::core::FloatTy::F16),
+                    Some("bf16") => Some(lattice_ast::core::FloatTy::BF16),
+                    Some("f32") => Some(lattice_ast::core::FloatTy::F32),
+                    Some("f64") => Some(lattice_ast::core::FloatTy::F64),
+                    _ => None,
+                } {
+                    self.float_lit_range_diag(span, *value, kind);
+                }
                 Typed::lit(LitVal::Float(*value), path_type(ty, span))
             }
             Lit::Bool(b) => Typed::lit(LitVal::Bool(*b), path_type("bool", span)),
@@ -13029,12 +13133,11 @@ impl<'a> Lowerer<'a> {
 fn common_numeric(a: &Type, b: &Type, span: Span) -> Option<Type> {
     let (fa, fb) = (is_float(a), is_float(b));
     if fa && fb {
-        let bits = float_bits(a).max(float_bits(b));
-        return Some(path_type(float_name(bits), span));
+        return Some(path_type(common_float_kind(a, b)?.name(), span));
     }
     if fa != fb {
         let (f, _) = if fa { (a, b) } else { (b, a) };
-        return Some(path_type(float_name(float_bits(f)), span));
+        return Some(path_type(common_float_kind(f, f)?.name(), span));
     }
     let (ba, bb) = (int_bits(a)?, int_bits(b)?);
     let sa = !head_name(a).starts_with('u');
@@ -13051,20 +13154,38 @@ fn common_numeric(a: &Type, b: &Type, span: Span) -> Option<Type> {
     Some(path_type(&name, span))
 }
 
-fn float_bits(ty: &Type) -> u32 {
-    match head_name(ty).as_str() {
-        "f16" | "bf16" => 16,
-        "f32" => 32,
-        _ => 64,
-    }
-}
-
-fn float_name(bits: u32) -> &'static str {
-    match bits {
-        16 => "f32",
-        32 => "f32",
-        _ => "f64",
-    }
+/// The common float format of two operand types. Width alone cannot decide
+/// it (D-13): `f16` and `bf16` are both 16 bits and incomparable — neither
+/// holds the other's values — so their common format is `f32`, the least
+/// format both widen to exactly. Every other pair takes the wider operand's
+/// format, and an operation on one format stays in that format: `f16 + f16`
+/// is an `f16` addition, not an `f32` one wearing a narrower name. (The
+/// previous bits-based table mapped both 16-bit formats to `f32`, which is
+/// precisely how a program could write f16 arithmetic that never was.)
+fn common_float_kind(a: &Type, b: &Type) -> Option<lattice_ast::core::FloatTy> {
+    use lattice_ast::core::FloatTy;
+    let kind = |t: &Type| match head_name(t).as_str() {
+        "f16" => Some(FloatTy::F16),
+        "bf16" => Some(FloatTy::BF16),
+        "f32" => Some(FloatTy::F32),
+        "f64" => Some(FloatTy::F64),
+        _ => None,
+    };
+    let rank = |k: FloatTy| match k {
+        FloatTy::F16 | FloatTy::BF16 => 1,
+        FloatTy::F32 => 2,
+        FloatTy::F64 => 3,
+    };
+    let (ka, kb) = (kind(a)?, kind(b)?);
+    Some(if ka == kb {
+        ka
+    } else if rank(ka) == rank(kb) {
+        FloatTy::F32
+    } else if rank(ka) > rank(kb) {
+        ka
+    } else {
+        kb
+    })
 }
 
 /// The element type of an indexable type, looking through `own` and `&`.

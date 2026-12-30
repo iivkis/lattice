@@ -954,25 +954,20 @@ fn float_to_integer(f: f64, bits: u8, signed: bool) -> Option<i128> {
 fn value_for(ty: &LirTy, text: &str) -> Result<lattice_vm::value::Value, String> {
     use lattice_vm::value::Value;
     match ty {
-        LirTy::Float { bits } => {
+        LirTy::Float { kind } => {
             let f = text
                 .parse::<f64>()
-                .map_err(|_| format!("cannot read `{text}` as `f{bits}`"))?;
-            let rounded = match bits {
-                32 => {
-                    let narrowed = f as f32;
-                    if f.is_finite() && narrowed.is_infinite() {
-                        return Err(format!("`{text}` is outside the range of `f32`"));
-                    }
-                    narrowed as f64
-                }
-                64 => f,
-                _ => {
-                    return Err(format!(
-                        "cannot read `{text}` as unsupported float `f{bits}`"
-                    ))
-                }
-            };
+                .map_err(|_| format!("cannot read `{text}` as `{}`", kind.name()))?;
+            // Rounded once to the entry's own format; a finite input that
+            // overflows it is refused rather than silently becoming an
+            // infinity the caller never asked for.
+            let rounded = kind.round(f);
+            if f.is_finite() && rounded.is_infinite() {
+                return Err(format!(
+                    "`{text}` is outside the range of `{}`",
+                    kind.name()
+                ));
+            }
             Ok(Value::float(rounded))
         }
         LirTy::Bool => match text {
@@ -2745,7 +2740,7 @@ fn lir_text(t: &lattice_lir::lir::LirTy) -> String {
         LirTy::Unit => "()".into(),
         LirTy::Bool => "bool".into(),
         LirTy::Int { bits, signed } => format!("{}{bits}", if *signed { "i" } else { "u" }),
-        LirTy::Float { bits } => format!("f{bits}"),
+        LirTy::Float { kind } => kind.name().to_string(),
         LirTy::Ptr { to, mutable } => {
             format!("&{}{}", if *mutable { "mut " } else { "" }, lir_text(to))
         }

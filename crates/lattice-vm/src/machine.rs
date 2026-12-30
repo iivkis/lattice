@@ -10,7 +10,7 @@ use crate::fast::{Cmp, FastOp, FastTerm, IntOp};
 use crate::value::{canonicalize_nan, Value};
 use crate::ARENA_ALIGN;
 use lattice_ast::core::RegionId;
-use lattice_ast::core::{CmpPred, LitVal, ReduceOrder};
+use lattice_ast::core::{CmpPred, FloatTy, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
@@ -3918,8 +3918,9 @@ fn fit(i: i128, ty: &LirTy) -> Result<i128, Trap> {
     }
 }
 
-/// Float results are rounded to the operation's width: an `f32` operation
-/// yields the nearest `f32`, not the `f64` intermediate (§11.3, strict mode).
+/// Float results are rounded to the operation's format: an `f32` operation
+/// yields the nearest `f32`, an `f16`/`bf16` operation the nearest binary16 /
+/// bfloat16 value — never the unrounded `f64` intermediate (§11.3, strict).
 /// Public entry points for the conformance matrix (`conformance.rs`).
 pub(crate) fn bin_op(op: &str, ty: &LirTy, a: &Value, b: &Value) -> Result<Value, Trap> {
     bin(op, ty, a, b).map(|v| round_to_width(v, ty))
@@ -4033,8 +4034,10 @@ pub(crate) fn u64_op_supported(op: &str) -> bool {
 }
 
 fn round_to_width(v: Value, ty: &LirTy) -> Value {
-    if let (Value::Float(_), LirTy::Float { bits: 32 }) = (&v, ty) {
-        return Value::float(v.as_float().unwrap_or(0.0) as f32 as f64);
+    if let (Value::Float(_), LirTy::Float { kind }) = (&v, ty) {
+        if *kind != FloatTy::F64 {
+            return Value::float(kind.round(v.as_float().unwrap_or(0.0)));
+        }
     }
     v
 }
@@ -4417,13 +4420,21 @@ fn tern(op: &str, ty: &LirTy, a: &Value, b: &Value, c: &Value) -> Result<Value, 
         ));
     };
     let value = match ty {
-        LirTy::Float { bits: 32 } => {
+        LirTy::Float { kind: FloatTy::F32 } => {
             // Fuse at the operation's own width. Doing this in f64 and rounding
             // afterwards can double-round the result.
             Value::float((x as f32).mul_add(y as f32, z as f32) as f64)
         }
-        LirTy::Float { bits: 64 } => Value::float(x.mul_add(y, z)),
-        _ => return Err(Trap::Unsupported("ffma expects f32 or f64".into())),
+        LirTy::Float { kind: FloatTy::F64 } => Value::float(x.mul_add(y, z)),
+        // A 16-bit operand widens to `f32` exactly, the fused product rounds
+        // once at 24 bits, and the format rounding lands last. At 24 >=
+        // 2*11 + 2 intermediate bits that double rounding is innocuous for
+        // the basic operations (Roux 2014), so this agrees with a native
+        // `llvm.fma.half`/`bfloat` on every operand pair (D-13).
+        LirTy::Float { kind } => {
+            Value::float(kind.round((x as f32).mul_add(y as f32, z as f32) as f64))
+        }
+        _ => return Err(Trap::Unsupported("ffma expects float operands".into())),
     };
     Ok(round_to_width(value, ty))
 }
@@ -4442,13 +4453,15 @@ fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
                 },
             ))
         }
-        (LirTy::Int { .. }, LirTy::Float { bits }) => {
-            // Correctly rounded to the target width (§5: `cast(int→float)`).
+        (LirTy::Int { .. }, LirTy::Float { kind }) => {
+            // Correctly rounded to the target format (§5: `cast(int→float)`).
             let i = v.as_int().unwrap_or(0);
-            let f = if *bits == 32 {
-                (i as f32) as f64
-            } else {
-                i as f64
+            let f = match kind {
+                FloatTy::F32 => (i as f32) as f64,
+                FloatTy::F64 => i as f64,
+                // Once-rounded from the integer itself: an `f64` intermediate
+                // could double-round a wide integer at the 16-bit grid.
+                other => other.from_int(i),
             };
             Ok(Value::float(f))
         }
@@ -4476,9 +4489,9 @@ fn cast(from: &LirTy, to: &LirTy, v: &Value) -> Result<Value, Trap> {
         (LirTy::Float { .. }, LirTy::Float { .. }) => {
             let f = v.as_float().unwrap_or(0.0);
             // Narrowing rounds, and a NaN stays canonical.
-            let narrowed = match to {
-                LirTy::Float { bits: 32 } => (f as f32) as f64,
-                _ => f,
+            let narrowed = match to.float_kind() {
+                Some(kind) => kind.round(f),
+                None => f,
             };
             Ok(Value::float(narrowed))
         }
@@ -4533,16 +4546,22 @@ fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {
                 .ok_or_else(|| Trap::Unsupported("empty boolean memory read".into()))?;
             Ok(Value::Bool(byte != 0))
         }
-        LirTy::Float { bits: 64 } => {
+        LirTy::Float { kind: FloatTy::F64 } => {
             let b = scalar_array::<8>(bytes, ty)?;
             Ok(Value::Float(canonicalize_nan(u64::from_le_bytes(b))))
         }
-        LirTy::Float { bits: 32 } => {
+        LirTy::Float { kind: FloatTy::F32 } => {
             let b = scalar_array::<4>(bytes, ty)?;
             // Value::Float stores an f64 bit pattern. Convert through the
             // actual f32 value rather than returning a zero integer or
             // mistaking the four f32 bytes for an f64 value.
             Ok(Value::float(f32::from_le_bytes(b) as f64))
+        }
+        LirTy::Float { kind } => {
+            // A 16-bit field is two bytes in memory (D-13): decode through
+            // its own format, never through the `f64` carrier's bytes.
+            let b = scalar_array::<2>(bytes, ty)?;
+            Ok(Value::float(kind.from_bits(u16::from_le_bytes(b) as u64)))
         }
         LirTy::Int { bits, signed } => {
             let n = (*bits as usize / 8).min(16);
@@ -4584,7 +4603,7 @@ fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
             }
             out[0] = value as u8;
         }
-        LirTy::Float { bits: 32 } => {
+        LirTy::Float { kind: FloatTy::F32 } => {
             if size < 4 {
                 return Err(Trap::Unsupported("short f32 memory store".into()));
             }
@@ -4596,7 +4615,7 @@ fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
             // representation held by Value::Float.
             out[..4].copy_from_slice(&f.to_bits().to_le_bytes());
         }
-        LirTy::Float { bits: 64 } => {
+        LirTy::Float { kind: FloatTy::F64 } => {
             if size < 8 {
                 return Err(Trap::Unsupported("short f64 memory store".into()));
             }
@@ -4605,7 +4624,21 @@ fn write_scalar(v: &Value, ty: &LirTy, size: usize) -> Result<Vec<u8>, Trap> {
                 .ok_or_else(|| Trap::Unsupported("f64 store requires a float".into()))?;
             out[..8].copy_from_slice(&f.to_bits().to_le_bytes());
         }
-        LirTy::Float { .. } => return Err(Trap::Unsupported(format!("memory store of {ty:?}"))),
+        LirTy::Float { kind } => {
+            // The remaining formats are the two 16-bit ones (D-13): store
+            // the format's own two bytes, not the carrier's.
+            if size < 2 {
+                return Err(Trap::Unsupported(format!(
+                    "short {} memory store",
+                    kind.name()
+                )));
+            }
+            let f = v
+                .as_float()
+                .ok_or_else(|| Trap::Unsupported("16-bit float store requires a float".into()))?;
+            let bits = kind.to_bits(f) as u16;
+            out[..2].copy_from_slice(&bits.to_le_bytes());
+        }
         LirTy::Int { bits, .. } => {
             let i = v
                 .as_int()
@@ -5005,7 +5038,7 @@ mod tests {
     #[test]
     fn structured_reduction_preserves_seq_and_tree_order() {
         for (order, expected) in [(ReduceOrder::Seq, 4.0), (ReduceOrder::Tree, 6.0)] {
-            let float = LirTy::Float { bits: 64 };
+            let float = LirTy::float(FloatTy::F64);
             let program = LirProgram {
                 functions: vec![LirFn {
                     name: "main".into(),
@@ -5278,7 +5311,7 @@ mod tests {
     #[test]
     fn f32_results_are_rounded_to_single_precision() {
         // 1/3 in f32 is 0.3333333432674408 (the nearest f32), not the f64 quotient.
-        let t = LirTy::Float { bits: 32 };
+        let t = LirTy::float(FloatTy::F32);
         let r = bin("fDiv", &t, &Value::float(1.0), &Value::float(3.0)).expect("divides");
         assert_eq!(r.as_float(), Some((1.0f32 / 3.0f32) as f64));
         let s = round_to_width(un("fsqrt", &t, &Value::float(2.0)).expect("roots"), &t);
@@ -5287,7 +5320,7 @@ mod tests {
 
     #[test]
     fn fmin_fmax_propagate_nan_and_order_signed_zeros() {
-        let t = LirTy::Float { bits: 64 };
+        let t = LirTy::float(FloatTy::F64);
         let nan = bin("fmin", &t, &Value::float(f64::NAN), &Value::float(1.0)).unwrap();
         assert!(nan.as_float().unwrap().is_nan());
         let nan = bin("fmax", &t, &Value::float(2.0), &Value::float(f64::NAN)).unwrap();
@@ -5441,13 +5474,13 @@ mod tests {
     fn floats_canonicalise_nan_and_keep_signed_zero() {
         let prog = fn_with(
             vec![
-                LirInstr::Const(LitVal::Float(0.0), LirTy::Float { bits: 64 }),
-                LirInstr::Const(LitVal::Float(-0.0), LirTy::Float { bits: 64 }),
+                LirInstr::Const(LitVal::Float(0.0), LirTy::float(FloatTy::F64)),
+                LirInstr::Const(LitVal::Float(-0.0), LirTy::float(FloatTy::F64)),
                 LirInstr::Bin {
                     op: "fDiv".into(),
                     lhs: 1,
                     rhs: 1,
-                    ty: LirTy::Float { bits: 64 },
+                    ty: LirTy::float(FloatTy::F64),
                 },
             ],
             vec![Some(1), Some(2), Some(3)],
@@ -5509,7 +5542,7 @@ mod tests {
 
     #[test]
     fn f32_memory_uses_f32_bytes_and_reads_f32_values() {
-        let f32ty = LirTy::Float { bits: 32 };
+        let f32ty = LirTy::float(FloatTy::F32);
         let i32ty = LirTy::int(32, false);
         let mut prog = fn_with(Vec::new(), Vec::new(), LirTerm::Ret(Vec::new(), Vec::new()));
         {

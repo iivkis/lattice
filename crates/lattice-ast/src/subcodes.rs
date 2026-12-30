@@ -65,6 +65,7 @@ pub const ALL: &[&str] = &[
     "EXEC",
     "FETCH",
     "FFI_BOUNDARY",
+    "FLOAT_LIT_RANGE",
     "FMT_ARITY",
     "FMT_DISPLAY",
     "FMT_FLOAT",

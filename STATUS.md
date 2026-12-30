@@ -6,7 +6,7 @@
 История — `git log`, расхождения — [`DEVIATIONS.md`](DEVIATIONS.md), замеры —
 [`docs/perf/BENCH.md`](docs/perf/BENCH.md).
 
-Открытых расхождений со спекой — **58** записей (10 «не сделано», 41 «частично», 7 «осознанно») при 70 закрытых. Это покрытие функциональности, а не классы тихих ошибок
+Открытых расхождений со спекой — **57** записей (9 «не сделано», 41 «частично», 7 «осознанно») при 71 закрытой. Это покрытие функциональности, а не классы тихих ошибок
 исполнителей: известных расхождений трёх исполнителей (интерпретатор, машинный
 код, native) в дереве нет, и это утверждение проверяется, а не заявляется —
 `scripts/cross-check.sh`, `scripts/tri-check.sh` и `lat test --backend all`
@@ -33,8 +33,8 @@
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
 | `cargo test --workspace --offline --all-targets` | **1408 passed, 0 failed, 101 harness**; включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/tools/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
-| `lat conformance --op-matrix all --fp-mode strict` | **14161/14161**, `native_checked = 14161` |
-| `lat conformance --op-matrix all --fp-mode fast` | **14623/14623**, `native_checked = 14623` |
+| `lat conformance --op-matrix all --fp-mode strict` | **26683/26683**, `native_checked = 26683` |
+| `lat conformance --op-matrix all --fp-mode fast` | **27607/27607**, `native_checked = 27607` |
 | `lat audit-repo` | **16 checks, 0 failed**: бюджеты LoC, запрет `unsafe` (одно объявленное исключение — `lattice-jit`, D-97), отсутствие внешних зависимостей и relaxation-флагов, константы формата (§2.4), `language-purity` (§0.1(5): четыре чистых крейта без слов потребителя), `corpus/min`, четыре проверки §12.4 и метрика `contract-vacuity` (**101 клауза в 13 файлах `stdlib`: `requires` 39/51 `true`, `ensures` 47/50 `true` — 85 % вакуумны**) |
 | §12.4, библиотека (D-01.7) | у **46 из 52** функций есть `#[example]` (шесть заблокированы и названы в отчёте: `core::hash::sha256` — длина возвращённого `Arr[u8, 32]` не переживает вызов, `D-30`/`D-55`; `std::search`/`std::sort` — `D-30`), **47** примеров проходят `lat check` **и исполняются** до документированного ответа, у всех **52** объявлены `eff` и три измерения `cost`, **45** утверждений выведено, **7** функций помечены «не выводится» с причиной (в отчёте `audit-repo`) |
 | `scripts/native-check.sh` | **ok**, включая `vm == llvm` на строках, строковых буферах, `Vec`, `VecDeque`, `derived`-телах, `format!` и deque; `llvm-as` отсутствует (optional) |

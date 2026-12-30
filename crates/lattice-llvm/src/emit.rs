@@ -4,7 +4,7 @@
 //! aggregate SSA type, so `repr("C")` layout is carried by the byte offsets in
 //! `getelementptr`, exactly as the layout module computed them.
 
-use lattice_ast::core::Decay;
+use lattice_ast::core::{Decay, FloatTy};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::exports::CStruct;
@@ -137,6 +137,60 @@ struct Emitter {
 /// an allocated one and `lat_free` can tell that the object is not owned.
 const LIT_HEADER_BYTES: usize = 64;
 const LIT_STATIC_MAGIC: u64 = 0x4c41_5453;
+
+/// The `float`/`double` → `bfloat` narrowing libcalls, defined in the module
+/// (hidden linkage, kept by `llvm.used`) whenever the IR mentions `bfloat`.
+/// Hidden rather than internal so that C compiled by clang in the same link
+/// — the conformance harness, any runtime glue — can bind its own bf16
+/// conversions to the same definition, while the symbol still never reaches
+/// a shared object's dynamic table.
+///
+/// On a target without native bf16 (x86-64 without AVX512-BF16, RISC-V
+/// without Zvfbfmin) LLVM legalises every bf16 operation to widen-to-`f32`,
+/// operate, then call `__truncsfbf2` — a symbol several compiler-runtimes
+/// simply do not ship yet, which turned a correct module into an
+/// "undefined symbol" at link time (D-13). The narrowing itself is nine
+/// integer instructions: add the round-to-nearest-even bias to the `f32`
+/// bit pattern and take the top half, with NaNs canonicalised to a quiet
+/// NaN of the same sign and infinities falling out of the carry into the
+/// exponent. Defining it here makes the answer independent of which
+/// compiler-rt the host happens to link; on a target with native bf16 the
+/// backend never calls it and the body is dead weight of a few bytes.
+const BF16_NARROWING_LIBCALLS: &str = r#"
+define hidden bfloat @__truncsfbf2(float %f) {
+entry:
+  %bits = bitcast float %f to i32
+  %exp = lshr i32 %bits, 23
+  %exp8 = and i32 %exp, 255
+  %frac = and i32 %bits, 8388607
+  %hasfrac = icmp ne i32 %frac, 0
+  %isnan = and i1 %hasfrac, true
+  %expall = icmp eq i32 %exp8, 255
+  %isnan2 = and i1 %expall, %hasfrac
+  %sign16 = and i32 %bits, -2147483648
+  %signshift = lshr i32 %sign16, 16
+  %nan16 = or i32 %signshift, 32704
+  %lsb = lshr i32 %bits, 16
+  %lsb1 = and i32 %lsb, 1
+  %bias = add i32 %lsb1, 32767
+  %rounded = add i32 %bits, %bias
+  %shifted = lshr i32 %rounded, 16
+  %normal = and i32 %shifted, 65535
+  %result = select i1 %isnan2, i32 %nan16, i32 %normal
+  %r16 = trunc i32 %result to i16
+  %rbf = bitcast i16 %r16 to bfloat
+  ret bfloat %rbf
+}
+
+define hidden bfloat @__truncdfbf2(double %d) {
+entry:
+  %f = fptrunc double %d to float
+  %r = call bfloat @__truncsfbf2(float %f)
+  ret bfloat %r
+}
+
+@llvm.used = appending global [2 x ptr] [ptr @__truncsfbf2, ptr @__truncdfbf2], section "llvm.used"
+"#;
 
 impl Emitter {
     fn symbol(&self, name: &str) -> String {
@@ -327,9 +381,12 @@ fn ir_ty(t: &LirTy) -> String {
         LirTy::Unit => "i8".into(),
         LirTy::Bool => "i1".into(),
         LirTy::Int { bits, .. } => format!("i{bits}"),
-        LirTy::Float { bits: 16 } => "half".into(),
-        LirTy::Float { bits: 32 } => "float".into(),
-        LirTy::Float { .. } => "double".into(),
+        LirTy::Float { kind } => match kind {
+            FloatTy::F16 => "half".into(),
+            FloatTy::BF16 => "bfloat".into(),
+            FloatTy::F32 => "float".into(),
+            FloatTy::F64 => "double".into(),
+        },
         // Opaque pointers: an aggregate lives in memory and is reached by `ptr`.
         // A slice is two words: the address and the live element count. It is a
         // first-class value, not a pointer plus a convention (D-01.4).
@@ -358,9 +415,12 @@ fn llvm_c_ty(ty: &LirTy) -> String {
         LirTy::Unit | LirTy::Erased => "i8".into(),
         LirTy::Bool => "i1".into(),
         LirTy::Int { bits, .. } => format!("i{bits}"),
-        LirTy::Float { bits: 16 } => "half".into(),
-        LirTy::Float { bits: 32 } => "float".into(),
-        LirTy::Float { .. } => "double".into(),
+        LirTy::Float { kind } => match kind {
+            FloatTy::F16 => "half".into(),
+            FloatTy::BF16 => "bfloat".into(),
+            FloatTy::F32 => "float".into(),
+            FloatTy::F64 => "double".into(),
+        },
         LirTy::Ptr { .. } | LirTy::Fn { .. } => "ptr".into(),
         LirTy::Slice { .. } => "{ ptr, i64 }".into(),
         LirTy::Arr { elem, len } => format!("[{} x {}]", len, llvm_c_ty(elem)),
@@ -631,6 +691,9 @@ pub fn emit_module(program: &LirProgram, opts: &EmitOptions) -> Result<String, D
         if let Some(shim) = main_shim(program, "main", &opts.native_results, &result_tags)? {
             let _ = write!(e.out, "{shim}");
         }
+    }
+    if e.out.contains("bfloat") {
+        let _ = write!(e.out, "{BF16_NARROWING_LIBCALLS}");
     }
     Ok(e.out)
 }
@@ -1254,8 +1317,8 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
     // the wider ones): the runtime's declaration says which, and the number
     // being printed decides the digits.
     let float = |index: usize| -> Option<String> {
-        args.get(index).map(|(value, ty)| match ty {
-            LirTy::Float { bits: 32 } => format!("float %v{value}"),
+        args.get(index).map(|(value, ty)| match ty.float_kind() {
+            Some(FloatTy::F32) => format!("float %v{value}"),
             _ => format!("double %v{value}"),
         })
     };
@@ -1690,7 +1753,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             // A bitcast preserves signed zero and NaN payloads; `fadd … 0.0`
             // would turn -0 into +0 and could quiet a signalling NaN.
             match (lit, ty) {
-                (lattice_ast::core::LitVal::Float(f), LirTy::Float { bits: 16 }) => {
+                (lattice_ast::core::LitVal::Float(f), LirTy::Float { kind: FloatTy::F16 }) => {
                     let _ = writeln!(
                         e.out,
                         "  {v}_wide = bitcast i64 {} to double",
@@ -1698,7 +1761,20 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     );
                     let _ = writeln!(e.out, "  {v} = fptrunc double {v}_wide to half");
                 }
-                (lattice_ast::core::LitVal::Float(f), LirTy::Float { bits: 32 }) => {
+                (
+                    lattice_ast::core::LitVal::Float(f),
+                    LirTy::Float {
+                        kind: FloatTy::BF16,
+                    },
+                ) => {
+                    let _ = writeln!(
+                        e.out,
+                        "  {v}_wide = bitcast i64 {} to double",
+                        f.to_bits() as i64
+                    );
+                    let _ = writeln!(e.out, "  {v} = fptrunc double {v}_wide to bfloat");
+                }
+                (lattice_ast::core::LitVal::Float(f), LirTy::Float { kind: FloatTy::F32 }) => {
                     let _ = writeln!(
                         e.out,
                         "  {v} = bitcast i32 {} to float",
@@ -2173,6 +2249,50 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, to.clone());
             }
             let (fi, ti) = (ir_ty(from), ir_ty(to));
+            // `f16` and `bf16` are incomparable formats (D-13): neither holds
+            // the other's values, and LLVM has no direct conversion between
+            // them. Route through `f32`, which represents both exactly, so
+            // the only rounding is the final narrowing.
+            if let (
+                LirTy::Float {
+                    kind: from_kind @ (FloatTy::F16 | FloatTy::BF16),
+                },
+                LirTy::Float {
+                    kind: to_kind @ (FloatTy::F16 | FloatTy::BF16),
+                },
+            ) = (from, to)
+            {
+                if from_kind != to_kind {
+                    let Some(temp) = e.fresh_temp() else {
+                        e.fail("no fresh temporary name for a float cast");
+                        return;
+                    };
+                    let wide = format!("%cast_wide{temp}");
+                    e.emit_translated(
+                        format!("{wide} = fpext {fi} %v{value} to float"),
+                        crate::translate::float_cast(
+                            *from_kind,
+                            FloatTy::F32,
+                            crate::translate::Cast {
+                                from: &fi,
+                                to: "float",
+                            },
+                        ),
+                    );
+                    e.emit_translated(
+                        format!("{v} = fptrunc float {wide} to {ti}"),
+                        crate::translate::float_cast(
+                            FloatTy::F32,
+                            *to_kind,
+                            crate::translate::Cast {
+                                from: "float",
+                                to: &ti,
+                            },
+                        ),
+                    );
+                    return;
+                }
+            }
             let body = match (from, to) {
                 // Widening vs narrowing is decided by width and signedness: every
                 // cast used to be emitted as `trunc`, so `u32 -> u64` produced
@@ -2188,13 +2308,13 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                         format!("add {ti} %v{value}, 0")
                     }
                 }
-                (LirTy::Float { bits: fb }, LirTy::Float { bits: tb }) => {
-                    if tb < fb {
-                        format!("fptrunc {fi} %v{value} to {ti}")
-                    } else if tb > fb {
+                (LirTy::Float { kind: from_kind }, LirTy::Float { kind: to_kind }) => {
+                    if from_kind == to_kind {
+                        format!("bitcast {fi} %v{value} to {ti}")
+                    } else if crate::translate::float_widens(*from_kind, *to_kind) {
                         format!("fpext {fi} %v{value} to {ti}")
                     } else {
-                        format!("bitcast {fi} %v{value} to {ti}")
+                        format!("fptrunc {fi} %v{value} to {ti}")
                     }
                 }
                 (LirTy::Float { .. }, LirTy::Int { signed, .. }) => {
@@ -2244,9 +2364,9 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                     let ir = crate::translate::Cast { from: &fi, to: &ti };
                     crate::translate::integer_cast(*fb, *signed, *tb, ir)
                 }
-                (LirTy::Float { bits: fb }, LirTy::Float { bits: tb }) => {
+                (LirTy::Float { kind: from_kind }, LirTy::Float { kind: to_kind }) => {
                     let ir = crate::translate::Cast { from: &fi, to: &ti };
-                    crate::translate::float_cast(*fb, *tb, ir)
+                    crate::translate::float_cast(*from_kind, *to_kind, ir)
                 }
                 (LirTy::Int { signed, .. }, LirTy::Float { .. }) => Some(
                     crate::translate::Expected::new(if *signed { "sitofp" } else { "uitofp" })
@@ -2901,9 +3021,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
 fn suffix(t: &LirTy) -> String {
     match t {
         LirTy::Int { bits, .. } => format!("i{bits}"),
-        LirTy::Float { bits: 16 } => "f16".into(),
-        LirTy::Float { bits: 32 } => "f32".into(),
-        LirTy::Float { .. } => "f64".into(),
+        LirTy::Float { kind } => kind.name().into(),
         _ => "i64".into(),
     }
 }
@@ -3053,7 +3171,7 @@ fn main_shim(
         match ty {
             LirTy::Int { bits: 8 | 16 | 32 | 64, .. } => {}
             LirTy::Bool => {}
-            LirTy::Float { bits: 32 | 64 } => {}
+            LirTy::Float { .. } => {}
             _ => {
                 return Err(entry_error(format!(
                     "native entry `{}` has unsupported parameter type {ty:?}; use c-lib/c-shared for this signature",
@@ -3256,14 +3374,22 @@ fn main_shim(
                 let _ = writeln!(out, "  %lat.arg{index} = icmp ne i64 %lat.raw{index}, 0");
                 format!("%lat.arg{index}")
             }
-            LirTy::Float { bits: 32 } => {
+            LirTy::Float { kind: FloatTy::F32 } => {
                 let _ = writeln!(
                     out,
                     "  %lat.arg{index} = fptrunc double %lat.raw{index} to float"
                 );
                 format!("%lat.arg{index}")
             }
-            LirTy::Float { bits: 64 } => format!("%lat.raw{index}"),
+            LirTy::Float { kind: FloatTy::F64 } => format!("%lat.raw{index}"),
+            LirTy::Float { .. } => {
+                let _ = writeln!(
+                    out,
+                    "  %lat.arg{index} = fptrunc double %lat.raw{index} to {}",
+                    ir_ty(ty)
+                );
+                format!("%lat.arg{index}")
+            }
             _ => unreachable!("parameter types were checked above"),
         };
         call_args.push(format!("{} {argument}", ir_ty(ty)));
@@ -3658,7 +3784,7 @@ mod tests {
 
     #[test]
     fn float_ops_use_intrinsics_with_nan_propagation() {
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let p = program(
             vec![
                 LirInstr::Bin {
@@ -3687,7 +3813,7 @@ mod tests {
 
     #[test]
     fn fma_and_rounding_ops_preserve_their_operand_arity() {
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let mut p = program(
             vec![
                 LirInstr::Tern {
@@ -3737,7 +3863,7 @@ mod tests {
             op: "ffloor".into(),
             lhs: 0,
             rhs: 1,
-            ty: LirTy::Float { bits: 64 },
+            ty: LirTy::float(FloatTy::F64),
         }];
         invalid.functions[0].regions[0].results = vec![Some(3)];
         invalid.functions[0].regions[0].term = LirTerm::Ret(vec![3], Vec::new());
@@ -3751,7 +3877,7 @@ mod tests {
 
     #[test]
     fn intrinsic_declarations_are_global_and_deduplicated() {
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let mut p = program(
             vec![LirInstr::Un {
                 op: "fsqrt".into(),
@@ -3778,7 +3904,7 @@ mod tests {
     #[test]
     fn unsigned_casts_and_division_use_unsigned_llvm_operations() {
         let unsigned = LirTy::int(64, false);
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let p = program(
             vec![
                 LirInstr::Cast {
@@ -3838,7 +3964,7 @@ mod tests {
 
     #[test]
     fn literal_bits_preserve_signed_zero_and_integer_width() {
-        let ft = LirTy::Float { bits: 64 };
+        let ft = LirTy::float(FloatTy::F64);
         let p = program(
             vec![
                 LirInstr::Const(lattice_ast::core::LitVal::Float(-0.0), ft.clone()),
@@ -3859,7 +3985,7 @@ mod tests {
     fn float_to_int_casts_saturate() {
         let p = program(
             vec![LirInstr::Cast {
-                from: LirTy::Float { bits: 64 },
+                from: LirTy::float(FloatTy::F64),
                 to: LirTy::int(32, true),
                 value: 0,
             }],

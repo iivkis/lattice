@@ -9,11 +9,14 @@ use std::process::Command;
 /// Arithmetic over the boundary classes accounted for 13266 cells; D-71 added the
 /// comparison family (8/32/64-bit, signed and unsigned) and the shift family
 /// (`0`, `1`, `bits-1` amounts), which is 684 more, and the fast mode adds the
-/// reduction cells. The numbers are pinned because "the matrix is green" means
-/// nothing if the matrix shrank: a cell that quietly disappears is a check that
-/// stopped happening.
-const CELLS_STRICT: usize = 14161;
-const CELLS_FAST: usize = 14623;
+/// reduction cells. D-13 then extended every float family to `f16` and `bf16`:
+/// the float family (6165 cells per format), float→int casts (60), int→float
+/// casts (18 per target) and the strict reductions (18), twice over — 12522
+/// more strict cells, plus the fast-bound and γ samples for the two formats.
+/// The numbers are pinned because "the matrix is green" means nothing if the
+/// matrix shrank: a cell that quietly disappears is a check that stopped happening.
+const CELLS_STRICT: usize = 26683;
+const CELLS_FAST: usize = 27607;
 
 fn lat(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lat"))

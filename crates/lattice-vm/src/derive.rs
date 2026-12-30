@@ -6,6 +6,7 @@
 
 use crate::machine::{Arena, Trap};
 use crate::value::Value;
+use lattice_ast::core::FloatTy;
 use lattice_ast::derive as schema;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -294,9 +295,9 @@ fn materialize_derived_value(
                     Ok(read_derived_scalar(bytes, *bits, *signed))
                 }
                 schema::DeriveType::Bool => Ok(Value::Bool(arena.read(pointer, 0, 1)?[0] != 0)),
-                schema::DeriveType::Float { bits } => {
-                    let size = (*bits as usize / 8).max(1);
-                    Ok(read_derived_float(arena.read(pointer, 0, size)?, *bits))
+                schema::DeriveType::Float { kind } => {
+                    let size = (kind.bits() as usize / 8).max(1);
+                    Ok(read_derived_float(arena.read(pointer, 0, size)?, *kind))
                 }
                 schema::DeriveType::Char => {
                     let bytes = arena.read(pointer, 0, 4)?;
@@ -424,7 +425,7 @@ fn materialize_array(
         let value = match ty(schema, elem)? {
             schema::DeriveType::Int { bits, signed } => read_derived_scalar(bytes, *bits, *signed),
             schema::DeriveType::Bool => Value::Bool(bytes[0] != 0),
-            schema::DeriveType::Float { bits } => read_derived_float(bytes, *bits),
+            schema::DeriveType::Float { kind } => read_derived_float(bytes, *kind),
             schema::DeriveType::Char => {
                 Value::Int(u32::from_le_bytes(bytes.try_into().unwrap()) as i128)
             }
@@ -447,9 +448,8 @@ fn materialize_array(
 
 fn derived_scalar_size(schema: &schema::DeriveSchema, id: u32) -> Result<usize, Trap> {
     match ty(schema, id)? {
-        schema::DeriveType::Int { bits, .. } | schema::DeriveType::Float { bits } => {
-            Ok((*bits as usize / 8).max(1))
-        }
+        schema::DeriveType::Int { bits, .. } => Ok((*bits as usize / 8).max(1)),
+        schema::DeriveType::Float { kind } => Ok((kind.bits() as usize / 8).max(1)),
         schema::DeriveType::Bool => Ok(1),
         schema::DeriveType::Char => Ok(4),
         _ => Err(Trap::Runtime(
@@ -473,11 +473,12 @@ fn read_derived_scalar(bytes: &[u8], bits: u8, signed: bool) -> Value {
     Value::Int(value)
 }
 
-fn read_derived_float(bytes: &[u8], bits: u8) -> Value {
-    match bits {
-        32 => Value::float(f32::from_le_bytes(bytes.try_into().unwrap()) as f64),
-        _ => Value::float(f64::from_le_bytes(bytes.try_into().unwrap())),
-    }
+fn read_derived_float(bytes: &[u8], kind: FloatTy) -> Value {
+    // Decoded through the field's own format (D-13): a 16-bit field is two
+    // bytes in memory, never the low half of an `f64` read.
+    let mut raw = [0u8; 8];
+    raw[..bytes.len()].copy_from_slice(bytes);
+    Value::float(kind.from_bits(u64::from_le_bytes(raw)))
 }
 
 fn require_args(args: &[Value], count: usize, operation: &str) -> Result<(), Trap> {
@@ -609,11 +610,13 @@ fn debug_value(
             .as_int()
             .map(|value| value.to_string())
             .ok_or_else(|| Trap::Runtime("integer Debug value is not scalar".into())),
-        schema::DeriveType::Float { bits } => {
+        schema::DeriveType::Float { kind } => {
             let value = value
                 .as_float()
                 .ok_or_else(|| Trap::Runtime("float Debug value is not scalar".into()))?;
-            Ok(debug_float(value, *bits == 32))
+            // Only f32 has its own precision ladder here; a 16-bit value is
+            // exact in f64, so the f64 ladder round-trips it unchanged.
+            Ok(debug_float(value, *kind == FloatTy::F32))
         }
         schema::DeriveType::Str | schema::DeriveType::String => match value {
             Value::Str(text) => Ok(format!("{text:?}")),
@@ -1745,23 +1748,14 @@ fn decode_json(
             }
             Ok(Value::Int(value))
         }
-        schema::DeriveType::Float { bits } => {
+        schema::DeriveType::Float { kind } => {
             let Json::Number(text) = json else {
                 return Err(Trap::Runtime("InvalidType: expected float".into()));
             };
             let value = text
                 .parse::<f64>()
                 .map_err(|_| Trap::Runtime("InvalidValue: invalid float".into()))?;
-            let value = match bits {
-                32 => Value::float(value as f32 as f64),
-                64 => Value::float(value),
-                _ => {
-                    return Err(Trap::Runtime(
-                        "InvalidValue: unsupported float width".into(),
-                    ))
-                }
-            };
-            Ok(value)
+            Ok(Value::float(kind.round(value)))
         }
         schema::DeriveType::Str | schema::DeriveType::String => match json {
             Json::String(text) => Ok(Value::Str(text.clone())),
@@ -2245,22 +2239,12 @@ fn encode_binary(
                 .ok_or_else(|| Trap::Runtime("signed binary value is not scalar".into()))?;
             put_uleb(out, zigzag(value));
         }
-        schema::DeriveType::Float { bits: 64 } => {
+        schema::DeriveType::Float { kind } => {
             let value = value
                 .as_float()
                 .ok_or_else(|| Trap::Runtime("float binary value is not scalar".into()))?;
-            out.extend_from_slice(&value.to_bits().to_le_bytes());
-        }
-        schema::DeriveType::Float { bits: 32 } => {
-            let value = value
-                .as_float()
-                .ok_or_else(|| Trap::Runtime("float binary value is not scalar".into()))?;
-            out.extend_from_slice(&(value as f32).to_bits().to_le_bytes());
-        }
-        schema::DeriveType::Float { .. } => {
-            return Err(Trap::Runtime(
-                "unsupported float width in binary format".into(),
-            ))
+            let n = (kind.bits() / 8) as usize;
+            out.extend_from_slice(&kind.to_bits(value).to_le_bytes()[..n]);
         }
         schema::DeriveType::Str | schema::DeriveType::String => {
             let text = string_value(value, "binary string")?;
@@ -2469,8 +2453,7 @@ fn binary_min_size(
             | schema::DeriveType::Int { .. }
             | schema::DeriveType::Option(_)
             | schema::DeriveType::Result(_, _) => Some(1),
-            schema::DeriveType::Float { bits: 32 } => Some(4),
-            schema::DeriveType::Float { bits: 64 } => Some(8),
+            schema::DeriveType::Float { kind } => Some(kind.bits() as u64 / 8),
             schema::DeriveType::Str
             | schema::DeriveType::String
             | schema::DeriveType::Bytes
@@ -2501,8 +2484,7 @@ fn binary_min_size(
             // add more, so one byte is a sound lower bound even for a unit
             // variant.
             schema::DeriveType::Enum(_) => Some(1),
-            schema::DeriveType::Float { .. }
-            | schema::DeriveType::Secret(_)
+            schema::DeriveType::Secret(_)
             | schema::DeriveType::Generic(_)
             | schema::DeriveType::Opaque(_) => None,
         }
@@ -2613,18 +2595,12 @@ fn decode_binary(
             }
             Ok(Value::Int(value))
         }
-        schema::DeriveType::Float { bits: 64 } => {
-            let bytes: [u8; 8] = decoder.take(8)?.try_into().unwrap();
-            Ok(Value::float(f64::from_bits(u64::from_le_bytes(bytes))))
-        }
-        schema::DeriveType::Float { bits: 32 } => {
-            let bytes: [u8; 4] = decoder.take(4)?.try_into().unwrap();
-            Ok(Value::float(
-                f32::from_bits(u32::from_le_bytes(bytes)) as f64
-            ))
-        }
-        schema::DeriveType::Float { .. } => {
-            Err(Trap::Runtime("unsupported binary float width".into()))
+        schema::DeriveType::Float { kind } => {
+            let n = (kind.bits() / 8) as usize;
+            let bytes = decoder.take(n)?;
+            let mut raw = [0u8; 8];
+            raw[..n].copy_from_slice(bytes);
+            Ok(Value::float(kind.from_bits(u64::from_le_bytes(raw))))
         }
         schema::DeriveType::Str | schema::DeriveType::String => {
             let raw_len = decoder.uleb()?;

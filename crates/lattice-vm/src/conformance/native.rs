@@ -5,7 +5,7 @@
 
 use super::{Case, FpMode};
 use crate::value::Value;
-use lattice_ast::core::ReduceOrder;
+use lattice_ast::core::{FloatTy, ReduceOrder};
 use lattice_ast::Hash;
 use lattice_lir::lir::{LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy};
 use lattice_llvm::emit::{emit_module, EmitOptions};
@@ -180,9 +180,9 @@ impl Op {
             (LirTy::Int { bits, .. }, Value::Int(i)) => {
                 NativeValue::Value(normalize_int(*i as u64, bits))
             }
-            (LirTy::Float { bits }, Value::Float(_)) => value
+            (LirTy::Float { kind }, Value::Float(_)) => value
                 .as_float()
-                .map(|f| NativeValue::Value(float_bits(f, bits)))
+                .map(|f| NativeValue::Value(float_bits(f, kind)))
                 .unwrap_or(NativeValue::Invalid),
             _ => NativeValue::Invalid,
         }
@@ -192,9 +192,9 @@ impl Op {
         match (a, b) {
             (NativeValue::Trap, NativeValue::Trap) => true,
             (NativeValue::Value(x), NativeValue::Value(y)) => match self.output() {
-                LirTy::Float { bits } => {
-                    let x = from_float_bits(*x, bits);
-                    let y = from_float_bits(*y, bits);
+                LirTy::Float { kind } => {
+                    let x = from_float_bits(*x, kind);
+                    let y = from_float_bits(*y, kind);
                     if x.is_nan() || y.is_nan() {
                         x.is_nan() && y.is_nan()
                     } else {
@@ -216,8 +216,8 @@ impl Op {
             NativeValue::Value(raw) => match self.output() {
                 LirTy::Bool => (raw & 1 != 0).to_string(),
                 LirTy::Int { bits, signed } => int_value(*raw, bits, signed).to_string(),
-                LirTy::Float { bits } => {
-                    let f = from_float_bits(*raw, bits);
+                LirTy::Float { kind } => {
+                    let f = from_float_bits(*raw, kind);
                     if f.is_nan() {
                         "NaN".into()
                     } else {
@@ -234,31 +234,28 @@ fn ty_label(ty: &LirTy) -> String {
     match ty {
         LirTy::Bool => "bool".into(),
         LirTy::Int { bits, signed } => format!("{}{bits}", if *signed { "i" } else { "u" }),
-        LirTy::Float { bits } => format!("f{bits}"),
+        LirTy::Float { kind } => kind.name().to_string(),
         _ => "unsupported".into(),
     }
 }
 
-pub(super) fn float_bits(f: f64, bits: u8) -> u64 {
-    if bits == 32 {
-        // The edge list stores the signalling marker as f64 so it can share
-        // the VM/reference path. Restore its f32 signalling bits for LLVM.
-        if f.to_bits() == 0x7ff0_0000_0000_0001 {
-            0x7f80_0001
-        } else {
-            (f as f32).to_bits() as u64
-        }
-    } else {
-        f.to_bits()
+pub(super) fn float_bits(f: f64, kind: FloatTy) -> u64 {
+    // The edge list stores the signalling marker as f64 so it can share the
+    // VM/reference path. Restore its signalling bits at the operation's own
+    // width, so the native side meets a genuine sNaN in every format.
+    if f.to_bits() == 0x7ff0_0000_0000_0001 {
+        return match kind {
+            FloatTy::F16 => 0x7c01,
+            FloatTy::BF16 => 0x7f81,
+            FloatTy::F32 => 0x7f80_0001,
+            FloatTy::F64 => 0x7ff0_0000_0000_0001,
+        };
     }
+    kind.to_bits(f)
 }
 
-fn from_float_bits(raw: u64, bits: u8) -> f64 {
-    if bits == 32 {
-        f32::from_bits(raw as u32) as f64
-    } else {
-        f64::from_bits(raw)
-    }
+fn from_float_bits(raw: u64, kind: FloatTy) -> f64 {
+    kind.from_bits(raw)
 }
 
 fn normalize_int(raw: u64, bits: u8) -> u64 {
@@ -538,20 +535,26 @@ impl Op {
                     3 => "w",
                     _ => unreachable!("matrix native ABI supports at most four inputs"),
                 };
-                match ty {
-                    LirTy::Float { bits: 32 } => format!("f32((uint32_t){raw})"),
-                    LirTy::Float { .. } => format!("f64({raw})"),
-                    _ => format!("({}){raw}", c_type(ty)),
+                match ty.float_kind() {
+                    Some(FloatTy::F32) => format!("f32((uint32_t){raw})"),
+                    Some(FloatTy::F16) => format!("f16((uint16_t){raw})"),
+                    Some(FloatTy::BF16) => format!("bf16((uint16_t){raw})"),
+                    Some(FloatTy::F64) => format!("f64({raw})"),
+                    None => format!("({}){raw}", c_type(ty)),
                 }
             })
             .collect::<Vec<_>>()
             .join(", ");
         let call = format!("lat_matrix_{index}({args})");
         match self.output() {
-            LirTy::Float { bits: 32 } => format!("f32_bits({call})"),
-            LirTy::Float { .. } => format!("f64_bits({call})"),
             LirTy::Bool => format!("((uint64_t){call} & 1)"),
-            _ => format!("(uint64_t){call}"),
+            _ => match self.output().float_kind() {
+                Some(FloatTy::F32) => format!("f32_bits({call})"),
+                Some(FloatTy::F16) => format!("f16_bits({call})"),
+                Some(FloatTy::BF16) => format!("bf16_bits({call})"),
+                Some(FloatTy::F64) => format!("f64_bits({call})"),
+                None => format!("(uint64_t){call}"),
+            },
         }
     }
 
@@ -616,8 +619,12 @@ fn c_type(ty: &LirTy) -> &'static str {
         LirTy::Int { bits: 16, .. } => "uint16_t",
         LirTy::Int { bits: 32, .. } => "uint32_t",
         LirTy::Int { bits: 64, .. } => "uint64_t",
-        LirTy::Float { bits: 32 } => "float",
-        LirTy::Float { bits: 64 } => "double",
+        LirTy::Float { kind: FloatTy::F16 } => "_Float16",
+        LirTy::Float {
+            kind: FloatTy::BF16,
+        } => "__bf16",
+        LirTy::Float { kind: FloatTy::F32 } => "float",
+        LirTy::Float { kind: FloatTy::F64 } => "double",
         _ => unreachable!("matrix native ABI supports only scalar types up to 64 bits"),
     }
 }
@@ -631,6 +638,10 @@ static float f32(uint32_t bits) { float f; memcpy(&f, &bits, sizeof f); return f
 static double f64(uint64_t bits) { double f; memcpy(&f, &bits, sizeof f); return f; }
 static uint64_t f32_bits(float f) { uint32_t bits; memcpy(&bits, &f, sizeof bits); return bits; }
 static uint64_t f64_bits(double f) { uint64_t bits; memcpy(&bits, &f, sizeof bits); return bits; }
+static inline __attribute__((always_inline)) _Float16 f16(uint16_t bits) { _Float16 f; memcpy(&f, &bits, sizeof f); return f; }
+static inline __attribute__((always_inline)) uint64_t f16_bits(_Float16 f) { uint16_t bits; memcpy(&bits, &f, sizeof bits); return bits; }
+static inline __attribute__((always_inline)) __bf16 bf16(uint16_t bits) { __bf16 f; memcpy(&f, &bits, sizeof f); return f; }
+static inline __attribute__((always_inline)) uint64_t bf16_bits(__bf16 f) { uint16_t bits; memcpy(&bits, &f, sizeof bits); return bits; }
 static int64_t signed_value(uint64_t x, unsigned bits) {
   if (bits == 64) { int64_t v; memcpy(&v, &x, sizeof v); return v; }
   uint64_t sign = UINT64_C(1) << (bits - 1), mask = (UINT64_C(1) << bits) - 1;
@@ -687,7 +698,7 @@ mod tests {
 
     #[test]
     fn native_float_comparison_ignores_nan_payload_but_not_signed_zero() {
-        let op = Op::Un("fneg", LirTy::Float { bits: 64 });
+        let op = Op::Un("fneg", LirTy::float(FloatTy::F64));
         assert!(op.same(
             &NativeValue::Value(0x7ff8_0000_0000_0000),
             &NativeValue::Value(0xfff8_0000_0000_0001)
@@ -696,7 +707,7 @@ mod tests {
             &NativeValue::Value(0),
             &NativeValue::Value(0x8000_0000_0000_0000)
         ));
-        let op = Op::Un("fneg", LirTy::Float { bits: 32 });
+        let op = Op::Un("fneg", LirTy::float(FloatTy::F32));
         assert!(op.same(
             &NativeValue::Value(0x7fc0_0000),
             &NativeValue::Value(0xffc0_0001)
@@ -707,8 +718,10 @@ mod tests {
     #[test]
     fn signalling_nan_edge_keeps_its_width_specific_bits() {
         let edge = f64::from_bits(0x7ff0_0000_0000_0001);
-        assert_eq!(float_bits(edge, 64), 0x7ff0_0000_0000_0001);
-        assert_eq!(float_bits(edge, 32), 0x7f80_0001);
+        assert_eq!(float_bits(edge, FloatTy::F64), 0x7ff0_0000_0000_0001);
+        assert_eq!(float_bits(edge, FloatTy::F32), 0x7f80_0001);
+        assert_eq!(float_bits(edge, FloatTy::F16), 0x7c01);
+        assert_eq!(float_bits(edge, FloatTy::BF16), 0x7f81);
     }
 
     #[test]
@@ -725,7 +738,7 @@ mod tests {
         let mut native = Native::default();
         native.record(
             0,
-            Op::Un("fneg", LirTy::Float { bits: 64 }),
+            Op::Un("fneg", LirTy::float(FloatTy::F64)),
             0,
             0,
             Some(&Value::float(-0.0)),

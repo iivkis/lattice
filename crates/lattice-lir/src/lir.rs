@@ -1,6 +1,6 @@
 //! The LIR datatypes: an SSA region graph like Core, minus everything erased.
 
-use lattice_ast::core::{Decay, LitVal, ReduceOrder, RegionId};
+use lattice_ast::core::{Decay, FloatTy, LitVal, ReduceOrder, RegionId};
 use lattice_ast::Hash;
 pub use lattice_core::{reduction_plan, ReduceStep};
 
@@ -17,9 +17,11 @@ pub enum LirTy {
         bits: u8,
         signed: bool,
     },
-    /// IEEE-754 binary format.
+    /// A floating-point format. The format is the type, not its width:
+    /// `f16` (binary16) and `bf16` (bfloat16) are both 16 bits and round
+    /// differently (D-13), so a bare `bits` field could not tell them apart.
     Float {
-        bits: u8,
+        kind: FloatTy,
     },
     /// Pointer to a LIR type (opaque pointee is `Box<LirTy>`).
     Ptr {
@@ -71,6 +73,16 @@ impl LirTy {
     pub fn bool() -> LirTy {
         LirTy::Bool
     }
+    pub const fn float(kind: FloatTy) -> LirTy {
+        LirTy::Float { kind }
+    }
+    /// The floating-point format of this type, when it is one.
+    pub const fn float_kind(&self) -> Option<FloatTy> {
+        match self {
+            LirTy::Float { kind } => Some(*kind),
+            _ => None,
+        }
+    }
 
     /// The size in bytes when the type is stored (`None` for erased types).
     pub fn size(&self) -> Option<u32> {
@@ -78,7 +90,7 @@ impl LirTy {
             LirTy::Unit => 0,
             LirTy::Bool => 1,
             LirTy::Int { bits, .. } => (*bits as u32) / 8,
-            LirTy::Float { bits } => (*bits as u32) / 8,
+            LirTy::Float { kind } => kind.bits() / 8,
             LirTy::Ptr { .. } => 8,
             // A slice value is a pointer and a `u64` length.
             LirTy::Slice { .. } => 16,
@@ -93,7 +105,7 @@ impl LirTy {
             LirTy::Unit => 1,
             LirTy::Bool => 1,
             LirTy::Int { bits, .. } => std::cmp::max(1, (*bits as u32) / 8),
-            LirTy::Float { bits } => (*bits as u32) / 8,
+            LirTy::Float { kind } => kind.bits() / 8,
             LirTy::Ptr { .. } | LirTy::Fn { .. } => 8,
             LirTy::Slice { .. } => 8,
             LirTy::Arr { elem, .. } => elem.align()?,
@@ -129,8 +141,12 @@ impl LirTy {
                 64 => "uint64_t".into(),
                 _ => "uint8_t".into(),
             },
-            LirTy::Float { bits: 32 } => "float".into(),
-            LirTy::Float { .. } => "double".into(),
+            LirTy::Float { kind } => match kind {
+                FloatTy::F16 => "_Float16".into(),
+                FloatTy::BF16 => "__bf16".into(),
+                FloatTy::F32 => "float".into(),
+                FloatTy::F64 => "double".into(),
+            },
             LirTy::Ptr { to, .. } => format!("{}*", to.c_name()),
             // A slice crosses the C boundary as its two words.
             LirTy::Slice { .. } => "lat_slice".into(),
