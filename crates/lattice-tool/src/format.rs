@@ -3,7 +3,11 @@
 //! Formatting works on the **token stream**, not on the AST, so it can never
 //! change meaning: it decides only where whitespace goes. The rules are fixed and
 //! documented, which is what makes `format(format(x)) == format(x)` a property
-//! rather than a hope.
+//! rather than a hope. Comments are not tokens (the lexer skips them), so they
+//! are re-emitted from the gaps between token spans: a trailing comment stays
+//! on its token's line, the rest keep their own lines (and one blank line of
+//! separation where the source had one). A formatter must never delete
+//! documentation to move whitespace around.
 //!
 //! The one exception is opt-in: `--sizes` also rewrites a numeric literal to
 //! its suffixed spelling (`1000` → `1K`, `1048576` → `1MiB`). That changes the
@@ -188,7 +192,46 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
         }
     };
 
+    // Comments live in the gaps between token spans (the lexer skips
+    // them); `prev_end` walks those gaps so each comment is re-emitted
+    // where it stood. `after_trailing_comment` forces the next token onto
+    // a fresh line, since a trailing comment eats the rest of its own.
+    let mut prev_end = 0usize;
+    let mut after_trailing_comment = false;
     for tok in &toks {
+        let gap_end = (tok.span.start as usize).min(src.len()).max(prev_end);
+        let gap = &src[prev_end.min(src.len())..gap_end];
+        prev_end = (tok.span.end as usize).max(prev_end);
+        let mut rest = gap;
+        let mut newline_before = false;
+        while let Some(at) = rest.find("//") {
+            let before = &rest[..at];
+            let newlines = before.matches('\n').count();
+            newline_before = newline_before || newlines > 0;
+            let line_end = rest[at..].find('\n').map(|i| at + i).unwrap_or(rest.len());
+            let text = rest[at..line_end].trim_end();
+            if prev.is_some() && !at_line_start && !newline_before {
+                // Trailing comment on the previous token's line.
+                out.push(' ');
+                out.push_str(text);
+                after_trailing_comment = true;
+            } else {
+                if !at_line_start {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+                if newlines >= 2 && !out.is_empty() {
+                    out.push('\n');
+                }
+                push_indent(&mut out, &mut at_line_start, indent);
+                out.push_str(text);
+                out.push('\n');
+                at_line_start = true;
+                after_trailing_comment = false;
+            }
+            newline_before = false;
+            rest = &rest[line_end..];
+        }
         let Some(text) = spell(tok, opts) else {
             continue;
         };
@@ -203,6 +246,13 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
                 at_line_start = true;
             }
             indent = indent.saturating_sub(1);
+        }
+        if after_trailing_comment {
+            if !at_line_start {
+                out.push('\n');
+                at_line_start = true;
+            }
+            after_trailing_comment = false;
         }
         push_indent(&mut out, &mut at_line_start, indent);
 
@@ -359,6 +409,17 @@ mod tests {
         let twice = format_source_with(&out, opts).text;
         assert_eq!(twice, out);
         assert!(is_canonical_with(&out, opts));
+    }
+
+    #[test]
+    fn comments_survive_formatting() {
+        let src = "//! Module doc.\n\n/// Adds one.\npub fn inc(x: u64) -> u64 {\n    // inner\n    x+1 // trailing\n}\n";
+        let out = format_source(src).text;
+        assert!(out.contains("//! Module doc."), "{out}");
+        assert!(out.contains("/// Adds one."), "{out}");
+        assert!(out.contains("// inner"), "{out}");
+        assert!(out.contains("x + 1 // trailing"), "{out}");
+        assert_eq!(format_source(&out).text, out, "idempotent with comments");
     }
 
     #[test]
