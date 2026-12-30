@@ -248,3 +248,29 @@ fn signed_zero_survives_a_move() {
         native_ok(name, &src);
     }
 }
+
+const ROUNDING: &str = "    let a: f64 = -1.5;\n    let p: f64 = 2.75;\n    let mut bad: i64 = 0;\n    if a.floor() != -2.0 { bad += 1; }\n    if a.ceil() != -1.0 { bad += 1; }\n    if a.trunc() != -1.0 { bad += 1; }\n    if p.floor() != 2.0 { bad += 1; }\n    if p.ceil() != 3.0 { bad += 1; }\n    if p.trunc() != 2.0 { bad += 1; }\n    bad";
+const ROUNDING_WIDTHS: &str = "    let a: f32 = -1.5f32;\n    let b: f16 = 1.75f16;\n    let c: bf16 = -1.5bf16;\n    let mut bad: i64 = 0;\n    if a.floor() != -2.0f32 { bad += 1; }\n    if a.trunc() != -1.0f32 { bad += 1; }\n    if b.floor() != 1.0f16 { bad += 1; }\n    if b.ceil() != 2.0f16 { bad += 1; }\n    if c.ceil() != -1.0bf16 { bad += 1; }\n    if c.floor() != -2.0bf16 { bad += 1; }\n    bad";
+const ROUNDING_NAN: &str =
+    "    let m: f64 = 1.0e300;\n    let i: f64 = m * m;\n    let n: f64 = i - i;\n    if n.floor() == n.floor() { 1 } else { 0 }";
+
+#[test]
+fn floor_ceil_trunc_are_methods_on_both_legs() {
+    // §5 float ops at the surface (D-49): x.floor()/ceil()/trunc() lower to
+    // the FFloor/FCeil/FTrunc Core ops the op-matrix already checks, so the
+    // pin here is the surface form itself, on both executors.
+    run_ok("rounding-methods", &prog(ROUNDING));
+    native_ok("rounding-methods", &prog(ROUNDING));
+}
+
+#[test]
+fn floor_ceil_trunc_keep_the_receiver_width() {
+    run_ok("rounding-widths", &prog(ROUNDING_WIDTHS));
+    native_ok("rounding-widths", &prog(ROUNDING_WIDTHS));
+}
+
+#[test]
+fn rounding_a_nan_stays_a_nan() {
+    run_ok("rounding-nan", &prog(ROUNDING_NAN));
+    native_ok("rounding-nan", &prog(ROUNDING_NAN));
+}

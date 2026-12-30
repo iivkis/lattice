@@ -18633,6 +18633,9 @@ impl<'a> Lowerer<'a> {
                     | "with"
                     | "sqrt"
                     | "abs"
+                    | "floor"
+                    | "ceil"
+                    | "trunc"
                     | "close"
                     | "drop"
                     | "expose_raw"
@@ -18942,6 +18945,19 @@ impl<'a> Lowerer<'a> {
             }
             "abs" => {
                 let v = self.emit(Op::FAbs(float_of(&r.ty)), vec![base], vec![]);
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: r.ty,
+                    label,
+                })
+            }
+            "floor" | "ceil" | "trunc" => {
+                let op = match name {
+                    "floor" => Op::FFloor(float_of(&r.ty)),
+                    "ceil" => Op::FCeil(float_of(&r.ty)),
+                    _ => Op::FTrunc(float_of(&r.ty)),
+                };
+                let v = self.emit(op, vec![base], vec![]);
                 Ok(Typed {
                     op: Operand::Value(v),
                     ty: r.ty,
