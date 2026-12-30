@@ -183,8 +183,8 @@ clang driver. The local check in `STATUS.md` used the installed clang-compatible
 driver (in this snapshot `clang 22.1.8`, the `ziglang` bootstrap); `llvm-as` was
 absent and is optional. An older snapshot used `clang 18.1.6`, which is history,
 not a claim about the current host. On the current host, `lat conformance --op-matrix all` compares
-**14161** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
-compares **14623** cases, including 36 ordered scalar reduction γ-samples.
+**27510** strict cases with LLVM (`green`, exit 0), and `--fp-mode fast`
+compares **28434** cases, including 72 ordered scalar reduction γ-samples.
 Without clang the required native side is reported as `unchecked` (exit 3).
 These are host measurements, not a claim of complete §11.4/§16 conformance.
 

@@ -733,6 +733,31 @@ fn int_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) 
                     got.ok(),
                 );
             }
+            // Bitwise logic and the select family (min/max/mid): single
+            // instructions in both executors that the matrix never
+            // enumerated — a gap in coverage, not a proof (D-11 audit,
+            // 2026-12-30). References are the mathematical operations
+            // on the typed values; `mid` is the floor midpoint, which
+            // is what `(a & b) + ((a ^ b) >> 1)` computes.
+            for (op, want) in [
+                ("bit:And", wrap(x & y, bits, signed)),
+                ("bit:Or", wrap(x | y, bits, signed)),
+                ("bit:Xor", wrap(x ^ y, bits, signed)),
+                ("min", x.min(y)),
+                ("max", x.max(y)),
+                ("mid", (x + y) >> 1),
+            ] {
+                let got = bin_op(op, &ty, &Value::Int(x), &Value::Int(y));
+                record_int(
+                    report,
+                    native,
+                    Op::Bin(op, ty.clone()),
+                    name.clone(),
+                    IntInput::ints(x, y),
+                    Some(want),
+                    got.ok(),
+                );
+            }
         }
     }
 }
@@ -791,6 +816,54 @@ fn int_cmp_family(report: &mut Report, native: &mut Native, bits: u8, signed: bo
 /// agree below `2^(w-1)` and disagree everywhere above it, and an unsigned `>>`
 /// lowered as `ashr` answers `-1` for `u64::MAX >> 1` instead of `2^63-1`. The
 /// shift amounts stay below the width, where both backends define the result.
+/// Integer negation over the edge operands.
+///
+/// `negTrap` is the checked form: the reference is the mathematical
+/// negation kept iff it fits the type (`MIN` for a signed type, only 0
+/// for an unsigned one). Plain `neg` is not rowed: the pipeline's
+/// fail-closed sweep marks every uncertified `Neg` as a trap, so plain
+/// `neg` never reaches LIR — and at `MIN` the executors would disagree
+/// on it if it did (VM traps, emitter wraps). `negNocheck` is fed only
+/// values the certificate allows, mirroring the arithmetic rows.
+fn int_neg_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) {
+    let ty = int(bits, signed);
+    let name = format!("{}{bits}", if signed { "i" } else { "u" });
+    let (lo, hi) = int_bounds(bits, signed);
+    for &x in &int_edges(bits, signed) {
+        let negated = -x;
+        let fits = (lo..=hi).contains(&negated);
+        let input = IntInput {
+            shown: vec![x.to_string()],
+            raw: (x as u64, 0),
+        };
+        let got = un_op("negTrap", &ty, &Value::Int(x));
+        record_int(
+            report,
+            native,
+            Op::Un("negTrap", ty.clone()),
+            name.clone(),
+            IntInput {
+                shown: input.shown.clone(),
+                raw: input.raw,
+            },
+            fits.then_some(negated),
+            got.ok(),
+        );
+        if fits {
+            let got = un_op("negNocheck", &ty, &Value::Int(x));
+            record_int(
+                report,
+                native,
+                Op::Un("negNocheck", ty.clone()),
+                name.clone(),
+                input,
+                Some(negated),
+                got.ok(),
+            );
+        }
+    }
+}
+
 fn int_shift_family(report: &mut Report, native: &mut Native, bits: u8, signed: bool) {
     let ty = int(bits, signed);
     let name = format!("{}{bits}", if signed { "i" } else { "u" });
@@ -927,6 +1000,82 @@ fn int_to_float_family(report: &mut Report, native: &mut Native) {
 /// overflow the target width (no intermediate overflow) are outside the bound's
 /// hypotheses and are not sampled. The overflow limit is `MAX·(1−u)`: values
 /// above it may round to infinity.
+/// float→float casts over the edge operands (§11.4 casts).
+///
+/// The reference rounds once from `f64` — for `f32` targets by the
+/// host's own correctly-rounded conversion, for the 16-bit formats by
+/// `FloatTy::round`. The VM spells its cast the same way; the rows
+/// exist to pin the *native* lowering, where a double rounding
+/// through an intermediate format (or an `f32` detour that is exact
+/// for one pair and lossy for another) would diverge.
+fn float_cast_family(report: &mut Report, native: &mut Native) {
+    for src in FLOAT_KINDS {
+        for dst in FLOAT_KINDS {
+            if src == dst {
+                continue;
+            }
+            let from = LirTy::float(src);
+            let to = LirTy::float(dst);
+            for &x in &float_edges(src) {
+                let want = match dst {
+                    FloatTy::F32 => x as f32 as f64,
+                    FloatTy::F64 => x,
+                    other => other.round(x),
+                };
+                let got = cast_op(&from, &to, &Value::float(x));
+                record_float(
+                    report,
+                    native,
+                    Op::Cast(from.clone(), to.clone()),
+                    src,
+                    vec![x],
+                    want,
+                    got.ok(),
+                );
+            }
+        }
+    }
+}
+
+/// int→int casts over the edge operands.
+///
+/// The reference is the mathematical operand truncated to the target
+/// width — a cast truncates (`wrap`), it never checks, which is what
+/// distinguishes it from an arithmetic overflow. Source-level
+/// narrowing casts are contractual (D-58 audit), but at LIR level the
+/// instruction is total, and §11.4 casts cover it.
+fn int_cast_family(report: &mut Report, native: &mut Native) {
+    for (sb, ss) in CAST_INTS {
+        for (db, ds) in CAST_INTS {
+            if (sb, ss) == (db, ds) {
+                continue;
+            }
+            let from = int(sb, ss);
+            let to = int(db, ds);
+            let name = format!(
+                "{}{sb}->{}{db}",
+                if ss { "i" } else { "u" },
+                if ds { "i" } else { "u" }
+            );
+            for &x in &int_edges(sb, ss) {
+                let got = cast_op(&from, &to, &Value::Int(x));
+                record_int(
+                    report,
+                    native,
+                    Op::Cast(from.clone(), to.clone()),
+                    name.clone(),
+                    IntInput {
+                        shown: vec![x.to_string()],
+                        raw: (x as u64, 0),
+                    },
+                    Some(wrap(x, db, ds)),
+                    got.ok(),
+                );
+            }
+        }
+    }
+}
+
 fn fast_bound_family(report: &mut Report, native: &mut Native, kind: FloatTy) {
     let ty = LirTy::float(kind);
     let (u, min_normal, max_finite) = match kind {
@@ -1373,11 +1522,18 @@ fn run_with_toolchain(
     int_shift_family(&mut report, &mut native, 32, true);
     int_shift_family(&mut report, &mut native, 64, true);
     int_shift_family(&mut report, &mut native, 64, false);
+    int_neg_family(&mut report, &mut native, 8, true);
+    int_neg_family(&mut report, &mut native, 8, false);
+    int_neg_family(&mut report, &mut native, 32, true);
+    int_neg_family(&mut report, &mut native, 64, true);
+    int_neg_family(&mut report, &mut native, 64, false);
     cast_family(&mut report, &mut native, FloatTy::F64);
     cast_family(&mut report, &mut native, FloatTy::F32);
     cast_family(&mut report, &mut native, FloatTy::F16);
     cast_family(&mut report, &mut native, FloatTy::BF16);
     int_to_float_family(&mut report, &mut native);
+    float_cast_family(&mut report, &mut native);
+    int_cast_family(&mut report, &mut native);
     if mode == FpMode::Strict {
         strict_reduction_family(&mut report, &mut native);
     }

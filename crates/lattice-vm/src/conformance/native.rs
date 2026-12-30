@@ -559,6 +559,22 @@ impl Op {
     }
 
     fn guard(&self) -> Option<String> {
+        // Checked negation (`negTrap`) traps exactly where the
+        // mathematical negation leaves the type: `MIN` for a signed
+        // type, any non-zero for an unsigned one. Without the guard
+        // the harness would call the trap helper there and `llvm.trap`
+        // would kill the whole matrix process.
+        if let Op::Un(op, LirTy::Int { bits, signed }) = self {
+            if *op != "negTrap" {
+                return None;
+            }
+            let condition = if *signed {
+                format!("signed_value(x, {bits}) == INT{bits}_MIN")
+            } else {
+                format!("(x & UINT{bits}_MAX) != 0")
+            };
+            return Some(format!("        if ({condition}) {{ trap = 1; break; }}\n"));
+        }
         let Op::Bin(op, LirTy::Int { bits, signed }) = self else {
             return None;
         };

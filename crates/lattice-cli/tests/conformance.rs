@@ -15,8 +15,13 @@ use std::process::Command;
 /// more strict cells, plus the fast-bound and γ samples for the two formats.
 /// The numbers are pinned because "the matrix is green" means nothing if the
 /// matrix shrank: a cell that quietly disappears is a check that stopped happening.
-const CELLS_STRICT: usize = 26683;
-const CELLS_FAST: usize = 27607;
+///
+/// The D-11 audit (2026-12-30) added the families the matrix had never
+/// enumerated — bitwise logic and `min`/`max`/`mid` rows in the int family,
+/// the `negTrap`/`negNocheck` family, float→float casts and int→int casts:
+/// +827 cells in both modes (27510 strict, 28434 fast).
+const CELLS_STRICT: usize = 27510;
+const CELLS_FAST: usize = 28434;
 
 fn lat(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_lat"))
