@@ -1,18 +1,183 @@
 //! `core::hash` — deterministic structural hashing contracts (§12.1), and
 //! `fnv1a32`, the first pure algorithm of that section.
 
-use core::numeric::{wrapping_add_u32, wrapping_mul_u32};
+use core::numeric::{wrapping_add_u32, wrapping_mul_u32, wrapping_mul_u64};
 
 pub trait Hasher {
-    fn write_u64(self: &mut Self, v: u64) eff() cost(time <= 1, work <= 1, mem = 0);
-    fn write_i64(self: &mut Self, v: i64) eff() cost(time <= 1, work <= 1, mem = 0);
-    fn write_bytes(self: &mut Self, b: &[u8]) eff() cost(time <= 1, work <= 1, mem = 0);
+    fn write_u64(self: &mut Self, v: u64) eff() cost(time <= 8, work <= 8, mem = 0);
+    fn write_i64(self: &mut Self, v: i64) eff() cost(time <= 8, work <= 8, mem = 0);
+    fn write_bytes(self: &mut Self, b: &[u8])
+        eff() cost(time <= 16 * (b.len() + 1), work <= 16 * (b.len() + 1), mem = 0);
     fn finish(&self) -> u64 eff() cost(time <= 1, work <= 1, mem = 0);
 }
 
 pub trait Hash {
     fn hash[H: Hasher](&self, state: &mut H)
-        eff() cost(time <= 1, work <= 1, mem = 0);
+        eff() cost(time <= 16 * (size_of(Self) + 1), work <= 16 * (size_of(Self) + 1), mem = 0);
+}
+
+/// FNV-1a, 64-bit: the concrete `Hasher` of §12.1's hash-consistency axiom
+/// (`eq(a, b)` implies equal `finish`), and the hasher `HashMap` probes with.
+///
+/// Each write folds its input into the state with the FNV prime
+/// `1099511628211` modulo `2^64` — `wrapping_mul_u64`, because lattice
+/// arithmetic is checked and the reduction is the definition here, not an
+/// overflow. `write_i64` folds the two's-complement bit pattern, so equal
+/// integers hash equal on every executor, JIT included.
+#[derive(Free)]
+pub struct Fnv1a64 {
+    h: u64
+}
+
+impl Fnv1a64 {
+    fn new() -> own Fnv1a64
+        eff() cost(time <= 4, work <= 4, mem = 0)
+    {
+        Fnv1a64 { h: 14695981039346656037u64 }
+    }
+}
+
+impl Hasher for Fnv1a64 {
+    fn write_u64(self: &mut Self, v: u64)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        self.h = wrapping_mul_u64(self.h ^ v, 1099511628211u64);
+    }
+
+    fn write_i64(self: &mut Self, v: i64)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        self.h = wrapping_mul_u64(self.h ^ (v as u64), 1099511628211u64);
+    }
+
+    fn write_bytes(self: &mut Self, b: &[u8])
+        eff() cost(time <= 16 * (b.len() + 1), work <= 16 * (b.len() + 1), mem = 0)
+    {
+        let mut h = self.h;
+        let mut i = 0u64;
+        while i < b.len() {
+            h = wrapping_mul_u64(h ^ (b[i] as u64), 1099511628211u64);
+            i = i + 1u64;
+        }
+        self.h = h;
+    }
+
+    fn finish(&self) -> u64
+        eff() cost(time <= 1, work <= 1, mem = 0)
+    {
+        self.h
+    }
+}
+
+// -- `Hash` for the primitive types -------------------------------------------
+//
+// One write per value, at the widest word that holds it: the consistency
+// axiom needs equal values to finish equal, and nothing here distinguishes
+// spellings of the same number (`1u8` and `1u64` hash alike), which is the
+// hash-consistency direction that matters. Signed values go through
+// `write_i64` with their bit pattern reinterpreted, never an absolute value.
+
+/// Hash of a `u8`: one `write_u64` of the zero-extended byte.
+impl Hash for u8 {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_u64(self as u64);
+    }
+}
+
+/// Hash of a `u16`: one `write_u64` of the zero-extended word.
+impl Hash for u16 {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_u64(self as u64);
+    }
+}
+
+/// Hash of a `u32`: one `write_u64` of the zero-extended word.
+impl Hash for u32 {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_u64(self as u64);
+    }
+}
+
+/// Hash of a `u64`: one `write_u64`.
+impl Hash for u64 {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_u64(self);
+    }
+}
+
+/// Hash of an `i8`: one `write_i64` of the sign-extended value.
+impl Hash for i8 {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_i64(self as i64);
+    }
+}
+
+/// Hash of an `i16`: one `write_i64` of the sign-extended value.
+impl Hash for i16 {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_i64(self as i64);
+    }
+}
+
+/// Hash of an `i32`: one `write_i64` of the sign-extended value.
+impl Hash for i32 {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_i64(self as i64);
+    }
+}
+
+/// Hash of an `i64`: one `write_i64`.
+impl Hash for i64 {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_i64(self);
+    }
+}
+
+/// Hash of a `bool`: one `write_u64`, `1` for `true`, `0` for `false`.
+impl Hash for bool {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_u64(self as u64);
+    }
+}
+
+/// Hash of a `char`: one `write_u64` of its Unicode scalar value.
+impl Hash for char {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 8, work <= 8, mem = 0)
+    {
+        state.write_u64(self as u32 as u64);
+    }
+}
+
+/// Hash of an owned text buffer: its bytes.
+///
+/// The length is not written separately: `write_bytes` folds byte by byte,
+/// and a prefix of a longer string is a different fold state, so equal
+/// strings hash equal and the axiom holds.
+impl Hash for String {
+    fn hash[H: Hasher](&self, state: &mut H)
+        eff() cost(time <= 16 * (size_of(Self) + 1), work <= 16 * (size_of(Self) + 1), mem = 0)
+    {
+        state.write_bytes(self.as_bytes());
+    }
 }
 
 /// FNV-1a, 32-bit (§12.1: "`fnv1a32`, `crc32`, `sha256` … pure Rust in `core`").

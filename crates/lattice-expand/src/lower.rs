@@ -16471,6 +16471,13 @@ impl<'a> Lowerer<'a> {
                 }
             }
             "as_str" => builtin("__lat_str_as_str", vec![ops[0]], str_ref()),
+            // §12.2 `String::as_bytes(&self) -> &[u8]`: the same view as
+            // `as_str`, with the byte kind in the type (and in the VM value).
+            "as_bytes" => builtin(
+                "__lat_str_as_bytes",
+                vec![ops[0]],
+                slice_view_ty(path_type("u8", span), span),
+            ),
             "push_str" => {
                 if ops.len() != 2 {
                     return Err(Diagnostic::new(
@@ -18676,6 +18683,27 @@ impl<'a> Lowerer<'a> {
                 {
                     continue;
                 }
+                // A *standard* trait whose declaration reached the program
+                // by linking (a call on a compiler type named it) is
+                // discharged for compiler-owned types by construction:
+                // their impls are library bodies landed beside the
+                // declaration or synthesized operations (`i64: Default`
+                // has no item), so `trait_impls` can never show them.
+                // Nominal types still need a landed impl.
+                let standard = self
+                    .table
+                    .trait_methods
+                    .get(&trait_name)
+                    .is_some_and(|methods| {
+                        methods.keys().next().is_some_and(|method| {
+                            self.table.standard_trait(&trait_name, method).is_some()
+                        })
+                    });
+                if standard
+                    && (scalar_primitive(&actual).is_some() || self.compiler_owned_head(&head))
+                {
+                    continue;
+                }
                 return Err(Diagnostic::new(
                     ErrorCode::Type,
                     span,
@@ -19391,6 +19419,27 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// Whether `head` names a type the compiler owns (a builtin container
+    /// or a foreign/opaque handle): its trait impls are library bodies or
+    /// synthesized operations, never program items.
+    fn compiler_owned_head(&self, head: &str) -> bool {
+        matches!(
+            head,
+            "String"
+                | "Vec"
+                | "VecDeque"
+                | "Box"
+                | "StringBuf"
+                | "ByteBuf"
+                | "DynVec"
+                | "Arr"
+                | "Bytes"
+                | "Option"
+                | "Result"
+        ) || self.table.foreign.contains_key(head)
+            || self.table.opaque.contains_key(head)
+    }
+
     fn method_signature(&self, recv: &Type, name: &str) -> Option<FnSignature> {
         // A `some`-typed receiver (D-118): the hidden parameter's only
         // door is its bound, in any function. Asking the concrete
@@ -19420,19 +19469,71 @@ impl<'a> Lowerer<'a> {
                 "clone" => Some("Clone"),
                 "eq" => Some("Eq"),
                 "cmp" => Some("Ord"),
+                "hash" => Some("Hash"),
                 _ => None,
             };
             if let Some(sig) = tr.and_then(|tr| self.table.standard_trait(tr, name)) {
+                // The call resolves through the trait declaration; record
+                // its key so the linking round lands the impl body
+                // (`impl Hash for u64` in `core::hash`) beside it.
+                self.table.record_trait_key(&sig.symbol);
                 return Some(sig.clone());
             }
         }
         if let Some(bounds) = self.generic_bounds.get(&head) {
             for tr in bounds {
-                if let Some(sig) = self
-                    .table
-                    .trait_method(tr, name)
-                    .or_else(|| self.table.standard_trait(tr, name))
+                if let Some(sig) = self.table.trait_method(tr, name) {
+                    return Some(sig.clone());
+                }
+                if let Some(sig) = self.table.standard_trait(tr, name) {
+                    // Instantiating this call at a concrete compiler type
+                    // (`digest(41u64)`) dispatches to a library impl body
+                    // (`impl Hash for u64`): record the trait key so the
+                    // impl is linked (monomorphisation demands the
+                    // template at closing). Landing the declaration
+                    // activates bound checking for the trait, which
+                    // `check_generic_bounds` discharges for compiler-owned
+                    // types whose impls are synthesized without items.
+                    self.table.record_trait_key(&sig.symbol);
+                    return Some(sig.clone());
+                }
+            }
+        }
+        // A trait method on a compiler-owned type (`"abc".hash(..)` on a
+        // `String`, `v.hash(..)` on a `Vec`): no program impl can be in the
+        // table before linking, so the trait the program imported is the
+        // resolution path — the signature is the trait's, and recording
+        // its key lands the impl beside the declaration (`record_trait_key`).
+        // Restricted to receiver shapes the compiler owns; a nominal type's
+        // missing method stays unknown-name, not a fabricated trait call.
+        let compiler_owned = scalar_primitive(recv).is_some() || self.compiler_owned_head(&head);
+        if compiler_owned {
+            let root = Vec::new();
+            let mut owners: Vec<String> = Vec::new();
+            for u in self
+                .table
+                .uses
+                .get(&self.module)
+                .into_iter()
+                .flatten()
+                .chain(self.table.uses.get(&root).into_iter().flatten())
+            {
+                if !u.group.is_empty() {
+                    // `use core::hash::{Hash, Hasher}`: the trait names are
+                    // the group; the path is their module.
+                    owners.extend(u.group.iter().map(|i| i.name.clone()));
+                } else if let Some(owner) = u
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.segments.last())
+                    .map(|i| i.name.clone())
                 {
+                    owners.push(owner);
+                }
+            }
+            for owner in &owners {
+                if let Some(sig) = self.table.standard_trait(owner, name) {
+                    self.table.record_trait_key(&sig.symbol);
                     return Some(sig.clone());
                 }
             }
@@ -20321,6 +20422,7 @@ impl<'a> Lowerer<'a> {
                     | "is_some"
                     | "is_none"
                     | "as_str"
+                    | "as_bytes"
                     | "cmp"
             );
         if sig.is_none()
@@ -20467,7 +20569,18 @@ impl<'a> Lowerer<'a> {
                         self.table.trait_methods.contains_key(owner)
                             || self.table.standard_trait(owner, name).is_some()
                     });
-                let target = if parameter_receiver || sig.symbol.starts_with("core::") {
+                // A stdlib trait *declaration* signature (`core::hash::Hash::hash`)
+                // is not a runtime symbol, so the call is emitted on the
+                // receiver head; an *impl* signature from the same module
+                // (`core::hash::u64::hash`) is a real function and keeps its
+                // symbol — conflating the two made `u64.hash(..)` emit the
+                // unresolvable `u64::hash` target (Phase C).
+                let trait_decl_sig = sig.symbol.starts_with("core::")
+                    && sig.owner.as_ref().is_some_and(|owner| {
+                        self.table.trait_methods.contains_key(owner)
+                            || self.table.standard_trait(owner, name).is_some()
+                    });
+                let target = if parameter_receiver || trait_decl_sig {
                     format!("{head}::{name}")
                 } else {
                     sig.symbol.clone()
@@ -20592,6 +20705,44 @@ impl<'a> Lowerer<'a> {
                         label,
                     })
                 }
+            }
+            "as_bytes" => {
+                // `&str::as_bytes(&self) -> &[u8]` (§12.2): the text view
+                // re-tagged as bytes. The value already carries (ptr, len);
+                // `SliceAt` re-emits it from its own pointer with the byte
+                // kind in the result type, so the VM value's text bit and
+                // the static type agree (D-01.4).
+                if ops.len() != 1 {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`as_bytes` takes no arguments",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let length = self.emit(Op::Len, vec![base], vec![]);
+                let zero = self.const_operand(0, path_type("u64", span));
+                let data = self.emit_typed(
+                    Op::SliceAt { ty: "u8".into() },
+                    vec![base, zero, length],
+                    Vec::new(),
+                    slice_view_ty(path_type("u8", span), span),
+                );
+                Ok(Typed {
+                    op: Operand::Value(data),
+                    ty: Type::new(
+                        TypeKind::Borrow {
+                            lifetime: None,
+                            mutable: false,
+                            inner: Box::new(Type::new(
+                                TypeKind::Slice(Box::new(path_type("u8", span))),
+                                span,
+                            )),
+                        },
+                        span,
+                    ),
+                    label,
+                })
             }
             "with" => {
                 let elem_ty = elem_of(&r.ty).unwrap_or_else(|| path_type("?", span));

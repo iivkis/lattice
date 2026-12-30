@@ -2654,6 +2654,7 @@ pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, Er
     for f in &prog.functions {
         functions.push(erase_fn(f, opts, &mut report));
     }
+    resolve_short_targets(&mut functions);
     let exports = crate::exports::ExportTable::build(&functions, opts);
     let mut program = LirProgram {
         functions,
@@ -2669,6 +2670,54 @@ pub fn erase_program(prog: &CoreProgram, opts: &EraseOptions) -> (LirProgram, Er
     // carry a program without carrying the frontend (`lattice_lir::payload`).
     program.resolve_aggregates();
     (program, report)
+}
+
+/// Short method targets (`Fnv1a64::write_u64`, `u64::hash`) are emitted by
+/// lowering/monomorphisation when the concrete impl lives in a stdlib
+/// module: the runtime symbol is qualified (`core::hash::Fnv1a64::write_u64`)
+/// and no backend resolved the short form, so the call died with
+/// `no such function` (Phase C). Resolve each call target that is not
+/// already a function name to the unique function whose name (before any
+/// `@` specialization suffix) ends with `::{target}`; ambiguous or
+/// unmatched targets are left untouched so they fail loudly at the backend
+/// that cannot resolve them.
+fn resolve_short_targets(functions: &mut [LirFn]) {
+    let names: Vec<String> = functions.iter().map(|f| f.name.clone()).collect();
+    let known: BTreeSet<&str> = names.iter().map(String::as_str).collect();
+    for f in functions.iter_mut() {
+        for region in &mut f.regions {
+            for ins in &mut region.instrs {
+                let target = match ins {
+                    LirInstr::Call { target, .. } => target,
+                    _ => continue,
+                };
+                if known.contains(target.as_str())
+                    || !target.contains("::")
+                    || target.starts_with("__lat")
+                    || target.starts_with("cap:")
+                    || target.starts_with("fnptr")
+                    || target.starts_with('#')
+                {
+                    continue;
+                }
+                let suffix = format!("::{target}");
+                let mut found: Option<String> = None;
+                for name in &names {
+                    let base = name.split('@').next().unwrap_or(name);
+                    if base.ends_with(&suffix) {
+                        if found.is_some() {
+                            found = None;
+                            break;
+                        }
+                        found = Some(name.clone());
+                    }
+                }
+                if let Some(full) = found {
+                    *target = full;
+                }
+            }
+        }
+    }
 }
 
 fn erasure_diagnostic(function: &str, message: impl Into<String>) -> Diagnostic {

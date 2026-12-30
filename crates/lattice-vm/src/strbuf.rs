@@ -413,8 +413,12 @@ pub fn execute(
         }
         // `String::as_str()` (§12.2) is a view on the object's bytes: the address
         // of the payload and its count, with no copy (D-01.5).
-        "as_str" => {
+        "as_str" | "as_bytes" => {
             require(args, 1, operation)?;
+            // §12.2: `as_str` and `as_bytes` are the same view with opposite
+            // kinds; the kind rides in the value because the reflect layer
+            // materialises by it (D-01.4).
+            let text = operation == "as_str";
             match &args[0] {
                 Value::Ptr(ptr) => {
                     let len = read_u64(host, *ptr, LEN_OFFSET)?;
@@ -422,7 +426,7 @@ pub fn execute(
                     Ok(DerivedResult::plain(Value::Slice {
                         ptr: data,
                         len,
-                        text: true,
+                        text,
                     }))
                 }
                 // A copy-valued string has no address of its own, so the view
@@ -432,11 +436,7 @@ pub fn execute(
                     let len = bytes.len() as u64;
                     let ptr = host.arena_mut().alloc(bytes.len().max(1))?;
                     host.arena_mut().write(ptr, 0, &bytes)?;
-                    Ok(DerivedResult::plain(Value::Slice {
-                        ptr,
-                        len,
-                        text: true,
-                    }))
+                    Ok(DerivedResult::plain(Value::Slice { ptr, len, text }))
                 }
             }
         }

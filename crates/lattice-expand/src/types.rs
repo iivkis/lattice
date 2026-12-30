@@ -1492,7 +1492,27 @@ impl TypeTable {
 
     pub fn standard_trait(&self, owner: &str, name: &str) -> Option<&'static FnSignature> {
         // A trait method is a declaration the impl supplies, not a linked body.
+        // Pure lookup. Recording the trait's key here would land the
+        // declaration for every *probe* (bound discharges, derived-impl
+        // closing), and a landed declaration activates bound checking
+        // for impls the compiler synthesizes without items — `i64:
+        // Default` has no `impl` item to show, so the check would answer
+        // `TRAIT_IMPL_MISSING` for a satisfied bound. The key is recorded
+        // where a call on a compiler-owned receiver actually resolves
+        // through the trait (`record_trait_key`, from the call sites in
+        // `method_signature`): that call needs the impl body linked.
         standard_signatures().get(&format!("{owner}::{name}"))
+    }
+
+    /// Record the declaration key behind a trait-method symbol
+    /// (`core::hash::Hash` for `core::hash::Hash::hash`) so the linking
+    /// round lands the trait and the impls beside it. Called only where
+    /// a call on a compiler-owned receiver resolved through the trait
+    /// declaration — see `standard_trait` for why probes must not.
+    pub fn record_trait_key(&self, symbol: &str) {
+        if let Some((head, _)) = symbol.rsplit_once("::") {
+            self.resolved_standard.borrow_mut().insert(head.to_string());
+        }
     }
 
     /// The keys of every standard declaration available to a program, in key
@@ -2121,6 +2141,46 @@ fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<Strin
                         );
                         out.insert(symbol, sig.clone());
                         out.entry(format!("{owner}::{name}")).or_insert(sig);
+                    }
+                }
+            }
+            ItemKind::Impl(im) => {
+                // An inherent method (`Fnv1a64::new`, `HashMap::insert`) is a
+                // callable library symbol like any free function: without a
+                // signature here, `Type::method()` in a program is
+                // `E1004/UNKNOWN_NAME` even though the body sits in the
+                // library file. Trait impls register nothing — their methods
+                // are already keyed by the trait declaration above, and the
+                // implementing type supplies the body once linked.
+                if im.trait_ref.is_none() {
+                    // The impl's generics belong to every method signature:
+                    // `impl[K, V] PairMap` makes `new` generic in K and V.
+                    let owner = match &im.self_ty.kind {
+                        TypeKind::Own(inner) => head_name(inner),
+                        TypeKind::Borrow { inner, .. } => head_name(inner),
+                        _ => head_name(&im.self_ty),
+                    };
+                    for item in &im.items {
+                        if let ImplItem::Fn(f) = item {
+                            let name = f.name.name.clone();
+                            let symbol = format!("{module}::{owner}::{name}");
+                            let mut generics = im.generics.params.clone();
+                            generics.extend(f.generics.params.iter().cloned());
+                            let generics = Generics {
+                                params: generics,
+                                span: f.generics.span,
+                            };
+                            let sig = FnSignature::new_with_clauses(
+                                &generics,
+                                &f.params,
+                                &f.ret,
+                                &f.clauses,
+                                Some(owner.clone()),
+                                symbol.clone(),
+                            );
+                            out.entry(symbol).or_insert(sig.clone());
+                            out.entry(format!("{owner}::{name}")).or_insert(sig);
+                        }
                     }
                 }
             }

@@ -300,6 +300,33 @@ struct Monomorphiser {
 }
 
 impl Monomorphiser {
+    /// The template a call target names: exact first, then the unique
+    /// qualified name ending in `::{target}`.
+    ///
+    /// A trait method on a parameter receiver is emitted short
+    /// (`T::hash`, rewritten to `u64::hash` when the caller closes)
+    /// while the impl template lives qualified
+    /// (`core::hash::u64::hash`): the eraser resolves short targets for
+    /// concrete functions, but a template is emitted only when
+    /// instantiated, so the short form must demand here. Ambiguous
+    /// short names stay unresolved.
+    fn template_for(&self, target: &str) -> Option<(String, Template)> {
+        if let Some(template) = self.templates.get(target) {
+            return Some((target.to_string(), template.clone()));
+        }
+        let suffix = format!("::{target}");
+        let mut found: Option<(String, Template)> = None;
+        for (name, template) in &self.templates {
+            if name.ends_with(&suffix) {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((name.clone(), template.clone()));
+            }
+        }
+        found
+    }
+
     fn rewrite_calls(&mut self, function: &mut CoreFn) {
         for region in &mut function.regions {
             for ins in &mut region.instrs {
@@ -347,7 +374,7 @@ impl Monomorphiser {
                         }
                     }
                 }
-                let Some(template) = self.templates.get(&target).cloned() else {
+                let Some((template_name, template)) = self.template_for(&target) else {
                     continue;
                 };
                 let Some(signature) = ins.signature.clone() else {
@@ -375,7 +402,7 @@ impl Monomorphiser {
                 if !self.args_are_closed(&template, &args) {
                     continue;
                 }
-                if let Some(instance) = self.instantiate(&target, &args) {
+                if let Some(instance) = self.instantiate(&template_name, &args) {
                     if let Op::Call {
                         target: CallTarget::Builtin(target),
                         ..

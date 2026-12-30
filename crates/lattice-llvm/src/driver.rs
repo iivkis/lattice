@@ -226,6 +226,10 @@ LatView lat_str_as_str(void *s) {
   return view;
 }
 
+/* `String::as_bytes()` (§12.2): the same view; the kind is in the static
+   type, the bytes are the object's bytes either way. */
+LatView lat_str_as_bytes(void *s) { return lat_str_as_str(s); }
+
 /* `StringBuf[cap]::from_str`: the destination is a fixed-capacity block, so the
    bytes go `shift` bytes past its own length header and the answer is the copied
    length, or UINT64_MAX when the source does not fit. */

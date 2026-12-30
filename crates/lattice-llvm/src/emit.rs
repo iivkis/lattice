@@ -2368,9 +2368,17 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
-        "as_str" => match arg(0) {
+        "as_str" | "as_bytes" => match arg(0) {
             Some(a) => (
-                e.need_intrinsic("lat_str_as_str", "{ ptr, i64 }", &["ptr"]),
+                e.need_intrinsic(
+                    if operation == "as_bytes" {
+                        "lat_str_as_bytes"
+                    } else {
+                        "lat_str_as_str"
+                    },
+                    "{ ptr, i64 }",
+                    &["ptr"],
+                ),
                 "{ ptr, i64 }",
                 vec![a],
             ),
