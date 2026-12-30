@@ -2556,9 +2556,9 @@ fn translate_term(
             )
         }
         Terminator::Unreachable => LirTerm::Unreachable,
-        Terminator::Suspend(target) => LirTerm::Jmp {
+        Terminator::Suspend(target, args) => LirTerm::Suspend {
             target: *target,
-            args: Vec::new(),
+            args: args_to(*target, args),
         },
         Terminator::FoldBrk(t) | Terminator::ParJoin(t) => LirTerm::Jmp {
             target: *t,
@@ -2574,7 +2574,7 @@ fn state_machines(f: &LirFn, core: &CoreFn) -> Vec<LirFn> {
         .regions
         .iter()
         .filter_map(|r| match r.term {
-            Terminator::Suspend(t) => Some(t),
+            Terminator::Suspend(t, _) => Some(t),
             _ => None,
         })
         .collect();
@@ -2593,11 +2593,18 @@ fn state_machines(f: &LirFn, core: &CoreFn) -> Vec<LirFn> {
         }
     }
     let mut polls = vec![LirFn {
-        name: format!("{}$poll", f.name),
+        // The poll function keeps the original name: entry lookup (`main`)
+        // and call targets resolve by it, and `is_poll` distinguishes it
+        // (renaming to `$poll` broke entry resolution, D-104 phase 2).
+        name: f.name.clone(),
         core_hash: f.core_hash.clone(),
         hash: Hash::zero(),
         params: f.params.clone(),
-        rets: vec![LirTy::u64()],
+        // The poll function keeps the original result types: `Ret` is Ready
+        // with typed values, `Suspend` is Pending with resume inputs
+        // (D-104 phase 2). Encoding Ready as one u64 state word was the
+        // sketch this replaces.
+        rets: f.rets.clone(),
         entry: f.entry,
         regions: f.regions.clone(),
         is_poll: true,
@@ -2834,11 +2841,13 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 LirTerm::Jmp { target, args } => {
                     check_edge(*target, args, "jump")?;
                 }
+                LirTerm::Suspend { target, args } => {
+                    check_edge(*target, args, "suspend")?;
+                }
                 LirTerm::Ret(values, _) => {
                     check_lir_values(defined, &f.name, r.id, values.iter().copied(), "return")?;
-                    // Generated poll functions retain the original region bodies
-                    // but expose an encoded-state return ABI, so their original
-                    // return lists are intentionally not the poll signature.
+                    // Generated poll functions retain the original regions and
+                    // result types: `Ret` is Ready, `Suspend` is Pending.
                     if !poll && reachable.contains(&r.id) && values.len() != f.rets.len() {
                         return Err(erasure_diagnostic(
                             &f.name,
@@ -3181,7 +3190,7 @@ mod tests {
             rets: vec![crate::test_type("u32")],
             entry: 0,
             regions: vec![
-                region(0, vec![], Terminator::Suspend(1)),
+                region(0, vec![], Terminator::Suspend(1, Vec::new())),
                 CoreRegion {
                     id: 1,
                     label: "resume".into(),
@@ -3197,7 +3206,7 @@ mod tests {
         let mut report = EraseReport::default();
         let lir = erase_fn(&f, &EraseOptions::default(), &mut report);
         assert!(lir.is_poll);
-        assert_eq!(lir.name, "fetch$poll");
+        assert_eq!(lir.name, "fetch", "the poll function keeps the name");
         assert_eq!(report.poll_functions, 1);
         assert_eq!(
             lir.state_slots.len(),
@@ -3206,8 +3215,12 @@ mod tests {
         );
         assert_eq!(
             lir.rets,
-            vec![LirTy::u64()],
-            "poll returns an encoded state"
+            vec![LirTy::int(32, false)],
+            "poll keeps the original result types: Ret is Ready"
+        );
+        assert!(
+            matches!(lir.regions[0].term, LirTerm::Suspend { target: 1, .. }),
+            "the suspend point survives erasure as a cut, not a jump"
         );
     }
 

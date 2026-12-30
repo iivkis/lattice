@@ -847,7 +847,7 @@ fn term_reads_of(term: &LirTerm) -> Vec<&LirValue> {
             out.extend(then_args.iter());
             out.extend(else_args.iter());
         }
-        LirTerm::Jmp { args, .. } => out.extend(args.iter()),
+        LirTerm::Jmp { args, .. } | LirTerm::Suspend { args, .. } => out.extend(args.iter()),
         LirTerm::Ret(values, writebacks) => {
             out.extend(values.iter());
             out.extend(writebacks.iter().map(|(_, value)| value));
@@ -889,6 +889,14 @@ pub struct Machine<'p> {
     /// is entered and advanced by the `Call` arm, so a region that makes no
     /// calls — `arith` makes none at all — reads nothing per instruction.
     cursor: usize,
+    /// Resume inputs of the last `Suspend` cut (D-104 phase 2): the poll
+    /// driver in `call` reads these when a poll returns Pending.
+    pending_args: Vec<Value>,
+    /// Duration registered by the `task.sleep` primitive just before a cut.
+    pending_sleep_ns: Option<u64>,
+    /// Virtual clock in nanoseconds (§12.6): only the poll driver advances
+    /// it, by declared sleep durations. Deterministic by construction.
+    virtual_now_ns: u64,
     /// The call stack: `frames.last()` is the frame `exec` is running in.
     frames: Vec<Frame>,
     /// Every live frame's slots, in one array: frame `i` owns
@@ -1096,6 +1104,9 @@ impl<'p> Machine<'p> {
             by_name: BTreeMap::new(),
             plans: Vec::new(),
             cursor: 0,
+            pending_args: Vec::new(),
+            pending_sleep_ns: None,
+            virtual_now_ns: 0,
             frames: Vec::new(),
             slots: Vec::new(),
             widths: Vec::new(),
@@ -1504,10 +1515,14 @@ impl<'p> Machine<'p> {
             .get(index)
             .is_some_and(|enter| enter.iter().any(|worth| *worth))
             && !self.trace_vm;
-        let outcome = match (self.stats.is_some(), chains) {
-            (true, _) => self.run_body::<true, false>(index),
-            (false, true) => self.run_body::<false, true>(index),
-            (false, false) => self.run_body::<false, false>(index),
+        let outcome = if f.is_poll {
+            self.run_poll(index)
+        } else {
+            match (self.stats.is_some(), chains) {
+                (true, _) => self.run_body::<true, false>(index, None),
+                (false, true) => self.run_body::<false, true>(index, None),
+                (false, false) => self.run_body::<false, false>(index, None),
+            }
         };
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -1534,15 +1549,60 @@ impl<'p> Machine<'p> {
     }
 
     /// The instruction loop of one call, generic over the instrumentation.
+    /// Drive a poll function (D-104 phase 2): run segments until `Ret`,
+    /// honouring `Suspend` cuts. This is the single-entry driver — the
+    /// virtual clock advances by declared `task.sleep` durations and the
+    /// frame stays alive across cuts. The multi-strand scheduler (nursery,
+    /// phase 3) replaces this loop, not the cut protocol.
+    fn run_poll(&mut self, index: usize) -> Result<RunOutcome, Trap> {
+        const POLL_BUDGET: u64 = 10_000_000;
+        let mut resume: Option<(u32, Vec<Value>)> = None;
+        let mut polls: u64 = 0;
+        loop {
+            polls += 1;
+            if polls > POLL_BUDGET {
+                return Err(Trap::Runtime(
+                    "poll budget exhausted: segmented function did not reach                      Ret (D-104 phase 2)"
+                        .into(),
+                ));
+            }
+            self.pending_args.clear();
+            self.pending_sleep_ns = None;
+            let out = self.run_body::<false, false>(index, resume.take())?;
+            if out.pending.is_none() {
+                return Ok(out);
+            }
+            if let Some(ns) = self.pending_sleep_ns.take() {
+                self.virtual_now_ns = self.virtual_now_ns.saturating_add(ns);
+            }
+            resume = Some((
+                out.pending.expect("checked above"),
+                std::mem::take(&mut self.pending_args),
+            ));
+        }
+    }
+
     fn run_body<const STATS: bool, const FAST: bool>(
         &mut self,
         index: usize,
+        start: Option<(u32, Vec<Value>)>,
     ) -> Result<RunOutcome, Trap> {
         let f = self.exec[index];
         let mut region_id = f.entry;
+        if let Some((region, vals)) = &start {
+            let r = self
+                .region_of(index, *region)
+                .ok_or_else(|| Trap::Unsupported(format!("resume region {region} missing")))?;
+            for (i, (p, _)) in r.region.params.iter().enumerate() {
+                let v = vals.get(i).cloned().unwrap_or(Value::Unit);
+                self.set_slot(*p, v);
+            }
+            region_id = *region;
+        }
         let mut zeroized = 0usize;
         let outcome = loop {
-            if FAST
+            if start.is_none()
+                && FAST
                 && self
                     .fast_enter
                     .get(index)
@@ -1702,6 +1762,27 @@ impl<'p> Machine<'p> {
                         steps: self.steps,
                         zeroized,
                         pending: Some(*state),
+                    });
+                }
+                LirTerm::Suspend { target, args } => {
+                    // A segment cut (D-104 phase 2): stop before entering the
+                    // resume region; its inputs travel to the poll driver,
+                    // which rebinds them here in the same frame.
+                    let mut pending_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        pending_args.push(self.value(*a)?);
+                    }
+                    self.pending_args = pending_args;
+                    let mut updates = Vec::new();
+                    for (index, (param, _)) in f.params.iter().enumerate() {
+                        updates.push((index, self.value(*param)?));
+                    }
+                    break Ok(RunOutcome {
+                        rets: Vec::new(),
+                        updates,
+                        steps: self.steps,
+                        zeroized,
+                        pending: Some(*target),
                     });
                 }
                 LirTerm::Jmp { target, args } => {
@@ -2215,6 +2296,19 @@ impl<'p> Machine<'p> {
                     }
                     return Ok(Some(Value::Unit));
                 }
+                if target == "task.sleep" {
+                    // Driver-owned primitive (D-104 phase 2): register the
+                    // duration for the poll loop; the following cut advances
+                    // the virtual clock by it. The call-plan cursor still
+                    // advances exactly once, as on every other Call.
+                    self.cursor += 1;
+                    if let Some((a, _)) = args.first() {
+                        if let Value::Int(ns) = self.value(*a)? {
+                            self.pending_sleep_ns = Some(ns.max(0) as u64);
+                        }
+                    }
+                    return Ok(Some(Value::Unit));
+                }
                 // The classification was made when the machine was built; a
                 // target it could not classify is classified here, once, and
                 // written back so the next call through this site is planned.
@@ -2437,7 +2531,17 @@ impl<'p> Machine<'p> {
                 for a in args {
                     vals.push(self.value(*a)?);
                 }
-                Some(self.runtime.call(primitive, &vals)?)
+                if primitive == "task.sleep" {
+                    // Driver-owned primitive (D-104 phase 2): register the
+                    // duration; the poll loop advances the virtual clock by
+                    // it when the following cut returns Pending.
+                    if let Some(Value::Int(ns)) = vals.first() {
+                        self.pending_sleep_ns = Some((*ns).max(0) as u64);
+                    }
+                    Some(Value::Unit)
+                } else {
+                    Some(self.runtime.call(primitive, &vals)?)
+                }
             }
             LirInstr::FoldBegin { decay, state_slots } => {
                 // The decay is a proof obligation discharged at compile time; the

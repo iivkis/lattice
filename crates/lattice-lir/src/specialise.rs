@@ -158,7 +158,9 @@ fn term_reads(term: &LirTerm) -> Vec<LirValue> {
             out.extend(then_args.iter().copied());
             out.extend(else_args.iter().copied());
         }
-        LirTerm::Jmp { args, .. } => out.extend(args.iter().copied()),
+        LirTerm::Jmp { args, .. } | LirTerm::Suspend { args, .. } => {
+            out.extend(args.iter().copied())
+        }
         LirTerm::Ret(values, writebacks) => {
             out.extend(values.iter().copied());
             out.extend(writebacks.iter().map(|(_, value)| *value));
@@ -337,7 +339,7 @@ fn term_targets(term: &LirTerm) -> Vec<u32> {
             else_region,
             ..
         } => vec![*then_region, *else_region],
-        LirTerm::Jmp { target, .. } => vec![*target],
+        LirTerm::Jmp { target, .. } | LirTerm::Suspend { target, .. } => vec![*target],
         LirTerm::Ret(..) | LirTerm::PollPending(_) | LirTerm::Unreachable => Vec::new(),
     }
 }

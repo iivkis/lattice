@@ -542,6 +542,12 @@ pub enum LirTerm {
     Ret(Vec<LirValue>, Vec<(u32, LirValue)>),
     /// Return a suspended future's state id (§11.1 async lowering).
     PollPending(u32),
+    /// Cut the segment: stop here; `args` are the resume region's inputs
+    /// (D-104 phase 2, certified slicing / suspension share this cut).
+    Suspend {
+        target: RegionId,
+        args: Vec<LirValue>,
+    },
     Unreachable,
 }
 

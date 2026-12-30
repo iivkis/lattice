@@ -495,6 +495,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                     module,
                     &types,
                     &macro_table,
+                    item.has_attr("test") || item.has_attr("export") || decl.name.name == "main",
                     &mut lowered,
                 );
             }
@@ -531,6 +532,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                             module,
                             &types,
                             &macro_table,
+                            false,
                             &mut lowered,
                         );
                     }
@@ -1985,6 +1987,80 @@ fn check_const_int_range(c: &lattice_ast::surface::ConstDecl, diags: &mut Vec<Di
     }
 }
 
+/// Does this body call `task::sleep` directly (D-104 phase 2)? A purely
+/// syntactic scan: a sleep hidden by a macro is missed here and then
+/// refused by lowering (`SUSPEND_CONTEXT`) — the safe direction.
+fn contains_task_sleep(block: &lattice_ast::surface::Block) -> bool {
+    fn expr_sleep(e: &lattice_ast::surface::Expr) -> bool {
+        use lattice_ast::surface::ExprKind as K;
+        match &e.kind {
+            K::Call { callee, args } => {
+                if let K::Path { path, .. } = &callee.kind {
+                    let segs: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+                    if segs == ["task", "sleep"] {
+                        return true;
+                    }
+                }
+                expr_sleep(callee) || args.iter().any(expr_sleep)
+            }
+            K::MethodCall {
+                recv, call_args, ..
+            } => expr_sleep(recv) || call_args.iter().any(expr_sleep),
+            K::Block(b) | K::UnsafeBlock(b) => block_sleep(b),
+            K::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                expr_sleep(cond)
+                    || block_sleep(then_block)
+                    || else_block.as_ref().is_some_and(|b| expr_sleep(b))
+            }
+            K::Match { scrutinee, arms } => {
+                expr_sleep(scrutinee) || arms.iter().any(|a| block_sleep(&a.body))
+            }
+            K::For { lo, hi, body, .. } => expr_sleep(lo) || expr_sleep(hi) || block_sleep(body),
+            K::While {
+                cond,
+                body,
+                else_block,
+                ..
+            } => {
+                expr_sleep(cond)
+                    || block_sleep(body)
+                    || else_block.as_ref().is_some_and(block_sleep)
+            }
+            K::Fold { body, .. } => block_sleep(body),
+            K::Par { lanes, .. } => lanes.iter().any(|l| expr_sleep(&l.value)),
+            K::Closure { body, .. } => expr_sleep(body),
+            K::Tuple(es) => es.iter().any(expr_sleep),
+            K::StructLit { fields, base, .. } => {
+                fields.iter().any(|f| expr_sleep(&f.value))
+                    || base.as_ref().is_some_and(|b| expr_sleep(b))
+            }
+            K::Unary { expr, .. } | K::Cast { expr, .. } => expr_sleep(expr),
+            K::Binary { lhs, rhs, .. } => expr_sleep(lhs) || expr_sleep(rhs),
+            K::TryElse { expr, handler, .. } => expr_sleep(expr) || block_sleep(handler),
+            K::Propagate(inner) | K::Await(inner) => expr_sleep(inner),
+            K::Field { recv, .. } | K::Index { recv, .. } | K::TupleIndex { recv, .. } => {
+                expr_sleep(recv)
+            }
+            _ => false,
+        }
+    }
+    fn block_sleep(b: &lattice_ast::surface::Block) -> bool {
+        use lattice_ast::surface::Stmt as S;
+        b.stmts.iter().any(|s| match s {
+            S::Let { value, .. } | S::Assign { value, .. } => expr_sleep(value),
+            S::AssignPlace { value, .. } => expr_sleep(value),
+            S::Return { values, .. } => values.iter().any(expr_sleep),
+            S::Expr(e) | S::Value(e) => expr_sleep(e),
+            _ => false,
+        }) || b.tail.as_ref().is_some_and(|t| expr_sleep(t))
+    }
+    block_sleep(block)
+}
+
 #[allow(clippy::too_many_arguments)] // each parameter is one lowering input, passed explicitly
 fn lower_one(
     decl: &FnDecl,
@@ -1994,12 +2070,17 @@ fn lower_one(
     module: &[String],
     types: &TypeTable,
     macros: &MacroTable,
+    is_entry: bool,
     out: &mut Lowered,
 ) {
     let kind = if decl.is_stream {
         lattice_ast::core::FnKind::Stream
     } else if decl.chor.is_some() {
         lattice_ast::core::FnKind::Chor
+    } else if is_entry && self_ty.is_none() && contains_task_sleep(&decl.body) {
+        // Segmented entry (D-104 phase 2): the body suspends directly, so
+        // erasure cuts it into a poll function and the VM driver runs it.
+        lattice_ast::core::FnKind::Async
     } else {
         lattice_ast::core::FnKind::Sync
     };

@@ -237,6 +237,8 @@ enum IndexPlace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ctx {
     Fn,
+    /// Segmented entry body (D-104 phase 2): `task::sleep` may cut here.
+    Async,
     Fold,
     Loop,
     Stream,
@@ -8672,6 +8674,7 @@ impl<'a> Lowerer<'a> {
         self.ctx = vec![match kind {
             FnKind::Stream => Ctx::Stream,
             FnKind::Chor => Ctx::Chor,
+            FnKind::Async => Ctx::Async,
             _ => Ctx::Fn,
         }];
         self.fn_ensures = decl.clauses.ensures.clone();
@@ -11464,7 +11467,7 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Propagate(inner) => {
-                if !self.ctx.contains(&Ctx::Fn) {
+                if !self.ctx.contains(&Ctx::Fn) && !self.ctx.contains(&Ctx::Async) {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
                         e.span,
@@ -13457,6 +13460,10 @@ fn builtin_call(name: &str, span: Span) -> Option<Type> {
     match name {
         "mid" | "min" | "max" | "abs" | "clamp" | "len" | "bitlen" => Some(path_type("u64", span)),
         "sqrt" | "sigmoid" | "math::sigmoid" => Some(path_type("f64", span)),
+        // Direct-style suspension (D-104 phase 2): the VM primitive parks
+        // the strand on the virtual clock; the cut itself is emitted by
+        // `lower_sleep`, not by the generic call path.
+        "task::sleep" => Some(Type::new(TypeKind::Unit, span)),
         // Known operation, but its signature/typing is separately tracked in D-21.
         "vec_splat" => Some(path_type("vec_splat", span)),
         _ => None,
@@ -16825,12 +16832,103 @@ impl<'a> Lowerer<'a> {
         }))
     }
 
+    /// `task::sleep(ns)` (D-104 phase 2): register the duration with the
+    /// VM primitive, then cut the segment. Legal only in a segmented entry
+    /// body (`Ctx::Async`, D-104 phase 2a); anywhere else the honest answer
+    /// is a refusal, not a silent no-op sleep.
+    fn lower_sleep(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        if !self.ctx.contains(&Ctx::Async) {
+            return Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                "`task::sleep` suspends: it is legal only in a segmented entry                  function (`main`/`#[test]` root, D-104 phase 2a); nursery spawn for helpers arrives with the strand driver (phase 3)",
+            )
+            .with_subcode("SUSPEND_CONTEXT"));
+        }
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`task::sleep` takes exactly one argument (nanoseconds)",
+            ));
+        }
+        let arg = self.lower_call_argument(&args[0], None)?;
+        let argv = self.materialise(&arg);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("task.sleep".into()),
+                nargs: 1,
+            },
+            vec![argv],
+            vec![],
+        );
+        self.set_result_ty(v, Type::new(TypeKind::Unit, span));
+        self.split_segment()?;
+        Ok(Typed::unit(span))
+    }
+
+    /// End the current region with `Suspend(resume, live)` and continue
+    /// lowering in the resume region, whose parameters are the live
+    /// bindings (D-104 phase 2 cut protocol). The VM frame stays alive
+    /// across the cut, so resume inputs are the values the driver rebinds.
+    fn split_segment(&mut self) -> Result<(), Diagnostic> {
+        // Innermost scope wins, exactly as `lookup` resolves a name.
+        let mut live: BTreeMap<String, usize> = BTreeMap::new();
+        for (ix, scope) in self.env.iter().enumerate() {
+            for name in scope.keys() {
+                live.insert(name.clone(), ix);
+            }
+        }
+        let mut params: Vec<(ValueId, Type)> = Vec::new();
+        let mut args: Vec<ValueId> = Vec::new();
+        let mut rebind: Vec<(usize, String, ValueId)> = Vec::new();
+        for (name, ix) in &live {
+            let (ty, op, label, moved) = {
+                let bind = &self.env[*ix][name];
+                (bind.ty.clone(), bind.op.clone(), bind.label, bind.moved)
+            };
+            // `live` on a Bind tracks linear obligations, not usability: a
+            // plain `u64` let has it false and is exactly what must survive
+            // the cut. `moved` (already consumed) is the only exclusion.
+            if moved {
+                continue;
+            }
+            let typed = Typed {
+                op,
+                ty: ty.clone(),
+                label,
+            };
+            let value = self.materialise(&typed);
+            let pid = self.fresh_value();
+            params.push((pid, ty));
+            args.push(value);
+            rebind.push((*ix, name.clone(), pid));
+        }
+        let resume_id = self.new_region("resume");
+        let resume_ix = self.index_of(resume_id);
+        for (ix, name, pid) in &rebind {
+            if let Some(b) = self.env[*ix].get_mut(name) {
+                b.op = Operand::Value(*pid);
+            }
+        }
+        self.regions[resume_ix].params = params;
+        self.regions[self.cur].term = Terminator::Suspend(resume_id, args);
+        self.cur = resume_ix;
+        Ok(())
+    }
+
     fn lower_call(
         &mut self,
         callee: &Expr,
         args: &[Expr],
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        if let ExprKind::Path { path, .. } = &callee.kind {
+            let segs: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
+            if segs == ["task", "sleep"] {
+                return self.lower_sleep(args, span);
+            }
+        }
         if let Some(derived) = self.lower_derived_call(callee, args, span)? {
             return Ok(derived);
         }

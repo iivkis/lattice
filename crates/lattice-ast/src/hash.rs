@@ -532,9 +532,13 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
                 e.tag(4);
                 e.u32(idx(*r));
             }
-            Terminator::Suspend(r) => {
+            Terminator::Suspend(r, args) => {
                 e.tag(5);
                 e.u32(idx(*r));
+                e.u32(args.len() as u32);
+                for v in args {
+                    e.u32(intern(*v, &mut value_ids));
+                }
             }
             Terminator::Yield(vs) => {
                 e.tag(6);

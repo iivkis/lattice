@@ -161,7 +161,9 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
             }
         }
         match &region.term {
-            LirTerm::Ret(values, _) | LirTerm::Jmp { args: values, .. } => {
+            LirTerm::Ret(values, _)
+            | LirTerm::Jmp { args: values, .. }
+            | LirTerm::Suspend { args: values, .. } => {
                 for value in values {
                     mark(*value);
                 }

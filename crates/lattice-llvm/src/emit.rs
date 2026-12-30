@@ -3223,6 +3223,19 @@ fn emit_term(
         LirTerm::PollPending(state) => {
             let _ = writeln!(e.out, "  ret i32 {state} ; poll pending");
         }
+        LirTerm::Suspend { .. } => {
+            // Segment cuts have no native leg yet (D-104 phase 2): refuse
+            // loudly instead of emitting a jump that pretends to suspend.
+            e.error = Some(
+                Diagnostic::new(
+                    ErrorCode::Backend,
+                    Span::dummy(),
+                    "segmented functions have no native leg yet (D-104 phase 2): the VM driver runs them, the LLVM backend refuses instead of miscompiling",
+                )
+                .with_subcode("SEGMENT_NATIVE"),
+            );
+            let _ = writeln!(e.out, "  unreachable");
+        }
         LirTerm::Unreachable => {
             let _ = writeln!(e.out, "  unreachable");
         }

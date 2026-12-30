@@ -53,8 +53,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// rather than guessed at. Version 4 appends an `address` flag to `Field`
 /// (opcode 18): whether the result is the field's address (a borrow) or
 /// its stored value — v3 spelled the two identically (D-31 successor fix,
-/// 2026-12-30), so a v3 body is refused rather than guessed at.
-pub const MAGIC: &[u8] = b"LATTICE_LIR=4\n";
+/// 2026-12-30), so a v3 body is refused rather than guessed at. Version 5
+/// adds the `Suspend` terminator (tag 5, D-104 phase 2): a v4 body cannot
+/// spell a segment cut, so it is refused rather than guessed at.
+pub const MAGIC: &[u8] = b"LATTICE_LIR=5\n";
 
 fn float_tag(kind: FloatTy) -> u8 {
     match kind {
@@ -590,6 +592,11 @@ impl W {
                 self.u8(3);
                 self.u32(*state);
             }
+            LirTerm::Suspend { target, args } => {
+                self.u8(5);
+                self.u32(*target);
+                self.values(args);
+            }
             LirTerm::Unreachable => self.u8(4),
         }
         Ok(())
@@ -1094,6 +1101,10 @@ impl<'a> R<'a> {
             }
             3 => LirTerm::PollPending(self.u32()?),
             4 => LirTerm::Unreachable,
+            5 => LirTerm::Suspend {
+                target: self.u32()?,
+                args: self.values()?,
+            },
             other => return Err(unknown(other, "terminator")),
         })
     }
@@ -1596,6 +1607,7 @@ fn check_flow(program: &LirProgram) -> Result<(), Diagnostic> {
                     edge(*else_region, else_args, "else edge")?;
                 }
                 LirTerm::Jmp { target, args } => edge(*target, args, "jump")?,
+                LirTerm::Suspend { target, args } => edge(*target, args, "suspend")?,
                 LirTerm::Ret(values, out_params) => {
                     term_reads(values, "return")?;
                     for (index, value) in out_params {
@@ -1608,8 +1620,8 @@ fn check_flow(program: &LirProgram) -> Result<(), Diagnostic> {
                         }
                         term_reads(std::slice::from_ref(value), "returned parameter")?;
                     }
-                    // A generated poll function exposes an encoded-state ABI, so its
-                    // region returns are deliberately not the signature.
+                    // A generated poll function keeps the original result types
+                    // (Ret is Ready); its region returns are the signature.
                     if !f.is_poll && values.len() != f.rets.len() {
                         return Err(bad(format!(
                             "function `{}` region R{} returns {} value(s), the signature declares {}",
