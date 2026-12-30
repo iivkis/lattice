@@ -11,6 +11,13 @@
 //! a virtual clock. Events land in the `.latr` trace as
 //! `net:accept/recv/evict/send-direct/send-copyout/...` records, so a
 //! replay verifies the scenario reproduces byte-for-byte.
+//!
+//! R2 native leg: the same surface over real loopback sockets — the
+//! epoll reactor in the hosted runtime. The done-criterion cycle
+//! (pool empty → disarmed → slot freed → re-arm) is exercised with a
+//! one-slot pool; the delayed-reader test drives the copy-out +
+//! EPOLLOUT path for real. `script_*` scripting is fake-only and the
+//! native emitter refuses it.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -26,6 +33,69 @@ fn run(args: &[&str], name: &str, src: &str) -> Output {
     argv.push(p.to_str().unwrap().to_string());
     let argv: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
     Command::new(BIN).args(&argv).output().expect("run lat")
+}
+
+static NEXT_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(18500);
+
+fn next_port() -> u16 {
+    NEXT_PORT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Build `src` (with `__PORT__` substituted) as a native binary.
+fn build_native(name: &str, src: &str, port: u16) -> PathBuf {
+    let dir = lattice_tool::scratch::base().join(format!("lat-reactor-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join(format!("{name}-native"));
+    let out = run(
+        &["build", "--target", "llvm", "-o", exe.to_str().unwrap()],
+        name,
+        &src.replace("__PORT__", &port.to_string()),
+    );
+    assert!(out.status.success(), "native build failed: {}", text(&out));
+    exe
+}
+
+fn spawn_server(exe: &PathBuf) -> std::process::Child {
+    std::process::Command::new(exe)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn server")
+}
+
+fn connect(port: u16) -> std::net::TcpStream {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(c) => {
+                c.set_read_timeout(Some(std::time::Duration::from_secs(20)))
+                    .ok();
+                return c;
+            }
+            Err(e) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "connect to {port} never succeeded: {e}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    }
+}
+
+fn wait_code(child: &mut std::process::Child, what: &str) -> i32 {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait().expect("wait server") {
+            Some(status) => return status.code().unwrap_or(-1),
+            None => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: server never exited"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
 }
 
 fn text(o: &Output) -> String {
@@ -322,9 +392,9 @@ pub fn main() -> i64
 }
 
 #[test]
-fn native_build_refuses_fake_reactor() {
-    // R1 is VM-only (§7/§10): the LLVM leg must refuse `net.*` with the
-    // segment-native diagnostic, never emit a call to a missing symbol.
+fn native_refuses_fake_scripting() {
+    // `net::script_*`/`set_slow` script the R1 VM fake; the native leg
+    // (R2) talks to real sockets and refuses them at emit time.
     let src = r#"pub fn main() -> i64
   eff() cost(time <= 100000, work <= 100000, mem <= 8192)
 {
@@ -337,21 +407,167 @@ fn native_build_refuses_fake_reactor() {
   }
 }
 "#;
-    let dir = lattice_tool::scratch::base().join(format!("lat-reactor-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let exe = dir.join("net-native");
     let out = run(
-        &["build", "--target", "llvm", "-o", exe.to_str().unwrap()],
-        "net_native_refusal",
+        &["build", "--target", "llvm", "-o", "/nonexistent/reactor-x"],
+        "net_script_refusal",
         src,
     );
     let t = text(&out);
     assert!(
         !out.status.success(),
-        "native build of a fake-reactor program must refuse: {t}"
+        "native build with fake scripting must refuse: {t}"
     );
     assert!(
-        t.contains("SEGMENT_NATIVE") && t.contains("VM-only"),
-        "expected the R1 VM-only refusal, got: {t}"
+        t.contains("scripts the R1 VM fake"),
+        "expected the scripting refusal, got: {t}"
     );
+}
+
+#[test]
+fn native_loopback_rearm_cycle_no_byte_loss() {
+    // §10 R2 done-criterion, literally: pool of ONE slot. The first
+    // chunk fills it; the connection is disarmed in epoll while the
+    // second chunk waits in the kernel buffer; evicting the first
+    // chunk returns the slot and re-arms the connection — the second
+    // chunk must arrive intact.
+    let src = r#"pub fn main() -> i64
+  eff() cost(time <= 1000000, work <= 1000000, mem <= 8192)
+{
+  net::setup(1u64, 16u64, 64u64, 64u64, 4u64);
+  let listener = net::listen(__PORT__u16);
+  match listener.accept() {
+    Some(conn) => {
+      match conn.recv() {
+        Some(s0) => {
+          let n0 = conn.slot_len(s0);
+          conn.evict(s0, 0u64, n0);
+          match conn.recv() {
+            Some(s1) => {
+              let n1 = conn.slot_len(s1);
+              conn.evict(s1, 0u64, n1);
+              if n0 == 12u64 && n1 == 12u64 && conn.acc_len() == 24u64 { 7 } else { 1 }
+            }
+            None => 2,
+          }
+        }
+        None => 3,
+      }
+    }
+    None => 4,
+  }
+}
+"#;
+    let port = next_port();
+    let exe = build_native("rearm_cycle", src, port);
+    let mut child = spawn_server(&exe);
+    let mut client = connect(port);
+    use std::io::Write;
+    client.write_all(b"A".repeat(12).as_slice()).unwrap();
+    // Let the server read chunk one into its only slot and disarm.
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    client.write_all(b"B".repeat(12).as_slice()).unwrap();
+    assert_eq!(wait_code(&mut child, "rearm cycle"), 7);
+}
+
+#[test]
+fn native_loopback_burst_contents_and_reply() {
+    // §3 burst discipline against a real socket: 4096 bytes land at
+    // once, the pool holds four 32-byte slots, K_BURST=2 — the server
+    // must cycle recv/evict/drop until every byte is accounted for
+    // (content-checked through slot views, not just lengths), then
+    // answer on the same connection.
+    let src = r#"pub fn main() -> i64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 65536)
+{
+  net::setup(4u64, 32u64, 64u64, 64u64, 2u64);
+  let listener = net::listen(__PORT__u16);
+  match listener.accept() {
+    Some(conn) => {
+      let mut total = 0u64;
+      let mut cnt = 0u64;
+      while total < 4096u64 {
+        match conn.recv() {
+          Some(slot) => {
+            let n = conn.slot_len(slot);
+            let view = conn.slot_at(slot, 0u64, n);
+            for b in view {
+              if b == 120u8 { cnt += 1u64; }
+            }
+            conn.evict(slot, 0u64, n);
+            let held = conn.acc_len();
+            conn.acc_drop(held);
+            total += n;
+          }
+          None => { total = 99999u64; }
+        }
+      }
+      match conn.send("done!") {
+        Some(m) => { if m == 5u64 && total == 4096u64 && cnt == 4096u64 { 7 } else { 1 } }
+        None => 2,
+      }
+    }
+    None => 3,
+  }
+}
+"#;
+    let port = next_port();
+    let exe = build_native("burst_loopback", src, port);
+    let mut child = spawn_server(&exe);
+    let mut client = connect(port);
+    use std::io::{Read, Write};
+    client.write_all(&vec![b'x'; 4096]).unwrap();
+    let mut reply = [0u8; 5];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"done!");
+    assert_eq!(wait_code(&mut child, "burst loopback"), 7);
+}
+
+#[test]
+fn native_loopback_copyout_flushes_on_epollout() {
+    // §6 write side against a real slow reader: the client connects
+    // and reads nothing for a second, so the server's kernel buffer
+    // fills, sends copy out to the (bounded) send accumulator, and
+    // further sends park until EPOLLOUT drains the accumulator —
+    // the native SendDone. All 250 chunks plus the tail must arrive.
+    let chunk = "x".repeat(8192);
+    let src = format!(
+        r#"pub fn main() -> i64
+  eff() cost(time <= 10000000, work <= 10000000, mem <= 65536)
+{{
+  net::setup(2u64, 64u64, 64u64, 98304u64, 2u64);
+  let listener = net::listen(__PORT__u16);
+  match listener.accept() {{
+    Some(conn) => {{
+      let chunk = "{chunk}";
+      let mut i = 0u64;
+      let mut ok = true;
+      while ok && i < 250u64 {{
+        match conn.send(chunk) {{
+          Some(m) => {{ if m == 8192u64 {{ i += 1u64; }} else {{ ok = false; }} }}
+          None => {{ ok = false; }}
+        }}
+      }}
+      match conn.send("end") {{
+        Some(m) => {{ if ok && i == 250u64 && m == 3u64 {{ 7 }} else {{ 1 }} }}
+        None => 2,
+      }}
+    }}
+    None => 3,
+  }}
+}}
+"#
+    );
+    let port = next_port();
+    let exe = build_native("copyout_loopback", &src, port);
+    let mut child = spawn_server(&exe);
+    let mut client = connect(port);
+    // The slow reader: let the server fill its buffers and park.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    use std::io::Read;
+    let mut data = Vec::new();
+    client.read_to_end(&mut data).unwrap();
+    assert_eq!(data.len(), 250 * 8192 + 3);
+    assert!(data[..250 * 8192].iter().all(|b| *b == b'x'));
+    assert_eq!(&data[250 * 8192..], b"end");
+    assert_eq!(wait_code(&mut child, "copyout loopback"), 7);
 }

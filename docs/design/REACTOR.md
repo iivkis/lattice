@@ -400,9 +400,12 @@ arm/disarm/re-arm с watermark, direct send с per-fd счётчиком, wakeup
 | R4 | `std::net` + `std::http`: парсер поверх слот-слайсов, соединение как spawn-цель в nursery сервера | Zero-copy пример `tuned`-стиля компилируется внутри сегмента соединения; тяжёлый хендлер против лёгких соединений: лёгкие не ждут дольше `n × B` шагов (метрика — счётчики слайсов, не секундомер) |
 
 Статус: R1 приземлилась (VM-нога: фейк-реактор в `lattice-vm`, intrinsics
-`net.*` в lowering'е, native-нога отказывает `E5005/SEGMENT_NATIVE` до R2;
-сценарии — `reactor_driver.rs`, включая воспроизводимость в `.latr` через
-replay). R2–R4 открыты.
+`net.*` в lowering'е; сценарии — `reactor_driver.rs`, включая
+воспроизводимость в `.latr` через replay). R2 приземлилась (native-нога:
+epoll-реактор в hosted runtime, тот же контракт `net.*`; disarm/re-arm на
+пустом пуле и copy-out по EPOLLOUT проверены на loopback в
+`reactor_driver.rs`; `script_*` — только фейк, native отказывает).
+R3–R4 открыты.
 
 ## 11. Открытые вопросы
 

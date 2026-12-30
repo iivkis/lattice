@@ -3009,6 +3009,242 @@ fn emit_chan_call(
     }
 }
 
+/// Render reactor call argument `i` as an `i64` SSA operand,
+/// widening narrow integers (the listen port is u16 — i16 in SSA,
+/// i64 in the C ABI).
+fn net_i64_arg(e: &mut Emitter, args: &[(u32, LirTy)], i: usize) -> Option<String> {
+    let (v, ty) = args.get(i)?;
+    match ty {
+        LirTy::Int { bits, signed } if *bits < 64 => {
+            let w = e.fresh_value()?;
+            let op = if *signed { "sext" } else { "zext" };
+            let _ = writeln!(e.out, "  %v{w} = {op} i{bits} %v{v} to i64");
+            Some(format!("i64 %v{w}"))
+        }
+        _ => Some(format!("i64 %v{v}")),
+    }
+}
+
+/// Reactor primitives (REACTOR.md §2/§3/§6): the R1 VM fake's native
+/// twin is the R2 epoll backend in the hosted runtime. The C ABI
+/// mirrors `lat_chan_*`: status 0 = Some (payload written at
+/// block+8), 1 = Pending (the primitive set the LAT_PEND_NET
+/// globals), 2 = None. `script_*`/`set_slow` script the fake only
+/// and are refused here — the native leg talks to real sockets.
+fn emit_net_call(
+    e: &mut Emitter,
+    op: &str,
+    args: &[(u32, LirTy)],
+    rets: &[LirTy],
+    dst: Option<u32>,
+) {
+    let arg0 = |i: usize| -> Option<u32> { args.get(i).map(|(v, _)| *v) };
+    match op {
+        "setup" => {
+            let rendered: Vec<String> = (0..5).filter_map(|i| net_i64_arg(e, args, i)).collect();
+            if rendered.len() != 5 {
+                e.fail("`net.setup` needs five sizes");
+                return;
+            }
+            let f = e.need_intrinsic(
+                "lat_net_setup",
+                "void",
+                &["i64", "i64", "i64", "i64", "i64"],
+            );
+            let joined = rendered.join(", ");
+            let _ = writeln!(e.out, "  call void @{f}({joined})");
+        }
+        "listen" => {
+            let Some(port) = net_i64_arg(e, args, 0) else {
+                e.fail("`net.listen` needs a port");
+                return;
+            };
+            let f = e.need_intrinsic("lat_net_listen", "i64", &["i64"]);
+            let Some(d) = dst else { return };
+            if let Some(ty) = rets.first() {
+                e.types.insert(d, ty.clone());
+            }
+            let _ = writeln!(e.out, "  %v{d} = call i64 @{f}({port})");
+        }
+        "accept" | "try_accept" | "recv" | "try_recv" => {
+            let blocking = !op.starts_with("try_");
+            let Some(h) = arg0(0) else {
+                e.fail("`net.accept`/`net.recv` need a handle");
+                return;
+            };
+            let Some(block) = enum_result_block(e, rets, dst) else {
+                return;
+            };
+            let paddr = gep_temp(e, &block, 8);
+            let fname = if op.contains("accept") {
+                "lat_net_accept"
+            } else {
+                "lat_net_recv"
+            };
+            let f = e.need_intrinsic(fname, "i32", &["i64", "ptr", "i1"]);
+            let Some(status) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a reactor status");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{status} = call i32 @{f}(i64 %v{h}, ptr {paddr}, i1 {})",
+                blocking as i32
+            );
+            store_status_tag(
+                e,
+                &block,
+                &format!("%v{status}"),
+                &[(0, "Some"), (1, "Pending"), (2, "None")],
+            );
+        }
+        "send" | "try_send" => {
+            let blocking = op == "send";
+            let (Some(h), Some((data, ty))) = (arg0(0), args.get(1).cloned()) else {
+                e.fail("`net.send` needs a connection and bytes");
+                return;
+            };
+            let Some(block) = enum_result_block(e, rets, dst) else {
+                return;
+            };
+            let Some((ptr_arg, len_arg)) = text_parts(e, data, &ty) else {
+                return;
+            };
+            let paddr = gep_temp(e, &block, 8);
+            let f = e.need_intrinsic("lat_net_send", "i32", &["i64", "ptr", "i64", "i1", "ptr"]);
+            let Some(status) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a reactor status");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{status} = call i32 @{f}(i64 %v{h}, {ptr_arg}, {len_arg}, i1 {}, ptr {paddr})",
+                blocking as i32
+            );
+            store_status_tag(
+                e,
+                &block,
+                &format!("%v{status}"),
+                &[(0, "Some"), (1, "Pending"), (2, "None")],
+            );
+        }
+        "slot_len" | "acc_len" | "acc_free" | "send_acc_len" | "pool_free" | "conn_generation" => {
+            let fname = format!("lat_net_{op}");
+            let arity = if op == "pool_free" { 0 } else { 1 };
+            let params: &[&str] = if arity == 0 { &[] } else { &["i64"] };
+            let f = e.need_intrinsic(&fname, "i64", params);
+            let rendered: Vec<String> =
+                (0..arity).filter_map(|i| net_i64_arg(e, args, i)).collect();
+            if rendered.len() != arity {
+                e.fail("reactor query is missing its argument");
+                return;
+            }
+            let joined = rendered.join(", ");
+            match dst {
+                Some(d) => {
+                    if let Some(ty) = rets.first() {
+                        e.types.insert(d, ty.clone());
+                    }
+                    let _ = writeln!(e.out, "  %v{d} = call i64 @{f}({joined})");
+                }
+                None => {
+                    let _ = writeln!(e.out, "  call i64 @{f}({joined})");
+                }
+            }
+        }
+        "evict" => {
+            let (Some(h), Some(slot), Some(from), Some(to)) = (arg0(0), arg0(1), arg0(2), arg0(3))
+            else {
+                e.fail("`net.evict` needs (conn, slot, from, to)");
+                return;
+            };
+            let f = e.need_intrinsic("lat_net_evict", "i64", &["i64", "i64", "i64", "i64"]);
+            match dst {
+                Some(d) => {
+                    if let Some(ty) = rets.first() {
+                        e.types.insert(d, ty.clone());
+                    }
+                    let _ = writeln!(
+                        e.out,
+                        "  %v{d} = call i64 @{f}(i64 %v{h}, i64 %v{slot}, i64 %v{from}, i64 %v{to})"
+                    );
+                }
+                None => {
+                    let _ = writeln!(
+                        e.out,
+                        "  call i64 @{f}(i64 %v{h}, i64 %v{slot}, i64 %v{from}, i64 %v{to})"
+                    );
+                }
+            }
+        }
+        "slot_at" | "acc_at" => {
+            let (Some(h), Some(off), Some(len)) = (arg0(0), arg0(1), arg0(2)) else {
+                e.fail("`net.slot_at`/`net.acc_at` need (handle, off, len)");
+                return;
+            };
+            let fname = if op == "slot_at" {
+                "lat_net_slot_ptr"
+            } else {
+                "lat_net_acc_ptr"
+            };
+            let f = e.need_intrinsic(fname, "ptr", &["i64", "i64", "i64"]);
+            let Some(pv) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a reactor slice pointer");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{pv} = call ptr @{f}(i64 %v{h}, i64 %v{off}, i64 %v{len})"
+            );
+            let Some(d) = dst else { return };
+            if let Some(ty) = rets.first() {
+                e.types.insert(d, ty.clone());
+            }
+            let Some(tag) = e.fresh_temp() else {
+                e.fail("no fresh temp for a reactor slice");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %lat.np{tag} = insertvalue {{ ptr, i64 }} undef, ptr %v{pv}, 0"
+            );
+            let _ = writeln!(
+                e.out,
+                "  %v{d} = insertvalue {{ ptr, i64 }} %lat.np{tag}, i64 %v{len}, 1"
+            );
+        }
+        "release" | "close" => {
+            let Some(h) = arg0(0) else {
+                e.fail("reactor release/close needs a handle");
+                return;
+            };
+            let fname = if op == "release" {
+                "lat_net_release"
+            } else {
+                "lat_net_close"
+            };
+            let f = e.need_intrinsic(fname, "void", &["i64"]);
+            let _ = writeln!(e.out, "  call void @{f}(i64 %v{h})");
+        }
+        "acc_drop" => {
+            let (Some(h), Some(n)) = (arg0(0), arg0(1)) else {
+                e.fail("`net.acc_drop` needs (conn, n)");
+                return;
+            };
+            let f = e.need_intrinsic("lat_net_acc_drop", "void", &["i64", "i64"]);
+            let _ = writeln!(e.out, "  call void @{f}(i64 %v{h}, i64 %v{n})");
+        }
+        "script_accept" | "script_arrive" | "script_send_done" | "set_slow" => {
+            e.fail(format!(
+                "`net::{op}` scripts the R1 VM fake reactor; the native leg (R2) uses real sockets — remove the call or run under `lat run`"
+            ));
+        }
+        _ => {
+            e.fail(format!("unknown reactor primitive `net.{op}`"));
+        }
+    }
+}
+
 /// `nursery.enter`/`exit`/`join` and the spawn/pump registrations.
 fn emit_nursery_call(
     e: &mut Emitter,
@@ -4433,21 +4669,8 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 emit_nursery_call(e, target, args, rets, dst);
                 return;
             }
-            if target.starts_with("net.") {
-                // REACTOR.md §7/§10 R1: the fake reactor is VM-only; the
-                // native epoll backend is R2. Refuse cleanly here
-                // instead of emitting a call to a symbol that does not
-                // exist.
-                if e.error.is_none() {
-                    e.error = Some(
-                        Diagnostic::new(
-                            ErrorCode::Backend,
-                            Span::dummy(),
-                            "fake reactor (`net.*`) is VM-only in R1 (REACTOR.md §7/§10): the native epoll backend is R2",
-                        )
-                        .with_subcode("SEGMENT_NATIVE"),
-                    );
-                }
+            if let Some(operation) = target.strip_prefix("net.") {
+                emit_net_call(e, operation, args, rets, dst);
                 return;
             }
             if let Some(sig) = e.poll_sigs.get(target).cloned() {
