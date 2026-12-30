@@ -51,6 +51,7 @@ fn parse_with(file: usize, src: &str, collapse: Option<Span>) -> ParseOutput {
         in_contract: false,
         no_struct_lit: false,
         depth: 0,
+        fold_depth: 0,
     };
     let program = p.parse_program();
     diagnostics.extend(p.diags);
@@ -70,6 +71,9 @@ struct Parser {
     in_contract: bool,
     no_struct_lit: bool,
     depth: usize,
+    /// > 0 inside a `fold` body: `next`/`done` are contextual terminators
+    /// there (§2.2, §3.4) and ordinary identifiers everywhere else.
+    fold_depth: usize,
 }
 
 /// Validate that a captured token-tree sequence is exactly one expression.
@@ -137,6 +141,7 @@ fn parse_captured(
         in_contract,
         no_struct_lit,
         depth: 0,
+        fold_depth: 0,
     };
     let expr = if in_contract {
         parser.parse_expr_contract()
@@ -173,8 +178,9 @@ impl Parser {
     fn at_soft(&self, s: &str) -> bool {
         self.cur().is_soft(s)
     }
-    /// Identifier-or-keyword spelling (statement words such as `return`, `next`,
-    /// `done` are hard keywords; `let`, `assert`, `send_tag` are soft).
+    /// Identifier-or-keyword spelling (statement words such as `return` are
+    /// hard keywords; `let`, `assert`, `next`, `done`, `send_tag` are soft
+    /// and recognised contextually).
     fn word(&self) -> Option<&str> {
         match &self.cur().kind {
             TokenKind::Ident(s) => Some(s.as_str()),
@@ -1002,24 +1008,6 @@ impl Parser {
                 self.bump();
                 Type::new(TypeKind::Never, start)
             }
-            TokenKind::Kw("str") => {
-                self.bump();
-                let path = Path::new(vec![Ident::new("str", start)], start);
-                Type::new(
-                    TypeKind::Borrow {
-                        lifetime: Some("static".to_string()),
-                        mutable: false,
-                        inner: Box::new(Type::new(TypeKind::Path { path, args: vec![] }, start)),
-                    },
-                    start,
-                )
-            }
-            TokenKind::Kw("char") | TokenKind::Kw("bool") => {
-                let name = if self.at_kw("char") { "char" } else { "bool" };
-                self.bump();
-                let path = Path::new(vec![Ident::new(name, start)], start);
-                Type::new(TypeKind::Path { path, args: vec![] }, start)
-            }
             // `some T` / `any T` (`docs/design/TYPES.md` §A): the
             // `impl`/`exists` type forms this position used to parse
             // had no semantics in any build (D-118) and are gone —
@@ -1265,8 +1253,12 @@ impl Parser {
     fn at_stmt_start(&self) -> bool {
         match self.word() {
             Some(w) => match w {
-                "let" | "assert" | "return" | "break" | "continue" | "next" | "done" | "yield"
-                | "stop" | "send_tag" => true,
+                "let" | "assert" | "return" | "break" | "continue" | "yield" | "stop"
+                | "send_tag" => true,
+                // §2.2: `next`/`done` are soft words — fold terminators only
+                // inside a `fold` body, ordinary identifiers elsewhere
+                // (`it.next()`, `let done = …`).
+                "next" | "done" => self.fold_depth > 0 || self.place_assign_ahead(),
                 _ => self.place_assign_ahead(),
             },
             None => false,
@@ -1466,7 +1458,7 @@ impl Parser {
                     span: start.join(self.cur().span),
                 })
             }
-            Some("next") => {
+            Some("next") if self.fold_depth > 0 => {
                 self.bump();
                 let mut assigns = Vec::new();
                 loop {
@@ -1484,7 +1476,7 @@ impl Parser {
                     span: start.join(self.cur().span),
                 })
             }
-            Some("done") => {
+            Some("done") if self.fold_depth > 0 => {
                 self.bump();
                 let value = self.parse_expr();
                 self.expect(Punct::Semi);
@@ -3011,7 +3003,9 @@ impl Parser {
         } else {
             None
         };
+        self.fold_depth += 1;
         let body = self.parse_block();
+        self.fold_depth -= 1;
         Expr::new(
             ExprKind::Fold {
                 state,

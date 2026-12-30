@@ -104,8 +104,8 @@ impl Punct {
 pub const HARD_KEYWORDS: &[&str] = &[
     "fn", "async", "trait", "impl", "type", "const", "struct", "enum", "mod", "use", "pub",
     "crate", "extern", "unsafe", "stream", "chor", "lemma", "macro", "syntax", "match", "if",
-    "else", "for", "while", "fold", "par", "return", "break", "continue", "next", "done", "yield",
-    "stop", "move", "await", "true", "false", "char", "bool", "str",
+    "else", "for", "while", "fold", "par", "return", "break", "continue", "yield", "stop", "move",
+    "await", "true", "false",
 ];
 
 /// Reserved words with no production (§2.2).
@@ -142,6 +142,14 @@ pub const SOFT_KEYWORDS: &[&str] = &[
     "within",
     "or",
     "and",
+    // §2.2 (3.0.5): `next`/`done` are contextual (fold terminators only), and
+    // the primitive type names `bool`/`char`/`str` are prelude items, not
+    // keywords — all five are usable as value identifiers.
+    "next",
+    "done",
+    "bool",
+    "char",
+    "str",
 ];
 
 pub fn is_hard_keyword(s: &str) -> bool {
