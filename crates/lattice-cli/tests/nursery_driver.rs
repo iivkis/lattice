@@ -5,8 +5,9 @@
 //! scheduler (round-robin, certified slices inside workers included);
 //! joining suspends until the task finishes; the scope exit auto-joins
 //! whatever was not joined explicitly. A run where every strand is
-//! blocked is a deterministic deadlock trap, never a hang. Native
-//! refuses segments (phase-2 tail: the native poll protocol).
+//! blocked is a deterministic deadlock trap, never a hang. The native
+//! leg runs the same strands through the poll protocol (ticks +
+//! scheduler in the hosted runtime).
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -30,6 +31,22 @@ fn run_env(args: &[&str], name: &str, src: &str, env: &[(&str, &str)]) -> Output
         cmd.env(k, v);
     }
     cmd.output().expect("run lat")
+}
+
+/// Build `src` as a native executable and run it; the program's u64 result
+/// becomes the process exit code (the shim's contract), so equality on small
+/// values is exact.
+fn native_exit(name: &str, src: &str) -> i32 {
+    let dir = lattice_tool::scratch::base().join(format!("lat-nurs-{}", std::process::id()));
+    let exe = dir.join(format!("{name}-native"));
+    let out = run(
+        &["build", "--target", "llvm", "-o", exe.to_str().unwrap()],
+        name,
+        src,
+    );
+    assert!(out.status.success(), "native build failed: {}", text(&out));
+    let ran = Command::new(&exe).output().expect("run native exe");
+    ran.status.code().unwrap_or(-1)
 }
 
 fn text(o: &Output) -> String {
@@ -363,21 +380,14 @@ pub fn main() -> u64
 }
 
 #[test]
-fn native_refuses_the_nursery_by_design() {
-    // Segmented entries already have no native leg (phase 2); the
-    // nursery must refuse with the same designed diagnostic, never a
-    // clang undefined-symbol leak.
+fn the_native_leg_runs_the_nursery() {
+    // The native poll protocol (D-104): ticks + the C nursery scheduler
+    // run the same strands the VM runs — spawn, join, recv, close. The
+    // roundtrip answers 82 (42 sent + 40 joined) on every leg.
     let src = format!(
         "{WORKER_SEND}\npub fn main() -> u64\n  eff() cost(time <= 128, work <= 128, mem = 0)\n{{\n  let (tx, rx) = chan::bounded[u64, 4]();\n  let out = task::scope(|scope, held| {{\n    let h = scope.spawn(worker(tx, 41));\n    let jr = scope.join(h);\n    let got = match rx.recv() {{ Some(v) => v, None => 0 }};\n    rx.close();\n    got + jr\n  }});\n  out\n}}\n"
     );
-    let out = run(
-        &["build", "--target", "llvm-ir", "-o", "/tmp"],
-        "nurs-native",
-        &src,
-    );
-    let t = text(&out);
-    assert!(!out.status.success(), "native accepted a nursery: {t}");
-    assert!(t.contains("E5005/SEGMENT_NATIVE"), "got: {t}");
+    assert_eq!(native_exit("nurs-native", &src), 82);
 }
 
 #[test]
@@ -611,7 +621,7 @@ pub fn main() -> u64
 }
 
 #[test]
-fn a_nursery_test_passes_vm_and_jit_and_native_skips() {
+fn a_nursery_test_passes_vm_jit_and_native() {
     let src = format!(
         "{WORKER_SEND}\n#[test]\npub fn nursery_roundtrip() -> bool\n  eff() cost(time <= 128, work <= 128, mem = 0)\n{{\n  let (tx, rx) = chan::bounded[u64, 4]();\n  let out = task::scope(|scope, held| {{\n    let h = scope.spawn(worker(tx, 41));\n    let jr = scope.join(h);\n    let got = match rx.recv() {{ Some(v) => v, None => 0 }};\n    rx.close();\n    got + jr\n  }});\n  out == 82\n}}\n"
     );
@@ -619,5 +629,8 @@ fn a_nursery_test_passes_vm_and_jit_and_native_skips() {
     let t = text(&out);
     assert!(out.status.success(), "test run failed: {t}");
     assert!(t.contains("1 passed"), "got: {t}");
-    assert!(t.contains("native: skipped"), "got: {t}");
+    assert!(
+        t.contains("(vm+jit+native"),
+        "native leg must run, got: {t}"
+    );
 }

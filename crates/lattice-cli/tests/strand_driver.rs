@@ -9,7 +9,8 @@
 //! cut protocol (a value live across a sleep survives), the entry-only
 //! boundary (a helper that sleeps is refused at `check`), and the leg
 //! honesty: JIT executes the poll function through the interpreter
-//! (`jit: no machine code`), native refuses it (`SEGMENT_NATIVE`).
+//! (`jit: no machine code`); the native leg runs the tick through the
+//! poll-protocol scheduler (`vm+jit+native` under `--backend all`).
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -108,7 +109,7 @@ fn sleep_in_a_helper_is_refused_at_check() {
 }
 
 #[test]
-fn a_sleep_test_passes_vm_and_jit_and_native_skips_honestly() {
+fn a_sleep_test_passes_vm_jit_and_native() {
     let src = "#[test]\n\
                pub fn sleep_test() -> bool\n\
                \x20 eff() cost(time <= 64, work <= 64, mem = 64)\n\
@@ -122,25 +123,26 @@ fn a_sleep_test_passes_vm_and_jit_and_native_skips_honestly() {
     assert!(out.status.success(), "test run failed: {t}");
     assert!(t.contains("1 passed"), "got: {t}");
     assert!(
-        t.contains("native: skipped"),
-        "the native leg must skip honestly, got: {t}"
-    );
-    assert!(
-        t.contains("segmented functions have no native leg"),
-        "the skip must say why, got: {t}"
+        t.contains("(vm+jit+native"),
+        "the native leg must run the tick, got: {t}"
     );
 }
 
 #[test]
-fn the_native_build_refuses_a_segmented_entry() {
+fn the_native_build_accepts_a_segmented_entry() {
+    let ll = lattice_tool::scratch::base()
+        .join(format!("lat-strand-{}", std::process::id()))
+        .join("sleep-native.ll");
     let out = run(
-        &["build", "--target", "llvm-ir", "-o", "/tmp"],
+        &["build", "--target", "llvm-ir", "-o", ll.to_str().unwrap()],
         "sleep-native",
         SLEEP_ONCE,
     );
     let t = text(&out);
-    assert!(!out.status.success(), "native build accepted: {t}");
-    assert!(t.contains("E5005/SEGMENT_NATIVE"), "got: {t}");
+    assert!(
+        out.status.success(),
+        "native build refused a segmented entry: {t}"
+    );
 }
 
 #[test]

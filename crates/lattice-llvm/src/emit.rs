@@ -800,7 +800,7 @@ fn align_up_u32(v: u32, a: u32) -> u32 {
     if a <= 1 {
         return v;
     }
-    v.div_ceil(a).checked_mul(a).unwrap_or(u32::MAX)
+    v.div_ceil(a).saturating_mul(a)
 }
 
 /// Resume slots of a poll function: `(region, param value, state offset, ty)`
@@ -1241,13 +1241,7 @@ fn emit_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
 /// (stream yield: values packed after a length prefix in `%lat.yielded`).
 fn emit_poll_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
     let tick = format!("latpoll_{}", mangle(&f.name));
-    if e.export_symbols.contains_key(&f.name) {
-        e.fail(format!(
-            "exported segmented function `{}` has no C ABI yet (D-104 native poll protocol covers driver-called ticks, not C exports)",
-            f.name
-        ));
-        return;
-    }
+    let exported = e.export_symbols.contains_key(&f.name);
     if let Some(entry) = f.region(f.entry) {
         if !entry.params.is_empty() {
             e.fail(format!(
@@ -1322,7 +1316,7 @@ fn emit_poll_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
             let list = incoming.get(&r.id).and_then(|l| l.get(k));
             let lacks = preds
                 .iter()
-                .any(|pred| list.map_or(true, |l| !l.iter().any(|(_, p)| p == pred)));
+                .any(|pred| list.is_none_or(|l| !l.iter().any(|(_, p)| p == pred)));
             if lacks {
                 missing_zero.push((*v, t.clone()));
             }
@@ -1429,6 +1423,239 @@ fn emit_poll_fn(e: &mut Emitter, f: &LirFn, opts: &EmitOptions) {
                 "`{}` needs a stack slot but has no dispatch block",
                 f.name
             )),
+        }
+    }
+    let _ = writeln!(e.out, "}}");
+    // The plain symbol always exists: a run-to-completion wrapper around
+    // the tick, so C callers (the `lat test` batch driver, c-lib consumers)
+    // and any holder of the function's address invoke the segmented
+    // function exactly like a plain one while the scheduler drives its
+    // segments. Internal call sites still route through the tick.
+    emit_poll_wrapper(e, f, opts, &tick, exported);
+}
+
+/// The plain-symbol wrapper of an exported poll function: pack the C
+/// arguments into the tick's argument image, run the tick to completion,
+/// and unpack the result under the ordinary export ABI (aggregate by value,
+/// multi-results through the trailing caller-owned pointer).
+fn emit_poll_wrapper(e: &mut Emitter, f: &LirFn, opts: &EmitOptions, tick: &str, exported: bool) {
+    let sym = e.symbol(&f.name);
+    let export_struct = if exported {
+        match f.rets.as_slice() {
+            [LirTy::Struct { name, .. }] => e.export_structs.get(name).cloned(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    // Internal multi/aggregate results travel through a leading caller-owned
+    // pointer (the ordinary internal ABI); exported multi-results append it.
+    let internal_sret =
+        !exported && (f.rets.len() > 1 || matches!(f.rets.as_slice(), [LirTy::Struct { .. }]));
+    let sret_needed = internal_sret || (exported && f.rets.len() > 1);
+    e.types.clear();
+    e.spills.clear();
+    e.spill_mark = None;
+    let mut max_defined = f.params.iter().map(|(v, _)| *v).max();
+    for r in &f.regions {
+        for v in r.results.iter().flatten() {
+            max_defined = max_defined.max(Some(*v));
+        }
+    }
+    e.next_value = max_defined.and_then(|v| v.checked_add(1));
+    e.next_temp = 0;
+    for (v, t) in &f.params {
+        e.types.insert(*v, t.clone());
+    }
+    let param_tys: Vec<LirTy> = f.params.iter().map(|(_, t)| t.clone()).collect();
+    let Some((args_size, arg_slots)) = multi_return_layout(&param_tys) else {
+        e.fail(format!(
+            "exported poll function `{}` parameters have no layout",
+            f.name
+        ));
+        return;
+    };
+    let ret_ty = match f.rets.len() {
+        0 => "void".to_string(),
+        _ if sret_needed => "void".to_string(),
+        _ if export_struct.is_some() => {
+            let LirTy::Struct { name, .. } = &f.rets[0] else {
+                unreachable!()
+            };
+            llvm_struct_name(name)
+        }
+        _ => ir_ty(&f.rets[0]),
+    };
+    let mut params: Vec<String> = Vec::new();
+    if internal_sret {
+        params.push("ptr %lat.ret".to_string());
+    }
+    for (v, t) in &f.params {
+        if exported {
+            if let LirTy::Struct { name, .. } = t {
+                params.push(format!("{} %lat.arg{v}", llvm_struct_name(name)));
+                continue;
+            }
+        }
+        params.push(format!("{} %v{v}", ir_ty(t)));
+    }
+    if exported && sret_needed {
+        params.push("ptr %lat.ret".to_string());
+    }
+    let _ = writeln!(e.out, "; {} (poll wrapper, lir {})", f.name, f.hash.hex);
+    let _ = writeln!(
+        e.out,
+        "define {} @{sym}({}){} {{",
+        ret_ty,
+        params.join(", "),
+        if opts.strict_fp { "" } else { " #0" }
+    );
+    e.spill_mark = Some(e.out.len());
+    let Some(buf) = e.fresh_value() else {
+        e.fail("no fresh SSA id for wrapper arguments");
+        return;
+    };
+    e.spill(format!(
+        "%v{buf} = alloca i8, i64 {}, align 64 ; wrapper args",
+        args_size.max(1)
+    ));
+    for ((v, ty), (offset, _)) in f.params.iter().zip(arg_slots.iter()) {
+        let addr = gep_temp(e, &format!("%v{buf}"), *offset);
+        if exported {
+            if let LirTy::Struct { name, .. } = ty {
+                let Some(c) = e.export_structs.get(name).cloned() else {
+                    e.fail(format!(
+                        "export `{}` has no C layout for aggregate `{name}`",
+                        f.name
+                    ));
+                    return;
+                };
+                let Some(tmp) = e.fresh_value() else {
+                    e.fail("no fresh SSA id for a wrapper parameter");
+                    return;
+                };
+                e.spill(format!(
+                    "%v{tmp} = alloca i8, i64 {}, align 64 ; wrapper param",
+                    c.size
+                ));
+                let _ = writeln!(
+                    e.out,
+                    "  store {} %lat.arg{v}, ptr %v{tmp}, align {}",
+                    llvm_struct_name(name),
+                    c.align
+                );
+                let m = e.need_intrinsic(
+                    "llvm.memcpy.p0.p0.i64",
+                    "void",
+                    &["ptr", "ptr", "i64", "i1"],
+                );
+                let _ = writeln!(
+                    e.out,
+                    "  call void @{m}(ptr {addr}, ptr %v{tmp}, i64 {}, i1 false)",
+                    c.size
+                );
+                continue;
+            }
+        }
+        pack_into(e, &addr, *v, ty);
+    }
+    let out_size = multi_return_layout(&f.rets)
+        .map_or(8, |(size, _)| size)
+        .max(1);
+    let out_name: String = if sret_needed {
+        "%lat.ret".to_string()
+    } else {
+        match e.fresh_value() {
+            Some(slot) => {
+                e.spill(format!(
+                    "%v{slot} = alloca i8, i64 {out_size}, align 64 ; wrapper out"
+                ));
+                format!("%v{slot}")
+            }
+            None => {
+                e.fail("no fresh SSA id for wrapper results");
+                return;
+            }
+        }
+    };
+    let Some(state) = e.fresh_value() else {
+        e.fail("no fresh SSA id for wrapper state");
+        return;
+    };
+    let state_size = poll_state_size(f).max(8);
+    e.spill(format!(
+        "%v{state} = alloca i8, i64 {state_size}, align 8 ; wrapper state"
+    ));
+    let Some(yielded) = e.fresh_value() else {
+        e.fail("no fresh SSA id for wrapper yields");
+        return;
+    };
+    let yielded_size = poll_yielded_size(f).unwrap_or(8).max(8);
+    e.spill(format!(
+        "%v{yielded} = alloca i8, i64 {yielded_size}, align 8 ; wrapper yielded"
+    ));
+    let m = e.need_intrinsic("llvm.memset.p0.i64", "void", &["ptr", "i8", "i64", "i1"]);
+    let _ = writeln!(
+        e.out,
+        "  call void @{m}(ptr %v{state}, i8 0, i64 {state_size}, i1 false)"
+    );
+    let run = e.need_intrinsic("lat_run_poll", "void", &["ptr", "ptr", "ptr", "ptr", "ptr"]);
+    let _ = writeln!(
+        e.out,
+        "  call void @{run}(ptr @{tick}, ptr %v{state}, ptr %v{buf}, ptr {out_name}, ptr %v{yielded})"
+    );
+    match f.rets.len() {
+        0 => {
+            let _ = writeln!(e.out, "  ret void");
+        }
+        _ if sret_needed => {
+            let _ = writeln!(e.out, "  ret void");
+        }
+        // Internal single aggregate: the tick already wrote the caller-owned
+        // block through `%lat.ret` (the internal-aggregate ABI).
+        1 if export_struct.is_some() => {
+            let c = export_struct.expect("checked above");
+            let ty = llvm_struct_name(&c.name);
+            let Some(tmp) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a wrapper result");
+                return;
+            };
+            let _ = writeln!(
+                e.out,
+                "  %v{tmp} = load {ty}, ptr {out_name}, align {}",
+                c.align
+            );
+            let _ = writeln!(e.out, "  ret {ty} %v{tmp}");
+        }
+        1 => {
+            let ty = &f.rets[0];
+            let Some(tmp) = e.fresh_value() else {
+                e.fail("no fresh SSA id for a wrapper result");
+                return;
+            };
+            if matches!(ty, LirTy::Slice { .. }) {
+                let _ = writeln!(
+                    e.out,
+                    "  %v{tmp} = load {{ ptr, i64 }}, ptr {out_name}, align 8"
+                );
+            } else {
+                let _ = writeln!(
+                    e.out,
+                    "  %v{tmp} = load {}, ptr {out_name}, align {}",
+                    ir_ty(ty),
+                    ty.align().unwrap_or(1).max(1)
+                );
+            }
+            let _ = writeln!(e.out, "  ret {} %v{tmp}", ir_ty(ty));
+        }
+        _ => {
+            let _ = writeln!(e.out, "  ret void");
+        }
+    }
+    let spills = std::mem::take(&mut e.spills);
+    if !spills.is_empty() {
+        if let Some(mark) = e.spill_mark {
+            e.out.insert_str(mark, &spills);
         }
     }
     let _ = writeln!(e.out, "}}");
@@ -2892,7 +3119,7 @@ fn emit_nursery_call(
                 e.out,
                 "  {id_name} = call i64 @{f}(ptr @{}, ptr %v{buf}, i64 {}, i64 {}, i64 {}, i64 {}, i64 {})",
                 sig.tick, args_size, sig.out_size, sig.yielded_size, sig.state_size,
-                if pump_tx.starts_with('%') { pump_tx } else { pump_tx }
+                pump_tx
             );
         }
     }
@@ -3654,7 +3881,17 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
             let from_recorded = e.types.get(value).cloned();
             let from_holder;
             let from = match &from_recorded {
-                Some(recorded) if ir_ty(recorded) != ir_ty(from) => {
+                // Only a same-family width correction: a recorded type from
+                // another family (a synthetic fixture's parameter, say) must
+                // not turn a float->int saturating cast into a trunc.
+                Some(recorded)
+                    if ir_ty(recorded) != ir_ty(from)
+                        && matches!(
+                            (recorded, from),
+                            (LirTy::Int { .. }, LirTy::Int { .. })
+                                | (LirTy::Float { .. }, LirTy::Float { .. })
+                        ) =>
+                {
                     from_holder = recorded.clone();
                     &from_holder
                 }
@@ -4586,26 +4823,28 @@ fn emit_term(
             let _ = writeln!(e.out, "  ret i32 {state} ; poll pending");
         }
         LirTerm::Yield { .. } => {
-            // Stream yields are pump-driver cuts (D-104): no native leg
-            // yet, refused like segment cuts instead of miscompiled.
+            // Stream yields are pump-driver cuts (D-104): a poll function
+            // emits them through `emit_term_poll`; reaching the plain
+            // emitter means erasure left a non-poll function with a cut.
             e.error = Some(
                 Diagnostic::new(
                     ErrorCode::Backend,
                     Span::dummy(),
-                    "stream yields have no native leg yet (D-104): the VM pump driver owns them, the LLVM backend refuses instead of miscompiling",
+                    "stream yield reached the plain emitter (D-104): poll functions take the tick path, so this is an internal inconsistency, not a user program",
                 )
                 .with_subcode("SEGMENT_NATIVE"),
             );
             let _ = writeln!(e.out, "  unreachable");
         }
         LirTerm::Suspend { .. } => {
-            // Segment cuts have no native leg yet (D-104 phase 2): refuse
-            // loudly instead of emitting a jump that pretends to suspend.
+            // Segment cuts emit through `emit_term_poll` (D-104 native
+            // poll protocol); reaching the plain emitter means erasure
+            // left a non-poll function with a cut.
             e.error = Some(
                 Diagnostic::new(
                     ErrorCode::Backend,
                     Span::dummy(),
-                    "segmented functions have no native leg yet (D-104 phase 2): the VM driver runs them, the LLVM backend refuses instead of miscompiling",
+                    "segment cut reached the plain emitter (D-104): poll functions take the tick path, so this is an internal inconsistency, not a user program",
                 )
                 .with_subcode("SEGMENT_NATIVE"),
             );

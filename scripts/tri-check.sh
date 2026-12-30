@@ -47,12 +47,11 @@ PROGRAMS=(
     "structure:20000"
     "call:20000"
     "dom:2000"
-    # The nursery (D-104 phase 3): a producer strand pumps 0..n through a
-    # bounded channel while the entry body sums it — the VM scheduler
-    # switches strands at every blocking send/recv, closures included.
-    # There is no native segment runtime yet, so the native leg is a
-    # designed E5005/SEGMENT_NATIVE refusal (reported skipped below);
-    # the interpreter and machine-code legs must still agree.
+    # The nursery (D-104): a producer strand pumps 0..n through a bounded
+    # channel while the entry body sums it — strand switches at every
+    # blocking send/recv. All three legs are compared for real: the
+    # interpreter and machine code through the VM/JIT drivers, the native
+    # leg through the poll-protocol ticks and C scheduler.
     "async:2000"
 )
 

@@ -457,9 +457,11 @@ Transcript соответствия старой и новой поверхно�
    без приостановок, `ChanErr::{Closed, Full}`, детерминированный deadlock-trap
    для одной strand) и нарезка сегментов на границах итераций `fold`
    (параметр исполнителя `LAT_SLICE=F`, счётчик слайсов в `LAT_STATS`,
-   `StrandCert.slice_bound`). Native: каналы и сегменты отказывают
-   `E5005/SEGMENT_NATIVE` (native poll-протокол остаётся хвостом фазы 2).
-   Остаётся: native poll-протокол. **3 реализована (2026-12-30):**
+   `StrandCert.slice_bound`). **Native poll-протокол реализован
+   (2026-12-30):** tick `i32 @latpoll_<fn>(state, args, out, yielded)`,
+   run-to-completion-обёртка, C-шедулер (`HOSTED_RUNTIME_C`): каналы,
+   nursery-strands, round-robin по виртуальным часам, детерминированный
+   deadlock-abort. **3 реализована (2026-12-30):**
    nursery как единственный spawn — `task::scope(|scope, held| body)`
    спец-формой lower (тело инлайнится в сегментированную entry),
    `scope.spawn(f(args))` (цель — сегментированная entry; аргументы
@@ -484,15 +486,15 @@ Transcript соответствия старой и новой поверхно�
 4. **Stream-драйвер и события.** События и tri-check сделаны в фазе 3:
    `--trace` пишет strand-события в `.latr` (spawn = `schedule`, сегменты =
    `resume`, операции каналов = `chan`) с глобальным номером, replay
-   идентичен; `scripts/bench/async.lat` включён в `tri-check` (VM==JIT,
-   native — проектный `E5005/SEGMENT_NATIVE`-пропуск). **Stream-драйвер
+   идентичен; `scripts/bench/async.lat` включён в `tri-check` (все три
+   ноги, `native==`). **Stream-драйвер
    сделан там же (2026-12-30):** `pump_stream(tx, step(args))` в spawn —
    спаун-strand это сам stream fn (poll-форма в стирании, `Yield` как
    сегментный разрез с continuation-регионом); каждый `yield` шлёт одно
    значение в канал (backpressure паркует pump на полном канале), `stop`
    закрывает канал и становится join-результатом. Прямой вызов `stream fn`
    по-прежнему `E3007/SUSPEND_UNEXECUTED` (теперь с указанием на драйвер).
-   Остаётся только native poll-протокол.
+   Native poll-протокол на всех ногах закрывает D-104 (2026-12-30).
 
 Порядок фаз пересмотрен (2026-12-30): поверхностный прыжок к strands —
 немедленный, семантические фазы следуют за ним. Сегментный протокол нужен

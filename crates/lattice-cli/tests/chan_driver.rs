@@ -35,6 +35,22 @@ fn run_env(args: &[&str], name: &str, src: &str, env: &[(&str, &str)]) -> Output
     cmd.output().expect("run lat")
 }
 
+/// Build `src` as a native executable and run it; the program's u64 result
+/// becomes the process exit code (the shim's contract), so equality on small
+/// values is exact.
+fn native_exit(name: &str, src: &str) -> i32 {
+    let dir = lattice_tool::scratch::base().join(format!("lat-chan-{}", std::process::id()));
+    let exe = dir.join(format!("{name}-native"));
+    let out = run(
+        &["build", "--target", "llvm", "-o", exe.to_str().unwrap()],
+        name,
+        src,
+    );
+    assert!(out.status.success(), "native build failed: {}", text(&out));
+    let ran = Command::new(&exe).output().expect("run native exe");
+    ran.status.code().unwrap_or(-1)
+}
+
 fn text(o: &Output) -> String {
     format!(
         "{}{}",
@@ -330,8 +346,10 @@ fn slicing_is_behaviour_neutral_and_counted() {
 }
 
 #[test]
-fn the_native_leg_refuses_channels_honestly() {
-    // Segmented (blocking) entry: the segment refusal fires first.
+fn the_native_leg_runs_channels() {
+    // The native poll protocol (D-104): channels run on the native leg —
+    // a blocking send segments the entry into a tick the C scheduler
+    // drives, exactly as the VM drives its poll segments.
     let seg = "pub fn main() -> u64\n\
                \x20 eff() cost(time <= 64, work <= 64, mem = 64)\n\
                {\n\
@@ -341,16 +359,9 @@ fn the_native_leg_refuses_channels_honestly() {
                \x20 rx.close();\n\
                \x20 match r { Ok(()) => 42, Err(_) => 0 }\n\
                }\n";
-    let out = run(
-        &["build", "--target", "llvm-ir", "-o", "/tmp"],
-        "chan-native-seg",
-        seg,
-    );
-    let t = text(&out);
-    assert!(!out.status.success(), "native accepted a segment: {t}");
-    assert!(t.contains("E5005/SEGMENT_NATIVE"), "got: {t}");
-    // Sync try_ operations: no segment, but still no native channel
-    // runtime — a designed refusal, not a clang undefined-symbol leak.
+    assert_eq!(native_exit("chan-native-seg", seg), 42, "segmented entry");
+    // Sync try_ operations never suspend, but ride the same native
+    // channel runtime.
     let sync = "pub fn main() -> u64\n\
                 \x20 eff() cost(time <= 64, work <= 64, mem = 64)\n\
                 {\n\
@@ -360,19 +371,11 @@ fn the_native_leg_refuses_channels_honestly() {
                 \x20 rx.close();\n\
                 \x20 match r { Ok(()) => 42, Err(_) => 0 }\n\
                 }\n";
-    let out = run(
-        &["build", "--target", "llvm-ir", "-o", "/tmp"],
-        "chan-native-sync",
-        sync,
-    );
-    let t = text(&out);
-    assert!(!out.status.success(), "native accepted channels: {t}");
-    assert!(t.contains("E5005/SEGMENT_NATIVE"), "got: {t}");
-    assert!(t.contains("channel operation"), "got: {t}");
+    assert_eq!(native_exit("chan-native-sync", sync), 42, "sync entry");
 }
 
 #[test]
-fn a_channel_test_passes_vm_and_jit_and_native_skips() {
+fn a_channel_test_passes_vm_jit_and_native() {
     let src = "#[test]\n\
                pub fn chan_roundtrip() -> bool\n\
                \x20 eff() cost(time <= 64, work <= 64, mem = 64)\n\
@@ -388,5 +391,8 @@ fn a_channel_test_passes_vm_and_jit_and_native_skips() {
     let t = text(&out);
     assert!(out.status.success(), "test run failed: {t}");
     assert!(t.contains("1 passed"), "got: {t}");
-    assert!(t.contains("native: skipped"), "got: {t}");
+    assert!(
+        t.contains("(vm+jit+native"),
+        "native leg must run, got: {t}"
+    );
 }
