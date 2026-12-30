@@ -399,6 +399,11 @@ arm/disarm/re-arm с watermark, direct send с per-fd счётчиком, wakeup
 | R3 | Бэкенд io_uring: provided buffers, multishot accept/recv, direct send по §6 | Pipelining-тест порядка байт на fd (включая короткий direct send); Slowloris-тест: 10k частичных соединений не заняли пул — новое соединение получает слот; re-arm FIFO без thundering herd под искусственным `ENOBUFS`; стенд против baseline по классам нагрузки (keep-alive короткие запросы / 1M idle-соединений / pipelining) с замером overhead'а wakeup'а и частоты вытеснений |
 | R4 | `std::net` + `std::http`: парсер поверх слот-слайсов, соединение как spawn-цель в nursery сервера | Zero-copy пример `tuned`-стиля компилируется внутри сегмента соединения; тяжёлый хендлер против лёгких соединений: лёгкие не ждут дольше `n × B` шагов (метрика — счётчики слайсов, не секундомер) |
 
+Статус: R1 приземлилась (VM-нога: фейк-реактор в `lattice-vm`, intrinsics
+`net.*` в lowering'е, native-нога отказывает `E5005/SEGMENT_NATIVE` до R2;
+сценарии — `reactor_driver.rs`, включая воспроизводимость в `.latr` через
+replay). R2–R4 открыты.
+
 ## 11. Открытые вопросы
 
 - Фаза 2б нарезки (разрезы в любой легальной точке SSA, `B → F`) не снимает

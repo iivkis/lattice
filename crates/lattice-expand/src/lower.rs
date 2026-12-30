@@ -13754,7 +13754,9 @@ fn chan_err_type(span: Span) -> Type {
 /// operand the channel primitive reads — is spelled `u64`.
 fn cut_param_ty(ty: &Type) -> Type {
     match head_name(ty).as_str() {
-        "Sender" | "Receiver" | "Scope" | "JoinHandle" => path_type("u64", ty.span),
+        "Sender" | "Receiver" | "Scope" | "JoinHandle" | "Conn" | "Listener" => {
+            path_type("u64", ty.span)
+        }
         _ => ty.clone(),
     }
 }
@@ -17072,6 +17074,178 @@ impl<'a> Lowerer<'a> {
     /// VM primitive, then cut the segment. Legal only in a segmented entry
     /// body (`Ctx::Async`, D-104 phase 2a); anywhere else the honest answer
     /// is a refusal, not a silent no-op sleep.
+    /// `net::listen(port) -> Listener` (REACTOR.md §1/§7): in R1 the
+    /// listener is the fake reactor's single accept source; the port is
+    /// evaluated and ignored until the epoll backend (R2).
+    fn lower_net_listen(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        if args.len() != 1 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`net::listen` takes exactly one argument (port)",
+            ));
+        }
+        let arg = self.lower_call_argument(&args[0], Some(&path_type("u16", span)))?;
+        let argv = self.materialise(&arg);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("net.listen".into()),
+                nargs: 1,
+            },
+            vec![argv],
+            vec![],
+        );
+        let ty = named_type("Listener", vec![], span);
+        self.set_result_ty(v, ty.clone());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label: Label::Public,
+        })
+    }
+
+    /// `net::setup(pool_slots, slot_bytes, cap_acc, cap_acc_out, k_burst)`:
+    /// fake-reactor sizing from the server's const contract (§3).
+    fn lower_net_setup(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        if args.len() != 5 {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                "`net::setup` takes five arguments (pool_slots, slot_bytes, cap_acc, cap_acc_out, k_burst)",
+            ));
+        }
+        let mut operands = Vec::with_capacity(5);
+        for arg in args {
+            let a = self.lower_call_argument(arg, Some(&path_type("u64", span)))?;
+            operands.push(self.materialise(&a));
+        }
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("net.setup".into()),
+                nargs: 5,
+            },
+            operands,
+            vec![],
+        );
+        self.set_result_ty(v, Type::new(TypeKind::Unit, span));
+        Ok(Typed::unit(span))
+    }
+
+    /// Scripting the fake reactor (REACTOR.md §7): `net::script_accept()`,
+    /// `net::script_arrive(conn, generation, bytes)`,
+    /// `net::script_send_done(conn, generation, n)`, `net::set_slow(conn, on)`.
+    /// Synchronous, legal anywhere; events apply at scheduler-idle points.
+    fn lower_net_script(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let arity = |want: usize| -> Result<(), Diagnostic> {
+            if args.len() == want {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`net::{name}` takes {want} argument(s), got {}", args.len()),
+                ))
+            }
+        };
+        let u64_arg = |lowerer: &mut Lowerer<'a>, arg: &Expr| -> Result<ValueId, Diagnostic> {
+            let a = lowerer.lower_call_argument(arg, Some(&path_type("u64", span)))?;
+            Ok(lowerer.materialise(&a))
+        };
+        let operands: Vec<ValueId> = match name {
+            "script_accept" => {
+                arity(0)?;
+                Vec::new()
+            }
+            "script_arrive" => {
+                arity(3)?;
+                let bytes_ty = slice_view_ty(path_type("u8", span), span);
+                let data = self.lower_call_argument(&args[2], Some(&bytes_ty))?;
+                vec![
+                    u64_arg(self, &args[0])?,
+                    u64_arg(self, &args[1])?,
+                    self.materialise(&data),
+                ]
+            }
+            "script_send_done" => {
+                arity(3)?;
+                vec![
+                    u64_arg(self, &args[0])?,
+                    u64_arg(self, &args[1])?,
+                    u64_arg(self, &args[2])?,
+                ]
+            }
+            "set_slow" => {
+                arity(2)?;
+                let conn_ty = named_type("Conn", vec![], span);
+                let c = self.lower_call_argument(&args[0], Some(&conn_ty))?;
+                let cval = self.materialise(&c);
+                self.set_result_ty(cval, path_type("u64", span));
+                let on = self.lower_call_argument(&args[1], None)?;
+                vec![cval, self.materialise(&on)]
+            }
+            _ => {
+                return Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("unknown fake-reactor script op `net::{name}`"),
+                ));
+            }
+        };
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(format!("net.{name}")),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.set_result_ty(v, Type::new(TypeKind::Unit, span));
+        Ok(Typed::unit(span))
+    }
+
+    /// `net::pool_free() -> u64` / `net::conn_generation(conn) -> u64`:
+    /// test-visible fake state (pool occupancy is a §3 invariant).
+    fn lower_net_query(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let want = if name == "pool_free" { 0 } else { 1 };
+        if args.len() != want {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`net::{name}` takes {want} argument(s), got {}", args.len()),
+            ));
+        }
+        let mut operands = Vec::with_capacity(want);
+        for arg in args {
+            let a = self.lower_call_argument(arg, Some(&path_type("u64", span)))?;
+            operands.push(self.materialise(&a));
+        }
+        let ty = path_type("u64", span);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(format!("net.{name}")),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.set_result_ty(v, ty.clone());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label: Label::Public,
+        })
+    }
+
     fn lower_sleep(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
         if !self.ctx.contains(&Ctx::Async) {
             return Err(Diagnostic::new(
@@ -17963,6 +18137,315 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// A borrowed Conn/Listener receiver as the machine-int operand
+    /// the net primitives read (see `cut_param_ty`).
+    fn net_receiver(&mut self, recv: &Expr, span: Span) -> Result<ValueId, Diagnostic> {
+        let r = self.lower_borrowed_receiver(recv)?;
+        let rval = self.materialise(&r);
+        self.set_result_ty(rval, path_type("u64", span));
+        Ok(rval)
+    }
+
+    fn net_u64_arg(&mut self, arg: &Expr, span: Span) -> Result<ValueId, Diagnostic> {
+        let a = self.lower_call_argument(arg, Some(&path_type("u64", span)))?;
+        Ok(self.materialise(&a))
+    }
+
+    fn net_sync(
+        &mut self,
+        primitive: &str,
+        operands: Vec<ValueId>,
+        ty: Type,
+        _span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(primitive.into()),
+                nargs: operands.len() as u32,
+            },
+            operands,
+            vec![],
+        );
+        self.set_result_ty(v, ty.clone());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label: Label::Public,
+        })
+    }
+
+    /// Fake-reactor connection/listener operations (REACTOR.md §2/§3/§7,
+    /// R1). The poll protocol mirrors `lower_chan_op`: a blocking op
+    /// cuts to a wait region, branches on the `Pending` tag, and
+    /// re-polls from a pend region until the reactor wakes the strand.
+    /// Handles are machine ints like channel handles.
+    #[allow(clippy::too_many_lines)]
+    fn lower_net_op(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+        recv_ty: &Type,
+    ) -> Result<Typed, Diagnostic> {
+        let head = head_name(recv_ty);
+        let conn_ty = named_type("Conn", vec![], span);
+        let opt_conn = named_type("Option", vec![TypeArg::Type(conn_ty.clone())], span);
+        let opt_u64 = named_type("Option", vec![TypeArg::Type(path_type("u64", span))], span);
+        let bytes_ty = slice_view_ty(path_type("u8", span), span);
+        let suspend_refusal = |op: &str| {
+            Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                format!(
+                    "`{op}` suspends: it is legal only in a segmented entry function (`main`/`#[test]` root or a free nursery spawn target, D-104 + REACTOR.md §8); `try_recv`/`try_send`/`try_accept` never suspend"
+                ),
+            )
+            .with_subcode("SUSPEND_CONTEXT")
+        };
+        let arity = |want: usize| -> Result<(), Diagnostic> {
+            if args.len() == want {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!("`{name}` takes {want} argument(s), got {}", args.len()),
+                ))
+            }
+        };
+        let wrong = |want: &str| {
+            Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{name}` is a {want} operation, not `{head}`'s"),
+            )
+            .with_subcode("TYPE_MISMATCH")
+        };
+        match name {
+            "accept" | "try_accept" => {
+                if head != "Listener" {
+                    return Err(wrong("Listener"));
+                }
+                arity(0)?;
+                let blocking = name == "accept";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Listener::accept"));
+                }
+                let rval = self.net_receiver(recv, span)?;
+                if !blocking {
+                    return self.net_sync("net.try_accept", vec![rval], opt_conn, span);
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) = self.cut_to_wait_region(&[(rval, recv_mode_ty)], "net.wait");
+                let base = pids.len() - 1;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("net.accept".into()),
+                        nargs: 1,
+                    },
+                    vec![pids[base]],
+                    vec![],
+                );
+                self.set_result_ty(st, opt_conn.clone());
+                let pend_id = self.new_region("net.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("net.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: opt_conn,
+                    label: Label::Public,
+                })
+            }
+            "recv" | "try_recv" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(0)?;
+                let blocking = name == "recv";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Conn::recv"));
+                }
+                let rval = self.net_receiver(recv, span)?;
+                if !blocking {
+                    return self.net_sync("net.try_recv", vec![rval], opt_u64, span);
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) = self.cut_to_wait_region(&[(rval, recv_mode_ty)], "net.wait");
+                let base = pids.len() - 1;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("net.recv".into()),
+                        nargs: 1,
+                    },
+                    vec![pids[base]],
+                    vec![],
+                );
+                self.set_result_ty(st, opt_u64.clone());
+                let pend_id = self.new_region("net.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("net.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: opt_u64,
+                    label: Label::Public,
+                })
+            }
+            "send" | "try_send" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(1)?;
+                let blocking = name == "send";
+                if blocking && !self.ctx.contains(&Ctx::Async) {
+                    return Err(suspend_refusal("Conn::send"));
+                }
+                let rval = self.net_receiver(recv, span)?;
+                let data = self.lower_call_argument(&args[0], Some(&bytes_ty))?;
+                let dval = self.materialise(&data);
+                if !blocking {
+                    return self.net_sync("net.try_send", vec![rval, dval], opt_u64, span);
+                }
+                let recv_mode_ty = recv_ty.strip_mode().clone();
+                let (wait_id, pids) = self.cut_to_wait_region(
+                    &[(rval, recv_mode_ty), (dval, bytes_ty.clone())],
+                    "net.wait",
+                );
+                let base = pids.len() - 2;
+                let st = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("net.send".into()),
+                        nargs: 2,
+                    },
+                    vec![pids[base], pids[base + 1]],
+                    vec![],
+                );
+                self.set_result_ty(st, opt_u64.clone());
+                let pend_id = self.new_region("net.pend");
+                let pend_ix = self.index_of(pend_id);
+                self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+                let cont_id = self.new_region("net.ready");
+                self.tag_branch(st, "Pending", span, pend_id, cont_id);
+                self.cur = self.index_of(cont_id);
+                Ok(Typed {
+                    op: Operand::Value(st),
+                    ty: opt_u64,
+                    label: Label::Public,
+                })
+            }
+            "slot_len" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(1)?;
+                let _ = self.net_receiver(recv, span)?;
+                let slot = self.net_u64_arg(&args[0], span)?;
+                self.net_sync("net.slot_len", vec![slot], path_type("u64", span), span)
+            }
+            "slot_at" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(3)?;
+                let _ = self.net_receiver(recv, span)?;
+                let slot = self.net_u64_arg(&args[0], span)?;
+                let off = self.net_u64_arg(&args[1], span)?;
+                let len = self.net_u64_arg(&args[2], span)?;
+                self.net_sync("net.slot_at", vec![slot, off, len], bytes_ty, span)
+            }
+            "evict" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(3)?;
+                let rval = self.net_receiver(recv, span)?;
+                let slot = self.net_u64_arg(&args[0], span)?;
+                let from = self.net_u64_arg(&args[1], span)?;
+                let to = self.net_u64_arg(&args[2], span)?;
+                self.net_sync(
+                    "net.evict",
+                    vec![rval, slot, from, to],
+                    path_type("u64", span),
+                    span,
+                )
+            }
+            "release" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(1)?;
+                let _ = self.net_receiver(recv, span)?;
+                let slot = self.net_u64_arg(&args[0], span)?;
+                self.net_sync(
+                    "net.release",
+                    vec![slot],
+                    Type::new(TypeKind::Unit, span),
+                    span,
+                )?;
+                Ok(Typed::unit(span))
+            }
+            "acc_len" | "acc_free" | "send_acc_len" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(0)?;
+                let rval = self.net_receiver(recv, span)?;
+                let prim = format!("net.{name}");
+                self.net_sync(&prim, vec![rval], path_type("u64", span), span)
+            }
+            "acc_at" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(2)?;
+                let rval = self.net_receiver(recv, span)?;
+                let off = self.net_u64_arg(&args[0], span)?;
+                let len = self.net_u64_arg(&args[1], span)?;
+                self.net_sync("net.acc_at", vec![rval, off, len], bytes_ty, span)
+            }
+            "acc_drop" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(1)?;
+                let rval = self.net_receiver(recv, span)?;
+                let n = self.net_u64_arg(&args[0], span)?;
+                self.net_sync(
+                    "net.acc_drop",
+                    vec![rval, n],
+                    Type::new(TypeKind::Unit, span),
+                    span,
+                )?;
+                Ok(Typed::unit(span))
+            }
+            "close" => {
+                if head != "Conn" {
+                    return Err(wrong("Conn"));
+                }
+                arity(0)?;
+                let rval = self.net_receiver(recv, span)?;
+                self.net_sync(
+                    "net.close",
+                    vec![rval],
+                    Type::new(TypeKind::Unit, span),
+                    span,
+                )?;
+                Ok(Typed::unit(span))
+            }
+            _ => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`{head}` has no `{name}` operation"),
+            )),
+        }
+    }
+
     /// The live-binding set a segment cut must carry (D-104 phase 2):
     /// every non-moved binding, innermost scope winning, plus any extra
     /// values the caller needs across the cut (a channel value being sent).
@@ -18085,6 +18568,22 @@ impl<'a> Lowerer<'a> {
                     _ => Vec::new(),
                 };
                 return self.lower_chan_bounded(&targs, args, span);
+            }
+            if segs == ["net", "listen"] {
+                return self.lower_net_listen(args, span);
+            }
+            if segs == ["net", "setup"] {
+                return self.lower_net_setup(args, span);
+            }
+            if segs == ["net", "script_accept"]
+                || segs == ["net", "script_arrive"]
+                || segs == ["net", "script_send_done"]
+                || segs == ["net", "set_slow"]
+            {
+                return self.lower_net_script(segs[1], args, span);
+            }
+            if segs == ["net", "pool_free"] || segs == ["net", "conn_generation"] {
+                return self.lower_net_query(segs[1], args, span);
             }
             if segs == ["task", "scope"] {
                 return self.lower_task_scope(args, span);
@@ -20266,6 +20765,31 @@ impl<'a> Lowerer<'a> {
                     && self.table.struct_for(&rty, &self.module).is_none()
                 {
                     return self.lower_nursery_op(recv, name, args, span);
+                }
+                if (head == "Conn" || head == "Listener")
+                    && matches!(
+                        name,
+                        "accept"
+                            | "try_accept"
+                            | "recv"
+                            | "try_recv"
+                            | "send"
+                            | "try_send"
+                            | "slot_len"
+                            | "slot_at"
+                            | "evict"
+                            | "release"
+                            | "acc_len"
+                            | "acc_free"
+                            | "acc_at"
+                            | "acc_drop"
+                            | "send_acc_len"
+                            | "close"
+                    )
+                    && self.table.enum_for_name(&head, &self.module).is_none()
+                    && self.table.struct_for(&rty, &self.module).is_none()
+                {
+                    return self.lower_net_op(recv, name, args, span, &rty);
                 }
             }
         }

@@ -314,6 +314,120 @@ struct ChanState {
     receiver_alive: bool,
 }
 
+/// What a strand is parked on in the fake reactor (REACTOR.md §2/§7):
+/// the wakeup contract is by connection index and generation — the
+/// deterministic VM twin of a CQE's `(conn_idx, generation, op)`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NetPend {
+    Accept,
+    Recv(usize),
+    Send(usize),
+}
+
+/// One provided-buffer pool slot: an arena allocation the handler may
+/// borrow as a slice. `borrowed` is set by `net.recv` and cleared by
+/// release/eviction — the pool lent it, the handler must give it back.
+struct FakeSlot {
+    ptr: u32,
+    len: usize,
+    borrowed: bool,
+}
+
+/// Per-connection state in the fake reactor (REACTOR.md §3): the owned
+/// accumulation buffer (`acc`) and its send twin are the connection's
+/// own memory, never the pool's; `ready` holds delivered-but-unconsumed
+/// pool slots, whose count is the burst accounting of §3.
+struct FakeConn {
+    generation: u64,
+    acc: Vec<u8>,
+    send_acc: Vec<u8>,
+    ready: VecDeque<usize>,
+    in_flight_send: bool,
+    slow: bool,
+}
+
+/// One scripted network event (REACTOR.md §7): the fake is fed by
+/// scripts, applied at scheduler-idle points (when nothing is runnable
+/// the kernel has, in effect, already delivered them).
+enum NetEvent {
+    Accept,
+    Arrive {
+        conn: usize,
+        generation: u64,
+        data: Vec<u8>,
+    },
+    SendDone {
+        conn: usize,
+        generation: u64,
+        n: usize,
+    },
+}
+
+/// The deterministic fake reactor: a provided-buffer pool, the
+/// connection table, and the event script. `net.*` primitives are
+/// driver-owned like `chan.*`; handles pack `(generation, conn_idx)`.
+struct FakeReactor {
+    pool: Vec<Option<FakeSlot>>,
+    slot_bytes: usize,
+    cap_acc: usize,
+    cap_acc_out: usize,
+    k_burst: usize,
+    conns: Vec<Option<FakeConn>>,
+    generations: Vec<u64>,
+    accept_q: VecDeque<usize>,
+    script: VecDeque<NetEvent>,
+    configured: bool,
+}
+
+impl FakeReactor {
+    fn new() -> FakeReactor {
+        FakeReactor {
+            pool: Vec::new(),
+            slot_bytes: 0,
+            cap_acc: 0,
+            cap_acc_out: 0,
+            k_burst: 0,
+            conns: Vec::new(),
+            generations: Vec::new(),
+            accept_q: VecDeque::new(),
+            script: VecDeque::new(),
+            configured: false,
+        }
+    }
+
+    fn free_slot(&self) -> Option<usize> {
+        self.pool.iter().position(|s| s.is_none())
+    }
+
+    fn pool_free(&self) -> usize {
+        self.pool.iter().filter(|s| s.is_none()).count()
+    }
+
+    /// The live connection for a packed handle, generation checked:
+    /// a stale handle (index reused by a newer incarnation) is absent,
+    /// which is the §2 drop-by-generation rule at the primitive level.
+    fn live(&self, idx: usize, generation: u64) -> Option<&FakeConn> {
+        let conn = self.conns.get(idx)?.as_ref()?;
+        (conn.generation == generation).then_some(conn)
+    }
+
+    fn live_mut(&mut self, idx: usize, generation: u64) -> Option<&mut FakeConn> {
+        let conn = self.conns.get_mut(idx)?.as_mut()?;
+        (conn.generation == generation).then_some(conn)
+    }
+}
+
+fn pack_conn(idx: usize, generation: u64) -> i128 {
+    ((generation as i128) << 32) | idx as i128
+}
+
+fn unpack_conn(handle: i128) -> Option<(usize, u64)> {
+    if handle < 0 {
+        return None;
+    }
+    Some(((handle & 0xffff_ffff) as usize, (handle >> 32) as u64))
+}
+
 /// What a run produced.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RunOutcome {
@@ -630,6 +744,8 @@ enum PendReason {
     Sleep(u64),
     /// Blocked on a channel operation: `(channel id, was_send)`.
     Chan(usize, bool),
+    /// Blocked on the fake reactor (REACTOR.md §2): accept, recv or send.
+    Net(NetPend),
     /// Blocked in `scope.join` on this nursery task id.
     Join(usize),
     /// A stream pump yielded a value and sent it: runnable again, but
@@ -989,10 +1105,16 @@ pub struct Machine<'p> {
     /// Shared behind `Rc` so the phase-3 scheduler can give several
     /// strand machines one table.
     chans: Rc<RefCell<Vec<ChanState>>>,
+    /// The fake reactor (REACTOR.md §7, R1): the deterministic VM twin
+    /// of the io_uring provided-buffer ring. `net.*` primitives are
+    /// driver-owned like `chan.*`.
+    nets: Rc<RefCell<FakeReactor>>,
     /// A channel operation that answered `Pending` in the current poll
     /// segment: `(channel id, was_send)`. The poll driver reads it at the
     /// cut to decide between resuming and the deadlock trap.
     pending_chan: Option<(usize, bool)>,
+    /// A net operation that answered `Pending` in the current segment.
+    pending_net: Option<NetPend>,
     /// Certified-slicing budget F (D-104 phase 2): inside a poll segment,
     /// a loop back-edge after F steps cuts the segment into a slice.
     /// `None` (the default) runs whole segments.
@@ -1225,6 +1347,8 @@ impl<'p> Machine<'p> {
             pending_sleep_ns: None,
             virtual_now_ns: 0,
             chans: Rc::new(RefCell::new(Vec::new())),
+            nets: Rc::new(RefCell::new(FakeReactor::new())),
+            pending_net: None,
             pending_chan: None,
             slice_budget,
             seg_start_steps: 0,
@@ -1671,7 +1795,11 @@ impl<'p> Machine<'p> {
                 if let Some(frame) = self.frames.pop() {
                     self.slots.truncate(frame.base);
                 }
-                self.depth -= 1;
+                // saturating: a strand parked by `park_strand` has its
+                // depth already rewound to the strand's base, so an
+                // error raised while parked (e.g. the fake reactor's
+                // idle advance, REACTOR.md §7) must not underflow.
+                self.depth = self.depth.saturating_sub(1);
                 self.cursor = resume;
                 return Err(trap);
             }
@@ -1695,6 +1823,693 @@ impl<'p> Machine<'p> {
     /// `pending_join` and answers `Pending` — the blocking-receive shape
     /// with the task table as the wakeup source. The scheduler owns the
     /// wakeup decision; this is only the table.
+    /// Bytes of a value handed to a net primitive (a scripted arrival
+    /// or a send payload): string, byte string, or slice view.
+    fn net_bytes(&self, v: &Value, primitive: &str) -> Result<Vec<u8>, Trap> {
+        match v {
+            Value::Str(text) => Ok(text.as_bytes().to_vec()),
+            Value::Bytes(bytes) => Ok(bytes.clone()),
+            Value::Slice { ptr, len, .. } => {
+                let len = usize::try_from(*len).map_err(|_| {
+                    Trap::Runtime(format!("{primitive}: slice length out of range"))
+                })?;
+                Ok(self.arena.read(*ptr, 0, len)?.to_vec())
+            }
+            _ => Err(Trap::Runtime(format!(
+                "{primitive}: expected bytes, got a non-byte value"
+            ))),
+        }
+    }
+
+    fn net_wakeable(&self, pend: NetPend) -> bool {
+        let r = self.nets.borrow();
+        match pend {
+            NetPend::Accept => !r.accept_q.is_empty(),
+            NetPend::Recv(c) => {
+                r.conns.get(c).is_some_and(|slot| match slot {
+                    Some(cn) => !cn.ready.is_empty(),
+                    // Closed (or never existed): a re-poll answers closed.
+                    None => true,
+                })
+            }
+            NetPend::Send(c) => r.conns.get(c).is_some_and(|slot| match slot {
+                Some(cn) => cn.send_acc.is_empty(),
+                None => true,
+            }),
+        }
+    }
+
+    /// Scheduler-idle work for the fake reactor (REACTOR.md §3/§7):
+    /// apply scripted events in order while they can proceed — a free
+    /// pool slot and, for arrivals on a live connection, per-connection
+    /// burst-budget headroom (`ready.len() < K_BURST`). A stale arrival
+    /// always proceeds: it takes a slot and the §2 rule returns it on
+    /// the generation drop. Returns whether anything was applied.
+    fn reactor_advance(&mut self) -> Result<bool, Trap> {
+        let mut progress = false;
+        loop {
+            let applicable = {
+                let r = self.nets.borrow();
+                r.configured
+                    && match r.script.front() {
+                        None => false,
+                        Some(NetEvent::Accept) | Some(NetEvent::SendDone { .. }) => true,
+                        Some(NetEvent::Arrive {
+                            conn, generation, ..
+                        }) => {
+                            r.free_slot().is_some()
+                                && match r.live(*conn, *generation) {
+                                    Some(cn) => cn.ready.len() < r.k_burst,
+                                    None => true,
+                                }
+                        }
+                    }
+            };
+            if !applicable {
+                let burst_blocked = {
+                    let r = self.nets.borrow();
+                    matches!(
+                        r.script.front(),
+                        Some(NetEvent::Arrive {
+                            conn,
+                            generation,
+                            ..
+                        }) if r.live(*conn, *generation)
+                            .is_some_and(|cn| cn.ready.len() >= r.k_burst)
+                    )
+                };
+                if burst_blocked {
+                    self.trace_event(RecordKind::Channel, "net:burst-stop");
+                }
+                break;
+            }
+            self.apply_net_event()?;
+            progress = true;
+        }
+        Ok(progress)
+    }
+
+    fn apply_net_event(&mut self) -> Result<(), Trap> {
+        let event = self
+            .nets
+            .borrow_mut()
+            .script
+            .pop_front()
+            .expect("reactor_advance checked the script is non-empty");
+        match event {
+            NetEvent::Accept => {
+                let (idx, generation) = {
+                    let mut r = self.nets.borrow_mut();
+                    let idx = match r.conns.iter().position(|c| c.is_none()) {
+                        Some(i) => i,
+                        None => {
+                            r.conns.push(None);
+                            r.generations.push(0);
+                            r.conns.len() - 1
+                        }
+                    };
+                    r.generations[idx] += 1;
+                    let generation = r.generations[idx];
+                    r.conns[idx] = Some(FakeConn {
+                        generation,
+                        acc: Vec::new(),
+                        send_acc: Vec::new(),
+                        ready: VecDeque::new(),
+                        in_flight_send: false,
+                        slow: false,
+                    });
+                    r.accept_q.push_back(idx);
+                    (idx, generation)
+                };
+                self.trace_event(
+                    RecordKind::Channel,
+                    &format!("net:accept:{idx}g{generation}"),
+                );
+                Ok(())
+            }
+            NetEvent::Arrive {
+                conn,
+                generation,
+                data,
+            } => {
+                let slot_bytes = self.nets.borrow().slot_bytes;
+                if data.len() > slot_bytes {
+                    return Err(Trap::Runtime(format!(
+                        "net: scripted arrival of {} bytes exceeds the pool slot ({slot_bytes})",
+                        data.len()
+                    )));
+                }
+                // The slot is taken first, whatever the generation: the
+                // kernel already spent it on this CQE (§2).
+                let slot =
+                    self.nets.borrow().free_slot().ok_or_else(|| {
+                        Trap::Runtime("net: arrival with no free pool slot".into())
+                    })?;
+                let ptr = self.arena.alloc(data.len().max(1))?;
+                self.arena.write(ptr, 0, &data)?;
+                let live = {
+                    let mut r = self.nets.borrow_mut();
+                    if r.live(conn, generation).is_some() {
+                        r.pool[slot] = Some(FakeSlot {
+                            ptr,
+                            len: data.len(),
+                            borrowed: false,
+                        });
+                        if let Some(cn) = r.live_mut(conn, generation) {
+                            cn.ready.push_back(slot);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if live {
+                    self.trace_event(
+                        RecordKind::Channel,
+                        &format!("net:arrive:{conn}:slot{slot}"),
+                    );
+                } else {
+                    // §2 unconditional bid return: the slot the stale CQE
+                    // consumed goes straight back to the ring.
+                    self.arena.free(ptr)?;
+                    self.trace_event(RecordKind::Channel, &format!("net:stale-drop:{conn}"));
+                }
+                Ok(())
+            }
+            NetEvent::SendDone {
+                conn,
+                generation,
+                n,
+            } => {
+                let drained = {
+                    let mut r = self.nets.borrow_mut();
+                    match r.live_mut(conn, generation) {
+                        Some(cn) => {
+                            let take = n.min(cn.send_acc.len());
+                            cn.send_acc.drain(..take);
+                            cn.in_flight_send = false;
+                            Some(take)
+                        }
+                        None => None,
+                    }
+                };
+                match drained {
+                    Some(take) => self
+                        .trace_event(RecordKind::Channel, &format!("net:send-done:{conn}:{take}")),
+                    None => self
+                        .trace_event(RecordKind::Channel, &format!("net:stale-send-done:{conn}")),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The fake reactor's primitives (REACTOR.md §2/§3/§7, R1):
+    /// driver-owned like `chan.*`, handles are `(generation, conn_idx)`
+    /// packed into the machine int. Borrowed slots are arena slices;
+    /// eviction copies the remainder into the connection's own `acc`
+    /// and returns the slot — the trace makes both visible.
+    #[allow(clippy::too_many_lines)]
+    fn net_call(&mut self, primitive: &str, vals: &[Value]) -> Result<Value, Trap> {
+        fn arg(vals: &[Value], i: usize, prim: &str) -> Result<Value, Trap> {
+            vals.get(i)
+                .cloned()
+                .ok_or_else(|| Trap::Runtime(format!("{prim} called with too few arguments")))
+        }
+        fn uint(vals: &[Value], i: usize, prim: &str) -> Result<usize, Trap> {
+            match arg(vals, i, prim)? {
+                Value::Int(n) if n >= 0 => Ok(n as usize),
+                _ => Err(Trap::Runtime(format!(
+                    "{prim}: argument {i} is not a non-negative integer"
+                ))),
+            }
+        }
+        fn conn_of(vals: &[Value], i: usize, prim: &str) -> Result<(usize, u64), Trap> {
+            match arg(vals, i, prim)? {
+                Value::Int(h) => unpack_conn(h)
+                    .ok_or_else(|| Trap::Runtime(format!("{prim}: bad connection handle"))),
+                _ => Err(Trap::Runtime(format!(
+                    "{prim}: connection handle is not a machine int"
+                ))),
+            }
+        }
+        fn some(v: Value) -> Value {
+            Value::Agg(vec![Value::Sym("Some".to_string()), v])
+        }
+        fn none() -> Value {
+            Value::Agg(vec![Value::Sym("None".to_string())])
+        }
+        fn pending() -> Value {
+            Value::Agg(vec![Value::Sym("Pending".to_string())])
+        }
+        fn slot_of<'a>(
+            nets: &'a FakeReactor,
+            slot: usize,
+            prim: &str,
+        ) -> Result<&'a FakeSlot, Trap> {
+            nets.pool
+                .get(slot)
+                .and_then(|s| s.as_ref())
+                .ok_or_else(|| Trap::Runtime(format!("{prim}: no such pool slot {slot}")))
+        }
+        match primitive {
+            "net.setup" => {
+                let pool_slots = uint(vals, 0, primitive)?;
+                let slot_bytes = uint(vals, 1, primitive)?;
+                let cap_acc = uint(vals, 2, primitive)?;
+                let cap_acc_out = uint(vals, 3, primitive)?;
+                let k_burst = uint(vals, 4, primitive)?;
+                {
+                    let mut r = self.nets.borrow_mut();
+                    *r = FakeReactor::new();
+                    r.pool = (0..pool_slots).map(|_| None).collect();
+                    r.slot_bytes = slot_bytes;
+                    r.cap_acc = cap_acc;
+                    r.cap_acc_out = cap_acc_out;
+                    r.k_burst = k_burst;
+                    r.configured = true;
+                }
+                self.trace_event(
+                    RecordKind::Channel,
+                    &format!("net:setup:{pool_slots}x{slot_bytes}"),
+                );
+                Ok(Value::Unit)
+            }
+            "net.script_accept" => {
+                let mut r = self.nets.borrow_mut();
+                if !r.configured {
+                    return Err(Trap::Runtime(
+                        "net: scripted before net.setup (fake reactor, REACTOR.md §7)".into(),
+                    ));
+                }
+                r.script.push_back(NetEvent::Accept);
+                Ok(Value::Unit)
+            }
+            "net.script_arrive" => {
+                let conn = uint(vals, 0, primitive)?;
+                let generation = uint(vals, 1, primitive)? as u64;
+                let data = self.net_bytes(&arg(vals, 2, primitive)?, primitive)?;
+                let mut r = self.nets.borrow_mut();
+                if !r.configured {
+                    return Err(Trap::Runtime(
+                        "net: scripted before net.setup (fake reactor, REACTOR.md §7)".into(),
+                    ));
+                }
+                r.script.push_back(NetEvent::Arrive {
+                    conn,
+                    generation,
+                    data,
+                });
+                Ok(Value::Unit)
+            }
+            "net.script_send_done" => {
+                let conn = uint(vals, 0, primitive)?;
+                let generation = uint(vals, 1, primitive)? as u64;
+                let n = uint(vals, 2, primitive)?;
+                self.nets.borrow_mut().script.push_back(NetEvent::SendDone {
+                    conn,
+                    generation,
+                    n,
+                });
+                Ok(Value::Unit)
+            }
+            "net.set_slow" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let on = match arg(vals, 1, primitive)? {
+                    Value::Int(n) => n != 0,
+                    Value::Bool(b) => b,
+                    _ => {
+                        return Err(Trap::Runtime("net.set_slow: expected a bool".into()));
+                    }
+                };
+                if let Some(cn) = self.nets.borrow_mut().live_mut(idx, generation) {
+                    cn.slow = on;
+                }
+                Ok(Value::Unit)
+            }
+            "net.listen" => Ok(Value::Int(0)),
+            "net.accept" | "net.try_accept" => {
+                let blocking = primitive == "net.accept";
+                let next = self.nets.borrow_mut().accept_q.pop_front();
+                match next {
+                    Some(idx) => {
+                        let generation = self.nets.borrow().conns[idx]
+                            .as_ref()
+                            .expect("accept queue names a live connection")
+                            .generation;
+                        self.trace_event(
+                            RecordKind::Channel,
+                            &format!("net:accepted:{idx}g{generation}"),
+                        );
+                        Ok(some(Value::Int(pack_conn(idx, generation))))
+                    }
+                    None => {
+                        if blocking {
+                            self.pending_net = Some(NetPend::Accept);
+                            Ok(pending())
+                        } else {
+                            Ok(none())
+                        }
+                    }
+                }
+            }
+            "net.recv" | "net.try_recv" => {
+                let blocking = primitive == "net.recv";
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let slot = {
+                    let mut r = self.nets.borrow_mut();
+                    match r.live_mut(idx, generation) {
+                        Some(cn) => cn.ready.pop_front(),
+                        None => None,
+                    }
+                };
+                match slot {
+                    Some(slot) => {
+                        let mut r = self.nets.borrow_mut();
+                        if let Some(s) = r.pool.get_mut(slot).and_then(|x| x.as_mut()) {
+                            s.borrowed = true;
+                        }
+                        self.trace_event(
+                            RecordKind::Channel,
+                            &format!("net:recv:{idx}:slot{slot}"),
+                        );
+                        Ok(some(Value::Int(slot as i128)))
+                    }
+                    None => {
+                        let live = self.nets.borrow().live(idx, generation).is_some();
+                        if blocking && live {
+                            self.pending_net = Some(NetPend::Recv(idx));
+                            Ok(pending())
+                        } else {
+                            // Closed or stale handle: the §2 drop, answered
+                            // as closed instead of parking forever.
+                            Ok(none())
+                        }
+                    }
+                }
+            }
+            "net.slot_len" => {
+                let slot = uint(vals, 0, primitive)?;
+                let len = {
+                    let r = self.nets.borrow();
+                    slot_of(&r, slot, primitive)?.len
+                };
+                Ok(Value::Int(len as i128))
+            }
+            "net.slot_at" => {
+                let slot = uint(vals, 0, primitive)?;
+                let off = uint(vals, 1, primitive)?;
+                let len = uint(vals, 2, primitive)?;
+                let (ptr_at, total) = {
+                    let r = self.nets.borrow();
+                    let s = slot_of(&r, slot, primitive)?;
+                    if !s.borrowed {
+                        return Err(Trap::Runtime(format!(
+                            "net.slot_at: pool slot {slot} is not borrowed (REACTOR.md §3)"
+                        )));
+                    }
+                    (s.ptr, s.len)
+                };
+                if off.checked_add(len).is_none_or(|end| end > total) {
+                    return Err(Trap::Runtime(format!(
+                        "net.slot_at: [{off}, {}) outside slot of {total} bytes",
+                        off + len
+                    )));
+                }
+                Ok(Value::Slice {
+                    ptr: ptr_at + off as u32,
+                    len: len as u64,
+                    text: false,
+                })
+            }
+            "net.evict" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let slot = uint(vals, 1, primitive)?;
+                let from = uint(vals, 2, primitive)?;
+                let to = uint(vals, 3, primitive)?;
+                if to < from {
+                    return Err(Trap::Runtime("net.evict: from > to".into()));
+                }
+                let (ptr, bytes) = {
+                    let r = self.nets.borrow();
+                    let s = slot_of(&r, slot, primitive)?;
+                    if !s.borrowed {
+                        return Err(Trap::Runtime(format!(
+                            "net.evict: pool slot {slot} is not borrowed"
+                        )));
+                    }
+                    if to > s.len {
+                        return Err(Trap::Runtime(format!(
+                            "net.evict: [{from}, {to}) outside slot of {} bytes",
+                            s.len
+                        )));
+                    }
+                    (s.ptr, self.arena.read(s.ptr, from, to - from)?.to_vec())
+                };
+                {
+                    let mut r = self.nets.borrow_mut();
+                    let cap_acc = r.cap_acc;
+                    let cn = r.live_mut(idx, generation).ok_or_else(|| {
+                        Trap::Runtime("net.evict: stale connection handle".into())
+                    })?;
+                    if cn.acc.len() + bytes.len() > cap_acc {
+                        return Err(Trap::Runtime(
+                            "net.evict: acc overflow — the library checks acc_free                              and answers 431/413 first (REACTOR.md §3)"
+                                .into(),
+                        ));
+                    }
+                    cn.acc.extend_from_slice(&bytes);
+                    r.pool[slot] = None;
+                }
+                self.arena.free(ptr)?;
+                self.trace_event(
+                    RecordKind::Channel,
+                    &format!("net:evict:{idx}:slot{slot}:{}", bytes.len()),
+                );
+                Ok(Value::Int(bytes.len() as i128))
+            }
+            "net.release" => {
+                let slot = uint(vals, 0, primitive)?;
+                let ptr = {
+                    let mut r = self.nets.borrow_mut();
+                    let s = r
+                        .pool
+                        .get_mut(slot)
+                        .and_then(|x| x.as_mut())
+                        .ok_or_else(|| {
+                            Trap::Runtime(format!("net.release: no such pool slot {slot}"))
+                        })?;
+                    if !s.borrowed {
+                        return Err(Trap::Runtime(format!(
+                            "net.release: pool slot {slot} is not borrowed (double release?)"
+                        )));
+                    }
+                    let ptr = s.ptr;
+                    r.pool[slot] = None;
+                    ptr
+                };
+                self.arena.free(ptr)?;
+                self.trace_event(RecordKind::Channel, &format!("net:release:slot{slot}"));
+                Ok(Value::Unit)
+            }
+            "net.acc_len" | "net.acc_free" | "net.send_acc_len" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let r = self.nets.borrow();
+                let cn = r.live(idx, generation).ok_or_else(|| {
+                    Trap::Runtime(format!("{primitive}: stale connection handle"))
+                })?;
+                let v = match primitive {
+                    "net.acc_len" => cn.acc.len(),
+                    "net.acc_free" => r.cap_acc - cn.acc.len(),
+                    _ => cn.send_acc.len(),
+                };
+                Ok(Value::Int(v as i128))
+            }
+            "net.acc_at" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let off = uint(vals, 1, primitive)?;
+                let len = uint(vals, 2, primitive)?;
+                let bytes = {
+                    let r = self.nets.borrow();
+                    let cn = r.live(idx, generation).ok_or_else(|| {
+                        Trap::Runtime("net.acc_at: stale connection handle".into())
+                    })?;
+                    let end = off
+                        .checked_add(len)
+                        .ok_or_else(|| Trap::Runtime("net.acc_at: range overflow".into()))?;
+                    if end > cn.acc.len() {
+                        return Err(Trap::Runtime(format!(
+                            "net.acc_at: [{off}, {end}) outside acc of {} bytes",
+                            cn.acc.len()
+                        )));
+                    }
+                    cn.acc[off..end].to_vec()
+                };
+                // The acc lives outside the arena in the fake; a view
+                // materialises its bytes once (the slow path — the
+                // zero-copy fast path is the pool slot, §3).
+                let ptr = self.arena.alloc(bytes.len().max(1))?;
+                self.arena.write(ptr, 0, &bytes)?;
+                Ok(Value::Slice {
+                    ptr,
+                    len: bytes.len() as u64,
+                    text: false,
+                })
+            }
+            "net.acc_drop" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let n = uint(vals, 1, primitive)?;
+                let mut r = self.nets.borrow_mut();
+                let cn = r
+                    .live_mut(idx, generation)
+                    .ok_or_else(|| Trap::Runtime("net.acc_drop: stale connection handle".into()))?;
+                if n > cn.acc.len() {
+                    return Err(Trap::Runtime(format!(
+                        "net.acc_drop: dropping {n} of {} acc bytes",
+                        cn.acc.len()
+                    )));
+                }
+                cn.acc.drain(..n);
+                Ok(Value::Unit)
+            }
+            "net.send" | "net.try_send" => {
+                let blocking = primitive == "net.send";
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let data = self.net_bytes(&arg(vals, 1, primitive)?, primitive)?;
+                enum Act {
+                    Pend,
+                    Direct(usize),
+                    CopyOut(usize),
+                    NoSlot,
+                }
+                let act = {
+                    let (send_acc_empty, slow, in_flight, has_slot, cap_out) = {
+                        let r = self.nets.borrow();
+                        let Some(cn) = r.live(idx, generation) else {
+                            return Ok(none());
+                        };
+                        (
+                            cn.send_acc.is_empty(),
+                            cn.slow,
+                            cn.in_flight_send,
+                            r.free_slot().is_some(),
+                            r.cap_acc_out,
+                        )
+                    };
+                    if blocking && !send_acc_empty {
+                        Act::Pend
+                    } else if !slow && !in_flight && has_slot {
+                        if let Some(cn) = self.nets.borrow_mut().live_mut(idx, generation) {
+                            cn.in_flight_send = true;
+                        }
+                        Act::Direct(data.len())
+                    } else if blocking {
+                        // send_acc is empty here (checked above).
+                        if data.len() > cap_out {
+                            return Err(Trap::Runtime(format!(
+                                "net.send: {} bytes exceed CAP_ACC_OUT ({}); chunk the write (REACTOR.md §3)",
+                                data.len(),
+                                cap_out
+                            )));
+                        }
+                        if !has_slot {
+                            return Err(Trap::Runtime(
+                                "net.send: no output slot and nothing in flight to wait for — pool discipline bug (REACTOR.md §3)"
+                                    .into(),
+                            ));
+                        }
+                        if let Some(cn) = self.nets.borrow_mut().live_mut(idx, generation) {
+                            cn.send_acc.extend_from_slice(&data);
+                        }
+                        Act::CopyOut(data.len())
+                    } else if !has_slot {
+                        Act::NoSlot
+                    } else {
+                        let take = {
+                            let mut r = self.nets.borrow_mut();
+                            match r.live_mut(idx, generation) {
+                                Some(cn) => {
+                                    let space = cap_out - cn.send_acc.len();
+                                    let take = space.min(data.len());
+                                    cn.send_acc.extend_from_slice(&data[..take]);
+                                    take
+                                }
+                                None => 0,
+                            }
+                        };
+                        Act::CopyOut(take)
+                    }
+                };
+                match act {
+                    Act::Pend => {
+                        self.pending_net = Some(NetPend::Send(idx));
+                        Ok(pending())
+                    }
+                    Act::Direct(n) => {
+                        self.trace_event(
+                            RecordKind::Channel,
+                            &format!("net:send-direct:{idx}:{n}"),
+                        );
+                        Ok(some(Value::Int(n as i128)))
+                    }
+                    Act::CopyOut(n) => {
+                        self.trace_event(
+                            RecordKind::Channel,
+                            &format!("net:send-copyout:{idx}:{n}"),
+                        );
+                        Ok(some(Value::Int(n as i128)))
+                    }
+                    Act::NoSlot => {
+                        self.trace_event(RecordKind::Channel, &format!("net:send-noslot:{idx}"));
+                        Ok(some(Value::Int(0)))
+                    }
+                }
+            }
+            "net.close" => {
+                let (idx, generation) = conn_of(vals, 0, primitive)?;
+                let mut ptrs = Vec::new();
+                {
+                    let mut r = self.nets.borrow_mut();
+                    if r.live(idx, generation).is_some() {
+                        if let Some(cn) = r.conns[idx].take() {
+                            for slot in cn.ready {
+                                if let Some(s) = r.pool.get_mut(slot).and_then(|x| x.take()) {
+                                    ptrs.push(s.ptr);
+                                }
+                            }
+                        }
+                    }
+                }
+                let freed = ptrs.len();
+                for ptr in ptrs {
+                    self.arena.free(ptr)?;
+                }
+                if freed > 0 {
+                    self.trace_event(RecordKind::Channel, &format!("net:close:{idx}"));
+                }
+                Ok(Value::Unit)
+            }
+            "net.pool_free" => {
+                let n = self.nets.borrow().pool_free();
+                Ok(Value::Int(n as i128))
+            }
+            "net.conn_generation" => {
+                let idx = uint(vals, 0, primitive)?;
+                let g = self
+                    .nets
+                    .borrow()
+                    .generations
+                    .get(idx)
+                    .copied()
+                    .unwrap_or(0);
+                Ok(Value::Int(g as i128))
+            }
+            other => Err(Trap::Runtime(format!(
+                "unknown net primitive `{other}` (fake reactor, REACTOR.md §7)"
+            ))),
+        }
+    }
+
     fn nursery_call(&mut self, primitive: &str, vals: &[Value]) -> Result<Value, Trap> {
         fn arg(vals: &[Value], i: usize, prim: &str) -> Result<Value, Trap> {
             vals.get(i)
@@ -2040,6 +2855,7 @@ impl<'p> Machine<'p> {
         self.pending_args.clear();
         self.pending_sleep_ns = None;
         self.pending_chan = None;
+        self.pending_net = None;
         self.pending_join = None;
         self.pending_slice = false;
         self.seg_start_steps = self.steps;
@@ -2149,6 +2965,8 @@ impl<'p> Machine<'p> {
             PendReason::Sleep(self.virtual_now_ns.saturating_add(ns))
         } else if let Some((id, is_send)) = self.pending_chan {
             PendReason::Chan(id, is_send)
+        } else if let Some(pend) = self.pending_net {
+            PendReason::Net(pend)
         } else if let Some(id) = self.pending_join {
             PendReason::Join(id)
         } else {
@@ -2188,6 +3006,7 @@ impl<'p> Machine<'p> {
             Some(PendReason::YieldBreak) => true,
             Some(PendReason::Sleep(at)) => *at <= self.virtual_now_ns,
             Some(PendReason::Chan(id, is_send)) => self.chan_wakeable(*id, *is_send),
+            Some(PendReason::Net(pend)) => self.net_wakeable(*pend),
             Some(PendReason::Join(id)) => self
                 .nurseries
                 .last()
@@ -2249,6 +3068,13 @@ impl<'p> Machine<'p> {
                 }
                 Some(PendReason::Chan(id, false)) => {
                     format!("blocked on channel {id} (recv)")
+                }
+                Some(PendReason::Net(NetPend::Accept)) => "blocked on net accept".to_string(),
+                Some(PendReason::Net(NetPend::Recv(c))) => {
+                    format!("blocked on net recv conn {c}")
+                }
+                Some(PendReason::Net(NetPend::Send(c))) => {
+                    format!("blocked on net send conn {c}")
                 }
                 Some(PendReason::Join(id)) => format!("blocked joining task {id}"),
                 Some(PendReason::Sleep(at)) => format!("sleeping until {at}ns"),
@@ -2320,7 +3146,22 @@ impl<'p> Machine<'p> {
                 match self.next_runnable(current, &body) {
                     Some(next) => current = next,
                     None => {
-                        if let Some(wake) = self.earliest_sleep(&body) {
+                        // Fake reactor (REACTOR.md §7): when nothing is
+                        // runnable the scripted network has, in effect,
+                        // already delivered — apply its events (burst
+                        // caps bound the pile-up) before concluding
+                        // deadlock. Kernel-burst model: userspace parked
+                        // is exactly when the queue fills ahead of it.
+                        let mut acted = false;
+                        if self.reactor_advance()? {
+                            if let Some(next) = self.next_runnable(current, &body) {
+                                current = next;
+                                acted = true;
+                            }
+                        }
+                        if acted {
+                            // fall through to the segment run below
+                        } else if let Some(wake) = self.earliest_sleep(&body) {
                             self.virtual_now_ns = self.virtual_now_ns.max(wake);
                             match self.next_runnable(current, &body) {
                                 Some(next) => current = next,
@@ -3234,6 +4075,17 @@ impl<'p> Machine<'p> {
                         vals.push(self.value(*a)?);
                     }
                     return Ok(Some(self.chan_call(target, &vals)?));
+                }
+                if target.starts_with("net.") {
+                    // Driver-owned fake-reactor primitives (REACTOR.md
+                    // §7, R1): the call-plan cursor still advances
+                    // exactly once.
+                    self.cursor += 1;
+                    let mut vals = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        vals.push(self.value(*a)?);
+                    }
+                    return Ok(Some(self.net_call(target, &vals)?));
                 }
                 if target.starts_with("nursery.") {
                     // Driver-owned nursery primitives (D-104 phase 3):

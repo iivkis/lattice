@@ -2182,12 +2182,15 @@ fn contains_suspending_op(block: &lattice_ast::surface::Block) -> bool {
                 ..
             } => {
                 // `send`/`recv` on a channel endpoint suspend (D-104 phase
-                // 2). The scan is syntactic: a user method of the same name
-                // segments the entry unnecessarily, which is harmless on
-                // the VM leg, and a macro-hidden suspend is refused later
-                // at lowering — both safe directions.
-                matches!(name.name.as_str(), "send" | "recv" | "spawn" | "join")
-                    || expr_sleep(recv)
+                // 2); `accept` does the same on a reactor listener
+                // (REACTOR.md §8, R1). The scan is syntactic: a user method
+                // of the same name segments the entry unnecessarily, which
+                // is harmless on the VM leg, and a macro-hidden suspend is
+                // refused later at lowering — both safe directions.
+                matches!(
+                    name.name.as_str(),
+                    "send" | "recv" | "accept" | "spawn" | "join"
+                ) || expr_sleep(recv)
                     || call_args.iter().any(expr_sleep)
             }
             K::Block(b) | K::UnsafeBlock(b) => block_sleep(b),

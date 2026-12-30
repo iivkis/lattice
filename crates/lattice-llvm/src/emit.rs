@@ -4433,6 +4433,23 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 emit_nursery_call(e, target, args, rets, dst);
                 return;
             }
+            if target.starts_with("net.") {
+                // REACTOR.md §7/§10 R1: the fake reactor is VM-only; the
+                // native epoll backend is R2. Refuse cleanly here
+                // instead of emitting a call to a symbol that does not
+                // exist.
+                if e.error.is_none() {
+                    e.error = Some(
+                        Diagnostic::new(
+                            ErrorCode::Backend,
+                            Span::dummy(),
+                            "fake reactor (`net.*`) is VM-only in R1 (REACTOR.md §7/§10): the native epoll backend is R2",
+                        )
+                        .with_subcode("SEGMENT_NATIVE"),
+                    );
+                }
+                return;
+            }
             if let Some(sig) = e.poll_sigs.get(target).cloned() {
                 if sig.is_poll {
                     // A plain call to a segmented function runs it to
