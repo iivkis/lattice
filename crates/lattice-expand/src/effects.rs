@@ -846,14 +846,14 @@ fn mentions_cap_of(ty: &Type, kind: &str) -> bool {
                 _ => false,
             })
         }
-        TypeKind::Impl(bounds) => bounds.iter().any(|b| {
-            b.args.iter().any(|a| match a {
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.args.iter().any(|a| match a {
                 lattice_ast::surface::TypeArg::Type(t) => mentions_cap_of(t, kind),
                 _ => false,
+            }) || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                args.iter().any(|t| mentions_cap_of(t, kind))
+                    || ret.as_ref().is_some_and(|t| mentions_cap_of(t, kind))
             })
-        }),
-        TypeKind::Exists { ty, body, .. } => {
-            mentions_cap_of(ty, kind) || mentions_cap_of(body, kind)
         }
         TypeKind::Unit | TypeKind::Never => false,
     }

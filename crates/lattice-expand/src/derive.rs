@@ -579,8 +579,18 @@ fn any_path(ty: &Type, pred: &dyn Fn(&str) -> bool) -> bool {
                 })
         }
         TypeKind::Tuple(ts) => ts.iter().any(|t| any_path(t, pred)),
-        TypeKind::Exists { ty, body, .. } => any_path(ty, pred) || any_path(body, pred),
-        TypeKind::Unit | TypeKind::Never | TypeKind::Impl(_) => false,
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.path.segments.iter().any(|s| pred(&s.name))
+                || bound.args.iter().any(|a| match a {
+                    lattice_ast::surface::TypeArg::Type(t) => any_path(t, pred),
+                    _ => false,
+                })
+                || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                    args.iter().any(|t| any_path(t, pred))
+                        || ret.as_ref().is_some_and(|t| any_path(t, pred))
+                })
+        }
+        TypeKind::Unit | TypeKind::Never => false,
     }
 }
 
@@ -1330,9 +1340,19 @@ fn type_has_fact(
         TypeKind::Tuple(types) => types
             .iter()
             .any(|ty| type_has_fact(ty, fact, table, env, visiting)),
-        TypeKind::Exists { ty, body, .. } => {
-            type_has_fact(ty, fact, table, env, visiting)
-                || type_has_fact(body, fact, table, env, visiting)
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.args.iter().any(|a| match a {
+                lattice_ast::surface::TypeArg::Type(t) => {
+                    type_has_fact(t, fact, table, env, visiting)
+                }
+                _ => false,
+            }) || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                args.iter()
+                    .any(|t| type_has_fact(t, fact, table, env, visiting))
+                    || ret
+                        .as_ref()
+                        .is_some_and(|t| type_has_fact(t, fact, table, env, visiting))
+            })
         }
         TypeKind::Path { path, args } => {
             let name = path
@@ -1402,7 +1422,7 @@ fn type_has_fact(
                 _ => false,
             })
         }
-        TypeKind::Unit | TypeKind::Never | TypeKind::Impl(_) => false,
+        TypeKind::Unit | TypeKind::Never => false,
     }
 }
 

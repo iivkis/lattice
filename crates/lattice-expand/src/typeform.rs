@@ -200,18 +200,20 @@ fn for_each_path(ty: &Type, f: &mut impl FnMut(&lattice_ast::surface::Path)) {
                 }
             }
         }
-        TypeKind::Impl(bounds) => {
-            for bound in bounds {
-                for arg in &bound.args {
-                    if let TypeArg::Type(t) = arg {
-                        for_each_path(t, f);
-                    }
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            for arg in &bound.args {
+                if let TypeArg::Type(t) = arg {
+                    for_each_path(t, f);
                 }
             }
-        }
-        TypeKind::Exists { ty, body, .. } => {
-            for_each_path(ty, f);
-            for_each_path(body, f);
+            if let Some((args, ret)) = &bound.fn_sugar {
+                for t in args {
+                    for_each_path(t, f);
+                }
+                if let Some(t) = ret {
+                    for_each_path(t, f);
+                }
+            }
         }
         TypeKind::Unit | TypeKind::Never => {}
     }

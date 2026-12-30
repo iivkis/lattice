@@ -11,7 +11,7 @@ use crate::core::{
     CallTarget, CoreFn, CoreInstr, CoreRegion, FnKind, LitVal, Op, Terminator, DOMAIN_CANON,
     DOMAIN_WIRE,
 };
-use crate::surface::{Mode, Type, TypeArg, TypeKind};
+use crate::surface::{Bound, Mode, Type, TypeArg, TypeKind};
 use std::fmt;
 
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -294,12 +294,58 @@ pub fn encode_type(e: &mut Encoder, t: &Type) {
         }
         TypeKind::Unit => e.tag(6),
         TypeKind::Never => e.tag(7),
-        TypeKind::Impl(_) => e.tag(8),
-        TypeKind::Exists { name, ty, body } => {
+        TypeKind::Some(bound) => {
+            e.tag(8);
+            encode_bound(e, bound);
+        }
+        TypeKind::Any(bound) => {
             e.tag(9);
-            e.str(&name.name);
-            encode_type(e, ty);
-            encode_type(e, body);
+            encode_bound(e, bound);
+        }
+    }
+}
+
+fn encode_bound(e: &mut Encoder, b: &Bound) {
+    e.str(&b.path.text());
+    e.u32(b.args.len() as u32);
+    for a in &b.args {
+        encode_type_arg(e, a);
+    }
+    match &b.fn_sugar {
+        None => e.tag(0),
+        Some((args, ret)) => {
+            e.tag(1);
+            e.u32(args.len() as u32);
+            for t in args {
+                encode_type(e, t);
+            }
+            match ret {
+                None => e.tag(0),
+                Some(t) => {
+                    e.tag(1);
+                    encode_type(e, t);
+                }
+            }
+        }
+    }
+}
+
+fn encode_type_arg(e: &mut Encoder, a: &TypeArg) {
+    match a {
+        TypeArg::Type(t) => {
+            e.tag(1);
+            encode_type(e, t);
+        }
+        TypeArg::Const(x) => {
+            e.tag(2);
+            e.str(&x.span.start.to_string());
+        }
+        TypeArg::Lifetime(l) => {
+            e.tag(3);
+            e.str(l);
+        }
+        TypeArg::Range(_, _) => {
+            e.tag(4);
         }
     }
 }

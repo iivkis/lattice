@@ -294,6 +294,14 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // makes "introducing a name does not change the program" checkable.
     crate::alias::expand(&mut expanded);
 
+    // 2b'. `some`/`any` (`docs/design/TYPES.md` §A, D-118): a `some`
+    // argument is a hidden type parameter, desugared here — after
+    // aliases (its bound may name one) and before the type table,
+    // the name tree and every gate — so the rest of the pipeline sees
+    // the explicit generic it always understood. Positions without
+    // semantics yet refuse here, once, with the landing step named.
+    crate::someany::desugar(&mut expanded, &mut ex.diagnostics);
+
     // 3. Items, modules and visibility.
     let mut name_diags = Vec::new();
     let tree = name::collect(&expanded, &[], &mut name_diags);

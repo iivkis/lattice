@@ -138,7 +138,7 @@ impl SchemaBuilder {
                 }
             }
             TypeKind::Path { path, args } => self.path_type(path, args, env),
-            TypeKind::Impl(_) | TypeKind::Exists { .. } => schema::DeriveType::Opaque(type_key(ty)),
+            TypeKind::Some(_) | TypeKind::Any(_) => schema::DeriveType::Opaque(type_key(ty)),
         }
     }
 

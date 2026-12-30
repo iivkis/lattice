@@ -548,18 +548,20 @@ fn named_type_paths(item: &Item) -> Vec<Vec<String>> {
             TypeKind::Own(inner) | TypeKind::Slice(inner) => walk(inner, out),
             TypeKind::Borrow { inner, .. } => walk(inner, out),
             TypeKind::Tuple(ts) => ts.iter().for_each(|t| walk(t, out)),
-            TypeKind::Impl(bounds) => {
-                for b in bounds {
-                    for arg in &b.args {
-                        if let TypeArg::Type(t) = arg {
-                            walk(t, out);
-                        }
+            TypeKind::Some(bound) | TypeKind::Any(bound) => {
+                for arg in &bound.args {
+                    if let TypeArg::Type(t) = arg {
+                        walk(t, out);
                     }
                 }
-            }
-            TypeKind::Exists { ty, body, .. } => {
-                walk(ty, out);
-                walk(body, out);
+                if let Some((args, ret)) = &bound.fn_sugar {
+                    for t in args {
+                        walk(t, out);
+                    }
+                    if let Some(t) = ret {
+                        walk(t, out);
+                    }
+                }
             }
             TypeKind::Path { path, args } => {
                 if args.is_empty() && path.segments.len() == 1 {

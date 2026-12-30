@@ -810,48 +810,53 @@ impl Parser {
         }
     }
 
+    /// One bound of a `+` list: an `Fn(...)` sugar form or a trait path
+    /// with its type arguments. `None` at anything else.
+    fn parse_one_bound(&mut self) -> Option<Bound> {
+        if self.at_kw("Fn") || self.at_soft("Fn") {
+            let sp = self.cur().span;
+            self.bump();
+            let mut args = Vec::new();
+            let mut ret = None;
+            if self.eat(Punct::LParen) {
+                if !self.at(Punct::RParen) {
+                    loop {
+                        args.push(self.parse_type());
+                        if !self.eat(Punct::Comma) {
+                            break;
+                        }
+                    }
+                }
+                self.expect(Punct::RParen);
+            }
+            if self.eat(Punct::Arrow) {
+                ret = Some(Box::new(self.parse_type()));
+            }
+            return Some(Bound {
+                path: Path::new(vec![Ident::new("Fn", sp)], sp),
+                args: vec![],
+                fn_sugar: Some((args, ret)),
+            });
+        }
+        let path = self.parse_path()?;
+        let args = if self.at(Punct::LBracket) {
+            self.parse_type_args()
+        } else {
+            vec![]
+        };
+        Some(Bound {
+            path,
+            args,
+            fn_sugar: None,
+        })
+    }
+
     fn parse_bounds(&mut self) -> Vec<Bound> {
         let mut bounds = Vec::new();
         loop {
-            if self.at_kw("Fn") || self.at_soft("Fn") {
-                let sp = self.cur().span;
-                self.bump();
-                let mut args = Vec::new();
-                let mut ret = None;
-                if self.eat(Punct::LParen) {
-                    if !self.at(Punct::RParen) {
-                        loop {
-                            args.push(self.parse_type());
-                            if !self.eat(Punct::Comma) {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect(Punct::RParen);
-                }
-                if self.eat(Punct::Arrow) {
-                    ret = Some(Box::new(self.parse_type()));
-                }
-                bounds.push(Bound {
-                    path: Path::new(vec![Ident::new("Fn", sp)], sp),
-                    args: vec![],
-                    fn_sugar: Some((args, ret)),
-                });
-            } else {
-                let path = match self.parse_path() {
-                    Some(p) => p,
-                    None => break,
-                };
-                let args = if self.at(Punct::LBracket) {
-                    self.parse_type_args()
-                } else {
-                    vec![]
-                };
-                bounds.push(Bound {
-                    path,
-                    args,
-                    fn_sugar: None,
-                });
+            match self.parse_one_bound() {
+                Some(bound) => bounds.push(bound),
+                None => break,
             }
             if !self.eat(Punct::Plus) {
                 break;
@@ -1018,29 +1023,28 @@ impl Parser {
                 let path = Path::new(vec![Ident::new(name, start)], start);
                 Type::new(TypeKind::Path { path, args: vec![] }, start)
             }
-            TokenKind::Kw("impl") => {
+            // `some T` / `any T` (`docs/design/TYPES.md` §A): the
+            // `impl`/`exists` type forms this position used to parse
+            // had no semantics in any build (D-118) and are gone —
+            // no-legacy keeps one spelling per idea.
+            TokenKind::Ident(ref s) if s == "some" || s == "any" => {
+                let any = s == "any";
+                let word = if any { "any" } else { "some" };
                 self.bump();
-                let bounds = self.parse_bounds();
-                Type::new(TypeKind::Impl(bounds), start)
-            }
-            TokenKind::Ident(ref s) if s == "exists" => {
-                self.bump();
-                let name = match self.ident() {
-                    Some(n) => n,
-                    None => Ident::new("_", start),
-                };
-                self.expect(Punct::Colon);
-                let ty = self.parse_type();
-                self.expect(Punct::FatArrow);
-                let body = self.parse_type();
-                Type::new(
-                    TypeKind::Exists {
-                        name,
-                        ty: Box::new(ty),
-                        body: Box::new(body),
-                    },
-                    start,
-                )
+                match self.parse_one_bound() {
+                    Some(bound) => Type::new(
+                        if any {
+                            TypeKind::Any(bound)
+                        } else {
+                            TypeKind::Some(bound)
+                        },
+                        start,
+                    ),
+                    None => {
+                        self.error(start, format!("expected a trait bound after `{word}`"));
+                        Type::new(TypeKind::Unit, start)
+                    }
+                }
             }
             TokenKind::Ident(_) => {
                 let path = match self.parse_path() {

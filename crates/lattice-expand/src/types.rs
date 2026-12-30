@@ -2006,6 +2006,32 @@ pub fn substitute_const_expr(
 
 /// Substitute function or type parameters recursively; const parameters can
 /// appear in type positions in the surface parser, so they are handled too.
+
+fn substitute_bound(
+    bound: &lattice_ast::surface::Bound,
+    map: &BTreeMap<String, TypeArg>,
+) -> lattice_ast::surface::Bound {
+    let args = bound
+        .args
+        .iter()
+        .map(|a| match a {
+            TypeArg::Type(t) => TypeArg::Type(substitute(t, map)),
+            other => other.clone(),
+        })
+        .collect();
+    let fn_sugar = bound.fn_sugar.as_ref().map(|(params, ret)| {
+        (
+            params.iter().map(|t| substitute(t, map)).collect(),
+            ret.as_ref().map(|t| Box::new(substitute(t, map))),
+        )
+    });
+    lattice_ast::surface::Bound {
+        path: bound.path.clone(),
+        args,
+        fn_sugar,
+    }
+}
+
 pub fn substitute(ty: &Type, map: &BTreeMap<String, TypeArg>) -> Type {
     // Associated paths are kept as ordinary surface paths until their
     // generic owner has been instantiated.  The map contains only explicit
@@ -2070,6 +2096,8 @@ pub fn substitute(ty: &Type, map: &BTreeMap<String, TypeArg>) -> Type {
             ty.span,
         ),
         TypeKind::Slice(t) => Type::new(TypeKind::Slice(Box::new(substitute(t, map))), ty.span),
+        TypeKind::Some(bound) => Type::new(TypeKind::Some(substitute_bound(bound, map)), ty.span),
+        TypeKind::Any(bound) => Type::new(TypeKind::Any(substitute_bound(bound, map)), ty.span),
         _ => ty.clone(),
     }
 }
@@ -2463,6 +2491,46 @@ pub fn const_int(e: &lattice_ast::surface::Expr) -> Option<i128> {
 }
 
 /// Canonical textual key of a type, used for monomorphisation and diagnostics.
+
+/// Canonical spelling of one bound (`Reader`, `Iterator[u64]`,
+/// `Fn(u64) -> bool`): the trait path, its arguments, its sugar.
+pub fn bound_key(bound: &lattice_ast::surface::Bound) -> String {
+    let mut out = bound.path.text();
+    if !bound.args.is_empty() {
+        let args = bound
+            .args
+            .iter()
+            .map(|a| match a {
+                TypeArg::Type(t) => type_key(t),
+                TypeArg::Const(e) => const_int(e)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| crate::lower::expr_text(e)),
+                TypeArg::Lifetime(l) => format!("'{l}"),
+                TypeArg::Range(a, b) => format!(
+                    "{}..{}",
+                    const_int(a)
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "?".into()),
+                    b.as_ref()
+                        .and_then(const_int)
+                        .map(|v| v.to_string())
+                        .unwrap_or_default()
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out = format!("{out}[{args}]");
+    }
+    if let Some((args, ret)) = &bound.fn_sugar {
+        let params = args.iter().map(type_key).collect::<Vec<_>>().join(", ");
+        out = format!("{out}({params})");
+        if let Some(ret) = ret {
+            out = format!("{out} -> {}", type_key(ret));
+        }
+    }
+    out
+}
+
 pub fn type_key(ty: &Type) -> String {
     match &ty.kind {
         TypeKind::Own(inner) => format!("own {}", type_key(inner)),
@@ -2522,27 +2590,8 @@ pub fn type_key(ty: &Type) -> String {
         ),
         TypeKind::Unit => "()".into(),
         TypeKind::Never => "!".into(),
-        TypeKind::Impl(bounds) => format!(
-            "impl {}",
-            bounds
-                .iter()
-                .map(|b| b
-                    .path
-                    .segments
-                    .last()
-                    .map(|i| i.name.clone())
-                    .unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join(" + ")
-        ),
-        TypeKind::Exists { name, ty, body } => {
-            format!(
-                "exists {}: {} in {}",
-                name.name,
-                type_key(ty),
-                type_key(body)
-            )
-        }
+        TypeKind::Some(bound) => format!("some {}", bound_key(bound)),
+        TypeKind::Any(bound) => format!("any {}", bound_key(bound)),
     }
 }
 

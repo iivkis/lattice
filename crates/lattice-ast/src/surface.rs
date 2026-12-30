@@ -169,12 +169,17 @@ pub enum TypeKind {
     Tuple(Vec<Type>),
     Unit,
     Never,
-    Impl(Vec<Bound>),
-    Exists {
-        name: Ident,
-        ty: Box<Type>,
-        body: Box<Type>,
-    },
+    /// `some T` (`docs/design/TYPES.md` §A, D-118): a hidden type
+    /// parameter bounded by `T` — syntax over monomorphisation, with no
+    /// runtime representation of its own. Desugared before the type
+    /// table in argument position (`someany::desugar`); in result
+    /// position the hidden parameter is solved from the body.
+    Some(Bound),
+    /// `any T` (`docs/design/TYPES.md` §A, D-118): the *closed*
+    /// existential over every implementation of the trait `T` in the
+    /// program — a tag plus the largest variant. The set is closed by
+    /// construction and checked (`OPEN_SET`); there is no `dyn`.
+    Any(Bound),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -251,8 +256,8 @@ impl Type {
             ),
             TypeKind::Unit => "()".into(),
             TypeKind::Never => "!".into(),
-            TypeKind::Impl(_) => "impl ...".into(),
-            TypeKind::Exists { name, .. } => format!("exists {}: ...", name.name),
+            TypeKind::Some(b) => format!("some {}", b.path.text()),
+            TypeKind::Any(b) => format!("any {}", b.path.text()),
         }
     }
 }

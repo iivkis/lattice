@@ -390,7 +390,7 @@ fn outer[F: Fn(u64) -> bool, T: Copy + Send](f: F, xs: &[T]) -> u64 {
   n
 }
 
-fn clos() -> impl Fn(u64) -> u64 {
+fn clos() -> some Fn(u64) -> u64 {
   move |x| x + 1
 }
 "#,

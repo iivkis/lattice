@@ -685,7 +685,15 @@ fn type_holds_borrow(ty: &Type) -> bool {
         TypeKind::Borrow { .. } => true,
         TypeKind::Own(inner) | TypeKind::Slice(inner) => type_holds_borrow(inner),
         TypeKind::Tuple(fields) => fields.iter().any(type_holds_borrow),
-        TypeKind::Exists { ty, body, .. } => type_holds_borrow(ty) || type_holds_borrow(body),
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.args.iter().any(|a| match a {
+                TypeArg::Type(t) => type_holds_borrow(t),
+                _ => false,
+            }) || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                args.iter().any(type_holds_borrow)
+                    || ret.as_ref().is_some_and(|t| type_holds_borrow(t))
+            })
+        }
         TypeKind::Path { args, .. } => args.iter().any(|arg| match arg {
             TypeArg::Type(inner) => type_holds_borrow(inner),
             _ => false,

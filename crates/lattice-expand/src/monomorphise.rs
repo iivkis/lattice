@@ -229,8 +229,14 @@ fn type_mentions_name(ty: &Type, name: &str) -> bool {
         TypeKind::Own(inner) | TypeKind::Slice(inner) => type_mentions_name(inner, name),
         TypeKind::Borrow { inner, .. } => type_mentions_name(inner, name),
         TypeKind::Tuple(types) => types.iter().any(|ty| type_mentions_name(ty, name)),
-        TypeKind::Exists { ty, body, .. } => {
-            type_mentions_name(ty, name) || type_mentions_name(body, name)
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.args.iter().any(|a| match a {
+                TypeArg::Type(t) => type_mentions_name(t, name),
+                _ => false,
+            }) || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                args.iter().any(|t| type_mentions_name(t, name))
+                    || ret.as_ref().is_some_and(|t| type_mentions_name(t, name))
+            })
         }
         _ => false,
     }
