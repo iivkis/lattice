@@ -11,6 +11,8 @@
 //! bundle <yes|no>\n
 //! payload <len>\n
 //! <len payload bytes>
+//! certs <len>\n                (only when `bundle` is `yes`)
+//! <len certificate-bundle bytes>
 //! sig <len>\n
 //! <len signature bytes>
 //! ```
@@ -24,12 +26,14 @@
 //! subset of the manifest's `[capabilities] allowed`, and any `--caps` grant must be
 //! a subset of the mask (`E8002`).
 
+use crate::cert_ser;
 use crate::ed25519::{self, PublicKey, SecretKey, Signature};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::hex::encode as hex;
 use lattice_ast::manifest::Manifest;
 use lattice_ast::Span;
-use lattice_lir::lir::LirProgram;
+use lattice_core::cert_check::check_proof;
+use lattice_lir::lir::{LirInstr, LirProgram};
 
 /// The format version written and accepted (§2.4).
 pub const FORMAT_VERSION: u32 = 3;
@@ -151,6 +155,10 @@ impl Claim {
 pub struct Container {
     pub claim: Claim,
     pub payload: Vec<u8>,
+    /// The §11.4 certificate bundle (D-96): discharged-obligation receipts for
+    /// a LIR-form payload. Present exactly when `claim.has_bundle` is set; the
+    /// signature covers it because it sits inside `signed_region`.
+    pub certs: Option<Vec<u8>>,
     pub sig: Option<Signature>,
 }
 
@@ -159,6 +167,18 @@ impl Container {
         Container {
             claim,
             payload,
+            certs: None,
+            sig: None,
+        }
+    }
+
+    /// A bundle carrying its certificate bundle (the claim must say
+    /// `has_bundle`, or the bytes will not parse back).
+    pub fn new_certified(claim: Claim, payload: Vec<u8>, certs: Vec<u8>) -> Container {
+        Container {
+            claim,
+            payload,
+            certs: Some(certs),
             sig: None,
         }
     }
@@ -168,6 +188,10 @@ impl Container {
         let mut out = self.claim.encode().into_bytes();
         out.extend_from_slice(format!("payload {}\n", self.payload.len()).as_bytes());
         out.extend_from_slice(&self.payload);
+        if let Some(certs) = &self.certs {
+            out.extend_from_slice(format!("certs {}\n", certs.len()).as_bytes());
+            out.extend_from_slice(certs);
+        }
         out
     }
 
@@ -251,6 +275,25 @@ impl Container {
         let payload = bytes[cur..cur + plen].to_vec();
         cur += plen;
 
+        // The certificate bundle (§11.4, D-96): present exactly when the claim
+        // says `bundle yes`, and covered by the signature because it sits in
+        // the signed region. A claim that promises a bundle the bytes do not
+        // carry (or the reverse) is a malformed container, not a choice.
+        let certs = if bundle_s == "yes" {
+            let clen_s = field("certs", &mut cur)?;
+            let clen: usize = clen_s
+                .parse()
+                .map_err(|_| bad("unreadable certificate length"))?;
+            if cur + clen > bytes.len() {
+                return Err(bad("certificate bundle runs past the end of the container"));
+            }
+            let c = bytes[cur..cur + clen].to_vec();
+            cur += clen;
+            Some(c)
+        } else {
+            None
+        };
+
         let sig_len_s = field("sig", &mut cur)?;
         let slen: usize = sig_len_s
             .parse()
@@ -285,6 +328,7 @@ impl Container {
                 has_bundle: bundle_s == "yes",
             },
             payload,
+            certs,
             sig,
         })
     }
@@ -321,16 +365,146 @@ where
     }
 }
 
-/// A TCB that always fails: the honest default when no verifier is wired in yet.
-pub struct NoTcb;
+/// The hash that names a checked Core program: over the `#H` of every
+/// function plus the provider set (`provider:<spelling>`), sorted, in the
+/// canonical domain — the same shape `LirProgram::hash` has at the LIR layer,
+/// so the two claims in a container name two different layers of one program.
+/// The producer computes it from the Core it holds; the certificate checker
+/// recomputes it from the bundle's declarations, so the formula lives here,
+/// next to the checker that must agree with it byte for byte.
+pub fn core_program_hash(functions: &[String], providers: &[String]) -> String {
+    let mut strs: Vec<String> = functions.to_vec();
+    strs.extend(providers.iter().map(|p| format!("provider:{p}")));
+    strs.sort();
+    lattice_ast::hash::domain_hash(lattice_ast::DOMAIN_CANON, strs.join("|").as_bytes()).hex
+}
 
-impl Tcb for NoTcb {
-    fn check(&self, _claim: &Claim, _payload: &[u8]) -> Result<(), Diagnostic> {
-        Err(
-            bundle_error("no TCB verifier available: refusing to execute an unverified bundle")
-                .with_subcode("PCC_UNAVAILABLE"),
-        )
+/// Is this instruction's overflow check removed by a certificate? Erasure
+/// records the discharge in the opcode name (`*Nocheck`, §3.3), so a payload
+/// that claims a discharge says so here — and the certificate bundle must
+/// justify every such claim, receipt by receipt.
+pub fn is_cert_claiming(instr: &LirInstr) -> bool {
+    let op = match instr {
+        LirInstr::Bin { op, .. }
+        | LirInstr::BinK { op, .. }
+        | LirInstr::Tern { op, .. }
+        | LirInstr::Un { op, .. } => op,
+        _ => return false,
+    };
+    op.ends_with("Nocheck")
+}
+
+/// The cert-claiming sites of a program: (function index, region id, ordinal
+/// among the region's cert-claiming instructions), in program order.
+fn cert_sites(program: &LirProgram) -> Vec<(u32, u32, u32)> {
+    let mut sites = Vec::new();
+    for (fi, f) in program.functions.iter().enumerate() {
+        for region in &f.regions {
+            let mut ordinal = 0u32;
+            for instr in &region.instrs {
+                if is_cert_claiming(instr) {
+                    sites.push((fi as u32, region.id, ordinal));
+                    ordinal += 1;
+                }
+            }
+        }
     }
+    sites
+}
+
+/// The §11.4 certificate-bundle check for a LIR-form payload (D-96). The
+/// bundle's receipts are the evidence: every derivation is re-checked against
+/// its stated goal, every cert-claiming instruction in the payload must be
+/// covered by exactly one receipt, the erasure provenance of every function
+/// must match the bundle's declaration, and the declarations must recompute
+/// the envelope's `canonical_hash`. No Core program is present and none is
+/// recomputed — the checker verifies properties of the payload and the chain
+/// to the declared program, which is the deal the linear validator made
+/// explicit: a receipt whose proof does not re-derive is a forged discharge.
+pub fn verify_cert_bundle(
+    claim: &Claim,
+    program: &LirProgram,
+    certs: &[u8],
+) -> Result<(), Diagnostic> {
+    let err = |m: String| bundle_error(&m);
+    let data = cert_ser::decode_bundle(certs)
+        .map_err(|e| err(format!("certificate bundle does not decode: {e}")))?;
+    let reencoded = cert_ser::encode_bundle(&data)
+        .map_err(|e| err(format!("certificate bundle does not re-encode: {e}")))?;
+    if reencoded != certs {
+        return Err(err(
+            "certificate bundle is not canonical: re-encoding changes it".into(),
+        ));
+    }
+    if core_program_hash(&data.core_functions, &data.providers) != claim.canonical_hash {
+        return Err(err(format!(
+            "certificate bundle does not name the declared Core program {}",
+            claim.canonical_hash
+        ))
+        .with_subcode("CORE_MISMATCH"));
+    }
+    if program.hash().hex != claim.lir_hash {
+        return Err(err(format!(
+            "bundle lir_hash {} does not match the program in its payload {}",
+            claim.lir_hash,
+            program.hash().hex
+        ))
+        .with_subcode("LIR_MISMATCH"));
+    }
+    // Provenance, positionally: the payload does not carry `core_hash`
+    // (decoding zeroes it), so the bundle declares one Core function per LIR
+    // function, in payload order, and every receipt must name the Core
+    // function declared for its own LIR function. The count binds the two
+    // lists together; the envelope's `lir_hash` above binds the bodies.
+    if data.erased_from.len() != program.functions.len() {
+        return Err(err(
+            "certificate bundle provenance does not match the payload's functions".into(),
+        ));
+    }
+    for r in &data.receipts {
+        let declared = data
+            .erased_from
+            .get(r.lir_function as usize)
+            .is_some_and(|h| h == &r.core_function);
+        if !declared {
+            return Err(err(format!(
+                "receipt for obligation {} names a Core function the bundle does not declare for its LIR function",
+                r.obligation
+            )));
+        }
+    }
+    let mut sites = cert_sites(program);
+    sites.sort();
+    let mut receipt_sites: Vec<(u32, u32, u32)> = data
+        .receipts
+        .iter()
+        .map(|r| (r.lir_function, r.lir_region, r.lir_ordinal))
+        .collect();
+    receipt_sites.sort();
+    if receipt_sites != sites {
+        return Err(err(format!(
+            "certificate bundle covers {} cert-claiming instruction(s) but the payload makes {} claim(s)",
+            receipt_sites.len(),
+            sites.len()
+        )));
+    }
+    let lemmas = cert_ser::lemma_table(&data.lemmas);
+    for r in &data.receipts {
+        let expect = cert_ser::receipt_hash(&r.goal, &r.cert).map_err(err)?;
+        if expect != r.cert_hash {
+            return Err(err(format!(
+                "receipt for obligation {} does not bind its goal and certificate",
+                r.obligation
+            )));
+        }
+        check_proof(&r.goal, &r.cert, &lemmas).map_err(|e| {
+            err(format!(
+                "obligation {} certificate does not re-check: {}",
+                r.obligation, e.message
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// What verification established.
@@ -468,7 +642,7 @@ mod tests {
             lir_hash: "bb".into(),
             manifest_hash: "cc".into(),
             caps: vec!["sql".into()],
-            has_bundle: true,
+            has_bundle: false,
         }
     }
 
@@ -547,9 +721,37 @@ mod tests {
     #[test]
     fn an_unsigned_bundle_needs_a_tcb() {
         let c = Container::new(claim(), b"x".to_vec());
-        let d = verify(&c, Trust::Tcb(&NoTcb), &manifest(), &[]).expect_err("reject");
+        let halt = |_: &Claim, _: &[u8]| {
+            Err(
+                bundle_error("no TCB verifier available: refusing to execute an unverified bundle")
+                    .with_subcode("PCC_UNAVAILABLE"),
+            )
+        };
+        let d = verify(&c, Trust::Tcb(&halt), &manifest(), &[]).expect_err("reject");
         assert_eq!(d.code.code(), "E8001");
         assert_eq!(d.subcode, Some("PCC_UNAVAILABLE"));
+    }
+
+    #[test]
+    fn a_certified_bundle_round_trips_and_claim_must_agree() {
+        let mut cl = claim();
+        cl.has_bundle = true;
+        let c = Container::new_certified(cl, b"x".to_vec(), vec![1, 2, 3]);
+        assert_eq!(Container::parse(&c.encode()).expect("parse"), c);
+        // The claim promises a bundle the bytes do not carry: refuse, don't guess.
+        let mut lying = claim();
+        lying.has_bundle = true;
+        let liar = Container {
+            claim: lying,
+            payload: b"x".to_vec(),
+            certs: None,
+            sig: None,
+        };
+        assert!(Container::parse(&liar.encode()).is_err());
+        // And the reverse: bytes carrying a bundle the claim denies.
+        let mut denied = c.clone();
+        denied.claim.has_bundle = false;
+        assert!(Container::parse(&denied.encode()).is_err());
     }
 
     #[test]

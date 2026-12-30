@@ -2,11 +2,13 @@
 //!
 //! The VM is the last line of the TCB: it runs a bundle only after
 //! [`container::verify`] has checked the format version, the canonical hash, the
-//! `erase(core) == lir` claim, the certificate bundle and the capability mask.
+//! certificate bundle (§11.4, D-96: receipts re-checked without the Core
+//! program, never by recomputing the lowering) and the capability mask.
 //! Execution itself is LIR interpretation over a 64-byte arena with strict IEEE-754
 //! semantics, driven by `lattice-exec` and traced through `lattice-runtime`.
 #![forbid(unsafe_code)]
 
+pub mod cert_ser;
 pub mod conformance;
 pub mod container;
 pub mod derive;

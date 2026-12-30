@@ -231,6 +231,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 expansion: None,
                 bundle_caps: None,
                 artifact: None,
+                discharged: Vec::new(),
+                lemma_facts: Vec::new(),
             });
         }
     };
@@ -263,6 +265,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 expansion: None,
                 bundle_caps: None,
                 artifact: None,
+                discharged: Vec::new(),
+                lemma_facts: Vec::new(),
             });
         }
     }
@@ -292,6 +296,8 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
                 expansion: None,
                 bundle_caps: None,
                 artifact: None,
+                discharged: Vec::new(),
+                lemma_facts: Vec::new(),
             });
         }
     }
@@ -361,6 +367,8 @@ fn broken(path: &str, d: Diagnostic) -> pipeline::Analyzed {
         expansion: None,
         bundle_caps: None,
         artifact: None,
+        discharged: Vec::new(),
+        lemma_facts: Vec::new(),
     }
 }
 
@@ -402,6 +410,8 @@ fn attach_artifact(
         expansion: None,
         bundle_caps: None,
         artifact: Some(program),
+        discharged: Vec::new(),
+        lemma_facts: Vec::new(),
     };
     // Commands that answer about a *source* program (doc, format, stats, and the
     // native backends) have nothing to read here. `check`, `run` and `view` do,
@@ -433,7 +443,18 @@ fn attach_artifact(
     }
     // The mask must fit the manifest the bundle is run under, and any `--caps`
     // grant must fit the mask (§11.4 `E8002`). Same rule for both payload forms.
-    let check = |_claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> { Ok(()) };
+    // A bundle carrying certificates is held to them (§11.4, D-96): every
+    // cert-claiming instruction must be justified by a receipt whose derivation
+    // re-checks, chained to the declared Core program. A bundle without
+    // certificates keeps the legacy path (linear validation by the container,
+    // the `lir_hash` check above, the mask here) so older artifacts still run.
+    let certs = container.certs.clone();
+    let check = |claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> {
+        match &certs {
+            Some(bytes) => lattice_vm::container::verify_cert_bundle(claim, program, bytes),
+            None => Ok(()),
+        }
+    };
     let trust = lattice_vm::container::Trust::Tcb(&check);
     let st = match settings_for(args) {
         Ok(st) => st,
@@ -529,10 +550,8 @@ fn attach_bundle(
 /// different providers over the same bodies are different binaries. An empty
 /// set (the overwhelmingly common case) leaves the hash exactly as it was.
 fn core_program_hash(core: &lattice_ast::core::CoreProgram, providers: &[String]) -> String {
-    let mut strs: Vec<String> = core.functions.iter().map(|f| f.hash.hex.clone()).collect();
-    strs.extend(providers.iter().map(|p| format!("provider:{p}")));
-    strs.sort();
-    lattice_ast::hash::domain_hash(lattice_ast::DOMAIN_CANON, strs.join("|").as_bytes()).hex
+    let functions: Vec<String> = core.functions.iter().map(|f| f.hash.hex.clone()).collect();
+    lattice_vm::container::core_program_hash(&functions, providers)
 }
 
 /// The provider set a program names (`docs/design/TESTABILITY.md` §2 rule 4):
@@ -755,6 +774,91 @@ fn cmd_build(args: &Args) -> Result<i32, CliError> {
 /// VM runs. The claims are the three hashes the trust step re-derives, so a
 /// reader can refuse a bundle whose payload does not mean what it claims; the
 /// capability mask is the manifest's, which is what the program was built for.
+/// Assemble the §11.4 certificate bundle for a freshly erased program
+/// (D-96). Pairing is by content, not by name: each LIR function names the
+/// Core function it was erased from (`core_hash`), the instance Core carries
+/// the `CertRef` of every discharged instruction in order, and the final LIR
+/// program carries the cert-claiming instructions in the same relative order
+/// (erasure, literal folding and promotion never drop or reorder an
+/// arithmetic instruction). Any mismatch — a count that differs, a hash with
+/// no retained discharge — returns `None`: the bundle is written whole or
+/// not at all, and a program without one keeps the previous form.
+fn cert_bundle_for(
+    a: &pipeline::Analyzed,
+    lir: &lattice_lir::LirProgram,
+    providers: &[String],
+) -> Option<Vec<u8>> {
+    use lattice_vm::container::is_cert_claiming;
+    let (exec_core, _validation) = a.execution_cores();
+    let origins: std::collections::HashMap<&str, &lattice_ast::core::CoreFn> = exec_core
+        .functions
+        .iter()
+        .map(|f| (f.hash.hex.as_str(), f))
+        .collect();
+    let discharged: std::collections::HashMap<&str, &pipeline::DischargedObligation> = a
+        .discharged
+        .iter()
+        .map(|d| (d.cert_hash.as_str(), d))
+        .collect();
+    let mut receipts = Vec::new();
+    for (fi, lf) in lir.functions.iter().enumerate() {
+        let mut sites: Vec<(u32, u32)> = Vec::new();
+        for region in &lf.regions {
+            let mut ordinal = 0u32;
+            for instr in &region.instrs {
+                if is_cert_claiming(instr) {
+                    sites.push((region.id, ordinal));
+                    ordinal += 1;
+                }
+            }
+        }
+        if sites.is_empty() {
+            continue;
+        }
+        let origin = origins.get(lf.core_hash.hex.as_str())?;
+        let origin_certs: Vec<&lattice_ast::core::CertRef> = origin
+            .regions
+            .iter()
+            .flat_map(|r| r.instrs.iter())
+            .filter_map(|i| i.cert.as_ref())
+            .collect();
+        if origin_certs.len() != sites.len() {
+            return None;
+        }
+        for (cert_ref, (region_id, ordinal)) in origin_certs.into_iter().zip(sites) {
+            let d = discharged.get(cert_ref.hash.as_str())?;
+            receipts.push(lattice_vm::cert_ser::CertReceipt {
+                core_function: lf.core_hash.hex.clone(),
+                obligation: d.obligation,
+                kind: d.kind.clone(),
+                goal: d.goal.clone(),
+                cert: d.cert.clone(),
+                cert_hash: lattice_vm::cert_ser::receipt_hash(&d.goal, &d.cert).ok()?,
+                lir_function: fi as u32,
+                lir_region: region_id,
+                lir_ordinal: ordinal,
+            });
+        }
+    }
+    let data = lattice_vm::cert_ser::CertBundleData {
+        core_functions: a
+            .core
+            .functions
+            .iter()
+            .map(|f| f.hash.hex.clone())
+            .collect(),
+        providers: providers.to_vec(),
+        erased_from: lir
+            .functions
+            .iter()
+            .map(|f| f.core_hash.hex.clone())
+            .collect(),
+        lemmas: a.lemma_facts.clone(),
+        receipts,
+    };
+    lattice_vm::cert_ser::encode_bundle(&data).ok()
+}
+
 fn build_bundle(args: &Args) -> Result<i32, CliError> {
     let out = args
         .value("o")
@@ -772,15 +876,19 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
         Ok(value) => value,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
+    let providers = provider_set(&a);
+    // The §11.4 certificate bundle (D-96): one receipt per cert-claiming
+    // instruction, so a reader holding no Core program re-checks the
+    // discharges instead of trusting the opcode names. Fail-closed: a program
+    // whose receipts cannot be paired completely is written without a bundle
+    // (the previous form), never with a partial one.
+    let certs = cert_bundle_for(&a, &lir, &providers);
     let claim = Claim {
-        canonical_hash: core_program_hash(&a.core, &provider_set(&a)),
+        canonical_hash: core_program_hash(&a.core, &providers),
         lir_hash: lir.hash().hex,
         manifest_hash: lattice_vm::container::manifest_hash(&st.manifest),
         caps: st.manifest.capabilities.clone(),
-        // A certificate bundle is the §11.4 PCC payload `verify-bundle` reads;
-        // this producer writes the executable container, whose claims the reader
-        // re-derives from the payload itself.
-        has_bundle: false,
+        has_bundle: certs.is_some(),
     };
     // The payload is the executable program, not the source it was derived from:
     // a reader then decodes and validates linearly instead of running the frontend
@@ -790,7 +898,12 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
         Ok(p) => p,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
-    let container = lattice_vm::container::Container::new(claim, payload);
+    let container = match &certs {
+        Some(bytes) => {
+            lattice_vm::container::Container::new_certified(claim, payload, bytes.clone())
+        }
+        None => lattice_vm::container::Container::new(claim, payload),
+    };
     let bytes = container.encode();
     if let Err(e) = std::fs::write(&out, &bytes) {
         return Err(io_error(&out, "write", &e));
@@ -3322,9 +3435,31 @@ fn cmd_verify_bundle(args: &Args) -> Result<i32, CliError> {
         Ok(c) => c,
         Err(d) => return Ok(report_diagnostic(&d, false)),
     };
+    // Without a key the §11.4 TCB check runs — and for a LIR-form bundle that
+    // check *is* the certificate bundle (D-96): receipts re-checked against
+    // their goals, chained to the declared Core program, covering every
+    // cert-claiming instruction. A source-form bundle is re-derived by
+    // `run`/`check`, which hold the frontend; here it establishes nothing.
+    let certs = container.certs.clone();
+    let check = |claim: &Claim, payload: &[u8]| -> Result<(), Diagnostic> {
+        match lattice_vm::container::payload_of(payload)? {
+            lattice_vm::container::Payload::Lir(program) => {
+                let Some(bytes) = &certs else {
+                    return Err(bundle_diagnostic(
+                        "LIR bundle without a certificate bundle cannot establish trust",
+                    )
+                    .with_subcode("NO_BUNDLE"));
+                };
+                lattice_vm::container::verify_cert_bundle(claim, &program, bytes)
+            }
+            lattice_vm::container::Payload::Source(_) => Err(bundle_diagnostic(
+                "source-form bundle: the certificate TCB step applies to LIR payloads; `run`/`check` re-derive this form",
+            )),
+        }
+    };
     let trust = match key {
         Some(pk) => lattice_vm::container::Trust::Pubkey(pk),
-        None => lattice_vm::container::Trust::Tcb(&lattice_vm::container::NoTcb),
+        None => lattice_vm::container::Trust::Tcb(&check),
     };
     match lattice_vm::container::establish_trust(&container, trust) {
         Ok(by) => {

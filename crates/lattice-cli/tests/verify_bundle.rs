@@ -2,9 +2,10 @@
 //!
 //! The bundles here are built with the same container code the VM uses, signed
 //! with a fixed Ed25519 key, written to disk and checked by the CLI. Scope:
-//! the signature against `--trusted-pubkey`, or the refusal that applies when
-//! no key and no TCB verifier exist. The capability-against-manifest step is
-//! not part of this command (DEVIATIONS D-38).
+//! the signature against `--trusted-pubkey`, and the §11.4 certificate TCB
+//! step for LIR-form bundles — exercised on a real `lat build --target lbc`
+//! artifact, whose receipts verify without any key (D-96). The
+//! capability-against-manifest step is not part of this command (D-38).
 
 use lattice_vm::container::{Claim, Container};
 use lattice_vm::ed25519::SecretKey;
@@ -23,7 +24,7 @@ fn claim() -> Claim {
         lir_hash: "bb".into(),
         manifest_hash: "cc".into(),
         caps: vec!["sql".into()],
-        has_bundle: true,
+        has_bundle: false,
     }
 }
 
@@ -103,10 +104,7 @@ fn an_unsigned_bundle_without_a_key_is_refused_not_run() {
     let p = write("unsigned", &c.encode());
     let (code, text) = run(&p, &[]);
     assert_ne!(code, 0, "{text}");
-    assert!(
-        text.contains("PCC_UNAVAILABLE") || text.contains("TCB"),
-        "{text}"
-    );
+    assert!(text.contains("E8001"), "{text}");
 }
 
 #[test]
@@ -123,4 +121,89 @@ fn garbage_bytes_are_not_a_bundle() {
     let p = write("garbage", b"not a container at all");
     let (code, _text) = run(&p, &[]);
     assert_ne!(code, 0);
+}
+
+/// A program whose checked `a + 1` is discharged (`requires a < 10`), so the
+/// erased LIR carries a cert-claiming `addNocheck` and the bundle that must
+/// justify it.
+const PROGRAM: &str = "pub fn f(a: u64) -> u64\n  requires a < 10\n  eff() cost(time <= 2, work <= 2, mem = 0) { a + 1 }\n\npub fn main() -> u64\n  eff() cost(time <= 20, work <= 20, mem = 0) { f(5u64) + f(6u64) }\n";
+
+fn build_lbc(name: &str) -> PathBuf {
+    let dir = lattice_tool::scratch::base().join(format!("lat-vb-lbc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = dir.join(format!("{name}.lat"));
+    std::fs::write(&src, PROGRAM).unwrap();
+    let out = dir.join(format!("{name}.latb"));
+    let o = lat(&[
+        "build".into(),
+        "--target".into(),
+        "lbc".into(),
+        "-o".into(),
+        out.to_string_lossy().to_string(),
+        src.to_string_lossy().to_string(),
+    ]);
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&o.stdout)
+    );
+    out
+}
+
+/// Flip one byte strictly inside the certificate section.
+fn flip_cert_byte(bytes: &mut [u8]) {
+    let at = bytes
+        .windows(6)
+        .position(|w| w == b"certs ")
+        .expect("certs section present");
+    let nl = at
+        + bytes[at..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .expect("certs line ends");
+    bytes[nl + 41] ^= 0xff;
+}
+
+#[test]
+fn a_real_lbc_bundle_establishes_tcb_trust_without_a_key() {
+    let p = build_lbc("certified");
+    let (code, text) = run(&p, &[]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Tcb"), "{text}");
+}
+
+#[test]
+fn a_tampered_certificate_section_is_refused_without_a_key() {
+    let p = build_lbc("certified-tampered");
+    let mut bytes = std::fs::read(&p).unwrap();
+    flip_cert_byte(&mut bytes);
+    let p2 = write("certified-tampered-copy", &bytes);
+    let (code, text) = run(&p2, &[]);
+    assert_ne!(code, 0, "{text}");
+    assert!(text.contains("E8001"), "{text}");
+}
+
+#[test]
+fn a_signed_certified_bundle_verifies_by_signature_and_certs_are_tamper_evident() {
+    let built = build_lbc("certified-signed");
+    let mut container =
+        Container::parse(&std::fs::read(&built).unwrap()).expect("the built bundle parses");
+    assert!(container.claim.has_bundle, "the producer writes receipts");
+    let sk = key(11);
+    container.sign(&sk);
+    let p = write("certified-signed-copy", &container.encode());
+    let (code, text) = run(&p, &["--trusted-pubkey".into(), hex(&sk.public_key().0)]);
+    assert_eq!(code, 0, "{text}");
+    assert!(text.contains("Signature"), "{text}");
+
+    let mut bytes = std::fs::read(&p).unwrap();
+    flip_cert_byte(&mut bytes);
+    let p2 = write("certified-signed-tampered", &bytes);
+    let (code, text) = run(&p2, &["--trusted-pubkey".into(), hex(&sk.public_key().0)]);
+    assert_ne!(code, 0, "{text}");
+    assert!(
+        text.contains("E8001") && text.contains("signature"),
+        "{text}"
+    );
 }
