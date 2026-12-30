@@ -243,6 +243,9 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   (D-131): an `examples/` tree mirroring module paths instead of raw-string
   attributes amid code, the `expect:` contract, execution under sim providers,
   and the L0–L3 verification ladder.
+- [`docs/design/ROADMAP.md`](docs/design/ROADMAP.md) — every open task grouped by
+  dependency layer, from type/ABI foundations up to platforms and full §16
+  evidence (D-02), with the nearest queue derived from the graph.
 - [`docs/tools/constants.md`](docs/tools/constants.md) — the §2.4 domain constants; the
   binary values are cross-checked by `lat audit-repo`.
 - [`docs/tools/DIAGNOSTICS.md`](docs/tools/DIAGNOSTICS.md) — every error code: what it
