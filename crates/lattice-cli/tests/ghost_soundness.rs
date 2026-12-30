@@ -928,7 +928,7 @@ pub fn f() -> u64
         r#"
 pub fn pair() -> (u64, u64)
   ensures ret.0 == 1 && ret.1 == 2
-  eff() cost(time <= 2, work <= 2, mem = 0)
+  eff() cost(time <= 4, work <= 4, mem = 0)
 {
   (1, 2)
 }
@@ -1107,7 +1107,7 @@ pub fn ordered[const n: Nat](a: &Arr[u8, n]) -> ret: u64
   a.len()
 }
 pub fn g() -> u64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 16, work <= 16, mem = 0)
 {
   let a = &Arr::from_static("ab");
   let a = &Arr::from_static(@);

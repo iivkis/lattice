@@ -384,10 +384,10 @@ fn a_bind_out_parameter_round_trips_through_the_vm() {
 const FABS: &str = "\
 #[bind(lib = \"m\", header = \"math.h\", cap = \"ffi\")]
 extern \"C\" {
-    fn fabs(x: f64) -> f64;
+    fn fabs(x: f64) -> f64 cost(time <= 2, work <= 2, mem = 0);
 }
 
-pub fn main(cap: &Cap[ffi]) -> i64 eff(ffi) {
+pub fn main(cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 8, work <= 8, mem = 0) {
     if fabs(-2.5) == 2.5 { 0 } else { 1 }
 }
 ";

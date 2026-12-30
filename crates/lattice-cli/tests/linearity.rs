@@ -264,7 +264,8 @@ fn a_trait_method_result_is_not_consumed() {
         "trait_method",
         r#"
 pub trait Counter {
-  fn total(&self) -> u64;
+  fn total(&self) -> u64
+    eff() cost(time <= 2, work <= 2, mem = 0);
 }
 
 pub struct C { n: u64 }

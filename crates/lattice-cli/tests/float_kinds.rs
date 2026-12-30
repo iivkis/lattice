@@ -28,7 +28,7 @@ fn stdout(output: &Output) -> String {
     text
 }
 
-const HEADER: &str = "eff() cost(time <= 16, work <= 16, mem = 0)";
+const HEADER: &str = "eff() cost(time <= 32, work <= 32, mem = 0)";
 
 /// A program whose `main` returns 0 exactly when its assertion holds.
 fn prog(body: &str) -> String {

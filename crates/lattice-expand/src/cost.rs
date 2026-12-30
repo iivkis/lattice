@@ -1447,7 +1447,8 @@ impl<'a> SynthCtx<'a> {
     /// slices (backward from the `ParJoin` operands): instructions in no
     /// slice execute once before the fork; `time` takes the dearest lane
     /// plus one spawn axiom, `work` sums lanes plus one spawn axiom per
-    /// extra lane, and `mem` sums lanes (a loose peak bound, Phase C).
+    /// extra lane plus the join step itself, and `mem` sums lanes (a loose
+    /// peak bound, Phase C).
     fn region_cost(
         &self,
         f: &CoreFn,
@@ -1533,7 +1534,13 @@ impl<'a> SynthCtx<'a> {
                 for lc in lane_costs {
                     total = sb_add(total, lc);
                 }
-                sb_add(total, sb_const(1024 * (lanes as i128 - 1).max(0)))
+                // The join step itself: the cheapest-path judge weighs the
+                // `ParJoin` instruction 1, and a synthesised bound below the
+                // cheapest path is unsound. With one lane the spawn axiom
+                // contributes 0, so without this step a trivial lane
+                // synthesises `work <= 0` under a body that does one op
+                // (span charges the same +1 below).
+                sb_add(total, sb_const(1024 * (lanes as i128 - 1).max(0) + 1))
             }
             SynthDim::Mem => {
                 let mut total = fork;

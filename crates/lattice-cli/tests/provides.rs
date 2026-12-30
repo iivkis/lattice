@@ -308,17 +308,20 @@ fn strict_accepts_a_kind_provided_for_a_transitive_call() {
 
 #[test]
 fn strict_rejects_a_provider_trait_method_without_cost() {
-    // §4.7 makes cost on trait methods normative; strict is where it is
-    // enforced for providers — a contract callers cannot budget against is
-    // not validated. Open mode accepts the same program (pinned contrast).
+    // §4.7 makes cost on trait methods normative: E4008 refuses the clause-
+    // less method in either mode (COST-AUTO Phase B). Strict mode adds the
+    // provider refusal — a contract callers cannot budget against is not
+    // validated — which open mode does not raise (pinned contrast).
     let src = "#[provider(widget)]\npub trait W {\n  fn m(&self) -> u64\n    eff();\n}\n\npub struct P { pub x: u64 }\n\nimpl W for P {\n  fn m(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {\n    self.x\n  }\n}\n\npub fn main() -> i64\n  provides(widget = P { x: 3u64 })\n  eff(widget) cost(time <= 8, work <= 8, mem = 0)\n{\n  widget.m() as i64\n}\n";
     let p = project("strict-cost", "providers = \"strict\"", src);
     let out = text(&check(&p));
     assert!(out.contains("E3005/UNPROVIDED"), "{out}");
     assert!(out.contains("declares no `cost`"), "{out}");
     let open = program("strict-cost-open", src);
-    let o = check(&open);
-    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let out = text(&check(&open));
+    assert!(out.contains("E4008/COST_UNDERIVABLE"), "{out}");
+    assert!(out.contains("must declare `cost(time <="), "{out}");
+    assert!(!out.contains("E3005"), "{out}");
 }
 
 // -- Block 8: the clause value is materialised (DEVIATIONS D-119). The
