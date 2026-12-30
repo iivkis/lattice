@@ -227,3 +227,24 @@ fn in_range_literals_still_pass() {
         &prog("    let a: bf16 = 1.0e30bf16;\n    if a > 0.0bf16 { 0 } else { 1 }"),
     );
 }
+
+/// A move is not arithmetic. A single-lane `par` join reaches the emitter's
+/// `Copy` arm, which used to emit `fadd %v, 0.0` — turning -0 into +0
+/// natively while the VM's value copy kept it (found 2026-12-30, P0).
+/// `1.0 / -0.0` is -inf, so the sign of zero is observable after the move
+/// on both legs, for every format.
+#[test]
+fn signed_zero_survives_a_move() {
+    for (name, kind) in [
+        ("move-f64", ""),
+        ("move-f32", "f32"),
+        ("move-f16", "f16"),
+        ("move-bf16", "bf16"),
+    ] {
+        let src = prog(&format!(
+            "    let w = par {{ let a = -0.0{kind}; }};\n    let r = 1.0{kind} / w;\n    if r < 0.0{kind} {{ 0 }} else {{ 1 }}"
+        ));
+        run_ok(name, &src);
+        native_ok(name, &src);
+    }
+}

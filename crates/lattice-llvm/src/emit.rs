@@ -1799,9 +1799,12 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 e.types.insert(dst, t.clone());
             }
             let body = match &t {
-                // `add double %v, 0` is not IR: the integer literal is not a
-                // floating-point constant. A float copy needs a float zero.
-                LirTy::Float { .. } => format!("fadd {} %v{v}, 0.0", ir_ty(&t)),
+                // A copy must not compute: `fadd %v, 0.0` turns -0 into +0 and
+                // can quiet a signalling NaN, which the VM's plain value copy
+                // preserves (VM != LLVM on both). An identity bitcast moves
+                // the bits and nothing else — the same reason the constant
+                // arm above materialises floats by bitcast.
+                LirTy::Float { .. } => format!("bitcast {0} %v{v} to {0}", ir_ty(&t)),
                 _ if ir_ty(&t) == "ptr" => {
                     format!("getelementptr inbounds i8, ptr %v{v}, i64 0")
                 }

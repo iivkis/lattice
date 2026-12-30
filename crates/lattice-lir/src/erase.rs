@@ -1859,8 +1859,10 @@ fn translate(
         Copy { .. } => {
             // A value copy is the operand under a fresh SSA name. Its LIR form is
             // `Copy`, which both backends execute without a stack slot: the VM
-            // returns the value, LLVM adds zero (or a null-offset `gep` for a
-            // pointer). `Ghost` cannot express it — erasure drops that result.
+            // returns the value, LLVM bitcasts it to its own type (a null-offset
+            // `gep` for a pointer) — a move, never an arithmetic step, so -0 and
+            // NaN payloads survive identically on both legs. `Ghost` cannot
+            // express it — erasure drops that result.
             (LirInstr::Copy(a(ctx, 0)?), true)
         }
         Offset { ty } => {
