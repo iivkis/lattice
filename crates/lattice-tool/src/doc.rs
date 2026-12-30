@@ -35,6 +35,7 @@ fn surface_cost(item: &Item, src: &str) -> Vec<(String, String)> {
                 lattice_ast::surface::CostDim::Time => "time",
                 lattice_ast::surface::CostDim::Work => "work",
                 lattice_ast::surface::CostDim::Mem => "mem",
+                lattice_ast::surface::CostDim::Span => "span",
                 lattice_ast::surface::CostDim::Model => "model",
             };
             let start = (b.expr.span.start as usize).min(src.len());

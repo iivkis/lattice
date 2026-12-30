@@ -43,7 +43,7 @@ use crate::walk::{visit_block, visit_expr};
 use lattice_ast::core::{CallTarget, CoreFn, FnKind, Op, Terminator};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
-    Block, CostDim, Expr, ExprKind, FnDecl, Item, ItemKind, Param, ParamKind,
+    Block, CostDim, Expr, ExprKind, FnDecl, ImplItem, Item, ItemKind, Param, ParamKind, TraitItem,
 };
 use lattice_ast::Span;
 use std::cmp::Reverse;
@@ -84,6 +84,29 @@ pub fn check_items(items: &[Item]) -> Vec<Diagnostic> {
                                 });
                         if !declared {
                             missing.push(dim.name());
+                        }
+                    }
+                    // `span` is opt-in (§4.7): the must-declare rule
+                    // engages only when the trait itself speaks of span
+                    // — on the header (inherited by every method) or on
+                    // this method. Either way a concrete declaration is
+                    // owed where the triple above is owed one; `auto`
+                    // still refuses, trait methods having no body.
+                    let engages_span = t
+                        .clauses
+                        .cost
+                        .iter()
+                        .chain(sig.clauses.cost.iter())
+                        .any(|b| b.dim == CostDim::Span);
+                    if engages_span {
+                        let declared = sig
+                            .clauses
+                            .cost
+                            .iter()
+                            .chain(t.clauses.cost.iter())
+                            .any(|b| b.dim == CostDim::Span && !is_auto_bound(&b.expr));
+                        if !declared {
+                            missing.push("span");
                         }
                     }
                     if !missing.is_empty() {
@@ -149,7 +172,10 @@ fn check_decl(decl: &FnDecl) -> Vec<Diagnostic> {
             continue;
         }
         for bound in &decl.clauses.cost {
-            if !matches!(bound.dim, CostDim::Time | CostDim::Work) {
+            // `span` rides the same trip count (iterations are sequential
+            // on the critical path), so a span that ignores the parameter
+            // is false for the same reason; `mem` is a peak, not growth.
+            if !matches!(bound.dim, CostDim::Time | CostDim::Work | CostDim::Span) {
                 continue;
             }
             let mut mentioned = BTreeSet::new();
@@ -161,6 +187,7 @@ fn check_decl(decl: &FnDecl) -> Vec<Diagnostic> {
                 CostDim::Time => "time",
                 CostDim::Work => "work",
                 CostDim::Mem => "mem",
+                CostDim::Span => "span",
                 CostDim::Model => "model",
             };
             let site = bounded[0];
@@ -568,12 +595,18 @@ fn surface_spans(flat: &[(Vec<String>, Item)]) -> BTreeMap<String, Span> {
 use crate::check::{param_positions, poly_bound, PolyBound};
 use lattice_ast::core::{ArithKind, Decay, LitVal, RegionId, ValueId};
 
-/// One synthesis dimension, by position in every 3-array below.
+/// One synthesis dimension, by position in every 4-array below.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum SynthDim {
     Time,
     Work,
     Mem,
+    /// Critical path (§4.7, COST-AUTO Phase C). Opt-in: unlike the three
+    /// always-resolved dimensions, `span` is owed only where written —
+    /// `SYNTH_DIMS` (the resolve-or-refuse set) excludes it, and the
+    /// span pass in `synthesize` computes cells only for functions that
+    /// asked, plus everything they call.
+    Span,
 }
 
 const SYNTH_DIMS: [SynthDim; 3] = [SynthDim::Time, SynthDim::Work, SynthDim::Mem];
@@ -584,6 +617,7 @@ impl SynthDim {
             SynthDim::Time => "time",
             SynthDim::Work => "work",
             SynthDim::Mem => "mem",
+            SynthDim::Span => "span",
         }
     }
     fn idx(self) -> usize {
@@ -594,6 +628,7 @@ impl SynthDim {
             CostDim::Time => Some(SynthDim::Time),
             CostDim::Work => Some(SynthDim::Work),
             CostDim::Mem => Some(SynthDim::Mem),
+            CostDim::Span => Some(SynthDim::Span),
             CostDim::Model => None,
         }
     }
@@ -604,7 +639,7 @@ impl SynthDim {
 /// exactly like declared ones. `None` is ⊤ (underivable).
 pub(crate) struct SynthesizedFn {
     pub(crate) name: String,
-    pub(crate) bounds: [Option<PolyBound>; 3],
+    pub(crate) bounds: [Option<PolyBound>; 4],
 }
 
 impl SynthesizedFn {
@@ -1083,7 +1118,7 @@ impl Cell {
 /// Substitution at a call: callee atoms are `#<position>`; an atom that is
 /// not a parameter position cannot be read in the caller's terms, so the
 /// whole call is ⊤ rather than a bound in the wrong variables.
-fn subst(cb: &PolyBound, args: &[PolyBound]) -> SBound {
+fn subst(cb: &PolyBound, args: &[Option<PolyBound>]) -> SBound {
     let mut acc = PolyBound::constant(0);
     for (mono, coeff) in &cb.terms {
         let mut term = PolyBound::constant(1);
@@ -1092,7 +1127,11 @@ fn subst(cb: &PolyBound, args: &[PolyBound]) -> SBound {
                 .strip_prefix('#')
                 .and_then(|n| n.parse::<usize>().ok())
                 .filter(|p| atom == &format!("#{p}"))?;
-            let arg = args.get(pos)?;
+            // An argument with no polynomial reading (a container value,
+            // say) fails the substitution only when the callee bound
+            // actually references its atom; an unreferenced position
+            // prices nothing, whatever was passed there.
+            let arg = args.get(pos).and_then(|a| a.as_ref())?;
             term = sb_mul(Some(term), Some(arg.clone()))?;
         }
         term.scale(*coeff)?;
@@ -1124,8 +1163,10 @@ fn sizeof_prim(ty: &str) -> Option<u64> {
     })
 }
 
+/// §4.7's `round_up_64`: heap allocations are 64-byte aligned, so a
+/// live allocation's size counts rounded up to the alignment.
 fn round_up_64(bytes: u64) -> u64 {
-    bytes.div_ceil(8) * 8
+    bytes.div_ceil(64) * 64
 }
 
 /// Value definitions of one function, for reconstructing call arguments.
@@ -1235,7 +1276,11 @@ struct SynthCtx<'a> {
     by_hash: BTreeMap<String, usize>,
     by_name: BTreeMap<String, usize>,
     by_tail: BTreeMap<String, Option<usize>>,
-    table: BTreeMap<String, [Cell; 3]>,
+    table: BTreeMap<String, [Cell; 4]>,
+    /// Synthesised `mem` nets by (pre-materialisation) hash — the live
+    /// change a callee leaves behind, for caller composition. Absent or
+    /// `None` = unknown (callers fall back to the peak).
+    mem_net: BTreeMap<String, Option<PolyBound>>,
     /// Hashes of the recursive SCC currently being costed, if any.
     scc_now: BTreeSet<String>,
 }
@@ -1278,6 +1323,48 @@ impl<'a> SynthCtx<'a> {
             .and_then(|cells| cells[dim.idx()].bound())
     }
 
+    /// The table cell for one function in one dimension: stream/chor
+    /// steps are exempt (⊤), externs take their declaration or nothing,
+    /// a written bound is the cell, and an absent one derives from the
+    /// body — unless the function sits in a recursive SCC with no
+    /// declared bound anywhere in it (`may_derive` false), where §3
+    /// makes the whole SCC ⊤. `mem` additionally returns the body's
+    /// synthesised net (walked even under a declared peak, whose caller
+    /// composition needs it); other dimensions return `None` there.
+    fn synth_cell(&self, v: usize, dim: SynthDim, may_derive: bool) -> (Cell, Option<PolyBound>) {
+        let f = &self.funcs[v];
+        match f.kind {
+            FnKind::Stream | FnKind::Chor => (Cell::Top, None),
+            FnKind::Extern => (match_declared(ctx_declared(ctx_surf(self, v), dim)), None),
+            _ => match ctx_declared(ctx_surf(self, v), dim) {
+                Declared::Known(p) => {
+                    let net = if dim == SynthDim::Mem {
+                        self.body_bound_mem(f).and_then(|pr| pr.net)
+                    } else {
+                        None
+                    };
+                    (Cell::Known(p), net)
+                }
+                Declared::Opaque => (Cell::Top, None),
+                Declared::Absent => {
+                    if !may_derive {
+                        (Cell::Top, None)
+                    } else if dim == SynthDim::Mem {
+                        match self.body_bound_mem(f) {
+                            Some(pr) => (pr.peak.map(Cell::Known).unwrap_or(Cell::Top), pr.net),
+                            None => (Cell::Top, None),
+                        }
+                    } else {
+                        match self.body_bound(f, dim) {
+                            Some(p) => (Cell::Known(p), None),
+                            None => (Cell::Top, None),
+                        }
+                    }
+                }
+            },
+        }
+    }
+
     fn call_bound(
         &self,
         caller: &CoreFn,
@@ -1289,7 +1376,7 @@ impl<'a> SynthCtx<'a> {
         let dm = DefMap::new(caller, surf);
         let mut arg_polys = Vec::with_capacity(args.len());
         for &a in args {
-            arg_polys.push(dm.expr_of(a, &mut BTreeSet::new())?);
+            arg_polys.push(dm.expr_of(a, &mut BTreeSet::new()));
         }
         let cb = self.callee_bound(callee, dim)?;
         let sub = subst(&cb, &arg_polys)?;
@@ -1454,6 +1541,18 @@ impl<'a> SynthCtx<'a> {
                     total = sb_add(total, lc);
                 }
                 total
+            }
+            // Critical path (§3): fork plus the dearest lane, plus one
+            // step for the join itself. The 1024 spawn axiom is a
+            // time/work charge — §4.7 states it for those two only — so
+            // span does not pay it: the fork is parallelisable work the
+            // critical path does not wait beyond the join.
+            SynthDim::Span => {
+                let mut dearest = sb_const(0);
+                for lc in lane_costs {
+                    dearest = sb_max(dearest, lc);
+                }
+                sb_add(sb_add(fork, dearest), sb_const(1))
             }
         }
     }
@@ -1807,10 +1906,1577 @@ fn dominators(graph: &RegionGraph, entry: usize, reach: &[bool]) -> Vec<BTreeSet
     doms
 }
 
-/// Render a synthesised polynomial in the function's own parameter names,
-/// in the spelling `poly_bound` reads back. Negative coefficients never
-/// reach here (substitution rejects them); a negative constant has no
-/// upper-bound spelling and refuses the whole materialisation.
+// `render_poly` (after this block) renders a synthesised polynomial in
+// the function's own parameter names, in the spelling `poly_bound`
+// reads back. Negative coefficients never reach it (substitution
+// rejects them); a negative constant has no upper-bound spelling and
+// refuses the whole materialisation.
+// ---------------------------------------------------------------------------
+// `mem`: the §4.7 peak algebra (COST-AUTO Phase C).
+//
+// `live(p)` is the sum of `round_up_64(size)` over the allocations live at
+// `p`; a function's `mem` bound is the peak of `live` over its executions.
+// Synthesis tracks, per fragment, the pair the algebra composes:
+//
+//   peak — upper bound on (live − entry live) inside the fragment;
+//   net  — signed upper bound on the live change across it (negative
+//          only when the fragment frees more than stays live).
+//
+// Composition is §4.7 verbatim: sequence `peak = max(peak₁, net₁ + peak₂)`
+// (with `net` clamped to its non-negative envelope where the sum needs an
+// upper bound, and a fragment of unknown net falling back to its peak —
+// everything it allocated may still be live); branch and join merge by
+// `max` at equal live-in; `par` is conservative (`live_in + Σ` lane
+// peak-additionals); a fold repeats its trip pair `Iter` times, so a body
+// whose net is zero costs its peak once however often it runs — the
+// Phase B crude sum charged `Iter` unconditionally and flooded `mem` to
+// ⊤ on loops that allocate nothing.
+//
+// Sizes: static `Alloc`/`TryAlloc`/`AllocFill` cells are `round_up_64`
+// of the layout size (`sizeof_prim` — primitive spellings only, anything
+// composed stays ⊤ for `mem`). `Free` subtracts exactly the bytes of the
+// allocation that defines its operand when SSA provenance within the
+// walked region proves it; an unproven free is ignored (net +0 — sound,
+// because net only ever upper-bounds live growth). Calls compose the
+// callee's (peak, net) pair, substituting arguments like every other
+// dimension; a callee whose net is unknown (extern, opaque declaration)
+// contributes its peak as its net.
+//
+// Container builtins (`__lat_vec_*`, `__lat_str_*`) allocate inside the
+// runtime, invisible to Core ops, so they carry a model of their own,
+// read off the two executors' shared layout (object 64 B; first block
+// 8 elements/bytes; capacity doubles): a push to a container whose
+// length and element size this walk can see (created here, `__lat_vec_lane`
+// marking `u64` elements) charges the capacity growth of the doubling
+// policy; `free` credits the lower bound of the live bytes. A push to a
+// container of unknown length is ⊤ in the strict walk. The loop rescue
+// below (the fold rule: "uses the invariant's live bound", here read as
+// the contract's length estimates plus this loop's `Iter`) prices those
+// by total growth: entry length from the contract (0 for a container
+// created in this function, a `requires … len(p) <= …` bound for a
+// parameter) plus `Iter` times the worst-path pushes per trip, through
+// the same capacity policy. Element sizes beyond the `u64` lane marking
+// are not visible in lowered Core and stay ⊤ — recorded, not guessed.
+// ---------------------------------------------------------------------------
+
+/// One fragment's memory effect, relative to its entry live bytes.
+#[derive(Clone, PartialEq)]
+struct MemPair {
+    /// Upper bound on (live − entry live) inside the fragment; `None` ⊤.
+    peak: SBound,
+    /// Signed upper bound on the live change across the fragment.
+    /// `None` = unknown (composition falls back to `peak`).
+    net: Option<PolyBound>,
+}
+
+fn mp_zero() -> MemPair {
+    MemPair {
+        peak: sb_const(0),
+        net: Some(PolyBound::constant(0)),
+    }
+}
+
+fn mp_top() -> MemPair {
+    MemPair {
+        peak: None,
+        net: None,
+    }
+}
+
+/// The non-negative envelope of a signed poly: negative coefficients and
+/// a negative constant read as zero. Pointwise ≥ the original (atoms are
+/// non-negative), so it upper-bounds any use the composition makes of a
+/// signed net.
+fn clamp_pos(p: &PolyBound) -> PolyBound {
+    PolyBound {
+        constant: p.constant.max(0),
+        terms: p
+            .terms
+            .iter()
+            .filter(|(_, c)| **c > 0)
+            .map(|(m, c)| (m.clone(), *c))
+            .collect(),
+    }
+}
+
+fn add_signed(a: &PolyBound, b: &PolyBound) -> Option<PolyBound> {
+    let mut out = a.clone();
+    out.absorb(b, 1)?;
+    Some(out)
+}
+
+/// `k · x` where a zero factor still yields zero even when the other side
+/// is ⊤ — the arithmetic heart of "a zero-net trip does not flood".
+fn sb_mul_maybe_zero(k: &SBound, x: &SBound) -> SBound {
+    if let Some(p) = x {
+        if p.is_zero() {
+            return sb_const(0);
+        }
+    }
+    sb_mul(k.clone(), x.clone())
+}
+
+fn sb_mul_signed(k: &SBound, n: &Option<PolyBound>) -> Option<PolyBound> {
+    let n = n.as_ref()?;
+    if n.is_zero() {
+        return Some(PolyBound::constant(0));
+    }
+    let k = k.as_ref()?;
+    let mut out = n.clone();
+    out.mul(k)?;
+    Some(out)
+}
+
+impl MemPair {
+    /// Upper bound usable where the composition needs a non-negative
+    /// live-at-this-point: the clamped net, or the peak when the net is
+    /// unknown (everything allocated may still be live).
+    fn net_ub(&self) -> SBound {
+        match &self.net {
+            Some(n) => Some(clamp_pos(n)),
+            None => self.peak.clone(),
+        }
+    }
+}
+
+/// Sequence composition (§4.7): `peak = max(peak₁, net₁ + peak₂)`.
+fn mp_seq(a: &MemPair, b: &MemPair) -> MemPair {
+    let peak = match (&a.peak, &b.peak) {
+        (Some(pa), Some(pb)) => match a.net_ub().and_then(|u| add_signed(&u, pb)) {
+            Some(cand) => sb_max(Some(pa.clone()), Some(cand)),
+            None => None,
+        },
+        _ => None,
+    };
+    let net = match (&a.net, &b.net) {
+        (Some(x), Some(y)) => add_signed(x, y),
+        _ => None,
+    };
+    MemPair { peak, net }
+}
+
+/// Branch/join merge at equal live-in: peak by max, net by max (worst
+/// exit live). Two incomparable signed nets fall back to the sum of
+/// their envelopes, an upper bound on either.
+fn mp_max(a: &MemPair, b: &MemPair) -> MemPair {
+    let peak = sb_max(a.peak.clone(), b.peak.clone());
+    let net = match (&a.net, &b.net) {
+        (Some(x), Some(y)) => {
+            if poly_ge(x, y) {
+                Some(x.clone())
+            } else if poly_ge(y, x) {
+                Some(y.clone())
+            } else {
+                add_signed(&clamp_pos(x), &clamp_pos(y))
+            }
+        }
+        _ => None,
+    };
+    MemPair { peak, net }
+}
+
+/// `f` repeated `trips` times: peak grows only through a positive net,
+/// and a zero net (or zero trips) needs no trip bound at all.
+fn mp_repeat(f: &MemPair, trips: &SBound) -> MemPair {
+    if let Some(k) = trips {
+        if k.is_zero() {
+            return mp_zero();
+        }
+    }
+    let acc = sb_mul_maybe_zero(trips, &f.net_ub());
+    let peak = match &f.peak {
+        Some(p) => sb_add(Some(p.clone()), acc),
+        None => None,
+    };
+    MemPair {
+        peak,
+        net: sb_mul_signed(trips, &f.net),
+    }
+}
+
+/// One fold: `Iter` trips of (body, guard) plus the final guard —
+/// the pair form of §4.7's `Iter·(body_max + guard_max) + guard_max`.
+fn mp_loop(body: &MemPair, guard: &MemPair, trips: &SBound) -> MemPair {
+    let trip = mp_seq(body, guard);
+    let rep = mp_repeat(&trip, trips);
+    mp_seq(&rep, guard)
+}
+
+/// Signed substitution for callee nets: `subst` without the
+/// non-negative-cone requirement (a net may legitimately go negative).
+fn subst_signed(cb: &PolyBound, args: &[Option<PolyBound>]) -> Option<PolyBound> {
+    let mut acc = PolyBound::constant(0);
+    for (mono, coeff) in &cb.terms {
+        let mut term = PolyBound::constant(1);
+        for atom in mono {
+            let pos = atom
+                .strip_prefix('#')
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|p| atom == &format!("#{p}"))?;
+            let arg = args.get(pos).and_then(|a| a.as_ref())?;
+            term.mul(arg)?;
+        }
+        term.scale(*coeff)?;
+        acc.absorb(&term, 1)?;
+    }
+    acc.absorb(&PolyBound::constant(cb.constant), 1)?;
+    Some(acc)
+}
+
+/// Container-state tracked by one region walk: lengths and accounted
+/// live upper bounds of containers created (or threaded through `Copy`)
+/// inside the walk, plus the static-allocation sizes `Free` can prove.
+#[derive(Clone, Default)]
+struct MemWalk {
+    alloc_bytes: BTreeMap<ValueId, u64>,
+    cont_ub: BTreeMap<ValueId, PolyBound>,
+    cont_len: BTreeMap<ValueId, PolyBound>,
+    cont_elem: BTreeMap<ValueId, u64>,
+    /// Net-side bytes charged for this container inside this walk
+    /// (creation plus every growth fragment). `Free` credits exactly
+    /// this, so a container created and freed inside one trip nets to
+    /// zero instead of leaving the ub/lb residue for the loop fold to
+    /// multiply by `Iter`.
+    cont_charged: BTreeMap<ValueId, PolyBound>,
+    /// Largest length the container has reached in this walk: the
+    /// capacity (hence the accounted ub) never shrinks below the
+    /// policy at this length, whatever `clear`/`pop` do to the length.
+    cont_floor: BTreeMap<ValueId, PolyBound>,
+    /// Lower bound on capacity: a push reallocates (and pays a new
+    /// block peak-side) only past it. Grows with the length, survives
+    /// `clear`, resets at `shrink`.
+    cont_cap_lb: BTreeMap<ValueId, PolyBound>,
+}
+
+impl MemWalk {
+    fn copy_value(&mut self, src: ValueId, dst: ValueId) {
+        if let Some(b) = self.alloc_bytes.get(&src).copied() {
+            self.alloc_bytes.insert(dst, b);
+        }
+        if let Some(p) = self.cont_ub.get(&src).cloned() {
+            self.cont_ub.insert(dst, p);
+        }
+        if let Some(p) = self.cont_len.get(&src).cloned() {
+            self.cont_len.insert(dst, p);
+        }
+        if let Some(e) = self.cont_elem.get(&src).copied() {
+            self.cont_elem.insert(dst, e);
+        }
+        if let Some(p) = self.cont_charged.get(&src).cloned() {
+            self.cont_charged.insert(dst, p);
+        }
+        if let Some(p) = self.cont_floor.get(&src).cloned() {
+            self.cont_floor.insert(dst, p);
+        }
+        if let Some(p) = self.cont_cap_lb.get(&src).cloned() {
+            self.cont_cap_lb.insert(dst, p);
+        }
+    }
+}
+
+/// Pushes recorded in one region walk: value → (count, per-push growth
+/// in elements/bytes when a single constant covers every push).
+type PushCounts = BTreeMap<ValueId, (u64, Option<u64>)>;
+
+fn record_push(map: &mut PushCounts, v: ValueId, delta: Option<u64>) {
+    let e = map.entry(v).or_insert((0, delta));
+    e.0 += 1;
+    if e.1 != delta {
+        e.1 = None;
+    }
+}
+
+fn merge_push_counts(a: &PushCounts, b: &PushCounts, add: bool) -> PushCounts {
+    let mut out = a.clone();
+    for (v, (cnt, delta)) in b {
+        let e = out.entry(*v).or_insert((0, *delta));
+        e.0 = if add {
+            e.0.saturating_add(*cnt)
+        } else {
+            (*cnt).max(e.0)
+        };
+        if e.1 != *delta {
+            e.1 = None;
+        }
+    }
+    out
+}
+
+/// Coefficient-wise maximum of two bounds: an upper bound on either
+/// (monomials are products of non-negative atoms), used where the
+/// accounted size must never fall below either of two estimates.
+fn poly_max(a: &PolyBound, b: &PolyBound) -> PolyBound {
+    let mut out = a.clone();
+    for (mono, coeff) in &b.terms {
+        let e = out.terms.entry(mono.clone()).or_insert(0);
+        if *coeff > *e {
+            *e = *coeff;
+        }
+    }
+    if b.constant > out.constant {
+        out.constant = b.constant;
+    }
+    out
+}
+
+/// Accounted live upper bound of a container of `len` elements/bytes at
+/// element size `elem`: object 64 + block `elem · max(8, 2·len)` (first
+/// block 8, doubling growth), with the `round_up_64` slack folded in as
+/// `+63` (an upper bound on the rounding of any block size).
+fn cont_cap_ub(elem: u64, len: &PolyBound) -> Option<PolyBound> {
+    let mut t = len.clone();
+    t.scale(2 * elem as i128)?;
+    t.absorb(&PolyBound::constant(64 + 8 * elem as i128 + 63), 1)?;
+    Some(t)
+}
+
+/// The growth fragment of appending `delta` to a tracked container.
+/// The accounted ub is the capacity policy at the largest length ever
+/// reached (capacity never shrinks on `clear`/`pop`), floored at the
+/// previous ub, so the net fragment — the ub change — is never
+/// negative and telescopes through the walk into `cont_charged`.
+/// Peak pays a new block (the old block is still live while the new
+/// one is allocated — both executors reallocate that way) only when
+/// the push passes the tracked capacity lower bound; a push within
+/// capacity allocates nothing.
+fn cont_growth(walk: &mut MemWalk, v: ValueId, delta: &PolyBound) -> Option<MemPair> {
+    let elem = walk.cont_elem.get(&v).copied()?;
+    let len_b = walk.cont_len.get(&v)?.clone();
+    let old_ub = walk.cont_ub.get(&v)?.clone();
+    let mut len_a = len_b.clone();
+    len_a.absorb(delta, 1)?;
+    let floor_old = walk
+        .cont_floor
+        .get(&v)
+        .cloned()
+        .unwrap_or_else(|| len_b.clone());
+    let floor_new = poly_max(&floor_old, &len_a);
+    let policy_ub = cont_cap_ub(elem, &floor_new)?;
+    let new_ub = poly_max(&policy_ub, &old_ub);
+    let mut frag_net = new_ub.clone();
+    frag_net.absorb(&old_ub, -1)?;
+    let cap_lb_old = walk
+        .cont_cap_lb
+        .get(&v)
+        .cloned()
+        .unwrap_or_else(|| len_b.clone());
+    let frag_peak = if poly_ge(&cap_lb_old, &len_a) {
+        sb_const(0)
+    } else {
+        let mut p = new_ub.clone();
+        p.absorb(&PolyBound::constant(64), -1)?;
+        Some(p)
+    };
+    let cap_lb_new = poly_max(&cap_lb_old, &len_a);
+    let charged = walk
+        .cont_charged
+        .entry(v)
+        .or_insert_with(|| PolyBound::constant(0));
+    charged.absorb(&frag_net, 1)?;
+    walk.cont_len.insert(v, len_a);
+    walk.cont_floor.insert(v, floor_new);
+    walk.cont_cap_lb.insert(v, cap_lb_new);
+    walk.cont_ub.insert(v, new_ub);
+    Some(MemPair {
+        peak: frag_peak,
+        net: Some(frag_net),
+    })
+}
+
+/// Forgetting a tracked container: credits exactly the net-side
+/// bytes this walk charged for it (`cont_charged` — creation plus
+/// growth fragments). A container created and freed in one walk nets
+/// to zero; a threaded-in one credits only its in-walk growth, never
+/// the entry storage the caller already accounted, so the computed
+/// net stays an upper bound on the true one in both shapes. An
+/// untracked container credits nothing (its storage was charged, if
+/// anywhere, by whoever created it).
+fn cont_free(walk: &mut MemWalk, v: ValueId) -> MemPair {
+    walk.cont_len.remove(&v);
+    walk.cont_elem.remove(&v);
+    walk.cont_ub.remove(&v);
+    walk.cont_floor.remove(&v);
+    walk.cont_cap_lb.remove(&v);
+    match walk.cont_charged.remove(&v) {
+        Some(mut charged) => match charged.scale(-1) {
+            Some(()) => MemPair {
+                peak: sb_const(0),
+                net: Some(charged),
+            },
+            None => MemPair {
+                peak: sb_const(0),
+                net: None,
+            },
+        },
+        None => MemPair {
+            peak: sb_const(0),
+            net: Some(PolyBound::constant(0)),
+        },
+    }
+}
+
+/// Constant integer value of an operand, when the definition folds to one.
+fn const_int_of(dm: &DefMap, v: ValueId) -> Option<u64> {
+    let p = dm.expr_of(v, &mut BTreeSet::new())?;
+    if !p.terms.is_empty() || p.constant < 0 {
+        return None;
+    }
+    u64::try_from(p.constant).ok()
+}
+
+/// Byte length of a string literal behind an operand (through `Copy`).
+fn const_str_len(dm: &DefMap, v: ValueId, seen: &mut BTreeSet<ValueId>) -> Option<u64> {
+    if !seen.insert(v) {
+        return None;
+    }
+    let &(ri, ii) = dm.def.get(&v)?;
+    let ins = &dm.f.regions[ri].instrs[ii];
+    match &ins.op {
+        Op::Ghost { .. } => ins.lits.iter().find_map(|l| match l {
+            LitVal::Str(s) => Some(s.len() as u64),
+            _ => None,
+        }),
+        Op::Copy { .. } => ins
+            .operands
+            .first()
+            .and_then(|&o| const_str_len(dm, o, seen)),
+        _ => None,
+    }
+}
+
+/// The byte length of a string operand when this walk can see it: a
+/// tracked container length, a literal, or a constant polynomial.
+fn str_len_poly(walk: &MemWalk, dm: &DefMap, v: ValueId) -> Option<PolyBound> {
+    if let Some(l) = walk.cont_len.get(&v) {
+        return Some(l.clone());
+    }
+    const_str_len(dm, v, &mut BTreeSet::new()).map(|n| PolyBound::constant(n as i128))
+}
+
+/// One region's mem pair plus the growth pushes the walk met (the loop
+/// rescue prices untracked pushes by worst-path count, so the walk
+/// records them whether or not it could charge them).
+struct MemRegion {
+    pair: MemPair,
+    pushes: PushCounts,
+}
+
+/// Builtin names whose mem effect the model above charges exactly (or
+/// conservatively zero). Anything else in the container families is
+/// ⊤ in the strict walk — and bars the loop rescue, which would price
+/// the trip as if only recorded pushes grew containers.
+const MEM_BUILTIN_HANDLED: [&str; 26] = [
+    "__lat_vec_new",
+    "__lat_vec_lane",
+    "__lat_vec_push",
+    "__lat_vec_insert",
+    "__lat_vec_free",
+    "__lat_vec_len",
+    "__lat_vec_at",
+    "__lat_vec_at_last",
+    "__lat_vec_set",
+    "__lat_vec_kind",
+    "__lat_vec_pop",
+    "__lat_vec_clear",
+    "__lat_vec_shrink",
+    "__lat_vec_remove",
+    "__lat_str_new",
+    "__lat_str_push",
+    "__lat_str_push_char",
+    "__lat_str_push_bool",
+    "__lat_str_free",
+    "__lat_str_clear",
+    "__lat_str_len",
+    "__lat_str_char_count",
+    "__lat_str_decode_at",
+    "__lat_str_as_str",
+    "__lat_str_as_bytes",
+    "__lat_str_buf_from_str",
+];
+
+impl<'a> SynthCtx<'a> {
+    /// The pair a call to `callee` contributes in `mem`: the callee's
+    /// peak substituted at the call, and its synthesised net (falling
+    /// back to the peak — retained-all — where no net is derivable).
+    fn callee_mem_pair(
+        &self,
+        caller: &CoreFn,
+        args: &[ValueId],
+        callee: usize,
+        dm: &DefMap,
+    ) -> MemPair {
+        let peak = self.call_bound(caller, args, callee, SynthDim::Mem);
+        let net = (|| {
+            let hash = self.funcs[callee].hash.hex.as_str();
+            let cn = self.mem_net.get(hash).and_then(|o| o.clone())?;
+            let mut polys = Vec::with_capacity(args.len());
+            for &a in args {
+                polys.push(dm.expr_of(a, &mut BTreeSet::new()));
+            }
+            subst_signed(&cn, &polys).or_else(|| peak.clone())
+        })();
+        MemPair { peak, net }
+    }
+
+    #[allow(clippy::too_many_arguments)] // the walk state and its inputs travel together
+    fn call_mem(
+        &self,
+        f: &CoreFn,
+        ins: &lattice_ast::core::CoreInstr,
+        args: &[ValueId],
+        target: &CallTarget,
+        walk: &mut MemWalk,
+        dm: &DefMap,
+        lenient: bool,
+    ) -> MemPair {
+        match self.resolve_idx(target) {
+            Some(c) => self.callee_mem_pair(f, args, c, dm),
+            None => match target {
+                CallTarget::Builtin(name) => self.builtin_mem(f, ins, name, walk, dm, lenient),
+                _ => mp_top(),
+            },
+        }
+    }
+
+    /// The container runtime's mem model, read off the shared layout of
+    /// the two executors (object 64 B, first block 8, doubling growth).
+    /// `lenient` is the loop rescue's base walk: growth it cannot price
+    /// reads as zero there (the rescue charges the total instead) where
+    /// the strict walk is honest ⊤.
+    #[allow(clippy::too_many_arguments)]
+    fn builtin_mem(
+        &self,
+        f: &CoreFn,
+        ins: &lattice_ast::core::CoreInstr,
+        name: &str,
+        walk: &mut MemWalk,
+        dm: &DefMap,
+        lenient: bool,
+    ) -> MemPair {
+        let _ = f;
+        let ops = &ins.operands;
+        let grew = |p: Option<MemPair>| match p {
+            Some(p) => p,
+            None => {
+                if lenient {
+                    mp_zero()
+                } else {
+                    mp_top()
+                }
+            }
+        };
+        let res = ins.result;
+        match name {
+            "__lat_vec_new" => {
+                if let Some(r) = res {
+                    walk.cont_len.insert(r, PolyBound::constant(0));
+                    walk.cont_ub.insert(r, PolyBound::constant(64));
+                    walk.cont_charged.insert(r, PolyBound::constant(64));
+                    walk.cont_floor.insert(r, PolyBound::constant(0));
+                    walk.cont_cap_lb.insert(r, PolyBound::constant(0));
+                }
+                MemPair {
+                    peak: sb_const(64),
+                    net: Some(PolyBound::constant(64)),
+                }
+            }
+            "__lat_vec_lane" => {
+                if ops.len() >= 2 {
+                    if let Some(k) = const_int_of(dm, ops[1]) {
+                        walk.cont_elem.insert(ops[0], k);
+                    }
+                }
+                mp_zero()
+            }
+            "__lat_vec_push" | "__lat_vec_insert" => {
+                let d = PolyBound::constant(1);
+                match ops.first().and_then(|&v| cont_growth(walk, v, &d)) {
+                    Some(p) => p,
+                    None => grew(None),
+                }
+            }
+            "__lat_vec_free" | "__lat_str_free" => match ops.first() {
+                Some(&v) => cont_free(walk, v),
+                None => mp_zero(),
+            },
+            "__lat_str_new" => {
+                let ub = cont_cap_ub(1, &PolyBound::constant(0))
+                    .unwrap_or_else(|| PolyBound::constant(135));
+                if let Some(r) = res {
+                    walk.cont_len.insert(r, PolyBound::constant(0));
+                    walk.cont_ub.insert(r, ub.clone());
+                    walk.cont_elem.insert(r, 1);
+                    walk.cont_charged.insert(r, ub.clone());
+                    walk.cont_floor.insert(r, PolyBound::constant(0));
+                    walk.cont_cap_lb.insert(r, PolyBound::constant(8));
+                }
+                MemPair {
+                    peak: Some(ub.clone()),
+                    net: Some(ub),
+                }
+            }
+            "__lat_str_from_str" => {
+                let len = ops.get(1).and_then(|&a| str_len_poly(walk, dm, a));
+                match len.and_then(|l| {
+                    let mut ub = l.clone();
+                    ub.absorb(&PolyBound::constant(135), 1)?;
+                    if let Some(r) = res {
+                        walk.cont_len.insert(r, l.clone());
+                        walk.cont_ub.insert(r, ub.clone());
+                        walk.cont_elem.insert(r, 1);
+                        walk.cont_charged.insert(r, ub.clone());
+                        walk.cont_floor.insert(r, l.clone());
+                        walk.cont_cap_lb.insert(r, l.clone());
+                    }
+                    Some(MemPair {
+                        peak: Some(ub.clone()),
+                        net: Some(ub),
+                    })
+                }) {
+                    Some(p) => p,
+                    None => grew(None),
+                }
+            }
+            "__lat_str_push" => {
+                let delta = ops.get(1).and_then(|&a| str_len_poly(walk, dm, a));
+                match delta.and_then(|d| ops.first().and_then(|&v| cont_growth(walk, v, &d))) {
+                    Some(p) => p,
+                    None => grew(None),
+                }
+            }
+            "__lat_str_push_char" => {
+                let d = PolyBound::constant(4);
+                match ops.first().and_then(|&v| cont_growth(walk, v, &d)) {
+                    Some(p) => p,
+                    None => grew(None),
+                }
+            }
+            "__lat_str_push_bool" => {
+                let d = PolyBound::constant(5);
+                match ops.first().and_then(|&v| cont_growth(walk, v, &d)) {
+                    Some(p) => p,
+                    None => grew(None),
+                }
+            }
+            "__lat_str_clear" => {
+                if let Some(&v) = ops.first() {
+                    walk.cont_len.insert(v, PolyBound::constant(0));
+                }
+                mp_zero()
+            }
+            "__lat_vec_shrink" => {
+                // Capacity becomes the length: the floor and the
+                // capacity lower bound reset to it, and the accounted
+                // ub drops to the policy there. The net fragment stays
+                // zero — the dividend is kept inside `cont_charged`,
+                // so a later free still telescopes exactly.
+                if let Some(&v) = ops.first() {
+                    if let (Some(elem), Some(len)) = (
+                        walk.cont_elem.get(&v).copied(),
+                        walk.cont_len.get(&v).cloned(),
+                    ) {
+                        if let Some(ub) = cont_cap_ub(elem, &len) {
+                            walk.cont_floor.insert(v, len.clone());
+                            walk.cont_cap_lb.insert(v, len);
+                            walk.cont_ub.insert(v, ub);
+                        }
+                    }
+                }
+                mp_zero()
+            }
+            "__lat_str_push_buf" => {
+                // Formatter growth (StringBuf/ByteBuf display): appends
+                // the source buffer's stored length. Priced when the
+                // source is tracked in this walk, honestly ⊤
+                // otherwise — never the zero the old arm charged.
+                let delta = ops.get(1).and_then(|&s| walk.cont_len.get(&s).cloned());
+                match delta.and_then(|d| ops.first().and_then(|&v| cont_growth(walk, v, &d))) {
+                    Some(p) => p,
+                    None => grew(None),
+                }
+            }
+            "__lat_vec_len"
+            | "__lat_vec_at"
+            | "__lat_vec_at_last"
+            | "__lat_vec_set"
+            | "__lat_vec_kind"
+            | "__lat_vec_pop"
+            | "__lat_vec_clear"
+            | "__lat_vec_remove"
+            | "__lat_str_len"
+            | "__lat_str_char_count"
+            | "__lat_str_decode_at"
+            | "__lat_str_as_str"
+            | "__lat_str_as_bytes"
+            | "__lat_str_buf_from_str" => mp_zero(),
+            _ if name.starts_with("__lat_vec_") || name.starts_with("__lat_str_") => grew(None),
+            _ => mp_zero(),
+        }
+    }
+
+    /// One instruction's mem fragment within a region walk.
+    fn instr_mem(
+        &self,
+        f: &CoreFn,
+        ins: &lattice_ast::core::CoreInstr,
+        walk: &mut MemWalk,
+        dm: &DefMap,
+        lenient: bool,
+    ) -> MemPair {
+        match &ins.op {
+            Op::Ghost { .. } | Op::CapCheck { .. } | Op::Assert { .. } => mp_zero(),
+            Op::Copy { .. } => {
+                if let (Some(res), Some(&src)) = (ins.result, ins.operands.first()) {
+                    walk.copy_value(src, res);
+                }
+                mp_zero()
+            }
+            Op::Alloc { ty, count } | Op::TryAlloc { ty, count } | Op::AllocFill { ty, count } => {
+                match sizeof_prim(ty) {
+                    Some(each) => {
+                        let bytes = round_up_64(each * *count as u64);
+                        if let Some(res) = ins.result {
+                            walk.alloc_bytes.insert(res, bytes);
+                        }
+                        let p = PolyBound::constant(bytes as i128);
+                        MemPair {
+                            peak: Some(p.clone()),
+                            net: Some(p),
+                        }
+                    }
+                    None => mp_top(),
+                }
+            }
+            Op::Free => {
+                let bytes = ins
+                    .operands
+                    .first()
+                    .and_then(|v| walk.alloc_bytes.get(v).copied());
+                match bytes {
+                    Some(b) => MemPair {
+                        peak: sb_const(0),
+                        net: Some(PolyBound::constant(-(b as i128))),
+                    },
+                    None => mp_zero(),
+                }
+            }
+            Op::Call { target, nargs } => {
+                let n = (*nargs as usize).min(ins.operands.len());
+                self.call_mem(f, ins, &ins.operands[..n], target, walk, dm, lenient)
+            }
+            Op::Grad { target } => self.call_mem(f, ins, &ins.operands, target, walk, dm, lenient),
+            Op::FfiCall { symbol, nargs, .. } => {
+                let n = (*nargs as usize).min(ins.operands.len());
+                match self.resolve_name(symbol) {
+                    Some(c) => self.callee_mem_pair(f, &ins.operands[..n], c, dm),
+                    None => mp_top(),
+                }
+            }
+            Op::CopySlice => mp_top(),
+            _ => mp_zero(),
+        }
+    }
+
+    /// One region's mem pair. A `par` region splits into lane slices
+    /// exactly as `region_cost` does; the fragment is the §4.7
+    /// conservative `live_in + Σ` lane peak-additionals, with nets
+    /// summing likewise. Lane walks start from the pre-fork state —
+    /// a value a lane creates is untracked after the join (its pushes
+    /// there are ⊤ strict, rescued only by a loop), never guessed.
+    fn region_cost_mem(
+        &self,
+        f: &CoreFn,
+        region: &lattice_ast::core::CoreRegion,
+        lenient: bool,
+    ) -> MemRegion {
+        let surf = self.decls.get(f.name.as_str()).map(|s| s.decl);
+        let dm = DefMap::new(f, surf);
+        let joins: Vec<usize> = region
+            .instrs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ins)| matches!(ins.op, Op::ParJoin { .. }).then_some(i))
+            .collect();
+        let fold = |ctx: &SynthCtx<'_>,
+                    f: &CoreFn,
+                    walk: &mut MemWalk,
+                    dm: &DefMap,
+                    instrs: &[&lattice_ast::core::CoreInstr]|
+         -> (MemPair, PushCounts) {
+            let mut acc = mp_zero();
+            let mut pushes = PushCounts::new();
+            for ins in instrs {
+                acc = mp_seq(&acc, &ctx.instr_mem(f, ins, walk, dm, lenient));
+                record_region_push(&mut pushes, ins, walk, dm);
+            }
+            (acc, pushes)
+        };
+        if joins.is_empty() {
+            let mut walk = MemWalk::default();
+            let refs: Vec<&lattice_ast::core::CoreInstr> = region.instrs.iter().collect();
+            let (pair, pushes) = fold(self, f, &mut walk, &dm, &refs);
+            return MemRegion { pair, pushes };
+        }
+        if joins.len() > 1 {
+            return MemRegion {
+                pair: mp_top(),
+                pushes: PushCounts::new(),
+            };
+        }
+        let jidx = joins[0];
+        let join = &region.instrs[jidx];
+        if join.operands.is_empty() {
+            return MemRegion {
+                pair: mp_top(),
+                pushes: PushCounts::new(),
+            };
+        }
+        let def_of: BTreeMap<ValueId, usize> = region
+            .instrs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ins)| ins.result.map(|v| (v, i)))
+            .collect();
+        let mut slices: Vec<BTreeSet<usize>> = Vec::new();
+        for &opnd in &join.operands {
+            let mut slice = BTreeSet::new();
+            let mut stack = vec![opnd];
+            while let Some(v) = stack.pop() {
+                if let Some(&ii) = def_of.get(&v) {
+                    if slice.insert(ii) {
+                        stack.extend(region.instrs[ii].operands.iter().copied());
+                    }
+                }
+            }
+            slices.push(slice);
+        }
+        let mut lane_counts: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); region.instrs.len()];
+        for (li, slice) in slices.iter().enumerate() {
+            for &ii in slice {
+                lane_counts[ii].insert(li);
+            }
+        }
+        let exclusive = |ii: usize| lane_counts[ii].len() == 1;
+        let mut walk_pre = MemWalk::default();
+        let pre_refs: Vec<&lattice_ast::core::CoreInstr> = region
+            .instrs
+            .iter()
+            .enumerate()
+            .filter(|(ii, _)| *ii < jidx && !exclusive(*ii))
+            .map(|(_, ins)| ins)
+            .collect();
+        let (pre_pair, mut pushes) = fold(self, f, &mut walk_pre, &dm, &pre_refs);
+        let mut par_peak = sb_const(0);
+        let mut par_net: Option<PolyBound> = Some(PolyBound::constant(0));
+        for slice in &slices {
+            let mut walk = walk_pre.clone();
+            let refs: Vec<&lattice_ast::core::CoreInstr> = slice
+                .iter()
+                .filter(|&&ii| exclusive(ii))
+                .map(|&ii| &region.instrs[ii])
+                .collect();
+            let (lane_pair, lane_pushes) = fold(self, f, &mut walk, &dm, &refs);
+            pushes = merge_push_counts(&pushes, &lane_pushes, true);
+            par_peak = sb_add(par_peak, lane_pair.peak);
+            par_net = match (par_net, &lane_pair.net) {
+                (Some(a), Some(b)) => add_signed(&a, b),
+                _ => None,
+            };
+        }
+        let par_pair = MemPair {
+            peak: par_peak,
+            net: par_net,
+        };
+        let mut walk_post = walk_pre.clone();
+        let post_refs: Vec<&lattice_ast::core::CoreInstr> = region
+            .instrs
+            .iter()
+            .enumerate()
+            .filter(|(ii, _)| *ii > jidx && !exclusive(*ii))
+            .map(|(_, ins)| ins)
+            .collect();
+        let (post_pair, post_pushes) = fold(self, f, &mut walk_post, &dm, &post_refs);
+        pushes = merge_push_counts(&pushes, &post_pushes, true);
+        MemRegion {
+            pair: mp_seq(&mp_seq(&pre_pair, &par_pair), &post_pair),
+            pushes,
+        }
+    }
+
+    /// Relative body/guard pairs of one loop SCC: the longest path
+    /// inside the component, back-edges excluded as priced trips (the
+    /// pair form of `body_bound`'s relative-cost computation, seeded
+    /// from zero so no cone subtraction is needed).
+    fn scc_mem_rels(
+        &self,
+        f: &CoreFn,
+        graph: &RegionGraph,
+        comp: &[usize],
+        doms: &[BTreeSet<usize>],
+        pairs: &[MemPair],
+    ) -> (MemPair, MemPair) {
+        let entry_idx = graph.index.get(&f.entry).copied().unwrap_or(usize::MAX);
+        let is_back = |u: usize, v: usize| -> bool {
+            v == u || (u < doms.len() && doms[u].contains(&v) && v != u)
+        };
+        let mut val_at: BTreeMap<usize, MemPair> = BTreeMap::new();
+        for &v in comp {
+            if v == entry_idx || graph.preds[v].iter().any(|&p| !comp.contains(&p)) {
+                val_at.insert(v, mp_zero());
+            }
+        }
+        for _ in 0..comp.len() {
+            let mut changed = false;
+            for &u in comp {
+                let Some(vu) = val_at.get(&u).cloned() else {
+                    continue;
+                };
+                let cand = mp_seq(&vu, &pairs[u]);
+                for &w in &graph.succs[u] {
+                    if !comp.contains(&w) || is_back(u, w) {
+                        continue;
+                    }
+                    let merged = match val_at.get(&w) {
+                        Some(old) => mp_max(old, &cand),
+                        None => cand.clone(),
+                    };
+                    if val_at.get(&w) != Some(&merged) {
+                        val_at.insert(w, merged);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut body_rel = mp_zero();
+        let mut guard_rel = mp_zero();
+        for &u in comp {
+            let Some(vu) = val_at.get(&u) else {
+                continue;
+            };
+            let rel = mp_seq(vu, &pairs[u]);
+            let back = graph.succs[u]
+                .iter()
+                .any(|&w| comp.contains(&w) && is_back(u, w));
+            let exits = graph.succs[u].iter().any(|&w| !comp.contains(&w));
+            if back {
+                body_rel = mp_max(&body_rel, &rel);
+            }
+            if back || exits {
+                guard_rel = mp_max(&guard_rel, &rel);
+            }
+        }
+        (body_rel, guard_rel)
+    }
+
+    /// Worst-path growth-push counts over one trip of a loop SCC, from
+    /// the strict walks' records, with the same back-edge discipline
+    /// as `scc_mem_rels`.
+    fn trip_push_counts(
+        &self,
+        f: &CoreFn,
+        graph: &RegionGraph,
+        comp: &[usize],
+        doms: &[BTreeSet<usize>],
+        regcosts: &[MemRegion],
+    ) -> PushCounts {
+        let entry_idx = graph.index.get(&f.entry).copied().unwrap_or(usize::MAX);
+        let is_back = |u: usize, v: usize| -> bool {
+            v == u || (u < doms.len() && doms[u].contains(&v) && v != u)
+        };
+        let mut prefix: BTreeMap<usize, PushCounts> = BTreeMap::new();
+        for &v in comp {
+            if v == entry_idx || graph.preds[v].iter().any(|&p| !comp.contains(&p)) {
+                prefix.insert(v, PushCounts::new());
+            }
+        }
+        for _ in 0..comp.len() {
+            let mut changed = false;
+            for &u in comp {
+                let Some(pre) = prefix.get(&u).cloned() else {
+                    continue;
+                };
+                let cand = merge_push_counts(&pre, &regcosts[u].pushes, true);
+                for &w in &graph.succs[u] {
+                    if !comp.contains(&w) || is_back(u, w) {
+                        continue;
+                    }
+                    let merged = match prefix.get(&w) {
+                        Some(old) => merge_push_counts(old, &cand, false),
+                        None => cand.clone(),
+                    };
+                    if prefix.get(&w) != Some(&merged) {
+                        prefix.insert(w, merged);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut trip = PushCounts::new();
+        for &u in comp {
+            let Some(pre) = prefix.get(&u) else {
+                continue;
+            };
+            let cand = merge_push_counts(pre, &regcosts[u].pushes, true);
+            let back = graph.succs[u]
+                .iter()
+                .any(|&w| comp.contains(&w) && is_back(u, w));
+            let exits = graph.succs[u].iter().any(|&w| !comp.contains(&w));
+            if back || exits {
+                trip = merge_push_counts(&trip, &cand, false);
+            }
+        }
+        trip
+    }
+
+    /// The fold rule of §4.7 for this loop: the invariant's live bound,
+    /// read here as the contract's entry-length estimate plus `Iter`
+    /// trips of recorded growth (the invariant already priced `Iter`
+    /// itself in `iter_for`). Returns the additional live bytes the
+    /// trip can accumulate in containers, over and above what the
+    /// lenient base walk charged. `None` where any pushed container's
+    /// entry facts or element size cannot be read — the strict ⊤ then
+    /// stands, honestly.
+    fn mem_loop_growth(
+        &self,
+        f: &CoreFn,
+        graph: &RegionGraph,
+        comp: &[usize],
+        doms: &[BTreeSet<usize>],
+        regcosts: &[MemRegion],
+        iter: &SBound,
+    ) -> Option<PolyBound> {
+        // The rescue prices the trip as if only recorded pushes grew
+        // containers: refuse it where the trip calls a container
+        // builtin the model does not charge (`__lat_str_from_str` of
+        // unknown length among them), or another allocating op the
+        // strict walk ⊤s for reasons outside its reach.
+        for &u in comp {
+            for ins in &f.regions[u].instrs {
+                let Op::Call {
+                    target: CallTarget::Builtin(name),
+                    ..
+                } = &ins.op
+                else {
+                    continue;
+                };
+                if (name.starts_with("__lat_vec_") || name.starts_with("__lat_str_"))
+                    && !MEM_BUILTIN_HANDLED.contains(&name.as_str())
+                {
+                    return None;
+                }
+            }
+        }
+        let counts = self.trip_push_counts(f, graph, comp, doms, regcosts);
+        let mut total = PolyBound::constant(0);
+        for (value, (cnt, delta)) in counts {
+            if cnt == 0 {
+                continue;
+            }
+            let delta = delta?;
+            let (elem, len_entry) = self.cont_entry_facts(f, graph, comp, value)?;
+            let iter = iter.as_ref()?;
+            let mut ltot = len_entry;
+            let mut term = iter.clone();
+            term.scale((cnt as i128).checked_mul(delta as i128)?)?;
+            ltot.absorb(&term, 1)?;
+            // Block only: the object already lives in the entry live
+            // set the relative pair is measured from.
+            let mut g = ltot;
+            g.scale(2 * elem as i128)?;
+            g.absorb(&PolyBound::constant(8 * elem as i128 + 63), 1)?;
+            total.absorb(&g, 1)?;
+        }
+        Some(total)
+    }
+
+    /// Entry facts of a pushed container: element size and an upper
+    /// bound on its length at loop entry. The pushed SSA value is
+    /// threaded back along predecessor edges outside the loop SCC to
+    /// its definition: a `__lat_vec_new`/`__lat_str_new` call (length
+    /// 0, element size from the `__lat_vec_lane` marking that follows
+    /// it — `u64` lanes only, the rest is not visible in Core), or an
+    /// entry parameter (length from a `requires` `len(p) <= …` bound).
+    fn cont_entry_facts(
+        &self,
+        f: &CoreFn,
+        graph: &RegionGraph,
+        comp: &[usize],
+        value: ValueId,
+    ) -> Option<(u64, PolyBound)> {
+        let region_idx = f
+            .regions
+            .iter()
+            .position(|r| r.params.iter().any(|&(v, _)| v == value))
+            .or_else(|| {
+                f.regions
+                    .iter()
+                    .position(|r| r.instrs.iter().any(|ins| ins.result == Some(value)))
+            })?;
+        let entry_idx = graph.index.get(&f.entry).copied()?;
+        let mut seen = BTreeSet::new();
+        let origin = chase_origin(f, graph, entry_idx, region_idx, value, &mut seen).ok()?;
+        match origin {
+            Origin::Param(name, entry_value) => {
+                // Element size: a lane marking on the entry parameter
+                // (rare — it is written at constructors), else the
+                // pushing family's own testimony: string pushes mean
+                // element = byte. A vector parameter's element size is
+                // simply not in the lowered Core, and rescue stops here.
+                let elem = self
+                    .lane_elem_in(f, entry_idx, entry_value)
+                    .or_else(|| self.param_str_elem(f, comp, value))
+                    .unwrap_or(0);
+                if elem == 0 {
+                    return None;
+                }
+                let decl = self.decls.get(f.name.as_str())?.decl;
+                let len = len_bound_of_param(decl, &name)?;
+                Some((elem, len))
+            }
+            Origin::Def(def_region, def_value, is_str_new) => {
+                let elem = if is_str_new {
+                    1
+                } else {
+                    self.lane_elem_in(f, def_region, def_value)?
+                };
+                Some((elem, PolyBound::constant(0)))
+            }
+        }
+    }
+
+    /// Element size marked by a `__lat_vec_lane(value, K)` call in one
+    /// region (the front end writes it once, at `Vec::new`).
+    fn lane_elem_in(&self, f: &CoreFn, region_idx: usize, value: ValueId) -> Option<u64> {
+        let region = &f.regions[region_idx];
+        let dm = DefMap::new(f, self.decls.get(f.name.as_str()).map(|s| s.decl));
+        for ins in &region.instrs {
+            let Op::Call {
+                target: CallTarget::Builtin(name),
+                ..
+            } = &ins.op
+            else {
+                continue;
+            };
+            if name == "__lat_vec_lane" && ins.operands.first() == Some(&value) {
+                if let Some(&k) = ins.operands.get(1) {
+                    return const_int_of(&dm, k);
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether the pushes recorded for `value` in this component are
+    /// string pushes (element = byte). Only consulted for entry
+    /// parameters, whose container kind Core does not name.
+    fn param_str_elem(&self, f: &CoreFn, comp: &[usize], value: ValueId) -> Option<u64> {
+        for &u in comp {
+            for ins in &f.regions[u].instrs {
+                let Op::Call {
+                    target: CallTarget::Builtin(name),
+                    ..
+                } = &ins.op
+                else {
+                    continue;
+                };
+                if ins.operands.first() == Some(&value)
+                    && (name.starts_with("__lat_str_push") || name == "__lat_str_free")
+                {
+                    return Some(1);
+                }
+            }
+        }
+        None
+    }
+
+    /// Worst-path `mem` bound of one body: the `body_bound` DP with
+    /// pairs, loop SCCs priced by `mp_loop` (with the rescue where the
+    /// strict trip is ⊤ through container growth alone).
+    fn body_bound_mem(&self, f: &CoreFn) -> Option<MemPair> {
+        let graph = RegionGraph::build(f);
+        let np = graph.succs.len();
+        if np == 0 {
+            return None;
+        }
+        let entry = graph.index.get(&f.entry).copied()?;
+        let reach = reachable(&graph.succs, entry);
+        if !reach[entry] {
+            return None;
+        }
+        let sccs = tarjan_scc(np, &graph.succs);
+        let scc_of: Vec<usize> = {
+            let mut m = vec![usize::MAX; np];
+            for (si, comp) in sccs.iter().enumerate() {
+                for &v in comp {
+                    m[v] = si;
+                }
+            }
+            m
+        };
+        let entry_scc = scc_of[entry];
+        let mut order: Vec<usize> = Vec::new();
+        let mut placed = vec![false; sccs.len()];
+        placed[entry_scc] = true;
+        order.push(entry_scc);
+        loop {
+            let mut progressed = false;
+            for (si, comp) in sccs.iter().enumerate() {
+                if placed[si] || !comp.iter().any(|&v| reach[v]) {
+                    continue;
+                }
+                let ready = comp.iter().any(|&v| {
+                    graph.preds[v]
+                        .iter()
+                        .any(|&p| placed[scc_of[p]] && scc_of[p] != si)
+                });
+                if ready {
+                    placed[si] = true;
+                    order.push(si);
+                    progressed = true;
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        let doms = dominators(&graph, entry, &reach);
+        let rcost: Vec<MemRegion> = f
+            .regions
+            .iter()
+            .map(|r| self.region_cost_mem(f, r, false))
+            .collect();
+        let mut rcost_lenient: Option<Vec<MemRegion>> = None;
+        let mut dp_in: BTreeMap<usize, MemPair> = BTreeMap::new();
+        dp_in.insert(entry_scc, mp_zero());
+        let mut answer: Option<MemPair> = None;
+        for &si in &order {
+            let comp = &sccs[si];
+            let Some(entry_cost) = dp_in.get(&si).cloned() else {
+                continue;
+            };
+            let cyclic = comp.len() > 1 || comp.iter().any(|&v| graph.succs[v].contains(&v));
+            if !cyclic {
+                let v = comp[0];
+                let exit_val = mp_seq(&entry_cost, &rcost[v].pair);
+                let region = &f.regions[v];
+                if matches!(
+                    region.term,
+                    Terminator::Ret(..) | Terminator::Stop(..) | Terminator::Yield(..)
+                ) {
+                    answer = Some(match answer {
+                        Some(old) => mp_max(&old, &exit_val),
+                        None => exit_val.clone(),
+                    });
+                }
+                for &w in &graph.succs[v] {
+                    let ws = scc_of[w];
+                    if ws == si {
+                        continue;
+                    }
+                    let merged = match dp_in.get(&ws) {
+                        Some(old) => mp_max(old, &exit_val),
+                        None => exit_val.clone(),
+                    };
+                    dp_in.insert(ws, merged);
+                }
+                continue;
+            }
+            let pairs: Vec<MemPair> = rcost.iter().map(|r| r.pair.clone()).collect();
+            let (body_rel, guard_rel) = self.scc_mem_rels(f, &graph, comp, &doms, &pairs);
+            let iter = self.iter_for(f, comp);
+            let mut loop_rel = mp_loop(&body_rel, &guard_rel, &iter);
+            if loop_rel.peak.is_none() || loop_rel.net.is_none() {
+                if rcost_lenient.is_none() {
+                    rcost_lenient = Some(
+                        f.regions
+                            .iter()
+                            .map(|r| self.region_cost_mem(f, r, true))
+                            .collect(),
+                    );
+                }
+                let lenient_pairs: Vec<MemPair> = rcost_lenient
+                    .as_ref()
+                    .expect("just filled")
+                    .iter()
+                    .map(|r| r.pair.clone())
+                    .collect();
+                let (lb, lg) = self.scc_mem_rels(f, &graph, comp, &doms, &lenient_pairs);
+                let base_rel = mp_loop(&lb, &lg, &iter);
+                if let Some(g) = self.mem_loop_growth(f, &graph, comp, &doms, &rcost, &iter) {
+                    let peak = match &base_rel.peak {
+                        Some(p) => sb_add(Some(p.clone()), Some(g.clone())),
+                        None => None,
+                    };
+                    let net = match &base_rel.net {
+                        Some(n) => add_signed(n, &g),
+                        None => None,
+                    };
+                    loop_rel = MemPair { peak, net };
+                }
+            }
+            let scc_val = mp_seq(&entry_cost, &loop_rel);
+            if comp.iter().any(|&u| {
+                matches!(
+                    f.regions[u].term,
+                    Terminator::Ret(..) | Terminator::Stop(..) | Terminator::Yield(..)
+                )
+            }) {
+                answer = Some(match answer {
+                    Some(old) => mp_max(&old, &scc_val),
+                    None => scc_val.clone(),
+                });
+            }
+            for &u in comp {
+                for &w in &graph.succs[u] {
+                    let ws = scc_of[w];
+                    if ws == si {
+                        continue;
+                    }
+                    let merged = match dp_in.get(&ws) {
+                        Some(old) => mp_max(old, &scc_val),
+                        None => scc_val.clone(),
+                    };
+                    dp_in.insert(ws, merged);
+                }
+            }
+        }
+        answer
+    }
+}
+
+/// Where a loop-carried container value was defined: a fresh-object
+/// construction in some region, or an entry parameter by name.
+#[derive(Clone, PartialEq, Debug)]
+enum Origin {
+    Param(String, ValueId),
+    Def(usize, ValueId, bool),
+}
+
+/// The argument a terminator passes to parameter `pos` of its target.
+fn edge_arg(term: &Terminator, target: lattice_ast::core::RegionId, pos: usize) -> Option<ValueId> {
+    match term {
+        Terminator::Jmp { target: t, args } if *t == target => args.get(pos).copied(),
+        Terminator::Br {
+            cond: _,
+            then_args,
+            then_region,
+            else_args,
+            else_region,
+        } => {
+            if *then_region == target {
+                then_args.get(pos).copied()
+            } else if *else_region == target {
+                else_args.get(pos).copied()
+            } else {
+                None
+            }
+        }
+        Terminator::Suspend(t, args) if *t == target => args.get(pos).copied(),
+        Terminator::Yield(_, t, args) if *t == target => args.get(pos).copied(),
+        _ => None,
+    }
+}
+
+/// Why a threading chase failed: `Cycle` (the value only feeds itself
+/// through the loop — every entry path was cut by the seen-set) is
+/// tolerable where another predecessor resolves; `Other` (an incoming
+/// edge whose value is not priceable) poisons the whole chase.
+enum ChaseFail {
+    Cycle,
+    Other,
+}
+
+/// Thread a value back along predecessor edges to its definition —
+/// through loop headers and back-edges alike, with cycles cut by the
+/// seen-set. All resolving predecessors must agree on the origin; the
+/// value at loop entry is what the entry facts price, and a fresh
+/// definition inside the loop prices as length 0 at entry (sound: the
+/// rescue bound only grows from there).
+fn chase_origin(
+    f: &CoreFn,
+    graph: &RegionGraph,
+    entry_idx: usize,
+    region_idx: usize,
+    value: ValueId,
+    seen: &mut BTreeSet<(usize, ValueId)>,
+) -> Result<Origin, ChaseFail> {
+    if !seen.insert((region_idx, value)) {
+        return Err(ChaseFail::Cycle);
+    }
+    let reg = &f.regions[region_idx];
+    if let Some(pos) = reg.params.iter().position(|&(v, _)| v == value) {
+        if region_idx == entry_idx {
+            return f
+                .params
+                .get(pos)
+                .map(|p| Origin::Param(p.name.clone(), value))
+                .ok_or(ChaseFail::Other);
+        }
+        let mut found: Option<Origin> = None;
+        let mut other_failed = false;
+        for &p in &graph.preds[region_idx] {
+            let Some(arg) = edge_arg(&f.regions[p].term, reg.id, pos) else {
+                other_failed = true;
+                continue;
+            };
+            match chase_origin(f, graph, entry_idx, p, arg, seen) {
+                Ok(origin) => match &found {
+                    None => found = Some(origin),
+                    Some(prev) => {
+                        if *prev != origin {
+                            return Err(ChaseFail::Other);
+                        }
+                    }
+                },
+                Err(ChaseFail::Cycle) => {}
+                Err(ChaseFail::Other) => other_failed = true,
+            }
+        }
+        if other_failed {
+            return Err(ChaseFail::Other);
+        }
+        return found.ok_or(ChaseFail::Cycle);
+    }
+    // Defined by an instruction in this region: a container constructor
+    // is an origin; anything else is not priceable here.
+    let ins = reg
+        .instrs
+        .iter()
+        .find(|ins| ins.result == Some(value))
+        .ok_or(ChaseFail::Other)?;
+    // Function parameters materialise as `Ghost("param <name>")`
+    // instructions in the entry region — the origin of every
+    // container that arrives by parameter.
+    if region_idx == entry_idx {
+        if let Op::Ghost { note } = &ins.op {
+            if let Some(name) = note.strip_prefix("param ") {
+                return Ok(Origin::Param(name.trim().to_string(), value));
+            }
+        }
+    }
+    let Op::Call {
+        target: CallTarget::Builtin(name),
+        ..
+    } = &ins.op
+    else {
+        return Err(ChaseFail::Other);
+    };
+    match name.as_str() {
+        "__lat_vec_new" => Ok(Origin::Def(region_idx, value, false)),
+        "__lat_str_new" => Ok(Origin::Def(region_idx, value, true)),
+        _ => Err(ChaseFail::Other),
+    }
+}
+
+/// Is this expression the bare path `name`?
+fn is_path_of(e: &Expr, name: &str) -> bool {
+    matches!(&e.kind, ExprKind::Path { path, .. }
+        if path.segments.len() == 1 && path.segments[0].name == name)
+}
+
+/// Is this expression `len(name)` or `name.len()`?
+fn is_len_of(e: &Expr, name: &str) -> bool {
+    match &e.kind {
+        ExprKind::Call { callee, args } => {
+            args.len() == 1
+                && is_path_of(&args[0], name)
+                && matches!(&callee.kind, ExprKind::Path { path, .. }
+                    if path.segments.len() == 1 && path.segments[0].name == "len")
+        }
+        ExprKind::MethodCall {
+            recv,
+            name: m,
+            call_args,
+            ..
+        } => m.name == "len" && call_args.is_empty() && is_path_of(recv, name),
+        _ => false,
+    }
+}
+
+/// A `requires` bound on a parameter's length: `len(p) <= E`,
+/// `p.len() <= E` (either orientation, `<` included). The first
+/// readable conjunct wins — every conjunct holds, so any one bounds.
+fn len_bound_of_param(decl: &FnDecl, name: &str) -> Option<PolyBound> {
+    let positions = param_positions(&decl.params);
+    let mut parts: Vec<&Expr> = Vec::new();
+    for clause in &decl.clauses.requires {
+        conjuncts(clause, &mut parts);
+    }
+    for part in parts {
+        let ExprKind::Binary { op, lhs, rhs } = &part.kind else {
+            continue;
+        };
+        use lattice_ast::surface::BinOp;
+        let bound = match op {
+            BinOp::Le | BinOp::Lt | BinOp::Eq => {
+                if is_len_of(lhs, name) {
+                    poly_bound(rhs, &positions)
+                } else {
+                    None
+                }
+            }
+            BinOp::Ge | BinOp::Gt => {
+                if is_len_of(rhs, name) {
+                    poly_bound(lhs, &positions)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(b) = bound {
+            if b.constant >= 0 && b.terms.values().all(|c| *c >= 0) {
+                return Some(b);
+            }
+        }
+    }
+    None
+}
+
+/// Record a growth push of one instruction, if it is one of the
+/// recorded family (the rest of the container surface does not grow).
+fn record_region_push(
+    pushes: &mut PushCounts,
+    ins: &lattice_ast::core::CoreInstr,
+    walk: &MemWalk,
+    dm: &DefMap,
+) {
+    let Op::Call {
+        target: CallTarget::Builtin(name),
+        ..
+    } = &ins.op
+    else {
+        return;
+    };
+    let Some(&v) = ins.operands.first() else {
+        return;
+    };
+    let delta = match name.as_str() {
+        "__lat_vec_push" | "__lat_vec_insert" => Some(1u64),
+        "__lat_str_push_char" => Some(4),
+        "__lat_str_push_bool" => Some(5),
+        "__lat_str_push" => ins
+            .operands
+            .get(1)
+            .and_then(|&a| str_len_poly(walk, dm, a))
+            .and_then(|p| {
+                if p.terms.is_empty() && p.constant >= 0 {
+                    Some(p.constant as u64)
+                } else {
+                    None
+                }
+            }),
+        _ => return,
+    };
+    record_push(pushes, v, delta);
+}
+
 fn render_poly(p: &PolyBound, names: &[String]) -> Option<String> {
     if p.constant < 0 || p.terms.values().any(|c| *c <= 0) {
         return None;
@@ -1909,9 +3575,12 @@ pub(crate) fn synthesize(
     }
     let order = callees_first(&sccs, &edges, &scc_of);
 
-    let mut table: BTreeMap<String, [Cell; 3]> = BTreeMap::new();
+    let mut table: BTreeMap<String, [Cell; 4]> = BTreeMap::new();
     for f in funcs.iter() {
-        table.insert(f.hash.hex.clone(), [Cell::Todo, Cell::Todo, Cell::Todo]);
+        table.insert(
+            f.hash.hex.clone(),
+            [Cell::Todo, Cell::Todo, Cell::Todo, Cell::Todo],
+        );
     }
     let old_hashes: Vec<String> = funcs.iter().map(|f| f.hash.hex.clone()).collect();
 
@@ -1922,31 +3591,101 @@ pub(crate) fn synthesize(
         by_name,
         by_tail,
         table,
+        mem_net: BTreeMap::new(),
         scc_now: BTreeSet::new(),
     };
-    for dim in SYNTH_DIMS {
+
+    // `span` is opt-in (§4.7 grammar): its cells are owed only to a
+    // function that wrote a span clause, plus everything such a function
+    // calls (a caller resolving span substitutes callee cells), so the
+    // wanted set closes under the call edges before the pass runs. With
+    // no span written anywhere the pass is skipped entirely and no
+    // program's hash changes for the dimension's existence.
+    let mut span_wanted: BTreeSet<usize> = BTreeSet::new();
+    for i in 0..ctx.funcs.len() {
+        if let Some(s) = ctx_surf(&ctx, i) {
+            if s.decl.clauses.cost.iter().any(|b| b.dim == CostDim::Span) {
+                span_wanted.insert(i);
+            }
+        }
+    }
+    // A trait method that declares `span` makes every impl of it a
+    // span consumer as well: the trait judge needs the impl's
+    // synthesised span cell even though the impl wrote no clause.
+    {
+        let mut trait_span_methods: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (_, item) in flat {
+            if let ItemKind::Trait(t) = &item.kind {
+                for ti in &t.items {
+                    if let TraitItem::Fn(sig) = ti {
+                        if sig.clauses.cost.iter().any(|b| b.dim == CostDim::Span) {
+                            trait_span_methods
+                                .entry(t.name.name.clone())
+                                .or_default()
+                                .insert(sig.name.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if !trait_span_methods.is_empty() {
+            for (_, item) in flat {
+                if let ItemKind::Impl(imp) = &item.kind {
+                    let Some((path, _, _)) = &imp.trait_ref else {
+                        continue;
+                    };
+                    let tname = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+                    let Some(methods) = trait_span_methods.get(tname) else {
+                        continue;
+                    };
+                    let owner = crate::types::head_name(&imp.self_ty);
+                    for it in &imp.items {
+                        if let ImplItem::Fn(decl) = it {
+                            if methods.contains(&decl.name.name) {
+                                let core_name = format!("{owner}::{}", decl.name.name);
+                                if let Some(&i) = ctx.by_name.get(&core_name) {
+                                    span_wanted.insert(i);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    loop {
+        let add: Vec<usize> = span_wanted
+            .iter()
+            .flat_map(|&i| edges[i].iter().copied())
+            .filter(|c| !span_wanted.contains(c))
+            .collect();
+        if add.is_empty() {
+            break;
+        }
+        span_wanted.extend(add);
+    }
+    let mut dims_to_run: Vec<SynthDim> = SYNTH_DIMS.to_vec();
+    if !span_wanted.is_empty() {
+        dims_to_run.push(SynthDim::Span);
+    }
+
+    for dim in dims_to_run {
         for &si in &order {
             let comp = sccs[si].clone();
+            if dim == SynthDim::Span && !comp.iter().any(|v| span_wanted.contains(v)) {
+                continue;
+            }
             let cyclic = comp.len() > 1 || comp.iter().any(|&v| edges[v].contains(&v));
             if !cyclic {
                 let v = comp[0];
-                let f = &ctx.funcs[v];
-                let cell = match f.kind {
-                    FnKind::Stream | FnKind::Chor => Cell::Top,
-                    FnKind::Extern => match_declared(ctx_declared(ctx_surf(&ctx, v), dim)),
-                    _ => match ctx_declared(ctx_surf(&ctx, v), dim) {
-                        Declared::Known(p) => Cell::Known(p),
-                        Declared::Opaque => Cell::Top,
-                        Declared::Absent => match ctx.body_bound(f, dim) {
-                            Some(p) => Cell::Known(p),
-                            None => Cell::Top,
-                        },
-                    },
-                };
-                let h = f.hash.hex.clone();
+                let (cell, net) = ctx.synth_cell(v, dim, true);
+                let h = ctx.funcs[v].hash.hex.clone();
+                if dim == SynthDim::Mem {
+                    ctx.mem_net.insert(h.clone(), net);
+                }
                 ctx.table
                     .entry(h)
-                    .or_insert([Cell::Todo, Cell::Todo, Cell::Todo])[dim.idx()] = cell;
+                    .or_insert([Cell::Todo, Cell::Todo, Cell::Todo, Cell::Todo])[dim.idx()] = cell;
                 continue;
             }
             // Recursive SCC: a member with no declared bound anywhere in
@@ -1960,29 +3699,14 @@ pub(crate) fn synthesize(
                 .map(|&v| ctx.funcs[v].hash.hex.clone())
                 .collect();
             for &v in &comp {
-                let f = &ctx.funcs[v];
-                let cell = match f.kind {
-                    FnKind::Stream | FnKind::Chor => Cell::Top,
-                    FnKind::Extern => match_declared(ctx_declared(ctx_surf(&ctx, v), dim)),
-                    _ => match ctx_declared(ctx_surf(&ctx, v), dim) {
-                        Declared::Known(p) => Cell::Known(p),
-                        Declared::Opaque => Cell::Top,
-                        Declared::Absent => {
-                            if !any_declared {
-                                Cell::Top
-                            } else {
-                                match ctx.body_bound(f, dim) {
-                                    Some(p) => Cell::Known(p),
-                                    None => Cell::Top,
-                                }
-                            }
-                        }
-                    },
-                };
-                let h = f.hash.hex.clone();
+                let (cell, net) = ctx.synth_cell(v, dim, any_declared);
+                let h = ctx.funcs[v].hash.hex.clone();
+                if dim == SynthDim::Mem {
+                    ctx.mem_net.insert(h.clone(), net);
+                }
                 ctx.table
                     .entry(h)
-                    .or_insert([Cell::Todo, Cell::Todo, Cell::Todo])[dim.idx()] = cell;
+                    .or_insert([Cell::Todo, Cell::Todo, Cell::Todo, Cell::Todo])[dim.idx()] = cell;
             }
             ctx.scc_now = BTreeSet::new();
         }
@@ -2026,29 +3750,32 @@ pub(crate) fn synthesize(
                 continue;
             }
             let span = surf.map(|s| s.span).unwrap_or(Span::dummy());
-            let mut d = Diagnostic::new(
-                ErrorCode::CostUnderivable,
-                span,
-                format!(
-                    "`{}` has no derivable `{}` bound: it is not declared, and the \
-                     synthesiser could not certify one from the body (an unreadable \
-                     loop measure, an opaque callee, or a recursive cycle with no \
-                     declared bound — COST-AUTO §3). At a contract boundary an \
-                     underivable dimension is refused rather than guessed \
-                     (E4008). Declare `cost({} <= …)`, or restructure so the \
-                     bound derives",
-                    f.name,
-                    dim.name(),
-                    dim.name()
-                ),
-            )
-            .with_subcode("COST_UNDERIVABLE");
-            d.goal = Some(format!(
-                "`{}` must resolve a `{}` bound",
-                f.name,
-                dim.name()
-            ));
-            diags.push(d);
+            diags.push(underivable_diag(&f.name, dim, span));
+        }
+        // `span` is opt-in: only a written `span <= auto` asks for a
+        // derivation, so only that shape can be refused at a boundary
+        // (Phase C). An unwritten span claims nothing; a written
+        // explicit one counts as declared, like any dimension.
+        let dim = SynthDim::Span;
+        let asked = surf
+            .map(|s| {
+                s.decl
+                    .clauses
+                    .cost
+                    .iter()
+                    .any(|b| b.dim == CostDim::Span && is_auto_bound(&b.expr))
+            })
+            .unwrap_or(false);
+        if asked {
+            let derived = ctx
+                .table
+                .get(&old_hashes[i])
+                .map(|c| matches!(c[dim.idx()], Cell::Known(_)))
+                .unwrap_or(false);
+            if !derived {
+                let span = surf.map(|s| s.span).unwrap_or(Span::dummy());
+                diags.push(underivable_diag(&f.name, dim, span));
+            }
         }
     }
 
@@ -2061,7 +3788,7 @@ pub(crate) fn synthesize(
     for (i, f) in funcs.iter_mut().enumerate() {
         let cells = &ctx.table[&old_hashes[i]];
         let names: Vec<String> = f.params.iter().map(|p| p.name.clone()).collect();
-        let mut bounds: [Option<PolyBound>; 3] = [None, None, None];
+        let mut bounds: [Option<PolyBound>; 4] = [None, None, None, None];
         let mut changed = false;
         for dim in SYNTH_DIMS {
             if let Cell::Known(p) = &cells[dim.idx()] {
@@ -2090,6 +3817,24 @@ pub(crate) fn synthesize(
                 }
             }
         }
+        // `span` materialises only where written: an unwritten span
+        // leaves no entry (and no hash change); a written `auto` is
+        // replaced in place like any other dimension. The synthesised
+        // value still travels in `bounds` for trait judging.
+        if let Cell::Known(p) = &cells[SynthDim::Span.idx()] {
+            bounds[SynthDim::Span.idx()] = Some(p.clone());
+            if !matches!(f.kind, FnKind::Stream | FnKind::Chor) {
+                let entry = f.cost.iter_mut().find(|(d, _)| d == SynthDim::Span.name());
+                if let Some(e) = entry {
+                    if e.1.trim() == "auto" {
+                        if let Some(text) = render_poly(p, &names) {
+                            e.1 = text;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
         if changed {
             f.hash = lattice_ast::hash::canonical_fn(f);
         }
@@ -2099,6 +3844,29 @@ pub(crate) fn synthesize(
         });
     }
     (diags, synthesized)
+}
+
+/// The `E4008/COST_UNDERIVABLE` refusal for one unresolved dimension at
+/// one contract boundary (§4): named, with the reason and the remedy.
+fn underivable_diag(name: &str, dim: SynthDim, span: Span) -> Diagnostic {
+    let mut d = Diagnostic::new(
+        ErrorCode::CostUnderivable,
+        span,
+        format!(
+            "`{name}` has no derivable `{}` bound: it is not declared, and the \
+             synthesiser could not certify one from the body (an unreadable \
+             loop measure, an opaque callee, or a recursive cycle with no \
+             declared bound — COST-AUTO §3). At a contract boundary an \
+             underivable dimension is refused rather than guessed \
+             (E4008). Declare `cost({} <= …)`, or restructure so the \
+             bound derives",
+            dim.name(),
+            dim.name()
+        ),
+    )
+    .with_subcode("COST_UNDERIVABLE");
+    d.goal = Some(format!("`{name}` must resolve a `{}` bound", dim.name()));
+    d
 }
 
 fn ctx_surf<'a>(ctx: &SynthCtx<'a>, v: usize) -> Option<Surf<'a>> {

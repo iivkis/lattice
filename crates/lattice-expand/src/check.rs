@@ -889,6 +889,7 @@ fn cost_dim_name(dim: CostDim) -> &'static str {
         CostDim::Time => "time",
         CostDim::Work => "work",
         CostDim::Mem => "mem",
+        CostDim::Span => "span",
         CostDim::Model => "model",
     }
 }
@@ -2144,6 +2145,7 @@ fn check_synthesized_impls(
                     CostDim::Time => crate::cost::SynthDim::Time,
                     CostDim::Work => crate::cost::SynthDim::Work,
                     CostDim::Mem => crate::cost::SynthDim::Mem,
+                    CostDim::Span => crate::cost::SynthDim::Span,
                     CostDim::Model => continue,
                 };
                 let trait_op = match tb.op {

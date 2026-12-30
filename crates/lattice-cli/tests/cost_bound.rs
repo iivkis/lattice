@@ -977,3 +977,232 @@ fn par_time_is_the_dearest_lane_not_the_sum() {
     assert!(time < work, "parallel time < total work: {line}");
     assert!(time >= 1024, "the spawn axiom is in there: {line}");
 }
+
+// ── Phase C: `span` (opt-in critical path) and the `mem` peak algebra ──
+
+#[test]
+fn span_is_the_critical_path_and_materialises_only_where_written() {
+    let src = "fn lane(n: u64) -> u64\n\
+               \x20 requires n <= 100\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 let mut i = 0u64;\n\
+               \x20 let mut acc = 0u64;\n\
+               \x20 while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {\n\
+               \x20   acc = acc + i;\n\
+               \x20   i = i + 1u64;\n\
+               \x20 }\n\
+               \x20 acc\n\
+               }\n\
+               pub fn both(n: u64) -> u64\n\
+               \x20 requires n <= 100\n\
+               \x20 eff()\n\
+               \x20 cost(span <= auto)\n\
+               {\n\
+               \x20 let (a, b) = par { let a = lane(n); || let b = lane(n); };\n\
+               \x20 a + b\n\
+               }\n\
+               pub fn main() -> i64 {\n\
+               \x20 both(3u64) as i64\n\
+               }\n";
+    let o = check("span-par", src);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = view("span-par", src);
+    let line = view_line(&out, "both");
+    let span = view_const(&line, "span");
+    let work = view_const(&line, "work");
+    assert!(span < work, "critical path below total work: {line}");
+    assert_eq!(
+        span, 607,
+        "fork + dearest lane + join, no spawn axiom: {line}"
+    );
+    let lane_line = view_line(&out, "lane");
+    assert!(
+        !lane_line.contains("span"),
+        "span materialises only where written: {lane_line}"
+    );
+}
+
+#[test]
+fn span_auto_that_does_not_derive_is_e4008_at_an_export() {
+    let src = "#[export(\"drain\")]\n\
+               pub fn drain(n: u64) -> u64\n\
+               \x20 eff()\n\
+               \x20 cost(span <= auto)\n\
+               {\n\
+               \x20 let mut i = 0u64;\n\
+               \x20 while i < n { i = i + 1u64; }\n\
+               \x20 i\n\
+               }\n";
+    let o = check("span-export-top", src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("E4008/COST_UNDERIVABLE"), "{t}");
+    assert!(t.contains("`drain` must resolve a `span` bound"), "{t}");
+}
+
+#[test]
+fn a_synthesised_span_wider_than_the_trait_is_refused() {
+    let src = "pub trait T {\n\
+               \x20 fn m(&self, n: u64) -> u64\n\
+               \x20   eff() cost(span <= 10, time <= 100000, work <= 100000, mem = 0);\n\
+               }\n\
+               pub struct P { pub x: u64 }\n\
+               impl T for P {\n\
+               \x20 fn m(&self, n: u64) -> u64\n\
+               \x20   requires n <= 900\n\
+               \x20   eff()\n\
+               \x20 {\n\
+               \x20   let mut i = 0u64;\n\
+               \x20   let mut acc = 0u64;\n\
+               \x20   while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {\n\
+               \x20     acc = acc + i;\n\
+               \x20     i = i + 1u64;\n\
+               \x20   }\n\
+               \x20   acc + self.x\n\
+               \x20 }\n\
+               }\n";
+    let o = check("span-trait-wide", src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("E4007/COST_EXCEEDS_TRAIT"), "{t}");
+    assert!(t.contains("`span` of `P::m` must fit"), "{t}");
+}
+
+#[test]
+fn mem_of_a_growing_vec_is_the_capacity_policy_bound() {
+    let src = "pub fn grow(n: u64) -> u64\n\
+               \x20 requires n <= 1000\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 let mut v: own Vec[u64] = Vec::new();\n\
+               \x20 let mut i: u64 = 0;\n\
+               \x20 while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {\n\
+               \x20   v.push(i);\n\
+               \x20   i += 1;\n\
+               \x20 }\n\
+               \x20 let out = v.len() as u64;\n\
+               \x20 v.free();\n\
+               \x20 out\n\
+               }\n\
+               pub fn main() -> i64 {\n\
+               \x20 grow(3u64) as i64\n\
+               }\n";
+    let o = check("mem-vecgrow", src);
+    assert!(o.status.success(), "{}", text(&o));
+    let out = view("mem-vecgrow", src);
+    let line = view_line(&out, "grow");
+    assert_eq!(
+        view_const(&line, "mem"),
+        16191,
+        "64 object + 8 * 2*1000 block + slack 63: {line}"
+    );
+    let main_line = view_line(&out, "main");
+    assert_eq!(
+        view_const(&main_line, "mem"),
+        16191,
+        "caller inherits: {main_line}"
+    );
+}
+
+#[test]
+fn alloc_free_inside_a_trip_peaks_once_not_per_trip() {
+    let src = "pub fn churn(n: u64) -> u64\n\
+               \x20 requires n <= 100\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 let mut acc: u64 = 0;\n\
+               \x20 let mut i: u64 = 0;\n\
+               \x20 while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {\n\
+               \x20   let mut v: own Vec[u64] = Vec::new();\n\
+               \x20   v.push(i);\n\
+               \x20   v.push(i);\n\
+               \x20   acc += v.len() as u64;\n\
+               \x20   v.free();\n\
+               \x20   i += 1;\n\
+               \x20 }\n\
+               \x20 acc\n\
+               }\n\
+               pub fn main() -> i64 {\n\
+               \x20 churn(3u64) as i64\n\
+               }\n";
+    let o = check("mem-looptrip", src);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = view_line(&view("mem-looptrip", src), "churn");
+    let mem = view_const(&line, "mem");
+    assert!(
+        mem < 1000,
+        "one trip's peak, not Iter x peak (was 29109): {line}"
+    );
+}
+
+#[test]
+fn list_literal_memory_rounds_up_to_64() {
+    let src = "pub fn f() -> u64\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 let a = [1u64, 2u64, 3u64, 4u64];\n\
+               \x20 a[0] + a[1]\n\
+               }\n\
+               pub fn main() -> i64 { f() as i64 }\n";
+    let o = check("mem-arr", src);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = view_line(&view("mem-arr", src), "f");
+    assert_eq!(view_const(&line, "mem"), 64, "round_up_64(32) = 64: {line}");
+}
+
+#[test]
+fn a_container_argument_does_not_void_the_callers_bounds() {
+    // Regression: argument substitution used to demand a polynomial
+    // reading of every argument, so passing a container to a callee
+    // whose bound never references that atom dropped the caller's
+    // bound in every dimension.
+    let src = "pub fn take(w: own Vec[u64]) -> u64\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 w.free();\n\
+               \x20 7u64\n\
+               }\n\
+               pub fn main() -> i64 {\n\
+               \x20 take(Vec::new()) as i64\n\
+               }\n";
+    let o = check("mem-container-arg", src);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = view_line(&view("mem-container-arg", src), "main");
+    assert!(line.contains("cost(time <="), "caller keeps time: {line}");
+    assert!(line.contains("mem <="), "caller keeps mem: {line}");
+}
+
+#[test]
+fn push_into_a_parameter_prices_from_the_contract_length() {
+    let with_len = "pub fn append100(w: own String) -> u64\n\
+                    \x20 requires w.len() <= 1000\n\
+                    \x20 eff()\n\
+                    {\n\
+                    \x20 let mut i: u64 = 0;\n\
+                    \x20 while i < 100u64 with (i = 0) meas (100 - i, LINEAR) inv (i <= 100) {\n\
+                    \x20   w.push_str(\"abcd\");\n\
+                    \x20   i += 1;\n\
+                    \x20 }\n\
+                    \x20 let out = w.len() as u64;\n\
+                    \x20 w.free();\n\
+                    \x20 out\n\
+                    }\n";
+    let o = check("mem-param-push", with_len);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = view_line(&view("mem-param-push", with_len), "append100");
+    assert_eq!(
+        view_const(&line, "mem"),
+        2871,
+        "entry 1000 + 100 trips x 4 bytes through the capacity policy: {line}"
+    );
+
+    // Without the contract length the rescue honestly refuses: an
+    // app-level `pub` claims no bound rather than a guessed one.
+    let without_len = with_len.replace("  requires w.len() <= 1000\n", "");
+    let line = view_line(&view("mem-param-push-top", &without_len), "append100");
+    assert!(
+        !line.contains("mem <="),
+        "no entry length, no mem claim: {line}"
+    );
+}

@@ -348,6 +348,11 @@ pub enum CostDim {
     Time,
     Work,
     Mem,
+    /// The critical-path dimension (§4.7 grammar: "the opt-in model").
+    /// Unlike `time`/`work`/`mem` it resolves only where written —
+    /// synthesis owes it only to a function that asked (`<= auto`) or
+    /// declared it; omission is no claim, not ⊤ (COST-AUTO Phase C).
+    Span,
     Model,
 }
 

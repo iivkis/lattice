@@ -3439,6 +3439,7 @@ impl Parser {
                     "time" => CostDim::Time,
                     "work" => CostDim::Work,
                     "mem" => CostDim::Mem,
+                    "span" => CostDim::Span,
                     "model" => CostDim::Model,
                     other => {
                         self.error(self.cur().span, format!("unknown cost dimension `{other}`"));

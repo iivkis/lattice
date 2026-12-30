@@ -482,7 +482,7 @@ pub fn main() -> i64
     pub fn drop_mem(m: own Mem)
         requires true
         ensures true
-        eff() cost(time <= 25, work <= 25, mem = 0)
+        eff() cost(time <= 40, work <= 40, mem = 0)
     {
         m.free();
     }
