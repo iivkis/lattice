@@ -393,10 +393,16 @@ fn mentions_keyword(code: &str, needle: &str) -> bool {
 /// (`docs/DEVIATIONS.md` D-97). A crate is not trusted because it is listed:
 /// it also has to deny `unsafe_op_in_unsafe_fn`, so every one of its `unsafe`
 /// blocks carries the operation it is allowed to perform unchecked.
-const UNSAFE_BY_DESIGN: [(&str, &str); 1] = [(
-    "lattice-jit",
-    "D-97: it maps and calls generated machine code",
-)];
+const UNSAFE_BY_DESIGN: [(&str, &str); 2] = [
+    (
+        "lattice-jit",
+        "D-97: it maps and calls generated machine code",
+    ),
+    (
+        "lattice-runtime",
+        "D-105: VM bind dispatch (dlopen + libffi) in the `ffi` module only",
+    ),
+];
 
 /// Whether `krate` is allowed to contain `unsafe`, and why.
 fn unsafe_by_design(krate: &str) -> Option<&'static str> {
@@ -834,9 +840,11 @@ mod tests {
             "#![forbid(unsafe_code)]\npub fn f() -> u32 { 1 }\n",
             "[package]\nname = \"lattice-core\"\n\n[dependencies]\n",
         );
+        // The declared exception (D-105) mirrors the real root: deny at the
+        // crate, deny unchecked ops in `unsafe` fns, one `#[allow]` module.
         t.crate_with(
             "lattice-runtime",
-            "#![forbid(unsafe_code)]\npub fn r() {}\n",
+            "#![deny(unsafe_code)]\n#![deny(unsafe_op_in_unsafe_fn)]\npub fn r() {}\n",
             "[package]\nname = \"lattice-runtime\"\n",
         );
         t.crate_with(
@@ -1024,7 +1032,7 @@ mod tests {
             .collect();
         t.crate_with(
             "lattice-runtime",
-            &format!("#![forbid(unsafe_code)]\n{body}"),
+            &format!("#![deny(unsafe_op_in_unsafe_fn)]\n{body}"),
             "[package]\nname = \"lattice-runtime\"\n",
         );
         let r = audit_repo(&t.root);

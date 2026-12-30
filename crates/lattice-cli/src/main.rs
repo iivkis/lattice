@@ -319,11 +319,15 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
     );
     // §7.2: `lat check` runs the header preflight when `clang` is present, and
     // `lat build` (hence `run`/`test`, which build) runs it unconditionally.
-    // Only those four commands answer for the FFI boundary, so only they ask:
-    // `view`/`doc`/`format`/`stats` print what is written and make no claim
-    // about C compatibility, so they neither shell out to clang nor fail on its
-    // absence (D-08).
-    opts.preflight = matches!(args.command.as_str(), "check" | "build" | "run" | "test");
+    // Only the commands that answer for the FFI boundary ask: the four above
+    // plus `replay`, which re-executes the program and would otherwise refuse
+    // every bind trace as never validated (D-105). `view`/`doc`/`format`/`stats`
+    // print what is written and make no claim about C compatibility, so they
+    // neither shell out to clang nor fail on its absence (D-08).
+    opts.preflight = matches!(
+        args.command.as_str(),
+        "check" | "build" | "run" | "test" | "replay"
+    );
     // §11.4/§15.2: a `.latb` argument is a container, and `run` accepts one. Its
     // payload is the checked source, so the analysis runs on the payload rather
     // than on the envelope; the trust step then needs a manifest and the analysed
@@ -3436,6 +3440,9 @@ fn cmd_replay(args: &Args) -> Result<i32, CliError> {
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, false, false));
+    }
+    if let Some(code) = refuse_unverified_ffi(&a, "replay") {
+        return Ok(code);
     }
     let entry = match args.value("entry") {
         Some(e) => e.to_string(),

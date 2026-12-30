@@ -6,7 +6,7 @@ use crate::toolchain::{ToolKind, Toolchain};
 use crate::verify::verify_ir;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
-use lattice_lir::lir::LirProgram;
+use lattice_lir::lir::{LirInstr, LirProgram};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2875,6 +2875,22 @@ pub fn build(
         None
     };
     let object_path = format!("{out}.o");
+    // Bind libraries (§7.2 rule 5, D-105): AOT links the logical
+    // names directly with `-l<lib>`; collected from the program
+    // itself so an unused bind block costs no library.
+    let mut ffi_libs: Vec<String> = Vec::new();
+    for f in &program.functions {
+        for region in &f.regions {
+            for ins in &region.instrs {
+                if let LirInstr::FfiCall { lib, .. } = ins {
+                    if !ffi_libs.contains(lib) {
+                        ffi_libs.push(lib.clone());
+                    }
+                }
+            }
+        }
+    }
+
     let mut cmd = Command::new(clang);
     // Optimise what we emit. Without a flag clang compiles at `-O0`, so every
     // native artefact this backend produced was unoptimised code: the measured
@@ -2892,6 +2908,9 @@ pub fn build(
             cmd.arg(&ll_path);
             if let Some(runtime) = &hosted_runtime {
                 cmd.arg(&runtime.path);
+            }
+            for lib in &ffi_libs {
+                cmd.arg(format!("-l{lib}"));
             }
             cmd.arg("-o").arg(out);
         }
@@ -2912,6 +2931,9 @@ pub fn build(
             cmd.arg("-shared").arg(&ll_path);
             if let Some(runtime) = &hosted_runtime {
                 cmd.arg(&runtime.path);
+            }
+            for lib in &ffi_libs {
+                cmd.arg(format!("-l{lib}"));
             }
             cmd.arg("-o").arg(out);
         }

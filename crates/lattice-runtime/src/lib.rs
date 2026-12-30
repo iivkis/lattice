@@ -7,13 +7,17 @@
 //! carries no determinism claim, and the loader says so with `E8003`
 //! (`LATR_TOO_OLD`).
 //!
-//! The crate contains no `unsafe`: a bind that needs `dlopen` would put it behind
-//! `ffi`, but the `clang`-based preflight reports `Unavailable` in this build, so
-//! there is nothing to load. There is no executor and no protocol code here
-//! (§11.1 LoC budget).
+//! The one place `unsafe` lives outside `lattice-jit` is [`ffi`]: VM
+//! bind dispatch (`dlopen` + `libffi`, §7.2 rule 5, D-105), declared in
+//! the audit's `UNSAFE_BY_DESIGN` table and bounded there to that
+//! module — every other file in this crate stays safe Rust. There is
+//! no executor and no protocol code here (§11.1 LoC budget).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
+#[allow(unsafe_code)]
+pub mod ffi;
 pub mod record;
 pub mod recorder;
 pub mod replay;

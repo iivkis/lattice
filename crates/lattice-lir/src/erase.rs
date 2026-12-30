@@ -7,7 +7,9 @@
 //! program and nothing is silently dropped.
 
 use crate::layout::{Layout, LayoutEnv};
-use crate::lir::{LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
+use crate::lir::{
+    FfiParamMode, LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue,
+};
 use lattice_ast::core::{
     ArithKind, CallTarget, CoreFn, CoreInstr, CoreProgram, FloatTy, FnKind, LitVal, Op, PrimTy,
     RegionId, Terminator,
@@ -188,6 +190,16 @@ fn lit_ty(l: &LitVal) -> LirTy {
 /// width, so two erasures of the same Core function always agree.
 fn ty_name(name: &str) -> LirTy {
     match name {
+        // The C aliases take their C signedness here (`ffi_lir_ty`): without
+        // these arms a cast keyed `c_int` fell through to the `u64` default,
+        // so `rc != 0` over a `c_int` compared an `i32` load against an
+        // identity-cast `i64` literal and the module did not assemble.
+        "c_int" => LirTy::int(32, true),
+        "c_uint" => LirTy::int(32, false),
+        "c_long" => LirTy::int(64, true),
+        "c_ulong" => LirTy::int(64, false),
+        "c_size_t" => LirTy::int(64, false),
+        "c_ssize_t" => LirTy::int(64, true),
         "i8" => LirTy::int(8, true),
         "i16" => LirTy::int(16, true),
         "i32" => LirTy::int(32, true),
@@ -231,8 +243,28 @@ fn elem_lir_ty(key: &str) -> LirTy {
         };
     }
     const PRIMS: &[&str] = &[
-        "i8", "i16", "i32", "i64", "isize", "u8", "u16", "u32", "u64", "usize", "f16", "bf16",
-        "f32", "f64", "bool", "char",
+        "i8",
+        "i16",
+        "i32",
+        "i64",
+        "isize",
+        "u8",
+        "u16",
+        "u32",
+        "u64",
+        "usize",
+        "f16",
+        "bf16",
+        "f32",
+        "f64",
+        "bool",
+        "char",
+        "c_int",
+        "c_uint",
+        "c_long",
+        "c_ulong",
+        "c_size_t",
+        "c_ssize_t",
     ];
     if PRIMS.contains(&key) {
         ty_name(key)
@@ -493,11 +525,126 @@ fn view_element_ty(ins: &CoreInstr, env: &LayoutEnv) -> Option<LirTy> {
     }
 }
 
+/// The LIR type a bind parameter crosses the C boundary with (§7.2, D-105).
+///
+/// Distinct from [`stored_lir_ty`] in exactly the places the C ABI is:
+/// a borrow crosses as a pointer (the language's by-value `&scalar`
+/// representation is not an ABI), an `own` crosses as its payload, and the
+/// `c_*` aliases take their C signedness (`lir_ty` spells `c_uint` signed).
+pub fn ffi_lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
+    use lattice_ast::surface::TypeKind;
+    match &ty.kind {
+        TypeKind::Borrow { inner, .. } => {
+            // `&CStr`/`&String` and friends are already pointer-shaped in
+            // LIR; a second indirection would declare `char**` for a `char*`.
+            if matches!(
+                head_name_of(inner).as_str(),
+                "CStr" | "String" | "Vec" | "Box" | "Ptr"
+            ) {
+                return Some(LirTy::Ptr {
+                    to: Box::new(LirTy::int(8, false)),
+                    mutable: false,
+                });
+            }
+            Some(LirTy::Ptr {
+                to: Box::new(ffi_lir_ty(inner, env)?),
+                mutable: false,
+            })
+        }
+        TypeKind::Own(inner) => ffi_lir_ty(inner, env),
+        TypeKind::Path { path, .. } => {
+            let name = path.segments.last()?.name.as_str();
+            Some(match name {
+                "c_int" => LirTy::int(32, true),
+                "c_uint" => LirTy::int(32, false),
+                "c_long" => LirTy::int(64, true),
+                "c_ulong" => LirTy::int(64, false),
+                "c_size_t" => LirTy::int(64, false),
+                "c_ssize_t" => LirTy::int(64, true),
+                _ => stored_lir_ty(ty, env)?,
+            })
+        }
+        _ => stored_lir_ty(ty, env),
+    }
+}
+
+fn head_name_of(ty: &Type) -> String {
+    use lattice_ast::surface::TypeKind;
+    match &ty.kind {
+        TypeKind::Path { path, .. } => path
+            .segments
+            .last()
+            .map(|i| i.name.clone())
+            .unwrap_or_default(),
+        TypeKind::Own(inner) | TypeKind::Borrow { inner, .. } => head_name_of(inner),
+        _ => String::new(),
+    }
+}
+
+/// Whether a bind parameter head already *is* a C pointer in LIR
+/// (`&CStr`, `own String`, …), so the operand crosses directly.
+fn ffi_ptr_shaped(head: &str) -> bool {
+    matches!(head, "CStr" | "String" | "StringBuf" | "ByteBuf" | "Ptr")
+}
+
+/// How one declared bind parameter becomes its C argument (§7.2, D-105).
+/// Mirrors the shape rules lowering enforces; anything exotic lands on
+/// `Value`/`PtrDirect` and is refused by the executors' own checks rather
+/// than silently mis-marshalled here.
+fn ffi_mode(ty: &Type, env: &LayoutEnv) -> FfiParamMode {
+    match &ty.kind {
+        TypeKind::Borrow { inner, .. } => {
+            let head = head_name_of(inner);
+            if ffi_ptr_shaped(&head) {
+                return FfiParamMode::PtrDirect;
+            }
+            if env.foreign.contains(&head) {
+                return FfiParamMode::HandleDeref;
+            }
+            match stored_lir_ty(inner, env) {
+                Some(LirTy::Int { .. } | LirTy::Float { .. } | LirTy::Bool) => {
+                    FfiParamMode::RefCell
+                }
+                // An aggregate borrow crosses as its image address.
+                _ => FfiParamMode::PtrDirect,
+            }
+        }
+        TypeKind::Own(inner) => ffi_mode_value(inner, env),
+        _ => ffi_mode_value(ty, env),
+    }
+}
+
+fn ffi_mode_value(ty: &Type, env: &LayoutEnv) -> FfiParamMode {
+    let _ = env;
+    match &ty.kind {
+        TypeKind::Own(inner) => ffi_mode_value(inner, env),
+        _ if ffi_ptr_shaped(&head_name_of(ty)) => FfiParamMode::PtrDirect,
+        _ => FfiParamMode::Value,
+    }
+}
+
 pub fn stored_lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     if matches!(&ty.kind, TypeKind::Path { path, .. }
         if matches!(path.segments.last().map(|i| i.name.as_str()), Some("Fin" | "Nat")))
     {
         return Some(LirTy::u64());
+    }
+    // A `#[foreign]` handle is stored as the one machine word it crosses
+    // the C boundary as (§7.2): without a stored type erasure dropped
+    // every value that mentions one, which is why no bind result could
+    // ever be typed (D-105).
+    if let TypeKind::Path { path, .. } = &ty.kind {
+        if let Some(head) = path.segments.last().map(|i| i.name.as_str()) {
+            let qualified = path
+                .segments
+                .iter()
+                .map(|i| i.name.as_str())
+                .collect::<Vec<_>>()
+                .join("::");
+            if env.foreign.contains(head) || env.foreign.contains(&qualified) {
+                return Some(LirTy::int(64, false));
+            }
+        }
     }
     match &ty.kind {
         TypeKind::Own(inner) => stored_lir_ty(inner, env),
@@ -2271,12 +2418,51 @@ fn translate(
                 ins.result.is_some(),
             )
         }
-        FfiCall { symbol, .. } => {
+        FfiCall {
+            symbol,
+            lib,
+            cap,
+            replayable,
+            outs,
+            passes,
+            ..
+        } => {
+            // A certified bind call (§7.2, D-105): the C parameter list and
+            // the canonical return slots ride on the instruction signature
+            // lowering annotated. The mapping is strict — a parameter or
+            // slot with no LIR type fails the whole erasure rather than
+            // silently shifting `outs`/`passes` indices onto wrong
+            // arguments. (Lowering refuses the shapes it can see; this is
+            // the backstop for the ones it cannot.)
             ctx.runtime += 1;
+            let sig = ins.signature.as_ref()?;
+            let mut params = Vec::with_capacity(sig.params.len());
+            let mut modes = Vec::with_capacity(sig.params.len());
+            for t in &sig.params {
+                params.push(ffi_lir_ty(t, &opts.layout)?);
+                modes.push(ffi_mode(t, &opts.layout));
+            }
+            let mut rets = Vec::with_capacity(sig.rets.len());
+            for t in &sig.rets {
+                rets.push(stored_lir_ty(t, &opts.layout)?);
+            }
+            let rets = if rets.is_empty() {
+                vec![LirTy::Unit]
+            } else {
+                rets
+            };
             (
-                LirInstr::Runtime {
-                    primitive: format!("ffi:{symbol}"),
+                LirInstr::FfiCall {
+                    symbol: symbol.clone(),
+                    lib: lib.clone(),
+                    cap: cap.clone(),
+                    replayable: *replayable,
                     args: ctx.values(&ins.operands),
+                    params,
+                    modes,
+                    rets,
+                    outs: outs.clone(),
+                    passes: passes.clone(),
                 },
                 true,
             )
@@ -3121,6 +3307,22 @@ mod tests {
             LirInstr::Const(LitVal::Int(42), ty) => assert_eq!(*ty, LirTy::int(64, true)),
             other => panic!("expected a const, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn c_alias_type_keys_take_c_signedness() {
+        // `ty_name` keys the cast operands erasure derives from Core type
+        // keys: without the `c_*` arms a cast to `c_int` fell through to the
+        // `u64` default, so `rc != 0` over a bind result compared an `i32`
+        // load against an identity-cast `i64` literal and the module did
+        // not assemble (D-105).
+        assert_eq!(ty_name("c_int"), LirTy::int(32, true));
+        assert_eq!(ty_name("c_uint"), LirTy::int(32, false));
+        assert_eq!(ty_name("c_long"), LirTy::int(64, true));
+        assert_eq!(ty_name("c_ulong"), LirTy::int(64, false));
+        assert_eq!(ty_name("c_size_t"), LirTy::int(64, false));
+        assert_eq!(ty_name("c_ssize_t"), LirTy::int(64, true));
+        assert_eq!(elem_lir_ty("c_int"), LirTy::int(32, true));
     }
 
     #[test]

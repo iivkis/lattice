@@ -135,6 +135,9 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                 LirInstr::Construct { args, .. }
                 | LirInstr::ValuedParJoin { args, .. }
                 | LirInstr::Reduce { args, .. }
+                // Arguments cross into C: the callee may retain any pointer
+                // it is handed, so every operand escapes like a call's.
+                | LirInstr::FfiCall { args, .. }
                 | LirInstr::Runtime { args, .. } => {
                     for value in args {
                         mark(*value);

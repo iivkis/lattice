@@ -216,3 +216,206 @@ fn no_frontend_is_exit_3_and_says_so() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A runnable driver package: execution also needs the `ffi` grant in the
+/// manifest (`caps ⊆ allowed`, §4.4), which `check` alone never asks for.
+fn package_runnable(dir: &Path, source: &str) {
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"sysffi\"\nedition = \"3.0.6\"\nkind = \"lib\"\n\n[arch]\nrole = \"driver\"\n\n[capabilities]\nallowed = [\"ffi\"]\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/main.lat"), source).unwrap();
+}
+
+fn exec(args: &[String], clang: Option<&str>) -> (i32, String, String) {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args);
+    match clang {
+        Some(c) => cmd.env("LAT_CLANG", c),
+        None => cmd.env("LAT_CLANG", "/nonexistent/lat-has-no-clang"),
+    };
+    let out = cmd.output().expect("run lat");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+const RUNNABLE: &str = "\
+#[bind(lib = \"c\", header = \"stdlib.h\", cap = \"ffi\")]
+extern \"C\" {
+    fn labs(x: i64) -> i64;
+}
+
+pub fn abs_minus_one(cap: &Cap[ffi], x: i64) -> i64 eff(ffi) cost(time <= 8, work <= 8, mem = 0) {
+    labs(x) - 1i64
+}
+
+pub fn main(cap: &Cap[ffi]) -> i64 eff(ffi) {
+    if abs_minus_one(cap, -41i64) == 40 { 0 } else { 1 }
+}
+";
+
+const REPLAYABLE: &str = "\
+#[bind(lib = \"c\", header = \"stdlib.h\", cap = \"ffi\")]
+extern \"C\" {
+    #[replayable]
+    fn labs(x: i64) -> i64;
+}
+
+pub fn abs_minus_one(cap: &Cap[ffi], x: i64) -> i64 eff(ffi) cost(time <= 8, work <= 8, mem = 0) {
+    labs(x) - 1i64
+}
+
+pub fn main(cap: &Cap[ffi]) -> i64 eff(ffi) {
+    if abs_minus_one(cap, -41i64) == 40 { 0 } else { 1 }
+}
+";
+
+const CLOCK_GETTIME: &str = "\
+#[repr(\"C\")]
+pub struct Timespec {
+    sec: i64,
+    nsec: i64,
+}
+
+#[bind(lib = \"c\", header = \"time.h\", cap = \"ffi\")]
+extern \"C\" {
+    fn clock_gettime(clk: c_int, #[out] ts: &mut Timespec)
+        -> (rc: c_int, ts_out: Timespec);
+}
+
+pub fn now_nsec(cap: &Cap[ffi]) -> i64 eff(ffi) cost(time <= 32, work <= 32, mem = 64) {
+    let (rc, ts) = clock_gettime(0);
+    if rc != 0 { -1 } else { ts.sec * 1000000000i64 + ts.nsec }
+}
+
+pub fn main(cap: &Cap[ffi]) -> i64 eff(ffi) {
+    let t = now_nsec(cap);
+    if t > 0 { 0 } else { 1 }
+}
+";
+
+#[test]
+fn a_certified_bind_actually_runs_in_the_vm() {
+    // D-105: certification alone used to be the end of the road — no executor
+    // called the bind. The VM now dispatches through `lattice-runtime`'s
+    // libffi path, and the native side declares the C symbol outright.
+    let dir = scratch("vm-runs-labs");
+    package_runnable(&dir, RUNNABLE);
+    let Some(frontend) = frontend() else {
+        let (code, _out, err) = run(&dir, "run", None);
+        assert_eq!(code, 3, "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let (code, out, err) = run(&dir, "run", Some(&frontend));
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(out.trim(), "0", "{out}{err}");
+    let (code, _out, err) = run(&dir, "build", Some(&frontend));
+    assert_eq!(code, 0, "{err}");
+    let ir = std::fs::read_to_string(dir.join("out.ll")).expect("llvm-ir written");
+    assert!(ir.contains("declare i64 @labs(i64)"), "{ir}");
+    assert!(ir.contains("call i64 @labs("), "{ir}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_replayable_bind_is_recorded_and_the_trace_replays() {
+    // D-105: a `#[replayable]` bind records its canonical argument hash into
+    // the v3 trace, and `lat replay` re-executes it identically.
+    let dir = scratch("replayable-labs");
+    package_runnable(&dir, REPLAYABLE);
+    let trace = dir.join("out.latr");
+    let toml = dir.join("lat.toml").to_string_lossy().into_owned();
+    let trace_s = trace.to_string_lossy().into_owned();
+    let run_args = vec![
+        "run".to_string(),
+        "--trace".to_string(),
+        trace_s.clone(),
+        toml.clone(),
+    ];
+    let Some(frontend) = frontend() else {
+        let (code, _out, err) = exec(&run_args, None);
+        assert_eq!(code, 3, "{err}");
+        assert!(!trace.exists(), "no trace without a verdict");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let (code, out, err) = exec(&run_args, Some(&frontend));
+    assert_eq!(code, 0, "{out}{err}");
+    let text = std::fs::read_to_string(&trace).expect("trace written");
+    assert!(
+        text.contains("\tbind\t"),
+        "the call is visible in the trace: {text}"
+    );
+    let (code, out, err) = exec(&["replay".to_string(), toml, trace_s], Some(&frontend));
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("replay identical"), "{out}{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_bind_out_parameter_round_trips_through_the_vm() {
+    // D-105: `#[out] &mut Timespec` crosses as a caller-owned buffer and the
+    // aggregate comes back as a return slot; `rc != 0` compares at `c_int`
+    // width on both executors.
+    let dir = scratch("clock-gettime-out");
+    package_runnable(&dir, CLOCK_GETTIME);
+    let Some(frontend) = frontend() else {
+        let (code, _out, err) = run(&dir, "run", None);
+        assert_eq!(code, 3, "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let (code, out, err) = run(&dir, "run", Some(&frontend));
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(out.trim(), "0", "{out}{err}");
+    let (code, _out, err) = run(&dir, "build", Some(&frontend));
+    assert_eq!(code, 0, "{err}");
+    let ir = std::fs::read_to_string(dir.join("out.ll")).expect("llvm-ir written");
+    assert!(ir.contains("declare i32 @clock_gettime(i32, ptr)"), "{ir}");
+    assert!(ir.contains("call i32 @clock_gettime("), "{ir}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const FABS: &str = "\
+#[bind(lib = \"m\", header = \"math.h\", cap = \"ffi\")]
+extern \"C\" {
+    fn fabs(x: f64) -> f64;
+}
+
+pub fn main(cap: &Cap[ffi]) -> i64 eff(ffi) {
+    if fabs(-2.5) == 2.5 { 0 } else { 1 }
+}
+";
+
+#[test]
+fn a_bind_float_argument_crosses_by_value() {
+    // D-105: floats take the by-value slot (libffi `ffi_type_double`), not
+    // the integer word path the labs/clock tests exercise.
+    let dir = scratch("fabs-float");
+    package_runnable(&dir, FABS);
+    let Some(frontend) = frontend() else {
+        let (code, _out, err) = run(&dir, "run", None);
+        assert_eq!(code, 3, "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let (code, out, err) = run(&dir, "run", Some(&frontend));
+    if code != 0 && format!("{out}{err}").contains("cannot load library") {
+        // No `libm` under a dlopen-able name on this host: the float slot
+        // stays covered by the labs/clock dispatch tests.
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    assert_eq!(code, 0, "{out}{err}");
+    assert_eq!(out.trim(), "0", "{out}{err}");
+    let (code, _out, err) = run(&dir, "build", Some(&frontend));
+    assert_eq!(code, 0, "{err}");
+    let ir = std::fs::read_to_string(dir.join("out.ll")).expect("llvm-ir written");
+    assert!(ir.contains("declare double @fabs(double)"), "{ir}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

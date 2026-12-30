@@ -713,9 +713,19 @@ pub enum Op {
         dst: String,
     },
     // --- system / diff ---
+    /// A certified `extern "C"` bind call (§7.2, D-105). `lib` is the
+    /// bind block's logical library name (the VM `dlopen`s it, AOT links
+    /// `-l<lib>`), `cap` its capability gate, `outs`/`passes` the parameter
+    /// indices (into the C parameter list) whose values materialise as
+    /// return slots after slot 0 (§7.2 canonical order).
     FfiCall {
         symbol: String,
+        lib: String,
+        cap: Option<String>,
+        replayable: bool,
         nargs: u32,
+        outs: Vec<u32>,
+        passes: Vec<u32>,
     },
     CapCheck {
         cap: String,

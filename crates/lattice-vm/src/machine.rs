@@ -13,7 +13,9 @@ use lattice_ast::core::RegionId;
 use lattice_ast::core::{CmpPred, FloatTy, LitVal, ReduceOrder};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
-use lattice_lir::lir::{reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue};
+use lattice_lir::lir::{
+    reduction_plan, FfiParamMode, LirFn, LirInstr, LirProgram, LirTerm, LirTy, LirValue,
+};
 use lattice_runtime::record::{RecordKind, TraceRecord};
 use lattice_runtime::recorder::Recorder;
 use std::cell::RefCell;
@@ -1532,6 +1534,335 @@ impl<'p> Machine<'p> {
             "Ge" => order.is_ge(),
             other => return Err(Trap::Unsupported(format!("cmp:{other}"))),
         })
+    }
+
+    /// Execute one certified bind call (§7.2, D-105). Marshalling is
+    /// the VM's (it owns the arena the C pointers must address); the
+    /// foreign call itself is `lattice_runtime::ffi::call`. A
+    /// `#[replayable]` bind records a canonical hash of its arguments
+    /// and results into the `.latr` v3 trace (§12.6): deterministic
+    /// binds replay identical, nondeterministic ones (a clock) diverge
+    /// — which is the replayable contract, not a bug.
+    #[allow(clippy::too_many_arguments)]
+    fn ffi_call(
+        &mut self,
+        symbol: &str,
+        lib: &str,
+        cap: &Option<String>,
+        replayable: bool,
+        args: &[LirValue],
+        params: &[LirTy],
+        modes: &[FfiParamMode],
+        rets: &[LirTy],
+        outs: &[u32],
+        passes: &[u32],
+    ) -> Result<Value, Trap> {
+        use lattice_runtime::ffi::{ArgVal, RetVal, ScalTy};
+        // Capability gate first, mirroring `cap:` calls: a denied bind
+        // traps before any marshalling side effects.
+        if let Some(cap) = cap {
+            if !self.caps.iter().any(|c| c == cap) {
+                return Err(Trap::CapDenied(cap.clone()));
+            }
+        }
+        let record = replayable && self.trace.is_some();
+        let mut canon = String::new();
+        if record {
+            canon.push_str(&format!("bind:{lib}:{symbol}:"));
+        }
+        let mut vals = Vec::with_capacity(args.len());
+        for a in args {
+            vals.push(self.value(*a)?);
+        }
+        let pointee_of = |i: usize| -> Result<LirTy, Trap> {
+            match &params[i] {
+                LirTy::Ptr { to, .. } => Ok((**to).clone()),
+                other => Err(Trap::Unsupported(format!(
+                    "ffi {symbol}: parameter {i} ({other:?}) is not a pointer"
+                ))),
+            }
+        };
+        // Out buffers first: fresh zeroed cells the callee fills.
+        let mut out_cells: Vec<(u32, u32)> = Vec::new();
+        for &oi in outs {
+            let pointee = pointee_of(oi as usize)?;
+            let size = pointee.size().ok_or_else(|| {
+                Trap::Unsupported(format!(
+                    "ffi {symbol}: out parameter {oi} type {pointee:?} has no size"
+                ))
+            })? as usize;
+            let addr = self.arena.alloc(size.max(1))?;
+            out_cells.push((oi, addr));
+        }
+        let mut arg_of_param: Vec<Option<usize>> = Vec::with_capacity(params.len());
+        {
+            let mut next = 0usize;
+            for i in 0..params.len() {
+                if outs.contains(&(i as u32)) {
+                    arg_of_param.push(None);
+                } else {
+                    arg_of_param.push(Some(next));
+                    next += 1;
+                }
+            }
+        }
+        if arg_of_param.iter().flatten().count() != vals.len() {
+            return Err(Trap::Unsupported(format!(
+                "ffi {symbol}: argument count mismatch"
+            )));
+        }
+        // Marshal. Arena addresses are collected now; host pointers are
+        // computed after the last allocation, when the arena's storage
+        // cannot move under us.
+        let mut c_args: Vec<(ScalTy, ArgVal)> = Vec::with_capacity(params.len());
+        let mut addrs: Vec<Option<u32>> = vec![None; params.len()];
+        for i in 0..params.len() {
+            let ty = &params[i];
+            if outs.contains(&(i as u32)) {
+                let addr = out_cells
+                    .iter()
+                    .find(|(oi, _)| *oi == i as u32)
+                    .expect("out cell")
+                    .1;
+                addrs[i] = Some(addr);
+                c_args.push((ScalTy::Ptr, ArgVal::Int(0)));
+                continue;
+            }
+            let ai = arg_of_param[i].expect("caller argument");
+            let v = vals[ai].clone();
+            let mode = modes.get(i).copied().unwrap_or(FfiParamMode::Value);
+            match mode {
+                FfiParamMode::Value => {
+                    let val = ffi_arg_val(&v, ty, symbol)?;
+                    if record {
+                        canon.push_str(&match val {
+                            ArgVal::Int(b) => format!("i{b:x};"),
+                            ArgVal::Float(f) => format!("f{:x};", f.to_bits()),
+                        });
+                    }
+                    c_args.push((ffi_scal_ty(ty, symbol)?, val));
+                }
+                FfiParamMode::RefCell => {
+                    let pointee = pointee_of(i)?;
+                    let bytes = write_scalar_opt(&v, &pointee)?.ok_or_else(|| {
+                        Trap::Unsupported(format!(
+                            "ffi {symbol}: parameter {i} value {v:?} is not a scalar cell"
+                        ))
+                    })?;
+                    let addr = self.arena.alloc(bytes.len().max(1))?;
+                    self.arena.write(addr, 0, &bytes)?;
+                    addrs[i] = Some(addr);
+                    if record {
+                        canon.push_str(&format!("c{};", hex_bytes(&bytes)));
+                    }
+                    c_args.push((ScalTy::Ptr, ArgVal::Int(0)));
+                }
+                FfiParamMode::PtrDirect => {
+                    let addr = self.ffi_ptr_addr(&v, ty, symbol)?;
+                    addrs[i] = Some(addr);
+                    if record {
+                        let size =
+                            pointee_of(i).ok().and_then(|pt| pt.size()).unwrap_or(8) as usize;
+                        let bytes = self
+                            .arena
+                            .read(addr, 0, size)
+                            .map(|b| b.to_vec())
+                            .unwrap_or_default();
+                        canon.push_str(&format!("p{};", hex_bytes(&bytes)));
+                    }
+                    c_args.push((ScalTy::Ptr, ArgVal::Int(0)));
+                }
+                FfiParamMode::HandleDeref => {
+                    let h = match &v {
+                        Value::Ptr(a) => {
+                            let b = self.arena.read(*a, 0, 8)?;
+                            u64::from_le_bytes(
+                                b.try_into()
+                                    .map_err(|_| Trap::Unsupported("ffi handle cell".into()))?,
+                            )
+                        }
+                        Value::Int(n) => *n as u64,
+                        _ => {
+                            return Err(Trap::Unsupported(format!(
+                                "ffi {symbol}: handle borrow is {v:?}"
+                            )))
+                        }
+                    };
+                    if record {
+                        canon.push_str(&format!("h{h:x};"));
+                    }
+                    c_args.push((ScalTy::U64, ArgVal::Int(h)));
+                }
+            }
+        }
+        for (i, addr) in addrs.iter().enumerate() {
+            if let Some(addr) = addr {
+                c_args[i] = (ScalTy::Ptr, ArgVal::Int(self.arena_host_ptr(*addr)));
+            }
+        }
+        let ret_ty = rets.first().cloned().unwrap_or(LirTy::Unit);
+        let ret_shape = ffi_scal_ty(&ret_ty, symbol)?;
+        let ret_val = lattice_runtime::ffi::call(lib, symbol, ret_shape, &c_args)
+            .map_err(|e| Trap::Unsupported(format!("ffi {symbol}: {e}")))?;
+        if record {
+            canon.push_str("->");
+            canon.push_str(&match ret_val {
+                RetVal::Void => "void".to_string(),
+                RetVal::Int(b) => format!("i{b:x}"),
+                RetVal::Float(f) => format!("f{:x}", f.to_bits()),
+            });
+        }
+        let mut slots: Vec<Value> = Vec::with_capacity(rets.len());
+        slots.push(match (&ret_ty, &ret_val) {
+            (LirTy::Unit, _) => Value::Unit,
+            (LirTy::Bool, RetVal::Int(b)) => Value::Bool(*b != 0),
+            (LirTy::Int { bits, signed }, RetVal::Int(b)) => {
+                let masked = if *bits >= 64 {
+                    *b
+                } else {
+                    b & ((1u64 << bits) - 1)
+                };
+                let v = if *signed && *bits > 0 && *bits < 64 && (masked >> (bits - 1)) & 1 == 1 {
+                    masked as i128 - (1i128 << bits)
+                } else {
+                    masked as i128
+                };
+                Value::Int(v)
+            }
+            (LirTy::Float { kind: FloatTy::F32 }, RetVal::Float(f)) => {
+                Value::Float((*f as f32).to_bits() as u64)
+            }
+            (LirTy::Float { kind: FloatTy::F64 }, RetVal::Float(f)) => Value::Float(f.to_bits()),
+            _ => {
+                return Err(Trap::Unsupported(format!(
+                    "ffi {symbol}: cannot decode return as {ret_ty:?}"
+                )))
+            }
+        });
+        for &oi in outs {
+            let pointee = pointee_of(oi as usize)?;
+            let addr = out_cells
+                .iter()
+                .find(|(p, _)| *p == oi)
+                .expect("out cell")
+                .1;
+            if record {
+                let size = pointee.size().unwrap_or(0) as usize;
+                let bytes = self
+                    .arena
+                    .read(addr, 0, size)
+                    .map(|b| b.to_vec())
+                    .unwrap_or_default();
+                canon.push_str(&format!("o{};", hex_bytes(&bytes)));
+            }
+            let v = match &pointee {
+                LirTy::Struct { .. } => Value::Ptr(addr),
+                LirTy::Ptr { .. } => {
+                    return Err(Trap::Unsupported(format!(
+                        "ffi {symbol}: pointer out slot not dispatched"
+                    )))
+                }
+                _ => {
+                    let size = pointee.size().ok_or_else(|| {
+                        Trap::Unsupported(format!("ffi {symbol}: out slot {pointee:?} has no size"))
+                    })? as usize;
+                    let bytes = self.arena.read(addr, 0, size)?.to_vec();
+                    read_scalar(&bytes, &pointee)?
+                }
+            };
+            slots.push(v);
+        }
+        // Pass-through slots: the moved argument, returned untouched.
+        for &pi in passes {
+            let ai = arg_of_param[pi as usize].ok_or_else(|| {
+                Trap::Unsupported(format!(
+                    "ffi {symbol}: pass-through parameter {pi} has no argument"
+                ))
+            })?;
+            slots.push(vals[ai].clone());
+        }
+        if slots.len() != rets.len() {
+            return Err(Trap::Unsupported(format!(
+                "ffi {symbol}: {} slots for {} returns",
+                slots.len(),
+                rets.len()
+            )));
+        }
+        if record {
+            if let Some(t) = &self.trace {
+                let payload = lattice_ast::hash::hash_str(&canon).to_string();
+                t.event(RecordKind::Bind, payload);
+            }
+        }
+        Ok(if rets.len() == 1 {
+            slots.into_iter().next().expect("one slot")
+        } else {
+            Value::Agg(slots)
+        })
+    }
+
+    /// The arena address a pointer-shaped bind argument crosses as:
+    /// already-addressed values keep their address; text/byte views are
+    /// copied NUL-terminated (C reads a terminator the slice may not
+    /// carry); a by-value aggregate is materialised as its image the
+    /// way `Construct` does.
+    fn ffi_ptr_addr(&mut self, v: &Value, ty: &LirTy, symbol: &str) -> Result<u32, Trap> {
+        match v {
+            Value::Ptr(a) => Ok(*a),
+            Value::Str(_) | Value::Bytes(_) | Value::Slice { .. } => {
+                let mut bytes = match v {
+                    Value::Str(s) => s.as_bytes().to_vec(),
+                    Value::Bytes(b) => b.clone(),
+                    _ => self.slice_bytes(v)?,
+                };
+                bytes.push(0);
+                let addr = self.arena.alloc(bytes.len())?;
+                self.arena.write(addr, 0, &bytes)?;
+                Ok(addr)
+            }
+            Value::Agg(vals) => {
+                let (name, size) = match ty {
+                    LirTy::Ptr { to, .. } => match &**to {
+                        LirTy::Struct { name, size, .. } => (name.clone(), *size as usize),
+                        _ => {
+                            return Err(Trap::Unsupported(format!(
+                                "ffi {symbol}: aggregate argument has no image shape"
+                            )))
+                        }
+                    },
+                    LirTy::Struct { name, size, .. } => (name.clone(), *size as usize),
+                    _ => {
+                        return Err(Trap::Unsupported(format!(
+                            "ffi {symbol}: aggregate argument has no image shape"
+                        )))
+                    }
+                };
+                let agg = self.program.aggregates.get(&name).ok_or_else(|| {
+                    Trap::Unsupported(format!("ffi {symbol}: no layout for `{name}`"))
+                })?;
+                let addr = self.arena.alloc(size.max(1))?;
+                for ((offset, fty), val) in agg.fields.iter().zip(vals.iter()) {
+                    if handle_slot(fty) {
+                        let bytes = put_handle(val)?;
+                        self.arena.write(addr, *offset as usize, &bytes)?;
+                    } else if let Some(bytes) = write_scalar_opt(val, fty)? {
+                        self.arena.write(addr, *offset as usize, &bytes)?;
+                    }
+                }
+                Ok(addr)
+            }
+            _ => Err(Trap::Unsupported(format!(
+                "ffi {symbol}: pointer argument is {v:?}"
+            ))),
+        }
+    }
+
+    /// Host address of an arena block. Computed after the last
+    /// allocation before a foreign call (the arena storage must not
+    /// move between this cast and the call); the VM never dereferences
+    /// it — libffi's callee does.
+    fn arena_host_ptr(&self, addr: u32) -> u64 {
+        self.arena.data.as_ptr() as u64 + u64::from(addr)
     }
 
     /// A view on a literal's bytes, allocating the block once per distinct
@@ -4335,6 +4666,33 @@ impl<'p> Machine<'p> {
                 }
                 Some(reduce_op(op, ty, &vals, *order)?)
             }
+            LirInstr::FfiCall {
+                symbol,
+                lib,
+                cap,
+                replayable,
+                args,
+                params,
+                modes,
+                rets,
+                outs,
+                passes,
+            } => {
+                // Certified bind dispatch (§7.2, D-105): marshalling in
+                // `ffi_call`, the foreign call in `lattice-runtime`.
+                Some(self.ffi_call(
+                    symbol,
+                    lib,
+                    cap,
+                    *replayable,
+                    args,
+                    params,
+                    modes,
+                    rets,
+                    outs,
+                    passes,
+                )?)
+            }
             LirInstr::Runtime { primitive, args } => {
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -6457,6 +6815,88 @@ fn write_scalar_opt(v: &Value, ty: &LirTy) -> Result<Option<Vec<u8>>, Trap> {
         0 => Ok(None),
         size => write_scalar(v, ty, size as usize).map(Some),
     }
+}
+
+/// The C scalar shape of a by-value bind type (§7.2, D-105).
+fn ffi_scal_ty(ty: &LirTy, symbol: &str) -> Result<lattice_runtime::ffi::ScalTy, Trap> {
+    use lattice_runtime::ffi::ScalTy;
+    Ok(match ty {
+        LirTy::Unit => ScalTy::Void,
+        LirTy::Bool => ScalTy::U8,
+        LirTy::Int { bits, signed } => match (*bits, *signed) {
+            (8, true) => ScalTy::I8,
+            (8, false) => ScalTy::U8,
+            (16, true) => ScalTy::I16,
+            (16, false) => ScalTy::U16,
+            (32, true) => ScalTy::I32,
+            (32, false) => ScalTy::U32,
+            (64, true) => ScalTy::I64,
+            (64, false) => ScalTy::U64,
+            _ => {
+                return Err(Trap::Unsupported(format!(
+                    "ffi {symbol}: integer width {bits} has no C shape"
+                )))
+            }
+        },
+        LirTy::Float { kind } => match kind {
+            FloatTy::F32 => ScalTy::F32,
+            FloatTy::F64 => ScalTy::F64,
+            _ => {
+                return Err(Trap::Unsupported(format!(
+                    "ffi {symbol}: half-precision floats are not dispatched"
+                )))
+            }
+        },
+        LirTy::Ptr { .. } => ScalTy::Ptr,
+        _ => {
+            return Err(Trap::Unsupported(format!(
+                "ffi {symbol}: type {ty:?} cannot cross by value"
+            )))
+        }
+    })
+}
+
+/// The marshalled bits of one by-value bind argument.
+fn ffi_arg_val(v: &Value, ty: &LirTy, symbol: &str) -> Result<lattice_runtime::ffi::ArgVal, Trap> {
+    use lattice_runtime::ffi::ArgVal;
+    let bad = || {
+        Trap::Unsupported(format!(
+            "ffi {symbol}: argument {v:?} does not match {ty:?}"
+        ))
+    };
+    Ok(match ty {
+        LirTy::Float { kind } => match (kind, v) {
+            (FloatTy::F32, Value::Float(b)) => ArgVal::Float(f32::from_bits(*b as u32) as f64),
+            (FloatTy::F64, Value::Float(b)) => ArgVal::Float(f64::from_bits(*b)),
+            _ => return Err(bad()),
+        },
+        LirTy::Bool => ArgVal::Int(match v {
+            Value::Bool(b) => *b as u64,
+            Value::Int(n) => (*n != 0) as u64,
+            _ => return Err(bad()),
+        }),
+        LirTy::Int { bits, .. } => {
+            let raw = match v {
+                Value::Int(n) => *n as u64,
+                Value::Bool(b) => *b as u64,
+                _ => return Err(bad()),
+            };
+            ArgVal::Int(if *bits >= 64 {
+                raw
+            } else {
+                raw & ((1u64 << bits) - 1)
+            })
+        }
+        _ => return Err(bad()),
+    })
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 fn read_scalar(bytes: &[u8], ty: &LirTy) -> Result<Value, Trap> {

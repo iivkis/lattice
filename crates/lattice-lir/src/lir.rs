@@ -192,6 +192,27 @@ pub struct LirField {
     pub ty: LirTy,
 }
 
+/// How one bind parameter's surface operand becomes the C argument
+/// (§7.2, D-105). Erasure computes it from the declared parameter type:
+/// the erased LIR type alone cannot say whether a pointer-shaped value
+/// is the argument itself or a cell that must be allocated around a
+/// scalar copy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FfiParamMode {
+    /// The operand value crosses as-is (scalars, foreign handles).
+    Value,
+    /// A borrow of a scalar: allocate a cell, store the operand, pass
+    /// its address. The cell dies with the call.
+    RefCell,
+    /// The operand already is the C pointer: a string/view's address, an
+    /// aggregate image, a `Ptr`. The executor resolves it to a host
+    /// address (VM) or passes the SSA pointer (LLVM).
+    PtrDirect,
+    /// A borrow of a foreign handle: the operand addresses the cell the
+    /// handle lives in; the C argument is the handle itself.
+    HandleDeref,
+}
+
 /// The arithmetic and memory operations LIR keeps.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LirInstr {
@@ -381,6 +402,25 @@ pub enum LirInstr {
         primitive: String,
         args: Vec<LirValue>,
     },
+    /// A certified bind call (§7.2, D-105). `params` are the C-level
+    /// parameter types in declaration order (by-pointer parameters are
+    /// `Ptr`), `rets` the canonical return-slot types (slot 0 = C return,
+    /// then `outs`, then `passes`); `args` are the surface operands
+    /// (non-`out`, non-attr-only parameters, in order). The result is the
+    /// scalar slot 0 when `rets` has one entry, else an aggregate of the
+    /// slots.
+    FfiCall {
+        symbol: String,
+        lib: String,
+        cap: Option<String>,
+        replayable: bool,
+        args: Vec<LirValue>,
+        params: Vec<LirTy>,
+        modes: Vec<FfiParamMode>,
+        rets: Vec<LirTy>,
+        outs: Vec<u32>,
+        passes: Vec<u32>,
+    },
     /// Fold bookkeeping that survived erasure (decay and state width matter).
     FoldBegin {
         decay: Decay,
@@ -428,6 +468,7 @@ impl LirInstr {
                 "aggregate"
             }
             LirInstr::Call { .. } => "call",
+            LirInstr::FfiCall { .. } => "ffi_call",
             LirInstr::Zeroize(_) => "zeroize",
             LirInstr::Reduce { .. } => "reduce",
             LirInstr::Runtime { .. } => "runtime",
@@ -517,6 +558,7 @@ impl LirInstr {
             LirInstr::Construct { args, .. }
             | LirInstr::Reduce { args, .. }
             | LirInstr::Runtime { args, .. }
+            | LirInstr::FfiCall { args, .. }
             | LirInstr::ValuedParJoin { args, .. } => out.extend(args.iter().copied()),
             LirInstr::Call { args, .. } => out.extend(args.iter().map(|(value, _)| *value)),
         }

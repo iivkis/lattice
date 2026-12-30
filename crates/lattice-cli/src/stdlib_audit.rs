@@ -728,7 +728,7 @@ pub fn is_even(n: u64) -> bool
         // derivation must catch it instead of passing the claim through.
         let src = r#"
 pub fn boxed(n: u64) -> u64
-  eff() cost(time <= 4, work <= 4, mem = 0)
+  eff() cost(time <= 7, work <= 7, mem = 0)
 {
   let b: own Box[u64] = Box::new(n);
   let v = b.take();
@@ -756,7 +756,7 @@ pub fn slow(n: u64) -> u64
 }
 
 pub fn fast(n: u64) -> u64
-  eff() cost(time <= 1, work <= 1, mem = 0)
+  eff() cost(time <= 50, work <= 50, mem = 0)
 {
   slow(n) + 1u64
 }

@@ -86,8 +86,11 @@ impl BindParam {
 }
 
 impl BindFn {
-    /// The canonical return-slot list, with roles derived from the declaration.
-    pub fn slots(&self, table: &TypeTable) -> Result<Vec<FfiSlot>, Diagnostic> {
+    /// One derived return slot: `(name, kind, slot value type, CAbi-check
+    /// type)`. The last two differ for `#[out]` parameters: the slot
+    /// materialises the pointee (`Option[H]`), while the boundary
+    /// predicate is defined over the declared `&mut Option[H]` spelling.
+    fn derived_slots(&self) -> Vec<(String, FfiSlotKind, Type, Type)> {
         let mut slots = Vec::new();
         // Slot 0: the C return value.
         let c_ret = self
@@ -95,23 +98,111 @@ impl BindFn {
             .first()
             .map(|(_, t)| t.clone())
             .unwrap_or_else(|| Type::unit(self.span));
-        slots.push(FfiSlot {
-            name: "c_ret".into(),
-            kind: FfiSlotKind::CReturn,
-            cabi: table.holds(&c_ret, "CAbi"),
-        });
+        slots.push(("c_ret".into(), FfiSlotKind::CReturn, c_ret.clone(), c_ret));
         // Out parameters are `&mut Option[T]` by construction (§7.2), and the
         // boundary admits exactly the nullable pointer forms `boundary_cabi`
         // enumerates. Asking the derived predicate alone here classified
         // `#[out] db: &mut Option[SqliteDb]` as not-CAbi while the same type on
         // the input side passed — which is why §14.10 could not be certified
-        // once its module-level binds were collected (D-08).
-        for p in self.params.iter().filter(|p| p.out) {
-            slots.push(FfiSlot {
-                name: p.name.clone(),
-                kind: FfiSlotKind::Out,
-                cabi: boundary_cabi(&p.ty, table, self.accepts_secret),
-            });
+        // once its module-level binds were collected (D-08). Attr-only
+        // parameters are omitted at call sites (§7.2 rule 2), so they can
+        // never materialise a slot (D-105 dispatch alignment).
+        for p in self.params.iter().filter(|p| p.out && !p.attr_only) {
+            slots.push((
+                p.name.clone(),
+                FfiSlotKind::Out,
+                out_pointee(&p.ty),
+                p.ty.clone(),
+            ));
+        }
+        let mut own_params: Vec<&BindParam> = self
+            .params
+            .iter()
+            .filter(|p| is_own(&p.ty) && !p.out && !p.attr_only)
+            .collect();
+        own_params.sort_by_key(|p| p.name.clone());
+        for p in own_params {
+            let returned = self
+                .rets
+                .iter()
+                .any(|(_, t)| head_name(t) == head_name(&p.ty));
+            if returned {
+                slots.push((
+                    p.name.clone(),
+                    FfiSlotKind::PassThrough,
+                    p.ty.clone(),
+                    p.ty.clone(),
+                ));
+            }
+        }
+        slots
+    }
+
+    /// The canonical return-slot value types in slot order — the list
+    /// dispatch types a bind call's result with (§7.2, D-105).
+    pub fn slot_types(&self) -> Vec<Type> {
+        self.derived_slots()
+            .into_iter()
+            .map(|(_, _, ty, _)| ty)
+            .collect()
+    }
+
+    /// Parameters that cross as C arguments, in declaration order.
+    /// Attr-only parameters are compile-time facts, never arguments.
+    pub fn c_params(&self) -> Vec<&BindParam> {
+        self.params.iter().filter(|p| !p.attr_only).collect()
+    }
+
+    /// Parameters the caller supplies: the C parameters minus `#[out]`
+    /// ones, which the callee creates and returns through slots (§7.2).
+    /// (Counting `#[out]` here was the E2001 half of D-105.)
+    pub fn caller_params(&self) -> Vec<&BindParam> {
+        self.params
+            .iter()
+            .filter(|p| !p.attr_only && !p.out)
+            .collect()
+    }
+
+    /// Indices into `c_params()` of the `#[out]` parameters, in slot order.
+    pub fn out_indices(&self) -> Vec<u32> {
+        self.c_params()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.out)
+            .map(|(i, _)| i as u32)
+            .collect()
+    }
+
+    /// Indices into `c_params()` of the pass-through parameters, in slot
+    /// order (name-sorted, as `derived_slots` derives them).
+    pub fn pass_indices(&self) -> Vec<u32> {
+        let mut idx: Vec<(String, u32)> = self
+            .c_params()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                is_own(&p.ty)
+                    && !p.out
+                    && self
+                        .rets
+                        .iter()
+                        .any(|(_, t)| head_name(t) == head_name(&p.ty))
+            })
+            .map(|(i, p)| (p.name.clone(), i as u32))
+            .collect();
+        idx.sort_by_key(|(name, _)| name.clone());
+        idx.into_iter().map(|(_, i)| i).collect()
+    }
+
+    /// The canonical return-slot list, with roles derived from the declaration.
+    pub fn slots(&self, table: &TypeTable) -> Result<Vec<FfiSlot>, Diagnostic> {
+        let mut slots = Vec::new();
+        for (name, kind, slot_ty, source_ty) in self.derived_slots() {
+            let cabi = match kind {
+                FfiSlotKind::CReturn => table.holds(&slot_ty, "CAbi"),
+                _ => boundary_cabi(&source_ty, table, self.accepts_secret),
+            };
+            slots.push(FfiSlot { name, kind, cabi });
         }
         // Input parameters cross the ABI boundary by value, so each must be a
         // C-ABI-clean representation (§7.2). This is checked here rather than in
@@ -129,26 +220,16 @@ impl BindFn {
                 .with_subcode("NOT_CABI"));
             }
         }
-        let mut own_params: Vec<&BindParam> = self
-            .params
-            .iter()
-            .filter(|p| is_own(&p.ty) && !p.out)
-            .collect();
-        own_params.sort_by_key(|p| p.name.clone());
-        for p in own_params {
-            let returned = self
-                .rets
-                .iter()
-                .any(|(_, t)| head_name(t) == head_name(&p.ty));
-            if returned {
-                slots.push(FfiSlot {
-                    name: p.name.clone(),
-                    kind: FfiSlotKind::PassThrough,
-                    cabi: boundary_cabi(&p.ty, table, self.accepts_secret),
-                });
-            }
-        }
         Ok(slots)
+    }
+}
+
+/// The value type an `#[out]` parameter materialises as its return slot:
+/// `&mut T` -> `T`, `&mut Option[H]` -> `Option[H]` (§7.2, D-105).
+pub fn out_pointee(ty: &Type) -> Type {
+    match &ty.kind {
+        TypeKind::Borrow { inner, .. } => (**inner).clone(),
+        _ => ty.clone(),
     }
 }
 
@@ -638,7 +719,8 @@ pub fn generate_unit(block: &BindBlock, table: &TypeTable) -> String {
     for (name, st) in &table.structs {
         if st.repr_c && emitted.insert(name.clone()) {
             s.push_str(&format!(
-                "_Static_assert(sizeof({name}) > 0, \"lat: {name} has no C layout\");\n"
+                "_Static_assert(sizeof({}) > 0, \"lat: {name} has no C layout\");\n",
+                c_struct_tag(name)
             ));
         }
     }
@@ -648,15 +730,80 @@ pub fn generate_unit(block: &BindBlock, table: &TypeTable) -> String {
         let bare = name.rsplit("::").next().unwrap_or(name);
         if st.repr_c && emitted.insert(bare.to_string()) {
             s.push_str(&format!(
-                "_Static_assert(sizeof({bare}) > 0, \"lat: {bare} has no C layout\");\n"
+                "_Static_assert(sizeof({}) > 0, \"lat: {bare} has no C layout\");\n",
+                c_struct_tag(bare)
             ));
         }
     }
     s
 }
 
+/// The C tag spelling of a Lattice `#[repr("C")]` struct: the header is
+/// ground truth (§7.2 rule 1) and C tags are lowercase snake_case
+/// (`struct timespec`, never `Timespec`), so the generated unit spells
+/// `struct <snake_case>` (D-105). A header that typedefs the bare
+/// PascalCase name instead fails the preflight loudly with `E5003`.
+fn c_struct_tag(name: &str) -> String {
+    let bare = name.rsplit("::").next().unwrap_or(name);
+    let mut out = String::from("struct ");
+    let chars = bare.chars().collect::<Vec<_>>();
+    for (index, c) in chars.iter().copied().enumerate() {
+        if c.is_uppercase()
+            && index > 0
+            && (chars
+                .get(index - 1)
+                .is_some_and(|p| p.is_lowercase() || p.is_numeric())
+                || (chars.get(index - 1).is_some_and(|p| p.is_uppercase())
+                    && chars.get(index + 1).is_some_and(|n| n.is_lowercase())))
+        {
+            out.push('_');
+        }
+        out.extend(c.to_lowercase());
+    }
+    out
+}
+
+/// Whether a head name denotes a declared struct (either map).
+fn is_struct_head(table: &TypeTable, head: &str) -> bool {
+    table.structs.contains_key(head)
+        || table
+            .struct_for_name(head.rsplit("::").next().unwrap_or(head), &[])
+            .is_some()
+}
+
 /// Map a LATTICE type to the C spelling used in the generated unit.
 pub fn c_type_of(ty: &Type, table: &TypeTable) -> String {
+    // Borrows cross by pointer where the prototype is a pointer (§7.2
+    // rule 2): `&mut T` always, `&T` for aggregates. Scalar and
+    // pointer-shaped heads keep the by-value spelling `head_name`
+    // produces below (`&CStr` -> `const char*`): the generated unit
+    // cannot know which of the two prototypes a header declares, and
+    // the assignment check is what arbitrates.
+    if let TypeKind::Borrow { mutable, inner, .. } = &ty.kind {
+        let inner_head = head_name(inner);
+        if inner_head == "Option" {
+            // `&mut Option[H]` is `H*` (`sqlite3**` for a `sqlite3*`
+            // handle); the Option is the nullable spelling, not a type.
+            if let Some(lattice_ast::surface::TypeArg::Type(arg0)) =
+                crate::types::type_args(inner).first()
+            {
+                let base = c_type_of(arg0, table);
+                return if *mutable {
+                    format!("{base}*")
+                } else {
+                    format!("const {base}*")
+                };
+            }
+        }
+        if is_struct_head(table, &inner_head) {
+            let tag = c_struct_tag(&inner_head);
+            return if *mutable {
+                format!("{tag}*")
+            } else {
+                format!("const {tag}*")
+            };
+        }
+    }
     let head = head_name(ty);
     if let Some(w) = c_alias_width(&head) {
         return match (head.as_str(), w) {
@@ -689,7 +836,7 @@ pub fn c_type_of(ty: &Type, table: &TypeTable) -> String {
                     .struct_for_name(other.rsplit("::").next().unwrap_or(other), &[])
                     .is_some()
             {
-                other.rsplit("::").next().unwrap_or(other).to_string()
+                c_struct_tag(other)
             } else {
                 // `&mut T`/`Option[&CStr]` etc. degrade to `void*` in the unit;
                 // the authoritative check is the header prototype.

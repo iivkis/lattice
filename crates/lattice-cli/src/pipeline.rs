@@ -158,6 +158,13 @@ pub fn layout_env(expansion: &Expansion) -> LayoutEnv {
             }
         }
     }
+    // Foreign handles (§7.2, D-105): bare and qualified spellings, so
+    // erasure finds them however a signature wrote the type.
+    for name in expansion.types.foreign.keys() {
+        layout.foreign.insert(name.clone());
+        let bare = name.rsplit("::").next().unwrap_or(name);
+        layout.foreign.insert(bare.to_string());
+    }
     layout
 }
 

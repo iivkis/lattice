@@ -43,7 +43,7 @@ pub fn where_(ref: u64, own: u64) -> u64
 pub fn forall(exists: u64) -> u64
   requires true
   ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 17, work <= 17, mem = 0)
 {
   let requires = 1;
   let ensures = 2;

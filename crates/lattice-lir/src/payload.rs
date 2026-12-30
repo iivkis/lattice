@@ -40,7 +40,9 @@
 //! to trust: it may only deliver programs whose local invariants hold, which is
 //! the same guarantee a wasm validator gives.
 
-use crate::lir::{Agg, LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue};
+use crate::lir::{
+    Agg, FfiParamMode, LirField, LirFn, LirInstr, LirProgram, LirRegion, LirTerm, LirTy, LirValue,
+};
 use lattice_ast::core::{Decay, FloatTy, LitVal, ReduceOrder, RegionId};
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
@@ -526,6 +528,53 @@ impl W {
                 self.u8(23);
                 self.str(primitive);
                 self.values(args);
+            }
+            LirInstr::FfiCall {
+                symbol,
+                lib,
+                cap,
+                replayable,
+                args,
+                params,
+                modes,
+                rets,
+                outs,
+                passes,
+            } => {
+                self.u8(28);
+                self.str(symbol);
+                self.str(lib);
+                self.bool(cap.is_some());
+                if let Some(cap) = cap {
+                    self.str(cap);
+                }
+                self.bool(*replayable);
+                self.values(args);
+                self.u32(params.len() as u32);
+                for ty in params {
+                    self.ty(ty)?;
+                }
+                self.u32(modes.len() as u32);
+                for mode in modes {
+                    self.u8(match mode {
+                        FfiParamMode::Value => 0,
+                        FfiParamMode::RefCell => 1,
+                        FfiParamMode::PtrDirect => 2,
+                        FfiParamMode::HandleDeref => 3,
+                    });
+                }
+                self.u32(rets.len() as u32);
+                for ty in rets {
+                    self.ty(ty)?;
+                }
+                self.u32(outs.len() as u32);
+                for i in outs {
+                    self.u32(*i);
+                }
+                self.u32(passes.len() as u32);
+                for i in passes {
+                    self.u32(*i);
+                }
             }
             LirInstr::FoldBegin { decay, state_slots } => {
                 self.u8(24);
@@ -1058,6 +1107,60 @@ impl<'a> R<'a> {
                 primitive: self.str()?,
                 args: self.values()?,
             },
+            28 => {
+                let symbol = self.str()?;
+                let lib = self.str()?;
+                let cap = if self.bool()? {
+                    Some(self.str()?)
+                } else {
+                    None
+                };
+                let replayable = self.bool()?;
+                let args = self.values()?;
+                let nparams = self.u32()? as usize;
+                let mut params = Vec::with_capacity(nparams);
+                for _ in 0..nparams {
+                    params.push(self.ty()?);
+                }
+                let nmodes = self.u32()? as usize;
+                let mut modes = Vec::with_capacity(nmodes);
+                for _ in 0..nmodes {
+                    modes.push(match self.u8()? {
+                        0 => FfiParamMode::Value,
+                        1 => FfiParamMode::RefCell,
+                        2 => FfiParamMode::PtrDirect,
+                        3 => FfiParamMode::HandleDeref,
+                        other => return Err(unknown(other, "ffi parameter mode")),
+                    });
+                }
+                let nrets = self.u32()? as usize;
+                let mut rets = Vec::with_capacity(nrets);
+                for _ in 0..nrets {
+                    rets.push(self.ty()?);
+                }
+                let nouts = self.u32()? as usize;
+                let mut outs = Vec::with_capacity(nouts);
+                for _ in 0..nouts {
+                    outs.push(self.u32()?);
+                }
+                let npasses = self.u32()? as usize;
+                let mut passes = Vec::with_capacity(npasses);
+                for _ in 0..npasses {
+                    passes.push(self.u32()?);
+                }
+                LirInstr::FfiCall {
+                    symbol,
+                    lib,
+                    cap,
+                    replayable,
+                    args,
+                    params,
+                    modes,
+                    rets,
+                    outs,
+                    passes,
+                }
+            }
             24 => {
                 let decay = match self.u8()? {
                     0 => Decay::Linear,
@@ -1372,6 +1475,10 @@ where
                         for (_, t) in args {
                             walk(t, f)?;
                         }
+                        tys(rets, f)?;
+                    }
+                    LirInstr::FfiCall { params, rets, .. } => {
+                        tys(params, f)?;
                         tys(rets, f)?;
                     }
                     LirInstr::Reduce { ty: t, .. } => walk(t, f)?,

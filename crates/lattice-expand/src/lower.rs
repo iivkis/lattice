@@ -4199,6 +4199,11 @@ type SummaryPool = std::rc::Rc<lattice_core::term::SummaryPool>;
 
 pub struct Lowerer<'a> {
     table: &'a TypeTable,
+    /// Certified bind blocks collected for this expansion (§7.2, D-105),
+    /// installed by `set_binds` after construction like the other
+    /// per-function facts. Empty until then, so a direct `Lowerer::new`
+    /// in tests lowers bind calls as before (the external fallback).
+    binds: crate::bind::BindTable,
     /// Declarative macros, for expression-position expansion (D-25). The
     /// table `check` collected before item expansion; `expand_items` has
     /// already run on items, this is the same table consulted again here.
@@ -4389,6 +4394,7 @@ impl<'a> Lowerer<'a> {
     ) -> Lowerer<'a> {
         Lowerer {
             table,
+            binds: crate::bind::BindTable::default(),
             macros,
             macro_depth: 0,
             module,
@@ -8419,6 +8425,13 @@ impl<'a> Lowerer<'a> {
 
     pub fn set_spawn_targets(&mut self, targets: BTreeSet<String>) {
         self.spawn_targets = targets;
+    }
+
+    /// Install this expansion's bind blocks (§7.2, D-105) so calls to
+    /// certified binds lower as `Op::FfiCall` instead of the external
+    /// fallback (an ordinary call to a symbol nothing declares).
+    pub fn set_binds(&mut self, binds: crate::bind::BindTable) {
+        self.binds = binds;
     }
 
     pub fn set_impl_generics(&mut self, generics: &lattice_ast::surface::Generics) {
@@ -13857,6 +13870,195 @@ fn normalize_return_types(rets: Vec<Type>) -> Vec<Type> {
     }
 }
 
+/// Heads that cross a bind boundary as one machine word or a float
+/// (§7.2): the integer/float scalars, the C aliases, ghost indices with a
+/// stored `u64` form, and the channel/connection handles `lir_ty` spells
+/// as `u64`.
+fn bind_scalar_head(head: &str) -> bool {
+    matches!(
+        head,
+        "bool"
+            | "char"
+            | "u8"
+            | "i8"
+            | "u16"
+            | "i16"
+            | "u32"
+            | "i32"
+            | "u64"
+            | "i64"
+            | "u128"
+            | "i128"
+            | "f32"
+            | "f64"
+            | "usize"
+            | "isize"
+            | "c_int"
+            | "c_uint"
+            | "c_long"
+            | "c_ulong"
+            | "c_size_t"
+            | "c_ssize_t"
+            | "Fin"
+            | "Nat"
+            | "Sender"
+            | "Receiver"
+            | "Scope"
+            | "JoinHandle"
+            | "Conn"
+            | "Listener"
+    )
+}
+
+fn bind_foreign_head(table: &TypeTable, head: &str) -> bool {
+    table.foreign.contains_key(head)
+        || table
+            .foreign
+            .keys()
+            .any(|k| k.rsplit("::").next() == Some(head))
+}
+
+fn bind_struct_head(table: &TypeTable, head: &str) -> bool {
+    table.structs.contains_key(head)
+        || table
+            .qualified_structs
+            .keys()
+            .any(|k| k.rsplit("::").next() == Some(head))
+}
+
+fn bind_enum_head(table: &TypeTable, head: &str) -> bool {
+    table.enums.contains_key(head)
+        || table
+            .qualified_enums
+            .keys()
+            .any(|k| k.rsplit("::").next() == Some(head))
+}
+
+/// Why a by-value bind position (parameter or slot 0) cannot be
+/// dispatched, if it cannot (D-105). `allow_ptr` permits pointer-shaped
+/// heads (`own CStr` parameters); slot 0 passes `false` because
+/// pointer-shaped returns have no decode yet.
+fn bind_value_refusal(ty: &Type, table: &TypeTable, allow_ptr: bool) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Unit => None,
+        TypeKind::Own(inner) => bind_value_refusal(inner, table, allow_ptr),
+        TypeKind::Borrow { .. } => Some(
+            "a borrowed value cannot cross by value here; declare it by value or use #[out]"
+                .into(),
+        ),
+        TypeKind::Slice(_) => Some(
+            "slice parameters expand to (ptr, len) pairs, which dispatch does not marshal yet (write an explicit trampoline bind, \u{00a7}7.2)"
+                .into(),
+        ),
+        TypeKind::Tuple(_) => Some("tuple values have no C shape at a bind boundary".into()),
+        TypeKind::Path { .. } => {
+            let head = head_name(ty);
+            match head.as_str() {
+                "Secret" => crate::types::type_args(ty)
+                    .first()
+                    .and_then(|a| match a {
+                        TypeArg::Type(t) => bind_value_refusal(t, table, allow_ptr),
+                        _ => None,
+                    })
+                    .or_else(|| Some("`Secret` without a payload type".into())),
+                "Option" => Some("nullable `Option` values are not dispatched yet".into()),
+                "Arr" | "Vec" | "VecDeque" | "DynVec" => Some(format!(
+                    "`{head}` expands to a (ptr, len) pair, which dispatch does not marshal yet (write an explicit trampoline bind, \u{00a7}7.2)"
+                )),
+                "Box" => Some("`Box` values are not dispatched yet".into()),
+                "f16" | "bf16" => Some("half-precision floats have no dispatch case yet".into()),
+                "CStr" | "String" | "StringBuf" | "ByteBuf" | "Ptr" => {
+                    if allow_ptr {
+                        None
+                    } else {
+                        Some("pointer-shaped returns are not dispatched yet".into())
+                    }
+                }
+                _ if bind_scalar_head(&head) || bind_foreign_head(table, &head) => None,
+                _ if bind_struct_head(table, &head) => Some(
+                    "aggregate by-value shapes are not dispatched yet; pass by borrow or return through #[out]"
+                        .into(),
+                ),
+                _ if bind_enum_head(table, &head) => {
+                    Some("enum by-value shapes are not dispatched yet".into())
+                }
+                _ => Some(format!(
+                    "type `{head}` has no dispatch case at a bind boundary"
+                )),
+            }
+        }
+        _ => Some("this type has no dispatch case at a bind boundary".into()),
+    }
+}
+
+/// Why a behind-a-pointer bind position cannot be dispatched, if it
+/// cannot (D-105). Aggregates cross as their image address; `is_out`
+/// additionally refuses pointer-shaped pointees (no decode for
+/// `char**` cells yet).
+fn bind_pointee_refusal(ty: &Type, table: &TypeTable, is_out: bool) -> Option<String> {
+    match &ty.kind {
+        TypeKind::Unit => None,
+        TypeKind::Own(inner) => bind_pointee_refusal(inner, table, is_out),
+        TypeKind::Borrow { .. } => Some("a pointer to a pointer is not dispatched yet".into()),
+        TypeKind::Slice(_) => Some(
+            "slice pointees expand to (ptr, len) pairs, which dispatch does not marshal yet".into(),
+        ),
+        TypeKind::Tuple(_) => Some("tuple pointees have no C shape at a bind boundary".into()),
+        TypeKind::Path { .. } => {
+            let head = head_name(ty);
+            match head.as_str() {
+                "Secret" => crate::types::type_args(ty)
+                    .first()
+                    .and_then(|a| match a {
+                        TypeArg::Type(t) => bind_pointee_refusal(t, table, is_out),
+                        _ => None,
+                    })
+                    .or_else(|| Some("`Secret` without a payload type".into())),
+                "Option" => Some("nullable `Option` slots are not dispatched yet".into()),
+                "Arr" | "Vec" | "VecDeque" | "DynVec" => Some(format!(
+                    "`{head}` expands to a (ptr, len) pair, which dispatch does not marshal yet"
+                )),
+                "Box" => Some("`Box` pointees are not dispatched yet".into()),
+                "f16" | "bf16" => Some("half-precision floats have no dispatch case yet".into()),
+                "CStr" | "String" | "StringBuf" | "ByteBuf" | "Ptr" => {
+                    if is_out {
+                        Some("pointer-shaped out slots are not dispatched yet".into())
+                    } else {
+                        None
+                    }
+                }
+                _ if bind_scalar_head(&head) || bind_foreign_head(table, &head) => None,
+                _ if bind_struct_head(table, &head) => None,
+                _ if bind_enum_head(table, &head) => {
+                    Some("enum pointees are not dispatched yet".into())
+                }
+                _ => Some(format!(
+                    "type `{head}` has no dispatch case at a bind boundary"
+                )),
+            }
+        }
+        _ => Some("this type has no dispatch case at a bind boundary".into()),
+    }
+}
+
+/// Why one caller parameter cannot be dispatched, if it cannot
+/// (D-105). Borrows cross by pointer (§7.2 rule 2); a plain `&mut` has
+/// no write-back slot — that channel is `#[out]`.
+fn bind_param_refusal(p: &crate::bind::BindParam, table: &TypeTable) -> Option<String> {
+    match &p.ty.kind {
+        TypeKind::Borrow { mutable, inner, .. } => {
+            if *mutable {
+                return Some(
+                    "a plain `&mut` bind parameter has no write-back slot; declare it `#[out]` so the value returns through its slot (\u{00a7}7.2)"
+                        .into(),
+                );
+            }
+            bind_pointee_refusal(inner, table, false)
+        }
+        _ => bind_value_refusal(&p.ty, table, true),
+    }
+}
+
 fn signature_result_type(signature: &CoreSignature) -> Option<Type> {
     let span = Span::dummy();
     match signature.rets.as_slice() {
@@ -18776,6 +18978,14 @@ impl<'a> Lowerer<'a> {
                         return Err(fnptr_unexecuted(callee.span, &format!("`{name}`")));
                     } else if let Some((en, vn)) = self.variant_of(path) {
                         return self.lower_variant_call(&en, &vn, args, explicit, span);
+                    } else if let Some((lib, cap, fun)) = self.bind_fn(&name) {
+                        // A certified bind (§7.2, D-105): binds are
+                        // collected into the function table too, so this
+                        // precedes it — dispatch replaces the ordinary
+                        // call below, which targeted a symbol nothing
+                        // declares in both executors (`@lat_labs`
+                        // undefined; `no such function labs` in the VM).
+                        return self.lower_bind_call(lib, cap, fun, args, span);
                     } else if let Some(sig) = self.table.function(&self.module, path) {
                         (
                             name,
@@ -19159,6 +19369,130 @@ impl<'a> Lowerer<'a> {
             &BTreeMap::new(),
         );
         Ok(typed)
+    }
+
+    /// The bind block entry for `name`, cloned out of the table so the
+    /// borrow does not fight the `&mut self` lowering below.
+    fn bind_fn(&self, name: &str) -> Option<(String, Option<String>, crate::bind::BindFn)> {
+        for block in self.binds.blocks.values() {
+            if let Some(fun) = block.funs.iter().find(|f| f.name == name) {
+                return Some((block.lib.clone(), block.cap.clone(), fun.clone()));
+            }
+        }
+        None
+    }
+
+    /// A call to a certified bind (§7.2, D-105). Caller arguments are the
+    /// non-`out`, non-attr-only parameters in declaration order — counting
+    /// `#[out]` parameters here was the E2001 half of the defect (an
+    /// `#[out]` slot is callee-created and returned, never passed). The
+    /// result is typed by the canonical slot list `BindFn::slot_types`
+    /// derives, which is also what the boundary certificate validates.
+    fn lower_bind_call(
+        &mut self,
+        lib: String,
+        cap: Option<String>,
+        fun: crate::bind::BindFn,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let caller = fun.caller_params();
+        if args.len() != caller.len() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`{}` expects {} argument(s), got {}",
+                    fun.name,
+                    caller.len(),
+                    args.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        if let Some(d) = self.bind_shape_refusal(&fun, span) {
+            return Err(d);
+        }
+        let mut ops = Vec::new();
+        let mut label = Label::Public;
+        for (a, p) in args.iter().zip(caller.iter()) {
+            check_literal_against(&p.ty, a)?;
+            let t = self.lower_call_argument(a, Some(&p.ty))?;
+            self.check_typed(&p.ty, &t, a)?;
+            label = label.join(t.label);
+            ops.push(self.materialise(&t));
+        }
+        let slot_tys = fun.slot_types();
+        let sig_params: Vec<Type> = fun.c_params().iter().map(|p| p.ty.clone()).collect();
+        let v = self.emit(
+            Op::FfiCall {
+                symbol: fun.symbol.clone(),
+                lib,
+                cap,
+                replayable: fun.replayable,
+                nargs: ops.len() as u32,
+                outs: fun.out_indices(),
+                passes: fun.pass_indices(),
+            },
+            ops,
+            vec![],
+        );
+        self.annotate_call(v, sig_params, slot_tys.clone(), BTreeMap::new());
+        let ty = signature_result_type(&CoreSignature {
+            params: Vec::new(),
+            rets: slot_tys,
+            generic_args: BTreeMap::new(),
+        })
+        .unwrap_or_else(|| Type::unit(Span::dummy()));
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty,
+            label,
+        })
+    }
+
+    /// Refuse bind shapes dispatch cannot marshal yet (§7.2 rule 2,
+    /// D-105): refusing at the call is the difference between a
+    /// diagnostic and a wrong cross-boundary call. Supported today —
+    /// scalars and foreign handles by value, pointer-shaped borrows
+    /// (`&CStr` & friends), scalar borrows through a cell, aggregates
+    /// behind `#[out]` pointers, and pass-through `own` slots.
+    /// Everything the role derivation expands beyond that (array
+    /// `(ptr, len)` pairs, nullable `Option` slots, by-value aggregates,
+    /// pointer returns, plain `&mut` parameters whose write-back has no
+    /// slot) is refused loudly until its dispatch case lands.
+    fn bind_shape_refusal(&self, fun: &crate::bind::BindFn, span: Span) -> Option<Diagnostic> {
+        let refuse = |what: String| {
+            Diagnostic::new(
+                ErrorCode::FfiBoundary,
+                span,
+                format!("bind `{}` cannot be dispatched: {what}", fun.name),
+            )
+            .with_subcode("BIND_UNSUPPORTED")
+        };
+        // Slot 0 crosses by value; pointer-shaped returns have no
+        // dispatch decode yet.
+        let slot0 = fun.slot_types().into_iter().next()?;
+        if let Some(what) = bind_value_refusal(&slot0, self.table, false) {
+            return Some(refuse(what));
+        }
+        // `#[out]` slots materialise their pointee; pointer-shaped
+        // pointees (`&mut &CStr`) have no dispatch decode either.
+        for p in fun.params.iter().filter(|p| p.out && !p.attr_only) {
+            let pointee = crate::bind::out_pointee(&p.ty);
+            if let Some(what) = bind_pointee_refusal(&pointee, self.table, true) {
+                return Some(refuse(format!("out parameter `{}`: {what}", p.name)));
+            }
+        }
+        for p in fun.c_params() {
+            if p.out {
+                continue;
+            }
+            if let Some(what) = bind_param_refusal(p, self.table) {
+                return Some(refuse(format!("parameter `{}`: {what}", p.name)));
+            }
+        }
+        None
     }
 
     /// Check that the actual type arguments of a call satisfy the callee's

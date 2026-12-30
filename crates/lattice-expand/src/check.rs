@@ -521,6 +521,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                     &macro_table,
                     item.has_attr("test") || item.has_attr("export") || decl.name.name == "main",
                     &spawn_targets,
+                    &ex.binds,
                     &mut lowered,
                 );
             }
@@ -559,6 +560,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                             &macro_table,
                             false,
                             &spawn_targets,
+                            &ex.binds,
                             &mut lowered,
                         );
                     }
@@ -2380,6 +2382,7 @@ fn lower_one(
     macros: &SurfaceTable,
     is_entry: bool,
     spawn_targets: &BTreeSet<String>,
+    binds: &crate::bind::BindTable,
     out: &mut Lowered,
 ) {
     let kind = if decl.is_stream {
@@ -2398,6 +2401,7 @@ fn lower_one(
     };
     let mut lowerer = lower::Lowerer::new(types, macros, module.to_vec(), name.to_string());
     lowerer.set_spawn_targets(spawn_targets.clone());
+    lowerer.set_binds(binds.clone());
     if let Some(t) = self_ty {
         lowerer.set_self_ty(t.clone());
     }

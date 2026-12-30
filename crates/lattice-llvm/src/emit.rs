@@ -9,7 +9,7 @@ use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::Span;
 use lattice_lir::exports::CStruct;
 use lattice_lir::lir::{
-    multi_return_layout, reduction_plan, LirFn, LirInstr, LirProgram, LirTerm, LirTy,
+    multi_return_layout, reduction_plan, FfiParamMode, LirFn, LirInstr, LirProgram, LirTerm, LirTy,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -4849,6 +4849,292 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 );
             } else {
                 let _ = writeln!(e.out, "  {v} = add {} %v{ptr}, 0", ir_ty(result));
+            }
+        }
+        LirInstr::FfiCall {
+            symbol,
+            args,
+            params,
+            modes,
+            rets,
+            outs,
+            passes,
+            ..
+        } => {
+            // A certified bind call (§7.2, D-105): AOT emits a direct
+            // `declare` + call to the C symbol, and the driver links
+            // `-l<lib>` (`driver::build`). Marshalling mirrors the VM
+            // (`ffi_mode` in erasure decides per parameter), so the
+            // executors cannot drift apart on shapes.
+            let ret0 = rets.first().cloned().unwrap_or(LirTy::Unit);
+            // Lowering refuses these shapes; this is the backstop that
+            // keeps a hand-built program from emitting nonsense IR.
+            let unshaped = |t: &LirTy| {
+                matches!(
+                    t,
+                    LirTy::Struct { .. }
+                        | LirTy::Slice { .. }
+                        | LirTy::Arr { .. }
+                        | LirTy::Fn { .. }
+                ) || matches!(t, LirTy::Float { kind } if matches!(kind, FloatTy::F16 | FloatTy::BF16))
+            };
+            if unshaped(&ret0) {
+                e.fail(format!(
+                    "ffi {symbol}: return shape {ret0:?} is not dispatched"
+                ));
+                return;
+            }
+            for (i, t) in params.iter().enumerate() {
+                if unshaped(t) {
+                    e.fail(format!(
+                        "ffi {symbol}: parameter {i} shape {t:?} is not dispatched"
+                    ));
+                    return;
+                }
+            }
+            let ir_ret = match &ret0 {
+                LirTy::Unit => "void".to_string(),
+                // C `_Bool` returns in a byte; the LIR value is `i1`.
+                LirTy::Bool => "i8".to_string(),
+                t => ir_ty(t),
+            };
+            let param_tys: Vec<String> = params
+                .iter()
+                .map(|t| {
+                    if matches!(t, LirTy::Bool) {
+                        "i1".to_string()
+                    } else {
+                        ir_ty(t)
+                    }
+                })
+                .collect();
+            e.declare(
+                symbol,
+                &ir_ret,
+                &param_tys.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            // Caller-argument mapping (`#[out]` parameters have none),
+            // exactly as the VM computes it.
+            let mut arg_of_param: Vec<Option<usize>> = Vec::with_capacity(params.len());
+            let mut next = 0usize;
+            for i in 0..params.len() {
+                if outs.contains(&(i as u32)) {
+                    arg_of_param.push(None);
+                } else {
+                    arg_of_param.push(Some(next));
+                    next += 1;
+                }
+            }
+            // Out buffers: entry-block allocas, zeroed before the call.
+            let mut out_bufs: BTreeMap<u32, String> = BTreeMap::new();
+            if !outs.is_empty() {
+                let memset =
+                    e.need_intrinsic("llvm.memset.p0.i64", "void", &["ptr", "i8", "i64", "i1"]);
+                for &oi in outs {
+                    let pointee = match &params[oi as usize] {
+                        LirTy::Ptr { to, .. } => (**to).clone(),
+                        _ => {
+                            e.fail(format!("ffi {symbol}: out parameter {oi} is not a pointer"));
+                            return;
+                        }
+                    };
+                    let size = pointee.size().unwrap_or(8).max(1);
+                    let align = pointee.align().unwrap_or(8).max(1);
+                    let buf = format!("%ffi.out{tag}.{oi}");
+                    e.spill(format!("{buf} = alloca i8, i64 {size}, align {align}"));
+                    let _ = writeln!(
+                        e.out,
+                        "  call void @{memset}(ptr {buf}, i8 0, i64 {size}, i1 false)"
+                    );
+                    out_bufs.insert(oi, buf);
+                }
+            }
+            let mut call_args: Vec<String> = Vec::with_capacity(params.len());
+            for i in 0..params.len() {
+                if outs.contains(&(i as u32)) {
+                    call_args.push(format!("ptr {}", out_bufs[&(i as u32)]));
+                    continue;
+                }
+                let ai = arg_of_param[i].expect("caller argument");
+                let operand = args[ai];
+                match modes.get(i).copied().unwrap_or(FfiParamMode::Value) {
+                    FfiParamMode::Value => {
+                        call_args.push(format!("{} %v{operand}", param_tys[i]));
+                    }
+                    FfiParamMode::PtrDirect => {
+                        call_args.push(format!("ptr %v{operand}"));
+                    }
+                    FfiParamMode::HandleDeref => {
+                        // The operand addresses the handle's cell; C
+                        // wants the handle itself.
+                        let t = format!("%ffi.handle{tag}.{i}");
+                        let _ = writeln!(e.out, "  {t} = load i64, ptr %v{operand}, align 8");
+                        call_args.push(format!("i64 {t}"));
+                    }
+                    FfiParamMode::RefCell => {
+                        let pointee = match &params[i] {
+                            LirTy::Ptr { to, .. } => (**to).clone(),
+                            _ => {
+                                e.fail(format!(
+                                    "ffi {symbol}: parameter {i} is not a pointer cell"
+                                ));
+                                return;
+                            }
+                        };
+                        let ity = ir_ty(&pointee);
+                        let align = pointee.align().unwrap_or(8).max(1);
+                        let cell = format!("%ffi.cell{tag}.{i}");
+                        e.spill(format!("{cell} = alloca {ity}, align {align}"));
+                        let _ = writeln!(
+                            e.out,
+                            "  store {ity} %v{operand}, ptr {cell}, align {align}"
+                        );
+                        call_args.push(format!("ptr {cell}"));
+                    }
+                }
+            }
+            // A `_Bool` return arrives as a byte, and a multi-slot
+            // result is boxed into an aggregate named after the
+            // destination; both name the raw call result apart from
+            // `%v{dst}` so neither collides with it.
+            let ret_ssa = if ir_ret == "void" {
+                let _ = writeln!(e.out, "  call void @{symbol}({})", call_args.join(", "));
+                None
+            } else {
+                let v = if matches!(ret0, LirTy::Bool) || rets.len() > 1 {
+                    format!("%ffi.ret{tag}")
+                } else {
+                    d("ffi")
+                };
+                let _ = writeln!(
+                    e.out,
+                    "  {v} = call {ir_ret} @{symbol}({})",
+                    call_args.join(", ")
+                );
+                Some(v)
+            };
+            if rets.len() == 1 {
+                if let Some(dst) = dst {
+                    match &ret0 {
+                        // A unit value has no IR representation of its own.
+                        LirTy::Unit => {
+                            e.types.insert(dst, LirTy::u64());
+                            let _ = writeln!(e.out, "  %v{dst} = add i64 0, 0 ; unit");
+                        }
+                        LirTy::Bool => {
+                            e.types.insert(dst, LirTy::Bool);
+                            let src = ret_ssa.as_deref().unwrap_or("0");
+                            let _ = writeln!(e.out, "  %v{dst} = trunc i8 {src} to i1");
+                        }
+                        _ => {
+                            e.types.insert(dst, ret0.clone());
+                        }
+                    }
+                }
+            } else {
+                let Some((size, slots)) = multi_return_layout(rets) else {
+                    e.fail(format!("ffi {symbol}: result layout is not computable"));
+                    return;
+                };
+                let slot = match dst {
+                    Some(value) => value,
+                    None => match e.fresh_value() {
+                        Some(value) => value,
+                        None => {
+                            e.fail("no fresh SSA id for ffi result");
+                            return;
+                        }
+                    },
+                };
+                let ptr = format!("%v{slot}");
+                e.spill(format!(
+                    "{ptr} = alloca i8, i64 {size}, align 64 ; ffi slots"
+                ));
+                if let Some(dst) = dst {
+                    e.types.insert(
+                        dst,
+                        LirTy::Ptr {
+                            to: Box::new(LirTy::int(8, false)),
+                            mutable: false,
+                        },
+                    );
+                }
+                // Slot 0: the C return value.
+                if !matches!(ret0, LirTy::Unit) {
+                    let (off0, ty0) = slots[0].clone();
+                    let (val, ity) = if matches!(ret0, LirTy::Bool) {
+                        let t = format!("%ffi.retb{tag}");
+                        let _ = writeln!(
+                            e.out,
+                            "  {t} = trunc i8 {} to i1",
+                            ret_ssa.as_deref().unwrap_or("0")
+                        );
+                        (t, "i1".to_string())
+                    } else {
+                        (ret_ssa.expect("return value"), ir_ty(&ty0))
+                    };
+                    let _ = writeln!(
+                        e.out,
+                        "  %ffi.slot{tag}.0 = getelementptr inbounds i8, ptr {ptr}, i64 {off0}"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  store {ity} {val}, ptr %ffi.slot{tag}.0, align {}",
+                        ty0.align().unwrap_or(1).max(1)
+                    );
+                }
+                // Out slots: load the scalar, copy the aggregate image.
+                for (j, &oi) in outs.iter().enumerate() {
+                    let idx = 1 + j;
+                    let (off, ty) = slots[idx].clone();
+                    let buf = out_bufs[&oi].clone();
+                    let _ = writeln!(
+                        e.out,
+                        "  %ffi.slot{tag}.{idx} = getelementptr inbounds i8, ptr {ptr}, i64 {off}"
+                    );
+                    match &ty {
+                        LirTy::Struct { size, .. } => {
+                            emit_memcpy(
+                                e,
+                                &format!("%ffi.slot{tag}.{idx}"),
+                                &buf,
+                                u64::from(*size),
+                            );
+                        }
+                        _ => {
+                            let t = format!("%ffi.out{tag}.{idx}");
+                            let _ = writeln!(
+                                e.out,
+                                "  {t} = load {}, ptr {buf}, align {}",
+                                ir_ty(&ty),
+                                ty.align().unwrap_or(8).max(1)
+                            );
+                            let _ = writeln!(
+                                e.out,
+                                "  store {} {t}, ptr %ffi.slot{tag}.{idx}, align {}",
+                                ir_ty(&ty),
+                                ty.align().unwrap_or(1).max(1)
+                            );
+                        }
+                    }
+                }
+                // Pass-through slots: the argument SSA itself.
+                for (j, &pi) in passes.iter().enumerate() {
+                    let idx = 1 + outs.len() + j;
+                    let (off, ty) = slots[idx].clone();
+                    let ai = arg_of_param[pi as usize].expect("pass argument");
+                    let operand = args[ai];
+                    let _ = writeln!(
+                        e.out,
+                        "  %ffi.slot{tag}.{idx} = getelementptr inbounds i8, ptr {ptr}, i64 {off}"
+                    );
+                    let _ = writeln!(
+                        e.out,
+                        "  store {} %v{operand}, ptr %ffi.slot{tag}.{idx}, align {}",
+                        ir_ty(&ty),
+                        ty.align().unwrap_or(1).max(1)
+                    );
+                }
             }
         }
         LirInstr::Call {
