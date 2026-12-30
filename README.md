@@ -274,6 +274,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/JIT.md`](docs/JIT.md) — which kind of JIT this architecture can
   actually use (regional template JIT with registers, not copy-and-patch), what
   the literature says in numbers, and the staged plan with kill criteria.
+- [`docs/ML.md`](docs/ML.md) — where ML may advise outside the TCB and where
+  invariants forbid it: solver cascade ordering by a learned ranker (concept A,
+  with a pre-registered A/B protocol and its results), repair hints (B), and
+  gate test selection (C).
 
 The historical stage-by-stage review log lived in `REVIEW.md`, and the pre-fix
 review evidence in `REVIEW-FINDINGS.md`; both were removed once every defect in
