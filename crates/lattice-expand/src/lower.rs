@@ -25557,7 +25557,12 @@ impl<'a> Lowerer<'a> {
             );
             syn.value_ty.insert(v, cap.ty.clone());
             syn.declare(name, cap.ty.clone(), Operand::Value(v), cap.label, false);
-            syn.mark_param(name);
+            // A capture is not a parameter of the enclosing function: the §3.4
+            // root rule still applies to it, exactly as it did where the closure
+            // was written (`E2007/IMMUTABLE_PLACE` for a `let` that is not
+            // `mut`, D-90). Marking it `param` would exempt it.
+            let mutable = self.lookup(name).map(|b| b.mutable).unwrap_or(false);
+            syn.mark_mutable(name, mutable);
             syn.mark_declared(name);
             call_params.push(cap.ty.clone());
         }
