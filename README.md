@@ -4,7 +4,7 @@
 > 0 отсутствуют. `lat mod`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 54 из 59 кодов (5 объявлены names-only). Открытых расхождений со спекой —
 > 54 открытой записи `DEVIATIONS.md` (7 «не сделано», 40 «частично», 7 «осознанно»)
-> при 80 закрытых. Классы тихих ошибок **executor'ов** закрыты:
+> при 82 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
 > не принимается молча: `unsafe`-форма, `unsafe fn` и региональные методы дают
@@ -84,7 +84,7 @@ cargo run -p lattice-cli --bin lat -- audit-repo --root .
 lat check program.lat              # CEGSS one-liners, exit 1 on rejection
 lat check program.lat --json       # the §13 machine-readable contract
 lat run program.lat --entry main --arg 20 --arg 22
-lat test program.lat               # runs #[test] functions in the VM
+lat test program.lat               # runs #[test] functions on all executors by default (--backend)
 lat format program.lat --ssmf      # stable, unbounded SSA naming
 lat stats program.lat --json       # developer helper (§13), outside the 16 commands
 lat mask program.lat --stats       # developer helper (§13)
@@ -231,13 +231,26 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/design/TESTABILITY.md`](docs/design/TESTABILITY.md) — how a test replaces the world
   without dependency injection: `eff`/`provides` as dual clauses, providers as a
   configuration fact with no `dyn`, `std::sim`, and what is still missing.
+- [`docs/design/TESTING.md`](docs/design/TESTING.md) — testability from the core (D-128): a
+  proof-debt registry instead of coverage percent, properties generated from
+  contract cells, differential provider checks, and fuzzing of the toolchain
+  itself — obligation-driven testing, phased T0–T5.
+- [`docs/design/FORMATTER.md`](docs/design/FORMATTER.md) — the formatter rewrite concept
+  (D-130): from the greedy token automaton to documents-with-width (tokens →
+  Doc groups → Wadler rendering), with the literature survey and the phased plan;
+  the enum/attribute stopgap has already landed.
+- [`docs/design/EXAMPLES.md`](docs/design/EXAMPLES.md) — examples as sandboxed files
+  (D-131): an `examples/` tree mirroring module paths instead of raw-string
+  attributes amid code, the `expect:` contract, execution under sim providers,
+  and the L0–L3 verification ladder.
 - [`docs/tools/constants.md`](docs/tools/constants.md) — the §2.4 domain constants; the
   binary values are cross-checked by `lat audit-repo`.
 - [`docs/tools/DIAGNOSTICS.md`](docs/tools/DIAGNOSTICS.md) — every error code: what it
   enforces and the move that satisfies it (generated from
   `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
-- [`docs/tools/DEBUGGING.md`](docs/tools/DEBUGGING.md) — the twelve `LAT_*` switches
-  and exactly what each prints.
+- [`docs/tools/DEBUGGING.md`](docs/tools/DEBUGGING.md) — the eighteen `LAT_*` environment
+  switches (thirteen debug dumps and logs, five configuration) and exactly what
+  each does.
 - [`docs/perf/BENCH.md`](docs/perf/BENCH.md) — VM against native and against a JavaScript
   engine, measured: the nine programs in `scripts/bench/`, the harnesses
   (`scripts/bench/run.sh`, `scripts/bench/js.sh`), the numbers, and the three
@@ -252,10 +265,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   effect is below the noise band.
 - [`docs/design/PIPELINE.md`](docs/design/PIPELINE.md) — the layers one program passes through
   (surface → Core SSMF → LIR → LLVM IR), what each one holds and drops, and the
-  `.latb` envelope byte for byte: which hash promises what, what the two payload
-  forms are (`FORMAT_VERSION=3` + source, and `LATTICE_LIR=2` + code, which is
-  what `build --target lbc` writes), and which of them the loader can check
-  without a frontend.
+  `.latb` envelope byte for byte: which hash promises what, what the payload is
+  (`FORMAT_VERSION=3` + `LATTICE_LIR=5` code — the only form `build --target lbc`
+  writes since the source form was removed, D-126), and how the loader checks it
+  without a frontend (linear validator plus the §11.4 certificate bundle).
 - [`docs/design/EXECUTION.md`](docs/design/EXECUTION.md) — how a program actually reaches an
   answer (`.lat` or `.latb` → check → LIR → the interpreter), where the
   interpreter's nanoseconds go (≈105 ns per region entry against ≈40 ns per

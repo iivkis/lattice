@@ -1,14 +1,18 @@
 # Debug switches
 
-The compiler has twelve environment switches. They print to **stderr**, are off
+The compiler has thirteen debug switches and five configuration switches. The
+debug ones print to **stderr** (`LAT_SOLVE_LOG` appends to a file), are off
 unless set, and nothing in the repository machine-reads their output: they are
 for a person reading a transcript, not part of the CLI, JSON or §16 surface. No
-diagnostic, exit code or gate result depends on them.
+diagnostic, exit code or gate result depends on the debug switches. The five
+configuration switches listed after the debug table DO change behavior — that
+is their job — so a gate result can depend on them.
 
 Set the variable to any non-empty value; `LAT_DUMP_CORE=` (empty) counts as off.
 The switches are read where they act — `lattice_ast::debug::dump("…")`,
 `lattice_ast::debug::switches()` and `stats()`, plus `LAT_JIT`/`LAT_JIT_STATS`/
-`LAT_SLICE` in `lattice-vm` — and this table is the whole set.
+`LAT_SLICE` in `lattice-vm` and `LAT_SOLVE_LOG` in `lattice-solver` — and the
+debug table below is the whole debug set.
 
 **The environment is read once.** A switch is process configuration, not a
 property of an instruction, and reading one is `std::env::var_os` — on Unix a
@@ -34,6 +38,17 @@ cached switch cannot disagree with the environment it was read from.
 | `LAT_JIT` | nothing; the second executor is on by default for every region that has a plan (`docs/perf/JIT.md`). `LAT_JIT=0` turns it off and leaves the interpreter — the oracle every comparison is measured against | `lattice-vm` |
 | `LAT_JIT_STATS` | regions entered in machine code, steps executed there, edges, returns, traps, and the plans `compile` refused | `lattice-vm`, printed by `lat run` |
 | `LAT_SLICE` | nothing printed; bounds poll segments to `F` steps between loop back-edges (certified slicing, D-104). Unset: no slicing | `lattice-vm` |
+| `LAT_SOLVE_LOG` | appends one JSON line per discharged obligation to the file named by the value (`LAT_SOLVE_LOG=<path>`), recording the solver's attempt order for the ML ordering experiment (`docs/design/ML.md` A); never changes a verdict | `lattice-solver` |
+
+Configuration switches print no debug output; they choose behavior:
+
+| Variable | Effect | Where |
+|---|---|---|
+| `LAT_CLANG` | the C frontend for the §7.2 header preflight and the native driver, by path or name (e.g. `gcc`); unset = look up `clang` on `PATH` | `lattice-cli` |
+| `LAT_NET_BACKEND` | `epoll` or `uring`: forces the hosted runtime's reactor backend; unset = io_uring where the kernel allows it, else epoll (`docs/design/REACTOR.md` R3) | hosted runtime |
+| `LAT_OFFLINE` | `1`: package fetching attempts no network (§1.3.8), like `--offline` | `lattice-cli` (pkg) |
+| `LAT_SCRATCH` | overrides the scratch base directory (`lattice_tool::scratch::base()`); unset = `$TMPDIR`, else `/tmp` | `lattice-tool` |
+| `LAT_SUITE_JOBS` | parallel workers for `lat test --suite all` (default: number of cores; `1` restores strict order) | `lattice-cli` |
 
 A dump is a debugging aid, not evidence: §16 conformance is measured by
 `lat conformance`, and these switches cannot change its verdict.

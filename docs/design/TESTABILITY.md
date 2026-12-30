@@ -169,13 +169,17 @@ extern "C" { fn probe_read() -> c_int eff(fs) cost(time <= 10, work <= 10, mem =
 | Библиотечный **тип** линкуется в программу | `lattice-expand/src/stdlib_link.rs::nominal` | те же два теста: до этого среза в программе был вызываем `core::numeric::is_even`, но не имени `std::fmt::Pair` |
 | `impl` едет вместе с объявлением | `stdlib_link::impls_for`/`land_anonymous` | `c.now_nanos()` разрешается и исполняется в двух исполнителях |
 | Метод ищется по типу, а не по модулю, где написан `impl` | `TypeTable::impl_methods` | тот же вызов: `impl` лежит в `std::sim::clock`, вызов — в корне программы |
-| `#[example]` у провайдеров исполняются | `lat audit-repo` (suite 26) | `stdlib-example-checks`: 47 примеров, все приняты `lat check`; `tests/stdlib_link.rs::every_example_in_the_library_runs` |
+| `#[example]` у провайдеров принимаются проверкой | `lat audit-repo` (suite 26) | `stdlib-example-checks`: 94 примера, все приняты `lat check`; исполнение примеров — D-131 (`tests/stdlib_link.rs::every_example_in_the_library_runs`) |
 
-Замер на этом дереве (2026-12-29): `cargo test --workspace --offline
---all-targets` — **1417 passed, 0 failed**; `lat audit-repo` —
-**16 checks, 0 failed**, библиотека **52** функции, у **46** есть `#[example]`,
-**47** примеров, **45** утверждений `cost`/`eff` выведено, **7** помечены «не
-выводится» с причиной; `contract-vacuity` — **101 клауза, 85 % из них `true`**.
+Замер на этом дереве (2026-12-30, песочница без clang): `cargo test
+--workspace --offline --all-targets` — **1604 passed, 121 failed** (все
+падения — E5005 native-ноги без C-компилятора; вне окружения — 0);
+`lat audit-repo` — **16 checks, 0 failed**, библиотека **98** функций, у **92**
+есть `#[example]`, **94** примера приняты `lat check` (исполняются ли они —
+D-131), **79** утверждений `cost`/`eff` валидировано, **17** помечены «не
+выводится» с причиной; `contract-vacuity` — **41 клауза, 53 % из них `true`**
+(литеральные `true` срезаны `lat format --contracts` 2026-12-30; снимок
+2026-12-29 до срезки: 101 клауза, 85 %).
 
 Чего здесь ещё нет, и это надо называть, а не подразумевать:
 

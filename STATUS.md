@@ -31,7 +31,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **237** `.rs` файлам в `crates/` |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1601 passed, 121 failed, 115 harness-target'ов** (замер 2026-12-30 в песочнице без `clang`/`zig`: все 121 падение — native-нога, E5005 «`clang` was not found» / «no C compiler on PATH»; падений вне окружения — **0**, после фикса синтеза join-шага `par`, честных бюджетов фикстур и no-legacy вырезки D-126; на машине с clang полный прогон зелёный — 1584/0 от 2026-12-29); включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/tools/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
+| `cargo test --workspace --offline --all-targets` | **1604 passed, 121 failed, 115 harness-target'ов** (замер 2026-12-30 в песочнице без `clang`/`zig`: все 121 падение — native-нога, E5005 «`clang` was not found» / «no C compiler on PATH»; падений вне окружения — **0**, после фикса синтеза join-шага `par`, честных бюджетов фикстур и no-legacy вырезки D-126; на машине с clang полный прогон зелёный — 1584/0 от 2026-12-29); включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/tools/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **27510/27510**, `native_checked = 27510` |
 | `lat conformance --op-matrix all --fp-mode fast` | **28434/28434**, `native_checked = 28434` |
@@ -197,12 +197,13 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 - «где scratch» — один ответ `lattice_tool::scratch::base` (`LAT_SCRATCH`
   переопределяет): в `lattice-cli/tests` ни одного `std::env::temp_dir` не
   осталось;
-- `expand/src/lower.rs` — **22989** строк в одном файле при 118 781 строке
-  `src/`, то есть по-прежнему вне §10.1 (файл за один контекст); распиловка —
-  отдельная работа, а не побочный эффект правки;
-- хвосты D-89 на 2026-12-29: `_ => {}` — 93 места, `unwrap_or_default()` — 111,
-  глагол-подсказка в окне сообщения — у 55 из 277 мест (замер 2026-12-26; мест
-  `Diagnostic::new` на 2026-12-29 — 311, эвристика не перезамерялась).
+- `expand/src/lower.rs` — **25717** строк в одном файле при 138 462 строках
+  в `crates/*/src` (замер 2026-12-30), то есть по-прежнему вне §10.1 (файл за
+  один контекст); распиловка — отдельная работа, а не побочный эффект правки;
+- хвосты D-89 на 2026-12-30 (по `crates/*/src`): `_ => {}` — 135 мест,
+  `unwrap_or_default()` — 127, глагол-подсказка в окне сообщения — у 55 из 277
+  мест (замер 2026-12-26; мест `Diagnostic::new` — 402, эвристика не
+  перезамерялась).
 
 ## Что реализовано
 
@@ -247,7 +248,7 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 1. `stdx` (§12.1 слой 2) не начат, карты и множества, итераторы и `std::io`
    отсутствуют (D-01.3/D-01.5/D-01.6). `#[example]` есть у 92 из 98 функций
    (шесть заблокированы и названы в отчёте `audit-repo`), и все 94 программы
-   исполняются; `cost`/`eff` валидируются у 79 утверждений, у 17 причина
+   проходят `lat check` (исполнением не проверяются — D-131); `cost`/`eff` валидируются у 79 утверждений, у 17 причина
    названа в том же отчёте — `mem` без размеров аллокаций (`sha256`) и вызовы
    целей без объявленной стоимости (D-01.7). Объявленная граница проверяется
    против тела тремя правилами: отсутствие роста с параметром цикла (D-109),
