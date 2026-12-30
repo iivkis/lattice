@@ -79,7 +79,7 @@ fn bounded_send_recv_close_cycle() {
                \x20 let (tx, rx) = chan::bounded[u64, 4]();\n\
                \x20 let r1 = tx.send(40u64);\n\
                \x20 let r2 = tx.send(1u64);\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 let a = match rx.recv() { Some(v) => v, None => 0 };\n\
                \x20 let b = match rx.recv() { Some(v) => v, None => 0 };\n\
                \x20 let c = match rx.recv() { Some(_) => 100, None => 0 };\n\
@@ -101,8 +101,8 @@ fn cloned_senders_must_all_close_before_none() {
                \x20 let (tx, rx) = chan::bounded[u64, 4]();\n\
                \x20 let tx2 = tx.clone();\n\
                \x20 let r = tx2.send(40u64);\n\
-               \x20 tx.close();\n\
-               \x20 tx2.close();\n\
+               \x20 tx.release();\n\
+               \x20 tx2.release();\n\
                \x20 let a = match rx.recv() { Some(v) => v, None => 0 };\n\
                \x20 let b = match rx.recv() { Some(_) => 100, None => 0 };\n\
                \x20 rx.close();\n\
@@ -122,7 +122,7 @@ fn closed_send_hands_the_value_back() {
                \x20   Ok(()) => 0u64,\n\
                \x20   Err((v, _e)) => v,\n\
                \x20 };\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 out\n\
                }\n";
     expect_run_ok("closed", src, "33");
@@ -147,7 +147,7 @@ fn chan_err_variants_discriminate_at_runtime() {
                \x20     if is_closed { v } else { v }\n\
                \x20   }\n\
                \x20 };\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 out\n\
                }\n";
     expect_run_ok("chanerr", src, "33");
@@ -162,7 +162,7 @@ fn try_send_full_returns_the_value_and_try_recv_is_immediate() {
                \x20 let r1 = tx.try_send(10u64);\n\
                \x20 let r2 = tx.try_send(20u64);\n\
                \x20 let first = match rx.try_recv() { Some(v) => v, None => 0 };\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 rx.close();\n\
                \x20 let full_back = match r2 { Ok(()) => 100u64, Err((v, _e)) => v };\n\
                \x20 match r1 { Ok(()) => first + full_back, Err(_) => 1000 }\n\
@@ -177,7 +177,7 @@ fn a_bool_channel_carries_bools() {
                {\n\
                \x20 let (tx, rx) = chan::bounded[bool, 2]();\n\
                \x20 let r = tx.send(true);\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 let a = match rx.recv() {\n\
                \x20   Some(v) => if v { 40 } else { 1 },\n\
                \x20   None => 2,\n\
@@ -196,7 +196,7 @@ fn helpers_may_try_but_not_block() {
                \x20 eff() cost(time <= 16, work <= 16, mem = 0)\n\
                {\n\
                \x20 let r = tx.try_send(v);\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 match r { Ok(()) => 1, Err((back, _e)) => back }\n\
                }\n\
                pub fn main() -> u64\n\
@@ -205,7 +205,7 @@ fn helpers_may_try_but_not_block() {
                \x20 let (tx, rx) = chan::bounded[u64, 4]();\n\
                \x20 let tx2 = tx.clone();\n\
                \x20 let n = put(tx2, 41u64);\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 let a = match rx.try_recv() { Some(v) => v, None => 0 };\n\
                \x20 rx.close();\n\
                \x20 a + n\n\
@@ -220,7 +220,7 @@ fn recv_on_empty_with_a_live_sender_deadlocks_deterministically() {
                {\n\
                \x20 let (tx, rx) = chan::bounded[u64, 4]();\n\
                \x20 let v = match rx.recv() { Some(_) => 1, None => 2 };\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 rx.close();\n\
                \x20 v\n\
                }\n";
@@ -238,7 +238,7 @@ fn send_on_a_full_queue_deadlocks_in_one_strand() {
                \x20 let (tx, rx) = chan::bounded[u64, 1]();\n\
                \x20 let r1 = tx.send(10u64);\n\
                \x20 let r2 = tx.send(20u64);\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 rx.close();\n\
                \x20 match (r1, r2) { (Ok(()), Ok(())) => 1, _ => 2 }\n\
                }\n";
@@ -255,7 +255,7 @@ fn receiver_clone_is_refused() {
                {\n\
                \x20 let (tx, rx) = chan::bounded[u64, 4]();\n\
                \x20 let rx2 = rx.clone();\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 rx.close();\n\
                \x20 42\n\
                }\n";
@@ -280,7 +280,7 @@ fn a_blocking_send_in_a_helper_is_refused() {
                \x20 let (tx, rx) = chan::bounded[u64, 4]();\n\
                \x20 let tx2 = tx.clone();\n\
                \x20 let n = put(tx2, 41u64);\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 rx.close();\n\
                \x20 n + 1\n\
                }\n";
@@ -355,7 +355,7 @@ fn the_native_leg_runs_channels() {
                {\n\
                \x20 let (tx, rx) = chan::bounded[u64, 4]();\n\
                \x20 let r = tx.send(41u64);\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 rx.close();\n\
                \x20 match r { Ok(()) => 42, Err(_) => 0 }\n\
                }\n";
@@ -367,7 +367,7 @@ fn the_native_leg_runs_channels() {
                 {\n\
                 \x20 let (tx, rx) = chan::bounded[u64, 4]();\n\
                 \x20 let r = tx.try_send(41u64);\n\
-                \x20 tx.close();\n\
+                \x20 tx.release();\n\
                 \x20 rx.close();\n\
                 \x20 match r { Ok(()) => 42, Err(_) => 0 }\n\
                 }\n";
@@ -382,7 +382,7 @@ fn a_channel_test_passes_vm_jit_and_native() {
                {\n\
                \x20 let (tx, rx) = chan::bounded[u64, 1]();\n\
                \x20 let r = tx.send(41u64);\n\
-               \x20 tx.close();\n\
+               \x20 tx.release();\n\
                \x20 let a = match rx.recv() { Some(v) => v, None => 0 };\n\
                \x20 rx.close();\n\
                \x20 match r { Ok(()) => a + 1 == 42, Err(_) => false }\n\

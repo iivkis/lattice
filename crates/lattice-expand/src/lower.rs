@@ -17780,11 +17780,34 @@ impl<'a> Lowerer<'a> {
                     label: Label::Public,
                 })
             }
-            "close" | "free" => {
+            "release" | "close" | "free" => {
                 arity(0)?;
-                // Consuming the endpoint decrements the channel's sender
-                // count (or kills the receiver): that is what lets a
-                // drained `recv` answer `None` instead of blocking.
+                // `release` is the Sender endpoint's own operation: it
+                // gives up this handle (refcounted), and the channel
+                // closes when the last sender is released — a drained
+                // `recv` then answers `None` instead of blocking. `close`
+                // is the Receiver's: it closes the channel, waking
+                // blocked senders with `ChanErr::Closed`. (`free` keeps
+                // the §12.2 intrinsic spelling for both endpoints.)
+                if name == "release" && head != "Sender" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Receiver` has no `release`: `close` ends the channel — \
+                         blocked and future senders wake with `ChanErr::Closed`",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                if name == "close" && head != "Receiver" {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`Sender::close` does not exist: `release` gives up this \
+                         sender endpoint, and the channel closes when the last \
+                         sender is released (a drained `recv` then answers `None`)",
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
                 let r = match &recv.kind {
                     ExprKind::Path { path, args: pargs }
                         if pargs.is_empty()
@@ -20122,7 +20145,14 @@ impl<'a> Lowerer<'a> {
                 if (head == "Sender" || head == "Receiver")
                     && matches!(
                         name,
-                        "send" | "recv" | "try_send" | "try_recv" | "clone" | "close" | "free"
+                        "send"
+                            | "recv"
+                            | "try_send"
+                            | "try_recv"
+                            | "clone"
+                            | "close"
+                            | "free"
+                            | "release"
                     )
                     && self.table.enum_for_name(&head, &self.module).is_none()
                     && self.table.struct_for(&rty, &self.module).is_none()

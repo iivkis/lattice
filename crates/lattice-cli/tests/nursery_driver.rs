@@ -82,7 +82,7 @@ const WORKER_SEND: &str = r#"fn worker(tx: own Sender[u64], v: u64) -> u64
     Err((w, ChanErr::Closed)) => w,
     Err((w, ChanErr::Full)) => w
   };
-  tx.close();
+  tx.release();
   r
 }
 "#;
@@ -122,7 +122,7 @@ fn scope_exit_auto_joins_unjoined_tasks() {
     Err((w, ChanErr::Closed)) => w,
     Err((w, ChanErr::Full)) => w
   };
-  tx.close();
+  tx.release();
   r
 }
 
@@ -165,7 +165,7 @@ fn a_sleeping_worker_holds_the_virtual_clock() {
     Err((w, ChanErr::Closed)) => w,
     Err((w, ChanErr::Full)) => w
   };
-  tx.close();
+  tx.release();
   r
 }
 
@@ -212,7 +212,7 @@ pub fn main() -> u64
   let out = task::scope(|scope, held| {
     let h = scope.spawn(worker(rx));
     let jr = scope.join(h);
-    tx.close();
+    tx.release();
     jr
   });
   out
@@ -633,4 +633,28 @@ fn a_nursery_test_passes_vm_jit_and_native() {
         t.contains("(vm+jit+native"),
         "native leg must run, got: {t}"
     );
+}
+
+/// `send` blocks on a full queue (backpressure, ASYNC §5.1 example 3), so
+/// at capacity 1 with two workers the body must drain the channel before
+/// joining: joining first parks the body on the second worker while that
+/// worker parks in `send` — a deterministic deadlock trap, not a hang.
+#[test]
+fn recv_before_join_never_deadlocks_on_a_full_channel() {
+    let src = format!(
+        "{WORKER_SEND}\npub fn main() -> u64\n  eff() cost(time <= 256, work <= 256, mem = 0)\n{{\n  let (tx, rx) = chan::bounded[u64, 1]();\n  let tx2 = tx.clone();\n  let out = task::scope(|scope, held| {{\n    let h1 = scope.spawn(worker(tx, 10));\n    let h2 = scope.spawn(worker(tx2, 32));\n    let a = match rx.recv() {{ Some(v) => v, None => 0 }};\n    let b = match rx.recv() {{ Some(v) => v, None => 0 }};\n    let _j1 = scope.join(h1);\n    let _j2 = scope.join(h2);\n    rx.close();\n    a + b\n  }});\n  out\n}}\n"
+    );
+    expect_run_ok("nurs-recv-first", &src, "44");
+    assert_eq!(native_exit("nurs-recv-first-native", &src), 44);
+}
+
+#[test]
+fn join_before_recv_on_a_full_channel_deadlocks() {
+    let src = format!(
+        "{WORKER_SEND}\npub fn main() -> u64\n  eff() cost(time <= 256, work <= 256, mem = 0)\n{{\n  let (tx, rx) = chan::bounded[u64, 1]();\n  let tx2 = tx.clone();\n  let out = task::scope(|scope, held| {{\n    let h1 = scope.spawn(worker(tx, 10));\n    let h2 = scope.spawn(worker(tx2, 32));\n    let _j1 = scope.join(h1);\n    let _j2 = scope.join(h2);\n    let a = match rx.recv() {{ Some(v) => v, None => 0 }};\n    let b = match rx.recv() {{ Some(v) => v, None => 0 }};\n    rx.close();\n    a + b\n  }});\n  out\n}}\n"
+    );
+    let out = run(&["run"], "nurs-join-first", &src);
+    let t = text(&out);
+    assert!(!out.status.success(), "deadlock run succeeded: {t}");
+    assert!(t.contains("deadlock"), "expected a deadlock trap: {t}");
 }
