@@ -232,6 +232,12 @@ pub struct TypeTable {
     /// declaration order.
     pub const_exprs: BTreeMap<String, Expr>,
     pub generics: BTreeSet<String>,
+    /// Bounds of program-unique hidden `some` parameters (`__someN`,
+    /// D-118): name → bounds, collected from every signature that
+    /// declares one. A value of a `some` type resolves its methods
+    /// through these bounds in any function, including ones that
+    /// never mention the parameter in their own generics.
+    pub some_bounds: BTreeMap<String, Vec<lattice_ast::surface::Bound>>,
     /// Method names declared with `&self`/`&mut self` (a borrow of the
     /// receiver), and those declared with `self` (a move of it). A call of a
     /// name in `ref_methods` but not in `own_methods` does not consume its
@@ -472,6 +478,20 @@ impl TypeTable {
         t.collect_functions(items, &[]);
         t.collect_diff_laws(items, &[]);
         t.collect_declared_types(items, &[]);
+        // Hidden `some` parameters (D-118): record their bounds by
+        // their program-unique names so method resolution through a
+        // `some`-typed receiver works in any function.
+        for sig in t.functions.values() {
+            for g in &sig.generics {
+                if let lattice_ast::surface::GenericParam::Type(n, bounds) = g {
+                    if n.name.starts_with("__some") {
+                        t.some_bounds
+                            .entry(n.name.clone())
+                            .or_insert_with(|| bounds.clone());
+                    }
+                }
+            }
+        }
         for item in items {
             if matches!(item.kind, ItemKind::Struct(_) | ItemKind::Enum(_)) {
                 let name = match &item.kind {

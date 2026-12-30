@@ -110,6 +110,11 @@ enum ContractConstraint {
 #[derive(Clone, Debug, Default)]
 pub struct Lowered {
     pub funcs: Vec<CoreFn>,
+    /// `some` result parameters solved from their defining bodies
+    /// (D-118): hidden generic name → the one concrete type every
+    /// return path produced. Monomorphisation substitutes these
+    /// wherever the name occurs (callee signatures, caller types).
+    pub some_solved: BTreeMap<String, Type>,
     pub reqs: Vec<ObligationRequest>,
     pub diags: Vec<Diagnostic>,
     pub captures: Vec<(String, CaptureCert)>,
@@ -4222,6 +4227,14 @@ pub struct Lowerer<'a> {
     destination_pattern: Option<lattice_ast::surface::Pattern>,
     generic_names: BTreeSet<String>,
     generic_bounds: BTreeMap<String, Vec<String>>,
+    /// Solved `some` results accumulated across the functions this
+    /// lowerer lowers (one lowerer per function in the pipeline, so in
+    /// practice one function's worth at a time).
+    some_solved: BTreeMap<String, Type>,
+    /// This function's return-only `__some` generics: named in the
+    /// result, in no parameter. Their concrete type is solved from
+    /// the body (`solve_some_return`), never inferred at a call.
+    some_return_names: BTreeSet<String>,
     leaked: BTreeSet<(String, u32, u32)>,
     regions: Vec<CoreRegion>,
     /// Where each value was produced: `(region position, instruction index)`.
@@ -4388,6 +4401,8 @@ impl<'a> Lowerer<'a> {
             destination_pattern: None,
             generic_names: BTreeSet::new(),
             generic_bounds: BTreeMap::new(),
+            some_solved: BTreeMap::new(),
+            some_return_names: BTreeSet::new(),
             leaked: BTreeSet::new(),
             regions: Vec::new(),
             value_site: HashMap::new(),
@@ -4469,6 +4484,11 @@ impl<'a> Lowerer<'a> {
     /// Statement-position `par` discards collected for the policy gate.
     pub fn take_par_discards(&mut self) -> Vec<(Span, String)> {
         std::mem::take(&mut self.par_discards)
+    }
+
+    /// `some` results solved by this lowering (D-118).
+    pub fn take_some_solved(&mut self) -> BTreeMap<String, Type> {
+        std::mem::take(&mut self.some_solved)
     }
 
     /// Diagnostics accumulated by lowering.
@@ -8770,6 +8790,28 @@ impl<'a> Lowerer<'a> {
                 );
             }
         }
+        // D-118: which `__some` generics are *result* parameters of
+        // this function — named in the result, in no parameter. Their
+        // concrete type comes from the body below, never from a call.
+        self.some_return_names = decl
+            .generics
+            .params
+            .iter()
+            .filter_map(|g| match g {
+                lattice_ast::surface::GenericParam::Type(n, _) if n.name.starts_with("__some") => {
+                    Some(n.name.clone())
+                }
+                _ => None,
+            })
+            .filter(|name| {
+                self.rets.iter().any(|r| type_mentions_generic(r, name))
+                    && !decl
+                        .params
+                        .iter()
+                        .filter_map(|p| p.ty())
+                        .any(|t| type_mentions_generic(t, name))
+            })
+            .collect();
         for p in &decl.params {
             let ty = match p.ty() {
                 Some(t) => self.subst_self(t),
@@ -9065,6 +9107,24 @@ impl<'a> Lowerer<'a> {
                 self.diags.push(d);
                 let cur = self.regions[self.cur].id;
                 self.set_term(cur, Terminator::Ret(vec![], Vec::new()));
+            }
+        }
+        // A `some` result no return path solved (a fold `done` value,
+        // say) has no concrete type to monomorphise: refuse here, at
+        // the function, instead of dropping its template downstream.
+        for name in self.some_return_names.clone() {
+            if !self.some_solved.contains_key(&name) {
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        decl.span,
+                        format!(
+                            "the `some` result of `{}` could not be solved from its body (D-118): every return path must produce one concrete type implementing the bound — a fold `done` value is not solved yet, so return the concrete type for now",
+                            self.fn_name
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"),
+                );
             }
         }
         let eff = decl
@@ -9536,8 +9596,9 @@ impl<'a> Lowerer<'a> {
                     None => self.lower_expr(t)?,
                 };
                 if let Some(ret) = &fn_ret {
-                    if let Err(d) = self.check_typed(ret, &r, t) {
-                        self.diags.push(d);
+                    match self.check_typed(ret, &r, t) {
+                        Ok(()) => self.solve_some_return(ret.clone(), &r.ty, t.span),
+                        Err(d) => self.diags.push(d),
                     }
                 }
                 r
@@ -9817,6 +9878,7 @@ impl<'a> Lowerer<'a> {
                     let t = self.lower_expr_expected(v, ret.as_ref())?;
                     if let Some(ret) = ret {
                         self.check_typed(&ret, &t, v)?;
+                        self.solve_some_return(ret.clone(), &t.ty, v.span);
                     }
                     if tuple_ret.is_some() && matches!(t.ty.kind, TypeKind::Tuple(_)) {
                         args.extend(self.value_list(&t));
@@ -10379,6 +10441,28 @@ impl<'a> Lowerer<'a> {
                 }
             }
             Pattern::Struct { path, fields, .. } => {
+                // A generic or `some`-typed value (D-118) has no
+                // fields to destructure by name: the concrete type is
+                // hidden, so a struct pattern against it is a type
+                // error here, not a downstream arithmetic mystery.
+                {
+                    let head = head_name(&ty);
+                    if (self.generic_names.contains(&head)
+                        || self.table.some_bounds.contains_key(&head))
+                        && self.table.struct_for(&ty, &self.module).is_none()
+                        && self.table.enum_for(&ty, &self.module).is_none()
+                    {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            path.span,
+                            format!(
+                                "pattern `{}` does not match `{head}`: a type parameter or `some` result is opaque — its concrete fields are not visible here; use the bound's methods instead",
+                                path.text()
+                            ),
+                        )
+                        .with_subcode("TYPE_MISMATCH"));
+                    }
+                }
                 let base = self.materialise(&Typed {
                     op,
                     ty: ty.clone(),
@@ -13415,6 +13499,33 @@ fn elem_of(ty: &Type) -> Option<Type> {
 /// so an `&T` used where `T` is expected is a read of the same value in both
 /// executors. A borrow of an aggregate is an address, not a value, and stays a
 /// different type (DEVIATIONS D-79).
+/// Does `ty` mention the generic named `name` anywhere (modes, tuple
+/// members, type arguments, a `some`/`any` bound's arguments)?
+fn type_mentions_generic(ty: &Type, name: &str) -> bool {
+    match &ty.kind {
+        TypeKind::Path { path, args } => {
+            path.segments.iter().any(|seg| seg.name == name)
+                || args.iter().any(|a| match a {
+                    TypeArg::Type(t) => type_mentions_generic(t, name),
+                    _ => false,
+                })
+        }
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => type_mentions_generic(inner, name),
+        TypeKind::Borrow { inner, .. } => type_mentions_generic(inner, name),
+        TypeKind::Tuple(ts) => ts.iter().any(|t| type_mentions_generic(t, name)),
+        TypeKind::Some(bound) | TypeKind::Any(bound) => {
+            bound.args.iter().any(|a| match a {
+                TypeArg::Type(t) => type_mentions_generic(t, name),
+                _ => false,
+            }) || bound.fn_sugar.as_ref().is_some_and(|(args, ret)| {
+                args.iter().any(|t| type_mentions_generic(t, name))
+                    || ret.as_ref().is_some_and(|t| type_mentions_generic(t, name))
+            })
+        }
+        _ => false,
+    }
+}
+
 fn scalar_behind_borrow(ty: &Type) -> Option<Type> {
     let TypeKind::Borrow { inner, .. } = &ty.kind else {
         return None;
@@ -18878,6 +18989,83 @@ impl<'a> Lowerer<'a> {
             )
     }
 
+    /// Solve one return-only `some` parameter from a value actually
+    /// returned (D-118 step 3, `docs/design/TYPES.md` §A): the hidden
+    /// result type is the one concrete type every return path
+    /// produces, and it must implement the bound. Conflicting
+    /// solutions are a type error — one hidden type per function; a
+    /// result that really varies is a generic parameter, not a `some`.
+    fn solve_some_return(&mut self, declared: Type, actual: &Type, span: Span) {
+        let core = declared.strip_mode();
+        let TypeKind::Path { path, args } = &core.kind else {
+            return;
+        };
+        if !args.is_empty() || path.segments.len() != 1 {
+            return;
+        }
+        let name = path.segments[0].name.clone();
+        if !self.some_return_names.contains(&name) {
+            return;
+        }
+        let actual_core = actual.strip_mode().clone();
+        let head = head_name(&actual_core);
+        if head.is_empty() || head == "?" || self.generic_names.contains(&head) {
+            return;
+        }
+        let bounds = self.generic_bounds.get(&name).cloned().unwrap_or_default();
+        for trait_name in &bounds {
+            if !self.table.trait_methods.contains_key(trait_name) {
+                continue;
+            }
+            if self
+                .table
+                .trait_impls
+                .contains(&(trait_name.clone(), head.clone()))
+            {
+                continue;
+            }
+            self.diags.push(
+                Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`{head}` does not implement `{trait_name}`, which the `some` result of `{}` requires",
+                        self.fn_name
+                    ),
+                )
+                .with_subcode("TRAIT_IMPL_MISSING"),
+            );
+            // Record the solution anyway: the bound diagnostic above
+            // is the refusal; a second "could not be solved" cascade
+            // would only bury it.
+            if !self.some_solved.contains_key(&name) {
+                self.some_solved.insert(name, actual_core);
+            }
+            return;
+        }
+        match self.some_solved.get(&name) {
+            None => {
+                self.some_solved.insert(name, actual_core);
+            }
+            Some(prev) if crate::types::type_key(prev) != crate::types::type_key(&actual_core) => {
+                let prev = crate::types::type_key(prev);
+                let actual_key = crate::types::type_key(&actual_core);
+                self.diags.push(
+                    Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "the `some` result of `{}` is solved to both `{prev}` and `{actual_key}` (D-118): one hidden type per function — if the result really varies, it is a generic parameter, not a `some`",
+                            self.fn_name
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"),
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn check_typed(&self, declared: &Type, t: &Typed, e: &Expr) -> Result<(), Diagnostic> {
         // A borrow of a `Copy` scalar reads as the scalar at a use site: with no
         // `*` in the grammar this is how an `Option[&T]` payload reaches a value
@@ -19081,6 +19269,25 @@ impl<'a> Lowerer<'a> {
     }
 
     fn method_signature(&self, recv: &Type, name: &str) -> Option<FnSignature> {
+        // A `some`-typed receiver (D-118): the hidden parameter's only
+        // door is its bound, in any function. Asking the concrete
+        // method table first would fabricate a symbol like
+        // `__some0::read` that no impl owns.
+        if let Some(bounds) = self.table.some_bounds.get(&head_name(recv)) {
+            for bound in bounds {
+                let Some(tr) = bound.path.segments.last().map(|i| i.name.clone()) else {
+                    continue;
+                };
+                if let Some(sig) = self
+                    .table
+                    .trait_method(&tr, name)
+                    .or_else(|| self.table.standard_trait(&tr, name))
+                {
+                    return Some(sig.clone());
+                }
+            }
+            return None;
+        }
         if let Some(sig) = self.table.method(&self.module, recv, name) {
             return Some(sig.clone());
         }
@@ -19898,7 +20105,12 @@ impl<'a> Lowerer<'a> {
                 // is emitted on the *parameter* instead (`T::peek`), so
                 // monomorphisation rewrites it to the instance's `P::peek` by the
                 // same substitution that already closes `T::default` (D-80).
-                let parameter_receiver = self.generic_bounds.contains_key(&head)
+                // A `some` receiver (D-118) is a parameter receiver
+                // too: its name is program-unique and its bound known
+                // from the table, so the call is emitted on the hidden
+                // name and monomorphisation rewrites the head.
+                let parameter_receiver = (self.generic_bounds.contains_key(&head)
+                    || self.table.some_bounds.contains_key(&head))
                     && sig.owner.as_ref().is_some_and(|owner| {
                         self.table.trait_methods.contains_key(owner)
                             || self.table.standard_trait(owner, name).is_some()

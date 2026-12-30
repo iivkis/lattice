@@ -2257,6 +2257,7 @@ fn lower_one(
     out.captures.extend(lowerer.take_captures());
     out.contract_skips.extend(lowerer.take_contract_skips());
     out.par_discards.extend(lowerer.take_par_discards());
+    out.some_solved.extend(lowerer.take_some_solved());
 }
 
 #[cfg(test)]

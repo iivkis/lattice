@@ -37,7 +37,11 @@ pub struct MonomorphisedProgram {
 
 /// Close generic functions for execution and collect unresolved enum payload
 /// operations for a separate fail-closed layout check.
-pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> MonomorphisedProgram {
+pub fn monomorphise_for_execution(
+    functions: &[CoreFn],
+    types: &TypeTable,
+    some_solved: &BTreeMap<String, Type>,
+) -> MonomorphisedProgram {
     let mut templates = BTreeMap::new();
     for function in functions {
         let Some(signature) = signature_for(types, &function.name) else {
@@ -75,6 +79,13 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         .values()
         .flat_map(|template| template.generics.iter().cloned())
         .collect();
+    // Solved `some` results (D-118): the hidden result parameter's one
+    // concrete type. Names are program-unique, so the map substitutes
+    // safely everywhere the name occurs.
+    let some_solved_args: BTreeMap<String, TypeArg> = some_solved
+        .iter()
+        .map(|(name, ty)| (name.clone(), TypeArg::Type(ty.clone())))
+        .collect();
     let mut mono = Monomorphiser {
         templates,
         generic_names,
@@ -83,6 +94,7 @@ pub fn monomorphise_for_execution(functions: &[CoreFn], types: &TypeTable) -> Mo
         instance_functions: BTreeMap::new(),
         instance_order: Vec::new(),
         instantiated_templates: BTreeSet::new(),
+        some_solved: some_solved_args,
     };
     let mut out = Vec::new();
     for function in functions {
@@ -277,6 +289,9 @@ fn identifier_in_text(text: &str, name: &str) -> bool {
 struct Monomorphiser {
     templates: BTreeMap<String, Template>,
     generic_names: BTreeSet<String>,
+    /// Hidden `some` result parameters and their solved concrete
+    /// types, as substitution arguments (D-118).
+    some_solved: BTreeMap<String, TypeArg>,
     derive_declarations: Vec<lattice_ast::surface::Item>,
     instance_names: BTreeMap<String, String>,
     instance_functions: BTreeMap<String, CoreFn>,
@@ -298,6 +313,40 @@ impl Monomorphiser {
                 let Some(target) = target else {
                     continue;
                 };
+                // D-118: a solved `some` result substitutes everywhere
+                // its program-unique name occurs — this call's result
+                // and signature types, and the generic arguments that
+                // mention it (a method call on a `some` value records
+                // the hidden name until here).
+                if !self.some_solved.is_empty() {
+                    // A method call on a `some` value is emitted on the
+                    // hidden name (`__some0::read`); the solved head is
+                    // the concrete type whose impl owns the body.
+                    if let Op::Call {
+                        target: CallTarget::Builtin(name),
+                        ..
+                    } = &mut ins.op
+                    {
+                        if let Some((head, rest)) = name.split_once("::") {
+                            if let Some(TypeArg::Type(solved)) = self.some_solved.get(head) {
+                                *name = format!("{}::{rest}", head_name(solved));
+                            }
+                        }
+                    }
+                    if let Some(ty) = &mut ins.result_ty {
+                        *ty = substitute(ty, &self.some_solved);
+                    }
+                    if let Some(sig) = &mut ins.signature {
+                        for t in sig.params.iter_mut().chain(sig.rets.iter_mut()) {
+                            *t = substitute(t, &self.some_solved);
+                        }
+                        for arg in sig.generic_args.values_mut() {
+                            if let TypeArg::Type(t) = arg {
+                                *t = substitute(t, &self.some_solved);
+                            }
+                        }
+                    }
+                }
                 let Some(template) = self.templates.get(&target).cloned() else {
                     continue;
                 };
@@ -316,6 +365,13 @@ impl Monomorphiser {
                             .next()
                             .is_some_and(|owner| template.generics.iter().any(|g| g == owner))
                 });
+                // A `some` result parameter is never inferred from
+                // arguments; the solved concrete type is authoritative.
+                for (name, arg) in &self.some_solved {
+                    if template.generics.contains(name) {
+                        args.insert(name.clone(), arg.clone());
+                    }
+                }
                 if !self.args_are_closed(&template, &args) {
                     continue;
                 }

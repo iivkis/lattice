@@ -10,11 +10,13 @@
 //!   understood, and `some` costs exactly what the explicit parameter
 //!   costs.
 //! * `some T` in result position is the same hidden parameter solved
-//!   from the body (return-position opaque); `any T` is the closed
-//!   existential over the program's implementations of `T`. Both land
-//!   on top of this pass (D-118 steps 3–4 in `TYPES.md` §6); until
-//!   then every other position refuses with the phase named, rather
-//!   than parsing into a type no leg understands.
+//!   from the body during lowering (return-position opaque): the
+//!   concrete type is the one every return path produces, checked
+//!   against the bound there, and substituted by monomorphisation
+//!   (`Lowerer::solve_some_return`).
+//! * `any T` is the closed existential over the program's
+//!   implementations of `T` (D-118 step 4); until it lands, every
+//!   remaining position refuses with the step named.
 
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{
@@ -24,24 +26,39 @@ use lattice_ast::surface::{
 use lattice_ast::Span;
 use std::collections::BTreeSet;
 
-/// Desugar `some` arguments and refuse the positions that do not have
-/// semantics yet. Runs on the expanded items, recursively into modules.
+/// Desugar `some` arguments and results and refuse the positions that
+/// do not have semantics yet. Runs on the expanded items, recursively
+/// into modules. Hidden names are unique across the whole program
+/// (`__some0`, `__some1`, … in declaration order): monomorphisation
+/// substitutes a solved result name wherever it occurs, and two
+/// functions' hidden parameters must never share a key.
 pub fn desugar(items: &mut [Item], diags: &mut Vec<Diagnostic>) {
+    let mut counter = 0usize;
     for item in items {
-        walk_item(item, diags);
+        walk_item(item, &mut counter, diags);
     }
 }
 
-fn walk_item(item: &mut Item, diags: &mut Vec<Diagnostic>) {
+fn fresh_name(taken: &mut BTreeSet<String>, counter: &mut usize, span: Span) -> Ident {
+    loop {
+        let candidate = format!("__some{counter}");
+        *counter += 1;
+        if taken.insert(candidate.clone()) {
+            return Ident::new(&candidate, span);
+        }
+    }
+}
+
+fn walk_item(item: &mut Item, counter: &mut usize, diags: &mut Vec<Diagnostic>) {
     match &mut item.kind {
         ItemKind::Mod(m) => {
             if let Some(inner) = &mut m.items {
                 for item in inner {
-                    walk_item(item, diags);
+                    walk_item(item, counter, diags);
                 }
             }
         }
-        ItemKind::Fn(f) => desugar_fn(f, diags),
+        ItemKind::Fn(f) => desugar_fn(f, counter, diags),
         ItemKind::Trait(t) => {
             for it in &mut t.items {
                 match it {
@@ -67,7 +84,7 @@ fn walk_item(item: &mut Item, diags: &mut Vec<Diagnostic>) {
         ItemKind::Impl(imp) => {
             for it in &mut imp.items {
                 match it {
-                    ImplItem::Fn(f) => desugar_fn(f, diags),
+                    ImplItem::Fn(f) => desugar_fn(f, counter, diags),
                     ImplItem::Const(c) => scan_type(&c.ty, "an impl constant", diags),
                     ImplItem::AssocTypeDef { ty, .. } => {
                         scan_type(ty, "an associated-type definition", diags);
@@ -109,7 +126,7 @@ fn walk_item(item: &mut Item, diags: &mut Vec<Diagnostic>) {
 }
 
 /// One free (or impl) function: desugar `some` arguments, refuse the rest.
-fn desugar_fn(f: &mut FnDecl, diags: &mut Vec<Diagnostic>) {
+fn desugar_fn(f: &mut FnDecl, counter: &mut usize, diags: &mut Vec<Diagnostic>) {
     let stream_or_chor = f.is_stream || f.chor.is_some();
     if stream_or_chor {
         let where_ = if f.is_stream {
@@ -131,16 +148,41 @@ fn desugar_fn(f: &mut FnDecl, diags: &mut Vec<Diagnostic>) {
             taken.insert(name.name.clone());
         }
     }
-    let mut counter = 0usize;
     let mut hidden: Vec<GenericParam> = Vec::new();
     for p in &mut f.params {
-        if let Some(g) = desugar_param(p, &mut taken, &mut counter, diags) {
+        if let Some(g) = desugar_param(p, &mut taken, counter, diags) {
             hidden.push(g);
         }
     }
+    // Result position: a single-component `some T` result desugars to
+    // the same hidden parameter, solved from the body during lowering
+    // (`Lowerer::solve_some_return`, D-118 step 3). Anything wider —
+    // several components, or `some` nested inside one — still refuses.
+    let mut ret_done = false;
+    if let Some(ret) = &mut f.ret {
+        if ret.components.len() == 1 {
+            let core = peel_core_mut(&mut ret.components[0].ty);
+            if let TypeKind::Some(bound) = &core.kind {
+                let bound = bound.clone();
+                let span = core.span;
+                let name = fresh_name(&mut taken, counter, span);
+                hidden.push(GenericParam::Type(name.clone(), vec![bound]));
+                *core = Type::new(
+                    TypeKind::Path {
+                        path: Path::new(vec![name], span),
+                        args: vec![],
+                    },
+                    span,
+                );
+                ret_done = true;
+            }
+        }
+    }
     f.generics.params.extend(hidden);
-    if let Some(ret) = &f.ret {
-        scan_ret(ret, diags);
+    if !ret_done {
+        if let Some(ret) = &f.ret {
+            scan_ret(ret, diags);
+        }
     }
 }
 
@@ -161,13 +203,7 @@ fn desugar_param(
         TypeKind::Some(bound) => {
             let bound = bound.clone();
             let span = core.span;
-            let name = loop {
-                let candidate = format!("__some{counter}");
-                *counter += 1;
-                if taken.insert(candidate.clone()) {
-                    break candidate;
-                }
-            };
+            let name = fresh_name(taken, counter, span).name;
             *core = Type::new(
                 TypeKind::Path {
                     path: Path::new(vec![Ident::new(&name, span)], span),

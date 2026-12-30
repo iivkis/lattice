@@ -81,6 +81,7 @@ impl Analyzed {
         let monomorphised = lattice_expand::monomorphise::monomorphise_for_execution(
             &expansion.lowered.funcs,
             &expansion.types,
+            &expansion.lowered.some_solved,
         );
         (
             CoreProgram {
