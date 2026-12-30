@@ -2838,11 +2838,27 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
             .collect::<Vec<_>>()
             .join(", ");
         let rets = f.rets.iter().map(type_text).collect::<Vec<_>>().join(", ");
+        // The materialised cost triple (§4.7, COST-AUTO §3): declared bounds
+        // as written, derived ones as synthesised — after materialisation
+        // the two are indistinguishable, which is the point.
+        let cost = if f.cost.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "  cost({})",
+                f.cost
+                    .iter()
+                    .map(|(d, t)| format!("{d} <= {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         println!(
-            "fn {}({}) -> {}  [{} regions, kind {}]",
+            "fn {}({}) -> {}{}  [{} regions, kind {}]",
             f.name,
             params,
             if rets.is_empty() { "()".into() } else { rets },
+            cost,
             f.regions.len(),
             kind_text(&f.kind)
         );
@@ -2967,7 +2983,8 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
     let Some(ex) = &a.expansion else {
         return Ok(REJECTED);
     };
-    let entries = doc::extract(&ex.items, &a.src);
+    let mut entries = doc::extract(&ex.items, &a.src);
+    doc::apply_core_cost(&mut entries, &a.core.functions);
     let md = doc::to_markdown(&entries);
     match args.value("o") {
         None => print!("{md}"),
@@ -3016,7 +3033,8 @@ fn cmd_doc_dir(args: &Args, dir: &str) -> Result<i32, CliError> {
         let Some(ex) = &a.expansion else {
             return Ok(REJECTED);
         };
-        let entries = doc::extract(&ex.items, &a.src);
+        let mut entries = doc::extract(&ex.items, &a.src);
+        doc::apply_core_cost(&mut entries, &a.core.functions);
         let md = doc::to_markdown(&entries);
         let rel = file.strip_prefix(root).unwrap_or(file.as_path());
         let out_path = std::path::Path::new(out).join(rel).with_extension("md");

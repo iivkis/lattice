@@ -456,6 +456,11 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
     for c in &f.eff {
         e.str(c);
     }
+    e.u32(f.cost.len() as u32);
+    for (d, t) in &f.cost {
+        e.str(d);
+        e.str(t);
+    }
 
     // DFS preorder over regions; renumber values on first encounter.
     let mut order: Vec<&CoreRegion> = Vec::new();

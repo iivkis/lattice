@@ -348,13 +348,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // §4.7: a trait method's declared cost is the contract boundary; an
     // impl's declared bound must fit inside it (`impl_cost_fits_trait`).
     let derived = derived_impl_pairs(&flat_items);
-    impl_cost_fits_trait(
-        &flat_items,
-        &types,
-        config.providers_strict,
-        &derived,
-        &mut ex.diagnostics,
-    );
+    impl_cost_fits_trait(&flat_items, &types, &derived, &mut ex.diagnostics);
     // §7.1: `unsafe` on a function. The parser accepts the keyword and the
     // checker used to ignore it, so the function was checked exactly like a
     // safe one while claiming the oracle's trust. Refuse until §7.1 has
@@ -574,6 +568,23 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     // `time`/`work` bound below the cheapest execution of the lowered body
     // (§4.7 weighted Core operations, calls substituted with inferred
     // minima) is false for every argument and is refused here.
+    // COST-AUTO Phase B: derive worst-path bounds for dimensions left open
+    // (or written `<= auto`), materialise them into `CoreFn.cost` before
+    // hashing, and judge derived impl bounds against their traits.
+    let (synth_diags, synth_bounds) = crate::cost::synthesize(
+        &mut lowered.funcs,
+        &flat,
+        config.shape.kind == lattice_ast::manifest::PackageKind::Lib,
+    );
+    ex.diagnostics.extend(synth_diags);
+    check_synthesized_impls(
+        &flat_items,
+        &types,
+        config.providers_strict,
+        &derived,
+        &synth_bounds,
+        &mut ex.diagnostics,
+    );
     ex.diagnostics
         .extend(crate::cost::check_core(&lowered.funcs, &flat));
 
@@ -884,7 +895,7 @@ fn cost_dim_name(dim: CostDim) -> &'static str {
 
 /// Parameter name → position over the whole parameter list (self included),
 /// for position-based atom keys.
-fn param_positions(params: &[Param]) -> BTreeMap<String, usize> {
+pub(crate) fn param_positions(params: &[Param]) -> BTreeMap<String, usize> {
     let mut out = BTreeMap::new();
     for (i, param) in params.iter().enumerate() {
         let name = match &param.kind {
@@ -963,10 +974,10 @@ fn rewrite_param_positions(expr: &Expr, positions: &BTreeMap<String, usize>) -> 
 /// atom — Block 4 atomised the product whole and refused equal bounds.
 /// Anything still undecomposed — a call, a division, a cast — is one atom
 /// keyed by its whole rewritten text.
-#[derive(Clone)]
-struct PolyBound {
-    constant: i128,
-    terms: BTreeMap<Vec<String>, i128>,
+#[derive(Clone, PartialEq)]
+pub(crate) struct PolyBound {
+    pub(crate) constant: i128,
+    pub(crate) terms: BTreeMap<Vec<String>, i128>,
 }
 
 /// Expansion caps: past them the comparison is undecidable here and the
@@ -975,18 +986,18 @@ const POLY_MAX_DEGREE: usize = 8;
 const POLY_MAX_TERMS: usize = 256;
 
 impl PolyBound {
-    fn constant(v: i128) -> Self {
+    pub(crate) fn constant(v: i128) -> Self {
         PolyBound {
             constant: v,
             terms: BTreeMap::new(),
         }
     }
 
-    fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         self.constant == 0 && self.terms.is_empty()
     }
 
-    fn add_term(&mut self, mono: Vec<String>, coeff: i128) -> Option<()> {
+    pub(crate) fn add_term(&mut self, mono: Vec<String>, coeff: i128) -> Option<()> {
         let entry = self.terms.entry(mono.clone()).or_insert(0);
         *entry = entry.checked_add(coeff)?;
         if *entry == 0 {
@@ -995,7 +1006,7 @@ impl PolyBound {
         Some(())
     }
 
-    fn absorb(&mut self, other: &PolyBound, sign: i128) -> Option<()> {
+    pub(crate) fn absorb(&mut self, other: &PolyBound, sign: i128) -> Option<()> {
         self.constant = self
             .constant
             .checked_add(other.constant.checked_mul(sign)?)?;
@@ -1006,7 +1017,7 @@ impl PolyBound {
         Some(())
     }
 
-    fn scale(&mut self, k: i128) -> Option<()> {
+    pub(crate) fn scale(&mut self, k: i128) -> Option<()> {
         self.constant = self.constant.checked_mul(k)?;
         for coeff in self.terms.values_mut() {
             *coeff = coeff.checked_mul(k)?;
@@ -1015,7 +1026,7 @@ impl PolyBound {
         Some(())
     }
 
-    fn mul(&mut self, other: &PolyBound) -> Option<()> {
+    pub(crate) fn mul(&mut self, other: &PolyBound) -> Option<()> {
         let mut out = PolyBound::constant(self.constant.checked_mul(other.constant)?);
         for (mono, coeff) in &self.terms {
             out.add_term(mono.clone(), coeff.checked_mul(other.constant)?)?;
@@ -1043,7 +1054,7 @@ impl PolyBound {
 
     /// The linear reading `(constant, atom → coefficient)`, if every
     /// monomial has degree ≤ 1.
-    fn linear_part(&self) -> Option<(i128, BTreeMap<String, i128>)> {
+    pub(crate) fn linear_part(&self) -> Option<(i128, BTreeMap<String, i128>)> {
         let mut terms = BTreeMap::new();
         for (mono, coeff) in &self.terms {
             if mono.len() != 1 {
@@ -1096,7 +1107,7 @@ fn poly_of(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<PolyBound
 
 /// Expand a bound expression into a polynomial; `None` only past the caps
 /// or on overflow — shapes with no integer reading are not decided here.
-fn poly_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<PolyBound> {
+pub(crate) fn poly_bound(expr: &Expr, positions: &BTreeMap<String, usize>) -> Option<PolyBound> {
     match &expr.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(PolyBound::constant(*value)),
         ExprKind::Binary {
@@ -1768,8 +1779,34 @@ fn bound_witness(
     let trait_pos = param_positions(trait_params);
     let li = poly_bound(&ib.expr, &impl_pos)?;
     let lt = poly_bound(&tb.expr, &trait_pos)?;
+    bound_witness_poly(
+        &li,
+        &lt,
+        impl_params,
+        trait_params,
+        impl_requires,
+        trait_requires,
+        dim_name,
+    )
+}
+
+/// The witness half of `bound_witness`, over already-read polynomials: the
+/// synthesised-bound comparison (COST-AUTO Phase B) judges a derived impl
+/// bound against its trait with the same entailment machinery.
+#[allow(clippy::too_many_arguments)]
+fn bound_witness_poly(
+    li: &PolyBound,
+    lt: &PolyBound,
+    impl_params: &[Param],
+    trait_params: &[Param],
+    impl_requires: &[Expr],
+    trait_requires: &[Expr],
+    dim_name: &str,
+) -> Option<(String, String)> {
+    let impl_pos = param_positions(impl_params);
+    let trait_pos = param_positions(trait_params);
     let mut d = li.clone();
-    d.absorb(&lt, -1)?;
+    d.absorb(lt, -1)?;
     if d.is_zero() {
         return None;
     }
@@ -1794,8 +1831,8 @@ fn bound_witness(
     if opaque {
         return opaque_witness(
             &d,
-            &li,
-            &lt,
+            li,
+            lt,
             &forms,
             &linear,
             impl_requires,
@@ -1821,8 +1858,8 @@ fn bound_witness(
             match fm_decide(h.unwrap(), *d_constant, d_terms) {
                 FmOutcome::Entailed => return None,
                 FmOutcome::Countermodel(point) if d_plain && h_plain => {
-                    let impl_val = eval_poly(&li, &point)?;
-                    let trait_val = eval_poly(&lt, &point)?;
+                    let impl_val = eval_poly(li, &point)?;
+                    let trait_val = eval_poly(lt, &point)?;
                     let rendered: Vec<String> = point
                         .iter()
                         .filter(|(_, v)| **v != 0)
@@ -1957,19 +1994,14 @@ fn bound_witness(
 /// unit question (D-01) blocks declared-vs-body checking, which is a
 /// different, still-open pass.
 ///
-/// An impl declaring nothing on a dimension the trait bounds is accepted in
-/// the open profile — the status quo, and how every derived impl is written
-/// (the generator synthesises its costs per §12.2 instead of declaring
-/// them). Under `[quality] providers = "strict"` the omission is refused for
-/// hand-written impls: strict is where a declaration must match the contract
-/// it signs (the trait side is enforced there too — `effects::check_provides`
-/// for provider traits). A contradiction between two declarations is wrong
-/// in any profile, so the widening refusal is unconditional; the omission
-/// refusal is strict-only, because omission is the corpus-wide norm.
+/// An impl declaring nothing on a dimension the trait bounds is judged by
+/// `check_synthesized_impls` after cost synthesis (COST-AUTO Phase B): a
+/// derived bound that fits is accepted like a declaration, and the strict
+/// omission refusal lives there. A contradiction between two declarations
+/// is wrong in any profile, so the widening refusal here is unconditional.
 fn impl_cost_fits_trait(
     items: &[Item],
     types: &TypeTable,
-    strict: bool,
     derived: &BTreeSet<(String, String)>,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -1985,7 +2017,7 @@ fn impl_cost_fits_trait(
             continue;
         };
         let owner = lattice_expand_head(&imp.self_ty);
-        let is_derived = derived.contains(&(owner.clone(), trait_name.to_string()));
+        let _is_derived = derived.contains(&(owner.clone(), trait_name.to_string()));
         for it in &imp.items {
             let lattice_ast::surface::ImplItem::Fn(decl) = it else {
                 continue;
@@ -2006,11 +2038,131 @@ fn impl_cost_fits_trait(
                 };
                 let trait_text = crate::lower::expr_text(&tb.expr);
                 let impl_bound = impl_bounds.iter().find(|(d, _)| d == dim).map(|(_, b)| b);
-                match impl_bound {
-                    Some(ib) => {
-                        if let Some((clause, counterexample)) = bound_witness(
-                            ib,
-                            tb,
+                if let Some(ib) = impl_bound {
+                    if let Some((clause, counterexample)) = bound_witness(
+                        ib,
+                        tb,
+                        &decl.params,
+                        &tsig.params,
+                        &decl.clauses.requires,
+                        &tsig.clauses.requires,
+                        dim_name,
+                    ) {
+                        let mut diagnostic = Diagnostic::new(
+                            ErrorCode::Cost,
+                            ib.expr.span,
+                            format!(
+                                "`{owner}` declares a `{dim_name}` bound for \
+                                     `{trait_name}::{method}` wider than the trait's \
+                                     `{dim_name} {trait_op} {trait_text}` — {clause}: an \
+                                     impl may narrow a trait bound, never widen it, \
+                                     because callers budget against the trait's \
+                                     declaration (§4.7)",
+                                method = decl.name.name
+                            ),
+                        )
+                        .with_subcode("COST_EXCEEDS_TRAIT")
+                        .with_counterexample(counterexample);
+                        diagnostic.goal = Some(format!(
+                            "`{dim_name}` of `{owner}::{}` must fit `{trait_name}`'s bound",
+                            decl.name.name
+                        ));
+                        out.push(diagnostic);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Synthesised impl bounds against their traits (COST-AUTO §4), judged
+/// after synthesis because reading a derived bound needs the lowered body:
+/// a derived bound wider than the trait's is `E4007/COST_EXCEEDS_TRAIT`
+/// exactly like a declared one, and under `[quality] providers = "strict"`
+/// a dimension the impl neither declared nor synthesised is
+/// `IMPL_COST_MISSING` (hand-written impls only; the generator's derived
+/// impls are judged by the widening rule alone).
+#[allow(clippy::too_many_arguments)]
+fn check_synthesized_impls(
+    items: &[Item],
+    types: &TypeTable,
+    strict: bool,
+    derived: &BTreeSet<(String, String)>,
+    synth: &[crate::cost::SynthesizedFn],
+    out: &mut Vec<Diagnostic>,
+) {
+    fn is_auto(e: &Expr) -> bool {
+        matches!(&e.kind, ExprKind::Path { path, .. }
+            if path.segments.len() == 1 && path.segments[0].name == "auto")
+    }
+    let synth_by_name: BTreeMap<&str, &crate::cost::SynthesizedFn> =
+        synth.iter().map(|s| (s.name.as_str(), s)).collect();
+    for item in items {
+        let ItemKind::Impl(imp) = &item.kind else {
+            continue;
+        };
+        let Some((path, _, _)) = &imp.trait_ref else {
+            continue;
+        };
+        let trait_name = path.segments.last().map(|s| s.name.as_str()).unwrap_or("");
+        let Some(trait_sigs) = types.trait_methods.get(trait_name) else {
+            continue;
+        };
+        let owner = lattice_expand_head(&imp.self_ty);
+        let is_derived = derived.contains(&(owner.clone(), trait_name.to_string()));
+        for it in &imp.items {
+            let lattice_ast::surface::ImplItem::Fn(decl) = it else {
+                continue;
+            };
+            let Some(tsig) = trait_sigs.get(&decl.name.name) else {
+                continue;
+            };
+            // Derived impls are the generator's responsibility (§12.2), not
+            // the synthesiser's: their bodies were never written against the
+            // trait bound, so judging a derived bound here would refuse the
+            // compiler's own generated code (e.g. a derived `Free::free`
+            // over two fields against a trait that promises one step).
+            if is_derived {
+                continue;
+            }
+            let impl_bounds = bounds_by_dim(&decl.clauses.cost);
+            let core_name = format!("{owner}::{}", decl.name.name);
+            for (dim, tb) in bounds_by_dim(&tsig.clauses.cost) {
+                // An explicitly declared dimension was already judged
+                // against the trait on the surface; `<= auto` at the trait
+                // is refused on the trait itself (E4008), not here.
+                let declared = impl_bounds
+                    .iter()
+                    .find(|(d, _)| *d == dim)
+                    .map(|(_, b)| &b.expr)
+                    .is_some_and(|e| !is_auto(e));
+                if declared || is_auto(&tb.expr) {
+                    continue;
+                }
+                let dim_name = cost_dim_name(dim);
+                let sdim = match dim {
+                    CostDim::Time => crate::cost::SynthDim::Time,
+                    CostDim::Work => crate::cost::SynthDim::Work,
+                    CostDim::Mem => crate::cost::SynthDim::Mem,
+                    CostDim::Model => continue,
+                };
+                let trait_op = match tb.op {
+                    lattice_ast::surface::CostOp::Le => "<=",
+                    lattice_ast::surface::CostOp::Eq => "=",
+                };
+                let trait_text = crate::lower::expr_text(&tb.expr);
+                let derived_bound = synth_by_name
+                    .get(core_name.as_str())
+                    .and_then(|s| s.get(sdim));
+                match derived_bound {
+                    Some(p) => {
+                        let trait_pos = param_positions(&tsig.params);
+                        let Some(lt) = poly_bound(&tb.expr, &trait_pos) else {
+                            continue;
+                        };
+                        if let Some((clause, counterexample)) = bound_witness_poly(
+                            p,
+                            &lt,
                             &decl.params,
                             &tsig.params,
                             &decl.clauses.requires,
@@ -2019,15 +2171,15 @@ fn impl_cost_fits_trait(
                         ) {
                             let mut diagnostic = Diagnostic::new(
                                 ErrorCode::Cost,
-                                ib.expr.span,
+                                decl.name.span,
                                 format!(
-                                    "`{owner}` declares a `{dim_name}` bound for \
-                                     `{trait_name}::{method}` wider than the trait's \
+                                    "`{owner}` derives a `{dim_name}` bound for \
+                                     `{trait_name}::{}` wider than the trait's \
                                      `{dim_name} {trait_op} {trait_text}` — {clause}: an \
                                      impl may narrow a trait bound, never widen it, \
-                                     because callers budget against the trait's \
-                                     declaration (§4.7)",
-                                    method = decl.name.name
+                                     derived or declared, because callers budget \
+                                     against the trait's declaration (§4.7, COST-AUTO §4)",
+                                    decl.name.name
                                 ),
                             )
                             .with_subcode("COST_EXCEEDS_TRAIT")
@@ -2044,13 +2196,13 @@ fn impl_cost_fits_trait(
                             ErrorCode::Cost,
                             decl.name.span,
                             format!(
-                                "`{owner}::{}` declares no `{dim_name}` bound, but                                  `{trait_name}::{}` promises `{dim_name} {trait_op}                                  {trait_text}`: under `[quality] providers = \"strict\"`                                  an impl must declare every bound its trait declares, so                                  the contract callers budget against is the one the impl                                  signed (§4.7)",
+                                "`{owner}::{}` neither declares nor synthesises a                                  `{dim_name}` bound, but `{trait_name}::{}` promises                                  `{dim_name} {trait_op} {trait_text}`: under                                  `[quality] providers = \"strict\"` an impl must                                  resolve every bound its trait declares, by declaration                                  or derivation, so the contract callers budget                                  against is the one the impl signed (§4.7, COST-AUTO §4)",
                                 decl.name.name, decl.name.name
                             ),
                         )
                         .with_subcode("IMPL_COST_MISSING");
                         diagnostic.goal = Some(format!(
-                            "`{owner}::{}` must declare a `{dim_name}` bound fitting the trait",
+                            "`{owner}::{}` must resolve a `{dim_name}` bound fitting the trait",
                             decl.name.name
                         ));
                         out.push(diagnostic);

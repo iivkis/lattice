@@ -42,6 +42,40 @@ fn text(o: &Output) -> String {
     )
 }
 
+fn view(name: &str, src: &str) -> String {
+    let dir: PathBuf =
+        lattice_tool::scratch::base().join(format!("lat-cost-view-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path: PathBuf = dir.join(format!("{name}.lat"));
+    std::fs::write(&path, src).unwrap();
+    let o = Command::new(BIN)
+        .args(["view", path.to_str().unwrap()])
+        .output()
+        .expect("run lat view");
+    text(&o)
+}
+
+/// The `fn <name>(…)` line of `lat view`, for cost assertions.
+fn view_line(out: &str, name: &str) -> String {
+    out.lines()
+        .find(|l| l.starts_with(&format!("fn {name}(")))
+        .unwrap_or_else(|| panic!("no view line for {name}: {out}"))
+        .to_string()
+}
+
+/// The integer in `dim <= N` on a view line (bounds here are constants).
+fn view_const(line: &str, dim: &str) -> i64 {
+    let at = line
+        .find(&format!("{dim} <= "))
+        .unwrap_or_else(|| panic!("no `{dim}` bound on view line: {line}"));
+    let rest = &line[at + dim.len() + 4..];
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
 /// Every refusal in `out`, as `E4007/COST_UNBOUNDED` lines.
 fn refusals(out: &str) -> Vec<&str> {
     out.lines()
@@ -356,14 +390,31 @@ fn project(tag: &str, quality_toml: &str, src: &str) -> PathBuf {
 
 #[test]
 fn strict_requires_the_impl_to_declare_what_the_trait_declares() {
-    let p = project(
-        "strict-impl-missing",
-        "providers = \"strict\"",
-        &trait_program("eff()"),
+    // COST-AUTO §4: strict wants the dimension *resolved* — declared or
+    // synthesised. A body the synthesiser cannot price (a loop with no
+    // readable measure) is therefore still IMPL_COST_MISSING.
+    let src = trait_program("eff()").replace(
+        "    self.x\n  }\n}",
+        "    let mut i = 0u64;\n    while i < n { i = i + 1u64; }\n    i\n  }\n}",
     );
+    let p = project("strict-impl-missing", "providers = \"strict\"", &src);
     let out = text(&run_check(&p));
     assert!(out.contains("E4007/IMPL_COST_MISSING"), "{out}");
     assert!(out.contains("`time`"), "{out}");
+}
+
+#[test]
+fn strict_accepts_an_impl_whose_bound_synthesises() {
+    // The trivially-priced body (`self.x`) synthesises a constant bound, so
+    // under strict the dimension resolves without a declaration.
+    let p = project(
+        "strict-impl-synthesised",
+        "providers = \"strict\"",
+        &trait_program("eff()"),
+    );
+    let o = run_check(&p);
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
 }
 
 #[test]
@@ -733,4 +784,196 @@ fn an_honest_constant_bound_passes() {
         "pub fn two(x: u64) -> u64 eff() cost(time <= 10, work <= 10, mem = 0) { x + 1u64 }\n";
     let o = check("honest-constant", src);
     assert!(o.status.success(), "{}", text(&o));
+}
+
+// ---------------------------------------------------------------------------
+// COST-AUTO Phase B: synthesis. An omitted dimension (or `<= auto`) is
+// derived by worst-path synthesis over the lowered body and materialised
+// into the Core cost; `= auto` is refused; a boundary that stays ⊤ is
+// E4008; derived impl bounds are judged against their traits.
+// ---------------------------------------------------------------------------
+
+const SUM_LOOP: &str = "pub fn sum(n: u64) -> u64\n\
+                        \x20 requires n <= 1000\n\
+                        \x20 {eff}\n\
+                        {\n\
+                        \x20 let mut i = 0u64;\n\
+                        \x20 let mut acc = 0u64;\n\
+                        \x20 while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {\n\
+                        \x20   acc = acc + i;\n\
+                        \x20   i = i + 1u64;\n\
+                        \x20 }\n\
+                        \x20 acc\n\
+                        }\n";
+
+#[test]
+fn an_omitted_cost_is_synthesised_from_the_measure() {
+    let src = SUM_LOOP.replace("{eff}", "eff()");
+    let o = check("synth-omitted", &src);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = view_line(&view("synth-omitted", &src), "sum");
+    assert!(&line.contains("cost(time <="), "{line}");
+    assert!(
+        view_const(&line, "time") > 1000,
+        "the loop is priced: {line}"
+    );
+    assert_eq!(
+        view_const(&line, "mem"),
+        0,
+        "no allocation, no bytes: {line}"
+    );
+}
+
+#[test]
+fn le_auto_is_synthesised_and_never_survives_into_core() {
+    let src = SUM_LOOP.replace(
+        "{eff}",
+        "eff() cost(time <= auto, work <= auto, mem <= auto)",
+    );
+    let line = view_line(&view("synth-le-auto", &src), "sum");
+    assert!(&line.contains("cost(time <="), "{line}");
+    assert!(
+        !&line.contains("auto"),
+        "the word itself must not materialise: {line}"
+    );
+}
+
+#[test]
+fn eq_auto_is_refused_at_the_token() {
+    let src = "pub fn f(x: u64) -> u64 eff() cost(time = auto) { x }\n";
+    let o = check("synth-eq-auto", src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("E1002"), "{t}");
+    assert!(t.contains("`<= auto`"), "{t}");
+}
+
+#[test]
+fn an_export_whose_measure_does_not_read_is_e4008() {
+    let src = "#[export(\"drain\")]\n\
+               pub fn drain(n: u64) -> u64\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 let mut i = 0u64;\n\
+               \x20 while i < n { i = i + 1u64; }\n\
+               \x20 i\n\
+               }\n";
+    let o = check("synth-export-top", src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("E4008/COST_UNDERIVABLE"), "{t}");
+    assert!(t.contains("`drain`"), "{t}");
+}
+
+#[test]
+fn recursion_without_a_declared_bound_anywhere_stays_silent_top() {
+    // A private/app function with no derivable bound claims nothing: no
+    // E4008 (not a boundary), no materialised number.
+    let src = "pub fn fib(n: u64) -> u64\n\
+               \x20 requires n <= 90\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 if n <= 1u64 { n } else { fib(n - 1u64) + fib(n - 2u64) }\n\
+               }\n";
+    let o = check("synth-rec-top", src);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = view_line(&view("synth-rec-top", src), "fib");
+    assert!(
+        !&line.contains("cost("),
+        "nothing derived, nothing claimed: {line}"
+    );
+}
+
+fn trait_loop(trait_cost: &str) -> String {
+    format!(
+        "pub trait T {{\n\
+         \x20 fn m(&self, n: u64) -> u64\n\
+         \x20   eff() cost({trait_cost});\n\
+         }}\n\
+         pub struct P {{ pub x: u64 }}\n\
+         impl T for P {{\n\
+         \x20 fn m(&self, n: u64) -> u64\n\
+         \x20   requires n <= 900\n\
+         \x20   eff()\n\
+         \x20 {{\n\
+         \x20   let mut i = 0u64;\n\
+         \x20   let mut acc = 0u64;\n\
+         \x20   while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {{\n\
+         \x20     acc = acc + i;\n\
+         \x20     i = i + 1u64;\n\
+         \x20   }}\n\
+         \x20   acc + self.x\n\
+         \x20 }}\n\
+         }}\n"
+    )
+}
+
+#[test]
+fn a_synthesised_impl_bound_wider_than_the_trait_is_refused() {
+    let src = trait_loop("time <= 10, work <= 10, mem = 0");
+    let o = check("synth-trait-wide", &src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("E4007/COST_EXCEEDS_TRAIT"), "{t}");
+    assert!(t.contains("`time` of `P::m` must fit"), "{t}");
+}
+
+#[test]
+fn a_synthesised_impl_bound_inside_the_trait_passes() {
+    let src = trait_loop("time <= 100000, work <= 100000, mem = 0");
+    let o = check("synth-trait-fits", &src);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = view_line(&view("synth-trait-fits", &src), "P::m");
+    assert!(
+        &line.contains("cost(time <="),
+        "derived, then checked: {line}"
+    );
+}
+
+#[test]
+fn a_trait_method_without_a_declared_bound_is_e4008() {
+    // A trait method has no body to synthesise from.
+    let src = "pub trait T {\n\
+               \x20 fn m(&self, n: u64) -> u64\n\
+               \x20   eff();\n\
+               }\n\
+               pub struct P { pub x: u64 }\n\
+               impl T for P {\n\
+               \x20 fn m(&self, n: u64) -> u64 eff() { self.x }\n\
+               }\n";
+    let o = check("synth-trait-method", src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("E4008/COST_UNDERIVABLE"), "{t}");
+    assert!(t.contains("trait method `m`"), "{t}");
+}
+
+#[test]
+fn par_time_is_the_dearest_lane_not_the_sum() {
+    let src = "pub fn lane(n: u64) -> u64\n\
+               \x20 requires n <= 100\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 let mut i = 0u64;\n\
+               \x20 let mut acc = 0u64;\n\
+               \x20 while i < n with (i = 0) meas (n - i, LINEAR) inv (i <= n) {\n\
+               \x20   acc = acc + i;\n\
+               \x20   i = i + 1u64;\n\
+               \x20 }\n\
+               \x20 acc\n\
+               }\n\
+               pub fn both(n: u64) -> u64\n\
+               \x20 requires n <= 100\n\
+               \x20 eff()\n\
+               {\n\
+               \x20 let (a, b) = par { let a = lane(n); || let b = lane(n); };\n\
+               \x20 a + b\n\
+               }\n";
+    let o = check("synth-par", src);
+    assert!(o.status.success(), "{}", text(&o));
+    let line = view_line(&view("synth-par", src), "both");
+    let time = view_const(&line, "time");
+    let work = view_const(&line, "work");
+    assert!(time < work, "parallel time < total work: {line}");
+    assert!(time >= 1024, "the spawn axiom is in there: {line}");
 }

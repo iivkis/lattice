@@ -171,37 +171,39 @@ fn examples_check(stdlib: &Path, index: &Index) -> Check {
     }
 }
 
-/// `eff(...)` and all three `cost` dimensions are declared. A missing dimension
-/// is a hole in the contract, not a default: §4.7 gives no meaning to an
-/// omitted one.
+/// `eff(...)` is declared, and every cost dimension resolves — explicitly,
+/// or by synthesis (COST-AUTO §4): a missing dimension or a written
+/// `time <= auto` is a derivation the checker owes, not a hole. Whether the
+/// derivation exists is `lat check`'s question (E4008 at a `pub` lib
+/// boundary); this audit, which reads one file at a time, can only count
+/// how much of the library the synthesiser carries, and print the number.
 fn clause_declarations(functions: &[&Entry]) -> Check {
     let mut bad = Vec::new();
+    let mut synthesised = 0usize;
     for entry in functions {
         let mut problems = Vec::new();
         if entry.eff.is_none() {
             problems.push("no `eff(...)`");
         }
         for dim in ["time", "work", "mem"] {
-            if !entry.cost.iter().any(|(d, _)| d == dim) {
-                problems.push(match dim {
-                    "time" => "no `time` bound",
-                    "work" => "no `work` bound",
-                    _ => "no `mem` bound",
-                });
+            match entry.cost.iter().find(|(d, _)| d == dim) {
+                Some((_, text)) if text.trim() == "auto" => synthesised += 1,
+                Some(_) => {}
+                None => synthesised += 1,
             }
         }
         if !problems.is_empty() {
             bad.push(format!("{}: {}", entry.path(), problems.join(", ")));
         }
     }
+    let total = functions.len();
     Check {
         id: "stdlib-clauses",
-        claim: "every public function declares `eff` and `cost(time, work, mem)` (§4.7)".into(),
+        claim: "every public function declares `eff` and resolves `cost(time, work, mem)` — explicitly or by synthesis (§4.7, COST-AUTO §4)".into(),
         ok: bad.is_empty(),
         detail: if bad.is_empty() {
             format!(
-                "{} functions, all with an effect set and a cost triple",
-                functions.len()
+                "{total} functions, all with an effect set and a resolved cost triple ({synthesised} dimensions synthesised)"
             )
         } else {
             format!(

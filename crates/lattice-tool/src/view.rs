@@ -9,6 +9,16 @@ pub fn ssmf_view(p: &CoreProgram) -> String {
     let mut out = String::new();
     for (fi, f) in p.functions.iter().enumerate() {
         out.push_str(&format!("fn y{fi} {} #{}:\n", f.name, f.hash.short()));
+        if !f.cost.is_empty() {
+            out.push_str(&format!(
+                "  cost({})\n",
+                f.cost
+                    .iter()
+                    .map(|(d, t)| format!("{d} <= {t}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         let mut region_names: BTreeMap<u32, String> = BTreeMap::new();
         for (i, r) in f.regions.iter().enumerate() {
             region_names.insert(r.id, format!("y{i}"));

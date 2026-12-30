@@ -517,3 +517,26 @@ fn heads(c: bool, e: E, n: u64) -> u64 {
 "#,
     );
 }
+
+/// COST-AUTO §4: `= auto` is refused at the token — a synthesised bound is an
+/// upper estimate, never an exact value. `<= auto` parses clean.
+#[test]
+fn eq_auto_is_refused_and_le_auto_is_grammatical() {
+    let bad =
+        lattice_parser::parse_program(0, "pub fn f(x: u64) -> u64 eff() cost(time = auto) { x }");
+    assert!(
+        bad.diagnostics
+            .iter()
+            .any(|d| d.code == lattice_ast::diag::ErrorCode::Parse
+                && d.message.contains("`<= auto`")),
+        "expected the E1002 refusal: {:?}",
+        bad.diagnostics
+    );
+    let good =
+        lattice_parser::parse_program(0, "pub fn f(x: u64) -> u64 eff() cost(time <= auto) { x }");
+    assert!(
+        good.diagnostics.is_empty(),
+        "`<= auto` must parse clean: {:?}",
+        good.diagnostics
+    );
+}

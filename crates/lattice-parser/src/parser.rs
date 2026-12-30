@@ -3458,6 +3458,19 @@ impl Parser {
                 CostOp::Le
             };
             let expr = self.parse_expr();
+            // COST-AUTO §4: `auto` is a request to synthesise the bound, so it
+            // is only meaningful under `<=`. `= auto` would pin the cost to an
+            // exact value nobody wrote, which is exactly the claim the
+            // synthesiser must refuse — say so here, at the token, instead of
+            // letting `auto` read as an ordinary identifier below.
+            if let ExprKind::Path { path, .. } = &expr.kind {
+                if path.segments.len() == 1 && path.segments[0].name == "auto" && op == CostOp::Eq {
+                    self.error(
+                        expr.span,
+                        "`= auto` is not a bound: `auto` asks the checker to                          synthesise the bound, and a synthesised bound is an                          upper estimate, never an exact value. Write `<= auto`",
+                    );
+                }
+            }
             bounds.push(CostBound { dim, op, expr });
             if !self.eat(Punct::Comma) {
                 break;
