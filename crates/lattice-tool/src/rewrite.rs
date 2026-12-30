@@ -11,12 +11,18 @@
 //!   (`lattice-expand/src/lower.rs::derived_body`, `DEVIATIONS.md` D-73): one
 //!   `ensures ret == e`, and no second definition. A contract that merely
 //!   *constrains* the result (`ret >= x`) is not a body, so nothing is replaced.
-//! * **A missing clause is written as `true`, never as something stronger.** The
-//!   absence of `requires`/`ensures` means exactly "no obligation"; writing
-//!   `true` makes that visible and changes nothing, which is why the rewritten
-//!   program must have the same SSMF and pass the same `lat check`. Anything
-//!   derived from the body's obligations would be a new claim (`docs/design/TYPES.md`
-//!   §3 D tier 2/3), and it is not this mode.
+//! * **A clause that is literally `true` is dropped, never a clause is
+//!   invented.** The absence of `requires`/`ensures` (and of a loop `inv`)
+//!   already means `true`, so a written `requires true` says nothing the
+//!   absence does not — it only costs a line. `--contracts` therefore removes
+//!   exactly those clauses (`requires true`, `ensures true`, a stream `inv
+//!   true`, a loop `inv(true)`) and leaves everything stronger untouched;
+//!   dropping one changes nothing, which is why the rewritten program must
+//!   have the same SSMF and pass the same `lat check`. Anything derived from
+//!   the body's obligations would be a new claim (`docs/design/TYPES.md` §3 D
+//!   tier 2/3), and it is not this mode. (Until 2026-12-30 this mode did the
+//!   opposite — it wrote the missing clauses as `true`; the author ruled the
+//!   lines noise, and the absence is the canonical spelling of `true`.)
 //!
 //! The rewrite is a pure function of `(source, options)`: no file system, no
 //! expansion, no solver. `lat format --check --derived --contracts` therefore
@@ -24,8 +30,8 @@
 //! twice answers "no" the second time.
 
 use lattice_ast::span::Span;
-use lattice_ast::surface::{BinOp, Block, ExprKind, FnDecl, ItemKind};
-use lattice_ast::tok::Token;
+use lattice_ast::surface::{BinOp, Block, Builtin, Expr, ExprKind, FnDecl, ItemKind, Lit, Stmt};
+use lattice_ast::tok::{Token, TokenKind};
 use lattice_expand::typeform::Kind;
 
 /// Which rewrites to apply.
@@ -33,7 +39,8 @@ use lattice_expand::typeform::Kind;
 pub struct Options {
     /// Replace a body that *is* the term its contract defines with `derived;`.
     pub derived: bool,
-    /// Write `requires true` / `ensures true` where the clause is absent.
+    /// Drop clauses that are literally `true` (`requires true`, `ensures
+    /// true`, `inv true`, `inv(true)`): their absence already means `true`.
     pub contracts: bool,
     /// Report the type normal form (`docs/design/TYPES.md` §3 B): composite type text
     /// over the token budget, and the same composite type written twice in one
@@ -53,12 +60,17 @@ impl Options {
 pub enum ChangeKind {
     /// A body was replaced by `derived;`.
     Derived,
-    /// A `requires true` line was inserted.
+    /// A `requires true` clause was dropped.
     Requires,
-    /// An `ensures true` line was inserted.
+    /// An `ensures true` clause was dropped.
     Ensures,
+    /// An `inv true` / `inv(true)` clause was dropped.
+    Inv,
     /// A repeated composite type was named once and its uses replaced.
     Alias,
+    /// Numeric literals were rewritten with scale suffixes (`--sizes`); the
+    /// change is recorded by the caller, which owns the token formatter pass.
+    Sizes,
 }
 
 impl ChangeKind {
@@ -67,7 +79,9 @@ impl ChangeKind {
             ChangeKind::Derived => "derived",
             ChangeKind::Requires => "requires",
             ChangeKind::Ensures => "ensures",
+            ChangeKind::Inv => "inv",
             ChangeKind::Alias => "alias",
+            ChangeKind::Sizes => "sizes",
         }
     }
 }
@@ -189,6 +203,7 @@ fn plan_fn(
     let name = decl.name.name.clone();
     // `derived;` is decided first: it replaces the body, and a body that is
     // replaced needs no clause of its own.
+    let mut body_replaced = false;
     if opts.derived && !decl.derived {
         match derivable(src, tokens, decl) {
             Ok(()) => {
@@ -202,6 +217,7 @@ fn plan_fn(
                     skipped.push(format!("{name}: body has no closing brace to replace"));
                     return;
                 };
+                body_replaced = true;
                 edits.push(Edit {
                     start: start as u32,
                     end: (start + close + 1) as u32,
@@ -222,65 +238,393 @@ fn plan_fn(
     if !opts.contracts {
         return;
     }
-    let mut lines: Vec<&'static str> = Vec::new();
-    if decl.clauses.requires.is_empty() {
-        lines.push("requires true");
+    plan_contract_trims(src, tokens, decl, body_replaced, edits, skipped);
+}
+
+/// `--contracts`: drop every clause that is literally `true` — `requires
+/// true`, `ensures true`, a stream header's `inv true`, a loop's `inv(true)`.
+/// Their absence already means `true`, so the clause says nothing and costs
+/// a line. A clause that is stronger than `true` (`requires x > 0`, even
+/// `requires true && x > 0`) is never touched: only the literal is trivial.
+fn plan_contract_trims(
+    src: &str,
+    tokens: &[Token],
+    decl: &FnDecl,
+    body_replaced: bool,
+    edits: &mut Vec<Edit>,
+    skipped: &mut Vec<String>,
+) {
+    let name = &decl.name.name;
+    for (kind, kw, exprs) in [
+        (ChangeKind::Requires, "requires", &decl.clauses.requires),
+        (ChangeKind::Ensures, "ensures", &decl.clauses.ensures),
+    ] {
+        for expr in exprs {
+            if !is_true(expr) {
+                continue;
+            }
+            match true_clause_removal(src, kw, expr.span) {
+                Some((a, b)) => edits.push(Edit {
+                    start: a,
+                    end: b,
+                    replacement: String::new(),
+                    changes: vec![Change {
+                        kind,
+                        line: line_of(src, a),
+                        function: name.clone(),
+                        why: format!(
+                            "`{kw} true` says what the absence of the clause already \
+                             means, so the line is dropped, not weakened"
+                        ),
+                    }],
+                }),
+                None => skipped.push(format!(
+                    "{name}: `{kw} true` left as written (clause span not recognised)"
+                )),
+            }
+        }
     }
-    if decl.clauses.ensures.is_empty() {
-        // A `derived;` function is defined by `ensures ret == e`; an empty
-        // `ensures true` would say nothing and is still a clause, so it is added
-        // only where it cannot confuse the definition (it never can: `true` is
-        // not a definition), and the order stays requires-then-ensures.
-        lines.push("ensures true");
+    // A `stream fn` header's `inv <expr>` — the parser reads it and does not
+    // retain it on `FnDecl`, so its trivial form is found on the token stream
+    // before the clauses proper.
+    if decl.is_stream {
+        if let Some((a, b)) = stream_inv_true_removal(src, tokens, decl) {
+            edits.push(Edit {
+                start: a,
+                end: b,
+                replacement: String::new(),
+                changes: vec![Change {
+                    kind: ChangeKind::Inv,
+                    line: line_of(src, a),
+                    function: name.clone(),
+                    why: "`inv true` says what having no `inv` already means, so                           the line is dropped, not weakened"
+                        .to_string(),
+                }],
+            });
+        }
     }
-    if lines.is_empty() {
-        return;
+    // Loop invariants live in the body; a body replaced by `derived;` above
+    // takes its `inv(true)` with it, and the two edits would overlap.
+    if !body_replaced {
+        let mut spans = Vec::new();
+        collect_inv_true_block(&decl.body, &mut spans);
+        for span in spans {
+            match loop_inv_removal(src, span) {
+                Some((a, b)) => edits.push(Edit {
+                    start: a,
+                    end: b,
+                    replacement: String::new(),
+                    changes: vec![Change {
+                        kind: ChangeKind::Inv,
+                        line: line_of(src, a),
+                        function: name.clone(),
+                        why: "`inv(true)` says what having no `inv` already means,                               so it is dropped, not weakened"
+                            .to_string(),
+                    }],
+                }),
+                None => skipped.push(format!(
+                    "{name}: `inv(true)` left as written (clause span not recognised)"
+                )),
+            }
+        }
     }
-    let Some(at) = clause_anchor(
-        src,
-        decl,
-        lines.len() == 1 && lines[0].starts_with("ensures"),
-    ) else {
-        skipped.push(format!(
-            "{name}: clause anchor not found, contracts left as written"
-        ));
-        return;
-    };
-    let indent = format!("{}  ", leading_ws(src, decl.span.start));
-    let mut replacement = String::new();
-    for l in &lines {
-        replacement.push_str(&indent);
-        replacement.push_str(l);
-        replacement.push('\n');
+}
+
+/// `true`, the literal — `(true)` too, since the parser keeps no parenthesis
+/// node. `true && …` is a conjunction somebody wrote on purpose; it stays.
+fn is_true(expr: &Expr) -> bool {
+    matches!(expr.kind, ExprKind::Lit(Lit::Bool(true)))
+}
+
+/// The byte range to delete for a `requires true` / `ensures true` clause:
+/// from the keyword to the end of `true`, expanded to the whole line when the
+/// clause is alone on it.
+fn true_clause_removal(src: &str, kw: &str, expr: Span) -> Option<(u32, u32)> {
+    let upto = src.get(..expr.start as usize)?.trim_end();
+    let kw_start = upto.len().checked_sub(kw.len())?;
+    if !upto.ends_with(kw) || !ident_boundary_before(src, kw_start) {
+        return None;
     }
-    let mut changes = Vec::new();
-    for l in &lines {
-        let (kind, why) = if l.starts_with("requires") {
-            (
-                ChangeKind::Requires,
-                "no `requires` clause is written; its absence already means `true`, and \
-                 the contract is now visible",
-            )
-        } else {
-            (
-                ChangeKind::Ensures,
-                "no `ensures` clause is written; its absence already means `true`, and \
-                 the contract is now visible",
-            )
-        };
-        changes.push(Change {
-            kind,
-            line: line_of(src, at),
-            function: name.clone(),
-            why: why.to_string(),
-        });
+    removal_range(src, kw_start, expr.end as usize)
+}
+
+/// The byte range to delete for a loop `inv(true)`: the keyword, the
+/// parentheses and the literal, validated against the source text.
+fn loop_inv_removal(src: &str, expr: Span) -> Option<(u32, u32)> {
+    let after = src.get(expr.end as usize..)?;
+    let lead = after.len() - after.trim_start().len();
+    if !after[lead..].starts_with(')') {
+        return None;
     }
-    edits.push(Edit {
-        start: at,
-        end: at,
-        replacement,
-        changes,
-    });
+    let end = expr.end as usize + lead + 1;
+    let upto = src.get(..expr.start as usize)?.trim_end();
+    let upto = upto.strip_suffix('(')?.trim_end();
+    let kw_start = upto.len().checked_sub(3)?;
+    if !upto.ends_with("inv") || !ident_boundary_before(src, kw_start) {
+        return None;
+    }
+    removal_range(src, kw_start, end)
+}
+
+/// Does `kw_start` sit at a word boundary (the byte before it is not an
+/// identifier character, so the keyword is not the tail of a longer name)?
+fn ident_boundary_before(src: &str, kw_start: usize) -> bool {
+    match src[..kw_start].chars().next_back() {
+        None => true,
+        Some(c) => c != '_' && !c.is_alphanumeric(),
+    }
+}
+
+/// Expand `[start, end)` to the whole line (newline included) when nothing
+/// else is on it; otherwise delete the span plus one adjacent space, so a
+/// one-line header `fn f() requires true ensures …` keeps single spacing.
+fn removal_range(src: &str, start: usize, end: usize) -> Option<(u32, u32)> {
+    let line_start = src[..start].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = src[end..]
+        .find('\n')
+        .map(|i| end + i + 1)
+        .unwrap_or(src.len());
+    if src[line_start..start].trim().is_empty() && src[end..line_end].trim().is_empty() {
+        return Some((line_start as u32, line_end as u32));
+    }
+    let (mut a, mut b) = (start, end);
+    if src[b..].starts_with(' ') {
+        b += 1;
+    } else if a > 0 && src[..a].ends_with(' ') {
+        a -= 1;
+    }
+    Some((a as u32, b as u32))
+}
+
+/// A stream header's literal `inv true`, as a deletion range. The tokens must
+/// sit after the parameters and return type and before the body, adjacent
+/// except for whitespace — in that region `inv` followed directly by `true`
+/// can only be the header clause (a parameter, clause expression or call
+/// never spells that pair).
+fn stream_inv_true_removal(src: &str, tokens: &[Token], decl: &FnDecl) -> Option<(u32, u32)> {
+    let from = decl
+        .ret
+        .as_ref()
+        .map(|r| r.span.end)
+        .or_else(|| decl.params.last().map(|p| p.span.end))
+        .unwrap_or(decl.span.start);
+    let to = decl.body.span.start;
+    for pair in tokens.windows(2) {
+        let (a, b) = (&pair[0], &pair[1]);
+        if a.span.start < from || b.span.end > to {
+            continue;
+        }
+        let is_inv = matches!(&a.kind, TokenKind::Ident(s) if s == "inv");
+        if is_inv && matches!(b.kind, TokenKind::Bool(true)) {
+            if !src[a.span.end as usize..b.span.start as usize]
+                .trim()
+                .is_empty()
+            {
+                continue;
+            }
+            return removal_range(src, a.span.start as usize, b.span.end as usize);
+        }
+    }
+    None
+}
+
+/// Every loop/fold `inv` in `block` whose expression is literally `true`,
+/// collected over the whole body (a loop invariant can hide in any nested
+/// block, lane or closure). Proof terms hold no loops and are not walked.
+fn collect_inv_true_block(block: &Block, out: &mut Vec<Span>) {
+    for stmt in &block.stmts {
+        collect_inv_true_stmt(stmt, out);
+    }
+    if let Some(tail) = &block.tail {
+        collect_inv_true_expr(tail, out);
+    }
+}
+
+fn collect_inv_true_stmt(stmt: &Stmt, out: &mut Vec<Span>) {
+    match stmt {
+        Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::AssignPlace { value, .. } => {
+            collect_inv_true_expr(value, out)
+        }
+        Stmt::Assert { cond, .. } => collect_inv_true_expr(cond, out),
+        Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
+            for v in values {
+                collect_inv_true_expr(v, out);
+            }
+        }
+        Stmt::Next { assigns, .. } => {
+            for a in assigns {
+                collect_inv_true_expr(&a.value, out);
+            }
+        }
+        Stmt::Done { value, .. } | Stmt::Yield { value, .. } | Stmt::Stop { value, .. } => {
+            collect_inv_true_expr(value, out)
+        }
+        Stmt::Expr(e) | Stmt::Value(e) => collect_inv_true_expr(e, out),
+        Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
+    }
+}
+
+fn collect_inv_true_expr(expr: &Expr, out: &mut Vec<Span>) {
+    match &expr.kind {
+        ExprKind::Lit(_) | ExprKind::Path { .. } | ExprKind::SurfaceCall { .. } => {}
+        ExprKind::Array { elems } | ExprKind::Tuple(elems) => {
+            for e in elems {
+                collect_inv_true_expr(e, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => collect_inv_true_block(b, out),
+        ExprKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            collect_inv_true_expr(cond, out);
+            collect_inv_true_block(then_block, out);
+            if let Some(e) = else_block {
+                collect_inv_true_expr(e, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_inv_true_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_inv_true_expr(g, out);
+                }
+                collect_inv_true_block(&arm.body, out);
+            }
+        }
+        ExprKind::For {
+            lo,
+            hi,
+            state,
+            inv,
+            body,
+            ..
+        } => {
+            collect_inv_true_expr(lo, out);
+            collect_inv_true_expr(hi, out);
+            for s in state {
+                collect_inv_true_expr(&s.value, out);
+            }
+            collect_inv(inv.as_deref(), out);
+            collect_inv_true_block(body, out);
+        }
+        ExprKind::While {
+            cond,
+            state,
+            meas,
+            inv,
+            body,
+            else_block,
+            ..
+        } => {
+            collect_inv_true_expr(cond, out);
+            for s in state {
+                collect_inv_true_expr(&s.value, out);
+            }
+            if let Some((m, _)) = meas {
+                collect_inv_true_expr(m, out);
+            }
+            collect_inv(inv.as_deref(), out);
+            collect_inv_true_block(body, out);
+            if let Some(b) = else_block {
+                collect_inv_true_block(b, out);
+            }
+        }
+        ExprKind::Fold {
+            state,
+            meas,
+            inv,
+            body,
+            ..
+        } => {
+            for s in state {
+                collect_inv_true_expr(&s.value, out);
+            }
+            if let Some((m, _)) = meas {
+                collect_inv_true_expr(m, out);
+            }
+            collect_inv(inv.as_deref(), out);
+            collect_inv_true_block(body, out);
+        }
+        ExprKind::Par { lanes, .. } => {
+            for lane in lanes {
+                collect_inv_true_expr(&lane.value, out);
+            }
+        }
+        ExprKind::Closure { body, .. } => collect_inv_true_expr(body, out),
+        ExprKind::StructLit { fields, base, .. } => {
+            for f in fields {
+                collect_inv_true_expr(&f.value, out);
+            }
+            if let Some(b) = base {
+                collect_inv_true_expr(b, out);
+            }
+        }
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Cast { expr, .. }
+        | ExprKind::Propagate(expr)
+        | ExprKind::Await(expr) => collect_inv_true_expr(expr, out),
+        ExprKind::Binary { lhs, rhs, .. } | ExprKind::Implies { lhs, rhs, .. } => {
+            collect_inv_true_expr(lhs, out);
+            collect_inv_true_expr(rhs, out);
+        }
+        ExprKind::TryElse { expr, handler, .. } => {
+            collect_inv_true_expr(expr, out);
+            collect_inv_true_block(handler, out);
+        }
+        ExprKind::Call { callee, args } => {
+            collect_inv_true_expr(callee, out);
+            for a in args {
+                collect_inv_true_expr(a, out);
+            }
+        }
+        ExprKind::MethodCall {
+            recv, call_args, ..
+        } => {
+            collect_inv_true_expr(recv, out);
+            for a in call_args {
+                collect_inv_true_expr(a, out);
+            }
+        }
+        ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
+            collect_inv_true_expr(recv, out)
+        }
+        ExprKind::Index {
+            recv,
+            index,
+            range_end,
+            ..
+        } => {
+            collect_inv_true_expr(recv, out);
+            collect_inv_true_expr(index, out);
+            if let Some(Some(e)) = range_end {
+                collect_inv_true_expr(e, out);
+            }
+        }
+        ExprKind::Quantified { body, .. } => collect_inv_true_expr(body, out),
+        ExprKind::Builtin(b) => match b {
+            Builtin::Alloc { args } | Builtin::TryAlloc { args } => {
+                for a in args {
+                    collect_inv_true_expr(a, out);
+                }
+            }
+            Builtin::Send { value, within, .. } => {
+                collect_inv_true_expr(value, out);
+                if let Some(w) = within {
+                    collect_inv_true_expr(w, out);
+                }
+            }
+        },
+    }
+}
+
+fn collect_inv(inv: Option<&Expr>, out: &mut Vec<Span>) {
+    if let Some(e) = inv {
+        if is_true(e) {
+            out.push(e.span);
+        }
+    }
 }
 
 /// `Ok(())` when this function's body is exactly the term its contract defines.
@@ -338,54 +682,6 @@ fn is_ret(expr: &lattice_ast::surface::Expr) -> bool {
         }
         _ => false,
     }
-}
-
-/// The byte offset before which the missing clauses are inserted: the start of
-/// the first clause line that is not a `requires`/`ensures` — `eff`, `cost`,
-/// `where`, the body, or `derived;`.
-fn clause_anchor(src: &str, decl: &FnDecl, ensure_only: bool) -> Option<u32> {
-    let start = decl.span.start as usize;
-    let end = (decl.body.span.start as usize).max(start).min(src.len());
-    let mut line_start = start;
-    for (i, ch) in src[start..end].char_indices() {
-        if ch == '\n' {
-            let line_end = start + i;
-            let line = src[line_start..line_end].trim_start();
-            if starts_clause(line, ensure_only) {
-                return Some(line_start as u32);
-            }
-            line_start = line_end + 1;
-        }
-    }
-    // A one-line header: everything is on the `fn` line.
-    let line = src[line_start..end].trim_start();
-    if starts_clause(line, ensure_only) {
-        return Some(line_start as u32);
-    }
-    None
-}
-
-/// Where a missing clause goes: before the first clause line that must follow
-/// it. `requires` precedes `ensures`, so inserting `requires true` starts the
-/// clause region, while `ensures true` goes before `eff`/`cost`/the body.
-fn starts_clause(line: &str, ensure_only: bool) -> bool {
-    let keys: &[&str] = if ensure_only {
-        &["ensures", "eff", "cost", "where", "derived;", "{"]
-    } else {
-        &[
-            "requires", "ensures", "eff", "cost", "where", "derived;", "{",
-        ]
-    };
-    keys.iter().any(|k| line.starts_with(k))
-}
-
-fn leading_ws(src: &str, at: u32) -> String {
-    let at = at as usize;
-    let start = src[..at].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    src[start..at]
-        .chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect()
 }
 
 /// `docs/design/TYPES.md` §3 B: the forms the language spells without a name.
@@ -787,23 +1083,66 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_clause_is_written_as_true_and_never_stronger() {
-        let src = "pub fn id_u64(v: u64) -> u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  v\n}\n";
+    fn a_written_true_clause_is_dropped_and_absence_is_not_written() {
+        // `requires true` / `ensures true` say what absence already means, so
+        // `--contracts` drops the lines; a function with no clauses gets none.
+        let src = "pub fn id_u64(v: u64) -> u64\n  requires true\n  ensures true\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  v\n}\n\npub fn bare(v: u64) -> u64\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  v\n}\n";
         let out = rewrite(src, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
         assert_eq!(out.changes.len(), 2, "{:?}", out.changes);
+        assert_eq!(out.changes[0].kind, ChangeKind::Requires);
+        assert_eq!(out.changes[1].kind, ChangeKind::Ensures);
         assert!(
+            out.text.contains("pub fn id_u64(v: u64) -> u64\n  eff()"),
+            "{}",
             out.text
-                .contains("  requires true\n  ensures true\n  eff()"),
+        );
+        assert!(!out.text.contains("requires true"), "{}", out.text);
+        assert!(!out.text.contains("ensures true"), "{}", out.text);
+    }
+
+    #[test]
+    fn only_the_literal_true_is_dropped() {
+        // A conjunction that happens to start with `true` is a clause somebody
+        // wrote on purpose; so is every clause stronger than `true`.
+        let src = "pub fn at_least(x: u64) -> ret: u64\n  requires true && x <= 1000u64\n  ensures ret >= x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n";
+        let out = rewrite(src, CONTRACTS);
+        assert!(out.changes.is_empty(), "{:?}", out.changes);
+        assert_eq!(out.text, src);
+    }
+
+    #[test]
+    fn a_true_clause_on_a_one_line_header_is_dropped() {
+        let src = "pub fn f(x: u64) -> ret: u64 requires true ensures ret >= x eff() cost(time <= 1, work <= 1, mem = 0) { x }\n";
+        let out = rewrite(src, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
+        assert_eq!(out.changes.len(), 1, "{:?}", out.changes);
+        assert!(
+            out.text.contains("-> ret: u64 ensures ret >= x eff()"),
             "{}",
             out.text
         );
     }
 
     #[test]
-    fn requires_goes_before_ensures_when_only_ensures_is_written() {
-        let src = "pub fn at_least(x: u64) -> ret: u64\n  ensures ret >= x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n";
-        let out = rewrite(src, CONTRACTS);
-        assert_eq!(out.text, "pub fn at_least(x: u64) -> ret: u64\n  requires true\n  ensures ret >= x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n", "{}", out.text);
+    fn a_stream_inv_true_and_a_loop_inv_true_are_dropped() {
+        let stream = "pub stream fn step(n: u64) -> u64\n  state()\n  inv true\n  eff() cost(time <= 500000, work <= 500000, mem <= 131072)\n{\n  yield n;\n}\n";
+        let out = rewrite(stream, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
+        assert_eq!(out.changes.len(), 1, "{:?}", out.changes);
+        assert_eq!(out.changes[0].kind, ChangeKind::Inv);
+        assert!(out.text.contains("  state()\n  eff()"), "{}", out.text);
+
+        let fold = "pub fn first(xs: &Arr[u64, 4]) -> u64\n  eff() cost(time <= 9, work <= 9, mem = 0)\n{\n  fold (lo = 0)\n    meas(4 - lo, HALF) inv(true) init by lia\n  {\n    done xs[0];\n  }\n}\n";
+        let out = rewrite(fold, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
+        assert_eq!(out.changes.len(), 1, "{:?}", out.changes);
+        assert_eq!(out.changes[0].kind, ChangeKind::Inv);
+        assert!(
+            out.text.contains("meas(4 - lo, HALF) init by lia"),
+            "{}",
+            out.text
+        );
     }
 
     #[test]

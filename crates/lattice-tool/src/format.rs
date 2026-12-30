@@ -4,6 +4,13 @@
 //! change meaning: it decides only where whitespace goes. The rules are fixed and
 //! documented, which is what makes `format(format(x)) == format(x)` a property
 //! rather than a hope.
+//!
+//! The one exception is opt-in: `--sizes` also rewrites a numeric literal to
+//! its suffixed spelling (`1000` → `1K`, `1048576` → `1MiB`). That changes the
+//! literal's *text* but, by construction, never its value — the lexer scales
+//! the suffix back before any range check (`docs/design/COST-AUTO.md` §5), and
+//! the rewrite is refused unless the suffixed spelling denotes exactly the
+//! token's value again.
 
 use lattice_ast::tok::{Punct, Token, TokenKind};
 use lattice_parser::lex;
@@ -13,6 +20,14 @@ pub struct Formatted {
     pub text: String,
     /// Diagnostics the lexer produced (formatting still emits a maximal prefix).
     pub diagnostics: usize,
+}
+
+/// Options beyond whitespace: what the plain canonical form may also rewrite.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FormatOptions {
+    /// Write plain numbers with a scale suffix where one denotes the same
+    /// value: `1000` → `1K`, `1048576` → `1MiB` (`lat format --sizes`).
+    pub sizes: bool,
 }
 
 fn is_close(p: Punct) -> bool {
@@ -55,14 +70,94 @@ fn tight_right(p: Punct) -> bool {
     ) || p == Punct::LParen
 }
 
-fn spell(tok: &Token) -> Option<String> {
+/// The suffixed spelling of an integer token, when one denotes exactly its
+/// value (`--sizes`): the largest unit — binary byte units first, then the
+/// decimal powers of 1000 — that divides the value with a quotient below
+/// 1000. A non-integer quotient is never written (`1500` stays `1500`), an
+/// already-typed or hexadecimal literal is left alone (a scale suffix cannot
+/// combine with a type suffix, and a hex literal is a bit pattern, not a size).
+fn scaled_int(value: i128, suffix: &Option<String>, text: &str) -> Option<String> {
+    if suffix.is_some() || value <= 0 || text.starts_with("0x") || text.starts_with("0X") {
+        return None;
+    }
+    const UNITS: &[(i128, &str)] = &[
+        (1 << 30, "GiB"),
+        (1_000_000_000, "G"),
+        (1 << 20, "MiB"),
+        (1_000_000, "M"),
+        (1 << 10, "KiB"),
+        (1_000, "K"),
+    ];
+    for &(mult, name) in UNITS {
+        if value >= mult && value % mult == 0 {
+            let q = value / mult;
+            if q < 1000 {
+                return Some(format!("{q}{name}"));
+            }
+        }
+    }
+    None
+}
+
+/// The suffixed spelling of a float token (`--sizes`). Only the decimal
+/// scales apply (byte suffixes are integer-only), and only when the mantissa
+/// the formatter prints parses back to exactly the same `f64`, times the
+/// scale — a spelling that merely approximates the value is a different
+/// program. The mantissa always carries a `.` so the token stays a float.
+fn scaled_float(value: f64, suffix: &Option<String>, _text: &str) -> Option<String> {
+    if suffix.is_some() || !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    const UNITS: &[(f64, &str)] = &[(1_000_000_000.0, "G"), (1_000_000.0, "M"), (1_000.0, "K")];
+    for &(mult, name) in UNITS {
+        let mantissa = value / mult;
+        if !(1.0..1000.0).contains(&mantissa) {
+            continue;
+        }
+        let mut m = format!("{mantissa}");
+        if m.contains('e') || m.contains('E') {
+            continue;
+        }
+        let Ok(back) = m.parse::<f64>() else { continue };
+        if back * mult != value {
+            continue;
+        }
+        if !m.contains('.') {
+            m.push_str(".0");
+        }
+        return Some(format!("{m}{name}"));
+    }
+    None
+}
+
+fn spell(tok: &Token, opts: FormatOptions) -> Option<String> {
     Some(match &tok.kind {
         TokenKind::Eof => return None,
         TokenKind::Ident(s) => s.clone(),
         TokenKind::Kw(s) => (*s).to_string(),
         TokenKind::Lifetime(s) => format!("'{s}"),
-        TokenKind::Int { text, .. } => text.clone(),
-        TokenKind::Float { text, .. } => text.clone(),
+        TokenKind::Int {
+            value,
+            suffix,
+            text,
+        } => {
+            if opts.sizes {
+                scaled_int(*value, suffix, text).unwrap_or_else(|| text.clone())
+            } else {
+                text.clone()
+            }
+        }
+        TokenKind::Float {
+            value,
+            suffix,
+            text,
+        } => {
+            if opts.sizes {
+                scaled_float(*value, suffix, text).unwrap_or_else(|| text.clone())
+            } else {
+                text.clone()
+            }
+        }
         TokenKind::Bool(b) => b.to_string(),
         TokenKind::Str(s) => format!("{s:?}"),
         TokenKind::ByteStr(b) => format!("b{:?}", String::from_utf8_lossy(b)),
@@ -73,8 +168,13 @@ fn spell(tok: &Token) -> Option<String> {
     })
 }
 
-/// Format `src`.
+/// Format `src` with the default options (whitespace only).
 pub fn format_source(src: &str) -> Formatted {
+    format_source_with(src, FormatOptions::default())
+}
+
+/// Format `src`: whitespace canonicalisation, plus whatever `opts` allows.
+pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
     let (toks, diags) = lex(src);
     let mut out = String::new();
     let mut indent = 0usize;
@@ -89,7 +189,9 @@ pub fn format_source(src: &str) -> Formatted {
     };
 
     for tok in &toks {
-        let Some(text) = spell(tok) else { continue };
+        let Some(text) = spell(tok, opts) else {
+            continue;
+        };
         let p = match &tok.kind {
             TokenKind::P(p) => Some(*p),
             _ => None,
@@ -180,6 +282,11 @@ pub fn is_canonical(src: &str) -> bool {
     format_source(src).text == src
 }
 
+/// `true` when `src` is already canonical under `opts`.
+pub fn is_canonical_with(src: &str, opts: FormatOptions) -> bool {
+    format_source_with(src, opts).text == src
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,5 +335,39 @@ mod tests {
     fn more_than_one_blank_line_does_not_survive() {
         let out = format_source("fn f(x: u32) -> u32 {\n\n\n    x\n}").text;
         assert!(!out.contains("\n\n"));
+    }
+
+    #[test]
+    fn sizes_are_opt_in_and_leave_plain_numbers_alone_by_default() {
+        let out = format_source("fn f() { 1000 + 1048576 }\n").text;
+        assert!(out.contains("1000 + 1048576"), "{out}");
+    }
+
+    #[test]
+    fn sizes_write_the_suffix_that_denotes_the_same_value() {
+        let opts = FormatOptions { sizes: true };
+        let out = format_source_with(
+            "fn f() { 1000 + 1048576 + 1024 + 4096 + 2000000 + 1073741824 + 2500000.0 }\n",
+            opts,
+        )
+        .text;
+        assert!(
+            out.contains("1K + 1MiB + 1KiB + 4KiB + 2M + 1GiB + 2.5M"),
+            "{out}"
+        );
+        // Idempotent, and the suffixed spelling is itself canonical.
+        let twice = format_source_with(&out, opts).text;
+        assert_eq!(twice, out);
+        assert!(is_canonical_with(&out, opts));
+    }
+
+    #[test]
+    fn sizes_keep_what_a_suffix_cannot_say() {
+        let opts = FormatOptions { sizes: true };
+        // No inexact quotients, no type-suffix combinations, no hex bit
+        // patterns, and a float stays a float.
+        let out =
+            format_source_with("fn f() { 1500 + 3000u64 + 0x1000 + 1000.0 + 5 }\n", opts).text;
+        assert!(out.contains("1500 + 3000u64 + 0x1000 + 1.0K + 5"), "{out}");
     }
 }

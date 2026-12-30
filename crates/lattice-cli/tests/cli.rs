@@ -455,8 +455,8 @@ fn audit_repo_passes_on_this_workspace() {
 
 /// `audit-repo` publishes how much of the contract surface says `true`.
 ///
-/// `lat fmt --contracts` materialises a missing clause as `true`, which is never
-/// stronger than its absence — so counting clauses proves nothing, and the share
+/// `lat fmt --contracts` drops clauses written as `true` (their absence means
+/// the same), so what is counted here is what authors actually wrote — and the share
 /// that is literally `true` is the number worth watching (D-118, §4.2). It is a
 /// metric, not a policy: no threshold is declared, so none is invented. What the
 /// check must not do is fail silently — an unparseable library or a library with

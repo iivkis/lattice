@@ -3146,7 +3146,11 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
     // `--derived` / `--contracts` are the *semantic* modes (`docs/design/TYPES.md` §3
     // D/E): they write the parts the pipeline already knows into the source. The
     // default path stays the token-stream formatter, which by construction only
-    // moves whitespace.
+    // moves whitespace. `--sizes` is separate from both: it rewrites numeric
+    // literals to their suffixed spelling (`1000` → `1K`), in whichever path
+    // runs (`docs/design/COST-AUTO.md` §5).
+    let sizes = args.flag("sizes");
+    let fmt_opts = format::FormatOptions { sizes };
     let opts = rewrite::Options {
         derived: args.flag("derived"),
         contracts: args.flag("contracts"),
@@ -3156,6 +3160,20 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         let mut outcome = rewrite::rewrite(&src, opts);
         if opts.types {
             outcome = checked_aliases(&path, &src, opts, outcome, args);
+        }
+        if sizes && outcome.refused.is_none() {
+            let formatted = format::format_source_with(&outcome.text, fmt_opts);
+            if formatted.text != outcome.text {
+                outcome.changes.push(rewrite::Change {
+                    kind: rewrite::ChangeKind::Sizes,
+                    line: 1,
+                    function: String::new(),
+                    why: "numeric literals rewritten with `K`/`M`/`G`/`KiB`/`MiB`/`GiB` \
+                          suffixes (`--sizes`)"
+                        .to_string(),
+                });
+                outcome.text = formatted.text;
+            }
         }
         let report = rewrite::report(&path, &outcome, !outcome.changes.is_empty());
         if args.flag("check") {
@@ -3199,7 +3217,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
         print!("{}", outcome.text);
         return Ok(OK);
     }
-    let formatted = format::format_source(&src);
+    let formatted = format::format_source_with(&src, fmt_opts);
     if args.flag("check") {
         if formatted.text == src {
             return Ok(OK);

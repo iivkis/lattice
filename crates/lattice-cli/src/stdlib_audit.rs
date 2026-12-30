@@ -215,9 +215,10 @@ fn clause_declarations(functions: &[&Entry]) -> Check {
 
 /// How much of the written contract surface says `true`.
 ///
-/// `lat fmt --contracts` materialises the clauses a function left out as `true`
-/// — never stronger than their absence — so the number of clauses says nothing
-/// on its own: a library of 199 `requires true` enforces nothing. This check
+/// `lat fmt --contracts` drops clauses written as `true` — their absence means
+/// the same — so what this counts is what authors actually wrote, and the number
+/// of clauses says nothing on its own: a library of 199 `requires true`
+/// enforces nothing. This check
 /// publishes the share, because that share is the thing to watch while
 /// contracts are being written: it is a *metric with a verdict of "measured"*,
 /// not a policy (no threshold is declared, so none is invented here).

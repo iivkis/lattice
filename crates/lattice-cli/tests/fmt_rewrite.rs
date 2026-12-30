@@ -21,8 +21,11 @@ pub fn doubled(x: u64) -> ret: u64
   x + x
 }
 
-/// A function whose clauses are absent: the absence already means `true`.
+/// A function whose clauses are written as the literal `true`: `--contracts`
+/// drops them, because the absence already means `true`.
 pub fn id_u64(v: u64) -> u64
+  requires true
+  ensures true
   eff() cost(time <= 1, work <= 1, mem = 0)
 {
   v
@@ -148,9 +151,11 @@ fn the_derived_body_and_the_written_one_are_the_same_program() {
     let after = std::fs::read_to_string(&p).unwrap();
     assert!(after.contains("\nderived;\n"), "{after}");
     assert!(
-        after.contains("  requires true\n  ensures true\n"),
+        after.contains("pub fn id_u64(v: u64) -> u64\n  eff()"),
         "{after}"
     );
+    assert!(!after.contains("requires true"), "{after}");
+    assert!(!after.contains("ensures true"), "{after}");
     // The constraining contract kept its body.
     assert!(
         after.contains("ensures ret >= x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}"),
@@ -329,5 +334,28 @@ pub fn main(cap: &Cap[stdio]) -> i64
     let check = lat(&["check", strict.to_str().unwrap()]);
     assert_eq!(check.status.code(), Some(0), "{}", text(&check));
     let again = lat(&["format", "--types", "--check", p.to_str().unwrap()]);
+    assert_eq!(again.status.code(), Some(0), "{}", text(&again));
+}
+
+/// `--sizes` writes plain numbers with a scale suffix (`1000` → `1K`,
+/// `1048576` → `1MiB`) and nothing else changes: same SSMF, same answer, and
+/// a second run has nothing to say (`docs/design/COST-AUTO.md` §5).
+#[test]
+fn the_sizes_mode_writes_suffixes_and_keeps_the_program() {
+    const SRC: &str = "pub fn main(cap: &Cap[stdio]) -> i64\n  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)\n{\n  let a = 1000 + 1048576;\n  a as i64\n}\n";
+    let p = scratch("sizes", SRC);
+    let before_core = ssmf(&p);
+    let before_out = run(&p);
+    // Not canonical under `--sizes` yet.
+    let check = lat(&["format", "--sizes", "--check", p.to_str().unwrap()]);
+    assert_eq!(check.status.code(), Some(1), "{}", text(&check));
+    let w = lat(&["format", "--sizes", "--write", p.to_str().unwrap()]);
+    assert_eq!(w.status.code(), Some(0), "{}", text(&w));
+    let after = std::fs::read_to_string(&p).unwrap();
+    assert!(after.contains("1K + 1MiB"), "{after}");
+    assert_eq!(ssmf(&p), before_core, "the SSMF changed: {after}");
+    assert_eq!(run(&p), before_out);
+    // Idempotent: the suffixed spelling is the canonical one.
+    let again = lat(&["format", "--sizes", "--check", p.to_str().unwrap()]);
     assert_eq!(again.status.code(), Some(0), "{}", text(&again));
 }
