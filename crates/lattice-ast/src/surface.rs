@@ -809,7 +809,6 @@ pub enum ExprKind {
         lanes: Vec<Lane>,
     },
     Closure {
-        is_async: bool,
         is_move: bool,
         params: Vec<ClosureParam>,
         ret: Option<Type>,
@@ -1025,11 +1024,6 @@ pub struct FnSig {
     pub ret: Option<RetTy>,
     pub clauses: Clauses,
     pub body: Option<Block>,
-    /// `async fn` in a trait (§4.6.3, 3.0.5). The parser used to discard
-    /// this flag (`let _ = (is_async, is_unsafe)`); D-104 phase 1 needs it
-    /// on the signature so async trait methods can be recognised (and, for
-    /// now, refused at the call) instead of executing as sync calls.
-    pub is_async: bool,
     pub span: Span,
 }
 
@@ -1105,7 +1099,6 @@ pub struct FnDecl {
     pub ret: Option<RetTy>,
     pub clauses: Clauses,
     pub body: Block,
-    pub is_async: bool,
     pub is_unsafe: bool,
     pub is_stream: bool,
     /// `stream fn` state parameters (§3.1 `StreamClauses`).

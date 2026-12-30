@@ -2000,11 +2000,6 @@ fn lower_one(
         lattice_ast::core::FnKind::Stream
     } else if decl.chor.is_some() {
         lattice_ast::core::FnKind::Chor
-    } else if decl.is_async {
-        // `async fn` bodies lower in Ctx::Async (D-104 phase 1): `.await`
-        // is legal there and nowhere else. This branch never existed --
-        // async fns used to lower as plain sync functions.
-        lattice_ast::core::FnKind::Async
     } else {
         lattice_ast::core::FnKind::Sync
     };

@@ -285,7 +285,7 @@ fn plan_fn(
 
 /// `Ok(())` when this function's body is exactly the term its contract defines.
 fn derivable(src: &str, tokens: &[Token], decl: &FnDecl) -> Result<(), String> {
-    if decl.is_async || decl.is_unsafe || decl.is_stream || decl.chor.is_some() {
+    if decl.is_unsafe || decl.is_stream || decl.chor.is_some() {
         return Err("the declaration is not a plain `fn`".to_string());
     }
     if !decl.state.is_empty() {

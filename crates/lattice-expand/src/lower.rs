@@ -237,9 +237,6 @@ enum IndexPlace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ctx {
     Fn,
-    /// `async fn` body (D-104 phase 1): `?` works as in `Fn`, and `.await`
-    /// is legal here and nowhere else in a plain function.
-    Async,
     Fold,
     Loop,
     Stream,
@@ -8675,7 +8672,6 @@ impl<'a> Lowerer<'a> {
         self.ctx = vec![match kind {
             FnKind::Stream => Ctx::Stream,
             FnKind::Chor => Ctx::Chor,
-            FnKind::Async => Ctx::Async,
             _ => Ctx::Fn,
         }];
         self.fn_ensures = decl.clauses.ensures.clone();
@@ -11165,12 +11161,11 @@ impl<'a> Lowerer<'a> {
                 self.lower_par(with.as_ref(), lanes, par_destination.as_ref(), e.span)
             }
             ExprKind::Closure {
-                is_async,
                 is_move,
                 params,
                 ret,
                 body,
-            } => self.lower_closure(*is_async, *is_move, params, ret.as_ref(), body, e.span),
+            } => self.lower_closure(*is_move, params, ret.as_ref(), body, e.span),
             ExprKind::TryElse {
                 expr,
                 pattern,
@@ -11469,7 +11464,7 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Propagate(inner) => {
-                if !self.ctx.contains(&Ctx::Fn) && !self.ctx.contains(&Ctx::Async) {
+                if !self.ctx.contains(&Ctx::Fn) {
                     return Err(Diagnostic::new(
                         ErrorCode::Type,
                         e.span,
@@ -11644,52 +11639,21 @@ impl<'a> Lowerer<'a> {
                 })
             }
             ExprKind::Await(inner) => {
-                if !self.ctx.contains(&Ctx::Async) {
-                    return Err(Diagnostic::new(
-                        ErrorCode::Concurrency,
-                        e.span,
-                        "`.await` outside an async context: only an `async fn` body                          (or an async closure) may suspend (§4.6.3)",
-                    )
-                    .with_subcode("AWAIT_CONTEXT"));
-                }
-                // D-104 phase 1 (ASYNC.md): `.await` lowers to `Op::Poll` on the
-                // future value an async call constructed. The VM polls it by
-                // executing the callee body (every future in this build is
-                // Ready: no Pending source exists until timers/channels land in
-                // phase 2). Nested awaits compose because the body itself
-                // contains Poll ops. The refusal this arm used to raise
-                // unconditionally is gone; `stream fn` calls stay refused
-                // separately, in `lower_call`.
-                let t = self.lower_expr(inner)?;
-                let out_ty = match &t.ty.strip_mode().kind {
-                    TypeKind::Path { args, .. } if head_name(t.ty.strip_mode()) == "Future" => {
-                        args.first().and_then(|a| match a {
-                            TypeArg::Type(out) => Some(out.clone()),
-                            _ => None,
-                        })
-                    }
-                    _ => None,
-                };
-                let Some(out_ty) = out_ty else {
-                    return Err(Diagnostic::new(
-                        ErrorCode::Type,
-                        e.span,
-                        format!(
-                            "`.await` applies to a future, not to a `{}`: call an \
-                             `async fn` to create one (§4.6.3)",
-                            t.ty.describe()
-                        ),
-                    )
-                    .with_subcode("AWAIT_NON_FUTURE"));
-                };
-                let fv = self.materialise(&t);
-                let pv = self.emit(Op::Poll, vec![fv], vec![]);
-                self.set_result_ty(pv, out_ty.clone());
-                Ok(Typed {
-                    op: Operand::Value(pv),
-                    ty: out_ty,
-                    label: t.label,
-                })
+                // `async`/`await` surface was removed (no-legacy, D-104): the
+                // parser already rejects `.await` in source; this arm is the
+                // same refusal for an Await node built by macro expansion.
+                // Suspension returns with segmented bodies (ASYNC.md phase 2)
+                // as a direct-style effect, not as a postfix.
+                let _ = inner;
+                Err(Diagnostic::new(
+                    ErrorCode::Parse,
+                    e.span,
+                    "`async`/`await` were removed (no-legacy, D-104): suspension is \
+                     an effect in the strands model -- call the suspending function \
+                     directly and spawn it in a `task::scope` nursery \
+                     (docs/design/ASYNC.md)",
+                )
+                .with_subcode("ASYNC_REMOVED"))
             }
             ExprKind::MacroCall { name, tokens, .. } => {
                 // The five builtin formatting forms are not user macros: the
@@ -17299,45 +17263,6 @@ impl<'a> Lowerer<'a> {
         if let Some(sig) = &sig {
             self.check_generic_bounds(sig, &call_generic_args, span)?;
         }
-        // D-104 phase 1 (§4.6.3): an `async fn` call constructs a future and
-        // executes nothing. Captured before `sig` is consumed below; the
-        // result type is wrapped in `Future[_]` and the emit becomes
-        // `Op::FutureNew`. Two honest boundaries ride along: async trait
-        // methods (per-impl futures belong to the phase-3 nursery surface)
-        // and `&mut` captures (writeback through a poll is phase 2) are
-        // refused here, where the name is, instead of executing wrongly.
-        let is_async_call = sig.as_ref().is_some_and(|s| s.is_async);
-        if is_async_call {
-            let trait_owned = sig
-                .as_ref()
-                .and_then(|s| s.owner.as_ref())
-                .is_some_and(|owner| self.table.trait_methods.contains_key(owner));
-            if trait_owned {
-                return Err(Diagnostic::new(
-                    ErrorCode::Concurrency,
-                    span,
-                    format!(
-                        "`{}` is an async trait method: polling it needs the nursery \
-                         driver (D-104 phase 3, docs/design/ASYNC.md); in this build \
-                         only async free functions can be awaited",
-                        sig.as_ref().map(|s| s.symbol.as_str()).unwrap_or(&name)
-                    ),
-                )
-                .with_subcode("ASYNC_METHOD_UNEXECUTED"));
-            }
-            if actual
-                .iter()
-                .any(|a| matches!(&a.kind, TypeKind::Borrow { mutable: true, .. }))
-            {
-                return Err(Diagnostic::new(
-                    ErrorCode::Concurrency,
-                    span,
-                    "`&mut` argument to an async call: writeback through a poll is \
-                     not implemented yet (D-104 phase 1); pass the value by `own`                      or borrow it shared (`ASYNC.md` §7)",
-                )
-                .with_subcode("ASYNC_MUT_CAPTURE"));
-            }
-        }
         let ty = if let Some(sig) = sig {
             let (ret, _) = self.instantiate(&sig, &explicit, &actual, None);
             ret
@@ -17361,55 +17286,15 @@ impl<'a> Lowerer<'a> {
         } else {
             path_type("?", span)
         };
-        let ty = if is_async_call {
-            Type::new(
-                TypeKind::Path {
-                    path: lattice_ast::surface::Path {
-                        segments: vec![Ident::new("Future", span)],
-                        span,
-                    },
-                    args: vec![TypeArg::Type(ty)],
-                },
-                span,
-            )
-        } else {
-            ty
-        };
-        if !is_async_call {
-            if let Some(operation) =
-                derived_operation_for_name(target.rsplit("::").next().unwrap_or(target.as_str()))
-            {
-                let schema_ty = if operation == "deserialize" {
-                    derived_result_ok_type(&ty)
-                } else {
-                    actual.first().cloned()
-                };
-                if let Some(schema_ty) = schema_ty {
-                    if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
-                        &schema_ty,
-                        &self.generic_names,
-                        self.table,
-                        operation,
-                        span,
-                    ) {
-                        return Err(diagnostic);
-                    }
-                }
-            }
-            if let Some(operation) = standard_derived_operation(&target) {
-                let schema_ty = if matches!(operation, "from-json" | "from-bytes") {
-                    derived_result_ok_type(&ty)
-                } else {
-                    actual.first().cloned()
-                }
-                .ok_or_else(|| {
-                    Diagnostic::new(
-                        ErrorCode::Derive,
-                        span,
-                        "standard derived format call has no type from which to build its schema",
-                    )
-                    .with_subcode("DERIVE_UNKNOWN")
-                })?;
+        if let Some(operation) =
+            derived_operation_for_name(target.rsplit("::").next().unwrap_or(target.as_str()))
+        {
+            let schema_ty = if operation == "deserialize" {
+                derived_result_ok_type(&ty)
+            } else {
+                actual.first().cloned()
+            };
+            if let Some(schema_ty) = schema_ty {
                 if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
                     &schema_ty,
                     &self.generic_names,
@@ -17419,31 +17304,49 @@ impl<'a> Lowerer<'a> {
                 ) {
                     return Err(diagnostic);
                 }
-                let mut builder =
-                    crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
-                builder.with_generics(&self.generic_names);
-                let schema = builder.for_type(&schema_ty).ok_or_else(|| {
-                    Diagnostic::new(
-                        ErrorCode::Derive,
-                        span,
-                        "could not construct a typed standard-format schema",
-                    )
-                    .with_subcode("DERIVE_UNKNOWN")
-                })?;
-                let schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
-                target = format!("__lat_derive_{operation}:{schema_hex}");
             }
         }
-        let v = self.emit(
-            if is_async_call {
-                Op::FutureNew {
-                    target: CallTarget::Builtin(target),
-                }
+        if let Some(operation) = standard_derived_operation(&target) {
+            let schema_ty = if matches!(operation, "from-json" | "from-bytes") {
+                derived_result_ok_type(&ty)
             } else {
-                Op::Call {
-                    target: CallTarget::Builtin(target),
-                    nargs: args.len() as u32,
-                }
+                actual.first().cloned()
+            }
+            .ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Derive,
+                    span,
+                    "standard derived format call has no type from which to build its schema",
+                )
+                .with_subcode("DERIVE_UNKNOWN")
+            })?;
+            if let Some(diagnostic) = crate::derive::instantiated_diagnostic(
+                &schema_ty,
+                &self.generic_names,
+                self.table,
+                operation,
+                span,
+            ) {
+                return Err(diagnostic);
+            }
+            let mut builder =
+                crate::derive_schema::SchemaBuilder::new(&self.table.derive_declarations);
+            builder.with_generics(&self.generic_names);
+            let schema = builder.for_type(&schema_ty).ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::Derive,
+                    span,
+                    "could not construct a typed standard-format schema",
+                )
+                .with_subcode("DERIVE_UNKNOWN")
+            })?;
+            let schema_hex = lattice_ast::derive::hex_encode(&schema.encode());
+            target = format!("__lat_derive_{operation}:{schema_hex}");
+        }
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(target),
+                nargs: args.len() as u32,
             },
             ops,
             vec![],
@@ -18677,23 +18580,6 @@ impl<'a> Lowerer<'a> {
             }
         }
         let sig = preliminary.or_else(|| self.method_signature(&r.ty, name));
-        // D-104 phase 1: async methods are refused at the call, like async
-        // trait methods in `lower_call`. Receiver writeback through a poll
-        // belongs to the phase-3 nursery surface (ASYNC.md).
-        if let Some(signature) = &sig {
-            if signature.is_async {
-                return Err(Diagnostic::new(
-                    ErrorCode::Concurrency,
-                    span,
-                    format!(
-                        "`{name}` is an async method: polling it needs the nursery \
-                         driver (D-104 phase 3, docs/design/ASYNC.md); in this build \
-                         only async free functions can be awaited"
-                    ),
-                )
-                .with_subcode("ASYNC_METHOD_UNEXECUTED"));
-            }
-        }
         let primitive_receiver = scalar_primitive(r.ty.strip_mode()).is_some();
         let copy_receiver = self.table.holds(&r.ty, "Copy") && !self.table.is_linear(&r.ty);
         let concrete_signature = sig.as_ref().is_some_and(|signature| {
@@ -22690,7 +22576,6 @@ impl<'a> Lowerer<'a> {
 
     fn lower_closure(
         &mut self,
-        is_async: bool,
         is_move: bool,
         params: &[lattice_ast::surface::ClosureParam],
         ret: Option<&Type>,
@@ -22740,11 +22625,7 @@ impl<'a> Lowerer<'a> {
         self.captures.push((self.fn_name.clone(), cert));
         let v = self.emit(
             Op::Ghost {
-                note: format!(
-                    "closure{}{}",
-                    if is_async { " async" } else { "" },
-                    if is_move { " move" } else { "" }
-                ),
+                note: format!("closure{}", if is_move { " move" } else { "" }),
             },
             vec![],
             vec![LitVal::Sym(analysis.free.join(","))],
@@ -22763,9 +22644,6 @@ impl<'a> Lowerer<'a> {
         probe.generic_bounds = self.generic_bounds.clone();
         probe.self_ty = self.self_ty.clone();
         probe.push_scope();
-        if is_async {
-            probe.ctx.push(Ctx::Async);
-        }
         for p in params {
             let ty = p.ty.clone().unwrap_or_else(|| path_type("?", span));
             probe.bind_pattern(&p.pattern, ty, Operand::Lit(LitVal::Unit), Label::Public)?;

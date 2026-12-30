@@ -37,7 +37,6 @@ fn with_corpus_roots(section: &str, body: &str) -> String {
             || line.starts_with("unsafe fn ")
             || line.starts_with("chor fn ")
             || line.starts_with("stream fn ")
-            || line.starts_with("async fn ")
         {
             line = format!("pub {line}");
         }
@@ -148,7 +147,11 @@ const CASES: [(&str, &str); 12] = [
     // `sqlite3.h` is the §7.2 preflight's question and §16's evidence
     // (D-02/D-08), so the verdict here is `unchecked`, not `clean`.
     ("14.10", "unchecked"),
-    ("14.11", "E1002"),
+    // §14.11 is written in the removed `async fn`/`.await` surface: the
+    // diagnostic is now the deliberate E1002/ASYNC_REMOVED (no-legacy,
+    // D-104), not a parser gap. The example is rewritten to the nursery
+    // form with the strand driver (ASYNC.md phase 3).
+    ("14.11", "E1002:ASYNC_REMOVED"),
     ("14.12", "E1002"),
 ];
 

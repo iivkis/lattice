@@ -700,10 +700,6 @@ pub enum Op {
     ParJoin {
         lanes: u32,
     },
-    FutureNew {
-        target: CallTarget,
-    },
-    Poll,
     Spawn,
     Join,
     Cancel,
@@ -815,8 +811,6 @@ impl Op {
             FoldNext { .. } => "fold_next",
             FoldDone => "fold_done",
             ParJoin { .. } => "par_join",
-            FutureNew { .. } => "future_new",
-            Poll => "poll",
             Spawn => "spawn",
             Join => "join",
             Cancel => "cancel",
@@ -1243,16 +1237,6 @@ pub const OPCODE_FAMILIES: &[OpcodeFamilyInfo] = &[
         family: "par_join",
         obligations: "disjoint footprints, residual equality",
         llvm: "join (threads/tasks/sequential)",
-    },
-    OpcodeFamilyInfo {
-        family: "future_new",
-        obligations: "capture certs only (no execution)",
-        llvm: "state struct construction",
-    },
-    OpcodeFamilyInfo {
-        family: "poll",
-        obligations: "segment totality",
-        llvm: "state machine dispatch",
     },
     OpcodeFamilyInfo {
         family: "spawn",

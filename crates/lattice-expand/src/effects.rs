@@ -864,7 +864,7 @@ pub fn must_declare(entry: &ItemEntry, decl: &FnDecl) -> bool {
     if entry.vis.is_public() {
         return true;
     }
-    entry.is_export || decl.is_async || decl.is_stream || decl.chor.is_some()
+    entry.is_export || decl.is_stream || decl.chor.is_some()
 }
 
 /// Check the effect claim of one function, producing an `EffectCert`.

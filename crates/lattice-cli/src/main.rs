@@ -1508,7 +1508,6 @@ fn value_text(v: &lattice_vm::value::Value) -> String {
         Value::Str(s) => format!("\"{s}\""),
         Value::Bytes(bytes) => format!("b{:?}", bytes),
         Value::Sym(s) => format!(":{s}"),
-        Value::Future { target, .. } => format!("future<{target}> (unpolled)"),
         Value::Poison => "poison".into(),
     }
 }

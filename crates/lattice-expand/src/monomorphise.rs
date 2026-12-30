@@ -286,9 +286,6 @@ impl Monomorphiser {
                     Op::Call {
                         target: CallTarget::Builtin(target),
                         ..
-                    }
-                    | Op::FutureNew {
-                        target: CallTarget::Builtin(target),
                     } => Some(target.clone()),
                     _ => None,
                 };
@@ -317,17 +314,12 @@ impl Monomorphiser {
                     continue;
                 }
                 if let Some(instance) = self.instantiate(&target, &args) {
-                    match &mut ins.op {
-                        Op::Call {
-                            target: CallTarget::Builtin(target),
-                            ..
-                        }
-                        | Op::FutureNew {
-                            target: CallTarget::Builtin(target),
-                        } => {
-                            *target = instance;
-                        }
-                        _ => {}
+                    if let Op::Call {
+                        target: CallTarget::Builtin(target),
+                        ..
+                    } = &mut ins.op
+                    {
+                        *target = instance;
                     }
                 }
             }
@@ -535,9 +527,6 @@ fn substitute_op(op: &mut Op, map: &BTreeMap<String, TypeArg>) {
     if let Op::Call {
         target: CallTarget::Builtin(target),
         ..
-    }
-    | Op::FutureNew {
-        target: CallTarget::Builtin(target),
     } = op
     {
         if let Some((owner, rest)) = target.split_once("::") {

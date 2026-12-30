@@ -242,6 +242,25 @@ impl Parser {
         self.diags
             .push(Diagnostic::new(ErrorCode::Parse, span, msg));
     }
+
+    /// `async`/`await` were removed from the surface (no-legacy, D-104):
+    /// suspension is an effect in the strands model, called directly and
+    /// spawned in a `task::scope` nursery (`docs/design/ASYNC.md`). Like a
+    /// retired flag (D-84), the removal explains itself and names the
+    /// replacement instead of failing with a bare parse error.
+    fn removed_async(&mut self, span: Span) {
+        self.diags.push(
+            Diagnostic::new(
+                ErrorCode::Parse,
+                span,
+                "`async`/`await` were removed (no-legacy, D-104): suspension is \
+                 an effect in the strands model -- call the suspending function \
+                 directly and spawn it in a `task::scope` nursery \
+                 (docs/design/ASYNC.md)",
+            )
+            .with_subcode("ASYNC_REMOVED"),
+        );
+    }
     fn expect(&mut self, p: Punct) -> bool {
         if self.eat(p) {
             true
@@ -669,9 +688,9 @@ impl Parser {
             TokenKind::Kw("enum") => ItemKind::Enum(self.parse_enum()?),
             TokenKind::Kw("trait") => ItemKind::Trait(self.parse_trait()?),
             TokenKind::Kw("impl") => ItemKind::Impl(self.parse_impl()?),
-            TokenKind::Kw("fn") => ItemKind::Fn(self.parse_fn(false, false)?),
-            TokenKind::Kw("async") => ItemKind::Fn(self.parse_fn(true, false)?),
-            TokenKind::Kw("unsafe") => ItemKind::Fn(self.parse_fn(false, true)?),
+            TokenKind::Kw("fn") => ItemKind::Fn(self.parse_fn(false)?),
+            TokenKind::Kw("async") => ItemKind::Fn(self.parse_fn(false)?),
+            TokenKind::Kw("unsafe") => ItemKind::Fn(self.parse_fn(true)?),
             TokenKind::Kw("stream") => ItemKind::Fn(self.parse_stream()?),
             TokenKind::Kw("chor") => ItemKind::Fn(self.parse_chor()?),
             TokenKind::Kw("lemma") => ItemKind::Lemma(self.parse_lemma()?),
@@ -2133,9 +2152,9 @@ impl Parser {
             if self.at(Punct::Dot) {
                 self.bump();
                 if self.at_kw("await") {
+                    let sp = self.cur().span;
                     self.bump();
-                    let span = e.span.join(self.cur().span);
-                    e = Expr::new(ExprKind::Await(Box::new(e)), span);
+                    self.removed_async(sp);
                     continue;
                 }
                 if let TokenKind::Int { value, .. } = self.cur().kind.clone() {
@@ -2398,18 +2417,20 @@ impl Parser {
                 let span = b.span;
                 Expr::new(ExprKind::Block(b), span)
             }
-            TokenKind::P(Punct::Pipe) => self.parse_closure(false, false),
+            TokenKind::P(Punct::Pipe) => self.parse_closure(false),
             TokenKind::Kw("move") => {
                 self.bump();
-                self.parse_closure(false, true)
+                self.parse_closure(true)
             }
             TokenKind::Kw("async") => {
+                let sp = self.cur().span;
                 self.bump();
+                self.removed_async(sp);
                 if self.at_kw("move") {
                     self.bump();
-                    return self.parse_closure(true, true);
+                    return self.parse_closure(true);
                 }
-                self.parse_closure(true, false)
+                self.parse_closure(false)
             }
             TokenKind::Kw("unsafe") => {
                 self.bump();
@@ -2588,7 +2609,7 @@ impl Parser {
         Expr::new(ExprKind::Path { path, args }, span)
     }
 
-    fn parse_closure(&mut self, is_async: bool, is_move: bool) -> Expr {
+    fn parse_closure(&mut self, is_move: bool) -> Expr {
         let start = self.cur().span;
         self.expect(Punct::Pipe);
         let mut params = Vec::new();
@@ -2619,7 +2640,6 @@ impl Parser {
         };
         Expr::new(
             ExprKind::Closure {
-                is_async,
                 is_move,
                 params,
                 ret,
@@ -3627,14 +3647,14 @@ impl Parser {
         NamedType { name, ty, node }
     }
 
-    fn parse_fn(&mut self, is_async: bool, is_unsafe: bool) -> Option<FnDecl> {
+    fn parse_fn(&mut self, is_unsafe: bool) -> Option<FnDecl> {
         let start = self.cur().span;
-        let mut is_async = is_async;
         let mut is_unsafe = is_unsafe;
         loop {
             if self.at_kw("async") {
-                is_async = true;
+                let sp = self.cur().span;
                 self.bump();
+                self.removed_async(sp);
             } else if self.at_kw("unsafe") {
                 is_unsafe = true;
                 self.bump();
@@ -3667,7 +3687,6 @@ impl Parser {
             ret,
             clauses,
             body,
-            is_async,
             is_unsafe,
             is_stream: false,
             state: vec![],
@@ -3724,7 +3743,6 @@ impl Parser {
             ret,
             clauses,
             body,
-            is_async: false,
             is_unsafe: false,
             is_stream: true,
             derived: false,
@@ -3772,7 +3790,6 @@ impl Parser {
             ret,
             clauses,
             body,
-            is_async: false,
             is_unsafe: false,
             is_stream: false,
             state: vec![],
@@ -3877,12 +3894,12 @@ impl Parser {
                 continue;
             }
             if self.at_kw("fn") || self.at_kw("async") || self.at_kw("unsafe") {
-                let mut is_async = false;
                 let mut is_unsafe = false;
                 loop {
                     if self.at_kw("async") {
-                        is_async = true;
+                        let sp = self.cur().span;
                         self.bump();
+                        self.removed_async(sp);
                     } else if self.at_kw("unsafe") {
                         is_unsafe = true;
                         self.bump();
@@ -3913,7 +3930,6 @@ impl Parser {
                     ret: fret,
                     clauses: fclauses,
                     body,
-                    is_async,
                     span: istart.join(self.cur().span),
                 }));
                 continue;
@@ -3988,7 +4004,7 @@ impl Parser {
                 continue;
             }
             if self.at_kw("fn") || self.at_kw("async") || self.at_kw("unsafe") {
-                if let Some(f) = self.parse_fn(false, false) {
+                if let Some(f) = self.parse_fn(false) {
                     items.push(ImplItem::Fn(f));
                 }
                 continue;

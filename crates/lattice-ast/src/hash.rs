@@ -364,7 +364,7 @@ fn encode_op(e: &mut Encoder, op: &Op) {
             }
             e.u32(*nargs);
         }
-        Op::FutureNew { target } | Op::Grad { target } => match target {
+        Op::Grad { target } => match target {
             CallTarget::Hash(h) => {
                 e.tag(1);
                 e.str(h);

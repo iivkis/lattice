@@ -57,15 +57,6 @@ pub enum Value {
     Bytes(Vec<u8>),
     /// A symbol (variant tag); compared by content.
     Sym(String),
-    /// A constructed-but-unpolled async future (D-104 phase 1): the callee
-    /// symbol and its captured arguments. Constructing it executes nothing;
-    /// `future.poll` runs the body. `aggregate` mirrors the erased call
-    /// flag: a multi-component output polls back as one `Agg`.
-    Future {
-        target: String,
-        aggregate: bool,
-        args: Vec<Value>,
-    },
     /// An uninitialised slot (only ever observed by a check, never executed past).
     Poison,
 }
