@@ -4151,6 +4151,10 @@ pub struct Lowerer<'a> {
     /// being lowered.  They are kept here so every `return` can instantiate
     /// the result names with the expressions actually returned on that path.
     fn_ensures: Vec<Expr>,
+    /// Kinds the function being lowered provides (`provides(k = …)`, D-119
+    /// Block 10): at such a root the materialised binding named `k` may
+    /// stand where `&Cap[k]` is expected.
+    cap_subst: BTreeSet<String>,
     fn_return_names: Vec<Option<String>>,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
@@ -4273,6 +4277,7 @@ impl<'a> Lowerer<'a> {
             obligations: 0,
             ret_ty: Vec::new(),
             fn_ensures: Vec::new(),
+            cap_subst: BTreeSet::new(),
             fn_return_names: Vec::new(),
             fold_specs: Vec::new(),
             text_iterate: None,
@@ -8420,6 +8425,12 @@ impl<'a> Lowerer<'a> {
             _ => Ctx::Fn,
         }];
         self.fn_ensures = decl.clauses.ensures.clone();
+        self.cap_subst = decl
+            .clauses
+            .provides
+            .iter()
+            .map(|entry| entry.kind.name.clone())
+            .collect();
         self.fn_ensures_checked_at_fold_exit = false;
         self.function_tail_fold = false;
         self.entry_names.clear();
@@ -8599,8 +8610,9 @@ impl<'a> Lowerer<'a> {
         // under the kind's name — an ordinary own local the body consumes
         // or frees like any other, so provider methods (field receivers,
         // writeback included) work on it with no special case. The binding
-        // does not stand where a `&Cap[k]` is expected: substitution there
-        // stays refused. A name clash with a parameter is refused rather
+        // also stands where a `&Cap[k]` is expected (`lower_call_argument`,
+        // Block 10); callees that reach a bind through the token stay
+        // refused by the seventh rule. A name clash is refused rather
         // than silently shadowing the parameter.
         {
             let saved_cur = self.cur;
@@ -10220,6 +10232,29 @@ fn pattern_binding_names(pattern: &lattice_ast::surface::Pattern, out: &mut BTre
 }
 
 impl<'a> Lowerer<'a> {
+    /// The kind of a `&Cap[k]` type, if `ty` is one (D-119 Block 10).
+    fn cap_borrow_kind(ty: &Type) -> Option<String> {
+        let TypeKind::Borrow { inner, .. } = &ty.kind else {
+            return None;
+        };
+        let TypeKind::Path { path, args } = &inner.kind else {
+            return None;
+        };
+        if path.segments.last().map(|seg| seg.name.as_str()) != Some("Cap") {
+            return None;
+        }
+        let TypeArg::Type(inner) = args.first()? else {
+            return None;
+        };
+        let TypeKind::Path { path, args } = &inner.kind else {
+            return None;
+        };
+        if !args.is_empty() {
+            return None;
+        }
+        path.segments.last().map(|seg| seg.name.clone())
+    }
+
     fn lower_call_argument(
         &mut self,
         e: &Expr,
@@ -10243,6 +10278,38 @@ impl<'a> Lowerer<'a> {
                 unreachable!()
             };
             return self.use_binding(&path.segments[0].name, e.span, false);
+        }
+        // D-119 Block 10: at a root that provides kind `k`, the materialised
+        // provider binding (`&k`) stands where `&Cap[k]` is expected. The
+        // token is erased (0 bytes in LIR), so the borrow lowers normally
+        // and only the type is rewritten to the declared `&Cap[k]`; whether
+        // the call may lift the seventh rule is `check_provides`' business
+        // (PROVIDER_LEAK), not the type checker's.
+        if let Some(want) = expected {
+            if let Some(kind) = Self::cap_borrow_kind(want) {
+                if self.cap_subst.contains(&kind)
+                    && self
+                        .lookup(&kind)
+                        .is_some_and(|b| head_name(&b.ty) != "Cap")
+                {
+                    if let ExprKind::Unary {
+                        op: UnOp::Deref,
+                        expr,
+                    } = &e.kind
+                    {
+                        if let ExprKind::Path { path, args } = &expr.kind {
+                            if args.is_empty()
+                                && path.segments.len() == 1
+                                && path.segments[0].name == kind
+                            {
+                                let mut t = self.lower_expr_expected(e, None)?;
+                                t.ty = want.clone();
+                                return Ok(t);
+                            }
+                        }
+                    }
+                }
+            }
         }
         self.lower_expr_expected(e, expected)
     }

@@ -507,16 +507,20 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
     };
     let body = &decl.body;
     let mut leaks: Vec<(String, String, lattice_ast::Span)> = Vec::new();
+    let mut clean_cache: std::collections::HashMap<(String, String), bool> =
+        std::collections::HashMap::new();
     crate::walk::visit_block(body, &mut |expr| {
-        let (name, span) = match &expr.kind {
-            ExprKind::Call { callee, .. } => match &callee.kind {
+        let (name, span, args): (String, lattice_ast::Span, &[Expr]) = match &expr.kind {
+            ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Path { path, .. } => match path.segments.last() {
-                    Some(last) => (last.name.clone(), expr.span),
+                    Some(last) => (last.name.clone(), expr.span, args),
                     None => return,
                 },
                 _ => return,
             },
-            ExprKind::MethodCall { name, .. } => (name.name.clone(), expr.span),
+            ExprKind::MethodCall {
+                name, call_args, ..
+            } => (name.name.clone(), expr.span, call_args),
             _ => return,
         };
         if method_of_trait(&name) {
@@ -526,7 +530,9 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
             return;
         };
         for kind in &served {
-            if effs.iter().any(|e| e == kind) {
+            if effs.iter().any(|e| e == kind)
+                && !cap_substitution_clean(&name, args, kind, ctx, &mut clean_cache)
+            {
                 leaks.push((name.clone(), kind.clone(), span));
             }
         }
@@ -545,7 +551,174 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
     }
 }
 
-/// `[quality] providers = "strict"` (`docs/design/TESTABILITY.md` §2 rule 6): every
+/// The kind of a `&Cap[k]` type, if `ty` is one (D-119 Block 10). A bare
+/// `Cap[k]` parameter does not count: filling it would move the provider
+/// binding, and tokens are borrow-only (§4.4).
+fn cap_borrow_kind(ty: &Type) -> Option<String> {
+    let TypeKind::Borrow { inner, .. } = &ty.kind else {
+        return None;
+    };
+    let TypeKind::Path { path, args } = &inner.kind else {
+        return None;
+    };
+    if path.segments.last().map(|s| s.name.as_str()) != Some("Cap") {
+        return None;
+    }
+    let lattice_ast::surface::TypeArg::Type(inner) = args.first()? else {
+        return None;
+    };
+    let TypeKind::Path { path, args } = &inner.kind else {
+        return None;
+    };
+    if !args.is_empty() {
+        return None;
+    }
+    path.segments.last().map(|s| s.name.clone())
+}
+
+/// Is `e` exactly `&kind` — the borrow of the materialised provider binding
+/// (D-119 Block 10)? `UnOp::Deref` is the borrow spelling (`&e`, §3.3).
+fn is_provider_borrow(e: &Expr, kind: &str) -> bool {
+    if let ExprKind::Unary { op, expr } = &e.kind {
+        if matches!(op, lattice_ast::surface::UnOp::Deref) {
+            if let ExprKind::Path { path, args } = &expr.kind {
+                return args.is_empty()
+                    && path.segments.len() == 1
+                    && path.segments[0].name == kind;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `callee` may be called from a root that provides `kind` with the
+/// provider binding standing for its `&Cap[kind]` parameters (D-119 Block
+/// 10): every such parameter is filled by `&kind` at this call site, and
+/// the callee cannot reach the world through the token — transitively
+/// (bare-name call graph, the granularity the strict walk already uses) it
+/// calls no `#[bind(cap = "kind")]` primitive and, for `stdio`, no
+/// `print!` form. The token is erased at LIR, so substitution changes no
+/// execution; it lifts the seventh rule only where nothing behind the
+/// token could tell the difference.
+fn cap_substitution_clean(
+    callee: &str,
+    args: &[Expr],
+    kind: &str,
+    ctx: &ProvideContext,
+    cache: &mut std::collections::HashMap<(String, String), bool>,
+) -> bool {
+    let Some(decl) = ctx.decls.get(callee) else {
+        return false;
+    };
+    let named: Vec<&Type> = decl
+        .params
+        .iter()
+        .filter_map(|p| match &p.kind {
+            ParamKind::Named { ty, .. } => Some(ty),
+            _ => None,
+        })
+        .collect();
+    if named.len() != args.len() {
+        return false;
+    }
+    let mut any_cap = false;
+    for (i, ty) in named.iter().enumerate() {
+        if cap_borrow_kind(ty).as_deref() == Some(kind) {
+            any_cap = true;
+            if !is_provider_borrow(&args[i], kind) {
+                return false;
+            }
+        }
+    }
+    any_cap && token_clean(callee, kind, ctx, cache)
+}
+
+/// Whether `start` cannot reach the world for `kind` through plain calls:
+/// no `#[bind(cap = "kind")]` primitive (by bare name, effects `ctx.binds`)
+/// and, for `stdio`, no `print!` form is reachable. The token is then
+/// phantom in `start` and everything it calls.
+fn token_clean(
+    start: &str,
+    kind: &str,
+    ctx: &ProvideContext,
+    cache: &mut std::collections::HashMap<(String, String), bool>,
+) -> bool {
+    let key = (start.to_string(), kind.to_string());
+    if let Some(v) = cache.get(&key) {
+        return *v;
+    }
+    let mut clean = true;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut work: Vec<String> = vec![start.to_string()];
+    while let Some(name) = work.pop() {
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if ctx
+            .binds
+            .get(&name)
+            .is_some_and(|effs| effs.iter().any(|e| e == kind))
+        {
+            clean = false;
+            break;
+        }
+        let Some(d) = ctx.decls.get(&name) else {
+            continue;
+        };
+        crate::walk::visit_block(&d.body, &mut |expr| {
+            let called = match &expr.kind {
+                ExprKind::Call { callee, .. } => match &callee.kind {
+                    ExprKind::Path { path, .. } => path.segments.last().map(|s| s.name.clone()),
+                    _ => None,
+                },
+                ExprKind::MethodCall { name, .. } => Some(name.name.clone()),
+                // `print!` &c. are macro forms: the name carries no `!`
+                // (the parser strips it), and holes are token trees, not
+                // expressions — so every identifier in the invocation is
+                // queued too, the same conservative scan `infer_effects`
+                // makes. A bind hidden in a hole is still a reach.
+                ExprKind::MacroCall { name, tokens, .. } => {
+                    collect_token_idents(tokens, &mut work);
+                    Some(name.name.clone())
+                }
+                _ => None,
+            };
+            if let Some(called) = called {
+                if kind == "stdio"
+                    && matches!(called.as_str(), "print" | "println" | "eprint" | "eprintln")
+                {
+                    clean = false;
+                }
+                work.push(called);
+            }
+        });
+        if !clean {
+            break;
+        }
+    }
+    cache.insert(key, clean);
+    clean
+}
+
+/// Every identifier inside a macro invocation's token trees, queued as a
+/// reach for `token_clean` (the same over-approximation `infer_effects`
+/// makes for print forms).
+fn collect_token_idents(tokens: &[lattice_ast::surface::TokenTree], out: &mut Vec<String>) {
+    let mut pending: Vec<&lattice_ast::surface::TokenTree> = tokens.iter().collect();
+    while let Some(tt) = pending.pop() {
+        match tt {
+            lattice_ast::surface::TokenTree::Leaf(token) => {
+                if let lattice_ast::tok::TokenKind::Ident(name) = &token.kind {
+                    out.push(name.clone());
+                }
+            }
+            lattice_ast::surface::TokenTree::Delimited { inner, .. } => {
+                pending.extend(inner.iter());
+            }
+        }
+    }
+}
+
 /// kind the root transitively needs must be provided — or arrive as the
 /// root's own `&Cap[k]` parameter, which is the native provider an
 /// `#[export]` root names by signature. Needs are the declared effects of
@@ -774,9 +947,14 @@ pub fn bind_effects(items: &[Item]) -> std::collections::BTreeMap<String, Vec<St
     let mut map = std::collections::BTreeMap::new();
     for item in items {
         if let ItemKind::Extern(b) = &item.kind {
-            let caps: Vec<String> = b
+            // `#[bind(...)]` is written before `extern`, so it lands on the
+            // item; `b.attrs` is the in-block spelling. Read both, as
+            // `bind::collect_blocks` does — reading only `b.attrs` made the
+            // cap attribution empty and CAP_DISCIPLINE unpassable.
+            let caps: Vec<String> = item
                 .attrs
                 .iter()
+                .chain(b.attrs.iter())
                 .filter(|a| a.name() == "bind")
                 .filter_map(|a| a.string_arg("cap").map(|s| s.to_string()))
                 .collect();

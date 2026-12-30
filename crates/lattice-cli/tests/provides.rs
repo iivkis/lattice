@@ -367,14 +367,113 @@ fn an_unused_own_provider_value_is_a_leak() {
 }
 
 #[test]
-fn the_materialised_value_does_not_stand_where_a_cap_is_expected() {
-    // `&clock` is a `&Fixed`, not a `&Cap[clock]`: the clause materialises a
-    // value, it does not mint the token (and the call around the provider
-    // trait is the leak the seventh rule names).
+fn the_materialised_value_stands_where_a_cap_is_expected() {
+    // Block 10: `&clock` is a `&Fixed`, not a `&Cap[clock]`, but at a root
+    // that provides `clock` the materialised binding stands for the token
+    // parameter. The token is erased at LIR (0 bytes), so this changes no
+    // execution — and `tick`'s body is pure, so nothing behind the token
+    // could tell the substitution happened.
     let src = format!(
-        "{CLOCK}pub fn tick(c: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 1, work <= 1, mem = 0)\n{{\n  0u64\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  tick(&clock) as i64\n}}\n"
+        "{CLOCK}pub fn tick(c: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 1, work <= 1, mem = 0)\n{{\n  7u64\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  tick(&clock) as i64\n}}\n"
     );
-    let out = text(&check(&program("not-a-cap", &src)));
-    assert!(out.contains("E2001/TYPE_MISMATCH"), "{out}");
+    let p = program("stands", &src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "7");
+}
+
+#[test]
+fn substitution_survives_a_forwarding_helper() {
+    // The token is phantom in both hops: `outer` only forwards its own
+    // `&Cap[clock]` parameter, `inner` never touches the world.
+    let src = format!(
+        "{CLOCK}pub fn inner(c: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 1, work <= 1, mem = 0)\n{{\n  3u64\n}}\n\npub fn outer(c: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 4, work <= 4, mem = 0)\n{{\n  inner(c) + 1u64\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  outer(&clock) as i64\n}}\n"
+    );
+    let p = program("forwarding", &src);
+    let o = check(&p);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+    let run = lat(&["run", p.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "4");
+}
+
+#[test]
+fn substitution_does_not_launder_a_bind() {
+    // The type substitution is not the seventh rule's business to bless: a
+    // callee that reaches a `#[bind(cap = "clock")]` primitive through the
+    // token is still the leak, substitution or not. Note there is no
+    // TYPE_MISMATCH — the binding stands; what is refused is the reach.
+    // A bind block may only live in a driver package (E7005/EXTERN_IN_APP),
+    // written here the way bind_preflight's fixtures are.
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-provides-{}-bind-pkg", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"sysclock\"\nedition = \"3.0.6\"\nkind = \"lib\"\n\n[arch]\nrole = \"driver\"\n",
+    )
+    .unwrap();
+    let src = format!(
+        "{CLOCK}#[bind(lib = \"c\", header = \"stdlib.h\", cap = \"clock\")]\nextern \"C\" {{\n    fn labs(x: i64) -> i64;\n}}\n\npub fn tick(c: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  (labs(3i64) - 1i64) as u64\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 16, work <= 16, mem = 0)\n{{\n  tick(&clock) as i64\n}}\n"
+    );
+    std::fs::write(dir.join("src/main.lat"), &src).unwrap();
+    let out = text(&lat(&["check", dir.join("lat.toml").to_str().unwrap()]));
     assert!(out.contains("E3005/PROVIDER_LEAK"), "{out}");
+    assert!(!out.contains("E2001/TYPE_MISMATCH"), "{out}");
+}
+
+#[test]
+fn a_real_token_is_not_substitution() {
+    // The root holds a genuine `&Cap[clock]` parameter *and* provides the
+    // kind: passing the token itself is reaching around the provider, and
+    // stays the leak. Substitution is the binding, not any `&Cap[clock]`.
+    let src = format!(
+        "{CLOCK}pub fn tick(c: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 1, work <= 1, mem = 0)\n{{\n  7u64\n}}\n\npub fn main(cap: &Cap[clock]) -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  tick(cap) as i64\n}}\n"
+    );
+    let out = text(&check(&program("real-token", &src)));
+    assert!(out.contains("E3005/PROVIDER_LEAK"), "{out}");
+    assert!(!out.contains("E2001/TYPE_MISMATCH"), "{out}");
+}
+
+#[test]
+fn substitution_does_not_launder_println() {
+    // `print!` is a builtin form, not a bind: no `#[bind(cap = "stdio")]`
+    // name exists for the walk to find. The seventh rule's exemption
+    // treats the form itself as the reach it is.
+    let src = "#[provider(stdio)]
+pub trait Sink {
+  fn emit(&self, x: u64) -> u64
+    eff() cost(time <= 1, work <= 1, mem = 0);
+}
+
+pub struct MemSink { pub n: u64 }
+
+impl Sink for MemSink {
+  fn emit(&self, x: u64) -> u64
+    eff() cost(time <= 1, work <= 1, mem = 0)
+  {
+    x
+  }
+}
+
+pub fn announce(c: &Cap[stdio]) -> u64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
+{
+  println!(\"sink {}\", 1u64);
+  0u64
+}
+
+pub fn main() -> i64
+  provides(stdio = MemSink { n: 0u64 })
+  eff(stdio) cost(time <= 128, work <= 128, mem <= 8)
+{
+  announce(&stdio) as i64
+}
+";
+    let out = text(&check(&program("print-launder", src)));
+    assert!(out.contains("E3005/PROVIDER_LEAK"), "{out}");
+    assert!(!out.contains("E2001/TYPE_MISMATCH"), "{out}");
 }
