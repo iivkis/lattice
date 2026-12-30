@@ -325,6 +325,9 @@ pub struct RunOutcome {
     pub zeroized: usize,
     /// True when the function suspended instead of returning (async `$poll`).
     pub pending: Option<u32>,
+    /// Values handed to the driver by a stream `yield` (D-104 stream
+    /// driver); empty on every other exit.
+    pub yielded: Vec<Value>,
 }
 
 /// How an unboxed integer chain (`crate::fast`) hands control back.
@@ -629,6 +632,10 @@ enum PendReason {
     Chan(usize, bool),
     /// Blocked in `scope.join` on this nursery task id.
     Join(usize),
+    /// A stream pump yielded a value and sent it: runnable again, but
+    /// the scheduler should offer the turn to another strand first
+    /// (fairness between producer and consumer, D-104 driver).
+    YieldBreak,
 }
 
 /// One strand of the nursery scheduler: the poll entry body (`is_body`)
@@ -652,6 +659,10 @@ struct PollStrand {
     resume: Option<(u32, Vec<Value>)>,
     pending: Option<PendReason>,
     done: Option<Vec<Value>>,
+    /// Stream-pump strands (D-104 driver): the channel this strand
+    /// sends yielded values into, and a yielded value waiting for room.
+    pump_tx: Option<usize>,
+    pending_yield: Option<Value>,
 }
 
 struct NurseryTask {
@@ -920,6 +931,10 @@ fn term_reads_of(term: &LirTerm) -> Vec<&LirValue> {
             out.extend(else_args.iter());
         }
         LirTerm::Jmp { args, .. } | LirTerm::Suspend { args, .. } => out.extend(args.iter()),
+        LirTerm::Yield { values, args, .. } => {
+            out.extend(values.iter());
+            out.extend(args.iter());
+        }
         LirTerm::Ret(values, writebacks) => {
             out.extend(values.iter());
             out.extend(writebacks.iter().map(|(_, value)| value));
@@ -1731,6 +1746,49 @@ impl<'p> Machine<'p> {
                 }
             }
             _ => {
+                if let Some(target) = primitive.strip_prefix("nursery.pump:") {
+                    // The stream driver (D-104): the spawned strand is the
+                    // stream fn itself; each `yield` sends one value into
+                    // the channel (vals[1]), `stop` closes it. Arguments
+                    // after the channel are the stream fn's own.
+                    let index = self.index_of(target).ok_or_else(|| {
+                        Trap::Runtime(format!("nursery.pump: unknown stream fn `{target}`"))
+                    })?;
+                    let tx = match arg(vals, 1, primitive)? {
+                        Value::Int(i) if i >= 0 => i as usize,
+                        _ => {
+                            return Err(Trap::Runtime(
+                                "nursery.pump channel is not a machine int".into(),
+                            ));
+                        }
+                    };
+                    let nursery = self.nurseries.last_mut().ok_or_else(|| {
+                        Trap::Runtime(
+                            "nursery.pump outside a `task::scope` (D-104 stream driver)".into(),
+                        )
+                    })?;
+                    let id = nursery.tasks.len();
+                    nursery.tasks.push(Some(NurseryTask {
+                        strand: PollStrand {
+                            index,
+                            label: format!("pump:{target}"),
+                            args: vals.iter().skip(2).cloned().collect(),
+                            started: false,
+                            is_body: false,
+                            frame0: 0,
+                            origin_base: 0,
+                            base_depth: 0,
+                            snap: None,
+                            resume: None,
+                            pending: None,
+                            done: None,
+                            pump_tx: Some(tx),
+                            pending_yield: None,
+                        },
+                    }));
+                    self.trace_event(RecordKind::Schedule, &format!("spawn:pump:{target}#{id}"));
+                    return Ok(Value::Int(id as i128));
+                }
                 let Some(target) = primitive.strip_prefix("nursery.spawn:") else {
                     return Err(Trap::Runtime(format!(
                         "unknown nursery primitive {primitive}"
@@ -1757,6 +1815,8 @@ impl<'p> Machine<'p> {
                         resume: None,
                         pending: None,
                         done: None,
+                        pump_tx: None,
+                        pending_yield: None,
                     },
                 }));
                 self.trace_event(RecordKind::Schedule, &format!("spawn:{target}#{id}"));
@@ -1985,10 +2045,37 @@ impl<'p> Machine<'p> {
         self.seg_start_steps = self.steps;
         let resume_payload = format!("strand:{}", st.label);
         self.trace_event(RecordKind::Resume, &resume_payload);
-        let out = self.run_body::<false, false>(st.index, st.resume.take())?;
+        if let Some(v) = st.pending_yield.take() {
+            // The scheduler woke this pump because its channel has room
+            // again; complete the parked send before the stream resumes.
+            let tx = st.pump_tx.expect("pending_yield only on pump strands");
+            let fits = {
+                let chans = self.chans.borrow();
+                chans.get(tx).is_some_and(|c| c.queue.len() < c.cap)
+            };
+            if fits {
+                if let Some(c) = self.chans.borrow_mut().get_mut(tx) {
+                    c.queue.push_back(v);
+                }
+            } else {
+                st.pending_yield = Some(v);
+                st.pending = Some(PendReason::Chan(tx, true));
+                st.snap = Some(self.park_strand(st.frame0, st.base_depth));
+                return Ok(None);
+            }
+        }
+        let mut out = self.run_body::<false, false>(st.index, st.resume.take())?;
         if out.pending.is_none() {
             st.done = Some(out.rets.clone());
             st.pending = None;
+            if let Some(tx) = st.pump_tx {
+                // Stream `stop` (or falling off the end): the pump's
+                // last act is closing the channel it owned, so the
+                // consumer drains what was yielded and then sees None.
+                if let Some(c) = self.chans.borrow_mut().get_mut(tx) {
+                    c.senders = c.senders.saturating_sub(1);
+                }
+            }
             if !st.is_body {
                 while self.frames.len() > st.frame0 {
                     let f = self.frames.pop().expect("strand frame present");
@@ -1999,7 +2086,58 @@ impl<'p> Machine<'p> {
             }
             return Ok(Some(out));
         }
-        let reason = if self.pending_slice {
+        // Stream pump (D-104 driver): a yielded value enters the
+        // channel now, or parks the strand until the consumer drains.
+        // A closed receiver ends the pump: the undeliverable value is
+        // the join result.
+        let mut pump_reason: Option<PendReason> = None;
+        if !out.yielded.is_empty() {
+            if let Some(tx) = st.pump_tx {
+                let mut yielded = std::mem::take(&mut out.yielded);
+                let v = if yielded.len() == 1 {
+                    yielded.remove(0)
+                } else {
+                    Value::Agg(yielded)
+                };
+                let (alive, fits) = {
+                    let chans = self.chans.borrow();
+                    match chans.get(tx) {
+                        Some(c) => (c.receiver_alive, c.queue.len() < c.cap),
+                        None => (false, false),
+                    }
+                };
+                if !alive {
+                    st.done = Some(vec![v.clone()]);
+                    st.pending = None;
+                    while self.frames.len() > st.frame0 {
+                        let f = self.frames.pop().expect("strand frame present");
+                        self.slots.truncate(f.base);
+                    }
+                    self.slots.truncate(st.origin_base);
+                    self.depth = st.base_depth;
+                    return Ok(Some(RunOutcome {
+                        rets: vec![v],
+                        updates: out.updates,
+                        steps: out.steps,
+                        zeroized: out.zeroized,
+                        pending: None,
+                        yielded: Vec::new(),
+                    }));
+                }
+                if fits {
+                    if let Some(c) = self.chans.borrow_mut().get_mut(tx) {
+                        c.queue.push_back(v);
+                    }
+                    pump_reason = Some(PendReason::YieldBreak);
+                } else {
+                    st.pending_yield = Some(v);
+                    pump_reason = Some(PendReason::Chan(tx, true));
+                }
+            }
+        }
+        let reason = if let Some(r) = pump_reason {
+            r
+        } else if self.pending_slice {
             // Certified slice (D-104 phase 2): immediately runnable, no
             // waker, no clock advance, counted but unobservable.
             self.slices_taken += 1;
@@ -2047,6 +2185,7 @@ impl<'p> Machine<'p> {
         match &st.pending {
             None => true,
             Some(PendReason::Slice) => true,
+            Some(PendReason::YieldBreak) => true,
             Some(PendReason::Sleep(at)) => *at <= self.virtual_now_ns,
             Some(PendReason::Chan(id, is_send)) => self.chan_wakeable(*id, *is_send),
             Some(PendReason::Join(id)) => self
@@ -2114,6 +2253,7 @@ impl<'p> Machine<'p> {
                 Some(PendReason::Join(id)) => format!("blocked joining task {id}"),
                 Some(PendReason::Sleep(at)) => format!("sleeping until {at}ns"),
                 Some(PendReason::Slice) => "sliced".to_string(),
+                Some(PendReason::YieldBreak) => "yielded".to_string(),
                 None => "runnable".to_string(),
             }
         }
@@ -2156,12 +2296,27 @@ impl<'p> Machine<'p> {
             resume: None,
             pending: None,
             done: None,
+            pump_tx: None,
+            pending_yield: None,
         };
         let mut segments: u64 = 0;
         let mut current: Option<usize> = None;
         let mut body_outcome: Option<RunOutcome> = None;
         loop {
-            if !self.strand_runnable(current, &body) {
+            let must_offer_turn = matches!(
+                match current {
+                    None => body.pending,
+                    Some(tid) => self
+                        .nurseries
+                        .last()
+                        .and_then(|n| n.tasks.get(tid))
+                        .and_then(|t| t.as_ref())
+                        .map(|t| t.strand.pending)
+                        .unwrap_or(None),
+                },
+                Some(PendReason::YieldBreak)
+            );
+            if must_offer_turn || !self.strand_runnable(current, &body) {
                 match self.next_runnable(current, &body) {
                     Some(next) => current = next,
                     None => {
@@ -2316,6 +2471,7 @@ impl<'p> Machine<'p> {
                                 steps: self.steps,
                                 zeroized,
                                 pending: None,
+                                yielded: Vec::new(),
                             });
                         }
                     }
@@ -2363,6 +2519,7 @@ impl<'p> Machine<'p> {
                         steps: self.steps,
                         zeroized,
                         pending: Some(region_id),
+                        yielded: Vec::new(),
                     });
                 }
             }
@@ -2475,6 +2632,7 @@ impl<'p> Machine<'p> {
                         steps: self.steps,
                         zeroized,
                         pending: None,
+                        yielded: Vec::new(),
                     });
                 }
                 LirTerm::PollPending(state) => {
@@ -2488,6 +2646,7 @@ impl<'p> Machine<'p> {
                         steps: self.steps,
                         zeroized,
                         pending: Some(*state),
+                        yielded: Vec::new(),
                     });
                 }
                 LirTerm::Suspend { target, args } => {
@@ -2509,6 +2668,37 @@ impl<'p> Machine<'p> {
                         steps: self.steps,
                         zeroized,
                         pending: Some(*target),
+                        yielded: Vec::new(),
+                    });
+                }
+                LirTerm::Yield {
+                    values,
+                    target,
+                    args,
+                } => {
+                    // A stream yield (D-104 driver): stop with the yielded
+                    // values for the pump strand; the continuation inputs
+                    // travel exactly like a Suspend cut.
+                    let mut yielded = Vec::with_capacity(values.len());
+                    for v in values {
+                        yielded.push(self.value(*v)?);
+                    }
+                    let mut pending_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        pending_args.push(self.value(*a)?);
+                    }
+                    self.pending_args = pending_args;
+                    let mut updates = Vec::new();
+                    for (index, (param, _)) in f.params.iter().enumerate() {
+                        updates.push((index, self.value(*param)?));
+                    }
+                    break Ok(RunOutcome {
+                        rets: Vec::new(),
+                        updates,
+                        steps: self.steps,
+                        zeroized,
+                        pending: Some(*target),
+                        yielded,
                     });
                 }
                 LirTerm::Jmp { target, args } => {
@@ -3985,6 +4175,7 @@ impl<'p> Machine<'p> {
                     steps: self.steps,
                     zeroized: 0,
                     pending: None,
+                    yielded: Vec::new(),
                 }))
             }
             other => Err(self.trap_of_exit(other, Some(idx))),

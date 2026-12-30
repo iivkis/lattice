@@ -597,6 +597,16 @@ impl W {
                 self.u32(*target);
                 self.values(args);
             }
+            LirTerm::Yield {
+                values,
+                target,
+                args,
+            } => {
+                self.u8(6);
+                self.values(values);
+                self.u32(*target);
+                self.values(args);
+            }
             LirTerm::Unreachable => self.u8(4),
         }
         Ok(())
@@ -1105,6 +1115,11 @@ impl<'a> R<'a> {
                 target: self.u32()?,
                 args: self.values()?,
             },
+            6 => LirTerm::Yield {
+                values: self.values()?,
+                target: self.u32()?,
+                args: self.values()?,
+            },
             other => return Err(unknown(other, "terminator")),
         })
     }
@@ -1608,6 +1623,14 @@ fn check_flow(program: &LirProgram) -> Result<(), Diagnostic> {
                 }
                 LirTerm::Jmp { target, args } => edge(*target, args, "jump")?,
                 LirTerm::Suspend { target, args } => edge(*target, args, "suspend")?,
+                LirTerm::Yield {
+                    values,
+                    target,
+                    args,
+                } => {
+                    term_reads(values, "yield")?;
+                    edge(*target, args, "yield edge")?;
+                }
                 LirTerm::Ret(values, out_params) => {
                     term_reads(values, "return")?;
                     for (index, value) in out_params {

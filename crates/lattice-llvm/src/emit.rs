@@ -3242,6 +3242,19 @@ fn emit_term(
         LirTerm::PollPending(state) => {
             let _ = writeln!(e.out, "  ret i32 {state} ; poll pending");
         }
+        LirTerm::Yield { .. } => {
+            // Stream yields are pump-driver cuts (D-104): no native leg
+            // yet, refused like segment cuts instead of miscompiled.
+            e.error = Some(
+                Diagnostic::new(
+                    ErrorCode::Backend,
+                    Span::dummy(),
+                    "stream yields have no native leg yet (D-104): the VM pump driver owns them, the LLVM backend refuses instead of miscompiling",
+                )
+                .with_subcode("SEGMENT_NATIVE"),
+            );
+            let _ = writeln!(e.out, "  unreachable");
+        }
         LirTerm::Suspend { .. } => {
             // Segment cuts have no native leg yet (D-104 phase 2): refuse
             // loudly instead of emitting a jump that pretends to suspend.

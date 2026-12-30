@@ -136,12 +136,14 @@ pub struct FnSignature {
     /// lets a caller prove a callee's preconditions and instantiate its
     /// postconditions instead of silently dropping the contract at a call.
     pub clauses: Clauses,
-    /// `stream fn`: the callee is a state machine whose body runs only to its
-    /// first `yield`, and nothing in this build drives the second poll.  The
-    /// flag is part of the signature so a *call* can be refused where the name
-    /// is (D-104); the declaration itself stays legal, because that is what the
-    /// capability and effect measurements of §14.9 and `cap_in_stream_state`
-    /// read.
+    /// `stream fn`: the callee is a state machine. A direct *call* is
+    /// refused where the name is (D-104) — its body runs only to the
+    /// first `yield` — but the nursery pump (`stream::pump`, phase 3
+    /// stream driver) drives it poll by poll, so the flag is part of
+    /// the signature for both the refusal and the pump check. The
+    /// declaration itself stays legal, because that is what the
+    /// capability and effect measurements of §14.9 and
+    /// `cap_in_stream_state` read.
     pub suspends: bool,
 }
 

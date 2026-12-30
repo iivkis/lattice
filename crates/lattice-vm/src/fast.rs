@@ -673,7 +673,9 @@ fn lir_successors(term: &LirTerm) -> Vec<u32> {
             else_region,
             ..
         } => vec![*then_region, *else_region],
-        LirTerm::Jmp { target, .. } | LirTerm::Suspend { target, .. } => vec![*target],
+        LirTerm::Jmp { target, .. }
+        | LirTerm::Suspend { target, .. }
+        | LirTerm::Yield { target, .. } => vec![*target],
         LirTerm::Ret(..) | LirTerm::PollPending(..) | LirTerm::Unreachable => Vec::new(),
     }
 }

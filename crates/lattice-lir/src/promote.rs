@@ -168,6 +168,11 @@ fn escaping_allocations(f: &LirFn) -> BTreeSet<LirValue> {
                     mark(*value);
                 }
             }
+            LirTerm::Yield { values, args, .. } => {
+                for value in values.iter().chain(args.iter()) {
+                    mark(*value);
+                }
+            }
             LirTerm::Br {
                 cond,
                 then_args,

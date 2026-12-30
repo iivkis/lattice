@@ -163,6 +163,7 @@ pub const ALL: &[&str] = &[
     "SHAPE",
     "SOURCE_MISSING",
     "STDLIB_UNLINKED",
+    "STREAM_PUMP",
     "SUITE_FAILED",
     "SUSPEND_CONTEXT",
     "SUSPEND_UNEXECUTED",

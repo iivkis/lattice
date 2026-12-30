@@ -429,6 +429,188 @@ fn nursery_events_are_recorded_and_replay_identically() {
 }
 
 #[test]
+fn pump_stream_sums_yields_and_returns_the_stop_value() {
+    // The stream driver (D-104): the spawned strand *is* the stream
+    // fn; each `yield` sends one value into the channel, `stop`
+    // closes it and becomes the join result. 1 + 2 + 40 = 43.
+    let src = r#"pub stream fn prices(seed: u64) -> u64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  yield seed + 1;
+  yield seed + 2;
+  stop seed + 40;
+}
+
+pub fn main() -> u64
+  eff() cost(time <= 256, work <= 256, mem = 0)
+{
+  let (tx, rx) = chan::bounded[u64, 4]();
+  let out = task::scope(|scope, held| {
+    let h = scope.spawn(pump_stream(tx, prices(0)));
+    let mut sum = 0u64;
+    let mut live = true;
+    while live {
+      match rx.recv() {
+        Some(v) => {
+          sum = sum + v;
+        },
+        None => {
+          live = false;
+        }
+      }
+    }
+    rx.close();
+    let stopped = scope.join(h);
+    sum + stopped
+  });
+  out
+}
+"#;
+    expect_run_ok("stream-basic", src, "43");
+}
+
+#[test]
+fn pump_stream_respects_backpressure_and_yields_in_a_loop() {
+    // Capacity 1: the pump parks on the full channel until the
+    // consumer drains, including `yield` inside a loop body.
+    // 0+1+2+3+4 + 99 = 109.
+    let src = r#"pub stream fn ticks(seed: u64) -> u64
+  eff() cost(time <= 128, work <= 128, mem = 0)
+{
+  for i in 0u64..5u64 {
+    yield seed + i;
+  }
+  stop 99;
+}
+
+pub fn main() -> u64
+  eff() cost(time <= 256, work <= 256, mem = 0)
+{
+  let (tx, rx) = chan::bounded[u64, 1]();
+  let out = task::scope(|scope, held| {
+    let h = scope.spawn(pump_stream(tx, ticks(0)));
+    let mut sum = 0u64;
+    let mut live = true;
+    while live {
+      match rx.recv() {
+        Some(v) => {
+          sum = sum + v;
+        },
+        None => {
+          live = false;
+        }
+      }
+    }
+    rx.close();
+    let stopped = scope.join(h);
+    sum + stopped
+  });
+  out
+}
+"#;
+    expect_run_ok("stream-backpressure", src, "109");
+}
+
+#[test]
+fn pump_stream_of_a_plain_fn_is_refused() {
+    let src = r#"fn plain(v: u64) -> u64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  v
+}
+
+pub fn main() -> u64
+  eff() cost(time <= 128, work <= 128, mem = 0)
+{
+  let (tx, rx) = chan::bounded[u64, 4]();
+  let out = task::scope(|scope, held| {
+    let h = scope.spawn(pump_stream(tx, plain(41)));
+    rx.close();
+    scope.join(h)
+  });
+  out
+}
+"#;
+    expect_refused("stream-plain", src, "E2001/STREAM_PUMP");
+}
+
+#[test]
+fn two_pumps_share_one_channel_deterministically() {
+    // (11 + 12) + (21 + 22) = 66 yielded; stop values 100 + 200.
+    let src = r#"pub stream fn prices(seed: u64) -> u64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  yield seed + 1;
+  yield seed + 2;
+  stop seed * 10;
+}
+
+pub fn main() -> u64
+  eff() cost(time <= 512, work <= 512, mem = 0)
+{
+  let (tx, rx) = chan::bounded[u64, 8]();
+  let tx2 = tx.clone();
+  let out = task::scope(|scope, held| {
+    let h1 = scope.spawn(pump_stream(tx, prices(10)));
+    let h2 = scope.spawn(pump_stream(tx2, prices(20)));
+    let mut sum = 0u64;
+    let mut live = true;
+    while live {
+      match rx.recv() {
+        Some(v) => {
+          sum = sum + v;
+        },
+        None => {
+          live = false;
+        }
+      }
+    }
+    rx.close();
+    let s1 = scope.join(h1);
+    let s2 = scope.join(h2);
+    sum + s1 + s2
+  });
+  out
+}
+"#;
+    expect_run_ok("stream-two-pumps", src, "366");
+}
+
+#[test]
+fn a_pump_blocked_on_a_zero_capacity_channel_deadlocks() {
+    // Joining the pump before draining, on a channel with no room:
+    // every strand is blocked and the scheduler traps, naming both.
+    let src = r#"pub stream fn ticks(seed: u64) -> u64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  yield seed + 1;
+  stop 40;
+}
+
+pub fn main() -> u64
+  eff() cost(time <= 128, work <= 128, mem = 0)
+{
+  let (tx, rx) = chan::bounded[u64, 0]();
+  let out = task::scope(|scope, held| {
+    let h = scope.spawn(pump_stream(tx, ticks(0)));
+    let stopped = scope.join(h);
+    rx.close();
+    stopped
+  });
+  out
+}
+"#;
+    let out = run(&["run"], "stream-deadlock", src);
+    let t = text(&out);
+    assert!(!out.status.success(), "deadlock run succeeded: {t}");
+    assert!(t.contains("deadlock"), "expected a deadlock trap: {t}");
+    assert!(
+        t.contains("blocked on channel 0 (send)"),
+        "expected the pump's blocker: {t}"
+    );
+}
+
+#[test]
 fn a_nursery_test_passes_vm_and_jit_and_native_skips() {
     let src = format!(
         "{WORKER_SEND}\n#[test]\npub fn nursery_roundtrip() -> bool\n  eff() cost(time <= 128, work <= 128, mem = 0)\n{{\n  let (tx, rx) = chan::bounded[u64, 4]();\n  let out = task::scope(|scope, held| {{\n    let h = scope.spawn(worker(tx, 41));\n    let jr = scope.join(h);\n    let got = match rx.recv() {{ Some(v) => v, None => 0 }};\n    rx.close();\n    got + jr\n  }});\n  out == 82\n}}\n"

@@ -880,7 +880,10 @@ pub enum Terminator {
     /// `suspend R(%args)` — cut the segment here; `%args` become the resume
     /// region's parameters (D-104 phase 2: the cut protocol).
     Suspend(RegionId, Vec<ValueId>),
-    Yield(Vec<ValueId>),
+    /// A stream `yield`: the values handed to the driver, the
+    /// continuation region the nestled body resumes in, and that
+    /// region's inputs (wired by the SSA threading pass, D-104).
+    Yield(Vec<ValueId>, RegionId, Vec<ValueId>),
     Stop(Vec<ValueId>),
     Unreachable,
 }
@@ -908,7 +911,7 @@ impl Terminator {
             Terminator::FoldBrk(_) => "fold.brk",
             Terminator::ParJoin(_) => "par.join",
             Terminator::Suspend(..) => "suspend",
-            Terminator::Yield(_) => "yield",
+            Terminator::Yield(..) => "yield",
             Terminator::Stop(_) => "stop",
             Terminator::Unreachable => "unreachable",
         }
@@ -1048,7 +1051,7 @@ impl fmt::Display for CoreFn {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )?,
-                Terminator::Yield(vs) => writeln!(
+                Terminator::Yield(vs, ..) => writeln!(
                     f,
                     "    yield {}",
                     vs.iter()

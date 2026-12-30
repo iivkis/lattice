@@ -540,9 +540,13 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
                     e.u32(intern(*v, &mut value_ids));
                 }
             }
-            Terminator::Yield(vs) => {
+            Terminator::Yield(vs, target, args) => {
                 e.tag(6);
+                e.u32(*target);
                 for v in vs {
+                    e.u32(intern(*v, &mut value_ids));
+                }
+                for v in args {
                     e.u32(intern(*v, &mut value_ids));
                 }
             }

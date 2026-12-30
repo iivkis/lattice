@@ -378,7 +378,7 @@ pub stream fn step(...) -> u64 state(...) inv true eff(...) cost(...) {
 pub fn run_prices(...) -> u64 eff(...) cost(...) {
   task::scope(|scope, held| -> u64 {
     let (tx, rx) = chan::bounded[u64, 32]();
-    scope.spawn(pump_stream(tx));  // адаптер: poll шага -> send в канал, stop -> закрыть tx
+    scope.spawn(pump_stream(tx, step(...)));  // драйвер: poll шага -> send в канал, stop -> закрыть tx
     let mut sum = 0u64;
     while true {
       match rx.recv() {
@@ -474,7 +474,7 @@ Transcript соответствия старой и новой поверхно�
    `held` связан как unit. Попутно закрыта дыра фазы 2 в threading-пасе
    (`sew.rs`): `Suspend` — обычное ребро, разрезы внутри циклов тредятся
    корректно. Пины: `tests/strand_driver.rs` (8), `tests/chan_driver.rs`
-   (15), `tests/nursery_driver.rs` (15).
+   (15), `tests/nursery_driver.rs` (20).
 3. **Смена поверхности (фаза «strands»).** Удаление `Future`/`async`/`.await`
    выполнено сразу (фаза 1 выше, no-legacy), а не здесь. Остаётся семантика:
    nursery как единственный spawn; прямые приостанавливающие вызовы;
@@ -485,10 +485,14 @@ Transcript соответствия старой и новой поверхно�
    `--trace` пишет strand-события в `.latr` (spawn = `schedule`, сегменты =
    `resume`, операции каналов = `chan`) с глобальным номером, replay
    идентичен; `scripts/bench/async.lat` включён в `tri-check` (VM==JIT,
-   native — проектный `E5005/SEGMENT_NATIVE`-пропуск). Остаётся pump-адаптер
-   `stream fn`→канал: нужен yield-resume протокол stream-состояния в VM
-   (вызов `stream fn` по-прежнему `E3007/SUSPEND_UNEXECUTED`); сегментная
-   machinery для него готова.
+   native — проектный `E5005/SEGMENT_NATIVE`-пропуск). **Stream-драйвер
+   сделан там же (2026-12-30):** `pump_stream(tx, step(args))` в spawn —
+   спаун-strand это сам stream fn (poll-форма в стирании, `Yield` как
+   сегментный разрез с continuation-регионом); каждый `yield` шлёт одно
+   значение в канал (backpressure паркует pump на полном канале), `stop`
+   закрывает канал и становится join-результатом. Прямой вызов `stream fn`
+   по-прежнему `E3007/SUSPEND_UNEXECUTED` (теперь с указанием на драйвер).
+   Остаётся только native poll-протокол.
 
 Порядок фаз пересмотрен (2026-12-30): поверхностный прыжок к strands —
 немедленный, семантические фазы следуют за ним. Сегментный протокол нужен

@@ -161,6 +161,10 @@ fn term_reads(term: &LirTerm) -> Vec<LirValue> {
         LirTerm::Jmp { args, .. } | LirTerm::Suspend { args, .. } => {
             out.extend(args.iter().copied())
         }
+        LirTerm::Yield { values, args, .. } => {
+            out.extend(values.iter().copied());
+            out.extend(args.iter().copied());
+        }
         LirTerm::Ret(values, writebacks) => {
             out.extend(values.iter().copied());
             out.extend(writebacks.iter().map(|(_, value)| *value));
@@ -339,7 +343,9 @@ fn term_targets(term: &LirTerm) -> Vec<u32> {
             else_region,
             ..
         } => vec![*then_region, *else_region],
-        LirTerm::Jmp { target, .. } | LirTerm::Suspend { target, .. } => vec![*target],
+        LirTerm::Jmp { target, .. }
+        | LirTerm::Suspend { target, .. }
+        | LirTerm::Yield { target, .. } => vec![*target],
         LirTerm::Ret(..) | LirTerm::PollPending(_) | LirTerm::Unreachable => Vec::new(),
     }
 }
@@ -368,6 +374,15 @@ fn subst_term(term: &LirTerm, map: &std::collections::BTreeMap<LirValue, LirValu
             values.iter().map(s).collect(),
             writebacks.iter().map(|(slot, v)| (*slot, s(v))).collect(),
         ),
+        LirTerm::Yield {
+            values,
+            target,
+            args,
+        } => LirTerm::Yield {
+            values: values.iter().map(s).collect(),
+            target: *target,
+            args: args.iter().map(s).collect(),
+        },
         other => other.clone(),
     }
 }

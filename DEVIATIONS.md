@@ -56,7 +56,7 @@ D-01…D-32 — исторический журнал v3.0.1; некоторые
 | D-01 | библиотека написана не полностью: `core` и чистые `std`-алгоритмы |
 | D-01.4 | буферы `StringBuf`/`ByteBuf`/`DynVec` |
 | D-01.5 | текст закрыт (`str` — вид с длиной, `as_str`); итераторы, OS-сервисы открыты |
-| D-104 | поверхность `async`/`await` снята (`E1002/ASYNC_REMOVED`, no-legacy); VM-драйвер исполняет сегментированные entry (`task::sleep`, каналы `chan::bounded`/`send`/`recv`), нарезка сегментов на `fold`-границах, nursery `task::scope`/`spawn`/`join` с VM-шедулером, strand-события в `.latr`, async-программа в tri-check; вызов `stream fn` отвергает `E3007/SUSPEND_UNEXECUTED`; native poll-протокол и stream-драйвер впереди |
+| D-104 | поверхность `async`/`await` снята (`E1002/ASYNC_REMOVED`, no-legacy); VM-драйвер исполняет сегментированные entry (`task::sleep`, каналы `chan::bounded`/`send`/`recv`), нарезка сегментов на `fold`-границах, nursery `task::scope`/`spawn`/`join` с VM-шедулером, strand-события в `.latr`, async-программа в tri-check; вызов `stream fn` отвергает `E3007/SUSPEND_UNEXECUTED`; native poll-протокол впереди |
 | D-05 | нативные цели: тулчейн есть только там, где его поставили |
 | D-06 | манифест и lock читаются; сборка пакета частичная |
 | D-11 | `VM ≡ LLVM` побитово: измерено на матрице, глобально не заявлено |
@@ -3297,8 +3297,19 @@ $ lat check a.lat
 > идентичен; `scripts/bench/async.lat` — в `tri-check` (VM==JIT,
 > native — проектный пропуск `E5005/SEGMENT_NATIVE`).
 > Пины: `crates/lattice-cli/tests/nursery_driver.rs` (15 проверок).
-> Остаётся: native poll-протокол, stream-драйвер (yield-resume для
-> `stream fn`). Запись остаётся частично открытой.
+>
+> **Фаза 3, stream-драйвер (2026-12-30):** `scope.spawn(pump_stream(tx,
+> step(args)))` — спаун-strand это сам `stream fn`: стирание делает его
+> poll-функцией (`Yield` — сегментный разрез с continuation-регионом и
+> yielded-значением драйверу, `stop` — завершение), VM-pump на каждый yield
+> шлёт одно значение в bounded-канал (полный канал паркует pump —
+> backpressure; закрытый приёмник завершает pump значением как
+> join-результатом), stop закрывает канал. Прямой вызов `stream fn`
+> остаётся `E3007/SUSPEND_UNEXECUTED` (сообщение указывает на драйвер);
+> pump не-stream-fn — `E2001/STREAM_PUMP`. Пины в том же
+> `nursery_driver.rs` (+5: базовый pump, backpressure с yield в цикле,
+> отказ plain-fn, два pump'а в один канал, deadlock на cap=0).
+> Остаётся: native poll-протокол. Запись остаётся частично открытой.
 
 ## D-105 — bind сертифицируется, но не вызывается: диспетчера нет — **не сделано** (2026-12-29)
 

@@ -8146,7 +8146,7 @@ impl<'a> Lowerer<'a> {
     fn diverges(&self) -> bool {
         matches!(
             self.current_term(),
-            Terminator::Ret(_, _) | Terminator::Stop(_) | Terminator::Yield(_)
+            Terminator::Ret(_, _) | Terminator::Stop(_) | Terminator::Yield(..)
         )
     }
 
@@ -10022,8 +10022,13 @@ impl<'a> Lowerer<'a> {
                     self.check_typed(&want, &v, value)?;
                 }
                 let arg = self.materialise(&v);
+                // The continuation region: lowering resumes here after
+                // the driver takes the yielded value; the threading
+                // pass wires its inputs (D-104 stream driver).
+                let cont = self.new_region("stream.cont");
                 let cur = self.regions[self.cur].id;
-                self.set_term(cur, Terminator::Yield(vec![arg]));
+                self.set_term(cur, Terminator::Yield(vec![arg], cont, vec![]));
+                self.cur = self.index_of(cont);
                 Ok(Typed::never(*span))
             }
             Stmt::Stop { value, span } => {
@@ -17232,6 +17237,142 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// Lower spawn/pump call arguments with transfer semantics: a
+    /// plain binding argument is consumed (`use_binding`), so a value
+    /// handed to a task cannot also be used — or closed — by the body
+    /// strand afterwards (D-104 phases 3/stream). Returns the operand
+    /// ids and their types (for signature instantiation).
+    fn lower_transfer_args(
+        &mut self,
+        cargs: &[Expr],
+    ) -> Result<(Vec<ValueId>, Vec<Type>), Diagnostic> {
+        let mut vals = Vec::new();
+        let mut tys = Vec::new();
+        for a in cargs {
+            let t = match &a.kind {
+                ExprKind::Path { path, args: pargs }
+                    if pargs.is_empty()
+                        && path.segments.len() == 1
+                        && self.lookup(&path.segments[0].name).is_some() =>
+                {
+                    let nm = path.segments[0].name.clone();
+                    self.use_binding(&nm, a.span, true)?
+                }
+                _ => self.lower_expr(a)?,
+            };
+            tys.push(t.ty.clone());
+            vals.push(self.materialise(&t));
+        }
+        Ok((vals, tys))
+    }
+
+    /// `scope.spawn(pump_stream(tx, step(args)))` (D-104 stream
+    /// driver): the spawned strand *is* the stream fn, polled by the
+    /// VM pump — every `yield` sends one value into `tx`, `stop`
+    /// closes it. The join result is the stream's stop value. Only a
+    /// `stream fn` may be pumped, and it must yield single values.
+    fn lower_stream_pump(
+        &mut self,
+        recv: &Expr,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let form =
+            |msg: String| Diagnostic::new(ErrorCode::Type, span, msg).with_subcode("STREAM_PUMP");
+        if args.len() != 2 {
+            return Err(form(
+                "`pump_stream(tx, step(args))` takes a channel and a stream call".to_string(),
+            ));
+        }
+        let (target, cargs) = match &args[1].kind {
+            ExprKind::Call {
+                callee,
+                args: cargs,
+            } => match &callee.kind {
+                ExprKind::Path { path, .. } => (
+                    path.segments
+                        .last()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default(),
+                    cargs.clone(),
+                ),
+                _ => {
+                    return Err(form(
+                        "`pump_stream` target must be a named stream fn call".to_string(),
+                    ));
+                }
+            },
+            _ => {
+                return Err(form(
+                    "`pump_stream(tx, step(args))`: the second argument must be a call to a stream fn"
+                        .to_string(),
+                ));
+            }
+        };
+        let Some(sig) = self.nursery_target_signature(&target) else {
+            return Err(Diagnostic::new(
+                ErrorCode::Name,
+                span,
+                format!("`pump_stream` target `{target}` is not a known function"),
+            )
+            .with_subcode("UNKNOWN_NAME"));
+        };
+        if !sig.suspends {
+            return Err(form(format!(
+                "`pump_stream` target `{target}` is not a `stream fn`"
+            )));
+        }
+        let want = sig.params.iter().filter(|p| p.ty().is_some()).count();
+        if want != cargs.len() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`pump_stream(tx, {target}(...))`: `{target}` takes {want} argument(s), got {}",
+                    cargs.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let r = self.lower_borrowed_receiver(recv)?;
+        let rval = self.materialise(&r);
+        self.set_result_ty(rval, path_type("u64", span));
+        // The channel endpoint transfers to the pump strand (it is the
+        // pump's sender to close at `stop`).
+        let (txvals, _txtys) = self.lower_transfer_args(&args[..1])?;
+        self.set_result_ty(txvals[0], path_type("u64", span));
+        let (argvals, tys) = self.lower_transfer_args(&cargs)?;
+        let (ret, _inst) = self.instantiate(&sig, &[], &tys, None);
+        let rets = signature_return_types(&ret);
+        if rets.len() != 1 {
+            return Err(form(format!(
+                "`pump_stream` target `{target}` must yield single values (it returns {} components)",
+                rets.len()
+            )));
+        }
+        let join_ty = rets.into_iter().next().expect("checked above");
+        let mut vals = vec![rval, txvals[0]];
+        vals.extend(argvals);
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(format!("nursery.pump:{target}")),
+                nargs: vals.len() as u32,
+            },
+            vals,
+            vec![],
+        );
+        let handle_ty = path_type("JoinHandle", span);
+        self.set_result_ty(v, handle_ty.clone());
+        if let Some(frame) = self.nursery_frames.last_mut() {
+            frame.push((v, join_ty, false, None));
+        }
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: handle_ty,
+            label: Label::Public,
+        })
+    }
+
     /// `scope.spawn(f(args))` / `scope.join(h)` (D-104 phase 3). Spawn
     /// takes a *call*: the arguments are evaluated in the body strand
     /// (ordinary moves — an endpoint binding is consumed, so a worker
@@ -17261,6 +17402,20 @@ impl<'a> Lowerer<'a> {
         match name {
             "spawn" => {
                 arity(1)?;
+                // `pump_stream(tx, step(args))` (D-104 stream driver):
+                // recognised by its two-segment callee path before the
+                // ordinary call-form parse below.
+                if let ExprKind::Call {
+                    callee,
+                    args: pump_args,
+                } = &args[0].kind
+                {
+                    let is_pump = matches!(&callee.kind, ExprKind::Path { path, .. }
+                        if path.segments.len() == 1 && path.segments[0].name == "pump_stream");
+                    if is_pump {
+                        return self.lower_stream_pump(recv, pump_args, span);
+                    }
+                }
                 let (target, cargs) = match &args[0].kind {
                     ExprKind::Call {
                         callee,
@@ -17314,23 +17469,8 @@ impl<'a> Lowerer<'a> {
                 let r = self.lower_borrowed_receiver(recv)?;
                 let rval = self.materialise(&r);
                 self.set_result_ty(rval, path_type("u64", span));
-                let mut vals = vec![rval];
-                let mut tys = Vec::new();
-                for a in &cargs {
-                    let t = match &a.kind {
-                        ExprKind::Path { path, args: pargs }
-                            if pargs.is_empty()
-                                && path.segments.len() == 1
-                                && self.lookup(&path.segments[0].name).is_some() =>
-                        {
-                            let nm = path.segments[0].name.clone();
-                            self.use_binding(&nm, a.span, true)?
-                        }
-                        _ => self.lower_expr(a)?,
-                    };
-                    tys.push(t.ty.clone());
-                    vals.push(self.materialise(&t));
-                }
+                let (mut vals, tys) = self.lower_transfer_args(&cargs)?;
+                vals.insert(0, rval);
                 let (ret, _inst) = self.instantiate(&sig, &[], &tys, None);
                 let rets = signature_return_types(&ret);
                 let join_ty = if rets.len() == 1 {
@@ -18069,9 +18209,10 @@ impl<'a> Lowerer<'a> {
                     ErrorCode::Concurrency,
                     span,
                     format!(
-                        "`{}` is a `stream fn`: its body runs only to the first `yield` and no \
-                         driver in this build resumes it (D-104), so the call would return a \
-                         placeholder instead of the value the body computes",
+                        "`{}` is a `stream fn`: a direct call would run only to the first \
+                         `yield` and return a placeholder instead of the value the body \
+                         computes. Drive it from a nursery with \
+                         `pump_stream(tx, ...(args))` instead (D-104 stream driver)",
                         signature.symbol
                     ),
                 )
@@ -21914,7 +22055,7 @@ impl<'a> Lowerer<'a> {
             Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
-                | Terminator::Yield(_)
+                | Terminator::Yield(..)
         ) {
             let cur = self.regions[self.cur].id;
             self.set_term(
@@ -22332,7 +22473,7 @@ impl<'a> Lowerer<'a> {
             Terminator::Ret(_, _)
                 | Terminator::Jmp { .. }
                 | Terminator::Stop(_)
-                | Terminator::Yield(_)
+                | Terminator::Yield(..)
         ) {
             let mut next = state_after.clone();
             next.extend(carried_after);
@@ -22604,7 +22745,7 @@ impl<'a> Lowerer<'a> {
                 Terminator::Ret(_, _)
                     | Terminator::Jmp { .. }
                     | Terminator::Stop(_)
-                    | Terminator::Yield(_)
+                    | Terminator::Yield(..)
             );
         if implicit_back_edge {
             self.fold_fallthrough_step(span);

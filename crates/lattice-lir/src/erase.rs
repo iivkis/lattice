@@ -560,7 +560,7 @@ fn parameter_candidates(core: &CoreFn) -> Vec<ValueId> {
                 used.extend(else_args.iter().copied());
             }
             Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
-            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs, ..) | Terminator::Stop(vs) => {
                 used.extend(vs.iter().copied());
             }
             _ => {}
@@ -1356,7 +1356,7 @@ pub fn erase_fn(core: &CoreFn, opts: &EraseOptions, report: &mut EraseReport) ->
     report.promoted_arrays += ctx.promoted;
     report.zeroized += ctx.zeroized;
 
-    if core.kind == FnKind::Async {
+    if matches!(core.kind, FnKind::Async | FnKind::Stream) {
         let polls = state_machines(&f, core);
         if !polls.is_empty() {
             report.poll_functions += polls.len();
@@ -1432,7 +1432,7 @@ fn remap_params(core: &CoreFn, opts: &EraseOptions, ctx: &mut Ctx, params: &mut 
                 used.extend(else_args.iter().copied());
             }
             Terminator::Jmp { args, .. } => used.extend(args.iter().copied()),
-            Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
+            Terminator::Ret(vs, _) | Terminator::Yield(vs, ..) | Terminator::Stop(vs) => {
                 used.extend(vs.iter().copied());
             }
             _ => {}
@@ -2493,7 +2493,7 @@ fn op_primitive(op: &Op) -> String {
 fn translate_term(
     t: &Terminator,
     ctx: &Ctx,
-    entry: RegionId,
+    _entry: RegionId,
     core: &CoreFn,
     opts: &EraseOptions,
 ) -> LirTerm {
@@ -2569,7 +2569,25 @@ fn translate_term(
             target: *t,
             args: Vec::new(),
         },
-        Terminator::Yield(_) | Terminator::Stop(_) => LirTerm::PollPending(entry),
+        Terminator::Yield(vs, target, args) => LirTerm::Yield {
+            values: vs.iter().filter_map(|v| ctx.value(*v)).collect(),
+            target: *target,
+            args: args_to(*target, args),
+        },
+        Terminator::Stop(vs) => {
+            // A stream `stop` is the pump's completion: the retained
+            // values are the task result, exactly like a return.
+            let values = if core.rets.len() == vs.len() {
+                vs.iter()
+                    .zip(&core.rets)
+                    .filter(|(_, ty)| stored_lir_ty(ty, &opts.layout).is_some())
+                    .filter_map(|(v, _)| ctx.value(*v))
+                    .collect()
+            } else {
+                ctx.values(vs)
+            };
+            LirTerm::Ret(values, Vec::new())
+        }
     }
 }
 
@@ -2580,6 +2598,9 @@ fn state_machines(f: &LirFn, core: &CoreFn) -> Vec<LirFn> {
         .iter()
         .filter_map(|r| match r.term {
             Terminator::Suspend(t, _) => Some(t),
+            // A stream yield cuts the poll the same way (D-104 driver):
+            // its continuation region's parameters are future state.
+            Terminator::Yield(_, t, _) => Some(t),
             _ => None,
         })
         .collect();
@@ -2848,6 +2869,14 @@ pub fn validate_program(program: &LirProgram) -> Result<(), Diagnostic> {
                 }
                 LirTerm::Suspend { target, args } => {
                     check_edge(*target, args, "suspend")?;
+                }
+                LirTerm::Yield {
+                    values,
+                    target,
+                    args,
+                } => {
+                    check_lir_values(defined, &f.name, r.id, values.iter().copied(), "yield")?;
+                    check_edge(*target, args, "yield edge")?;
                 }
                 LirTerm::Ret(values, _) => {
                     check_lir_values(defined, &f.name, r.id, values.iter().copied(), "return")?;

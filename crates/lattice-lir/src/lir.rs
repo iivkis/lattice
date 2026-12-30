@@ -548,6 +548,13 @@ pub enum LirTerm {
         target: RegionId,
         args: Vec<LirValue>,
     },
+    /// A stream `yield` (D-104 stream driver): stop here with `values`
+    /// for the pump; `args` are the continuation region's inputs.
+    Yield {
+        values: Vec<LirValue>,
+        target: RegionId,
+        args: Vec<LirValue>,
+    },
     Unreachable,
 }
 

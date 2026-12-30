@@ -116,7 +116,7 @@ fn term_text(
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        T::Yield(vs) => format!("yield {}", values(vs)),
+        T::Yield(vs, ..) => format!("yield {}", values(vs)),
         T::Stop(vs) => format!("stop {}", values(vs)),
         T::Unreachable => "unreachable".into(),
     }
