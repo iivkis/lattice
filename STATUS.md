@@ -240,8 +240,10 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
    для suites 23–24 измерен на трёх-parном трейсе, TSan/ASan-прогон native-ноги
    чист, но native `par` пока последователен — настоящего многопоточного
    стресса нет (D-48/D-54).
-6. `conformance` green на host не закрывает aarch64 (bf16 на хосте закрыт,
-   D-13), source tensor lowering и моноидные `AxiomApp` certificate для source
+6. `conformance` green на host не закрывает исполнение на aarch64: матричный
+   IR компилируется под `aarch64-linux-gnu` (compile-only нога, `aarch64_compiled`
+   в JSON; зелень её требует, D-49), bf16 на хосте закрыт (D-13). Не закрыты
+   source tensor lowering и моноидные `AxiomApp` certificate для source
    reduction functions (D-49). D-51 закрыт для host Core/LIR/VM/LLVM, но не для cross-target или
    полной §16 conformance.
 7. `lsp` частичен: framing, initialize, full-sync и diagnostics есть;

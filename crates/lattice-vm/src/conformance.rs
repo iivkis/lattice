@@ -17,7 +17,7 @@ use lattice_lir::lir::LirTy;
 use lattice_llvm::toolchain::Toolchain;
 
 mod native;
-use native::{float_bits, Native, Op};
+use native::{float_bits, Aarch64Compile, Native, Op};
 
 /// The two §15.2 FP modes. `Strict` is the CONFORMANCE gate; `Fast` additionally
 /// samples the per-operation and reduction γ bounds from §11.3.
@@ -66,6 +66,11 @@ pub struct Report {
     /// `fast` mode: reduction γ-bound sampling could not be represented. An
     /// empty sample set is never treated as a successful check.
     pub gamma_skipped: Option<String>,
+    /// The matrix IR compiled for `aarch64-linux-gnu` (compile evidence only;
+    /// AArch64 execution is not claimed — no AArch64 host or emulator, D-11).
+    pub aarch64_compiled: bool,
+    /// The AArch64 compile leg was not run (no clang, or no AArch64 backend).
+    pub aarch64_skipped: Option<String>,
 }
 
 impl Report {
@@ -86,6 +91,7 @@ impl Report {
             && self.native_checked == self.cases.len()
             && self.native_skipped.is_none()
             && self.gamma_skipped.is_none()
+            && self.aarch64_skipped.is_none()
     }
 }
 
@@ -1556,9 +1562,27 @@ fn run_with_toolchain(
     }
     if !toolchain.can_build_native() {
         report.native_skipped = Some("no clang on PATH: LLVM side of VM ≡ LLVM not run".into());
+        report.aarch64_skipped = Some("no clang on PATH: AArch64 compile leg not run".into());
     } else {
         match native.execute(toolchain, mode) {
-            Ok(results) => report.native_checked = native.compare(&mut report.cases, &results),
+            Ok(results) => {
+                report.native_checked = native.compare(&mut report.cases, &results);
+                match native.compile_aarch64(toolchain, mode) {
+                    Aarch64Compile::Compiled => report.aarch64_compiled = true,
+                    Aarch64Compile::Skipped(reason) => {
+                        report.aarch64_skipped =
+                            Some(format!("AArch64 compile leg not run: {reason}"));
+                    }
+                    Aarch64Compile::Failed(error) => report.cases.push(Case {
+                        family: "llvm-aarch64",
+                        ty: "aarch64-linux-gnu".into(),
+                        operands: Vec::new(),
+                        expected: "matrix IR compiles for AArch64".into(),
+                        actual: error,
+                        ok: false,
+                    }),
+                }
+            }
             Err(error) => report.cases.push(Case {
                 family: "llvm",
                 ty: "native".into(),
@@ -1738,10 +1762,16 @@ mod tests {
         );
         assert!(gamma.iter().all(|c| c.ok), "{gamma:?}");
         let toolchain = Toolchain::detect();
-        if toolchain.can_build_native() {
+        if toolchain.can_build_native() && r.aarch64_compiled {
             assert!(
                 r.green(),
-                "fast mode should be green after native and gamma checks"
+                "fast mode should be green after native, gamma and AArch64 compile checks"
+            );
+        } else if toolchain.can_build_native() {
+            assert!(r.aarch64_skipped.is_some());
+            assert!(
+                !r.green(),
+                "no AArch64 backend: suite 20 evidence incomplete"
             );
         } else {
             assert!(!r.green(), "an unchecked native side is still red");
@@ -1778,7 +1808,15 @@ mod tests {
             );
             assert_eq!(r.native_checked, r.cases.len());
             assert!(r.native_skipped.is_none());
-            assert!(r.green());
+            if r.aarch64_compiled {
+                assert!(r.green());
+            } else {
+                assert!(r.aarch64_skipped.is_some(), "no backend, no compile claim");
+                assert!(
+                    !r.green(),
+                    "no AArch64 backend: suite 20 evidence incomplete"
+                );
+            }
         } else {
             assert!(r.native_skipped.is_some());
             assert!(!r.green());

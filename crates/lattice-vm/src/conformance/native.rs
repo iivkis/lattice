@@ -300,6 +300,17 @@ pub(super) struct Native {
     requests: Vec<Request>,
 }
 
+/// Outcome of the AArch64 compile leg (§16 suite 20, D-49): the matrix IR
+/// is compiled for `aarch64-linux-gnu` — compile evidence only; execution
+/// on AArch64 is not claimed (no AArch64 host or emulator here, D-11).
+pub(super) enum Aarch64Compile {
+    Compiled,
+    /// This clang has no AArch64 backend (the probe refused the target).
+    Skipped(String),
+    /// The backend exists but the emitted matrix IR does not compile for it.
+    Failed(String),
+}
+
 impl Native {
     pub(super) fn record(&mut self, case: usize, op: Op, a: u64, b: u64, vm: Option<&Value>) {
         self.record_with_operands(case, op, [a, b, 0, 0], vm);
@@ -344,12 +355,7 @@ impl Native {
         });
     }
 
-    pub(super) fn execute(
-        &self,
-        toolchain: &Toolchain,
-        mode: FpMode,
-    ) -> Result<Vec<NativeValue>, String> {
-        let clang = toolchain.clang.as_ref().ok_or("no clang on PATH")?;
+    fn matrix_ir(&self, mode: FpMode) -> Result<String, String> {
         let program = LirProgram {
             functions: self
                 .ops
@@ -371,6 +377,72 @@ impl Native {
         .map_err(|e| e.to_string())?;
         verify_ir(&ir)
             .map_err(|errors| format!("emitted LLVM IR failed verification: {:?}", errors))?;
+        Ok(ir)
+    }
+
+    /// Compile the matrix IR for `aarch64-linux-gnu`. A clang without an
+    /// AArch64 backend skips honestly (probe first); a backend that exists
+    /// but refuses the emitted IR is a failure, not a skip.
+    pub(super) fn compile_aarch64(&self, toolchain: &Toolchain, mode: FpMode) -> Aarch64Compile {
+        let Some(clang) = toolchain.clang.as_ref() else {
+            return Aarch64Compile::Skipped("no clang on PATH".into());
+        };
+        let ir = match self.matrix_ir(mode) {
+            Ok(ir) => ir,
+            Err(error) => return Aarch64Compile::Failed(error),
+        };
+        let temp = match TempDir::new() {
+            Ok(temp) => temp,
+            Err(e) => {
+                return Aarch64Compile::Skipped(format!("cannot create temp dir: {e}"));
+            }
+        };
+        let probe = temp.0.join("probe.ll");
+        let probe_obj = temp.0.join("probe.o");
+        let probe_ir = "target triple = \"aarch64-unknown-linux-gnu\"\ndefine i32 @lat_a64_probe() { ret i32 0 }\n";
+        if let Err(e) = fs::write(&probe, probe_ir) {
+            return Aarch64Compile::Skipped(format!("cannot write AArch64 probe IR: {e}"));
+        }
+        if let Err(error) = run_command(
+            Command::new(clang)
+                .arg("-target")
+                .arg("aarch64-linux-gnu")
+                .arg("-c")
+                .arg(&probe)
+                .arg("-o")
+                .arg(&probe_obj),
+            "clang AArch64 backend probe",
+        ) {
+            return Aarch64Compile::Skipped(error);
+        }
+        let ir_path = temp.0.join("matrix-a64.ll");
+        let object = temp.0.join("matrix-a64.o");
+        if let Err(e) = fs::write(&ir_path, ir) {
+            return Aarch64Compile::Failed(format!("cannot write AArch64 matrix IR: {e}"));
+        }
+        match run_command(
+            Command::new(clang)
+                .arg("-O0")
+                .arg("-target")
+                .arg("aarch64-linux-gnu")
+                .arg("-c")
+                .arg(&ir_path)
+                .arg("-o")
+                .arg(&object),
+            "clang compiling matrix IR for AArch64",
+        ) {
+            Ok(_) => Aarch64Compile::Compiled,
+            Err(error) => Aarch64Compile::Failed(error),
+        }
+    }
+
+    pub(super) fn execute(
+        &self,
+        toolchain: &Toolchain,
+        mode: FpMode,
+    ) -> Result<Vec<NativeValue>, String> {
+        let clang = toolchain.clang.as_ref().ok_or("no clang on PATH")?;
+        let ir = self.matrix_ir(mode)?;
         let temp =
             TempDir::new().map_err(|e| format!("cannot create LLVM matrix directory: {e}"))?;
         let ir_path = temp.0.join("matrix.ll");

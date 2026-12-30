@@ -3278,10 +3278,14 @@ fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
     } else {
         "unchecked"
     };
-    let unchecked: Vec<String> = [report.native_skipped.clone(), report.gamma_skipped.clone()]
-        .into_iter()
-        .flatten()
-        .collect();
+    let unchecked: Vec<String> = [
+        report.native_skipped.clone(),
+        report.gamma_skipped.clone(),
+        report.aarch64_skipped.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
     if args.flag("json") {
         let doc = json_object(vec![
             ("command", Json::Str("conformance".into())),
@@ -3291,6 +3295,7 @@ fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
             ("passed", Json::Int(report.passed() as i64)),
             ("failed", Json::Int(report.failed() as i64)),
             ("native_checked", Json::Int(report.native_checked as i64)),
+            ("aarch64_compiled", Json::Bool(report.aarch64_compiled)),
             (
                 "unchecked",
                 json_array(unchecked.iter().map(|u| Json::Str(u.clone())).collect()),
@@ -3329,6 +3334,11 @@ fn cmd_conformance(args: &Args) -> Result<i32, CliError> {
         );
         if report.native_skipped.is_none() {
             println!("LLVM: {} native cases compared", report.native_checked);
+        }
+        if report.aarch64_compiled {
+            println!(
+                "AArch64: matrix IR compiles for aarch64-linux-gnu (compile only; not executed)"
+            );
         }
         for c in failures.iter().take(20) {
             println!(

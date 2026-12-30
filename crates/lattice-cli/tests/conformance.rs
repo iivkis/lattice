@@ -68,6 +68,7 @@ fn json_has_the_contract_fields() {
             "{out}"
         );
         assert!(out.contains("\"unchecked\":[]"), "{out}");
+        assert!(out.contains("\"aarch64_compiled\":true"), "{out}");
     } else {
         assert!(out.contains("\"status\":\"unchecked\""), "{out}");
         assert!(out.contains("\"native_checked\":0"), "{out}");
@@ -108,6 +109,7 @@ fn missing_clang_is_unchecked_not_a_failure() {
     assert!(out.contains("\"status\":\"unchecked\""), "{out}");
     assert!(out.contains("\"failed\":0"), "{out}");
     assert!(out.contains("\"native_checked\":0"), "{out}");
+    assert!(out.contains("\"aarch64_compiled\":false"), "{out}");
     assert!(out.contains("no clang on PATH"), "{out}");
     std::fs::remove_dir_all(empty).unwrap();
 }
