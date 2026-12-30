@@ -55,7 +55,11 @@ fn tight_left(p: Punct) -> bool {
     )
 }
 
-/// Punctuation that never has a space after it.
+/// Punctuation that never has a space after it. `Lt`/`Gt` are absent on
+/// purpose: Lattice generics use brackets, so `<`/`>` are comparisons and
+/// take a space on both sides (`a < b`). `Amp` is listed for the reference
+/// reading (`&Cap[stdio]`); the binary reading (`a & b`) is decided in the
+/// loop from the token before the `&`.
 fn tight_right(p: Punct) -> bool {
     matches!(
         p,
@@ -69,8 +73,6 @@ fn tight_right(p: Punct) -> bool {
             | Punct::At
             | Punct::Bang
             | Punct::Amp
-            | Punct::Lt
-            | Punct::Gt
     ) || p == Punct::LParen
 }
 
@@ -134,6 +136,86 @@ fn scaled_float(value: f64, suffix: &Option<String>, _text: &str) -> Option<Stri
     None
 }
 
+/// Escape a string body the way the lexer reads it back: the escapes the
+/// lexer knows (`\n \r \t \0 \\ \xNN`), never `\u{...}`.
+fn escape_body(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\x{:02x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn quoted(s: &str) -> String {
+    let mut out = String::from("\"");
+    escape_body(s, &mut out);
+    out.push('"');
+    out
+}
+
+/// A string token's spelling. A value containing newlines keeps the raw
+/// form (`r#"…"#`, with as many `#` as the value forces) — escaping an
+/// `#[example]` program into a one-line `\n` literal would bury the very
+/// text `lat doc` renders. The hash count is the smallest whose closer
+/// does not occur in the value, so the spelling denotes it exactly.
+fn spell_str(s: &str) -> String {
+    if !s.contains('\n') {
+        return quoted(s);
+    }
+    let mut n = 0;
+    while s.contains(&format!("\"{}", "#".repeat(n))) {
+        n += 1;
+    }
+    let h = "#".repeat(n);
+    format!("r{h}\"{s}\"{h}")
+}
+
+/// A byte-string token's spelling. Bytes from the lexer are the UTF-8
+/// encoding of the decoded chars, so the faithful spelling is the escaped
+/// quoted form of that text; the per-byte fallback only serves tokens
+/// constructed programmatically (never from source).
+fn spell_bytes(b: &[u8]) -> String {
+    match std::str::from_utf8(b) {
+        Ok(s) => format!("b{}", quoted(s)),
+        Err(_) => {
+            let mut out = String::from("b\"");
+            for &byte in b {
+                match byte {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    0x20..=0x7e => out.push(byte as char),
+                    _ => out.push_str(&format!("\\x{byte:02x}")),
+                }
+            }
+            out.push('"');
+            out
+        }
+    }
+}
+
+fn spell_char(c: char) -> String {
+    match c {
+        '\'' => "'\\''".to_string(),
+        '"' => "'\"'".to_string(),
+        '\\' => "'\\\\'".to_string(),
+        '\n' => "'\\n'".to_string(),
+        '\r' => "'\\r'".to_string(),
+        '\t' => "'\\t'".to_string(),
+        '\0' => "'\\0'".to_string(),
+        c if (c as u32) < 0x20 || c as u32 == 0x7f => format!("'\\x{:02x}'", c as u32),
+        c => format!("'{c}'"),
+    }
+}
+
 fn spell(tok: &Token, opts: FormatOptions) -> Option<String> {
     Some(match &tok.kind {
         TokenKind::Eof => return None,
@@ -163,9 +245,9 @@ fn spell(tok: &Token, opts: FormatOptions) -> Option<String> {
             }
         }
         TokenKind::Bool(b) => b.to_string(),
-        TokenKind::Str(s) => format!("{s:?}"),
-        TokenKind::ByteStr(b) => format!("b{:?}", String::from_utf8_lossy(b)),
-        TokenKind::Char(c) => format!("{c:?}").replace('"', "'"),
+        TokenKind::Str(s) => spell_str(s),
+        TokenKind::ByteStr(b) => spell_bytes(b),
+        TokenKind::Char(c) => spell_char(*c),
         TokenKind::HashLit(h) => format!("#{h}"),
         TokenKind::HashIdent(h) => format!("#{h}"),
         TokenKind::P(p) => p.as_str().to_string(),
@@ -177,13 +259,192 @@ pub fn format_source(src: &str) -> Formatted {
     format_source_with(src, FormatOptions::default())
 }
 
+/// What a `{` means, decided from its neighbours. `Literal` (struct
+/// literal / enum-variant fields written on one line) is printed on one
+/// line; the others open an indented block. `Match` additionally breaks
+/// its arms onto their own lines.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BraceKind {
+    Literal,
+    Block,
+    Match,
+}
+
+/// The identifier or keyword a token spells, if any.
+fn name_of(k: Option<&TokenKind>) -> Option<&str> {
+    match k {
+        Some(TokenKind::Ident(s)) => Some(s.as_str()),
+        Some(TokenKind::Kw(s)) => Some(*s),
+        _ => None,
+    }
+}
+
+/// Is the `{` at `brace` a `match` body? The scrutinee may be any
+/// expression (`match a.cmp(&b) {`), so scan back to a `match` keyword at
+/// this brace's own nesting level, stopping at the previous statement or
+/// arm boundary.
+fn is_match_brace(tokens: &[Token], brace: usize) -> bool {
+    let mut lvl = 0i32;
+    let mut j = brace;
+    while j > 0 {
+        j -= 1;
+        match &tokens[j].kind {
+            TokenKind::P(Punct::RParen)
+            | TokenKind::P(Punct::RBracket)
+            | TokenKind::P(Punct::RBrace) => lvl += 1,
+            TokenKind::P(Punct::LParen) | TokenKind::P(Punct::LBracket) => lvl -= 1,
+            TokenKind::P(Punct::LBrace) => {
+                if lvl == 0 {
+                    return false;
+                }
+                lvl -= 1;
+            }
+            TokenKind::Kw(kw) if *kw == "match" && lvl == 0 => return true,
+            TokenKind::P(Punct::Semi) if lvl == 0 => return false,
+            TokenKind::P(Punct::Comma) if lvl == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn classify_brace(tokens: &[Token], i: usize) -> BraceKind {
+    let kind_at = |j: isize| -> Option<&TokenKind> {
+        if j < 0 {
+            None
+        } else {
+            tokens.get(j as usize).map(|t| &t.kind)
+        }
+    };
+    let ii = i as isize;
+    let prev = kind_at(ii - 1);
+    let next = kind_at(ii + 1);
+    let next2 = kind_at(ii + 2);
+    let is_p = |k: Option<&TokenKind>, q: Punct| matches!(k, Some(TokenKind::P(p)) if *p == q);
+    if is_match_brace(tokens, i) {
+        return BraceKind::Match;
+    }
+    if is_p(prev, Punct::FatArrow) {
+        return BraceKind::Block;
+    }
+    // `ident { field :` — struct literal, enum-variant fields, or a
+    // struct declaration header.
+    if name_of(prev).is_some() && name_of(next).is_some() && is_p(next2, Punct::Colon) {
+        return BraceKind::Literal;
+    }
+    BraceKind::Block
+}
+
+/// Does the `{` at `lbrace` have any token before its matching `}`?
+fn has_content(tokens: &[Token], lbrace: usize) -> bool {
+    match tokens.get(lbrace + 1).map(|t| &t.kind) {
+        Some(TokenKind::P(Punct::RBrace)) | None => false,
+        Some(_) => true,
+    }
+}
+
+/// Does the brace pair opened at `lbrace` span more than one source line?
+/// A literal or declaration written across lines keeps the block layout;
+/// one written on a line stays on a line. Either way the choice is stable
+/// under re-formatting.
+fn spans_lines(tokens: &[Token], lbrace: usize, src: &str) -> bool {
+    let line_of = |off: u32| -> usize {
+        src[..(off as usize).min(src.len())]
+            .bytes()
+            .filter(|b| *b == b'\n')
+            .count()
+    };
+    let open_line = line_of(tokens[lbrace].span.start);
+    let mut lvl = 0i32;
+    for t in &tokens[lbrace + 1..] {
+        match &t.kind {
+            TokenKind::P(Punct::LBrace) => lvl += 1,
+            TokenKind::P(Punct::RBrace) => {
+                if lvl == 0 {
+                    return line_of(t.span.start) > open_line;
+                }
+                lvl -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Is the comma at `comma` the terminator of a match arm (an `=>` at the
+/// same nesting level since the previous arm boundary)?
+fn arm_comma(tokens: &[Token], comma: usize) -> bool {
+    let mut lvl = 0i32;
+    let mut j = comma;
+    while j > 0 {
+        j -= 1;
+        match &tokens[j].kind {
+            TokenKind::P(Punct::RBrace)
+            | TokenKind::P(Punct::RParen)
+            | TokenKind::P(Punct::RBracket) => lvl += 1,
+            TokenKind::P(Punct::LBrace)
+            | TokenKind::P(Punct::LParen)
+            | TokenKind::P(Punct::LBracket) => {
+                lvl -= 1;
+                if lvl < 0 {
+                    return false;
+                }
+            }
+            TokenKind::P(Punct::FatArrow) if lvl == 0 => return true,
+            TokenKind::P(Punct::Semi) if lvl == 0 => return false,
+            TokenKind::P(Punct::Comma) if lvl == 0 => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Does the token end an expression (so a following `&` is a binary
+/// bitwise-and, not a reference)? Keywords that introduce a following
+/// expression do not end one (`return &x` is a reference).
+fn ends_expr(k: &TokenKind) -> bool {
+    match k {
+        TokenKind::Ident(_) => true,
+        TokenKind::Kw(_) => false,
+        TokenKind::Int { .. }
+        | TokenKind::Float { .. }
+        | TokenKind::Str(_)
+        | TokenKind::ByteStr(_)
+        | TokenKind::Char(_)
+        | TokenKind::Bool(_) => true,
+        TokenKind::P(Punct::RParen | Punct::RBracket | Punct::RBrace | Punct::Question) => true,
+        _ => false,
+    }
+}
+
+/// Does a `[` hug against the previous token? `a[0]`, `Cap[stdio]`,
+/// `impl[T]`, `v[1][2]` — yes; after a keyword that introduces an
+/// expression (`return [1, 2]`) — no.
+fn bracket_hugs(prev: Option<&TokenKind>) -> bool {
+    match prev {
+        Some(TokenKind::Ident(_)) => true,
+        Some(TokenKind::Kw(name)) => !matches!(
+            *name,
+            "return" | "let" | "if" | "while" | "match" | "else" | "for" | "loop" | "in"
+        ),
+        Some(TokenKind::P(Punct::RParen))
+        | Some(TokenKind::P(Punct::RBracket))
+        | Some(TokenKind::P(Punct::RBrace)) => true,
+        _ => false,
+    }
+}
+
 /// Format `src`: whitespace canonicalisation, plus whatever `opts` allows.
 pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
     let (toks, diags) = lex(src);
     let mut out = String::new();
     let mut indent = 0usize;
     let mut prev: Option<&Token> = None;
+    let mut prev2_kind: Option<&TokenKind> = None;
     let mut at_line_start = true;
+    // Paren/bracket nesting; brace nesting rides the stack below.
+    let mut depth: i32 = 0;
+    let mut braces: Vec<BraceKind> = Vec::new();
 
     let push_indent = |out: &mut String, at_line_start: &mut bool, indent: usize| {
         if *at_line_start {
@@ -198,7 +459,8 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
     // a fresh line, since a trailing comment eats the rest of its own.
     let mut prev_end = 0usize;
     let mut after_trailing_comment = false;
-    for tok in &toks {
+    for i in 0..toks.len() {
+        let tok = &toks[i];
         let gap_end = (tok.span.start as usize).min(src.len()).max(prev_end);
         let gap = &src[prev_end.min(src.len())..gap_end];
         prev_end = (tok.span.end as usize).max(prev_end);
@@ -239,8 +501,27 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
             TokenKind::P(p) => Some(*p),
             _ => None,
         };
-        // A closing brace returns to the enclosing level before printing.
-        if p == Some(Punct::RBrace) {
+        let next_p: Option<Punct> = match toks.get(i + 1).map(|t| &t.kind) {
+            Some(TokenKind::P(q)) => Some(*q),
+            _ => None,
+        };
+        let prev_is_lbrace = matches!(prev.map(|t| &t.kind), Some(TokenKind::P(Punct::LBrace)));
+        // How the brace this token opens (or closes) renders, when it is one.
+        let brace_here: Option<BraceKind> = match p {
+            Some(Punct::LBrace) => {
+                let mut b = classify_brace(&toks, i);
+                if b == BraceKind::Literal && spans_lines(&toks, i, src) {
+                    b = BraceKind::Block;
+                }
+                Some(b)
+            }
+            Some(Punct::RBrace) => braces.last().copied(),
+            _ => None,
+        };
+
+        // A block's closing brace returns to the enclosing level before
+        // printing; a literal's stays on the line, before a space.
+        if p == Some(Punct::RBrace) && brace_here != Some(BraceKind::Literal) && !prev_is_lbrace {
             if !at_line_start {
                 out.push('\n');
                 at_line_start = true;
@@ -257,30 +538,46 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
         push_indent(&mut out, &mut at_line_start, indent);
 
         let need_space = match prev {
-            Some(prev_tok)
-                if p == Some(Punct::LParen)
-                    && matches!(prev_tok.kind, TokenKind::Ident(_) | TokenKind::HashIdent(_)) =>
-            {
-                false
-            }
             None => false,
             Some(prev_tok) => {
-                let prev_p = match &prev_tok.kind {
-                    TokenKind::P(p) => Some(*p),
-                    _ => None,
-                };
-                match (prev_p, p) {
-                    // `(` hugs the callee or the type: `f(`, `Vec[T](`.
-                    (Some(a), Some(Punct::LParen)) => {
-                        !matches!(
-                            prev_tok.kind,
-                            TokenKind::Ident(_) | TokenKind::Kw(_) | TokenKind::HashIdent(_)
-                        ) || tight_right(a)
+                if p == Some(Punct::RBrace) && prev_is_lbrace {
+                    false
+                } else if p == Some(Punct::RBrace) && brace_here == Some(BraceKind::Literal) {
+                    true
+                } else if p == Some(Punct::LParen)
+                    && matches!(
+                        prev_tok.kind,
+                        TokenKind::Ident(_)
+                            | TokenKind::Kw(_)
+                            | TokenKind::HashIdent(_)
+                            | TokenKind::P(Punct::RParen)
+                            | TokenKind::P(Punct::RBracket)
+                            | TokenKind::P(Punct::RBrace)
+                    )
+                {
+                    false
+                } else if (p == Some(Punct::Bang) && matches!(prev_tok.kind, TokenKind::Ident(_)))
+                    || (p == Some(Punct::LBracket) && bracket_hugs(Some(&prev_tok.kind)))
+                {
+                    // Macro `println!(`, `a[0]`, `Cap[stdio]`: hug left.
+                    false
+                } else {
+                    let prev_p = match &prev_tok.kind {
+                        TokenKind::P(a) => Some(*a),
+                        _ => None,
+                    };
+                    if prev_p == Some(Punct::Amp) {
+                        // Binary `a & b` spaces after the `&`; a reference
+                        // (`&Cap[stdio]`) hugs.
+                        matches!(prev2_kind, Some(k) if ends_expr(k))
+                    } else {
+                        match (prev_p, p) {
+                            (Some(a), Some(b)) => !(tight_right(a) || tight_left(b)),
+                            (Some(a), None) => !tight_right(a),
+                            (None, Some(b)) => !tight_left(b) && !is_close(b),
+                            (None, None) => true,
+                        }
                     }
-                    (Some(a), Some(b)) => !(tight_right(a) || tight_left(b)),
-                    (Some(a), None) => !tight_right(a),
-                    (None, Some(b)) => !tight_left(b) && !is_close(b),
-                    (None, None) => true,
                 }
             }
         };
@@ -289,26 +586,82 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
         }
         out.push_str(&text);
 
-        if p == Some(Punct::Semi) {
-            out.push('\n');
-            at_line_start = true;
-        } else if p == Some(Punct::LBrace) {
-            out.push('\n');
-            at_line_start = true;
-            indent += 1;
-        } else if p == Some(Punct::RBrace) {
-            out.push('\n');
-            at_line_start = true;
-        } else if p == Some(Punct::Semi) {
-            // already handled above
-        } else if p == Some(Punct::Comma) {
-            // Commas keep the line, unless the line is already long; the rule is
-            // fixed at 100 columns so two runs agree.
-            if out.len() - out.rfind('\n').map(|i| i + 1).unwrap_or(0) > 100 {
+        match p {
+            Some(Punct::LParen) | Some(Punct::LBracket) => depth += 1,
+            Some(Punct::RParen) | Some(Punct::RBracket) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        match p {
+            Some(Punct::Semi) => {
+                // A `;` ends the statement line — except inside parens or
+                // brackets (`[u64; 4]`), where it stays inline. Never on a
+                // line of its own after a literal's `}`.
+                let keep_inline = depth > 0
+                    || matches!(
+                        next_p,
+                        Some(Punct::RBracket) | Some(Punct::RParen) | Some(Punct::Semi)
+                    );
+                if !keep_inline {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+            }
+            Some(Punct::LBrace) => {
+                let brace = brace_here.unwrap_or(BraceKind::Block);
+                braces.push(brace);
+                match brace {
+                    BraceKind::Literal => {
+                        if has_content(&toks, i) {
+                            out.push(' ');
+                        }
+                    }
+                    _ => {
+                        if has_content(&toks, i) {
+                            out.push('\n');
+                            at_line_start = true;
+                            indent += 1;
+                        }
+                    }
+                }
+            }
+            Some(Punct::RBrace) => {
+                let popped = braces.pop();
+                // A top-level `}` ends its item's line, and inside a body a
+                // block statement ends its own: whatever follows starts a
+                // new line — unless it continues the expression (`;`, `,`,
+                // `.`, an operator, `else`), which the token kinds below
+                // exclude by not being there.
+                let next_kind = toks.get(i + 1).map(|t| &t.kind);
+                let statement_start = matches!(
+                    next_kind,
+                    Some(TokenKind::Ident(_))
+                        | Some(TokenKind::HashIdent(_))
+                        | Some(TokenKind::Kw("let"))
+                        | Some(TokenKind::Kw("return"))
+                        | Some(TokenKind::Kw("while"))
+                        | Some(TokenKind::Kw("if"))
+                        | Some(TokenKind::Kw("match"))
+                        | Some(TokenKind::Kw("for"))
+                        | Some(TokenKind::Kw("loop"))
+                );
+                let has_next = matches!(next_kind, Some(k) if !matches!(k, TokenKind::Eof));
+                if popped != Some(BraceKind::Literal)
+                    && has_next
+                    && (braces.is_empty() || statement_start)
+                {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+            }
+            Some(Punct::Comma)
+                if braces.last() == Some(&BraceKind::Match) && arm_comma(&toks, i) =>
+            {
                 out.push('\n');
                 at_line_start = true;
             }
+            _ => {}
         }
+        prev2_kind = prev.map(|t| &t.kind);
         prev = Some(tok);
     }
     // Collapse runs of blank lines: at most one blank line between items.
@@ -430,5 +783,98 @@ mod tests {
         let out =
             format_source_with("fn f() { 1500 + 3000u64 + 0x1000 + 1000.0 + 5 }\n", opts).text;
         assert!(out.contains("1500 + 3000u64 + 0x1000 + 1.0K + 5"), "{out}");
+    }
+
+    /// The decoded value of every token: literals compare by value (so a
+    /// `--sizes` respelling is equal), everything else by full payload —
+    /// a raw string that comes back escaped has a *different* spelling but
+    /// the same payload only if its characters survived intact.
+    fn token_values(src: &str) -> Vec<String> {
+        let (toks, _) = lex(src);
+        toks.iter()
+            .map(|t| match &t.kind {
+                TokenKind::Int { value, .. } => format!("i{value}"),
+                TokenKind::Float { value, .. } => format!("f{}", value.to_bits()),
+                TokenKind::Eof => "eof".to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    const REAL_CODE: &str = "pub struct Point { x: u64, y: u64 }\n        pub enum Shape { Dot, Circle(u64), Rect { w: u64, h: u64 } }\n        impl[T] Default for Option[T] { fn default() -> Self eff() { None } }\n        pub fn f(cap: &Cap[stdio], a: u64, b: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {\n        \x20   let p = Point { x: 1u64, y: 2u64 };\n        \x20   let q = make(cap, Point { x: a & b, y: a | b });\n        \x20   let t = a[0] + v[1][2];\n        \x20   while i < n { i = i + 1u64; }\n        \x20   if a < b && !(a == b) { p.x + q.y } else { t }\n        }\n";
+
+    #[test]
+    fn real_code_spacing_survives_formatting() {
+        let out = format_source(REAL_CODE).text;
+        for needle in [
+            "&Cap[stdio]",
+            "impl[T] Default for Option[T]",
+            "Point { x: 1u64, y: 2u64 };",
+            "x: a & b, y: a | b",
+            "a[0] + v[1][2]",
+            "while i < n {",
+            "a < b && !(a == b)",
+            "} else {",
+        ] {
+            assert!(out.contains(needle), "missing `{needle}` in:\n{out}");
+        }
+        assert_eq!(token_values(&out), token_values(REAL_CODE), "{out}");
+        assert_eq!(format_source(&out).text, out, "idempotent");
+    }
+
+    #[test]
+    fn match_arms_break_and_no_semicolon_strands() {
+        let src = r#"pub fn c(a: u64, b: u64) -> u64 eff() cost(time <= 8, work <= 8, mem = 0) {
+    match a.cmp(&b) { Ordering::Less => 1, Ordering::Equal => { let z = 2; z }, Ordering::Greater => 3, }
+}
+"#;
+        let out = format_source(src).text;
+        assert!(out.contains("Ordering::Less => 1,\n"), "{out}");
+        assert!(out.contains("Ordering::Greater => 3,"), "{out}");
+        assert_eq!(token_values(&out), token_values(src), "{out}");
+        assert_eq!(format_source(&out).text, out, "idempotent");
+        // A struct literal's `;` closes its statement on the same line.
+        let out2 = format_source(REAL_CODE).text;
+        for line in out2.lines() {
+            assert_ne!(line.trim(), ";", "stranded semicolon in:\n{out2}");
+        }
+    }
+
+    #[test]
+    fn raw_string_examples_keep_their_text() {
+        let src = r##"#[example(r#"pub fn inc(x: u64) -> u64 { let s = "hi"; x + 1 }
+"#)]
+pub fn inc(x: u64) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { x + 1 }
+"##;
+        let out = format_source(src).text;
+        assert!(out.contains("r#\""), "raw form lost:\n{out}");
+        assert_eq!(token_values(&out), token_values(src), "{out}");
+        assert_eq!(format_source(&out).text, out, "idempotent");
+    }
+
+    #[test]
+    fn byte_and_char_literals_round_trip() {
+        let src = "pub fn f() -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { let a = b\"x\\n\\x41\"; let b = 'x'; let c = '\\n'; let d = '\\''; let e = '\"'; a }\n";
+        let out = format_source(src).text;
+        assert!(out.contains("b\"x\\nA\""), "{out}");
+        assert!(out.contains("'\\n'"), "{out}");
+        assert!(out.contains("'\\''"), "{out}");
+        assert!(out.contains("'\"'"), "{out}");
+        assert_eq!(token_values(&out), token_values(src), "{out}");
+        assert_eq!(format_source(&out).text, out, "idempotent");
+    }
+
+    #[test]
+    fn sizes_keep_values_and_comments_on_real_code() {
+        let opts = FormatOptions { sizes: true };
+        let src = "// budget note\npub fn f() -> u64 eff() cost(time <= 1000, work <= 1048576, mem = 0) {\n    // inner\n    1000 + 1500 + 2000000 // trailing\n}\n";
+        let out = format_source_with(src, opts).text;
+        assert!(out.contains("// budget note"), "{out}");
+        assert!(out.contains("// inner"), "{out}");
+        assert!(out.contains("// trailing"), "{out}");
+        assert!(out.contains("time <= 1K"), "{out}");
+        assert!(out.contains("1K + 1500 + 2M"), "{out}");
+        assert_eq!(token_values(&out), token_values(src), "{out}");
+        assert_eq!(format_source_with(&out, opts).text, out, "idempotent");
     }
 }

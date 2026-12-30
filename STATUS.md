@@ -6,7 +6,7 @@
 История — `git log`, расхождения — [`DEVIATIONS.md`](DEVIATIONS.md), замеры —
 [`docs/perf/BENCH.md`](docs/perf/BENCH.md).
 
-Открытых расхождений со спекой — **51** запись (7 «не сделано», 37 «частично», 7 «осознанно») при 80 закрытых. Это покрытие функциональности, а не классы тихих ошибок
+Открытых расхождений со спекой — **51** запись (7 «не сделано», 37 «частично», 7 «осознанно») при 81 закрытой. Это покрытие функциональности, а не классы тихих ошибок
 исполнителей: известных расхождений трёх исполнителей (интерпретатор, машинный
 код, native) в дереве нет, и это утверждение проверяется, а не заявляется —
 `scripts/cross-check.sh`, `scripts/tri-check.sh` и `lat test --backend all`
@@ -31,7 +31,7 @@
 |---|---|
 | `cargo fmt --all -- --check` | **чисто**: rustfmt собирается из npm-архивов дистрибутива (`scripts/rust-toolchain.sh`), `scripts/fmt-check.sh` проходит по всем **237** `.rs` файлам в `crates/` |
 | `cargo clippy --workspace --offline --all-targets -- -D warnings` | **чисто** (clippy 0.1.99 из того же тулчейна, `scripts/clippy-check.sh`) |
-| `cargo test --workspace --offline --all-targets` | **1595 passed, 121 failed, 115 harness-target'ов** (замер 2026-12-30 в песочнице без `clang`/`zig`: все 121 падение — native-нога, E5005 «`clang` was not found» / «no C compiler on PATH»; падений вне окружения — **0**, после фикса синтеза join-шага `par`, честных бюджетов фикстур и no-legacy вырезки D-126; на машине с clang полный прогон зелёный — 1584/0 от 2026-12-29); включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/tools/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
+| `cargo test --workspace --offline --all-targets` | **1600 passed, 121 failed, 115 harness-target'ов** (замер 2026-12-30 в песочнице без `clang`/`zig`: все 121 падение — native-нога, E5005 «`clang` was not found» / «no C compiler on PATH»; падений вне окружения — **0**, после фикса синтеза join-шага `par`, честных бюджетов фикстур и no-legacy вырезки D-126; на машине с clang полный прогон зелёный — 1584/0 от 2026-12-29); включая гейты документации: `tests/deviations.rs` сверяет индекс `DEVIATIONS.md` с заголовками записей, `tests/docs.rs` — резолвинг ссылок, отсутствие сирот и таблицу `docs/tools/DIAGNOSTICS.md`, `tests/normative_examples.rs` — вердикты §14 против таблицы `corpus/CASES.md` |
 | `lat test --suite all` | **33/33** semantic suites: 67 проверок по 38 уникальным Cargo-target'ам, каждый target исполняется один раз (`acceptance.rs::distinct_targets`) |
 | `lat conformance --op-matrix all --fp-mode strict` | **27510/27510**, `native_checked = 27510` |
 | `lat conformance --op-matrix all --fp-mode fast` | **28434/28434**, `native_checked = 28434` |
