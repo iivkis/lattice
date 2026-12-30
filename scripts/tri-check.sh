@@ -47,6 +47,13 @@ PROGRAMS=(
     "structure:20000"
     "call:20000"
     "dom:2000"
+    # The nursery (D-104 phase 3): a producer strand pumps 0..n through a
+    # bounded channel while the entry body sums it — the VM scheduler
+    # switches strands at every blocking send/recv, closures included.
+    # There is no native segment runtime yet, so the native leg is a
+    # designed E5005/SEGMENT_NATIVE refusal (reported skipped below);
+    # the interpreter and machine-code legs must still agree.
+    "async:2000"
 )
 
 # The benchmarks whose loops the second executor actually compiles. Empty would

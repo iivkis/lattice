@@ -661,6 +661,14 @@ impl TypeTable {
                 vec![],
                 vec![("Closed", vec![]), ("Full", vec![])],
             ),
+            // §5 nursery join outcome (D-104 phase 3): the suspending
+            // `scope.join` polls with this tag pair, exactly like a
+            // blocking receive polls `Option` with `Pending` added.
+            (
+                "JoinOutcome",
+                vec!["T"],
+                vec![("Pending", vec![]), ("Ready", vec!["T"])],
+            ),
         ] {
             if t.enums.contains_key(name) {
                 continue;

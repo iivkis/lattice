@@ -73,6 +73,15 @@ pub fn thread_region_params(f: &mut CoreFn, known: &BTreeMap<ValueId, Type>) -> 
                 Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
                     needed.extend(vs.iter().map(|v| origin(&origin_of, *v)));
                 }
+                // A segment cut is an ordinary edge to its resume region
+                // (D-104): values it carries must be threaded like jump
+                // arguments, or a cut inside a loop references values the
+                // loop body never had.
+                Terminator::Suspend(_, args) => {
+                    for v in args {
+                        needed.insert(origin(&origin_of, *v));
+                    }
+                }
                 _ => {}
             }
             for target in successors(&f.regions[i].term) {
@@ -154,6 +163,11 @@ fn max_value(f: &CoreFn) -> ValueId {
                     bump(*v);
                 }
             }
+            Terminator::Suspend(_, args) => {
+                for v in args {
+                    bump(*v);
+                }
+            }
             _ => {}
         }
     }
@@ -203,6 +217,7 @@ fn successors(term: &Terminator) -> Vec<RegionId> {
             ..
         } => vec![*then_region, *else_region],
         Terminator::Jmp { target, .. } => vec![*target],
+        Terminator::Suspend(target, _) => vec![*target],
         _ => Vec::new(),
     }
 }
@@ -243,6 +258,11 @@ fn rename_uses(
         }
         Terminator::Ret(vs, _) | Terminator::Yield(vs) | Terminator::Stop(vs) => {
             for v in vs.iter_mut() {
+                swap(v);
+            }
+        }
+        Terminator::Suspend(_, args) => {
+            for v in args.iter_mut() {
                 swap(v);
             }
         }
@@ -301,6 +321,11 @@ fn wire_edges(f: &mut CoreFn, origin_of: &BTreeMap<ValueId, ValueId>) {
                 *else_args = build(&e, &ea);
             }
             Terminator::Jmp { target, args } => {
+                let t = *target;
+                let old = args.clone();
+                *args = build(&t, &old);
+            }
+            Terminator::Suspend(target, args) => {
                 let t = *target;
                 let old = args.clone();
                 *args = build(&t, &old);

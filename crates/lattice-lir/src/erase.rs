@@ -383,9 +383,8 @@ pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
                 // below LIR, exactly like `Fin`/`Nat` below `stored_lir_ty`:
                 // without a slot type here, erasure would drop every
                 // parameter and operand that mentions them.
-                "u64" | "c_size_t" | "c_ssize_t" | "usize" | "Sender" | "Receiver" => {
-                    LirTy::int(64, false)
-                }
+                "u64" | "c_size_t" | "c_ssize_t" | "usize" | "Sender" | "Receiver" | "Scope"
+                | "JoinHandle" => LirTy::int(64, false),
                 "i64" | "isize" | "c_long" | "c_ulong" => LirTy::int(64, true),
                 "u128" => LirTy::int(128, false),
                 "i128" => LirTy::int(128, true),

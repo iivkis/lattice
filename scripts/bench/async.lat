@@ -1,0 +1,54 @@
+// Benchmark: the nursery (D-104 phase 3) — a producer strand pumps
+// 0..n through a bounded channel while the consumer strand (the entry
+// body) sums what arrives, switching strands at every blocking
+// send/recv. The answer is the triangular number n*(n-1)/2. There is
+// no native segment runtime yet, so the tri-check native leg is a
+// designed E5005/SEGMENT_NATIVE refusal (reported skipped), while the
+// interpreter and machine-code legs must agree byte for byte.
+//
+//   scripts/tri-check.sh   (row: async:2000)
+fn producer(tx: own Sender[u64], n: u64) -> u64
+  eff() cost(time <= 200 * n + 100, work <= 200 * n + 100, mem = 64)
+{
+  for i in 0u64..n {
+    match tx.send(i) {
+      Ok(()) => 0,
+      Err((w, ChanErr::Closed)) => {
+        let back = w;
+        let sink = back;
+        sink
+      },
+      Err((w, ChanErr::Full)) => {
+        let back = w;
+        let sink = back;
+        sink
+      }
+    }
+  }
+  tx.close();
+  0
+}
+
+pub fn main(n: u64, cap: &Cap[stdio]) -> () eff(stdio) cost(time <= 400 * n + 100, work <= 400 * n + 100, mem = 64)
+{
+  let (tx, rx) = chan::bounded[u64, 8]();
+  let total = task::scope(|scope, held| {
+    let h = scope.spawn(producer(tx, n));
+    let mut sum = 0u64;
+    let mut live = true;
+    while live {
+      match rx.recv() {
+        Some(v) => {
+          sum = sum + v;
+        },
+        None => {
+          live = false;
+        }
+      }
+    }
+    rx.close();
+    let joined = scope.join(h);
+    sum + joined
+  });
+  println!("{}", total);
+}

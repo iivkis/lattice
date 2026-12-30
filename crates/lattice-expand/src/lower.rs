@@ -4347,6 +4347,16 @@ pub struct Lowerer<'a> {
     shadow_names: BTreeMap<(String, u32), String>,
     /// Contract definitions immediately before each lexical shadowing site.
     shadow_contract_defs: BTreeMap<(String, u32), BTreeMap<String, Expr>>,
+    /// Active `task::scope` frames (D-104 phase 3): per spawn, the result
+    /// SSA id, the join result type that task's signature implies, and
+    /// whether an explicit `scope.join` already consumed it. The scope
+    /// exit auto-joins whatever is left (structured concurrency).
+    #[allow(clippy::type_complexity)] // (temp, join type, joined?, binding name) per spawn
+    nursery_frames: Vec<Vec<(u32, Type, bool, Option<String>)>>,
+    /// Names of functions some `scope.spawn(...)` targets (D-104 phase 3,
+    /// collected by `check`): they may be segmented entries, and they may
+    /// not themselves contain a `task::scope`.
+    spawn_targets: BTreeSet<String>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -4428,6 +4438,8 @@ impl<'a> Lowerer<'a> {
             proof_context: 0,
             shadow_names: BTreeMap::new(),
             shadow_contract_defs: BTreeMap::new(),
+            nursery_frames: Vec::new(),
+            spawn_targets: BTreeSet::new(),
         }
     }
 
@@ -8377,6 +8389,10 @@ impl<'a> Lowerer<'a> {
         self.self_ty = Some(ty);
     }
 
+    pub fn set_spawn_targets(&mut self, targets: BTreeSet<String>) {
+        self.spawn_targets = targets;
+    }
+
     pub fn set_impl_generics(&mut self, generics: &lattice_ast::surface::Generics) {
         for g in &generics.params {
             self.generic_names.insert(g.name());
@@ -10166,6 +10182,23 @@ impl<'a> Lowerer<'a> {
                     Operand::Value(value) => Some(format!("#v{value}")),
                     _ => None,
                 };
+                // D-104 phase 3: a spawn handle bound to a name keeps
+                // its identity across segment cuts (which rebind
+                // operand ids to resume parameters), so `scope.join`
+                // resolves by binding name; record it on the frame.
+                // Rebinding the name to anything else retires the
+                // registration.
+                if let Operand::Value(v) = &op {
+                    if let Some(frame) = self.nursery_frames.last_mut() {
+                        for (h, _ty, _j, nm) in frame.iter_mut() {
+                            if *h == *v {
+                                *nm = Some(name.name.clone());
+                            } else if nm.as_deref() == Some(name.name.as_str()) {
+                                *nm = None;
+                            }
+                        }
+                    }
+                }
                 self.declare(&name.name, ty.clone(), op, label, false);
                 self.binding_span(&name.name, name.span);
                 self.push_binding_facts(&name.name, &ty);
@@ -13571,7 +13604,7 @@ fn chan_err_type(span: Span) -> Type {
 /// operand the channel primitive reads — is spelled `u64`.
 fn cut_param_ty(ty: &Type) -> Type {
     match head_name(ty).as_str() {
-        "Sender" | "Receiver" => path_type("u64", ty.span),
+        "Sender" | "Receiver" | "Scope" | "JoinHandle" => path_type("u64", ty.span),
         _ => ty.clone(),
     }
 }
@@ -16990,6 +17023,394 @@ impl<'a> Lowerer<'a> {
         })
     }
 
+    /// `task::scope(|scope, held| body)` (D-104 phase 3): the structured
+    /// nursery, and the only spawn surface (ASYNC.md §5). The closure is a
+    /// special form, not a value — closures probe only in this language —
+    /// so the body lowers inline in the (segmented) containing function
+    /// with `scope` bound to the nursery token from `nursery.enter`.
+    /// `scope.spawn(f(args))` records a task, `scope.join(h)` suspends
+    /// until it finishes, and the scope exit auto-joins whatever was not
+    /// joined explicitly. One nursery level: nested scopes, and scopes
+    /// inside spawned tasks, are refused (phase-3 v1 limits).
+    fn lower_task_scope(&mut self, args: &[Expr], span: Span) -> Result<Typed, Diagnostic> {
+        let form = |msg: &str| {
+            Diagnostic::new(ErrorCode::Concurrency, span, msg.to_string())
+                .with_subcode("SCOPE_FORM")
+        };
+        if args.len() != 1 {
+            return Err(form(
+                "`task::scope` takes one closure: `task::scope(|scope, held| ...)`",
+            ));
+        }
+        let (params, body) = match &args[0].kind {
+            ExprKind::Closure { params, body, .. } => (params.clone(), (**body).clone()),
+            _ => {
+                return Err(form(
+                    "`task::scope` takes a closure: `task::scope(|scope, held| ...)`",
+                ));
+            }
+        };
+        if !self.ctx.contains(&Ctx::Async) {
+            return Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                "`task::scope` suspends: it is legal only in a segmented entry function (D-104 phase 3)",
+            )
+            .with_subcode("SUSPEND_CONTEXT"));
+        }
+        if !self.nursery_frames.is_empty() {
+            return Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                "nested `task::scope`: the nursery is one level deep (D-104 phase 3)",
+            )
+            .with_subcode("SCOPE_NESTED"));
+        }
+        let tail = self
+            .fn_name
+            .rsplit("::")
+            .next()
+            .unwrap_or(&self.fn_name)
+            .to_string();
+        if self.spawn_targets.contains(&tail) {
+            return Err(Diagnostic::new(
+                ErrorCode::Concurrency,
+                span,
+                "a spawned task may not open its own `task::scope` yet (D-104 phase 3)",
+            )
+            .with_subcode("SCOPE_IN_TASK"));
+        }
+        if params.is_empty() || params.len() > 2 {
+            return Err(form(
+                "`task::scope` closure takes `scope` and optionally `held`: `|scope, held| ...`",
+            ));
+        }
+        if params
+            .iter()
+            .any(|p| !matches!(p.pattern, Pattern::Bind(_)))
+        {
+            return Err(form("`task::scope` parameters must be plain names"));
+        }
+        let scope_ty = path_type("Scope", span);
+        let ev = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("nursery.enter".into()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        self.set_result_ty(ev, scope_ty.clone());
+        self.push_scope();
+        self.bind_pattern(
+            &params[0].pattern,
+            scope_ty.clone(),
+            Operand::Value(ev),
+            Label::Public,
+        )?;
+        if params.len() == 2 {
+            // `held` is the held-capabilities token of ASYNC.md §5.1;
+            // phase 3 binds it as unit (capability threading through
+            // segments is later work).
+            self.bind_pattern(
+                &params[1].pattern,
+                scope_ty,
+                Operand::Lit(LitVal::Unit),
+                Label::Public,
+            )?;
+        }
+        self.nursery_frames.push(Vec::new());
+        let body_t = self.lower_expr(&body)?;
+        let body_v = self.materialise(&body_t);
+        // Bind the body value before the auto-join cuts: a raw SSA temp
+        // is not an env binding, so `live_params` would not carry it
+        // across a cut and the threading pass would lose it. A control
+        // character keeps the name out of the user's namespace.
+        let body_name = "\u{1}nursery_body".to_string();
+        self.bind_pattern(
+            &Pattern::Bind(Ident::new(&body_name, span)),
+            body_t.ty.clone(),
+            Operand::Value(body_v),
+            Label::Public,
+        )?;
+        let frame = self.nursery_frames.pop().expect("pushed above");
+        for (h, ty, joined, _nm) in &frame {
+            if !joined {
+                self.emit_nursery_join(*h, ty.clone(), span)?;
+            }
+        }
+        let body_t = match self.lookup(&body_name) {
+            Some(b) => Typed {
+                op: b.op.clone(),
+                ty: b.ty.clone(),
+                label: b.label,
+            },
+            None => body_t,
+        };
+        let body_v = self.materialise(&body_t);
+        let xv = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("nursery.exit".into()),
+                nargs: 0,
+            },
+            vec![],
+            vec![],
+        );
+        self.set_result_ty(xv, Type::unit(span));
+        self.pop_scope();
+        Ok(Typed {
+            op: Operand::Value(body_v),
+            ty: body_t.ty.clone(),
+            label: Label::Public,
+        })
+    }
+
+    /// Emit one nursery join (explicit or auto-join at scope exit): cut to
+    /// a wait region carrying the handle, poll `nursery.join` there, and
+    /// branch on the `Pending` tag back to a re-poll region — the channel
+    /// wait pattern (phase 2) with the task table as the wakeup source.
+    /// The ready payload is projected to the bare task result.
+    fn emit_nursery_join(
+        &mut self,
+        handle: ValueId,
+        result_ty: Type,
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let handle_ty = path_type("JoinHandle", span);
+        let (wait_id, pids) = self.cut_to_wait_region(&[(handle, handle_ty)], "nursery.wait");
+        let base = pids.len() - 1;
+        let st = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("nursery.join".into()),
+                nargs: 1,
+            },
+            vec![pids[base]],
+            vec![],
+        );
+        // The join poll answers a `JoinOutcome[T]` aggregate (the
+        // prelude enum seeded beside `ChanErr`): erasure needs the
+        // closed enum layout to project slot 1 below.
+        let outcome_ty = named_type("JoinOutcome", vec![TypeArg::Type(result_ty.clone())], span);
+        self.set_result_ty(st, outcome_ty);
+        let pend_id = self.new_region("nursery.pend");
+        let pend_ix = self.index_of(pend_id);
+        self.regions[pend_ix].term = Terminator::Suspend(wait_id, pids);
+        let cont_id = self.new_region("nursery.ready");
+        self.tag_branch(st, "Pending", span, pend_id, cont_id);
+        self.cur = self.index_of(cont_id);
+        let pv = self.emit(
+            Op::Project {
+                // Payload field 0 of the `Ready` variant (the tag slot
+                // is erasure's offset business, as for `Option::Some`).
+                index: 0,
+                variants: 2,
+            },
+            vec![st],
+            vec![LitVal::Sym("Ready".into())],
+        );
+        self.set_result_ty(pv, result_ty.clone());
+        Ok(Typed {
+            op: Operand::Value(pv),
+            ty: result_ty,
+            label: Label::Public,
+        })
+    }
+
+    fn nursery_target_signature(&self, target: &str) -> Option<FnSignature> {
+        self.table.functions.get(target).cloned().or_else(|| {
+            self.table
+                .functions
+                .values()
+                .find(|sig| {
+                    sig.symbol == target
+                        || sig
+                            .symbol
+                            .strip_prefix(target)
+                            .is_some_and(|rest| rest.starts_with('@'))
+                })
+                .cloned()
+        })
+    }
+
+    /// `scope.spawn(f(args))` / `scope.join(h)` (D-104 phase 3). Spawn
+    /// takes a *call*: the arguments are evaluated in the body strand
+    /// (ordinary moves — an endpoint binding is consumed, so a worker
+    /// that received the `Sender` is its only closer) and recorded with
+    /// the target name for the VM scheduler. Join suspends like `recv`.
+    fn lower_nursery_op(
+        &mut self,
+        recv: &Expr,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        let arity = |want: usize| -> Result<(), Diagnostic> {
+            if args.len() == want {
+                Ok(())
+            } else {
+                Err(Diagnostic::new(
+                    ErrorCode::Type,
+                    span,
+                    format!(
+                        "`Scope::{name}` takes {want} argument(s), got {}",
+                        args.len()
+                    ),
+                ))
+            }
+        };
+        match name {
+            "spawn" => {
+                arity(1)?;
+                let (target, cargs) = match &args[0].kind {
+                    ExprKind::Call {
+                        callee,
+                        args: cargs,
+                    } => match &callee.kind {
+                        ExprKind::Path { path, .. } => (
+                            path.segments
+                                .last()
+                                .map(|s| s.name.clone())
+                                .unwrap_or_default(),
+                            cargs.clone(),
+                        ),
+                        _ => {
+                            return Err(Diagnostic::new(
+                                ErrorCode::Type,
+                                span,
+                                "`scope.spawn` target must be a named function call",
+                            )
+                            .with_subcode("SCOPE_FORM"));
+                        }
+                    },
+                    _ => {
+                        return Err(Diagnostic::new(
+                            ErrorCode::Type,
+                            span,
+                            "`scope.spawn` takes a call: `scope.spawn(worker(args))`",
+                        )
+                        .with_subcode("SCOPE_FORM"));
+                    }
+                };
+                let Some(sig) = self.nursery_target_signature(&target) else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Name,
+                        span,
+                        format!("`scope.spawn` target `{target}` is not a known function"),
+                    )
+                    .with_subcode("UNKNOWN_NAME"));
+                };
+                let want = sig.params.iter().filter(|p| p.ty().is_some()).count();
+                if want != cargs.len() {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        format!(
+                            "`scope.spawn({target}(...))`: `{target}` takes {want} argument(s), got {}",
+                            cargs.len()
+                        ),
+                    )
+                    .with_subcode("TYPE_MISMATCH"));
+                }
+                let r = self.lower_borrowed_receiver(recv)?;
+                let rval = self.materialise(&r);
+                self.set_result_ty(rval, path_type("u64", span));
+                let mut vals = vec![rval];
+                let mut tys = Vec::new();
+                for a in &cargs {
+                    let t = match &a.kind {
+                        ExprKind::Path { path, args: pargs }
+                            if pargs.is_empty()
+                                && path.segments.len() == 1
+                                && self.lookup(&path.segments[0].name).is_some() =>
+                        {
+                            let nm = path.segments[0].name.clone();
+                            self.use_binding(&nm, a.span, true)?
+                        }
+                        _ => self.lower_expr(a)?,
+                    };
+                    tys.push(t.ty.clone());
+                    vals.push(self.materialise(&t));
+                }
+                let (ret, _inst) = self.instantiate(&sig, &[], &tys, None);
+                let rets = signature_return_types(&ret);
+                let join_ty = if rets.len() == 1 {
+                    rets.into_iter().next().expect("checked")
+                } else {
+                    Type::new(TypeKind::Tuple(rets), span)
+                };
+                let v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin(format!("nursery.spawn:{target}")),
+                        nargs: vals.len() as u32,
+                    },
+                    vals,
+                    vec![],
+                );
+                let handle_ty = path_type("JoinHandle", span);
+                self.set_result_ty(v, handle_ty.clone());
+                if let Some(frame) = self.nursery_frames.last_mut() {
+                    // The binding name (if any) is recorded when the
+                    // result is bound — see `bind_pattern_inner`.
+                    frame.push((v, join_ty, false, None));
+                }
+                Ok(Typed {
+                    op: Operand::Value(v),
+                    ty: handle_ty,
+                    label: Label::Public,
+                })
+            }
+            "join" => {
+                arity(1)?;
+                if !self.ctx.contains(&Ctx::Async) {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Concurrency,
+                        span,
+                        "`scope.join` suspends: it is legal only in a segmented entry function (D-104 phase 3)",
+                    )
+                    .with_subcode("SUSPEND_CONTEXT"));
+                }
+                let ht = self.lower_expr(&args[0])?;
+                let hv = self.materialise(&ht);
+                // Cuts rebind a handle's SSA id to the resume parameter,
+                // so an explicit join resolves by the *binding name*
+                // when it has one (operand ids only match before the
+                // first cut).
+                let arg_name = match &args[0].kind {
+                    ExprKind::Path { path, args: pargs }
+                        if pargs.is_empty() && path.segments.len() == 1 =>
+                    {
+                        Some(path.segments[0].name.clone())
+                    }
+                    _ => None,
+                };
+                let found = self.nursery_frames.last().and_then(|f| {
+                    f.iter()
+                        .position(|(h, _, _, nm)| {
+                            nm.as_deref() == arg_name.as_deref() && arg_name.is_some() || *h == hv
+                        })
+                        .map(|ix| (ix, f[ix].1.clone(), f[ix].0))
+                });
+                let Some((ix, join_ty, _temp)) = found else {
+                    return Err(Diagnostic::new(
+                        ErrorCode::Type,
+                        span,
+                        "`scope.join` of a handle this scope did not spawn",
+                    )
+                    .with_subcode("JOIN_HANDLE"));
+                };
+                if let Some(frame) = self.nursery_frames.last_mut() {
+                    frame[ix].2 = true;
+                }
+                self.emit_nursery_join(hv, join_ty, span)
+            }
+            _ => Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!("`Scope` has no `{name}` operation"),
+            )),
+        }
+    }
+
     /// Channel operations on `Sender[T]`/`Receiver[T]` handles (SPEC
     /// §4.6.4, D-104 phase 2). `send`/`recv` are direct-style suspending
     /// operations: in a segmented entry they cut the segment, poll the
@@ -17349,6 +17770,9 @@ impl<'a> Lowerer<'a> {
                     _ => Vec::new(),
                 };
                 return self.lower_chan_bounded(&targs, args, span);
+            }
+            if segs == ["task", "scope"] {
+                return self.lower_task_scope(args, span);
             }
         }
         if let Some(derived) = self.lower_derived_call(callee, args, span)? {
@@ -19035,6 +19459,13 @@ impl<'a> Lowerer<'a> {
                     && self.table.struct_for(&rty, &self.module).is_none()
                 {
                     return self.lower_chan_op(recv, name, args, span, &rty);
+                }
+                if head == "Scope"
+                    && matches!(name, "spawn" | "join")
+                    && self.table.enum_for_name(&head, &self.module).is_none()
+                    && self.table.struct_for(&rty, &self.module).is_none()
+                {
+                    return self.lower_nursery_op(recv, name, args, span);
                 }
             }
         }

@@ -608,6 +608,62 @@ struct Frame {
     width: usize,
 }
 
+/// A parked strand (D-104 phase 3): its frames (bases rebased to the
+/// first parked frame, so the snapshot is position-independent) and the
+/// slot tail they own, plus the machine depth at park time.
+struct StrandSnap {
+    frames: Vec<Frame>,
+    slots: Vec<Option<Value>>,
+    depth: usize,
+}
+
+/// Why a poll segment ended (D-104 phase 3): the scheduler's wakeup
+/// condition for the strand is read off this, never off a re-poll.
+#[derive(Clone, Copy)]
+enum PendReason {
+    /// Certified slice: immediately runnable again.
+    Slice,
+    /// Virtual-clock wake time (`task.sleep`).
+    Sleep(u64),
+    /// Blocked on a channel operation: `(channel id, was_send)`.
+    Chan(usize, bool),
+    /// Blocked in `scope.join` on this nursery task id.
+    Join(usize),
+}
+
+/// One strand of the nursery scheduler: the poll entry body (`is_body`)
+/// or a spawned task, carrying everything a segment boundary swaps:
+/// parked frames, the resume region, the pending reason, the result.
+struct PollStrand {
+    index: usize,
+    /// Trace label (`--trace`): the entry name for the body strand, the
+    /// spawn target for a task (D-104 phase 3 events).
+    label: String,
+    args: Vec<Value>,
+    started: bool,
+    is_body: bool,
+    /// Frame index where the strand starts in `Machine::frames`.
+    frame0: usize,
+    /// Slot index where the strand's first frame began.
+    origin_base: usize,
+    /// Machine depth when `frames.len() == frame0` (the strand boundary).
+    base_depth: usize,
+    snap: Option<StrandSnap>,
+    resume: Option<(u32, Vec<Value>)>,
+    pending: Option<PendReason>,
+    done: Option<Vec<Value>>,
+}
+
+struct NurseryTask {
+    strand: PollStrand,
+}
+
+struct Nursery {
+    /// `None` only while the scheduler has the task taken out to run a
+    /// segment of it (the borrow rules take it out; the id is stable).
+    tasks: Vec<Option<NurseryTask>>,
+}
+
 /// The number of slots a function's frame needs: one past the largest value id
 /// the function names, in its parameters, its instructions, its terminators or
 /// its results.
@@ -933,6 +989,12 @@ pub struct Machine<'p> {
     /// Certified slices taken by this machine (stats and tests; the
     /// programme cannot observe them).
     slices_taken: u64,
+    /// The nursery stack (D-104 phase 3): `nursery.enter` pushes,
+    /// `nursery.exit` pops, `nursery.spawn`/`nursery.join` address the
+    /// top. Lowering keeps the depth at one (no nested scopes yet).
+    nurseries: Vec<Nursery>,
+    /// A `nursery.join` that answered `Pending` in the current segment.
+    pending_join: Option<usize>,
     /// The call stack: `frames.last()` is the frame `exec` is running in.
     frames: Vec<Frame>,
     /// Every live frame's slots, in one array: frame `i` owns
@@ -1153,6 +1215,8 @@ impl<'p> Machine<'p> {
             seg_start_steps: 0,
             pending_slice: false,
             slices_taken: 0,
+            nurseries: Vec::new(),
+            pending_join: None,
             frames: Vec::new(),
             slots: Vec::new(),
             widths: Vec::new(),
@@ -1576,7 +1640,7 @@ impl<'p> Machine<'p> {
             .is_some_and(|enter| enter.iter().any(|worth| *worth))
             && !self.trace_vm;
         let outcome = if f.is_poll {
-            self.run_poll(index)
+            self.run_stranded(index)
         } else {
             match (self.stats.is_some(), chains) {
                 (true, _) => self.run_body::<true, false>(index, None),
@@ -1606,6 +1670,109 @@ impl<'p> Machine<'p> {
         self.depth -= 1;
         self.cursor = resume;
         Ok(outcome)
+    }
+
+    /// Nursery primitives (D-104 phase 3), driver-owned like the channel
+    /// ones: `nursery.enter`/`nursery.exit` bracket a `task::scope`,
+    /// `nursery.spawn:<fn>` (the target rides in the primitive name,
+    /// chosen at lowering) records a task strand, and `nursery.join`
+    /// answers `Ready(value)` when the task has finished, or registers
+    /// `pending_join` and answers `Pending` — the blocking-receive shape
+    /// with the task table as the wakeup source. The scheduler owns the
+    /// wakeup decision; this is only the table.
+    fn nursery_call(&mut self, primitive: &str, vals: &[Value]) -> Result<Value, Trap> {
+        fn arg(vals: &[Value], i: usize, prim: &str) -> Result<Value, Trap> {
+            vals.get(i)
+                .cloned()
+                .ok_or_else(|| Trap::Runtime(format!("{prim} called with too few arguments")))
+        }
+        match primitive {
+            "nursery.enter" => {
+                self.nurseries.push(Nursery { tasks: Vec::new() });
+                Ok(Value::Int((self.nurseries.len() - 1) as i128))
+            }
+            "nursery.exit" => {
+                self.nurseries.pop();
+                Ok(Value::Unit)
+            }
+            "nursery.join" => {
+                let id = match arg(vals, 0, primitive)? {
+                    Value::Int(i) if i >= 0 => i as usize,
+                    _ => {
+                        return Err(Trap::Runtime(
+                            "nursery.join handle is not a machine int".into(),
+                        ));
+                    }
+                };
+                let done = self
+                    .nurseries
+                    .last()
+                    .and_then(|n| n.tasks.get(id))
+                    .and_then(|t| t.as_ref())
+                    .and_then(|t| t.strand.done.clone());
+                match done {
+                    Some(rets) => {
+                        let v = match rets.len() {
+                            0 => Value::Unit,
+                            1 => rets.into_iter().next().expect("len checked"),
+                            _ => Value::Agg(rets),
+                        };
+                        Ok(Value::Agg(vec![Value::Sym("Ready".to_string()), v]))
+                    }
+                    None => {
+                        if self.nurseries.last().is_none_or(|n| id >= n.tasks.len()) {
+                            return Err(Trap::Runtime(format!(
+                                "nursery.join of unknown task {id}"
+                            )));
+                        }
+                        self.pending_join = Some(id);
+                        Ok(Value::Agg(vec![Value::Sym("Pending".to_string())]))
+                    }
+                }
+            }
+            _ => {
+                let Some(target) = primitive.strip_prefix("nursery.spawn:") else {
+                    return Err(Trap::Runtime(format!(
+                        "unknown nursery primitive {primitive}"
+                    )));
+                };
+                let index = self.index_of(target).ok_or_else(|| {
+                    Trap::Runtime(format!("nursery.spawn: unknown task `{target}`"))
+                })?;
+                let nursery = self.nurseries.last_mut().ok_or_else(|| {
+                    Trap::Runtime("nursery.spawn outside a `task::scope` (D-104 phase 3)".into())
+                })?;
+                let id = nursery.tasks.len();
+                nursery.tasks.push(Some(NurseryTask {
+                    strand: PollStrand {
+                        index,
+                        label: target.to_string(),
+                        args: vals.iter().skip(1).cloned().collect(),
+                        started: false,
+                        is_body: false,
+                        frame0: 0,
+                        origin_base: 0,
+                        base_depth: 0,
+                        snap: None,
+                        resume: None,
+                        pending: None,
+                        done: None,
+                    },
+                }));
+                self.trace_event(RecordKind::Schedule, &format!("spawn:{target}#{id}"));
+                Ok(Value::Int(id as i128))
+            }
+        }
+    }
+
+    /// One `.latr` event (D-104 phase 3): the recorder stamps the global
+    /// sequence number; strand-segment, spawn and channel-operation
+    /// events ride the pre-existing `Schedule`/`Resume`/`Channel` kinds.
+    fn trace_event(&self, kind: RecordKind, payload: &str) {
+        if let Some(t) = &self.trace {
+            let h = lattice_ast::hash::hash_str(payload).to_string();
+            let _ = t.record(TraceRecord::new(0, kind, h));
+        }
     }
 
     /// Bounded channels (SPEC §4.6.4, D-104 phase 2): the machine owns
@@ -1662,6 +1829,7 @@ impl<'p> Machine<'p> {
             "chan.send" | "chan.try_send" => {
                 let blocking = primitive == "chan.send";
                 let id = handle(vals, primitive)?;
+                self.trace_event(RecordKind::Channel, &format!("chan:{id}:{primitive}"));
                 let v = arg(vals, 1, primitive)?;
                 let Some(c) = chans.get_mut(id) else {
                     return Ok(send_err(v, "Closed"));
@@ -1683,6 +1851,7 @@ impl<'p> Machine<'p> {
             "chan.recv" | "chan.try_recv" => {
                 let blocking = primitive == "chan.recv";
                 let id = handle(vals, primitive)?;
+                self.trace_event(RecordKind::Channel, &format!("chan:{id}:{primitive}"));
                 let Some(c) = chans.get_mut(id) else {
                     return Ok(Value::Agg(vec![Value::Sym("None".to_string())]));
                 };
@@ -1746,66 +1915,353 @@ impl<'p> Machine<'p> {
     }
 
     /// The instruction loop of one call, generic over the instrumentation.
-    /// Drive a poll function (D-104 phase 2): run segments until `Ret`,
-    /// honouring `Suspend` cuts. This is the single-entry driver — the
-    /// virtual clock advances by declared `task.sleep` durations and the
-    /// frame stays alive across cuts. The multi-strand scheduler (nursery,
-    /// phase 3) replaces this loop, not the cut protocol.
-    fn run_poll(&mut self, index: usize) -> Result<RunOutcome, Trap> {
+    /// Park a strand's frames (D-104 phase 3): detach the frames from
+    /// `frame0` up and the slot tail they own into a snapshot (bases
+    /// rebased to the first parked frame), leaving the machine depth at
+    /// the strand boundary. Caller frames below `frame0` stay live.
+    fn park_strand(&mut self, frame0: usize, base_depth: usize) -> StrandSnap {
+        let origin = self.frames[frame0].base;
+        let mut frames: Vec<Frame> = self.frames.drain(frame0..).collect();
+        for f in &mut frames {
+            f.base -= origin;
+        }
+        let slots: Vec<Option<Value>> = self.slots.drain(origin..).collect();
+        StrandSnap {
+            frames,
+            slots,
+            depth: std::mem::replace(&mut self.depth, base_depth),
+        }
+    }
+
+    /// Restore a parked strand (the inverse of `park_strand`): its slots
+    /// land on top of whatever is live now, frames rebase onto them.
+    fn restore_strand(&mut self, snap: StrandSnap, frame0: usize) {
+        debug_assert_eq!(self.frames.len(), frame0);
+        let origin = self.slots.len();
+        self.slots.extend(snap.slots);
+        self.frames.extend(snap.frames.into_iter().map(|mut f| {
+            f.base += origin;
+            f
+        }));
+        self.depth = snap.depth;
+    }
+
+    /// Run one segment of one strand (D-104 phases 2–3). A parked strand
+    /// is restored first; a fresh task gets its entry frame here — the
+    /// `call` prologue replicated, because the frame belongs to the
+    /// strand, not to a Rust call. Returns the outcome when the strand
+    /// reached `Ret` (its frames are left for `call` to unwind when it
+    /// is the body; a finished task unwinds itself here), else parks
+    /// the strand and records why it stopped.
+    fn poll_step(&mut self, st: &mut PollStrand) -> Result<Option<RunOutcome>, Trap> {
+        if let Some(snap) = st.snap.take() {
+            self.restore_strand(snap, st.frame0);
+        } else if !st.started {
+            st.frame0 = self.frames.len();
+            st.origin_base = self.slots.len();
+            st.base_depth = self.depth;
+            if self.depth >= MAX_DEPTH {
+                return Err(Trap::CallDepth);
+            }
+            let f = self.exec[st.index];
+            let width = self.widths[st.index];
+            let base = self.slots.len();
+            self.slots.resize(base + width, None);
+            self.frames.push(Frame { base, width });
+            for ((v, _ty), val) in f.params.iter().zip(st.args.iter()) {
+                self.set_slot(*v, val.clone());
+            }
+            if let Some(stats) = &mut self.stats {
+                stats.calls += 1;
+            }
+            self.depth += 1;
+            st.started = true;
+        }
+        self.pending_args.clear();
+        self.pending_sleep_ns = None;
+        self.pending_chan = None;
+        self.pending_join = None;
+        self.pending_slice = false;
+        self.seg_start_steps = self.steps;
+        let resume_payload = format!("strand:{}", st.label);
+        self.trace_event(RecordKind::Resume, &resume_payload);
+        let out = self.run_body::<false, false>(st.index, st.resume.take())?;
+        if out.pending.is_none() {
+            st.done = Some(out.rets.clone());
+            st.pending = None;
+            if !st.is_body {
+                while self.frames.len() > st.frame0 {
+                    let f = self.frames.pop().expect("strand frame present");
+                    self.slots.truncate(f.base);
+                }
+                self.slots.truncate(st.origin_base);
+                self.depth = st.base_depth;
+            }
+            return Ok(Some(out));
+        }
+        let reason = if self.pending_slice {
+            // Certified slice (D-104 phase 2): immediately runnable, no
+            // waker, no clock advance, counted but unobservable.
+            self.slices_taken += 1;
+            if let Some(stats) = &mut self.stats {
+                stats.slices += 1;
+            }
+            PendReason::Slice
+        } else if let Some(ns) = self.pending_sleep_ns.take() {
+            PendReason::Sleep(self.virtual_now_ns.saturating_add(ns))
+        } else if let Some((id, is_send)) = self.pending_chan {
+            PendReason::Chan(id, is_send)
+        } else if let Some(id) = self.pending_join {
+            PendReason::Join(id)
+        } else {
+            PendReason::Slice
+        };
+        st.resume = Some((
+            out.pending.expect("checked above"),
+            std::mem::take(&mut self.pending_args),
+        ));
+        st.pending = Some(reason);
+        st.snap = Some(self.park_strand(st.frame0, st.base_depth));
+        Ok(None)
+    }
+
+    /// Whether one strand could make progress right now (D-104 phase 3):
+    /// fresh strands always can; a parked one only when its recorded
+    /// wakeup condition holds.
+    fn strand_runnable(&self, current: Option<usize>, body: &PollStrand) -> bool {
+        let st = match current {
+            None => body,
+            Some(tid) => match self
+                .nurseries
+                .last()
+                .and_then(|n| n.tasks.get(tid))
+                .and_then(|t| t.as_ref())
+            {
+                Some(t) => &t.strand,
+                None => return false,
+            },
+        };
+        if st.done.is_some() {
+            return false;
+        }
+        match &st.pending {
+            None => true,
+            Some(PendReason::Slice) => true,
+            Some(PendReason::Sleep(at)) => *at <= self.virtual_now_ns,
+            Some(PendReason::Chan(id, is_send)) => self.chan_wakeable(*id, *is_send),
+            Some(PendReason::Join(id)) => self
+                .nurseries
+                .last()
+                .and_then(|n| n.tasks.get(*id))
+                .and_then(|t| t.as_ref())
+                .is_some_and(|t| t.strand.done.is_some()),
+        }
+    }
+
+    /// The next runnable strand after `current` in round-robin order
+    /// (body first by convention, then tasks in spawn order), if any.
+    fn next_runnable(&self, current: Option<usize>, body: &PollStrand) -> Option<Option<usize>> {
+        let n = self.nurseries.last().map(|x| x.tasks.len()).unwrap_or(0);
+        let total = n + 1;
+        let after = match current {
+            None => 0,
+            Some(t) => t + 1,
+        };
+        for k in 1..=total {
+            let slot = (after + k) % total;
+            let cand = if slot == 0 { None } else { Some(slot - 1) };
+            if self.strand_runnable(cand, body) {
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// The earliest virtual-clock wake among sleeping strands.
+    fn earliest_sleep(&self, body: &PollStrand) -> Option<u64> {
+        fn consider(best: &mut Option<u64>, st: &PollStrand) {
+            if st.done.is_none() {
+                if let Some(PendReason::Sleep(at)) = st.pending {
+                    *best = Some(best.map_or(at, |b| b.min(at)));
+                }
+            }
+        }
+        let mut best = None;
+        consider(&mut best, body);
+        if let Some(n) = self.nurseries.last() {
+            for t in n.tasks.iter().flatten() {
+                consider(&mut best, &t.strand);
+            }
+        }
+        best
+    }
+
+    fn nursery_has_unfinished(&self) -> bool {
+        self.nurseries
+            .last()
+            .is_some_and(|n| n.tasks.iter().flatten().any(|t| t.strand.done.is_none()))
+    }
+
+    fn blocked_summary(&self, body: &PollStrand, current: Option<usize>) -> String {
+        fn reason(st: &PollStrand) -> String {
+            match st.pending {
+                Some(PendReason::Chan(id, true)) => {
+                    format!("blocked on channel {id} (send)")
+                }
+                Some(PendReason::Chan(id, false)) => {
+                    format!("blocked on channel {id} (recv)")
+                }
+                Some(PendReason::Join(id)) => format!("blocked joining task {id}"),
+                Some(PendReason::Sleep(at)) => format!("sleeping until {at}ns"),
+                Some(PendReason::Slice) => "sliced".to_string(),
+                None => "runnable".to_string(),
+            }
+        }
+        let mut parts = vec![format!("body {}", reason(body))];
+        if let Some(n) = self.nurseries.last() {
+            for (i, t) in n.tasks.iter().enumerate() {
+                match t {
+                    Some(t) => parts.push(format!("task {i} {}", reason(&t.strand))),
+                    None => parts.push(format!("task {i} running")),
+                }
+            }
+        }
+        let _ = current;
+        parts.join(", ")
+    }
+
+    /// Drive a poll function and its nursery (D-104 phases 2–3): the
+    /// single-strand poll loop of phase 2, generalised to the body
+    /// strand plus every spawned task. A strand runs while it is
+    /// runnable; when nothing is runnable the virtual clock jumps to
+    /// the earliest sleep wake, and when nothing is asleep either the
+    /// run is deterministically deadlocked. If the body somehow
+    /// finishes with tasks outstanding (its auto-joins should make
+    /// that impossible), its outcome is deferred while the tasks
+    /// drain — structured exit, never orphans.
+    fn run_stranded(&mut self, index: usize) -> Result<RunOutcome, Trap> {
         const POLL_BUDGET: u64 = 10_000_000;
-        let mut resume: Option<(u32, Vec<Value>)> = None;
-        let mut polls: u64 = 0;
+        let body_frame0 = self.frames.len() - 1;
+        let body_label = self.exec[index].name.clone();
+        let mut body = PollStrand {
+            index,
+            label: body_label,
+            args: Vec::new(),
+            started: true,
+            is_body: true,
+            frame0: body_frame0,
+            origin_base: self.frames[body_frame0].base,
+            base_depth: self.depth - 1,
+            snap: None,
+            resume: None,
+            pending: None,
+            done: None,
+        };
+        let mut segments: u64 = 0;
+        let mut current: Option<usize> = None;
+        let mut body_outcome: Option<RunOutcome> = None;
         loop {
-            self.pending_args.clear();
-            self.pending_sleep_ns = None;
-            self.pending_chan = None;
-            self.pending_slice = false;
-            self.seg_start_steps = self.steps;
-            let out = self.run_body::<false, false>(index, resume.take())?;
-            if out.pending.is_none() {
-                return Ok(out);
-            }
-            if self.pending_slice {
-                // Certified slice (D-104 phase 2): the continuation is
-                // immediately ready — no waker, no clock advance, no
-                // cancellation check, and no charge against the poll
-                // budget (the step budget still bounds the whole run).
-                // The programme cannot observe the cut.
-                self.slices_taken += 1;
-                if let Some(stats) = &mut self.stats {
-                    stats.slices += 1;
+            if !self.strand_runnable(current, &body) {
+                match self.next_runnable(current, &body) {
+                    Some(next) => current = next,
+                    None => {
+                        if let Some(wake) = self.earliest_sleep(&body) {
+                            self.virtual_now_ns = self.virtual_now_ns.max(wake);
+                            match self.next_runnable(current, &body) {
+                                Some(next) => current = next,
+                                None => {
+                                    return Err(Trap::Runtime(
+                                        "poll scheduler: sleep wake raced (D-104)".into(),
+                                    ));
+                                }
+                            }
+                        } else if body_outcome.is_some() {
+                            if let Some(snap) = body.snap.take() {
+                                self.restore_strand(snap, body.frame0);
+                            }
+                            return Ok(body_outcome.take().expect("checked above"));
+                        } else {
+                            let summary = self.blocked_summary(&body, current);
+                            if let Some(snap) = body.snap.take() {
+                                self.restore_strand(snap, body.frame0);
+                            }
+                            return Err(Trap::Runtime(format!(
+                                "deadlock: every strand is blocked ({summary}) with nothing able to wake it (D-104)"
+                            )));
+                        }
+                    }
                 }
-                resume = Some((
-                    out.pending.expect("checked above"),
-                    std::mem::take(&mut self.pending_args),
-                ));
-                continue;
             }
-            polls += 1;
-            if polls > POLL_BUDGET {
+            segments += 1;
+            if segments > POLL_BUDGET {
+                if let Some(snap) = body.snap.take() {
+                    self.restore_strand(snap, body.frame0);
+                }
                 return Err(Trap::Runtime(
-                    "poll budget exhausted: segmented function did not reach Ret (D-104 phase 2)"
-                        .into(),
+                    "poll budget exhausted: segmented strands did not reach Ret (D-104)".into(),
                 ));
             }
-            if let Some(ns) = self.pending_sleep_ns.take() {
-                self.virtual_now_ns = self.virtual_now_ns.saturating_add(ns);
-            } else if let Some((id, is_send)) = self.pending_chan {
-                if !self.chan_wakeable(id, is_send) {
-                    // One strand, blocked, nothing left to wake it: the
-                    // deterministic deadlock the spec refuses to exclude
-                    // by theorem (§4.6.4) is caught here instead of
-                    // spinning. The multi-strand scheduler (phase 3)
-                    // generalises this to "every strand blocked".
-                    return Err(Trap::Runtime(format!(
-                        "deadlock: strand blocked on channel {id} with nothing able to wake it (D-104 phase 2)"
-                    )));
+            let outcome = match current {
+                None => match self.poll_step(&mut body) {
+                    Ok(o) => o,
+                    Err(t) => {
+                        if let Some(snap) = body.snap.take() {
+                            self.restore_strand(snap, body.frame0);
+                        }
+                        return Err(t);
+                    }
+                },
+                Some(tid) => {
+                    // Take the task out (the borrow rules require it),
+                    // run one segment, put it back at the same id.
+                    let mut task = {
+                        let nursery = self.nurseries.last_mut().ok_or_else(|| {
+                            Trap::Runtime(
+                                "nursery task vanished under the scheduler (D-104 phase 3)".into(),
+                            )
+                        })?;
+                        let slot = nursery.tasks.get_mut(tid).ok_or_else(|| {
+                            Trap::Runtime("nursery task id out of range (D-104 phase 3)".into())
+                        })?;
+                        slot.take().ok_or_else(|| {
+                            Trap::Runtime("nursery task already running (D-104 phase 3)".into())
+                        })?
+                    };
+                    let out = self.poll_step(&mut task.strand);
+                    if let Some(n) = self.nurseries.last_mut() {
+                        if let Some(slot) = n.tasks.get_mut(tid) {
+                            *slot = Some(task);
+                        }
+                    }
+                    match out {
+                        Ok(o) => o,
+                        Err(t) => {
+                            if let Some(snap) = body.snap.take() {
+                                self.restore_strand(snap, body.frame0);
+                            }
+                            return Err(t);
+                        }
+                    }
+                }
+            };
+            if let Some(out) = outcome {
+                match current {
+                    None => {
+                        if self.nursery_has_unfinished() {
+                            body_outcome = Some(out);
+                            current = Some(0);
+                        } else {
+                            return Ok(out);
+                        }
+                    }
+                    Some(_) => {
+                        if body_outcome.is_some() && !self.nursery_has_unfinished() {
+                            return Ok(body_outcome.take().expect("checked above"));
+                        }
+                        current = None;
+                    }
                 }
             }
-            resume = Some((
-                out.pending.expect("checked above"),
-                std::mem::take(&mut self.pending_args),
-            ));
         }
     }
 
@@ -2589,6 +3045,16 @@ impl<'p> Machine<'p> {
                     }
                     return Ok(Some(self.chan_call(target, &vals)?));
                 }
+                if target.starts_with("nursery.") {
+                    // Driver-owned nursery primitives (D-104 phase 3):
+                    // the call-plan cursor still advances exactly once.
+                    self.cursor += 1;
+                    let mut vals = Vec::with_capacity(args.len());
+                    for (a, _) in args {
+                        vals.push(self.value(*a)?);
+                    }
+                    return Ok(Some(self.nursery_call(target, &vals)?));
+                }
                 // The classification was made when the machine was built; a
                 // target it could not classify is classified here, once, and
                 // written back so the next call through this site is planned.
@@ -2822,6 +3288,9 @@ impl<'p> Machine<'p> {
                 } else if primitive.starts_with("chan.") {
                     // Driver-owned channel primitives (D-104 phase 2).
                     Some(self.chan_call(primitive, &vals)?)
+                } else if primitive.starts_with("nursery.") {
+                    // Driver-owned nursery primitives (D-104 phase 3).
+                    Some(self.nursery_call(primitive, &vals)?)
                 } else {
                     Some(self.runtime.call(primitive, &vals)?)
                 }

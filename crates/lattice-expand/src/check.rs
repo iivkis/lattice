@@ -479,6 +479,21 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
             check_const_int_range(c, &mut ex.diagnostics);
         }
     }
+    // D-104 phase 3: spawn targets are segmented entries too.
+    let mut spawn_targets: BTreeSet<String> = BTreeSet::new();
+    for (_, item) in &flat {
+        match &item.kind {
+            ItemKind::Fn(decl) => collect_spawn_targets(&decl.body, &mut spawn_targets),
+            ItemKind::Impl(imp) => {
+                for it in &imp.items {
+                    if let lattice_ast::surface::ImplItem::Fn(decl) = it {
+                        collect_spawn_targets(&decl.body, &mut spawn_targets);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     for (module, item) in &flat {
         match &item.kind {
             ItemKind::Fn(decl) => {
@@ -496,6 +511,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                     &types,
                     &macro_table,
                     item.has_attr("test") || item.has_attr("export") || decl.name.name == "main",
+                    &spawn_targets,
                     &mut lowered,
                 );
             }
@@ -533,6 +549,7 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
                             &types,
                             &macro_table,
                             false,
+                            &spawn_targets,
                             &mut lowered,
                         );
                     }
@@ -1997,7 +2014,7 @@ fn contains_suspending_op(block: &lattice_ast::surface::Block) -> bool {
             K::Call { callee, args } => {
                 if let K::Path { path, .. } = &callee.kind {
                     let segs: Vec<&str> = path.segments.iter().map(|s| s.name.as_str()).collect();
-                    if segs == ["task", "sleep"] {
+                    if segs == ["task", "sleep"] || segs == ["task", "scope"] {
                         return true;
                     }
                 }
@@ -2014,7 +2031,7 @@ fn contains_suspending_op(block: &lattice_ast::surface::Block) -> bool {
                 // segments the entry unnecessarily, which is harmless on
                 // the VM leg, and a macro-hidden suspend is refused later
                 // at lowering — both safe directions.
-                matches!(name.name.as_str(), "send" | "recv")
+                matches!(name.name.as_str(), "send" | "recv" | "spawn" | "join")
                     || expr_sleep(recv)
                     || call_args.iter().any(expr_sleep)
             }
@@ -2073,6 +2090,121 @@ fn contains_suspending_op(block: &lattice_ast::surface::Block) -> bool {
     block_sleep(block)
 }
 
+/// Collect the targets of every `scope.spawn(f(...))` in a body (D-104
+/// phase 3): those functions are segmented entries in their own right,
+/// even though they are not program entries. Same syntactic walk as
+/// `contains_suspending_op`; a macro-hidden spawn is simply missed
+/// (the target then lowers as a sync function and the VM call refuses
+/// it at run time — the safe direction).
+fn collect_spawn_targets(root: &lattice_ast::surface::Block, out: &mut BTreeSet<String>) {
+    fn expr(e: &lattice_ast::surface::Expr, out: &mut BTreeSet<String>) {
+        use lattice_ast::surface::ExprKind as K;
+        match &e.kind {
+            K::Call { callee, args } => {
+                expr(callee, out);
+                args.iter().for_each(|a| expr(a, out));
+            }
+            K::MethodCall {
+                recv,
+                name,
+                call_args,
+                ..
+            } => {
+                if name.name == "spawn" {
+                    if let Some(first) = call_args.first() {
+                        if let K::Call { callee, .. } = &first.kind {
+                            if let K::Path { path, .. } = &callee.kind {
+                                if let Some(last) = path.segments.last() {
+                                    out.insert(last.name.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+                expr(recv, out);
+                call_args.iter().for_each(|a| expr(a, out));
+            }
+            K::Block(b) | K::UnsafeBlock(b) => block(b, out),
+            K::If {
+                cond,
+                then_block,
+                else_block,
+            } => {
+                expr(cond, out);
+                block(then_block, out);
+                if let Some(b) = else_block {
+                    expr(b, out);
+                }
+            }
+            K::Match { scrutinee, arms } => {
+                expr(scrutinee, out);
+                arms.iter().for_each(|a| block(&a.body, out));
+            }
+            K::For { lo, hi, body, .. } => {
+                expr(lo, out);
+                expr(hi, out);
+                block(body, out);
+            }
+            K::While {
+                cond,
+                body,
+                else_block,
+                ..
+            } => {
+                expr(cond, out);
+                block(body, out);
+                if let Some(b) = else_block {
+                    block(b, out);
+                }
+            }
+            K::Fold { body, .. } => block(body, out),
+            K::Par { lanes, .. } => lanes.iter().for_each(|l| expr(&l.value, out)),
+            K::Closure { body, .. } => expr(body, out),
+            K::Tuple(es) => es.iter().for_each(|x| expr(x, out)),
+            K::StructLit { fields, base, .. } => {
+                fields.iter().for_each(|f| expr(&f.value, out));
+                if let Some(b) = base {
+                    expr(b, out);
+                }
+            }
+            K::Unary { expr: inner, .. } | K::Cast { expr: inner, .. } => expr(inner, out),
+            K::Binary { lhs, rhs, .. } => {
+                expr(lhs, out);
+                expr(rhs, out);
+            }
+            K::TryElse {
+                expr: inner,
+                handler,
+                ..
+            } => {
+                expr(inner, out);
+                block(handler, out);
+            }
+            K::Propagate(inner) | K::Await(inner) => expr(inner, out),
+            K::Field { recv, .. } | K::Index { recv, .. } | K::TupleIndex { recv, .. } => {
+                expr(recv, out)
+            }
+            _ => {}
+        }
+    }
+    fn block(b: &lattice_ast::surface::Block, out: &mut BTreeSet<String>) {
+        use lattice_ast::surface::Stmt as S;
+        for stmt in &b.stmts {
+            match stmt {
+                S::Let { value, .. } | S::Assign { value, .. } => expr(value, out),
+                S::AssignPlace { value, .. } => expr(value, out),
+                S::Return { values, .. } => values.iter().for_each(|v| expr(v, out)),
+                S::Expr(e) | S::Value(e) => expr(e, out),
+                _ => {}
+            }
+        }
+        if let Some(t) = &b.tail {
+            expr(t, out);
+        }
+    }
+    block(root, out);
+}
+
 #[allow(clippy::too_many_arguments)] // each parameter is one lowering input, passed explicitly
 fn lower_one(
     decl: &FnDecl,
@@ -2083,13 +2215,17 @@ fn lower_one(
     types: &TypeTable,
     macros: &MacroTable,
     is_entry: bool,
+    spawn_targets: &BTreeSet<String>,
     out: &mut Lowered,
 ) {
     let kind = if decl.is_stream {
         lattice_ast::core::FnKind::Stream
     } else if decl.chor.is_some() {
         lattice_ast::core::FnKind::Chor
-    } else if is_entry && self_ty.is_none() && contains_suspending_op(&decl.body) {
+    } else if (is_entry || spawn_targets.contains(name) || spawn_targets.contains(&decl.name.name))
+        && self_ty.is_none()
+        && contains_suspending_op(&decl.body)
+    {
         // Segmented entry (D-104 phase 2): the body suspends directly, so
         // erasure cuts it into a poll function and the VM driver runs it.
         lattice_ast::core::FnKind::Async
@@ -2097,6 +2233,7 @@ fn lower_one(
         lattice_ast::core::FnKind::Sync
     };
     let mut lowerer = lower::Lowerer::new(types, macros, module.to_vec(), name.to_string());
+    lowerer.set_spawn_targets(spawn_targets.clone());
     if let Some(t) = self_ty {
         lowerer.set_self_ty(t.clone());
     }

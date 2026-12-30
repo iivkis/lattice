@@ -56,7 +56,7 @@ D-01…D-32 — исторический журнал v3.0.1; некоторые
 | D-01 | библиотека написана не полностью: `core` и чистые `std`-алгоритмы |
 | D-01.4 | буферы `StringBuf`/`ByteBuf`/`DynVec` |
 | D-01.5 | текст закрыт (`str` — вид с длиной, `as_str`); итераторы, OS-сервисы открыты |
-| D-104 | поверхность `async`/`await` снята (`E1002/ASYNC_REMOVED`, no-legacy); VM-драйвер исполняет сегментированные entry (`task::sleep`, каналы `chan::bounded`/`send`/`recv`), нарезка сегментов на `fold`-границах; вызов `stream fn` отвергает `E3007/SUSPEND_UNEXECUTED`; native/nursery впереди |
+| D-104 | поверхность `async`/`await` снята (`E1002/ASYNC_REMOVED`, no-legacy); VM-драйвер исполняет сегментированные entry (`task::sleep`, каналы `chan::bounded`/`send`/`recv`), нарезка сегментов на `fold`-границах, nursery `task::scope`/`spawn`/`join` с VM-шедулером, strand-события в `.latr`, async-программа в tri-check; вызов `stream fn` отвергает `E3007/SUSPEND_UNEXECUTED`; native poll-протокол и stream-драйвер впереди |
 | D-05 | нативные цели: тулчейн есть только там, где его поставили |
 | D-06 | манифест и lock читаются; сборка пакета частичная |
 | D-11 | `VM ≡ LLVM` побитово: измерено на матрице, глобально не заявлено |
@@ -3277,6 +3277,28 @@ $ lat check a.lat
 > Native-нога отказывает каналам и сегментам `E5005/SEGMENT_NATIVE`.
 > Пины: `crates/lattice-cli/tests/chan_driver.rs` (15 проверок). Запись
 > остаётся частично открытой.
+>
+> **Фаза 3 (2026-12-30): nursery.** `task::scope(|scope, held| body)` —
+> спец-форма lower (замыкание не значение: тело инлайнится в
+> сегментированную entry); `scope.spawn(f(args))` принимает *вызов*
+> сегментированной entry, аргументы перемещаются в strand (endpoint,
+> отданный воркеру, — его единственный закрывальщик); `scope.join(h)`
+> приостанавливается как блокирующий recv и возвращает результат задачи
+> напрямую (внутри poll — prelude `JoinOutcome[T]`); выход из scope
+> автоматически джойнит незаджойненное (сирот нет). VM: `run_stranded`
+> ведёт body-strand и задачи (`PollStrand`: парковка frames+slots,
+> round-robin по спауну, виртуальные часы), полная блокировка —
+> deadlock-trap с причинами. Ограничения v1 честными отказами: вложенный
+> scope `E3007/SCOPE_NESTED`, scope в задаче `E3007/SCOPE_IN_TASK`,
+> `held` = unit. Попутно: threading-пас (`sew.rs`) научился тредить
+> ребра `Suspend` — разрезы внутри циклов больше не теряют состояние
+> и не дают `E5006` (дыра фазы 2). События: `--trace` пишет в `.latr`
+> spawn/сегменты/канальные операции с глобальным номером, replay
+> идентичен; `scripts/bench/async.lat` — в `tri-check` (VM==JIT,
+> native — проектный пропуск `E5005/SEGMENT_NATIVE`).
+> Пины: `crates/lattice-cli/tests/nursery_driver.rs` (15 проверок).
+> Остаётся: native poll-протокол, stream-драйвер (yield-resume для
+> `stream fn`). Запись остаётся частично открытой.
 
 ## D-105 — bind сертифицируется, но не вызывается: диспетчера нет — **не сделано** (2026-12-29)
 

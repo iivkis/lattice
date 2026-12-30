@@ -2835,7 +2835,7 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 emit_io_write(e, args, dst);
                 return;
             }
-            if target.starts_with("chan.") {
+            if target.starts_with("chan.") || target.starts_with("nursery.") {
                 // Channel primitives are driver-owned VM state (D-104
                 // phase 2): there is no native channel runtime to link
                 // against yet, so refuse here instead of emitting a call
