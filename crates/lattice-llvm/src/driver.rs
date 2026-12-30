@@ -772,6 +772,561 @@ uint64_t lat_alloc_len(const void *p) {
   if (h->magic != LAT_MAGIC && h->magic != LAT_MAGIC_STATIC) abort();
   return h->len;
 }
+
+/* --- segmented strands: bounded channels + the nursery scheduler ---
+   The native leg of the D-104 poll protocol. The semantics mirror the VM
+   driver (`Machine::run_stranded`/`poll_step`) term for term: a strand is
+   one poll function ticked segment by segment; channels are driver-owned
+   tables keyed by small integer handles; sleep registers on a virtual
+   clock the scheduler jumps; a fully blocked scheduler is a deadlock.
+   Values cross between strands as raw bytes (the queue stores
+   length-prefixed element images), which is exactly the representation the
+   emitter packs into its buffers. */
+
+typedef int (*LatTick)(void *state, void *args, void *out, void *yielded);
+enum {
+  LAT_POLL_READY = 0, /* tick completed: `out` holds the results */
+  LAT_POLL_PENDING = 1, /* tick cut a segment: pend globals say why */
+  LAT_POLL_YIELDED = 2 /* stream yield: `yielded` holds [u64 len][values] */
+};
+enum {
+  LAT_PEND_NONE = 0, /* runnable now (fresh, or a slice-like cut) */
+  LAT_PEND_SLEEP = 1, /* wake at `pend_a` (virtual ns) */
+  LAT_PEND_CHAN = 2, /* `pend_a` = channel id, `pend_b` = 1 for send */
+  LAT_PEND_JOIN = 3, /* `pend_a` = task id in the current nursery */
+  LAT_PEND_YIELDBREAK = 4 /* just yielded: runnable, but offer the turn */
+};
+
+static void lat_oom2(void) { abort(); }
+static void *lat_xmalloc(uint64_t n) {
+  void *p = malloc(n ? (size_t)n : 1);
+  if (p == NULL) lat_oom2();
+  return p;
+}
+static void *lat_xcalloc(uint64_t n) {
+  void *p = calloc(1, n ? (size_t)n : 1);
+  if (p == NULL) lat_oom2();
+  return p;
+}
+static void *lat_xrealloc(void *p, uint64_t n) {
+  void *q = realloc(p, n ? (size_t)n : 1);
+  if (q == NULL) lat_oom2();
+  return q;
+}
+
+/* The virtual clock (D-104): sleep wakeups are instants on it, and the
+   scheduler jumps it to the earliest pending wake when nothing else can
+   run, exactly as the VM driver does. Wall time never enters. */
+static uint64_t lat_vnow_ns;
+/* Why the current tick stopped, set by the blocking primitives before the
+   segment cut that ends the tick (the VM's `pending_*` fields). */
+static int lat_pend_kind;
+static uint64_t lat_pend_a;
+static int lat_pend_b;
+
+typedef struct {
+  uint64_t cap; /* element capacity (SPEC §4.6.4) */
+  uint64_t count; /* live elements */
+  uint64_t senders; /* live Sender handles */
+  int receiver_alive;
+  unsigned char *buf; /* [u64 len][bytes] elements, FIFO */
+  uint64_t len;
+  uint64_t buf_cap;
+} LatChan;
+static LatChan *lat_chans;
+static uint64_t lat_chans_len;
+static uint64_t lat_chans_cap;
+
+static LatChan *lat_chan_get(int64_t id) {
+  if (id < 0 || (uint64_t)id >= lat_chans_len) return NULL;
+  return &lat_chans[(uint64_t)id];
+}
+
+static void lat_chan_reserve(LatChan *c, uint64_t extra) {
+  if (c->len + extra <= c->buf_cap) return;
+  uint64_t nc = c->buf_cap ? c->buf_cap : 256;
+  while (nc < c->len + extra) nc *= 2;
+  c->buf = (unsigned char *)lat_xrealloc(c->buf, nc);
+  c->buf_cap = nc;
+}
+
+static void lat_chan_push(LatChan *c, const void *val, uint64_t n) {
+  lat_chan_reserve(c, 8 + n);
+  uint64_t hdr = n;
+  memcpy(c->buf + c->len, &hdr, 8);
+  if (n) memcpy(c->buf + c->len + 8, val, (size_t)n);
+  c->len += 8 + n;
+  c->count += 1;
+}
+
+/* Pop the front element image into `out` (caller sized it for the element
+   type; a mismatch means the checked program lied, so refuse loudly). */
+static void lat_chan_pop(LatChan *c, void *out, uint64_t cap) {
+  uint64_t n;
+  memcpy(&n, c->buf, 8);
+  if (n > cap) abort();
+  if (n) memcpy(out, c->buf + 8, (size_t)n);
+  uint64_t rest = c->len - (8 + n);
+  if (rest) memmove(c->buf, c->buf + 8 + n, (size_t)rest);
+  c->len = rest;
+  c->count -= 1;
+}
+
+int64_t lat_chan_bounded(uint64_t cap) {
+  if (lat_chans_len == lat_chans_cap) {
+    lat_chans_cap = lat_chans_cap ? lat_chans_cap * 2 : 16;
+    lat_chans = (LatChan *)lat_xrealloc(lat_chans, lat_chans_cap * sizeof(LatChan));
+  }
+  LatChan *c = &lat_chans[lat_chans_len];
+  memset(c, 0, sizeof(*c));
+  c->cap = cap;
+  c->senders = 1;
+  c->receiver_alive = 1;
+  return (int64_t)lat_chans_len++;
+}
+
+/* 0 = sent, 1 = pending (blocking only), 2 = closed, 3 = full (try only). */
+int lat_chan_send(int64_t id, const void *val, uint64_t len, int blocking) {
+  LatChan *c = lat_chan_get(id);
+  if (c == NULL || !c->receiver_alive) return 2;
+  if (c->count < c->cap) {
+    lat_chan_push(c, val, len);
+    return 0;
+  }
+  if (blocking) {
+    lat_pend_kind = LAT_PEND_CHAN;
+    lat_pend_a = (uint64_t)id;
+    lat_pend_b = 1;
+    return 1;
+  }
+  return 3;
+}
+
+/* 0 = got (image copied to `out`), 1 = pending (blocking only), 2 = none. */
+int lat_chan_recv(int64_t id, void *out, uint64_t cap, int blocking) {
+  LatChan *c = lat_chan_get(id);
+  if (c == NULL) return 2;
+  if (c->count > 0) {
+    lat_chan_pop(c, out, cap);
+    return 0;
+  }
+  if (c->senders == 0 || !c->receiver_alive) return 2;
+  if (blocking) {
+    lat_pend_kind = LAT_PEND_CHAN;
+    lat_pend_a = (uint64_t)id;
+    lat_pend_b = 0;
+    return 1;
+  }
+  return 2;
+}
+
+void lat_chan_clone_tx(int64_t id) {
+  LatChan *c = lat_chan_get(id);
+  if (c) c->senders += 1;
+}
+
+void lat_chan_close_tx(int64_t id) {
+  LatChan *c = lat_chan_get(id);
+  if (c && c->senders) c->senders -= 1;
+}
+
+void lat_chan_close_rx(int64_t id) {
+  LatChan *c = lat_chan_get(id);
+  if (c) {
+    c->receiver_alive = 0;
+    c->len = 0;
+    c->count = 0;
+  }
+}
+
+/* Whether a strand blocked on channel `id` could progress now (the VM's
+   `chan_wakeable`). A vanished channel cannot block forever. */
+static int lat_chan_wakeable(int64_t id, int is_send) {
+  LatChan *c = lat_chan_get(id);
+  if (c == NULL) return 1;
+  if (is_send) return !c->receiver_alive || c->count < c->cap;
+  return c->count > 0 || c->senders == 0 || !c->receiver_alive;
+}
+
+void lat_sleep_ns(uint64_t ns) {
+  lat_pend_kind = LAT_PEND_SLEEP;
+  lat_pend_a = lat_vnow_ns + ns;
+  lat_pend_b = 0;
+}
+
+/* --- nursery strands ----------------------------------------------------
+   One nursery level of tasks over a body strand, driven round-robin in
+   spawn order (body first by convention), virtual-clock jumps to the
+   earliest sleep wake, deterministic deadlock abort. This mirrors
+   `Machine::run_stranded` so both legs interleave identically. */
+typedef struct LatStrand {
+  LatTick tick;
+  void *state; /* poll state image (owned for spawned tasks) */
+  void *args; /* packed arguments (owned for spawned tasks) */
+  void *out; /* packed results (owned for spawned tasks) */
+  void *yielded; /* [u64 len][values] (owned for spawned tasks) */
+  uint64_t out_size;
+  int64_t pump_tx; /* channel this pump strand feeds, or -1 */
+  unsigned char *pending_yield;
+  uint64_t pending_yield_len;
+  int has_pending_yield;
+  int done;
+  int pend_kind;
+  uint64_t pend_a;
+  int pend_b;
+} LatStrand;
+
+typedef struct {
+  LatStrand **tasks;
+  uint64_t ntasks;
+  uint64_t cap;
+} LatFrame;
+static LatFrame *lat_frames;
+static uint64_t lat_frames_len;
+static uint64_t lat_frames_cap;
+
+static LatFrame *lat_top_frame(void) {
+  return lat_frames_len ? &lat_frames[lat_frames_len - 1] : NULL;
+}
+
+static void lat_strand_free(LatStrand *s) {
+  if (s == NULL) return;
+  free(s->state);
+  free(s->args);
+  free(s->out);
+  free(s->yielded);
+  free(s->pending_yield);
+  free(s);
+}
+
+int64_t lat_nursery_enter(void) {
+  if (lat_frames_len == lat_frames_cap) {
+    lat_frames_cap = lat_frames_cap ? lat_frames_cap * 2 : 8;
+    lat_frames = (LatFrame *)lat_xrealloc(lat_frames, lat_frames_cap * sizeof(LatFrame));
+  }
+  LatFrame *f = &lat_frames[lat_frames_len];
+  memset(f, 0, sizeof(*f));
+  lat_frames_len += 1;
+  return (int64_t)(lat_frames_len - 1);
+}
+
+void lat_nursery_exit(void) {
+  if (lat_frames_len == 0) return;
+  lat_frames_len -= 1;
+  LatFrame *f = &lat_frames[lat_frames_len];
+  for (uint64_t i = 0; i < f->ntasks; i++) lat_strand_free(f->tasks[i]);
+  free(f->tasks);
+  memset(f, 0, sizeof(*f));
+}
+
+/* Spawn a task (or pump, when `pump_tx` >= 0) strand into the current
+   nursery. Argument/result/state images are copied into strand-owned
+   storage: the spawning tick's stack dies when it pends. */
+int64_t lat_nursery_spawn(LatTick tick, const void *args, uint64_t args_size,
+                          uint64_t out_size, uint64_t yielded_size,
+                          uint64_t state_size, int64_t pump_tx) {
+  LatFrame *fr = lat_top_frame();
+  if (fr == NULL) {
+    fprintf(stderr, "lat: nursery.spawn outside a `task::scope` (D-104)\n");
+    abort();
+  }
+  LatStrand *s = (LatStrand *)lat_xcalloc(sizeof(LatStrand));
+  s->tick = tick;
+  s->pump_tx = pump_tx;
+  s->out_size = out_size;
+  s->state = lat_xmalloc(state_size ? state_size : 8);
+  memset(s->state, 0, (size_t)(state_size ? state_size : 8));
+  s->args = lat_xmalloc(args_size ? args_size : 8);
+  if (args_size) memcpy(s->args, args, (size_t)args_size);
+  s->out = lat_xmalloc(out_size ? out_size : 8);
+  memset(s->out, 0, (size_t)(out_size ? out_size : 8));
+  s->yielded = lat_xmalloc(yielded_size ? yielded_size : 8);
+  memset(s->yielded, 0, (size_t)(yielded_size ? yielded_size : 8));
+  s->pend_kind = LAT_PEND_NONE;
+  if (fr->ntasks == fr->cap) {
+    fr->cap = fr->cap ? fr->cap * 2 : 8;
+    fr->tasks = (LatStrand **)lat_xrealloc(fr->tasks, fr->cap * sizeof(LatStrand *));
+  }
+  uint64_t id = fr->ntasks;
+  fr->tasks[fr->ntasks++] = s;
+  return (int64_t)id;
+}
+
+/* 0 = ready (result image copied to `out`), 1 = pending. */
+int lat_nursery_join(int64_t id, void *out, uint64_t len) {
+  LatFrame *fr = lat_top_frame();
+  if (fr == NULL || id < 0 || (uint64_t)id >= fr->ntasks || fr->tasks[(uint64_t)id] == NULL) {
+    fprintf(stderr, "lat: nursery.join of unknown task %lld (D-104)\n", (long long)id);
+    abort();
+  }
+  LatStrand *s = fr->tasks[(uint64_t)id];
+  if (s->done) {
+    uint64_t n = len < s->out_size ? len : s->out_size;
+    if (n) memcpy(out, s->out, (size_t)n);
+    return 0;
+  }
+  lat_pend_kind = LAT_PEND_JOIN;
+  lat_pend_a = (uint64_t)id;
+  lat_pend_b = 0;
+  return 1;
+}
+
+static int lat_strand_runnable(LatStrand *s, LatFrame *fr) {
+  if (s->done) return 0;
+  switch (s->pend_kind) {
+  case LAT_PEND_NONE:
+  case LAT_PEND_YIELDBREAK:
+    return 1;
+  case LAT_PEND_SLEEP:
+    return s->pend_a <= lat_vnow_ns;
+  case LAT_PEND_CHAN:
+    return lat_chan_wakeable((int64_t)s->pend_a, s->pend_b);
+  case LAT_PEND_JOIN:
+    return fr != NULL && s->pend_a < fr->ntasks && fr->tasks[s->pend_a] != NULL &&
+           fr->tasks[s->pend_a]->done;
+  default:
+    return 1;
+  }
+}
+
+/* The next runnable strand after `current` (-1 = body, >= 0 = task id), or
+   -2 when none is runnable. Mirrors `Machine::next_runnable`. */
+static int64_t lat_next_runnable(LatStrand *body, int64_t current) {
+  LatFrame *fr = lat_top_frame();
+  uint64_t n = fr ? fr->ntasks : 0;
+  uint64_t total = n + 1;
+  uint64_t after = current < 0 ? 0 : (uint64_t)current + 1;
+  for (uint64_t k = 1; k <= total; k++) {
+    uint64_t slot = (after + k) % total;
+    LatStrand *cand = slot == 0 ? body : fr->tasks[slot - 1];
+    if (cand && lat_strand_runnable(cand, fr)) return slot == 0 ? -1 : (int64_t)(slot - 1);
+  }
+  return -2;
+}
+
+static int lat_earliest_sleep(LatStrand *body, uint64_t *wake) {
+  int found = 0;
+  uint64_t best = 0;
+  if (!body->done && body->pend_kind == LAT_PEND_SLEEP) {
+    best = body->pend_a;
+    found = 1;
+  }
+  LatFrame *fr = lat_top_frame();
+  if (fr) {
+    for (uint64_t i = 0; i < fr->ntasks; i++) {
+      LatStrand *s = fr->tasks[i];
+      if (s && !s->done && s->pend_kind == LAT_PEND_SLEEP && (!found || s->pend_a < best)) {
+        best = s->pend_a;
+        found = 1;
+      }
+    }
+  }
+  if (found) *wake = best;
+  return found;
+}
+
+static int lat_nursery_has_unfinished(void) {
+  LatFrame *fr = lat_top_frame();
+  if (fr == NULL) return 0;
+  for (uint64_t i = 0; i < fr->ntasks; i++) {
+    if (fr->tasks[i] && !fr->tasks[i]->done) return 1;
+  }
+  return 0;
+}
+
+static void lat_describe_pend(char *buf, size_t cap, const char *who, LatStrand *s) {
+  char tmp[96];
+  size_t used = strlen(buf);
+  if (used >= cap) return;
+  switch (s->pend_kind) {
+  case LAT_PEND_CHAN:
+    snprintf(tmp, sizeof(tmp), "%s blocked on channel %llu (%s)", who,
+             (unsigned long long)s->pend_a, s->pend_b ? "send" : "recv");
+    break;
+  case LAT_PEND_JOIN:
+    snprintf(tmp, sizeof(tmp), "%s blocked joining task %llu", who,
+             (unsigned long long)s->pend_a);
+    break;
+  case LAT_PEND_SLEEP:
+    snprintf(tmp, sizeof(tmp), "%s sleeping until %lluns", who,
+             (unsigned long long)s->pend_a);
+    break;
+  case LAT_PEND_YIELDBREAK:
+    snprintf(tmp, sizeof(tmp), "%s yielded", who);
+    break;
+  default:
+    snprintf(tmp, sizeof(tmp), "%s runnable", who);
+    break;
+  }
+  snprintf(buf + used, cap - used, "%s%s", used ? ", " : "", tmp);
+}
+
+static void lat_deadlock_abort(LatStrand *body) {
+  char buf[1024];
+  buf[0] = 0;
+  lat_describe_pend(buf, sizeof(buf), "body", body);
+  LatFrame *fr = lat_top_frame();
+  if (fr) {
+    for (uint64_t i = 0; i < fr->ntasks; i++) {
+      if (fr->tasks[i]) {
+        char who[32];
+        snprintf(who, sizeof(who), "task %llu", (unsigned long long)i);
+        lat_describe_pend(buf, sizeof(buf), who, fr->tasks[i]);
+      }
+    }
+  }
+  fprintf(stderr,
+          "lat: deadlock: every strand is blocked (%s) with nothing able to wake it (D-104)\n",
+          buf);
+  abort();
+}
+
+/* One segment of one strand. Returns 1 when the strand finished (its
+   `out` image holds the results), 0 while it lives. Mirrors
+   `Machine::poll_step`, pump handling included. */
+static int lat_tick_strand(LatStrand *s) {
+  if (s->has_pending_yield) {
+    /* Woken because the channel may have room: complete the parked send
+       before the stream resumes. */
+    LatChan *c = lat_chan_get(s->pump_tx);
+    int alive = c != NULL && c->receiver_alive;
+    int fits = c != NULL && c->count < c->cap;
+    if (!alive) {
+      uint64_t n = s->pending_yield_len < s->out_size ? s->pending_yield_len : s->out_size;
+      if (n) memcpy(s->out, s->pending_yield, (size_t)n);
+      s->done = 1;
+      s->pend_kind = LAT_PEND_NONE;
+      free(s->pending_yield);
+      s->pending_yield = NULL;
+      s->has_pending_yield = 0;
+      return 1;
+    }
+    if (fits) {
+      lat_chan_push(c, s->pending_yield, s->pending_yield_len);
+      free(s->pending_yield);
+      s->pending_yield = NULL;
+      s->has_pending_yield = 0;
+    } else {
+      s->pend_kind = LAT_PEND_CHAN;
+      s->pend_a = (uint64_t)s->pump_tx;
+      s->pend_b = 1;
+      return 0;
+    }
+  }
+  lat_pend_kind = LAT_PEND_NONE;
+  lat_pend_a = 0;
+  lat_pend_b = 0;
+  int code = s->tick(s->state, s->args, s->out, s->yielded);
+  if (code == LAT_POLL_READY) {
+    s->done = 1;
+    s->pend_kind = LAT_PEND_NONE;
+    if (s->pump_tx >= 0) {
+      /* Stream `stop`: the pump's last act closes its channel. */
+      LatChan *c = lat_chan_get(s->pump_tx);
+      if (c && c->senders) c->senders -= 1;
+    }
+    return 1;
+  }
+  if (code == LAT_POLL_YIELDED && s->pump_tx >= 0) {
+    uint64_t ylen;
+    memcpy(&ylen, s->yielded, 8);
+    unsigned char *yv = (unsigned char *)s->yielded + 8;
+    LatChan *c = lat_chan_get(s->pump_tx);
+    if (c == NULL || !c->receiver_alive) {
+      /* Closed receiver: the undeliverable value is the join result. */
+      uint64_t n = ylen < s->out_size ? ylen : s->out_size;
+      if (n) memcpy(s->out, yv, (size_t)n);
+      s->done = 1;
+      s->pend_kind = LAT_PEND_NONE;
+      return 1;
+    }
+    if (c->count < c->cap) {
+      lat_chan_push(c, yv, ylen);
+      s->pend_kind = LAT_PEND_YIELDBREAK;
+      return 0;
+    }
+    s->pending_yield = (unsigned char *)lat_xmalloc(ylen ? ylen : 1);
+    if (ylen) memcpy(s->pending_yield, yv, (size_t)ylen);
+    s->pending_yield_len = ylen;
+    s->has_pending_yield = 1;
+    s->pend_kind = LAT_PEND_CHAN;
+    s->pend_a = (uint64_t)s->pump_tx;
+    s->pend_b = 1;
+    return 0;
+  }
+  /* A segment cut (or a yield with no pump to feed: resume, discard). */
+  s->pend_kind = lat_pend_kind;
+  s->pend_a = lat_pend_a;
+  s->pend_b = lat_pend_b;
+  return 0;
+}
+
+/* Drive one poll function (the body strand) and its nursery to completion:
+   the native `Machine::call` on an `is_poll` function. Returns when the
+   body finished; aborts on deadlock or budget exhaustion, with the same
+   determinism the VM driver has. */
+void lat_run_poll(LatTick tick, void *state, void *args, void *out, void *yielded) {
+  LatStrand body;
+  memset(&body, 0, sizeof(body));
+  body.tick = tick;
+  body.state = state;
+  body.args = args;
+  body.out = out;
+  body.yielded = yielded;
+  body.pump_tx = -1;
+  uint64_t segments = 0;
+  int64_t current = -1;
+  int body_outcome_saved = 0;
+  for (;;) {
+    LatFrame *fr = lat_top_frame();
+    LatStrand *cur = current < 0 ? &body : (fr && (uint64_t)current < fr->ntasks ? fr->tasks[(uint64_t)current] : NULL);
+    int must_offer = cur && cur->pend_kind == LAT_PEND_YIELDBREAK;
+    if (must_offer || cur == NULL || !lat_strand_runnable(cur, fr)) {
+      int64_t next = lat_next_runnable(&body, current);
+      if (next != -2) {
+        current = next;
+      } else {
+        uint64_t wake;
+        if (lat_earliest_sleep(&body, &wake)) {
+          if (wake > lat_vnow_ns) lat_vnow_ns = wake;
+          int64_t n2 = lat_next_runnable(&body, current);
+          if (n2 == -2) {
+            fprintf(stderr, "lat: poll scheduler: sleep wake raced (D-104)\n");
+            abort();
+          }
+          current = n2;
+        } else if (body_outcome_saved) {
+          return;
+        } else {
+          lat_deadlock_abort(&body);
+          return; /* unreachable: abort does not return */
+        }
+      }
+    }
+    segments += 1;
+    if (segments > 10000000) {
+      fprintf(stderr, "lat: poll budget exhausted: segmented strands did not reach Ret (D-104)\n");
+      abort();
+    }
+    LatFrame *fr2 = lat_top_frame();
+    LatStrand *s = current < 0 ? &body : (fr2 && (uint64_t)current < fr2->ntasks ? fr2->tasks[(uint64_t)current] : NULL);
+    if (s == NULL) continue; /* frame popped under us: re-evaluate at the top */
+    int finished = lat_tick_strand(s);
+    if (finished) {
+      if (current < 0) {
+        if (lat_nursery_has_unfinished()) {
+          body_outcome_saved = 1;
+          current = 0;
+        } else {
+          return;
+        }
+      } else {
+        if (body_outcome_saved && !lat_nursery_has_unfinished()) return;
+        current = -1;
+      }
+    }
+  }
+}
 "#;
 
 static RUNTIME_SOURCE_ID: AtomicU64 = AtomicU64::new(0);
@@ -811,7 +1366,17 @@ fn needs_hosted_runtime(ir: &str) -> bool {
     ];
     // The owned-string and owned-vector runtimes of §12.2 are self-contained
     // but live in the same translation unit as the allocator they use.
-    const RUNTIME_FAMILIES: [&str; 3] = ["@lat_str_", "@lat_vec_", "@lat_io_write"];
+    const RUNTIME_FAMILIES: [&str; 7] = [
+        "@lat_str_",
+        "@lat_vec_",
+        "@lat_io_write",
+        // The D-104 segmented-strand runtime (channels, nursery scheduler):
+        // same rule — referenced in a declaration, linked from the same TU.
+        "@lat_chan_",
+        "@lat_nursery_",
+        "@lat_run_poll",
+        "@lat_sleep_ns",
+    ];
     ir.lines().any(|line| {
         DECLARATIONS.contains(&line)
             || line.starts_with("declare ")
