@@ -23629,8 +23629,15 @@ impl<'a> Lowerer<'a> {
         let cval = self.materialise(&c);
         let mut exit_args = params.clone();
         exit_args.extend(carried_params.iter().copied());
+        // The condition may finish in a different region than the head:
+        // `&&`/`||` short-circuit through their own eval/join regions
+        // and leave the head's terminator holding the short-circuit
+        // branch. The loop branch belongs on the region the condition
+        // actually ended in — stamping it onto `head` would overwrite
+        // that branch and strand the join value undefined there.
+        let cond_end = self.regions[self.cur].id;
         self.set_term(
-            head,
+            cond_end,
             Terminator::Br {
                 cond: cval,
                 then_args: vec![],

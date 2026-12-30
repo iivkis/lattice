@@ -893,3 +893,60 @@ pub fn probe(v: &mut Vec[u8]) -> u64
     let (code, out) = check("iterate_mut_borrow", src);
     assert_eq!(code, 0, "{out}");
 }
+
+/// D-121: a `while` condition built from `&&` short-circuits through
+/// its own eval/join regions. The loop branch must land on the region
+/// the condition finished in; stamping it onto the head overwrote the
+/// short-circuit branch and stranded the join value (`E5006` undefined
+/// in the head, or a silently wrong answer for `cmp && bool`). Both
+/// operand orders, plain and with a suspending op in the body.
+#[test]
+fn while_conjunction_conditions_run() {
+    let plain = r#"pub fn main() -> i64
+  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
+{
+  let mut i = 0u64;
+  let mut ok = true;
+  while ok && i < 3u64 {
+    i += 1u64;
+    if i == 2u64 { ok = false; }
+  }
+  if i == 2u64 { 7 } else { 3 }
+}
+"#;
+    let p = scratch("while-and-plain", plain);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert!(o.status.success(), "VM run failed: {}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "7");
+
+    let reversed_sleep = r#"pub fn main() -> i64
+  eff() cost(time <= 100000, work <= 100000, mem <= 8192)
+{
+  let mut i = 0u64;
+  let mut ok = true;
+  while i < 3u64 && ok {
+    task::sleep(1000u64);
+    i += 1u64;
+    if i == 2u64 { ok = false; }
+  }
+  if i == 2u64 { 7 } else { 3 }
+}
+"#;
+    let p = scratch("while-and-sleep", reversed_sleep);
+    let o = lat(&["run", p.to_str().unwrap()]);
+    assert!(o.status.success(), "VM run failed: {}", stdout(&o));
+    assert_eq!(stdout(&o).trim(), "7");
+
+    let exe = p.with_file_name("while-and-sleep-native");
+    let o = lat(&[
+        "build",
+        "--target",
+        "llvm",
+        "-o",
+        exe.to_str().unwrap(),
+        p.to_str().unwrap(),
+    ]);
+    assert!(o.status.success(), "native build failed: {}", stdout(&o));
+    let ran = Command::new(&exe).output().expect("run native");
+    assert_eq!(ran.status.code(), Some(7), "native exit: {ran:?}");
+}

@@ -4404,3 +4404,31 @@ $ lat check a.lat
 > в `.latr` с глобальным номером, `stream fn` исполняется драйвером.
 > История фаз — git log; пины: `strand_driver.rs`, `chan_driver.rs`,
 > `nursery_driver.rs`, `suspension.rs`.
+
+## D-121 — `while` с конъюнкцией в условии: ветвление цикла затирало short-circuit — **закрыто** (2026-12-29)
+
+**Что было видно.** `while ok && i < 3u64 { … }` (bool-переменная слева)
+отвергался ещё до исполнения: `E5006/LIR_INVALID: region R1 uses undefined
+LIR value %4 in branch condition`. Обратный порядок `while i < 3u64 && ok`
+компилировался и молча давал неверный ответ. Баг не зависел от сегментации:
+воспроизводился без suspending-операций в теле, на обеих ногах, и нашёлся
+только при написании native-программы R2 с естественным циклом
+`while ok && i < 250` вокруг `conn.send`. Существующий тест
+`bare_and_parenthesised_while_conditions_are_identical` проверял форму
+только через `lat check` и с объявленными слотами `with (…)`, поэтому
+عیب не всплывал.
+
+**Причина.** `&&`/`||` в lowering'е (`lower.rs`, short-circuit) проводят
+вычисление через собственные регионы `bool.eval`/`bool.join` и оставляют
+терминатор head-региона своим `Br`. `lower_while` после
+`lower_expr(cond)` безусловно ставил терминатор цикла в head:
+`set_term(head, Br { body, exit })` — затирая short-circuit ветку.
+Join-значение повисало неопределённым в head (случай `bool && cmp`), а в
+обратном порядке цикл читал значение из недостижимого join (случай
+`cmp && bool`).
+
+**Фикс.** Терминатор цикла ставится в регион, в котором условие реально
+завершилось (`self.regions[self.cur].id` после `lower_expr(cond)`), а не в
+head. Для условий без `&&`/`||` текущий регион и есть head — поведение
+не меняется. Регрессия: `while_conjunction_conditions_run` (`loops.rs`,
+обе ноги, оба порядка операндов, с `task::sleep` в теле).
