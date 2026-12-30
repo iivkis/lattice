@@ -104,7 +104,7 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
 
 | Что | Текущее состояние | Где проверяется |
 |---|---|---|
-| Команды | **4 полностью** (`check`, `view`, `hash`, `verify-bundle`), **12 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/tools/cli-inventory.md`](docs/tools/cli-inventory.md) |
+| Команды | **5 полностью** (`check`, `view`, `hash`, `verify-bundle`, `doc`), **11 частично**, **0 отсутствуют**; всего 16 | `crates/lattice-cli/tests/cli_inventory.rs`, [`docs/tools/cli-inventory.md`](docs/tools/cli-inventory.md) |
 | Измеренные пары команда+флаг | **30 present / 0 stub / 4 absent** из 34 | тот же тест; четыре absent — `run --fp-mode`, `run --trusted-pubkey`, `build --sign-key` и `build --fp-mode` (retired: настройка переехала в `[quality] fp`, D-84; usage error, exit 2) |
 | Мета-флаги | `--help [--json]` и `--version`; это не команды §15.2 | unit-тесты CLI |
 | Дополнительные инструменты | `stats` и `mask` — помощники §13 вне 16 команд; `--arg`, `--root`, `--quiet`, `format --check/--write/--derived/--contracts` — явно задокументированные расширения; `doc --json`/`format --json` влияют только на диагностики | [`docs/tools/cli-inventory.md`](docs/tools/cli-inventory.md) |

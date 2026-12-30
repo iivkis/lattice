@@ -2952,6 +2952,10 @@ fn cmd_mask(args: &Args) -> Result<i32, CliError> {
 }
 
 fn cmd_doc(args: &Args) -> Result<i32, CliError> {
+    let path = input(args)?.to_string();
+    if std::path::Path::new(&path).is_dir() {
+        return cmd_doc_dir(args, &path);
+    }
     let a = load(args)?;
     if a.failed() {
         return Ok(report(&a, args.flag("json"), args.flag("first")));
@@ -2976,6 +2980,65 @@ fn cmd_doc(args: &Args) -> Result<i32, CliError> {
         }
     }
     Ok(OK)
+}
+
+/// `lat doc <dir> -o <out>` (§13): render every `.lat` module under a
+/// directory tree (the `std/` form) to `<out>/<relative path>.md`, mirroring
+/// the tree. Files are analysed in sorted order and the first broken module
+/// stops the run with its diagnostics — a partial tree is never reported as
+/// success. `-o` is required here: concatenated stdout for a tree would be
+/// unusable, and the §15.2 form spells `-o` as part of the command.
+fn cmd_doc_dir(args: &Args, dir: &str) -> Result<i32, CliError> {
+    let Some(out) = args.value("o") else {
+        return Err(usage_error("`doc` on a directory needs `-o <dir>`"));
+    };
+    let root = std::path::Path::new(dir);
+    let mut files = Vec::new();
+    collect_lat_files(root, &mut files);
+    files.sort();
+    if files.is_empty() {
+        return Err(usage_error(&format!(
+            "`doc`: no `.lat` files under `{dir}`"
+        )));
+    }
+    std::fs::create_dir_all(out).map_err(|e| format!("lat: cannot create `{out}`: {e}"))?;
+    for file in &files {
+        let path = file.to_string_lossy().to_string();
+        let a = pipeline::analyze_file(&path, &pipeline::Options::default())
+            .map_err(|e| io_error(&path, "read", &e))?;
+        if a.failed() {
+            return Ok(report(&a, args.flag("json"), args.flag("first")));
+        }
+        let Some(ex) = &a.expansion else {
+            return Ok(REJECTED);
+        };
+        let entries = doc::extract(&ex.items, &a.src);
+        let md = doc::to_markdown(&entries);
+        let rel = file.strip_prefix(root).unwrap_or(file.as_path());
+        let out_path = std::path::Path::new(out).join(rel).with_extension("md");
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("lat: cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(&out_path, &md)
+            .map_err(|e| format!("lat: cannot write {}: {e}", out_path.display()))?;
+        println!("wrote {}", out_path.display());
+    }
+    Ok(OK)
+}
+
+fn collect_lat_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_lat_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "lat") {
+            out.push(path);
+        }
+    }
 }
 
 /// `--types --write` may not write a rewrite it cannot prove

@@ -358,6 +358,67 @@ fn doc_writes_markdown_for_the_module() {
 }
 
 #[test]
+fn doc_on_a_directory_writes_every_module() {
+    // §13 / §15.2: `lat doc <dir> -o <out>` renders the tree, mirroring
+    // relative paths (this is the `std/` form).
+    let base = scratch(
+        "doc-dir",
+        "pub fn main() -> u64 eff() cost(time <= 1, work <= 1, mem = 0) { 0 }\n",
+    );
+    let tree = base.parent().unwrap().join("tree");
+    std::fs::create_dir_all(tree.join("sub")).unwrap();
+    std::fs::write(
+        tree.join("a.lat"),
+        "/// Alpha docs.\npub fn alpha() -> u64\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  1\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tree.join("sub/b.lat"),
+        "/// Beta docs.\npub fn beta() -> u64\n  eff() cost(time <= 2, work <= 2, mem = 0)\n{\n  2\n}\n",
+    )
+    .unwrap();
+    let out = base.parent().unwrap().join("docs-out");
+    let o = lat(&["doc", tree.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(0), "{}", stdout(&o));
+    let a = std::fs::read_to_string(out.join("a.md")).expect("a.md");
+    assert!(a.contains("Alpha docs."), "{a}");
+    let b = std::fs::read_to_string(out.join("sub/b.md")).expect("sub/b.md");
+    assert!(b.contains("Beta docs."), "{b}");
+}
+
+#[test]
+fn doc_on_a_directory_needs_an_output_dir() {
+    let base = scratch(
+        "doc-dir-no-o",
+        "pub fn main() -> u64 eff() cost(time <= 1, work <= 1, mem = 0) { 0 }\n",
+    );
+    let tree = base.parent().unwrap().join("tree2");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(
+        tree.join("a.lat"),
+        "pub fn alpha() -> u64 eff() cost(time <= 2, work <= 2, mem = 0) { 1 }\n",
+    )
+    .unwrap();
+    let o = lat(&["doc", tree.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(2), "{}", stdout(&o));
+}
+
+#[test]
+fn doc_on_a_directory_stops_at_the_first_broken_module() {
+    let base = scratch(
+        "doc-dir-broken",
+        "pub fn main() -> u64 eff() cost(time <= 1, work <= 1, mem = 0) { 0 }\n",
+    );
+    let tree = base.parent().unwrap().join("tree3");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::write(tree.join("bad.lat"), "pub fn broken( -> u64 { 1 }\n").unwrap();
+    let out = base.parent().unwrap().join("docs-out3");
+    let o = lat(&["doc", tree.to_str().unwrap(), "-o", out.to_str().unwrap()]);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    assert!(stdout(&o).contains("E1002"), "{}", stdout(&o));
+}
+
+#[test]
 fn build_emits_llvm_ir_without_a_toolchain() {
     let p = scratch("clean", OK);
     let out = p.parent().unwrap().join("out.ll");

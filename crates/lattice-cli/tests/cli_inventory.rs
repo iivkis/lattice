@@ -70,7 +70,7 @@ const COMMANDS: &[(&str, Cmd)] = &[
     ("test", Cmd::Partial),
     ("conformance", Cmd::Partial),
     ("audit-repo", Cmd::Partial),
-    ("doc", Cmd::Partial),
+    ("doc", Cmd::Present),
     ("mcp", Cmd::Partial),
     ("lsp", Cmd::Partial),
     ("replay", Cmd::Partial),
@@ -141,7 +141,7 @@ fn the_categories_are_a_partition() {
     let present = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Present).count();
     let partial = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Partial).count();
     let absent = COMMANDS.iter().filter(|(_, c)| *c == Cmd::Absent).count();
-    assert_eq!((present, partial, absent), (4, 12, 0), "command partition");
+    assert_eq!((present, partial, absent), (5, 11, 0), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
     assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
@@ -161,8 +161,8 @@ fn the_categories_are_a_partition() {
 
     // The prose states exactly these numbers.
     for line in [
-        format!("| есть | **{present}** | `check`, `view`, `hash`, `verify-bundle` |"),
-        format!("| частично | **{partial}** | `init`, `run`, `build`, `test`, `audit-repo`, `doc`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |"),
+        format!("| есть | **{present}** | `check`, `view`, `hash`, `verify-bundle`, `doc` |"),
+        format!("| частично | **{partial}** | `init`, `run`, `build`, `test`, `audit-repo`, `format`, `mcp`, `lsp`, `mod`, `replay`, `conformance` |"),
         format!("| нет | **{absent}** | — |"),
         format!("**есть {f_present}**, **заглушка {f_stub}**, **нет {f_absent}**"),
     ] {
