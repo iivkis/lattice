@@ -91,19 +91,122 @@ cd "$root" || exit 1
 
 export PATH="$HOME/.local/bin:$PATH"
 
+# Steps run under setsid (their own process group) so the watchdog and the
+# INT/TERM trap can kill a hung step's whole tree, not just its leader.
+have_setsid=0
+command -v setsid >/dev/null 2>&1 && have_setsid=1
+
 # One run at a time in one checkout. A second `gates.sh` does not fail loudly: it
 # blocks on Cargo's target-directory lock with no output at all, which is
 # indistinguishable from a hang — and that is exactly what an interrupted run
 # leaves behind (the runner dies, its `cargo test` children keep the lock). The
 # lock is held by an open descriptor, so it is released when this process dies.
+# Hung steps die whole. Every step runs in its own process group (setsid),
+# and the watchdog enforcing the per-step limit signals the group, so a
+# timeout takes cargo, the test binaries and the lat processes they spawn
+# with it. Bare `timeout` signals only its direct child: the grandchildren
+# used to survive both timeouts and Ctrl-C, holding both cores - and, via
+# the inherited lock fd, this checkout's flock - into the next run, which
+# then measured the scheduler instead of the code. INT/TERM trap into the
+# same group kill. Only SIGKILL of gates.sh itself escapes every trap; the
+# next invocation then finds the lock held with no gates.sh alive, reaps the
+# holders' groups and retries once (see the flock block below).
 lock="${TMPDIR:-/tmp}/lattice-gates-$(printf '%s' "$root" | cksum | cut -d' ' -f1).lock"
 exec 9>"$lock" || exit 4
 if ! flock -n 9; then
-    echo "gates: another run in this checkout holds $lock" >&2
-    echo "gates: wait for it, or stop it — a longer timeout does not help:" >&2
-    echo "gates:   ps -eo pid,etimes,args | grep -E 'gates.sh|cargo' | grep -v grep" >&2
-    exit 4
+    # A SIGKILLed predecessor could not trap, so its step tree may still hold
+    # the lock through the inherited fd 9. If no gates.sh is alive, the
+    # holders are those orphans: reap their process groups and retry once.
+    # A live gates.sh is a real concurrent run - hands off, exit 4 below.
+    live_run=1
+    if command -v pgrep >/dev/null 2>&1; then
+        live_run=0
+        # Exclude ourselves, our subshells (same cmdline, ppid == $$) and our
+        # ancestors: a CI wrapper or `bash -c "... gates.sh ..."` parent
+        # carries the string in its cmdline but is not a concurrent run.
+        ancestors=" $$ "
+        ap=$$
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            pp=$(ps -o ppid= -p "$ap" 2>/dev/null | tr -d ' ')
+            case "$pp" in ""|0|1) break ;; esac
+            ancestors="$ancestors$pp "
+            ap=$pp
+        done
+        for p in $(pgrep -f 'gates\.sh' 2>/dev/null); do
+            case " $ancestors " in *" $p "*) continue ;; esac
+            pp=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+            # Empty ppid: the candidate died between pgrep and ps. Our own
+            # command-substitution subshells (same cmdline) do exactly that,
+            # and a dead candidate is not a live run.
+            [ -z "$pp" ] && continue
+            [ "$pp" = "$$" ] && continue
+            live_run=1
+            break
+        done
+    fi
+    if [ "$live_run" = 0 ]; then
+        mypgid=$(ps -o pgid= -p "$$" | tr -d ' ')
+        holders=""
+        for fd in /proc/[0-9]*/fd/*; do
+            [ "$(readlink "$fd" 2>/dev/null)" = "$lock" ] || continue
+            pid=${fd#/proc/}; pid=${pid%%/*}
+            [ "$pid" = "$$" ] && continue
+            case " $holders " in *" $pid "*) continue ;; esac
+            holders="$holders $pid"
+        done
+        if [ -n "$holders" ]; then
+            echo "gates: lock held by orphans of a killed run (pids:$holders); reaping" >&2
+            # Group-kill only when the holder leads its group (a setsid'd
+            # step tree): a holder sitting in someone else's group - a
+            # watchdog sleep in the supervisor's group, say - gets a pid
+            # kill, never a group kill that could take the harness with it.
+            for pid in $holders; do
+                pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+                if [ -n "$pg" ] && [ "$pg" = "$pid" ] && [ "$pg" != "$mypgid" ] && [ "$pg" != "1" ]; then
+                    kill -TERM -"$pg" 2>/dev/null
+                else
+                    kill -TERM "$pid" 2>/dev/null
+                fi
+            done
+            sleep 3
+            for pid in $holders; do
+                pg=$(ps -o pgid= -p "$pid" 2>/dev/null | tr -d ' ')
+                if [ -n "$pg" ] && [ "$pg" = "$pid" ] && [ "$pg" != "$mypgid" ] && [ "$pg" != "1" ]; then
+                    kill -KILL -"$pg" 2>/dev/null
+                else
+                    kill -KILL "$pid" 2>/dev/null
+                fi
+            done
+            sleep 1
+        fi
+    fi
+    if ! flock -n 9; then
+        echo "gates: another run in this checkout holds $lock" >&2
+        echo "gates: wait for it, or stop it — a longer timeout does not help:" >&2
+        echo "gates:   ps -eo pid,etimes,args | grep -E 'gates.sh|cargo' | grep -v grep" >&2
+        exit 4
+    fi
 fi
+
+# Kill the running step's whole process group, watchdog included. On INT/TERM
+# the exit traps below turn the signal into an exit, and the EXIT trap does
+# the reap; on normal exit both globals are already empty. This is what makes
+# an interrupted run leave nothing behind for the next one to trip over.
+cur_pgid=
+cur_watchdog=
+cleanup() {
+    if [ -n "${cur_watchdog:-}" ]; then
+        kill -TERM -"$cur_watchdog" 2>/dev/null
+    fi
+    if [ -n "${cur_pgid:-}" ]; then
+        kill -TERM -"$cur_pgid" 2>/dev/null
+        sleep 2
+        kill -KILL -"$cur_pgid" 2>/dev/null
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 quick=0
 [ "${1:-}" = "--quick" ] && quick=1
@@ -144,8 +247,35 @@ run() {
         echo "... $name: compiling, limit ${limit}s (a cold target directory is minutes)"
     fi
     start=$(date +%s)
-    timeout "$limit" "$@" >"$log" 2>&1
-    rc=$?
+    if [ "$have_setsid" = 1 ]; then
+        # Own session/process group per step: the watchdog signals the group,
+        # so a timeout reaps the step's whole tree (see the header note).
+        # The marker file is how a fired watchdog becomes exit status 124,
+        # the same code `timeout` used to report.
+        local fired
+        fired=$(mktemp)
+        rm -f "$fired"   # mktemp creates it; existence is the watchdog's signal
+        setsid "$@" >"$log" 2>&1 &
+        cur_pgid=$!
+        # 9>&- : the watchdog and its sleep must not inherit the lock fd, or
+        # a killed gates.sh leaves a sleeping watchdog holding the lock for
+        # the whole limit with no step tree left to reap.
+        setsid env _glimit="$limit" _gpgid="$cur_pgid" _gfired="$fired" bash -c 'sleep "$_glimit"; : >"$_gfired"; kill -TERM -"$_gpgid" 2>/dev/null; sleep 5; kill -KILL -"$_gpgid" 2>/dev/null' 9>&- &
+        cur_watchdog=$!
+        wait "$cur_pgid" 2>/dev/null
+        rc=$?
+        kill -TERM -"$cur_watchdog" 2>/dev/null
+        wait "$cur_watchdog" 2>/dev/null
+        # Reap any group survivor that ignored TERM (or outlived the leader).
+        kill -KILL -"$cur_pgid" 2>/dev/null
+        cur_pgid=
+        cur_watchdog=
+        [ -e "$fired" ] && rc=124
+        rm -f "$fired"
+    else
+        timeout "$limit" "$@" >"$log" 2>&1
+        rc=$?
+    fi
     if [ "$rc" -eq 0 ]; then
         status=ok
         pass=$((pass + 1))
