@@ -338,6 +338,42 @@ fn const_int(e: &Expr) -> Option<i128> {
     }
 }
 
+/// `(bits, signed)` for an integer type name (§2.1), `usize`/`isize` at
+/// their 64-bit width; `None` for every non-integer name.
+fn int_type_bits(name: &str) -> Option<(u8, bool)> {
+    Some(match name {
+        "u8" => (8, false),
+        "u16" => (16, false),
+        "u32" => (32, false),
+        "u64" | "usize" => (64, false),
+        "i8" => (8, true),
+        "i16" => (16, true),
+        "i32" => (32, true),
+        "i64" | "isize" => (64, true),
+        _ => return None,
+    })
+}
+
+/// The inclusive range of an integer type, in the `i128` the lexer stores
+/// magnitudes in.
+fn int_range(bits: u8, signed: bool) -> (i128, i128) {
+    if signed {
+        let endpoint = 1i128 << (bits - 1);
+        (-endpoint, endpoint - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    }
+}
+
+/// Whether a literal as written fits `(bits, signed)`. `value` is a lexer
+/// magnitude (non-negative) unless negation folded into it. The one
+/// positive value outside the range that can stand is a signed type's
+/// negative-endpoint magnitude, and only where a negation is its sole use.
+fn int_lit_fits(value: i128, bits: u8, signed: bool, negated_only: bool) -> bool {
+    let (min, max) = int_range(bits, signed);
+    (min..=max).contains(&value) || (negated_only && signed && value == -min)
+}
+
 /// A literal expression checked against a declared type (SPEC §3.1). Only
 /// primitive declared types and literal forms whose type is certain are
 /// checked; anything else is left to the rest of the lowering.
@@ -421,6 +457,41 @@ fn check_literal_against(ty: &Type, e: &Expr) -> Result<(), Diagnostic> {
                     ),
                 )
                 .with_subcode("FLOAT_LIT_RANGE"));
+            }
+        }
+    }
+    // An integer literal must fit the type it solves to — its suffix when it
+    // has one, otherwise this annotation (§2.2, `E1001/INT_LIT_RANGE`). A
+    // written negation is part of the literal as written (`-129` against
+    // `i8`), judged here as well as in the sweep: an unused binding never
+    // materialises, so no instruction carries the annotation's type for the
+    // sweep to read. Suffixed literals are also judged in `lower_lit`.
+    let written: Option<(i128, &Option<String>)> = match &e.kind {
+        ExprKind::Lit(Lit::Int { value, suffix }) => Some((*value, suffix)),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Lit(Lit::Int { value, suffix }) => Some((-*value, suffix)),
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((value, suffix)) = written {
+        let resolved = suffix
+            .as_deref()
+            .and_then(int_type_bits)
+            .map(|range| (suffix.as_deref().unwrap(), range))
+            .or_else(|| int_type_bits(&head).map(|range| (head.as_str(), range)));
+        if let Some((name, (bits, signed))) = resolved {
+            let (min, max) = int_range(bits, signed);
+            if value < min || value > max {
+                return Err(Diagnostic::new(
+                    ErrorCode::Lex,
+                    e.span,
+                    format!("integer literal `{value}` is not representable as `{name}`"),
+                )
+                .with_subcode("INT_LIT_RANGE"));
             }
         }
     }
@@ -4670,6 +4741,78 @@ impl<'a> Lowerer<'a> {
             )
             .with_subcode("FLOAT_LIT_RANGE"),
         );
+    }
+
+    fn int_lit_range_diag(&mut self, span: Span, value: i128, ty_name: &str) {
+        // The suffixed-literal check and the post-lowering sweep can both
+        // see one literal; report it once.
+        if self
+            .diags
+            .iter()
+            .any(|d| d.span == span && d.subcode == Some("INT_LIT_RANGE"))
+        {
+            return;
+        }
+        self.diags.push(
+            Diagnostic::new(
+                ErrorCode::Lex,
+                span,
+                format!("integer literal `{value}` is not representable as `{ty_name}`"),
+            )
+            .with_subcode("INT_LIT_RANGE"),
+        );
+    }
+
+    /// An integer literal must be representable in its solved type (§2.2:
+    /// `E1001/INT_LIT_RANGE`). The lexer bounds magnitudes to `i128`; the
+    /// concrete width is known once lowering has solved the literal's type
+    /// — from its suffix, its annotation, or the defaults — so, like the
+    /// float sweep, the check runs over finished instructions. One
+    /// asymmetry the float pair does not have: a signed type's negative
+    /// endpoint is written as a positive magnitude (`128` in `-128i8`), so
+    /// a literal whose only use is a negation may carry that magnitude;
+    /// every other use is read positively and `128i8` alone is refused.
+    fn check_int_literal_ranges(&mut self, f: &CoreFn) {
+        use std::collections::{HashMap, HashSet};
+        let mut uses: HashMap<ValueId, usize> = HashMap::new();
+        let mut negated: HashSet<ValueId> = HashSet::new();
+        for region in &f.regions {
+            for ins in &region.instrs {
+                for operand in &ins.operands {
+                    *uses.entry(*operand).or_default() += 1;
+                }
+                if matches!(ins.op, Op::Neg { .. }) {
+                    if let Some(operand) = ins.operands.first() {
+                        negated.insert(*operand);
+                    }
+                }
+            }
+        }
+        for region in &f.regions {
+            for ins in &region.instrs {
+                let Some(rt) = &ins.result_ty else {
+                    continue;
+                };
+                let name = head_name(rt);
+                let Some((bits, signed)) = int_type_bits(&name) else {
+                    continue;
+                };
+                // Only a pure literal instruction (`Op::Ghost` const) can be
+                // the negated magnitude; a folded BinK literal is read
+                // positively against the operation's type.
+                let negated_only = matches!(ins.op, Op::Ghost { .. })
+                    && ins
+                        .result
+                        .is_some_and(|v| negated.contains(&v) && uses.get(&v) == Some(&1));
+                for lit in &ins.lits {
+                    if let LitVal::Int(value) = lit {
+                        if !int_lit_fits(*value, bits, signed, negated_only) {
+                            self.int_lit_range_diag(rt.span, *value, &name);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn check_float_literal_ranges(&mut self, f: &CoreFn) {
@@ -8944,6 +9087,7 @@ impl<'a> Lowerer<'a> {
         crate::sew::thread_region_params(&mut f, &self.value_ty);
         self.finalize_metadata(&mut f);
         self.check_float_literal_ranges(&f);
+        self.check_int_literal_ranges(&f);
         if lattice_ast::debug::dump("CORE") {
             eprintln!(
                 "fn {} params {:?}",
@@ -11621,6 +11765,27 @@ impl<'a> Lowerer<'a> {
                     Some("i64") | Some("isize") => "i64",
                     _ => "u64",
                 };
+                // A suffixed literal is judged here, suffix in hand, so even
+                // an unused binding is refused; the post-lowering sweep in
+                // `check_int_literal_ranges` covers the types solved from
+                // annotations, and the two deduplicate by span. The bound
+                // here is the magnitude bound: `128i8` is judged where it
+                // stands (the sweep refuses it unless its only use negates
+                // it), anything beyond the negative endpoint's magnitude is
+                // refused outright.
+                if suffix.is_some() {
+                    if let Some((bits, signed)) = int_type_bits(ty) {
+                        let (min, _) = int_range(bits, signed);
+                        let mag_bound = if signed {
+                            -min
+                        } else {
+                            int_range(bits, signed).1
+                        };
+                        if *value > mag_bound {
+                            self.int_lit_range_diag(span, *value, ty);
+                        }
+                    }
+                }
                 Typed::lit(LitVal::Int(*value), path_type(ty, span))
             }
             Lit::Float { value, suffix } => {
@@ -13729,9 +13894,9 @@ impl<'a> Lowerer<'a> {
     /// The copy is a runtime primitive rather than a lowering loop: the source
     /// is a `&str`, which the VM carries as a value and the native runtime as a
     /// pointer with its own header, and a byte-at-a-time loop would have to
-    /// agree with both. The primitive answers the copied length, or `-1` when
-    /// the text does not fit — in which case the fresh block is released and
-    /// the capacity is handed back.
+    /// agree with both. The primitive answers the copied length, or the
+    /// `u64::MAX` refusal sentinel when the text does not fit — in which case
+    /// the fresh block is released and the capacity is handed back.
     fn lower_buffer_from_str(
         &mut self,
         callee: &Expr,
@@ -13842,7 +14007,11 @@ impl<'a> Lowerer<'a> {
             vec![path_type("u64", span)],
             BTreeMap::new(),
         );
-        let refused = self.const_operand(-1, path_type("u64", span));
+        // The refusal sentinel is all-ones: spelled `u64::MAX`, the value
+        // the runtime's `-1` answer carries in the `u64` comparison below
+        // (an out-of-range `-1` literal typed `u64` is refused §2.2 — the
+        // bits are the same, the spelling is the type's own).
+        let refused = self.const_operand(u64::MAX as i128, path_type("u64", span));
         let cond = self.emit(
             Op::Cmp(lattice_ast::core::CmpPred::Ne),
             vec![copied, refused],

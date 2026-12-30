@@ -1715,7 +1715,7 @@ Four-digit codes by domain; subcodes (`/TAG`) refine without changing parent or 
 
 | Code | Name | Condition |
 |---|---|---|
-| `E1001` | LEX | invalid UTF-8/token, malformed float, reserved-name misuse (`/LEX_FLOAT_FORM`, `/FLOAT_LIT_RANGE`) |
+| `E1001` | LEX | invalid UTF-8/token, malformed float, reserved-name misuse (`/LEX_FLOAT_FORM`, `/FLOAT_LIT_RANGE`, `/INT_LIT_RANGE`) |
 | `E1002` | PARSE | grammar violation (incl. the §3.1 decision points), unknown attribute, bad `extern` ABI string, undeclared macro form, `/FMT_SPEC`, `/FMT_ARITY` (builtin format forms, §12.2), `/CLI_FLAG` (§15.2) |
 | `E1003` | MACRO | expansion failure/depth (`/MACRO_DEPTH`), non-reparsing expansion |
 | `E1004` | NAME | unknown/ambiguous name, coherence/orphan (`/COPY_CLONE_OVERLAP`, 3.0.4), user type named after a primitive (`/SHADOW_PRIM`), `async fn` in trait with eff/cost/Send violation (`/ASYNC_TRAIT_EFF`, `/ASYNC_TRAIT_COST`, 3.0.5), terminator in wrong context, derived-predicate impl, shadowed core name (`/SHADOW_CORE`), `check` outside `#[test]` (`/CHECK_CONTEXT`), user macro named as a builtin format form (`/SHADOW_BUILTIN`), module-file ambiguity/absence (`/AMBIGUOUS_MODULE_FILE`, `/MODULE_FILE_NOT_FOUND`, §3.2) |

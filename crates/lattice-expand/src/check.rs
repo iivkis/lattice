@@ -470,11 +470,13 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         }
     }
     // §2.2: a module constant's float literal must fit its format
-    // (`E1001/FLOAT_LIT_RANGE`). Constants reach uses by symbol, so no
+    // (`E1001/FLOAT_LIT_RANGE`), and its integer literal its integer type
+    // (`E1001/INT_LIT_RANGE`). Constants reach uses by symbol, so no
     // instruction ever carries the literal to the lowering sweep.
     for (_, item) in &flat {
         if let ItemKind::Const(c) = &item.kind {
             check_const_float_range(c, &mut ex.diagnostics);
+            check_const_int_range(c, &mut ex.diagnostics);
         }
     }
     for (module, item) in &flat {
@@ -1923,6 +1925,63 @@ fn check_const_float_range(c: &lattice_ast::surface::ConstDecl, diags: &mut Vec<
                 .with_subcode("FLOAT_LIT_RANGE"),
             );
         }
+    }
+}
+
+/// §2.2 (`E1001/INT_LIT_RANGE`) for module constants: the literal, with
+/// its written negation, must fit its suffix type when it has one, else
+/// the declared type. The mirror of `check_const_float_range`; the range
+/// helpers themselves live beside the lowering sweep in `lower.rs`.
+fn check_const_int_range(c: &lattice_ast::surface::ConstDecl, diags: &mut Vec<Diagnostic>) {
+    fn int_bits(name: &str) -> Option<(u8, bool)> {
+        Some(match name {
+            "u8" => (8, false),
+            "u16" => (16, false),
+            "u32" => (32, false),
+            "u64" | "usize" => (64, false),
+            "i8" => (8, true),
+            "i16" => (16, true),
+            "i32" => (32, true),
+            "i64" | "isize" => (64, true),
+            _ => return None,
+        })
+    }
+    let (value, suffix) = match &c.value.kind {
+        ExprKind::Lit(Lit::Int { value, suffix }) => (*value, suffix.as_deref()),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => match &expr.kind {
+            ExprKind::Lit(Lit::Int { value, suffix }) => (-*value, suffix.as_deref()),
+            _ => return,
+        },
+        _ => return,
+    };
+    let (name, bits, signed) = match suffix.and_then(int_bits) {
+        Some((bits, signed)) => (suffix.unwrap().to_string(), bits, signed),
+        None => {
+            let head = crate::types::head_name(c.ty.strip_mode());
+            match int_bits(&head) {
+                Some((bits, signed)) => (head, bits, signed),
+                None => return,
+            }
+        }
+    };
+    let (min, max) = if signed {
+        let endpoint = 1i128 << (bits - 1);
+        (-endpoint, endpoint - 1)
+    } else {
+        (0, (1i128 << bits) - 1)
+    };
+    if value < min || value > max {
+        diags.push(
+            Diagnostic::new(
+                ErrorCode::Lex,
+                c.value.span,
+                format!("integer literal `{value}` is not representable as `{name}`"),
+            )
+            .with_subcode("INT_LIT_RANGE"),
+        );
     }
 }
 

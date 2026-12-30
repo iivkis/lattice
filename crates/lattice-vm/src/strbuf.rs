@@ -344,8 +344,11 @@ pub fn execute(
         }
         // `StringBuf[cap]::from_str(&str) -> Result[own Self, cap]`: copy the
         // source bytes into the buffer's data area (`shift` bytes past its own
-        // length header) and answer the copied length, or `-1` when the source
-        // does not fit. The buffer layout is lowering's, not the owned string's.
+        // length header) and answer the copied length, or the refusal sentinel
+        // when the source does not fit. The sentinel is `u64::MAX` — the value
+        // lowering compares against in the `u64` result type (the native
+        // runtime answers the same bits as `-1i64`). The buffer layout is
+        // lowering's, not the owned string's.
         "buf_from_str" => {
             require(args, 4, operation)?;
             let Value::Ptr(base) = args[0] else {
@@ -357,7 +360,7 @@ pub fn execute(
             let capacity = args[2].as_int().unwrap_or(0).max(0) as usize;
             let bytes = bytes_of(host, &args[3])?;
             if bytes.len() > capacity {
-                return Ok(DerivedResult::plain(Value::Int(-1)));
+                return Ok(DerivedResult::plain(Value::Int(u64::MAX as i128)));
             }
             host.arena_mut().write(base, shift, &bytes)?;
             Ok(DerivedResult::plain(Value::Int(bytes.len() as i128)))

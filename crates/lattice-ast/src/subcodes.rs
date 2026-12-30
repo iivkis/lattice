@@ -81,6 +81,7 @@ pub const ALL: &[&str] = &[
     "IMMUTABLE_PLACE",
     "IMPL_COST_MISSING",
     "IMPORT_ALIAS",
+    "INT_LIT_RANGE",
     "IO",
     "IR_INVALID",
     "LATB",
