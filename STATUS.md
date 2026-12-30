@@ -233,8 +233,10 @@ VM исполняет, native отказывается (`E5005`, «no runtime fo
    либо TCB — сертификатный бандл без Core (D-96) плюс маска `caps ⊆ манифест`,
    разрешённый от пути бандла (D-38 закрыт).
 5. `replay` остаётся частичным: implementation-local `run --trace` пишет
-   фактические VM-события, но не все события покрыты, а byte-identical semantic
-   replay для suites 23–24 не завершён (D-48/D-54).
+   фактические VM-события, но не все события покрыты; byte-identical replay
+   для suites 23–24 измерен на трёх-parном трейсе, TSan/ASan-прогон native-ноги
+   чист, но native `par` пока последователен — настоящего многопоточного
+   стресса нет (D-48/D-54).
 6. `conformance` green на host не закрывает aarch64/bf16, source tensor
    lowering и моноидные `AxiomApp` certificate для source reduction functions
    (D-49). D-51 закрыт для host Core/LIR/VM/LLVM, но не для cross-target или

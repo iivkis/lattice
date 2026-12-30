@@ -1003,6 +1003,25 @@ schedule replay проверены в `tests/par.rs`, но byte-identical replay
 23–24 не проверен. Стресс-прогоны TSan/ASan (сьюты 23–24) не выполнялись, поэтому
 заявка «0 гонок/утечек» не подтверждена (см. `STATUS.md` и D-54).
 
+**Замер (2026-12-30), граница сдвинулась.** Replay-половина 23–24 измерена:
+программа с тремя valued `par` (2+3+2 лены) записывает трейс из трёх
+`Schedule`-событий; две записи байт-в-байт одинаковы, replay —
+`identical over 3 records`
+(пин `tests/replay.rs::a_multi_par_trace_records_and_replays_byte_for_byte`).
+Санитайзеры: та же программа собирается `--target llvm` через обёртку
+`LAT_CLANG` с `-fsanitize=thread`/`-fsanitize=address`; проба на заведомо
+гонке/утечке C подтверждает, что санитайзер реально инструментирует, а не
+молчит, и native-нога выполняется чисто с тем же результатом
+(пин `tests/par.rs::native_par_runs_clean_under_the_sanitizers`). Честные
+границы: native-лени `par` сегодня последовательны — эмитированный код
+потоков не spawнит (`pthread_create` в дереве эмиттера нет), поэтому
+«8-thread stress» этим не покрыт: чист рантайм эмитированного кода и
+harness, а не конкурентное исполнение; ASan на zig cc не линкуется
+(`__asan_init` не определён) — там пин честно пропускает ASan-ветку, на
+clang со своим рантаймом она активна. Запись остаётся «не сделано»:
+остальные сьюты — без полного Required evidence, а 23–24 — без настоящего
+многопоточного стресса.
+
 ## D-03 — коды §15, не видимые статическому аудиту — **не сделано**
 
 Исторический список v3.0.1: `E2004`, `E3004`, `E3009`, `E4001`, `E4003`,
@@ -2251,6 +2270,16 @@ TSan/ASan stress и byte-identical replay для semantic suites 23–24. CLI и
 implementation-local `run --trace <path>` для записи фактических VM-событий; покрытие
 остальных events и semantic replay остаётся D-48. Это не заявка на полную conformance
 §16.
+
+**Замер (2026-12-30).** Byte-identical replay для suites 23–24: трейс из трёх
+`Schedule`-записей (2+3+2 лены) записывается при повторных прогонах
+байт-в-байт одинаково и replay-ится `identical over 3 records`
+(`tests/replay.rs`). TSan/ASan: native-нога той же программы под
+санитайзерами чиста (`tests/par.rs`), при этом native `par` последователен
+(потоков эмитированный код не spawнит), а ASan требует clang со своим
+рантаймом. Несделанный остаток сузился с «не выполнялись» до «нет
+многопоточного native-исполнения и surface примитивов (`par_map`/`par_reduce`,
+`Arc[Mutex[RingBuf]]`+`chan`+`pool`)».
 
 ## D-55 — multi-value tuple-return ABI — **частично** (host scalar/C-struct/array result fields)
 

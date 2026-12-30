@@ -232,3 +232,40 @@ fn a_parameterized_entry_uses_the_same_typed_arguments_as_run() {
     assert_eq!(missing.status.code(), Some(2));
     assert!(both(&missing).contains("expects 1 argument"));
 }
+
+#[test]
+fn a_multi_par_trace_records_and_replays_byte_for_byte() {
+    // Suites 23–24 replay evidence beyond the one-record toy (D-02): three
+    // valued `par` joins record three `Schedule` events; recording twice
+    // yields byte-identical traces and replaying one is identical.
+    let src = "pub fn main() -> u64\n  eff() cost(time <= 100, work <= 100, mem = 0) {\n    let (a, b) = par { let a = 20; || let b = 22; };\n    let (c, d, e) = par { let c = 1; || let d = 2; || let e = 3; };\n    let (f, g) = par { let f = 10; || let g = 32; };\n    a + b + c + d + e + f + g\n  }\n";
+    let lat = write(&dir("record-multi"), "p.lat", src);
+    let record = |name: &str| -> Vec<u8> {
+        let trace = dir("record-multi").join(name);
+        let o = Command::new(BIN)
+            .args([
+                "run",
+                lat.to_str().unwrap(),
+                "--trace",
+                trace.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(0), "{}", both(&o));
+        assert_eq!(String::from_utf8_lossy(&o.stdout).trim(), "90");
+        std::fs::read(&trace).unwrap()
+    };
+    let first = record("one.latr");
+    let second = record("two.latr");
+    assert_eq!(first, second, "recording is byte-identical across runs");
+    let text = String::from_utf8(first).unwrap();
+    assert!(text.starts_with("LATR\t3\t0\t3\n"), "{text}");
+
+    let replayed = replay(&lat, Some(&dir("record-multi").join("one.latr")));
+    assert_eq!(replayed.status.code(), Some(0), "{}", both(&replayed));
+    assert!(
+        both(&replayed).contains("replay identical over 3 records"),
+        "{}",
+        both(&replayed)
+    );
+}
