@@ -4,10 +4,14 @@
 //!
 //! What the check decides, and what it does not, is the point of this file. A
 //! cost clause is a *growth* claim, so the one thing that is false without a cost
-//! model is a flat bound over an input-sized loop; everything that needs the
-//! model — the unit of `time` (D-01), the constant term, a call's cost inside its
-//! caller — is still accepted, and the "accepted" cases below are there so a
-//! later stage cannot make the boundary move silently in either direction.
+//! model is a flat bound over an input-sized loop. Since 2026-12-30 the unit is
+//! settled (D-01: weighted Core operations, §4.7 — not erased LIR instructions),
+//! and the constant fragment is refused too: a constant declared bound below
+//! the cheapest execution of the lowered body, calls substituted with inferred
+//! minima, is `E4007/COST_UNDERDECLARED`. What remains accepted unmeasured —
+//! symbolic bounds (`mm` on dimension instances), loop bodies the cheapest path
+//! skips, `mem` peaks — is pinned below so a later stage cannot make the
+//! boundary move silently in either direction.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -217,12 +221,34 @@ fn a_declared_measure_decides_the_trip_count() {
 }
 
 /// The documented escape: a `requires` clause mentioning the parameter leaves the
-/// question to the solver, even when the clause bounds nothing (D-109).
+/// *growth* question to the solver, even when the clause bounds nothing
+/// (D-109). The bound here is generous, so the constant-minimum rule
+/// (`COST_UNDERDECLARED`) stays silent too; the next test pins that the escape
+/// was only ever about growth.
 #[test]
 fn a_contracted_parameter_is_left_to_the_solver() {
-    let src = WHILE_OVER_N.replace("eff()", "requires n >= 0\n  eff()");
+    let src = WHILE_OVER_N
+        .replace("eff()", "requires n >= 0\n  eff()")
+        .replace(
+            "cost(time <= 1, work <= 1, mem = 0)",
+            "cost(time <= 100, work <= 100, mem = 0)",
+        );
     let o = check("contracted", &src);
     assert!(o.status.success(), "documented in D-109: {}", text(&o));
+}
+
+/// The escape is about growth, not about constants: with `requires n >= 0` the
+/// flat bound draws no `COST_UNBOUNDED`, but the cheapest execution (loop
+/// entry plus one guard evaluation) already exceeds `<= 1`, and that refusal
+/// does not consult contracts at all (D-01, 2026-12-30).
+#[test]
+fn a_contracted_parameter_does_not_silence_the_minimum() {
+    let src = WHILE_OVER_N.replace("eff()", "requires n >= 0\n  eff()");
+    let o = check("contracted-min", &src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(!t.contains("COST_UNBOUNDED"), "{t}");
+    assert!(t.contains("E4007/COST_UNDERDECLARED"), "{t}");
 }
 
 /// The header of a step function is not the only place a budget is written: a
@@ -655,4 +681,56 @@ fn an_opaquely_admitted_zero_input_refuses_at_zero() {
     assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
     assert!(out.contains("zero inputs"), "{out}");
     assert!(out.contains("requires admitted"), "{out}");
+}
+
+/// §4.7 unit (D-01, 2026-12-30): twenty additions are twenty weighted Core
+/// operations on every path, so `<= 2` is false for every argument — no loop,
+/// no growth claim needed. This is the straight-line half of stage B.
+#[test]
+fn a_straight_line_body_below_the_declared_constant_is_refused() {
+    let mut body = String::from("x");
+    for _ in 0..20 {
+        body.push_str(" + 1u64");
+    }
+    let src = format!(
+        "pub fn spin(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {{ {body} }}\n"
+    );
+    let o = check("straight-lie", &src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("E4007/COST_UNDERDECLARED"), "{t}");
+    assert!(t.contains("`time` of `spin` must be at least 20"), "{t}");
+    assert!(t.contains("`work` of `spin` must be at least 20"), "{t}");
+}
+
+/// Call substitution by inferred minimum (not by the callee's declaration):
+/// `light` declares less than one call to `heavy` certainly costs, so the
+/// refusal names `light` even though `heavy`'s own bookkeeping is honest.
+#[test]
+fn a_call_below_the_callees_minimum_is_refused() {
+    let mut body = String::from("x");
+    for _ in 0..30 {
+        body.push_str(" + 1u64");
+    }
+    let src = format!(
+        "pub fn heavy(x: u64) -> u64 eff() cost(time <= 100, work <= 100, mem = 0) {{ {body} }}\n\
+         pub fn light(x: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {{ heavy(x) + 1u64 }}\n"
+    );
+    let o = check("call-lie", &src);
+    let t = text(&o);
+    assert_eq!(o.status.code(), Some(1), "{t}");
+    assert!(t.contains("E4007/COST_UNDERDECLARED"), "{t}");
+    assert!(t.contains("`time` of `light` must be at least"), "{t}");
+    assert!(!t.contains("`time` of `heavy`"), "{t}");
+}
+
+/// The other direction must not move either: a constant bound at or above the
+/// inferred minimum is accepted, and a symbolic bound is still not measured
+/// here (the instance half of stage B is D-109's remainder).
+#[test]
+fn an_honest_constant_bound_passes() {
+    let src =
+        "pub fn two(x: u64) -> u64 eff() cost(time <= 10, work <= 10, mem = 0) { x + 1u64 }\n";
+    let o = check("honest-constant", src);
+    assert!(o.status.success(), "{}", text(&o));
 }

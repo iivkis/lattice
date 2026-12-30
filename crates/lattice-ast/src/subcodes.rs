@@ -42,6 +42,7 @@ pub const ALL: &[&str] = &[
     "CORE_MISMATCH",
     "COST_EXCEEDS_TRAIT",
     "COST_UNBOUNDED",
+    "COST_UNDERDECLARED",
     "DEQUE_ELEMENT",
     "DERIVED_AMBIGUOUS",
     "DERIVED_BODY",

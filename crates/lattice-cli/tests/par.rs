@@ -137,10 +137,10 @@ fn par_explicit_contract_facts_survive_destination_patterns() {
     let source = r#"
 pub fn triple() -> (u64, u64, u64)
   ensures ret.0 == 20 && ret.1 == 22 && ret.2 == 0
-  eff() cost(time <= 2, work <= 2, mem = 0)
+  eff() cost(time <= 4, work <= 4, mem = 0)
 { (20, 22, 0) }
 pub fn main() -> u64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 16, work <= 16, mem = 0)
 {
   let (x, y, z) = triple();
   let (a, b) = par { let a = x + y; || let b = z; };

@@ -5,7 +5,7 @@
 pub fn probe[const n: Nat](a: &Arr[u64, n], lo: u64, hi: u64) -> u64
   requires n >= 1 && lo < hi && hi <= n
   ensures true
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 16, work <= 16, mem = 0)
 {
   let mid = mid(lo, hi);
   a[mid]

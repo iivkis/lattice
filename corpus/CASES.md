@@ -54,7 +54,7 @@ supported; it never restores an old fixture to make a check pass.
 | `derived_body.lat` | clean | `derived;` — the body is the term `ensures ret == e` defines |
 | `derived_undefined.lat` | `E4001/DERIVED_UNDEFINED` (**correct**) | a relation (`ret >= x`) never determines a body |
 | `derived_ambiguous.lat` | `E4001/DERIVED_AMBIGUOUS` (**correct**) | two definitions would make the body a choice |
-| `cost_unbounded.lat` | `E4007/COST_UNBOUNDED` (**correct, D-109**) | `cost(time <= 1, work <= 1)` over a loop on `n` is false for a large enough `n`; the same file's `sum_ok` with `time <= n` is clean |
+| `cost_unbounded.lat` | `E4007/COST_UNBOUNDED` (**correct, D-109**) | `cost(time <= 2, work <= 2)` over a loop on `n` is false for a large enough `n` (2, not 1: `<= 1` also draws the D-01 minimum rule); the same file's `sum_ok` with `time <= n` is clean |
 | `derived_spec_term.lat` | `E4001/DERIVED_BODY` (**correct**) | `old(..)` names the pre-state; a body cannot return it |
 | `iterate_form.lat` | clean (D-119 Block 6) | `for x in &v` desugars to the range fold; the `own` vector is borrowed, not consumed |
 | `iterate_computed_head.lat` | `E1002` (**correct**, D-119 Block 6) | a computed collection head would re-evaluate per iteration; bind it with `let` |

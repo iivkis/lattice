@@ -110,7 +110,7 @@ pub fn abs_diff(a: u64, b: u64) -> u64
 #[example(r#"use core::numeric::mid;
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 8)
 {
   if mid(2, 10) == 6 { 0 } else { 1 }
 }
@@ -118,7 +118,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub fn mid(lo: usize, hi: usize) -> usize
   requires lo <= hi
   ensures true
-  eff() cost(time <= 3, work <= 3, mem = 0)
+  eff() cost(time <= 7, work <= 7, mem = 0)
 {
   lo + (hi - lo) / 2
 }
@@ -367,7 +367,7 @@ pub fn saturating_sub_u64(a: u64, b: u64) -> u64
 #[example(r#"use core::numeric::saturating_mul_u64;
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 8)
 {
   if saturating_mul_u64(18446744073709551615u64, 2u64) == 18446744073709551615u64 { 0 } else { 1 }
 }
@@ -573,7 +573,7 @@ pub fn saturating_sub_u32(a: u32, b: u32) -> u32
 #[example(r#"use core::numeric::saturating_mul_u32;
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 8)
 {
   if saturating_mul_u32(4294967295u32, 2u32) == 4294967295u32 { 0 } else { 1 }
 }
@@ -779,7 +779,7 @@ pub fn saturating_sub_u16(a: u16, b: u16) -> u16
 #[example(r#"use core::numeric::saturating_mul_u16;
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 8)
 {
   if saturating_mul_u16(65535u16, 2u16) == 65535u16 { 0 } else { 1 }
 }
@@ -985,7 +985,7 @@ pub fn saturating_sub_u8(a: u8, b: u8) -> u8
 #[example(r#"use core::numeric::saturating_mul_u8;
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 8)
 {
   if saturating_mul_u8(255u8, 2u8) == 255u8 { 0 } else { 1 }
 }

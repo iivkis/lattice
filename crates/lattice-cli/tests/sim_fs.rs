@@ -252,7 +252,7 @@ use std::sim::fs::file;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
-  eff() cost(time <= 64, work <= 64, mem <= 32)
+  eff() cost(time <= 128, work <= 128, mem <= 32)
 {
   let e = file(\"a.txt\", 50u64);
   let d = e.is_dir;
@@ -325,7 +325,7 @@ fn user_size(m: own inner::Mem) -> u64
 
 pub fn main() -> u8
   provides(fs = mem(file_of(\"a.txt\", 0x2au8, 50u64), file_of(\"b.txt\", 0u8, 7u64), file_of(\"c.txt\", 0u8, 1u64), file_of(\"d.txt\", 0xffu8, 4096u64)))
-  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
+  eff(fs) cost(time <= 128, work <= 128, mem <= 32)
 {
   let ok = match fs.stat(\"a.txt\") {
     Result::Ok(s) => s.size == 50u64,

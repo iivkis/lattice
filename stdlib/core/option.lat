@@ -24,7 +24,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub fn unwrap_or[T](v: Option[T], fallback: T) -> T
   requires true
   ensures true
-  eff() cost(time <= 1, work <= 1, mem = 0)
+  eff() cost(time <= 4, work <= 4, mem = 0)
 {
   match v {
     Option::Some(x) => x,

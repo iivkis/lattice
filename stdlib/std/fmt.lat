@@ -24,7 +24,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub fn to_string[T: Debug](value: &T) -> Result[own String, FmtErr]
   requires true
   ensures true
-    eff() cost(time <= 1, work <= 1, mem = 0)
+    eff() cost(time <= 7, work <= 7, mem = 0)
 {
     let rendered: Result[own String, FmtErr] = __lat_derive_to_string(value, "");
     match rendered {

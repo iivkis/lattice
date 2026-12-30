@@ -208,7 +208,7 @@ fn plain_addition_traps_where_wrapping_add_does_not() {
     let src = r#"use core::numeric::wrapping_add_u64;
 
 pub fn main(cap: &Cap[stdio]) -> i64
-  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+  eff(stdio) cost(time <= 16, work <= 16, mem <= 8)
 {
   println!("{}", wrapping_add_u64(18446744073709551615u64, 1u64));
   0

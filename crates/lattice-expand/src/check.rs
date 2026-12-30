@@ -568,6 +568,12 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
         }
     }
     ex.diagnostics.append(&mut lowered.diags);
+    // Declared-vs-inferred cost (D-01, AI.md stage B): a constant declared
+    // `time`/`work` bound below the cheapest execution of the lowered body
+    // (§4.7 weighted Core operations, calls substituted with inferred
+    // minima) is false for every argument and is refused here.
+    ex.diagnostics
+        .extend(crate::cost::check_core(&lowered.funcs, &flat));
 
     // 9. Policy.
     if config.policy {

@@ -81,7 +81,7 @@ fn a_copy_tuple_from_a_call_is_not_consumed() {
         "copy_tuple",
         r#"
 pub fn pair() -> (u64, u64)
-  eff() cost(time <= 2, work <= 2, mem = 0)
+  eff() cost(time <= 4, work <= 4, mem = 0)
 {
   (1, 2)
 }
@@ -152,13 +152,13 @@ fn a_tuple_with_an_owned_component_is_read_once() {
         "mixed_tuple",
         r#"
 pub fn mk() -> (own StringBuf[16], u64)
-  eff() cost(time <= 4, work <= 4, mem = 0)
+  eff() cost(time <= 8, work <= 8, mem = 0)
 {
   (StringBuf::new(), 3)
 }
 
 pub fn take() -> u64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 16, work <= 16, mem = 0)
 {
   let (s, n) = mk();
   s.free();
@@ -296,7 +296,7 @@ fn a_builtin_result_is_not_consumed() {
         r#"
 pub fn twice(a: u64, b: u64) -> u64
   requires a <= b
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 16, work <= 16, mem = 0)
 {
   let m = mid(a, b);
   let d = m - a;
@@ -500,12 +500,12 @@ pub struct C { pub at: u64 }
 
 pub trait B {
   fn bump(&mut self, by: u64) -> u64
-    eff() cost(time <= 4, work <= 4, mem = 0);
+    eff() cost(time <= 16, work <= 16, mem = 0);
 }
 
 impl B for C {
   fn bump(&mut self, by: u64) -> u64
-    eff() cost(time <= 2, work <= 2, mem = 0)
+    eff() cost(time <= 8, work <= 8, mem = 0)
   {
     self.at = self.at + by;
     self.at
@@ -517,7 +517,7 @@ pub struct Wrap { pub inner: C }
 
 impl B for Wrap {
   fn bump(&mut self, by: u64) -> u64
-    eff() cost(time <= 4, work <= 4, mem = 0)
+    eff() cost(time <= 16, work <= 16, mem = 0)
   {
     self.inner.bump(by)
   }

@@ -85,7 +85,7 @@ pub mod clock {
     impl Virtual {
         /// Move the reading forward by `by` and answer the new reading.
         fn advance(&mut self, by: u64) -> u64
-            eff() cost(time <= 2, work <= 2, mem = 0)
+            eff() cost(time <= 5, work <= 5, mem = 0)
         {
             self.at = self.at + by;
             self.at
@@ -96,7 +96,7 @@ pub mod clock {
     #[example(r#"use std::sim::clock::virtual;
 
 pub fn main() -> i64
-  eff() cost(time <= 8, work <= 8, mem = 0)
+  eff() cost(time <= 16, work <= 16, mem = 0)
 {
   let mut v = virtual(100u64);
   let now = v.advance(50u64);
@@ -140,7 +140,7 @@ pub mod rand {
     pub trait Draw {
         /// The next word.
         fn draw(&mut self) -> u64
-            eff() cost(time <= 8, work <= 8, mem = 0);
+            eff() cost(time <= 9, work <= 9, mem = 0);
     }
 
     /// A xorshift64 tape: a word of state, no allocation, no effect.
@@ -152,7 +152,7 @@ pub mod rand {
 
     impl Draw for Tape {
         fn draw(&mut self) -> u64
-            eff() cost(time <= 8, work <= 8, mem = 0)
+            eff() cost(time <= 9, work <= 9, mem = 0)
         {
             let x = self.state;
             let y = x ^ (x << 13u64);
@@ -171,7 +171,7 @@ pub mod rand {
 use std::sim::rand::seeded;
 
 pub fn main() -> i64
-  eff() cost(time <= 16, work <= 16, mem = 0)
+  eff() cost(time <= 32, work <= 32, mem = 0)
 {
   let mut a = seeded(0u64);
   let mut b = seeded(0u64);
@@ -360,7 +360,7 @@ pub fn main() -> i64
     #[example(r#"use std::sim::fs::dir;
 
 pub fn main() -> i64
-  eff() cost(time <= 8, work <= 8, mem <= 8)
+  eff() cost(time <= 16, work <= 16, mem <= 8)
 {
   let e = dir("logs");
   let empty = e.bytes.len() == 0;
@@ -428,7 +428,7 @@ pub fn main() -> i64
     file("empty.txt", 0u64),
     file("big.txt", 4096u64)
   ))
-  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
+  eff(fs) cost(time <= 80, work <= 80, mem <= 32)
 {
   let last = match fs.read_at("a.txt", 49u64) {
     Result::Ok(b) => b,
@@ -467,7 +467,7 @@ use std::sim::fs::file;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
-  eff() cost(time <= 32, work <= 32, mem <= 32)
+  eff() cost(time <= 64, work <= 64, mem <= 32)
 {
   let m = mem(
     file("a.txt", 1u64),
@@ -482,7 +482,7 @@ pub fn main() -> i64
     pub fn drop_mem(m: own Mem)
         requires true
         ensures true
-        eff() cost(time <= 8, work <= 8, mem = 0)
+        eff() cost(time <= 25, work <= 25, mem = 0)
     {
         m.free();
     }

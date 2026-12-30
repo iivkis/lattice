@@ -2,7 +2,10 @@
 // parameter the loop runs over. `time` and `work` are growth claims, so both are
 // refused (E4007/COST_UNBOUNDED, D-109); the fix is `cost(time <= n, work <= n)`
 // or a constant trip count. `mem` is a peak, not a curve, so it is not refused.
-pub fn sum_bad(n: u64) -> u64 eff() cost(time <= 1, work <= 1, mem = 0) {
+// The budget is 2, not 1: the cheapest execution (loop entry, one guard) costs
+// 2 weighted operations, so `<= 1` would draw the D-01 minimum rule
+// (COST_UNDERDECLARED) as well — this fixture isolates the growth rule.
+pub fn sum_bad(n: u64) -> u64 eff() cost(time <= 2, work <= 2, mem = 0) {
   let mut i = 0u64;
   let mut acc = 0u64;
   while i < n {
