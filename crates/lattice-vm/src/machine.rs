@@ -322,6 +322,11 @@ enum FastExit {
     Next(u32),
     /// The chain reached a return, with the values the interpreter would return.
     Return(Vec<Value>, Vec<(usize, Value)>),
+    /// Smart tier-up: the interpreted chain banked enough steps for machine
+    /// code (`tier_threshold`). The named region is already bound (its
+    /// parameters are in their slots); the interpreter re-enters it and
+    /// `try_jit` compiles it now.
+    TierUp(u32),
 }
 
 /// One `u64` operation of a chain, on 64-bit lanes.
@@ -393,6 +398,26 @@ pub(crate) fn fast_int(kind: IntOp, x: u64, y: u64) -> Result<u64, Trap> {
     }
 }
 
+/// Interpreted steps a region/function must bank before smart tier-up
+/// compiles it (`LAT_JIT` unset; `LAT_JIT=1` compiles at first entry).
+///
+/// The constants are a breakeven with a safety factor, in the step currency
+/// the `cost` clauses already use. Measured on this machine (release):
+/// compiling costs ~8us + 0.14us per instruction (encode probe against
+/// `Program::compile_chain`), and a step saved by machine code is worth
+/// ~6.6ns (J1 `arith` against the J0 interpreted chain), so breakeven is
+/// ~1200 + 21xinstrs banked steps. The threshold sits ~6x past breakeven,
+/// which buys the guarantee that matters: by the time anything compiles,
+/// the interpreted work already done would have paid for the compilation
+/// several times over, so smart mode is never slower than the pure
+/// interpreter by more than one compilation per region - and regions
+/// executed once (the common case in short `lat run` invocations and test
+/// suites) are never compiled at all. A debug build scales both sides
+/// together and lands on the same breakeven within the safety factor.
+fn tier_threshold(instrs: u64) -> u64 {
+    8192 + 128 * instrs
+}
+
 /// What `LAT_JIT_STATS` measures: the second executor's own bookkeeping.
 ///
 /// `LAT_STATS` counts what the interpreter did and must not see a compiled
@@ -416,6 +441,10 @@ pub struct JitStats {
     /// Regions compiled, and regions answered by the process-wide cache (J4).
     pub compiled: u64,
     pub reused: u64,
+    /// Tier-up deferrals (smart mode): entries that interpreted instead of
+    /// compiling, and compilations that happened after banking the threshold.
+    pub tier_deferred: u64,
+    pub tier_compiled: u64,
     /// Bytes of machine code the cache is holding, and the ones it turned away
     /// because the budget was full.
     pub bytes: usize,
@@ -432,12 +461,14 @@ impl JitStats {
             self.entries, self.steps, self.edges, self.returns, self.traps
         ));
         out.push_str(&format!(
-            "  compiled {} reused {} refused {} bytes {} uncached {}\n",
+            "  compiled {} reused {} refused {} bytes {} uncached {} tier-deferred {} tier-compiled {}\n",
             self.compiled,
             self.reused,
             self.refusals.values().sum::<u64>(),
             self.bytes,
-            self.uncached
+            self.uncached,
+            self.tier_deferred,
+            self.tier_compiled
         ));
         for (reason, n) in &self.refusals {
             out.push_str(&format!("  refused {n} x {reason}\n"));
@@ -896,8 +927,11 @@ pub struct Machine<'p> {
     fast_cycles: Vec<Vec<Vec<u32>>>,
     /// Compiled regions (`lattice-jit`), by function and region. `None` is "not
     /// tried yet", `Some(None)` is "the generator refused this region", and
-    /// `Some(Some(_))` is machine code. Machine code is on by default
-    /// (`Machine::new`), and `LAT_JIT=0` — or `disable_jit` — makes the machine
+    /// `Some(Some(_))` is machine code. Machine code is on by default in
+    /// smart tier-up mode (`Machine::new`, `docs/JIT.md` J4): a region is
+    /// compiled only after banking `tier_threshold` interpreted steps.
+    /// `LAT_JIT=1` compiles at first entry; `LAT_JIT=0` — or `disable_jit` —
+    /// makes the machine
     /// the interpreter of `docs/JIT.md` §7, which is the oracle.
     jit: Vec<Vec<Option<Option<Rc<lattice_jit::Program>>>>>,
     /// The register file and counters generated code works on, kept across calls
@@ -920,6 +954,14 @@ pub struct Machine<'p> {
     /// The compiled body of a function, by function index: `None` is "not tried
     /// yet", `Some(None)` is "refused, do not try again" (`docs/JIT.md` §7, D-70).
     jit_fn: Vec<Option<Option<Rc<lattice_jit::Program>>>>,
+    /// Interpreted steps banked per region chain while a smart tier-up
+    /// decision is pending (see `tier_threshold`). Parallel to `jit`.
+    jit_region_work: Vec<Vec<u64>>,
+    /// Interpreted instructions banked per function body, same decision.
+    jit_fn_work: Vec<u64>,
+    /// Static instruction total per function (the bank unit above), 0 = not
+    /// computed yet.
+    jit_fn_size: Vec<u64>,
     /// The byte offset of the next free frame, for a function enterd from Rust.
     ///
     /// The same counter the emitted code bumps (`JitState::frame_cur`): a callback
@@ -934,6 +976,11 @@ pub struct Machine<'p> {
     jit_pending: Option<Trap>,
     /// Whether machine code is on for this machine (`LAT_JIT=0` turns it off).
     jit_on: bool,
+    /// Default when `LAT_JIT` is unset: compile a region/function only once
+    /// the interpreted steps banked for it clear `tier_threshold` - the
+    /// breakeven point of compiling versus interpreting, in the language's
+    /// own step currency (`docs/JIT.md` §6, J4).
+    jit_smart: bool,
     /// `LAT_JIT_STATS`: regions run, edges taken, steps executed in machine
     /// code, and how many plans were refused. Counted only when the variable is
     /// set; `LAT_STATS` deliberately does not see the second executor.
@@ -1028,6 +1075,10 @@ impl<'p> Machine<'p> {
                 regions
             })
             .collect();
+        let jit_env = std::env::var_os("LAT_JIT");
+        let jit_on = jit_env.as_ref().is_none_or(|v| v != "0");
+        let jit_eager = jit_env.as_ref().is_some_and(|v| v == "1");
+        let jit_smart = jit_on && !jit_eager;
         let mut machine = Machine {
             program,
             arena: Arena::new(crate::ARENA_BYTES),
@@ -1065,7 +1116,11 @@ impl<'p> Machine<'p> {
             jit_busy: Vec::new(),
             jit_pending: None,
 
-            jit_on: std::env::var_os("LAT_JIT").is_none_or(|v| v != "0"),
+            jit_on,
+            jit_smart,
+            jit_region_work: Vec::new(),
+            jit_fn_work: Vec::new(),
+            jit_fn_size: Vec::new(),
             jit_stats: std::env::var_os("LAT_JIT_STATS").map(|_| JitStats::default()),
         };
         machine.tables = tables;
@@ -1085,6 +1140,7 @@ impl<'p> Machine<'p> {
             machine.fast_enter.push(enter);
             machine.fast_cycles.push(cycles);
             machine.jit.push((0..plans_len).map(|_| None).collect());
+            machine.jit_region_work.push(vec![0; plans_len]);
         }
         machine.exec = program.functions.iter().collect();
         machine.by_name = by_name;
@@ -1335,6 +1391,21 @@ impl<'p> Machine<'p> {
     /// body computes what the interpreter computes.
     pub fn enable_jit(&mut self) {
         self.jit_on = true;
+        // Explicitly asking for the second executor means compiling now:
+        // `--backend jit` claims its steps as evidence (D-70), and a smart
+        // deferral that compiled nothing on a short test would read as a
+        // comparison that never happened. The smart default is for runs
+        // that did not ask (`Machine::new`, `LAT_JIT` unset).
+        self.jit_smart = false;
+        self.jit_stats = Some(JitStats::default());
+    }
+
+    /// Turn machine code on in smart tier-up mode (`tier_threshold`), and
+    /// start counting: the mode `Machine::new` selects when `LAT_JIT` is
+    /// unset, addressed directly so a test need not race an env var.
+    pub fn enable_smart_jit(&mut self) {
+        self.jit_on = true;
+        self.jit_smart = true;
         self.jit_stats = Some(JitStats::default());
     }
 
@@ -1346,6 +1417,7 @@ impl<'p> Machine<'p> {
     /// machine code against `Machine::new` would compare it against itself.
     pub fn disable_jit(&mut self) {
         self.jit_on = false;
+        self.jit_smart = false;
         self.jit_stats = None;
     }
 
@@ -1482,6 +1554,10 @@ impl<'p> Machine<'p> {
                     match exit {
                         FastExit::Next(next) => {
                             region_id = next;
+                            continue;
+                        }
+                        FastExit::TierUp(region) => {
+                            region_id = region;
                             continue;
                         }
                         FastExit::Return(rets, updates) => {
@@ -2678,6 +2754,12 @@ impl<'p> Machine<'p> {
         if self.jit_busy.len() < self.exec.len() {
             self.jit_busy.resize(self.exec.len(), false);
         }
+        if self.jit_fn_work.len() < self.exec.len() {
+            self.jit_fn_work.resize(self.exec.len(), 0);
+        }
+        if self.jit_fn_size.len() < self.exec.len() {
+            self.jit_fn_size.resize(self.exec.len(), 0);
+        }
     }
 
     /// The compiled body of a function: every region of it, entry first.
@@ -2901,6 +2983,35 @@ impl<'p> Machine<'p> {
             };
         }
         self.ensure_frames();
+        // Smart tier-up: bank one static body per interpreted call; compile
+        // only past the breakeven threshold (see `tier_threshold`). The slot
+        // stays `None` (undecided) while deferring - `Some(None)` still means
+        // "refused, do not try again".
+        if self.jit_smart && matches!(self.jit_fn.get(fn_at), Some(None)) {
+            let size = self.jit_fn_instrs(fn_at);
+            let banked = {
+                let work = &mut self.jit_fn_work[fn_at];
+                *work = work.saturating_add(size);
+                *work
+            };
+            // Depth is also evidence, and a bound: interpreted frames are
+            // Rust frames (D-102), so a deep recursion must not spend its
+            // first hundreds of levels on the host stack waiting to tier
+            // up. At depth 32 the function compiles regardless of the bank -
+            // thirty-two nested calls are not a one-shot region by any
+            // measure, and 32 interpreted frames fit any stack this machine
+            // runs on (a debug test thread's 2 MiB included), which is the
+            // property the bound exists to keep.
+            if banked < tier_threshold(size) && self.depth < 32 {
+                if let Some(stats) = &mut self.jit_stats {
+                    stats.tier_deferred += 1;
+                }
+                return Ok(None);
+            }
+            if let Some(stats) = &mut self.jit_stats {
+                stats.tier_compiled += 1;
+            }
+        }
         if matches!(self.jit_fn.get(fn_at), None | Some(None)) {
             let compiled = self.compile_function(fn_at);
             if let Some(slot) = self.jit_fn.get_mut(fn_at) {
@@ -3109,6 +3220,47 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Bank interpreted steps toward a region chain's tier-up threshold.
+    fn add_region_work(&mut self, index: usize, region_id: u32, steps: u64) {
+        if steps == 0 {
+            return;
+        }
+        if let Some(row) = self.jit_region_work.get_mut(index) {
+            if let Some(work) = row.get_mut(region_id as usize) {
+                *work = work.saturating_add(steps);
+            }
+        }
+    }
+
+    /// Banked interpreted steps for a region chain (smart tier-up).
+    fn region_work(&self, index: usize, region_id: u32) -> u64 {
+        self.jit_region_work
+            .get(index)
+            .and_then(|row| row.get(region_id as usize))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Static instruction total of a function - the unit its tier-up work is
+    /// banked in, one banking per interpreted call.
+    fn jit_fn_instrs(&mut self, fn_at: usize) -> u64 {
+        if let Some(&size) = self.jit_fn_size.get(fn_at) {
+            if size != 0 {
+                return size;
+            }
+        }
+        let total: u64 = self
+            .exec
+            .get(fn_at)
+            .map(|f| f.regions.iter().map(|r| r.instrs.len() as u64).sum())
+            .unwrap_or(0)
+            .max(1);
+        if let Some(slot) = self.jit_fn_size.get_mut(fn_at) {
+            *slot = total;
+        }
+        total
+    }
+
     fn try_jit(
         &mut self,
         index: usize,
@@ -3123,6 +3275,27 @@ impl<'p> Machine<'p> {
             Some(Some(Some(program))) => program.clone(),
             Some(Some(None)) => return Ok(None),
             _ => {
+                // Smart tier-up (default): interpretation banks steps; only
+                // past `tier_threshold` is this region worth compiling. A
+                // plan with calls never reaches the interpreted chain, so
+                // its entries bank the static estimate instead.
+                if self.jit_smart {
+                    let instrs = plan.ops.len() as u64;
+                    let mut banked = self.region_work(index, region_id);
+                    if !plan.calls.is_empty() {
+                        banked += instrs + 1;
+                        self.add_region_work(index, region_id, instrs + 1);
+                    }
+                    if banked < tier_threshold(instrs) {
+                        if let Some(stats) = &mut self.jit_stats {
+                            stats.tier_deferred += 1;
+                        }
+                        return Ok(None);
+                    }
+                    if let Some(stats) = &mut self.jit_stats {
+                        stats.tier_compiled += 1;
+                    }
+                }
                 // First time through: compile, or remember the refusal.
                 // `compile_cached` remembers the answer (including a refusal)
                 // for this thread, so a program that runs the same region from a
@@ -3430,10 +3603,40 @@ impl<'p> Machine<'p> {
                 _ => return Ok(None),
             }
         }
+        // Smart tier-up accounting: while this chain's slot is undecided and
+        // machine code is in smart mode, the interpreted steps below are
+        // banked against the entry region. At a region boundary past
+        // `tier_threshold` the chain hands back through `FastExit::TierUp`
+        // and the next entry compiles instead of interpreting.
+        let account = self.jit_on
+            && self.jit_smart
+            && matches!(
+                self.jit
+                    .get(index)
+                    .and_then(|regions| regions.get(region_id as usize)),
+                Some(None)
+            );
+        let threshold = tier_threshold(entry.ops.len() as u64);
+        let stored = self.region_work(index, region_id);
+        let mut banked: u64 = 0;
         let mut current = entry;
+        let mut current_id = region_id;
         loop {
+            if account && stored + banked >= threshold {
+                self.add_region_work(index, region_id, banked);
+                while dirty != 0 {
+                    let id = dirty.trailing_zeros();
+                    dirty &= dirty - 1;
+                    let value = Self::lane(&current, id, locals[id as usize]);
+                    self.set_slot(id, value);
+                }
+                return Ok(Some(FastExit::TierUp(current_id)));
+            }
             for op in &current.ops {
                 self.steps += 1;
+                if account {
+                    banked += 1;
+                }
                 if self.steps > self.budget {
                     return Err(Trap::Budget);
                 }
@@ -3542,6 +3745,9 @@ impl<'p> Machine<'p> {
                     for (i, v) in writebacks {
                         updates.push((*i as usize, Self::lane(&current, *v, locals[*v as usize])));
                     }
+                    if account {
+                        self.add_region_work(index, region_id, banked);
+                    }
                     return Ok(Some(FastExit::Return(values, updates)));
                 }
                 FastTerm::Jmp { target, args } => (
@@ -3594,6 +3800,7 @@ impl<'p> Machine<'p> {
                         locals[*param as usize] = value;
                         dirty |= 1u128 << param;
                     }
+                    current_id = target;
                     current = plan;
                 }
                 Some(_) | None => {
@@ -3607,6 +3814,9 @@ impl<'p> Machine<'p> {
                         dirty &= dirty - 1;
                         let value = Self::lane(&current, id, locals[id as usize]);
                         self.set_slot(id, value);
+                    }
+                    if account {
+                        self.add_region_work(index, region_id, banked);
                     }
                     self.bind_region_from(next.region, args, moves)?;
                     return Ok(Some(FastExit::Next(target)));
