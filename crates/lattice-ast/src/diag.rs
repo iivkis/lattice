@@ -208,6 +208,13 @@ impl ErrorCode {
         }
     }
 
+    /// The variant named by a diagnostic code string (`"E4002"`), if the
+    /// taxonomy has one — the inverse of [`ErrorCode::code`]. Lives here,
+    /// with the table it inverts, so consumers never re-spell all 59 arms.
+    pub fn from_code_str(code: &str) -> Option<ErrorCode> {
+        Self::ALL.iter().copied().find(|c| c.code() == code)
+    }
+
     pub fn name(self) -> &'static str {
         use ErrorCode::*;
         match self {

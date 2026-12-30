@@ -42,9 +42,6 @@ pub const NAMES_ONLY: &[&str] = &[
     "E4006", // SEPARATION — region split/merge not implemented
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented
-    "E1006", // PACKAGE — CLI-only package diagnostics; the scanner skips lattice-cli
-    "E8005", // VENDOR — CLI-only vendor diagnostics; the scanner skips lattice-cli
-    "E8006", // FETCH — CLI-only fetch diagnostics; the scanner skips lattice-cli
 ];
 
 /// The normative domain constants (§2.4, §1.3.7), in the order printed by
@@ -455,10 +452,11 @@ fn taxonomy(root: &Path) -> Vec<(String, String)> {
 fn raised_codes(root: &Path, crates: &[String], names: &[(String, String)]) -> Vec<String> {
     let mut raised: Vec<String> = Vec::new();
     for krate in crates {
-        // The CLI maps every code string to the enum, which is not a raise site.
-        if krate == "lattice-cli" {
-            continue;
-        }
+        // The CLI is scanned by enum form only: its retired-flag tables and
+        // solver-label handling name code strings without raising them,
+        // while its real diagnostics are built from `ErrorCode::Variant`
+        // like everywhere else (D-03: E1006/E8005/E8006 live there).
+        let enum_only = krate == "lattice-cli";
         let mut files = Vec::new();
         rs_files(&root.join("crates").join(krate).join("src"), &mut files);
         for f in files {
@@ -473,7 +471,7 @@ fn raised_codes(root: &Path, crates: &[String], names: &[(String, String)]) -> V
                 let code_line = line.trim_start();
                 for (variant, code) in names {
                     let via_enum = code_line.contains(&format!("ErrorCode::{variant}"));
-                    let via_string = code_line.contains(&format!("\"{code}\""));
+                    let via_string = !enum_only && code_line.contains(&format!("\"{code}\""));
                     if (via_enum || via_string) && !raised.contains(code) {
                         raised.push(code.clone());
                     }

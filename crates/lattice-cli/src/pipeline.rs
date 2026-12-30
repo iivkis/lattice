@@ -670,70 +670,12 @@ fn nonlocal_diagnostic(req: &ObligationRequest, budget: usize) -> Diagnostic {
 }
 
 /// Turn a solver's `&'static str` code into the enum, defaulting to `E4002`
-/// because a rejection with an unknown label is still a failed proof.
+/// because a rejection with an unknown label is still a failed proof. The
+/// string-to-variant table itself lives in `lattice_ast::diag` next to the
+/// taxonomy it inverts (`ErrorCode::from_code_str`), so this file spells no
+/// code strings — which is also what lets the audit scan this crate.
 fn error_code(code: &str) -> ErrorCode {
-    use ErrorCode::*;
-    match code {
-        "E1001" => Lex,
-        "E1002" => Parse,
-        "E1003" => Macro,
-        "E1004" => Name,
-        "E1005" => Cfg,
-        "E1006" => Package,
-        "E2001" => Type,
-        "E2002" => NotCopy,
-        "E2003" => NotPodCabi,
-        "E2004" => Exhaustive,
-        "E2005" => NotSend,
-        "E2006" => NotSync,
-        "E2007" => MutBorrow,
-        "E2008" => Derive,
-        "E3001" => DoubleConsume,
-        "E3002" => Borrow,
-        "E3003" => Leak,
-        "E3004" => SecretLeak,
-        "E3005" => Capability,
-        "E3006" => LockOrder,
-        "E3007" => Concurrency,
-        "E3009" => Cleanup,
-        "E4001" => Contract,
-        "E4003" => Assert,
-        "E4004" => Bounds,
-        "E4005" => Termination,
-        "E4006" => Separation,
-        "E4007" => Cost,
-        "E4008" => CostUnderivable,
-        "E5001" => RawEscape,
-        "E5002" => FfiBoundary,
-        "E5003" => HeaderMismatch,
-        "E5004" => Shim,
-        "E5005" => Backend,
-        "E5006" => Erasure,
-        "E6001" => ChorLocality,
-        "E6002" => ChorKoc,
-        "E6003" => ChorShape,
-        "E6004" => DiffTarget,
-        "E7001" => DeadDecl,
-        "E7002" => UselessValue,
-        "E7003" => Hollow,
-        "E7004" => VacuousWrapper,
-        "E7005" => ExternInApp,
-        "E7006" => Clone,
-        "E7007" => SchemaCoupling,
-        "E7008" => LossyError,
-        "E7009" => PrimitiveObsession,
-        "E7010" => UnreachableArm,
-        "E7012" => Disconnected,
-        "E7013" => TrapSite,
-        "E7014" => TypeForm,
-        "E8001" => Bundle,
-        "E8002" => RuntimeCap,
-        "E8003" => LatrTooOld,
-        "E8004" => Lock,
-        "E8005" => Vendor,
-        "E8006" => Fetch,
-        _ => Proof,
-    }
+    ErrorCode::from_code_str(code).unwrap_or(ErrorCode::Proof)
 }
 
 /// Sort into §15.1.1 precedence: `E1 → E5(bind) → E2 → E3 → E4 → E6 → E7 →
