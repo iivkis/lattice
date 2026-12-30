@@ -107,6 +107,17 @@ fn an_introduced_binder_does_not_capture() {
     );
 }
 
+/// `let mut` in a template: the mode word is syntax, the following name
+/// is the introduced binder (D-124 — before the fix `mut` itself was
+/// renamed and the expansion failed to re-parse).
+#[test]
+fn a_mutable_binder_in_a_template_expands() {
+    run_ok(
+        "inc-mut",
+        "surface inc {\n  ($e:expr) => { let mut t = $e; t = t + 1u64; t };\n}\n\npub fn main() -> i64 eff() cost(time <= 8, work <= 8, mem = 0) {\n  let t = 100u64;\n  if inc!(5u64) == 6u64 { 0 } else { 1 }\n}\n",
+    );
+}
+
 #[test]
 fn an_unknown_surface_stays_unexpanded() {
     check_reject(

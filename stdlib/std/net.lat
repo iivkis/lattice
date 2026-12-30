@@ -99,7 +99,6 @@ pub fn serve_http(conn: Conn, max_requests: u64) -> u64
     let mut live = true;
     while live {
         if done_req >= max_requests {
-            conn.close();
             live = false;
         } else {
             let held = conn.acc_len();
@@ -108,13 +107,13 @@ pub fn serve_http(conn: Conn, max_requests: u64) -> u64
                 let reply = std::http::head_for(h.content_length);
                 match conn.send(reply.as_bytes()) {
                     Some(m) => { total += m; },
-                    None => { conn.close(); live = false; },
+                    None => { live = false; },
                 }
                 if live {
                     let body = conn.acc_at(h.head_len, h.content_length);
                     match conn.send(body) {
                         Some(m) => { total += m; },
-                        None => { conn.close(); live = false; },
+                        None => { live = false; },
                     }
                 }
                 if live {
@@ -126,7 +125,6 @@ pub fn serve_http(conn: Conn, max_requests: u64) -> u64
                     Some(m) => { total += m; },
                     None => { },
                 }
-                conn.close();
                 live = false;
             } else {
                 match conn.recv() {
@@ -138,13 +136,12 @@ pub fn serve_http(conn: Conn, max_requests: u64) -> u64
                                 None => { },
                             }
                             conn.release(slot);
-                            conn.close();
                             live = false;
                         } else {
                             let _e = conn.evict(slot, 0u64, n);
                         }
                     }
-                    None => { conn.close(); live = false; },
+                    None => { live = false; },
                 }
             }
         }

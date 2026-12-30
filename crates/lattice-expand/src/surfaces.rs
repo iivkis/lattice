@@ -1846,6 +1846,11 @@ fn hygienic_inner(
                 if is_binder_kw(t) && !prev_dot {
                     after_binder = true;
                     out.push(t.clone());
+                } else if after_binder && matches!(n.as_str(), "mut" | "ref") && !prev_dot {
+                    // `let mut x` / `let ref x`: the mode word is syntax,
+                    // not the binder name — the name follows it (D-124).
+                    // Keeping `after_binder` set lets the next word rename.
+                    out.push(t.clone());
                 } else if after_binder && !n.starts_with('#') {
                     let name = format!("{n}__m{depth}");
                     introduced.insert(n.clone(), name.clone());
@@ -2056,6 +2061,35 @@ idfn!(answer);
         ];
         let marked = hygienic(&ts, 2);
         assert!(render(&marked).contains("tmp__m2"), "{}", render(&marked));
+    }
+
+    #[test]
+    fn hygiene_keeps_binder_mode_words() {
+        // `let mut tmp`: `mut` is syntax and must survive untouched; only
+        // `tmp` is the introduced binder (D-124 — before the fix `mut`
+        // itself was renamed and every `let mut` template failed to
+        // re-parse after expansion).
+        let src = "let mut tmp = 1; tmp";
+        let (toks, _) = lattice_parser::lex(src);
+        let ts: Vec<TokenTree> = toks
+            .into_iter()
+            .filter(|t| !matches!(t.kind, TokenKind::Eof))
+            .map(TokenTree::Leaf)
+            .collect();
+        let marked = hygienic(&ts, 2);
+        let names: Vec<String> = marked
+            .iter()
+            .filter_map(|t| match t {
+                TokenTree::Leaf(Token {
+                    kind: TokenKind::Ident(n),
+                    ..
+                }) => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(names.iter().any(|n| n == "mut"), "{names:?}");
+        assert!(names.iter().any(|n| n == "tmp__m2"), "{names:?}");
+        assert!(!names.iter().any(|n| n == "mut__m2"), "{names:?}");
     }
 
     #[test]
