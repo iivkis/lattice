@@ -293,6 +293,12 @@ fn collect_mentions_item(
                     collect_type_mentions(&c.ty, out);
                 }
             }
+            // A `provides(k = <expr>)` value is evaluated in the root's own
+            // scope (Block 8), so a helper called only from the clause is
+            // reachable through it.
+            for prov in &f.clauses.provides {
+                collect_expr_mentions(&prov.value, out, seen_fields);
+            }
             collect_block_mentions(&f.body, out, seen_fields);
         }
         ItemKind::Struct(s) => {

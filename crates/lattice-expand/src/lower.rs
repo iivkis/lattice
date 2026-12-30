@@ -8561,6 +8561,94 @@ impl<'a> Lowerer<'a> {
                     .push(contract_path(name.name.clone(), state.span));
             }
         }
+        // Block 8: `provides(k = <expr>)` materialises the provider value.
+        // The construction is lowered in the root's own scope (it may name
+        // the root's parameters, capability tokens included) and bound
+        // under the kind's name — an ordinary own local the body consumes
+        // or frees like any other, so provider methods (field receivers,
+        // writeback included) work on it with no special case. The binding
+        // does not stand where a `&Cap[k]` is expected: substitution there
+        // stays refused. A name clash with a parameter is refused rather
+        // than silently shadowing the parameter.
+        {
+            let saved_cur = self.cur;
+            self.cur = self.index_of(entry);
+            let mut failure: Option<Diagnostic> = None;
+            for prov in &decl.clauses.provides {
+                let kind = &prov.kind.name;
+                if self.lookup(kind).is_some() {
+                    failure = Some(
+                        Diagnostic::new(
+                            ErrorCode::Capability,
+                            prov.span,
+                            format!(
+                                "`provides({kind} = ...)` binds `{kind}` in this root's body,                                  but that name is already bound; rename the parameter or local"
+                            ),
+                        )
+                        .with_subcode("PROVIDER_NAME"),
+                    );
+                    break;
+                }
+                // A bare type path was already refused by the effects pass
+                // (PROVIDER_VALUE); lowering it would only add an
+                // unknown-name echo, so the injection is skipped.
+                let bare_type = matches!(&prov.value.kind, ExprKind::Path { path, args }
+                if args.is_empty()
+                && path.segments.last().is_some_and(|seg| {
+                    let n = &seg.name;
+                    self.table.structs.keys().any(|k| k == n || k.ends_with(&format!("::{n}")))
+                        || self.table.qualified_structs.keys().any(|k| k == n || k.ends_with(&format!("::{n}")))
+                        || self.table.enums.keys().any(|k| k == n || k.ends_with(&format!("::{n}")))
+                        || self.table.qualified_enums.keys().any(|k| k == n || k.ends_with(&format!("::{n}")))
+                }));
+                if bare_type {
+                    continue;
+                }
+                let value = match self.lower_expr(&prov.value) {
+                    Ok(v) => v,
+                    Err(d) => {
+                        failure = Some(d);
+                        break;
+                    }
+                };
+                if let Some(trait_name) = self.table.provider_traits.get(kind.as_str()) {
+                    let head = head_name(&value.ty);
+                    if !self
+                        .table
+                        .trait_impls
+                        .contains(&(trait_name.clone(), head.clone()))
+                    {
+                        failure = Some(
+                            Diagnostic::new(
+                                ErrorCode::Capability,
+                                prov.span,
+                                format!(
+                                    "`{head}` does not implement `{trait_name}`, the provider                                      trait of `{kind}`; the `provides({kind} = ...)` value                                      must have a type that does"
+                                ),
+                            )
+                            .with_subcode("UNPROVIDED"),
+                        );
+                        break;
+                    }
+                }
+                let op = self.materialise(&value);
+                self.declare(
+                    kind,
+                    value.ty.clone(),
+                    Operand::Value(op),
+                    Label::Public,
+                    false,
+                );
+                self.mark_mutable(kind, true);
+                self.binding_span(kind, prov.kind.span);
+                self.push_binding_facts(kind, &value.ty);
+            }
+            self.cur = saved_cur;
+            if let Some(d) = failure {
+                self.diags.push(d);
+                return None;
+            }
+        }
         // Keep every alternative hypothesis set for a `requires` clause.  In
         // particular, `i != j` means `i < j || j < i`; assuming both would be
         // unsound.  Each emitted obligation is proved once per alternative.

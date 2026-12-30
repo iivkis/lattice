@@ -1,4 +1,4 @@
-//! `provides(k = P)` — a root names what serves a capability kind
+//! `provides(k = <expr>)` — a root materialises what serves a capability kind
 //! (`docs/TESTABILITY.md` §2a, SPEC §4.4).
 //!
 //! A capability in LATTICE is a permission, and the only door to the real world
@@ -72,14 +72,15 @@ fn root(clause: &str, eff: &str, body: &str) -> String {
 #[test]
 fn a_provided_kind_needs_no_token_at_the_root() {
     let src = root(
-        "provides(clock = Fixed)",
+        "provides(clock = Fixed { at: 5u64 })",
         "clock",
-        "Fixed { at: 5u64 }.now_nanos() as i64",
+        "clock.now_nanos() as i64",
     );
     let p = program("ok", &src);
     let o = check(&p);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
-    // …and it runs: the provider is an ordinary value, threaded explicitly.
+    // …and it runs: the clause value is materialised at entry and bound
+    // under the kind's name (`clock`), an ordinary local from there.
     let run = lat(&["run", p.to_str().unwrap()]);
     assert_eq!(run.status.code(), Some(0), "{}", text(&run));
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "5");
@@ -96,7 +97,7 @@ fn without_the_clause_the_token_is_still_required() {
 #[test]
 fn only_a_root_may_provide() {
     let src = format!(
-        "{CLOCK}\npub fn helper() -> i64\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  0\n}}\n"
+        "{CLOCK}\npub fn helper() -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  0\n}}\n"
     );
     let out = text(&check(&program("scope", &src)));
     assert!(out.contains("E3005/PROVIDES_SCOPE"), "{out}");
@@ -106,7 +107,7 @@ fn only_a_root_may_provide() {
 #[test]
 fn providing_a_kind_the_root_does_not_declare_is_a_dead_clause() {
     let src = root(
-        "provides(clock = Fixed)",
+        "provides(clock = Fixed { at: 5u64 })",
         "",
         "Fixed { at: 5u64 }.now_nanos() as i64",
     );
@@ -119,7 +120,7 @@ fn a_kind_without_a_provider_trait_is_unprovided() {
     // `fs` is a capability kind the language knows, but no trait is marked
     // `#[provider(fs)]`, so no declaration could serve it.
     let src = root(
-        "provides(fs = Fixed)",
+        "provides(fs = Fixed { at: 5u64 })",
         "fs",
         "Fixed { at: 5u64 }.now_nanos() as i64",
     );
@@ -137,7 +138,7 @@ fn two_traits_claiming_one_kind_leave_it_unserved() {
     // first (or be overwritten by it, depending on declaration order). A root
     // that names a provider for such a kind gets no provider at all, by name.
     let src = root(
-        "provides(clock = Fixed)",
+        "provides(clock = Fixed { at: 5u64 })",
         "clock",
         "Fixed { at: 5u64 }.now_nanos() as i64",
     )
@@ -153,7 +154,7 @@ fn two_traits_claiming_one_kind_leave_it_unserved() {
 #[test]
 fn a_type_that_does_not_implement_the_trait_is_unprovided() {
     let src = root(
-        "provides(clock = Other)",
+        "provides(clock = Other { z: 1u64 })",
         "clock",
         "Fixed { at: 5u64 }.now_nanos() as i64",
     )
@@ -171,7 +172,7 @@ fn a_provider_trait_may_not_take_the_token_it_provides() {
     // Otherwise the provider could reach the real world with the very capability
     // it is supposed to replace (`docs/TESTABILITY.md` §2a).
     let src = root(
-        "provides(clock = Fixed)",
+        "provides(clock = Fixed { at: 5u64 })",
         "clock",
         "Fixed { at: 5u64 }.now_nanos() as i64",
     )
@@ -202,7 +203,7 @@ pub fn tick(c: &Cap[clock]) -> u64
 }}
 
 pub fn main() -> i64
-  provides(clock = Fixed)
+  provides(clock = Fixed {{ at: 5u64 }})
   eff(clock) cost(time <= 8, work <= 8, mem = 0)
 {{
   tick(Fixed {{ at: 5u64 }} as &Cap[clock]) as i64
@@ -220,7 +221,7 @@ pub fn main() -> i64
 #[test]
 fn the_clause_survives_the_formatter() {
     let src = root(
-        "provides(clock = Fixed)",
+        "provides(clock = Fixed { at: 5u64 })",
         "clock",
         "Fixed { at: 5u64 }.now_nanos() as i64",
     );
@@ -228,7 +229,7 @@ fn the_clause_survives_the_formatter() {
     let w = lat(&["format", "--write", p.to_str().unwrap()]);
     assert_eq!(w.status.code(), Some(0), "{}", text(&w));
     let after = std::fs::read_to_string(&p).unwrap();
-    assert!(after.contains("provides(clock = Fixed)"), "{after}");
+    assert!(after.contains("provides(clock = Fixed {"), "{after}");
     let o = check(&p);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
 }
@@ -280,9 +281,9 @@ fn strict_rejects_a_root_that_needs_an_unprovided_kind() {
 #[test]
 fn strict_accepts_a_provided_kind() {
     let src = root(
-        "provides(clock = Fixed)",
+        "provides(clock = Fixed { at: 5u64 })",
         "clock",
-        "Fixed { at: 5u64 }.now_nanos() as i64",
+        "clock.now_nanos() as i64",
     );
     let p = project("strict-provided", "providers = \"strict\"", &src);
     let o = check(&p);
@@ -296,7 +297,7 @@ fn strict_accepts_a_kind_provided_for_a_transitive_call() {
     // The provider serves the root; a helper below it calls the trait method
     // (eff() — a provider holds no token) and needs no clause of its own.
     let src = format!(
-        "{CLOCK}\nfn read_it() -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{{\n  Fixed {{ at: 7u64 }}.now_nanos()\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed)\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  read_it() as i64\n}}\n"
+        "{CLOCK}\nfn read_it() -> u64\n  eff() cost(time <= 4, work <= 4, mem = 0)\n{{\n  Fixed {{ at: 7u64 }}.now_nanos()\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  read_it() as i64\n}}\n"
     );
     let p = project("strict-transitive", "providers = \"strict\"", &src);
     let o = check(&p);
@@ -310,7 +311,7 @@ fn strict_rejects_a_provider_trait_method_without_cost() {
     // §4.7 makes cost on trait methods normative; strict is where it is
     // enforced for providers — a contract callers cannot budget against is
     // not validated. Open mode accepts the same program (pinned contrast).
-    let src = "#[provider(widget)]\npub trait W {\n  fn m(&self) -> u64\n    eff();\n}\n\npub struct P { pub x: u64 }\n\nimpl W for P {\n  fn m(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {\n    self.x\n  }\n}\n\npub fn main() -> i64\n  provides(widget = P)\n  eff(widget) cost(time <= 8, work <= 8, mem = 0)\n{\n  P { x: 3u64 }.m() as i64\n}\n";
+    let src = "#[provider(widget)]\npub trait W {\n  fn m(&self) -> u64\n    eff();\n}\n\npub struct P { pub x: u64 }\n\nimpl W for P {\n  fn m(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {\n    self.x\n  }\n}\n\npub fn main() -> i64\n  provides(widget = P { x: 3u64 })\n  eff(widget) cost(time <= 8, work <= 8, mem = 0)\n{\n  widget.m() as i64\n}\n";
     let p = project("strict-cost", "providers = \"strict\"", src);
     let out = text(&check(&p));
     assert!(out.contains("E3005/UNPROVIDED"), "{out}");
@@ -318,4 +319,62 @@ fn strict_rejects_a_provider_trait_method_without_cost() {
     let open = program("strict-cost-open", src);
     let o = check(&open);
     assert_eq!(o.status.code(), Some(0), "{}", text(&o));
+}
+
+// -- Block 8: the clause value is materialised (DEVIATIONS D-119). The
+// construction is lowered in the root's scope at entry and bound under the
+// kind's name; a bare type path, a name clash, and passing the binding
+// where a `&Cap[k]` is expected are each refused by name.
+
+#[test]
+fn a_bare_type_path_in_the_clause_is_refused() {
+    let src = root("provides(clock = Fixed)", "clock", "0i64");
+    let out = text(&check(&program("bare-type", &src)));
+    assert!(out.contains("E3005/PROVIDER_VALUE"), "{out}");
+    assert!(out.contains("names a type, not a value"), "{out}");
+}
+
+#[test]
+fn a_kind_name_already_bound_in_the_root_is_refused() {
+    let src = format!(
+        "{CLOCK}\npub fn main(clock: u64) -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  clock as i64\n}}\n"
+    );
+    let out = text(&check(&program("clash", &src)));
+    assert!(out.contains("E3005/PROVIDER_NAME"), "{out}");
+}
+
+#[test]
+fn the_construction_may_use_the_roots_parameters() {
+    // The clause expression is ordinary root-scope code: `n` is in scope,
+    // so the same clause serves every argument.
+    let src = format!(
+        "{CLOCK}\npub fn main(n: u64) -> i64\n  provides(clock = Fixed {{ at: n }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  (clock.now_nanos() + n) as i64\n}}\n"
+    );
+    let p = program("ctor-param", &src);
+    let run = lat(&["run", p.to_str().unwrap(), "--arg", "10"]);
+    assert_eq!(run.status.code(), Some(0), "{}", text(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "20");
+}
+
+#[test]
+fn an_unused_own_provider_value_is_a_leak() {
+    // The materialised binding is an ordinary own local: constructing an
+    // owning provider the body never consumes is the usual leak, not a
+    // silently dropped table.
+    let src = "#[provider(bag)]\npub trait BagTrait {\n  fn total(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0);\n}\n\npub struct Bag { pub items: own Vec[u8] }\n\nimpl BagTrait for Bag {\n  fn total(&self) -> u64\n    eff() cost(time <= 1, work <= 1, mem = 0)\n  {\n    self.items.len() as u64\n  }\n}\n\npub fn main() -> i64\n  provides(bag = Bag { items: Vec::new() })\n  eff(bag) cost(time <= 8, work <= 8, mem = 0)\n{\n  0\n}\n";
+    let out = text(&check(&program("unused-own", src)));
+    assert!(out.contains("E3003/LEAK"), "{out}");
+}
+
+#[test]
+fn the_materialised_value_does_not_stand_where_a_cap_is_expected() {
+    // `&clock` is a `&Fixed`, not a `&Cap[clock]`: the clause materialises a
+    // value, it does not mint the token (and the call around the provider
+    // trait is the leak the seventh rule names).
+    let src = format!(
+        "{CLOCK}pub fn tick(c: &Cap[clock]) -> u64\n  eff(clock) cost(time <= 1, work <= 1, mem = 0)\n{{\n  0u64\n}}\n\npub fn main() -> i64\n  provides(clock = Fixed {{ at: 5u64 }})\n  eff(clock) cost(time <= 8, work <= 8, mem = 0)\n{{\n  tick(&clock) as i64\n}}\n"
+    );
+    let out = text(&check(&program("not-a-cap", &src)));
+    assert!(out.contains("E2001/TYPE_MISMATCH"), "{out}");
+    assert!(out.contains("E3005/PROVIDER_LEAK"), "{out}");
 }

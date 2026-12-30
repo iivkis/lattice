@@ -387,7 +387,11 @@ pub struct Clauses {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Provide {
     pub kind: Ident,
-    pub provider: Path,
+    /// The provider construction (Block 8): an expression evaluated in the
+    /// root's scope at entry, its value bound under the kind's name for the
+    /// body. Was a bare type path until Block 8 — a clause that named the
+    /// type but constructed nothing.
+    pub value: Expr,
     pub span: Span,
 }
 

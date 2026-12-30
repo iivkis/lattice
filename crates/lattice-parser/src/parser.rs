@@ -3482,14 +3482,14 @@ impl Parser {
                         break;
                     };
                     self.expect(Punct::Eq);
-                    let Some(provider) = self.parse_path() else {
-                        self.skip_to_sync();
-                        break;
-                    };
+                    // Block 8: the clause carries a construction expression
+                    // (`provides(fs = mem(...))`), evaluated in the root's
+                    // scope at entry — not a bare type path.
+                    let value = self.parse_expr();
                     c.provides.push(Provide {
-                        span: start.join(provider.span),
+                        span: start.join(value.span),
                         kind,
-                        provider,
+                        value,
                     });
                     if !self.eat(Punct::Comma) {
                         break;

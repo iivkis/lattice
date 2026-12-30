@@ -313,9 +313,12 @@ pub struct ProvideContext<'a> {
 ///   second way to obtain a capability.
 /// - `PROVIDES_UNUSED` — the kind is not in the function's own `eff`. The clause
 ///   would serve nothing.
-/// - `UNPROVIDED` — no trait is marked `#[provider(k)]`, the named type does not
-///   implement it, or the trait itself asks for `&Cap[k]` (a provider with the
+/// - `UNPROVIDED` — no trait is marked `#[provider(k)]`, the construction's
+///   type does not implement it (checked at lowering, where the type is
+///   known), or the trait itself asks for `&Cap[k]` (a provider with the
 ///   token it provides could reach the real world).
+/// - `PROVIDER_VALUE` — the clause names a type instead of carrying the
+///   construction expression (Block 8).
 /// - `PROVIDER_LEAK` — the root reaches `k` around the provider: it calls
 ///   something whose declared effects contain `k` and that is not a method of the
 ///   provider trait. The token is the only door to the world (`effects.rs`
@@ -394,28 +397,41 @@ pub fn check_provides(decl: &FnDecl, ctx: &ProvideContext, out: &mut Vec<Diagnos
             );
             continue;
         };
-        let provider = entry
-            .provider
-            .segments
-            .last()
-            .map(|s| s.name.clone())
-            .unwrap_or_default();
-        if !ctx
-            .types
-            .trait_impls
-            .contains(&(trait_name.clone(), provider.clone()))
-        {
-            out.push(
-                Diagnostic::new(
-                    ErrorCode::Capability,
-                    entry.span,
-                    format!(
-                        "`{provider}` does not implement `{trait_name}`, the provider trait of `{kind}`"
-                    ),
-                )
-                .with_subcode("UNPROVIDED"),
-            );
-            continue;
+        // Block 8: the clause carries a construction expression. A bare
+        // path naming a type is the pre-Block-8 form — refused here, where
+        // the fix is obvious, instead of as an unknown name at lowering.
+        // Whether the value's type implements the trait is checked at
+        // lowering, where the expression's type is known.
+        if let ExprKind::Path { path, args } = &entry.value.kind {
+            if args.is_empty() {
+                if let Some(last) = path.segments.last().map(|s| s.name.as_str()) {
+                    let names_type = [&ctx.types.structs, &ctx.types.qualified_structs]
+                        .iter()
+                        .any(|map| {
+                            map.keys()
+                                .any(|k| k == last || k.ends_with(&format!("::{last}")))
+                        })
+                        || [&ctx.types.enums, &ctx.types.qualified_enums]
+                            .iter()
+                            .any(|map| {
+                                map.keys()
+                                    .any(|k| k == last || k.ends_with(&format!("::{last}")))
+                            });
+                    if names_type {
+                        out.push(
+                            Diagnostic::new(
+                                ErrorCode::Capability,
+                                entry.span,
+                                format!(
+                                    "`provides({kind} = {last})` names a type, not a value:                                      the clause carries the provider construction                                      (`provides({kind} = <expr of a `{trait_name}` type>)`),                                      evaluated in this root's scope at entry"
+                                ),
+                            )
+                            .with_subcode("PROVIDER_VALUE"),
+                        );
+                        continue;
+                    }
+                }
+            }
         }
         if let Some(methods) = ctx.types.trait_methods.get(trait_name) {
             for (method, sig) in methods {

@@ -537,22 +537,19 @@ fn core_program_hash(core: &lattice_ast::core::CoreProgram, providers: &[String]
 
 /// The provider set a program names (`docs/TESTABILITY.md` §2 rule 4):
 /// `kind=WrittenPath` per `provides` entry on any root, sorted and deduped.
-/// The spelling is the written path — conservative in the safe direction: two
-/// spellings of one provider hash differently rather than one provider
-/// hashing as another.
+/// The spelling is the written clause expression (Block 8) — conservative in
+/// the safe direction: two spellings of one provider hash differently rather
+/// than one provider hashing as another.
 fn provider_set(a: &pipeline::Analyzed) -> Vec<String> {
     fn collect(item: &lattice_ast::surface::Item, out: &mut Vec<String>) {
         match &item.kind {
             lattice_ast::surface::ItemKind::Fn(decl) => {
                 for p in &decl.clauses.provides {
-                    let path = p
-                        .provider
-                        .segments
-                        .iter()
-                        .map(|s| s.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    out.push(format!("{}={path}", p.kind.name));
+                    out.push(format!(
+                        "{}={}",
+                        p.kind.name,
+                        lattice_expand::lower::expr_text(&p.value)
+                    ));
                 }
             }
             lattice_ast::surface::ItemKind::Mod(m) => {
@@ -3614,38 +3611,35 @@ mod tests {
     fn the_provider_set_enters_the_program_hash_and_nothing_else_changes() {
         // Rule 4: two roots differing only in the provider they name are
         // different binaries. The bodies below are identical text except the
-        // clause, so with the set removed the hashes must agree — the set is
-        // the only difference — and with it, they must not.
-        // The body touches BOTH types identically: linking follows method
-        // calls, so a provider whose `Fs` impl is never called is not linked
-        // and the clause reads as "does not implement" — the bodies must not
-        // be the difference between the two programs.
+        // clause value, and both call the same method on the bound `fs`:
+        // linking follows method calls, so a provider whose `Fs` impl is
+        // never called is not linked and the clause reads as "does not
+        // implement" — the bodies must not be the difference.
+        // Block 8 puts the construction inside the clause, so the cores
+        // differ as well; the set is still recorded beside the hash (and
+        // beside the lockfile fingerprint) as `kind=<written expression>`.
         let with = |clause: &str| {
             format!(
-                "use std::sim::fs::Fs;\nuse std::sim::fs::file;\nuse std::sim::fs::mem;\nuse std::sim::fs::tmp_dir;\n\npub fn main() -> i64\n  {clause}\n  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)\n{{\n  let mut m = mem(file(\"a\", 1u64), file(\"b\", 1u64), file(\"c\", 1u64), file(\"d\", 1u64));\n  let mut t = tmp_dir();\n  let mut data: own Vec[u8] = Vec::new();\n  data.push(7u8);\n  let w1 = match m.write(\"x.txt\", &data) {{ Result::Ok(_) => 0u64, Result::Err(_) => 1u64 }};\n  let w2 = match t.write(\"y.txt\", &data) {{ Result::Ok(_) => 0u64, Result::Err(_) => 1u64 }};\n  data.free();\n  m.free();\n  t.free();\n  if w1 == 0u64 && w2 == 0u64 {{ 0 }} else {{ 1 }}\n}}\n"
+                "use std::sim::fs::Fs;\nuse std::sim::fs::file;\nuse std::sim::fs::mem;\nuse std::sim::fs::tmp_dir;\n\npub fn main() -> i64\n  {clause}\n  eff(fs) cost(time <= 65536, work <= 65536, mem <= 65536)\n{{\n  let mut data: own Vec[u8] = Vec::new();\n  data.push(7u8);\n  let w1 = match fs.write(\"x.txt\", &data) {{ Result::Ok(_) => 0u64, Result::Err(_) => 1u64 }};\n  data.free();\n  fs.free();\n  if w1 == 0u64 {{ 0 }} else {{ 1 }}\n}}\n"
             )
         };
         let a = pipeline::analyze(
             "a.lat",
-            &with("provides(fs = std::sim::fs::Mem)"),
+            &with("provides(fs = mem(file(\"a\", 1u64), file(\"b\", 1u64), file(\"c\", 1u64), file(\"d\", 1u64)))"),
             &pipeline::Options::default(),
         );
         let b = pipeline::analyze(
             "b.lat",
-            &with("provides(fs = std::sim::fs::TmpDir)"),
+            &with("provides(fs = tmp_dir())"),
             &pipeline::Options::default(),
         );
         assert!(a.diagnostics.is_empty(), "{:?}", a.diagnostics);
         assert!(b.diagnostics.is_empty(), "{:?}", b.diagnostics);
-        assert_eq!(provider_set(&a), vec!["fs=std::sim::fs::Mem".to_string()]);
         assert_eq!(
-            provider_set(&b),
-            vec!["fs=std::sim::fs::TmpDir".to_string()]
+            provider_set(&a),
+            vec!["fs=mem(file(\"a\", 1u64), file(\"b\", 1u64), file(\"c\", 1u64), file(\"d\", 1u64))".to_string()]
         );
-        assert_eq!(
-            core_program_hash(&a.core, &[]),
-            core_program_hash(&b.core, &[])
-        );
+        assert_eq!(provider_set(&b), vec!["fs=tmp_dir()".to_string()]);
         assert_ne!(
             core_program_hash(&a.core, &provider_set(&a)),
             core_program_hash(&b.core, &provider_set(&b))

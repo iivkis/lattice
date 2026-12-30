@@ -422,24 +422,23 @@ use std::sim::fs::file;
 use std::sim::fs::mem;
 
 pub fn main() -> i64
-  provides(fs = std::sim::fs::Mem)
-  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
-{
-  let m = mem(
+  provides(fs = mem(
     file("a.txt", 50u64),
     file("b.txt", 7u64),
     file("empty.txt", 0u64),
     file("big.txt", 4096u64)
-  );
-  let last = match m.read_at("a.txt", 49u64) {
+  ))
+  eff(fs) cost(time <= 64, work <= 64, mem <= 32)
+{
+  let last = match fs.read_at("a.txt", 49u64) {
     Result::Ok(b) => b,
     _ => 99u8,
   };
-  let past_the_end = match m.read_at("a.txt", 50u64) {
+  let past_the_end = match fs.read_at("a.txt", 50u64) {
     Result::Err(std::sim::fs::FsErr::Eof) => true,
     _ => false,
   };
-  drop_mem(m);
+  drop_mem(fs);
   if last == 0u8 && past_the_end { 0 } else { 1 }
 }
 "#)]
@@ -458,9 +457,11 @@ pub fn main() -> i64
     /// Give back a `Mem` table.
     ///
     /// `Mem` owns four vectors, so it is a one-shot value: a caller that is done
-    /// with it releases it, and this is the name to call. It is a function
-    /// because a program cannot spell a library type — only the `provides` clause
-    /// can, and that is a type position, not an expression.
+    /// with it releases it, and this is the name to call. Since Block 8 the
+    /// `provides` clause carries an expression, so a program can spell this
+    /// value wherever else its type is spellable; the function remains because
+    /// `drop_mem` is the release a materialised `fs` binding is given back
+    /// with, and one name for it keeps the leak check honest.
     #[example(r#"use std::sim::fs::drop_mem;
 use std::sim::fs::file;
 use std::sim::fs::mem;
@@ -755,23 +756,22 @@ pub fn main() -> i64
 use std::sim::fs::tmp_dir;
 
 pub fn main() -> i64
-  provides(fs = std::sim::fs::TmpDir)
+  provides(fs = tmp_dir())
   eff(fs) cost(time <= 1024, work <= 1024, mem <= 512)
 {
-  let mut t = tmp_dir();
   let mut data: own Vec[u8] = Vec::new();
   data.push(7u8);
   data.push(8u8);
-  let n = match t.write("a.txt", &data) {
+  let n = match fs.write("a.txt", &data) {
     Result::Ok(k) => k,
     Result::Err(_) => 0u64,
   };
-  let b = match t.read_at("a.txt", 1u64) {
+  let b = match fs.read_at("a.txt", 1u64) {
     Result::Ok(x) => x,
     Result::Err(_) => 0u8,
   };
   data.free();
-  t.free();
+  fs.free();
   if n == 2u64 && b == 8u8 { 0 } else { 1 }
 }
 "#)]
@@ -844,27 +844,26 @@ pub fn main() -> i64
 use std::sim::fs::trace;
 
 pub fn main() -> i64
-  provides(fs = std::sim::fs::Trace)
+  provides(fs = trace(42u64))
   eff(fs) cost(time <= 16384, work <= 16384, mem <= 16384)
 {
-  let mut t = trace(42u64);
   let mut data: own Vec[u8] = Vec::new();
   data.push(9u8);
-  match t.write("a.txt", &data) {
+  match fs.write("a.txt", &data) {
     Result::Ok(_) => {},
     Result::Err(_) => {},
   }
-  let size = match t.stat("a.txt") {
+  let size = match fs.stat("a.txt") {
     Result::Ok(s) => s.size,
     Result::Err(_) => 0u64,
   };
-  let n = t.seal();
-  let head = match t.log.get(0) {
+  let n = fs.seal();
+  let head = match fs.log.get(0) {
     Option::Some(b) => b == 76u8,
     _ => false,
   };
   data.free();
-  t.free();
+  fs.free();
   if size == 1u64 && n == 2u64 && head { 0 } else { 1 }
 }
 "#)]
