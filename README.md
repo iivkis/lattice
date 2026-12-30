@@ -1,10 +1,10 @@
 # LATTICE v3.0.6 — reference implementation
 
-> **Статус.** Реализация частичная: CLI — 4 команды полностью, 12 частично,
+> **Статус.** Реализация частичная: CLI — 5 команд полностью, 11 частично,
 > 0 отсутствуют. `lat mod`, `replay`, `lsp` и `conformance`
-> реализованы частично; статический аудит видит 53 из 59 кодов (6 объявлены names-only). Открытых расхождений со спекой —
+> реализованы частично; статический аудит видит 54 из 59 кодов (5 объявлены names-only). Открытых расхождений со спекой —
 > 51 открытой записи `DEVIATIONS.md` (7 «не сделано», 37 «частично», 7 «осознанно»)
-> при 77 закрытых. Классы тихих ошибок **executor'ов** закрыты:
+> при 79 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
 > не принимается молча: `unsafe`-форма, `unsafe fn` и региональные методы дают
@@ -57,7 +57,8 @@ language for both ends: validated C-ABI binds at the bottom, and — instead of 
 new syntax for HTML/CSS — a typed UI library whose layout invariants are
 obligations, delivered to a browser as `.latb` with an IDL-checked host ABI (the
 direction, not shipped: one binary format and a host that grants rights, D-95;
-and no suspension driver yet, D-104).
+the suspension driver itself landed — strands, `task::scope` nursery, D-104
+closed 2026-12-30).
 The language's own boundary is checked, not just declared: `lat audit-repo`
 runs `language-purity`, which requires the four crates §0.1(5) calls pure
 (`lattice-ast`, `lattice-parser`, `lattice-core`, `lattice-lir`) to contain
@@ -202,6 +203,18 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 
 - [`docs/design/DIRECTION.md`](docs/design/DIRECTION.md) — why the language is shaped this way,
   the rules that follow from it, and the order of work (D-70/D-71/D-72 first).
+- [`docs/design/COST-AUTO.md`](docs/design/COST-AUTO.md) — synthesized cost bounds
+  everywhere (author decision, 2026-12-30): an omitted dimension or `<= auto`
+  is derived worst-path over the lowered CFG, materialised into `CoreFn.cost`
+  before `#H`, and refused (`E4008`) at a contract boundary when it cannot be
+  derived; Phases A–C landed (scaled literals and `--sizes`, synthesis of
+  `time`/`work`/`mem`, the opt-in `span` critical-path dimension, and the §4.7
+  `mem` peak algebra over the container capacity policy).
+- [`docs/design/ASYNC.md`](docs/design/ASYNC.md) — strands, not futures: the
+  surface `async`/`await`/`Future` was removed (D-104, `E1002/ASYNC_REMOVED`);
+  suspension is an effect called directly in direct style, and concurrency is
+  born only in a `task::scope` nursery. Driver, nursery and the native poll
+  protocol landed 2026-12-30.
 - [`STATUS.md`](STATUS.md) — what works and on what evidence, claim by claim.
 - [`DEVIATIONS.md`](DEVIATIONS.md) — every known gap against the spec, stated;
   the index at the top is checked against the entries by `tests/deviations.rs`.
@@ -223,7 +236,7 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
 - [`docs/tools/DIAGNOSTICS.md`](docs/tools/DIAGNOSTICS.md) — every error code: what it
   enforces and the move that satisfies it (generated from
   `lattice-tool/src/explain.rs`, pinned by `tests/docs.rs`).
-- [`docs/tools/DEBUGGING.md`](docs/tools/DEBUGGING.md) — the eleven `LAT_*` switches
+- [`docs/tools/DEBUGGING.md`](docs/tools/DEBUGGING.md) — the twelve `LAT_*` switches
   and exactly what each prints.
 - [`docs/perf/BENCH.md`](docs/perf/BENCH.md) — VM against native and against a JavaScript
   engine, measured: the nine programs in `scripts/bench/`, the harnesses
@@ -274,8 +287,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   certify (Model–Msg–update–view) and a check per work item.
 - [`docs/design/AI.md`](docs/design/AI.md) — what "AI" is as a statement about a program: a
   term whose cost, symmetry and derivative structure can be checked before a run.
-  It measures the three pillars against this tree today — the cost clause parses
-  and is not proved, quantified properties hold only over the arithmetic
+  It measures the three pillars against this tree today — the cost clause is
+  checked for growth, against constant minima, and synthesized where omitted
+  (COST-AUTO; symbolic declared bounds are still judged by mention outside
+  trait fitting), quantified properties hold only over the arithmetic
   fragment, and the differentiation crate has no pipeline stage — and it sets the
   four stages that would make the claim checkable.
 - [`docs/perf/JIT.md`](docs/perf/JIT.md) — which kind of JIT this architecture can

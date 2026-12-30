@@ -1,14 +1,14 @@
 # Debug switches
 
-The compiler has eleven environment switches. They print to **stderr**, are off
+The compiler has twelve environment switches. They print to **stderr**, are off
 unless set, and nothing in the repository machine-reads their output: they are
 for a person reading a transcript, not part of the CLI, JSON or §16 surface. No
 diagnostic, exit code or gate result depends on them.
 
 Set the variable to any non-empty value; `LAT_DUMP_CORE=` (empty) counts as off.
 The switches are read where they act — `lattice_ast::debug::dump("…")`,
-`lattice_ast::debug::switches()` and `stats()`, plus `LAT_JIT`/`LAT_JIT_STATS`
-in `lattice-vm` — and this table is the whole set.
+`lattice_ast::debug::switches()` and `stats()`, plus `LAT_JIT`/`LAT_JIT_STATS`/
+`LAT_SLICE` in `lattice-vm` — and this table is the whole set.
 
 **The environment is read once.** A switch is process configuration, not a
 property of an instruction, and reading one is `std::env::var_os` — on Unix a
@@ -33,6 +33,7 @@ cached switch cannot disagree with the environment it was read from.
 | `LAT_STATS` | instruction counts per §15.1 opcode family, region entries, calls, frame width, and the runtime builtins by name; `LAT_STATS=2` also times each family | `lattice-vm`, printed by `lat run` |
 | `LAT_JIT` | nothing; the second executor is on by default for every region that has a plan (`docs/perf/JIT.md`). `LAT_JIT=0` turns it off and leaves the interpreter — the oracle every comparison is measured against | `lattice-vm` |
 | `LAT_JIT_STATS` | regions entered in machine code, steps executed there, edges, returns, traps, and the plans `compile` refused | `lattice-vm`, printed by `lat run` |
+| `LAT_SLICE` | nothing printed; bounds poll segments to `F` steps between loop back-edges (certified slicing, D-104). Unset: no slicing | `lattice-vm` |
 
 A dump is a debugging aid, not evidence: §16 conformance is measured by
 `lat conformance`, and these switches cannot change its verdict.
