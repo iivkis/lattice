@@ -7,6 +7,8 @@
 
 pub type OptionU64 = Option[u64];
 pub type OptionU32 = Option[u32];
+pub type OptionU16 = Option[u16];
+pub type OptionU8 = Option[u8];
 
 /// Whether `n` is even.
 #[example(r#"use core::numeric::is_even;
@@ -584,5 +586,417 @@ pub fn saturating_mul_u32(a: u32, b: u32) -> u32
   match checked_mul_u32(a, b) {
     Some(v) => v,
     None => U32_MAX,
+  }
+}
+
+// -- the same nine functions at width `u16` ---------------------------------
+//
+// §12.2 lists the modes once, without a width; the surface has no overloading, so
+// each width is its own nine functions and the suffix says which. `u16`
+// completes the width set (D-01.6): every branch below is the `u64` argument
+// with the constant changed, except the multiplication: 16 steps instead
+// of 64, and the boundary is `U16_MAX`.
+
+/// `2^16 - 1`, the largest `u16`: this section's boundary, named like
+/// `U64_MAX`.
+pub const U16_MAX: u16 = 65535u16;
+
+/// `a + b` modulo `2^16`.
+#[example(r#"use core::numeric::wrapping_add_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_add_u16(65535u16, 1u16) == 0u16 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_add_u16(a: u16, b: u16) -> u16
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > U16_MAX - b { a - (U16_MAX - b) - 1u16 } else { a + b }
+}
+
+/// `a - b` modulo `2^16`.
+#[example(r#"use core::numeric::wrapping_sub_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_sub_u16(0u16, 1u16) == 65535u16 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_sub_u16(a: u16, b: u16) -> u16
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a >= b { a - b } else { U16_MAX - (b - a - 1u16) }
+}
+
+/// `a * b` modulo `2^16`, by double-and-add over the 16 bits of the type.
+#[example(r#"use core::numeric::wrapping_mul_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_mul_u16(65535u16, 2u16) == 65534u16 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_mul_u16(a: u16, b: u16) -> u16
+  requires true
+  ensures true
+  eff() cost(time <= 1024, work <= 1024, mem = 0)
+{
+  fold (i = 0u64, r = 0u16, x = a, y = b)
+    meas(16u64 - i, LINEAR) inv(i <= 16u64) init by lia
+  {
+    if i < 16u64 {
+      next i = i + 1u64,
+           r = if (y & 1u16) == 1u16 { wrapping_add_u16(r, x) } else { r },
+           x = if (y >> 1u16) == 0u16 { x } else { wrapping_add_u16(x, x) },
+           y = y >> 1u16;
+    } else { done r; }
+  }
+}
+
+/// `Some(a + b)`, or `None` when the sum does not fit `u16`.
+#[example(r#"use core::numeric::checked_add_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_add_u16(65535u16, 1u16) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_add_u16(a: u16, b: u16) -> OptionU16
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > U16_MAX - b { None } else { Some(a + b) }
+}
+
+/// `Some(a - b)`, or `None` when the difference would be negative.
+#[example(r#"use core::numeric::checked_sub_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_sub_u16(1u16, 2u16) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_sub_u16(a: u16, b: u16) -> OptionU16
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a < b { None } else { Some(a - b) }
+}
+
+/// `Some(a * b)`, or `None` when the product does not fit `u16`. Same
+/// double-and-add as `wrapping_mul_u16` with the `ok` accumulator of the `u64`
+/// version.
+#[example(r#"use core::numeric::checked_mul_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_mul_u16(256u16, 256u16) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_mul_u16(a: u16, b: u16) -> OptionU16
+  requires true
+  ensures true
+  eff() cost(time <= 1024, work <= 1024, mem = 0)
+{
+  fold (i = 0u64, r = 0u16, x = a, y = b, ok = 1u16)
+    meas(16u64 - i, LINEAR) inv(i <= 16u64) init by lia
+  {
+    if i < 16u64 {
+      next i = i + 1u64,
+           r = if (y & 1u16) == 1u16 {
+                 if r <= U16_MAX - x { r + x } else { r }
+               } else { r },
+           ok = if (y & 1u16) == 1u16 {
+                  if r > U16_MAX - x { 0u16 } else { ok }
+                } else if (y >> 1u16) != 0u16 {
+                  if x > U16_MAX - x { 0u16 } else { ok }
+                } else { ok },
+           x = if (y >> 1u16) == 0u16 {
+                 x
+               } else if x > U16_MAX - x { x } else { x + x },
+           y = y >> 1u16;
+    } else { done if ok == 1u16 { Some(r) } else { None }; }
+  }
+}
+
+/// `a + b`, or `U16_MAX` when the sum does not fit.
+#[example(r#"use core::numeric::saturating_add_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_add_u16(65535u16, 1u16) == 65535u16 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_add_u16(a: u16, b: u16) -> u16
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > U16_MAX - b { U16_MAX } else { a + b }
+}
+
+/// `a - b`, or `0u16` when the difference would be negative.
+#[example(r#"use core::numeric::saturating_sub_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_sub_u16(1u16, 2u16) == 0u16 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_sub_u16(a: u16, b: u16) -> u16
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a >= b { a - b } else { 0u16 }
+}
+
+/// `a * b`, or `U16_MAX` when the product does not fit.
+#[example(r#"use core::numeric::saturating_mul_u16;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_mul_u16(65535u16, 2u16) == 65535u16 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_mul_u16(a: u16, b: u16) -> u16
+  requires true
+  ensures true
+  eff() cost(time <= 1025, work <= 1025, mem = 0)
+{
+  match checked_mul_u16(a, b) {
+    Some(v) => v,
+    None => U16_MAX,
+  }
+}
+
+// -- the same nine functions at width `u8` ---------------------------------
+//
+// §12.2 lists the modes once, without a width; the surface has no overloading, so
+// each width is its own nine functions and the suffix says which. `u8`
+// completes the width set (D-01.6): every branch below is the `u64` argument
+// with the constant changed, except the multiplication: 8 steps instead
+// of 64, and the boundary is `U8_MAX`.
+
+/// `2^8 - 1`, the largest `u8`: this section's boundary, named like
+/// `U64_MAX`.
+pub const U8_MAX: u8 = 255u8;
+
+/// `a + b` modulo `2^8`.
+#[example(r#"use core::numeric::wrapping_add_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_add_u8(255u8, 1u8) == 0u8 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_add_u8(a: u8, b: u8) -> u8
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > U8_MAX - b { a - (U8_MAX - b) - 1u8 } else { a + b }
+}
+
+/// `a - b` modulo `2^8`.
+#[example(r#"use core::numeric::wrapping_sub_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_sub_u8(0u8, 1u8) == 255u8 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_sub_u8(a: u8, b: u8) -> u8
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a >= b { a - b } else { U8_MAX - (b - a - 1u8) }
+}
+
+/// `a * b` modulo `2^8`, by double-and-add over the 8 bits of the type.
+#[example(r#"use core::numeric::wrapping_mul_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if wrapping_mul_u8(255u8, 2u8) == 254u8 { 0 } else { 1 }
+}
+"#)]
+pub fn wrapping_mul_u8(a: u8, b: u8) -> u8
+  requires true
+  ensures true
+  eff() cost(time <= 512, work <= 512, mem = 0)
+{
+  fold (i = 0u64, r = 0u8, x = a, y = b)
+    meas(8u64 - i, LINEAR) inv(i <= 8u64) init by lia
+  {
+    if i < 8u64 {
+      next i = i + 1u64,
+           r = if (y & 1u8) == 1u8 { wrapping_add_u8(r, x) } else { r },
+           x = if (y >> 1u8) == 0u8 { x } else { wrapping_add_u8(x, x) },
+           y = y >> 1u8;
+    } else { done r; }
+  }
+}
+
+/// `Some(a + b)`, or `None` when the sum does not fit `u8`.
+#[example(r#"use core::numeric::checked_add_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_add_u8(255u8, 1u8) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_add_u8(a: u8, b: u8) -> OptionU8
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > U8_MAX - b { None } else { Some(a + b) }
+}
+
+/// `Some(a - b)`, or `None` when the difference would be negative.
+#[example(r#"use core::numeric::checked_sub_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_sub_u8(1u8, 2u8) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_sub_u8(a: u8, b: u8) -> OptionU8
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a < b { None } else { Some(a - b) }
+}
+
+/// `Some(a * b)`, or `None` when the product does not fit `u8`. Same
+/// double-and-add as `wrapping_mul_u8` with the `ok` accumulator of the `u64`
+/// version.
+#[example(r#"use core::numeric::checked_mul_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  match checked_mul_u8(16u8, 16u8) {
+    Some(_) => 1,
+    None => 0,
+  }
+}
+"#)]
+pub fn checked_mul_u8(a: u8, b: u8) -> OptionU8
+  requires true
+  ensures true
+  eff() cost(time <= 512, work <= 512, mem = 0)
+{
+  fold (i = 0u64, r = 0u8, x = a, y = b, ok = 1u8)
+    meas(8u64 - i, LINEAR) inv(i <= 8u64) init by lia
+  {
+    if i < 8u64 {
+      next i = i + 1u64,
+           r = if (y & 1u8) == 1u8 {
+                 if r <= U8_MAX - x { r + x } else { r }
+               } else { r },
+           ok = if (y & 1u8) == 1u8 {
+                  if r > U8_MAX - x { 0u8 } else { ok }
+                } else if (y >> 1u8) != 0u8 {
+                  if x > U8_MAX - x { 0u8 } else { ok }
+                } else { ok },
+           x = if (y >> 1u8) == 0u8 {
+                 x
+               } else if x > U8_MAX - x { x } else { x + x },
+           y = y >> 1u8;
+    } else { done if ok == 1u8 { Some(r) } else { None }; }
+  }
+}
+
+/// `a + b`, or `U8_MAX` when the sum does not fit.
+#[example(r#"use core::numeric::saturating_add_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_add_u8(255u8, 1u8) == 255u8 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_add_u8(a: u8, b: u8) -> u8
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a > U8_MAX - b { U8_MAX } else { a + b }
+}
+
+/// `a - b`, or `0u8` when the difference would be negative.
+#[example(r#"use core::numeric::saturating_sub_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_sub_u8(1u8, 2u8) == 0u8 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_sub_u8(a: u8, b: u8) -> u8
+  requires true
+  ensures true
+  eff() cost(time <= 8, work <= 8, mem = 0)
+{
+  if a >= b { a - b } else { 0u8 }
+}
+
+/// `a * b`, or `U8_MAX` when the product does not fit.
+#[example(r#"use core::numeric::saturating_mul_u8;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 8, work <= 8, mem <= 8)
+{
+  if saturating_mul_u8(255u8, 2u8) == 255u8 { 0 } else { 1 }
+}
+"#)]
+pub fn saturating_mul_u8(a: u8, b: u8) -> u8
+  requires true
+  ensures true
+  eff() cost(time <= 513, work <= 513, mem = 0)
+{
+  match checked_mul_u8(a, b) {
+    Some(v) => v,
+    None => U8_MAX,
   }
 }

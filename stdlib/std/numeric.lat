@@ -98,6 +98,43 @@ pub fn gcd(x: u64, y: u64) -> u64
   }
 }
 
+/// Extended greatest common divisor by subtraction: `(g, s, t)` with
+/// `g = gcd(x, y)` and `s * x + t * y = g` (§12.1 `egcd`).
+///
+/// The same subtraction walk as `gcd`, carrying the Bézout coefficients of
+/// both remainders: when `a` is replaced by `a - b`, its coefficients take
+/// `sa - sb`, `ta - tb`. The measure is again `a + b`. Coefficients are
+/// `i64`, so the domain is bounded by `i64::MAX` — beyond it a Bézout
+/// coefficient need not fit the type at all (`|s| <= y / g`), and the
+/// `requires` says so instead of letting the checked subtraction trap.
+/// (`%`-based Euclid would need the nonlinear remainder axioms of D-01.6;
+/// subtraction needs none, at a linear-in-value cost, stated.)
+#[example(r#"use std::numeric::egcd;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
+{
+  let (g, s, t) = egcd(30u64, 18u64);
+  if g == 6u64 && s == 2i64 && t == -3i64 { 0 } else { 1 }
+}
+"#)]
+pub fn egcd(x: u64, y: u64) -> (u64, i64, i64)
+  requires x >= 1
+  requires y >= 1
+  requires x <= 9223372036854775807
+  requires y <= 9223372036854775807
+  ensures true
+  eff() cost(time <= 16 * (x + y), work <= 16 * (x + y), mem = 0)
+{
+  fold (a = x, b = y, sa = 1i64, ta = 0i64, sb = 0i64, tb = 1i64)
+    meas(a + b, LINEAR) inv(a >= 1 && b >= 1) init by lia
+  {
+    if a > b { next a = a - b, b = b, sa = sa - sb, ta = ta - tb, sb = sb, tb = tb; }
+    else if b > a { next a = a, b = b - a, sa = sa, ta = ta, sb = sb - sa, tb = tb - ta; }
+    else { done (a, sa, ta); }
+  }
+}
+
 /// `n!` for `n <= 12`.  Like `pow10`, this uses an exhaustive table so the
 /// public function remains inside the verified fragment without weakening its
 /// checked-arithmetic obligations.

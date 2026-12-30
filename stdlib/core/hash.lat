@@ -52,6 +52,60 @@ pub fn fnv1a32(bytes: &[u8]) -> u32
   }
 }
 
+/// One reflected CRC-32 byte step (§12.1 `crc32`): the byte enters the low
+/// eight bits, then eight shift-and-conditionally-xor rounds against the
+/// reflected polynomial `0xEDB88320` walk it through the register.
+#[example(r#"use core::hash::crc32_byte;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
+{
+  if crc32_byte(0u32, 49u8) == 1373503546u32 { 0 } else { 1 }
+}
+"#)]
+pub fn crc32_byte(crc: u32, byte: u8) -> u32
+  requires true
+  ensures true
+  eff() cost(time <= 192, work <= 192, mem = 0)
+{
+  fold (j = 0u64, x = crc ^ (byte as u32))
+    meas(8u64 - j, LINEAR) inv(j <= 8u64) init by lia
+  {
+    if j < 8u64 {
+      next j = j + 1u64,
+           x = if (x & 1u32) == 1u32 { (x >> 1u32) ^ 3988292384u32 } else { x >> 1u32 };
+    } else { done x; }
+  }
+}
+
+/// CRC-32 (IEEE 802.3, reflected) of `bytes` (§12.1: "`fnv1a32`, `crc32`,
+/// `sha256` … pure Rust in `core`").
+///
+/// Initial register all ones, final xor all ones, so the empty input answers
+/// `0` and `"123456789"` answers `0xCBF43926` — the catalogue check value.
+#[example(r#"use core::hash::crc32;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 64, work <= 64, mem <= 8)
+{
+  let digits: Arr[u8, 9] = [49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8];
+  if crc32(&digits[0..9]) == 3421780262u32 { 0 } else { 1 }
+}
+"#)]
+pub fn crc32(bytes: &[u8]) -> u32
+  requires true
+  ensures true
+  eff() cost(time <= 256 * (bytes.len() + 1), work <= 256 * (bytes.len() + 1), mem = 0)
+{
+  fold (i = 0u64, crc = 4294967295u32)
+    meas(bytes.len() - i, LINEAR) inv(i <= bytes.len()) init by lia
+  {
+    if i < bytes.len() {
+      next i = i + 1u64, crc = crc32_byte(crc, bytes[i]);
+    } else { done crc ^ 4294967295u32; }
+  }
+}
+
 /// `K[t]`, the round constant of round `t` (§12.1 `sha256`).
 ///
 /// A `match` rather than an `Arr[u32, 64]`: the round loop's index is a loop
