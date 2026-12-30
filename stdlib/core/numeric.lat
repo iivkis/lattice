@@ -20,8 +20,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn is_even(n: u64) -> bool
-  requires true
-  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n % 2 == 0
@@ -37,8 +35,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn is_odd(n: u64) -> bool
-  requires true
-  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n % 2 == 1
@@ -54,8 +50,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn half(n: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n / 2
@@ -71,8 +65,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn last_digit(n: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 2, work <= 2, mem = 0)
 {
   n % 10
@@ -97,7 +89,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn abs_diff(a: u64, b: u64) -> u64
-  requires true
   ensures ret <= a + b
   ensures ret + a >= b
   ensures ret + b >= a
@@ -117,7 +108,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 pub fn mid(lo: usize, hi: usize) -> usize
   requires lo <= hi
-  ensures true
   eff() cost(time <= 7, work <= 7, mem = 0)
 {
   lo + (hi - lo) / 2
@@ -133,8 +123,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn min_u64(a: u64, b: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 1, work <= 1, mem = 0)
 {
   if a < b { a } else { b }
@@ -150,8 +138,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn max_u64(a: u64, b: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 1, work <= 1, mem = 0)
 {
   if a > b { a } else { b }
@@ -191,8 +177,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_add_u64(a: u64, b: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U64_MAX - b { a - (U64_MAX - b) - 1u64 } else { a + b }
@@ -208,8 +192,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_sub_u64(a: u64, b: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { U64_MAX - (b - a - 1u64) }
@@ -230,8 +212,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_mul_u64(a: u64, b: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 4096, work <= 4096, mem = 0)
 {
   fold (i = 0u64, r = 0u64, x = a, y = b)
@@ -259,8 +239,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_add_u64(a: u64, b: u64) -> OptionU64
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U64_MAX - b { None } else { Some(a + b) }
@@ -279,8 +257,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_sub_u64(a: u64, b: u64) -> OptionU64
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a < b { None } else { Some(a - b) }
@@ -303,8 +279,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_mul_u64(a: u64, b: u64) -> OptionU64
-  requires true
-  ensures true
   eff() cost(time <= 4096, work <= 4096, mem = 0)
 {
   fold (i = 0u64, r = 0u64, x = a, y = b, ok = 1u64)
@@ -338,8 +312,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_add_u64(a: u64, b: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U64_MAX - b { U64_MAX } else { a + b }
@@ -355,8 +327,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_sub_u64(a: u64, b: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { 0u64 }
@@ -373,8 +343,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_mul_u64(a: u64, b: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 4097, work <= 4097, mem = 0)
 {
   match checked_mul_u64(a, b) {
@@ -405,8 +373,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_add_u32(a: u32, b: u32) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U32_MAX - b { a - (U32_MAX - b) - 1u32 } else { a + b }
@@ -422,8 +388,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_sub_u32(a: u32, b: u32) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { U32_MAX - (b - a - 1u32) }
@@ -439,8 +403,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_mul_u32(a: u32, b: u32) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 2048, work <= 2048, mem = 0)
 {
   fold (i = 0u64, r = 0u32, x = a, y = b)
@@ -468,8 +430,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_add_u32(a: u32, b: u32) -> OptionU32
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U32_MAX - b { None } else { Some(a + b) }
@@ -488,8 +448,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_sub_u32(a: u32, b: u32) -> OptionU32
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a < b { None } else { Some(a - b) }
@@ -510,8 +468,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_mul_u32(a: u32, b: u32) -> OptionU32
-  requires true
-  ensures true
   eff() cost(time <= 2048, work <= 2048, mem = 0)
 {
   fold (i = 0u64, r = 0u32, x = a, y = b, ok = 1u32)
@@ -545,8 +501,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_add_u32(a: u32, b: u32) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U32_MAX - b { U32_MAX } else { a + b }
@@ -562,8 +516,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_sub_u32(a: u32, b: u32) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { 0u32 }
@@ -579,8 +531,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_mul_u32(a: u32, b: u32) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 2049, work <= 2049, mem = 0)
 {
   match checked_mul_u32(a, b) {
@@ -611,8 +561,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_add_u16(a: u16, b: u16) -> u16
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U16_MAX - b { a - (U16_MAX - b) - 1u16 } else { a + b }
@@ -628,8 +576,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_sub_u16(a: u16, b: u16) -> u16
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { U16_MAX - (b - a - 1u16) }
@@ -645,8 +591,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_mul_u16(a: u16, b: u16) -> u16
-  requires true
-  ensures true
   eff() cost(time <= 1024, work <= 1024, mem = 0)
 {
   fold (i = 0u64, r = 0u16, x = a, y = b)
@@ -674,8 +618,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_add_u16(a: u16, b: u16) -> OptionU16
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U16_MAX - b { None } else { Some(a + b) }
@@ -694,8 +636,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_sub_u16(a: u16, b: u16) -> OptionU16
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a < b { None } else { Some(a - b) }
@@ -716,8 +656,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_mul_u16(a: u16, b: u16) -> OptionU16
-  requires true
-  ensures true
   eff() cost(time <= 1024, work <= 1024, mem = 0)
 {
   fold (i = 0u64, r = 0u16, x = a, y = b, ok = 1u16)
@@ -751,8 +689,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_add_u16(a: u16, b: u16) -> u16
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U16_MAX - b { U16_MAX } else { a + b }
@@ -768,8 +704,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_sub_u16(a: u16, b: u16) -> u16
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { 0u16 }
@@ -785,8 +719,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_mul_u16(a: u16, b: u16) -> u16
-  requires true
-  ensures true
   eff() cost(time <= 1025, work <= 1025, mem = 0)
 {
   match checked_mul_u16(a, b) {
@@ -817,8 +749,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_add_u8(a: u8, b: u8) -> u8
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U8_MAX - b { a - (U8_MAX - b) - 1u8 } else { a + b }
@@ -834,8 +764,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_sub_u8(a: u8, b: u8) -> u8
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { U8_MAX - (b - a - 1u8) }
@@ -851,8 +779,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn wrapping_mul_u8(a: u8, b: u8) -> u8
-  requires true
-  ensures true
   eff() cost(time <= 512, work <= 512, mem = 0)
 {
   fold (i = 0u64, r = 0u8, x = a, y = b)
@@ -880,8 +806,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_add_u8(a: u8, b: u8) -> OptionU8
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U8_MAX - b { None } else { Some(a + b) }
@@ -900,8 +824,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_sub_u8(a: u8, b: u8) -> OptionU8
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a < b { None } else { Some(a - b) }
@@ -922,8 +844,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn checked_mul_u8(a: u8, b: u8) -> OptionU8
-  requires true
-  ensures true
   eff() cost(time <= 512, work <= 512, mem = 0)
 {
   fold (i = 0u64, r = 0u8, x = a, y = b, ok = 1u8)
@@ -957,8 +877,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_add_u8(a: u8, b: u8) -> u8
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a > U8_MAX - b { U8_MAX } else { a + b }
@@ -974,8 +892,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_sub_u8(a: u8, b: u8) -> u8
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   if a >= b { a - b } else { 0u8 }
@@ -991,8 +907,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn saturating_mul_u8(a: u8, b: u8) -> u8
-  requires true
-  ensures true
   eff() cost(time <= 513, work <= 513, mem = 0)
 {
   match checked_mul_u8(a, b) {

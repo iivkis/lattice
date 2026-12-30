@@ -18,7 +18,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 pub fn pow10(n: u32) -> u64
   requires n <= 19
-  ensures true
   eff() cost(time <= 2 * (n + 1), work <= 2 * (n + 1), mem = 0)
 {
   match n {
@@ -60,8 +59,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn sum_to(n: u32) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
 {
   // `acc <= (2^32-1)*i` is preserved because the guard gives `i < n`.
@@ -88,7 +85,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub fn gcd(x: u64, y: u64) -> u64
   requires x >= 1
   requires y >= 1
-  ensures true
   eff() cost(time <= 8 * (x + y), work <= 8 * (x + y), mem = 0)
 {
   fold (a = x, b = y) meas(a + b, LINEAR) inv(a >= 1 && b >= 1) init by lia {
@@ -123,7 +119,6 @@ pub fn egcd(x: u64, y: u64) -> (u64, i64, i64)
   requires y >= 1
   requires x <= 9223372036854775807
   requires y <= 9223372036854775807
-  ensures true
   eff() cost(time <= 16 * (x + y), work <= 16 * (x + y), mem = 0)
 {
   fold (a = x, b = y, sa = 1i64, ta = 0i64, sb = 0i64, tb = 1i64)
@@ -148,7 +143,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 pub fn factorial(n: u32) -> u64
   requires n <= 12
-  ensures true
   eff() cost(time <= 4 * (n + 1), work <= 4 * (n + 1), mem = 0)
 {
   match n {
@@ -192,8 +186,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn popcount(x: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 512, work <= 512, mem = 0)
 {
   fold (i = 0u64, acc = 0u64)
@@ -214,8 +206,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn clz(x: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 512, work <= 512, mem = 0)
 {
   // `seen` is the first one-bit: `n` counts the zeros before it, and after it
@@ -243,8 +233,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn ctz(x: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 512, work <= 512, mem = 0)
 {
   fold (i = 0u64, n = 0u64, seen = 0u64)
@@ -273,8 +261,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn bitlen(x: u64) -> u64
-  requires true
-  ensures true
   eff() cost(time <= 520, work <= 520, mem = 0)
 {
   64u64 - clz(x)
@@ -294,7 +280,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 "#)]
 pub fn pow2(n: u64) -> u64
   requires n < 64u64
-  ensures true
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   1u64 << n

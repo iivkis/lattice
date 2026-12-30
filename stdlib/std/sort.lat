@@ -9,7 +9,6 @@
 pub fn swap_at(a: Arr[u32, n], i: usize, j: usize, n: usize) -> Arr[u32, n]
   requires i < n
   requires j < n
-  ensures true
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   let vi = a[i];
@@ -20,7 +19,6 @@ pub fn swap_at(a: Arr[u32, n], i: usize, j: usize, n: usize) -> Arr[u32, n]
 /// Smallest index in `[from, n)` of the smallest value there.
 pub fn argmin(a: Arr[u32, n], from: usize, n: usize) -> (Arr[u32, n], usize)
   requires from < n
-  ensures true
   eff() cost(time <= 6 * (n + 1), work <= 6 * (n + 1), mem = 0)
 {
   fold (j = from, m = from, b = a) meas(n - j, LINEAR) inv(j <= n && m < n) init by lia {
@@ -37,8 +35,6 @@ pub fn argmin(a: Arr[u32, n], from: usize, n: usize) -> (Arr[u32, n], usize)
 /// (`result.1 < n`) is not something this verifier discharges, whereas the inner
 /// loop's invariant `m < n` is, and that is what makes `swap_at` in bounds.
 pub fn selection_sort(a: Arr[u32, n], n: usize) -> Arr[u32, n]
-  requires true
-  ensures true
   eff() cost(time <= 16 * (n + 1) * (n + 1), work <= 16 * (n + 1) * (n + 1), mem = 0)
 {
   fold (i = 0, arr = a) meas(n - i, LINEAR) inv(i <= n) init by lia {

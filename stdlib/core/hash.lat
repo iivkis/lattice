@@ -203,8 +203,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn fnv1a32(bytes: &[u8]) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 8 * (bytes.len() + 1), work <= 8 * (bytes.len() + 1), mem = 0)
 {
   fold (i = 0u64, h = 2166136261u32)
@@ -229,8 +227,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn crc32_byte(crc: u32, byte: u8) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 192, work <= 192, mem = 0)
 {
   fold (j = 0u64, x = crc ^ (byte as u32))
@@ -258,8 +254,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn crc32(bytes: &[u8]) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 256 * (bytes.len() + 1), work <= 256 * (bytes.len() + 1), mem = 0)
 {
   fold (i = 0u64, crc = 4294967295u32)
@@ -288,8 +282,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 "#)]
 pub fn sha256_k(t: u64) -> u32
-  requires true
-  ensures true
   eff() cost(time <= 4, work <= 4, mem = 0)
 {
   match t {
@@ -385,7 +377,6 @@ pub fn sha256_k(t: u64) -> u32
 /// `(len + 72) >> 6` — `len + 9` rounded up to a multiple of 64.
 pub fn sha256(bytes: &[u8]) -> Arr[u8, 32]
   requires bytes.len() <= 72057594037927935u64
-  ensures true
   eff() cost(time <= 8192 * (bytes.len() + 72), work <= 8192 * (bytes.len() + 72), mem <= 512)
 {
   let total = bytes.len();
@@ -530,7 +521,6 @@ pub fn main(cap: &Cap[stdio]) -> i64
 pub fn sha256_word(bytes: &[u8], i: u64) -> u32
   requires i < 8u64
   requires bytes.len() <= 72057594037927935u64
-  ensures true
   eff() cost(time <= 8192 * (bytes.len() + 72), work <= 8192 * (bytes.len() + 72), mem <= 512)
 {
   let d = sha256(bytes);

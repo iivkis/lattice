@@ -4,8 +4,6 @@
 
 #[test]
 pub fn arithmetic() -> bool
-  requires true
-  ensures true
   eff() cost(time <= 6, work <= 6, mem = 0)
 {
   let a = 3u64;
@@ -15,8 +13,6 @@ pub fn arithmetic() -> bool
 
 #[test]
 pub fn text() -> bool
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   let mut s: own String = String::new();
@@ -28,8 +24,6 @@ pub fn text() -> bool
 
 #[test]
 pub fn bytes() -> bool
-  requires true
-  ensures true
   eff() cost(time <= 8, work <= 8, mem = 0)
 {
   let mut v: own Vec[u64] = Vec::new();
