@@ -25,28 +25,6 @@ support для старого поведения.
 примитивы и функционал реализуются только при корректной интеграции с
 архитектурой `lattice`.
 
-## context-mode MCP — обязательно
-
-Для Arena AI установи и проверь пакеты (нужен Node ≥24.15.0):
-```sh
-npx -y -p node@24.15.0 -p context-mode@2.2.24 context-mode --version
-```
-Добавь в MCP-конфигурацию Arena AI stdio-сервер `context-mode`
-с `cwd=/home/user/lattice` и командой:
-```sh
-npx -y -p node@24.15.0 -p context-mode@2.2.24 context-mode server --agent codex
-```
-Сделай MCP `initialize`/`tools/list`, затем обязательно проиндексируй проект:
-```text
-ctx_index({path:"/home/user/lattice"})
-```
-При разработке обязательно используй `ctx_search` для поиска по коду и
-документации, а `ctx_execute`/`ctx_batch` — для больших выводов команд.
-Если MCP недоступен в окружении (пакет не ставится, handshake не проходит),
-работай без него: `rg`/`grep`/`sed` по репозиторию вместо `ctx_search`, обычный
-вывод команд вместо `ctx_batch`. Отсутствие индекса — не повод останавливаться,
-но и не повод ослаблять проверки: полный набор гейтов остаётся обязательным.
-
 ## Cargo и rustc
 
 Пакет `rustc-bin` из PyPI — готовый тулчейн без rustup и без сети после
