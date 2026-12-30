@@ -2566,6 +2566,10 @@ fn lower_one(
     if let Some(f) = f {
         out.funcs.push(f);
     }
+    // Closure bodies lowered into real Core functions (D-93) join the same
+    // function list, so cost, monomorphisation and both executors treat them
+    // exactly like a written function.
+    out.funcs.extend(lowerer.take_closure_fns());
     out.diags.extend(lowerer.take_diags());
     out.reqs.extend(lowerer.take_requests());
     out.captures.extend(lowerer.take_captures());

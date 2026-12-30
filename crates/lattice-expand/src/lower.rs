@@ -203,6 +203,29 @@ struct Bind {
     param: bool,
 }
 
+/// A `FnPtr` value the lowering can call (D-93).
+///
+/// A closure literal becomes an ordinary Core function whose **leading
+/// parameters are its captures**, so its body is compiled, certified and
+/// executed like any other function. The value itself is still not a runtime
+/// object in this build: what the checker keeps is this record, keyed by the
+/// SSA value the literal produced. A `FnPtr` that did not come from a literal
+/// — a parameter, a struct field, a borrowed one — has no record, and a call
+/// through it is refused rather than mis-executed.
+#[derive(Clone)]
+struct ClosureValue {
+    /// Core symbol of the synthetic function, which is also the call target.
+    symbol: String,
+    /// Captured operands, in the synthetic function's leading parameter order.
+    caps: Vec<Operand>,
+    /// The type of each captured operand.
+    cap_tys: Vec<Type>,
+    /// Literal parameter types of the closure (the captures are not here).
+    params: Vec<Type>,
+    /// Declared or inferred result type.
+    ret: Type,
+}
+
 /// One level of a place store, kept while the walk runs and replayed outwards
 /// (inner projection first) once the new value is known (§3.4 `p.f = e`).
 enum PlaceStore {
@@ -4383,6 +4406,15 @@ pub struct Lowerer<'a> {
     /// collected by `check`): they may be segmented entries, and they may
     /// not themselves contain a `task::scope`.
     spawn_targets: BTreeSet<String>,
+    /// Closure bodies lowered into executable Core functions (D-93). They
+    /// leave through `take_closure_fns` and join the program's function list,
+    /// so both executors compile them exactly like a written function.
+    closure_fns: Vec<CoreFn>,
+    /// The `FnPtr` values this function can call: closure literals, keyed by
+    /// the SSA value the literal produced.
+    fnptr_values: BTreeMap<ValueId, ClosureValue>,
+    /// Counter for synthetic closure symbols inside this function.
+    closures: u32,
 }
 
 impl<'a> Lowerer<'a> {
@@ -4469,6 +4501,9 @@ impl<'a> Lowerer<'a> {
             shadow_contract_defs: BTreeMap::new(),
             nursery_frames: Vec::new(),
             spawn_targets: BTreeSet::new(),
+            closure_fns: Vec::new(),
+            fnptr_values: BTreeMap::new(),
+            closures: 0,
         }
     }
 
@@ -4498,6 +4533,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// Diagnostics accumulated by lowering.
+    pub fn take_closure_fns(&mut self) -> Vec<CoreFn> {
+        std::mem::take(&mut self.closure_fns)
+    }
+
     pub fn take_diags(&mut self) -> Vec<Diagnostic> {
         std::mem::take(&mut self.diags)
     }
@@ -18956,13 +18995,23 @@ impl<'a> Lowerer<'a> {
                             )
                             .with_subcode("NOT_CALLABLE"));
                         }
-                        // A closure literal is typed `FnPtr`, and a `FnPtr`
-                        // value has no representation in either executor: the
-                        // call used to synthesize `fnptr:{name}`, a symbol
-                        // nothing emits (`E5005/VM: no such function fnptr:f`
-                        // and `undefined value '@lat_fnptr_f'` on the native
-                        // leg). Refusing here is the difference between a
-                        // diagnostic and a crash (D-93, D-108).
+                        // A closure literal the lowering turned into a real
+                        // Core function is callable: the captured operands
+                        // stand in front of the arguments (D-93).
+                        if let Operand::Value(v) = b.op {
+                            if let Some(closure) = self.fnptr_values.get(&v).cloned() {
+                                return self.lower_fnptr_call(&closure, args, span);
+                            }
+                        }
+                        // Any other `FnPtr` — a parameter, a struct field, a
+                        // value stored somewhere — has no representation in
+                        // either executor: the call used to synthesize
+                        // `fnptr:{name}`, a symbol nothing emits
+                        // (`E5005/VM: no such function fnptr:f` and
+                        // `undefined value '@lat_fnptr_f'` on the native leg),
+                        // and there is no indirect-call form to reach it
+                        // (D-93). Refusing here is the difference between a
+                        // diagnostic and a crash (D-108).
                         return Err(fnptr_unexecuted(callee.span, &format!("`{name}`")));
                     } else if let Some((en, vn)) = self.variant_of(path) {
                         return self.lower_variant_call(&en, &vn, args, explicit, span);
@@ -19076,6 +19125,11 @@ impl<'a> Lowerer<'a> {
                     .with_subcode("NOT_CALLABLE"));
                 }
                 if head_name(&t.ty) == "FnPtr" {
+                    if let Operand::Value(v) = t.op {
+                        if let Some(closure) = self.fnptr_values.get(&v).cloned() {
+                            return self.lower_fnptr_call(&closure, args, span);
+                        }
+                    }
                     return Err(fnptr_unexecuted(
                         callee.span,
                         &format!("`{}`", expr_text(callee)),
@@ -21077,6 +21131,26 @@ impl<'a> Lowerer<'a> {
                     "method arity does not match `par_map(f)` or `par_reduce(init, f)`",
                 )
                 .with_subcode("TYPE_MISMATCH"));
+            }
+            // `f.call(x)` on a closure literal this lowering compiled (D-93).
+            // A `FnPtr` has no method table, so every other receiver keeps the
+            // refusal below rather than becoming `Builtin("FnPtr::call")`.
+            "call" if args.len() == 1 && prelowered.is_none() && resolved.is_none() => {
+                let receiver = self.lower_expr(recv)?;
+                if head_name(&receiver.ty) == "FnPtr" {
+                    let known = match receiver.op {
+                        Operand::Value(v) => self.fnptr_values.get(&v).cloned(),
+                        _ => None,
+                    };
+                    if let Some(closure) = known {
+                        let call_args = [args[0].clone()];
+                        return self.lower_fnptr_call(&closure, &call_args, span);
+                    }
+                }
+                return Err(fnptr_unexecuted(
+                    span,
+                    &format!("`{name}` on a closure value"),
+                ));
             }
             _ => {}
         }
@@ -25366,6 +25440,31 @@ impl<'a> Lowerer<'a> {
                 .with_subcode("CAPTURE")
             })?;
         self.captures.push((self.fn_name.clone(), cert));
+        // The captures as values, in `analysis.free` order.
+        //
+        // The synthetic function receives each capture as a parameter, which is
+        // sound only for a value that carries no storage: a scalar, or a `Copy`
+        // aggregate of them. A capture that owns an allocation, borrows one, or
+        // holds a view of one would hand the callee a pointer whose owner the
+        // enclosing frame can still free *before* the call — `a.free(); f(1)`
+        // reads freed memory in both executors, and the separate lowering of
+        // the body cannot see the outer expiry. Such a capture, a `move` of a
+        // linear value (the closure is `FnOnce`, which has no call form here),
+        // and a free name the frame does not bind all keep the refusal instead
+        // of compiling a call the checker would not vouch for.
+        let mut caps: Vec<(String, Typed)> = Vec::new();
+        let mut callable = true;
+        for name in &analysis.free {
+            match self.lookup(name) {
+                Some(b) if capture_is_a_plain_value(b, is_move) => {
+                    match self.use_binding(name, span, false) {
+                        Ok(t) => caps.push((name.clone(), t)),
+                        Err(_) => callable = false,
+                    }
+                }
+                _ => callable = false,
+            }
+        }
         let v = self.emit(
             Op::Ghost {
                 note: format!("closure{}", if is_move { " move" } else { "" }),
@@ -25373,38 +25472,22 @@ impl<'a> Lowerer<'a> {
             vec![],
             vec![LitVal::Sym(analysis.free.join(","))],
         );
-        let mut probe = Lowerer::new(
-            self.table,
-            self.macros,
-            self.module.clone(),
-            self.fn_name.clone(),
-        );
-        probe.macro_depth = self.macro_depth;
-        let entry = probe.new_region("closure.probe");
-        probe.cur = probe.index_of(entry);
-        probe.env = self.env.clone();
-        probe.generic_names = self.generic_names.clone();
-        probe.generic_bounds = self.generic_bounds.clone();
-        probe.self_ty = self.self_ty.clone();
-        probe.push_scope();
-        for p in params {
-            let ty = p.ty.clone().unwrap_or_else(|| path_type("?", span));
-            probe.bind_pattern(&p.pattern, ty, Operand::Lit(LitVal::Unit), Label::Public)?;
-        }
-        let result = probe.lower_expr_expected(body, ret);
-        if let (Some(ret), Ok(t)) = (ret, &result) {
-            if let Err(d) = probe.check_typed(ret, t, body) {
-                probe.diags.push(d);
+        let mut inferred = None;
+        if callable {
+            let symbol = format!("{}::closure{}", self.fn_name, self.closures);
+            self.closures += 1;
+            if let Some((f, closure, ret_ty)) =
+                self.lower_closure_fn(&symbol, &caps, params, ret, body, span)
+            {
+                inferred = Some(ret_ty);
+                self.fnptr_values.insert(v, closure);
+                self.closure_fns.push(f);
             }
         }
-        self.diags.append(&mut probe.diags);
-        let ret_ty = match result {
-            Ok(t) => ret.cloned().unwrap_or(t.ty),
-            Err(d) => {
-                self.diags.push(d);
-                ret.cloned().unwrap_or_else(|| path_type("?", span))
-            }
-        };
+        let ret_ty = ret
+            .cloned()
+            .or(inferred)
+            .unwrap_or_else(|| path_type("?", span));
         Ok(Typed {
             op: Operand::Value(v),
             ty: Type::new(
@@ -25418,6 +25501,211 @@ impl<'a> Lowerer<'a> {
                 span,
             ),
             label: Label::Public,
+        })
+    }
+
+    /// Lower a closure body into an executable Core function (D-93).
+    ///
+    /// The synthetic function takes the captures as its **leading parameters**,
+    /// followed by the closure's own parameters, so calling it needs no runtime
+    /// environment object and no indirect-call form: the call site passes the
+    /// captured values in front, and both executors see an ordinary direct
+    /// call. The body is lowered by a real `Lowerer` — not a type probe — so its
+    /// obligations, literals and operations are the ones the backends run.
+    #[allow(clippy::type_complexity)] // (function, callable value, inferred result)
+    fn lower_closure_fn(
+        &mut self,
+        symbol: &str,
+        caps: &[(String, Typed)],
+        params: &[lattice_ast::surface::ClosureParam],
+        ret: Option<&Type>,
+        body: &Expr,
+        span: Span,
+    ) -> Option<(CoreFn, ClosureValue, Type)> {
+        let mut syn = Lowerer::new(
+            self.table,
+            self.macros,
+            self.module.clone(),
+            symbol.to_string(),
+        );
+        syn.set_binds(self.binds.clone());
+        syn.macro_depth = self.macro_depth;
+        syn.generic_names = self.generic_names.clone();
+        syn.generic_bounds = self.generic_bounds.clone();
+        syn.self_ty = self.self_ty.clone();
+        syn.spawn_targets = self.spawn_targets.clone();
+        let entry = syn.new_region("entry");
+        syn.cur = syn.index_of(entry);
+        syn.push_scope();
+        // A parameter is a `Ghost` note in the entry region: erasure reads the
+        // note ids as the parameter list (D-46), so the declared order here is
+        // the calling convention the call site relies on.
+        let mut call_params = Vec::with_capacity(caps.len() + params.len());
+        for (name, cap) in caps {
+            syn.params.push(CoreParam {
+                name: name.clone(),
+                ty: cap.ty.clone(),
+                mode: Mode::Elided,
+            });
+            let v = syn.emit_to(
+                entry,
+                Op::Ghost {
+                    note: format!("param {name}"),
+                },
+                vec![],
+                vec![],
+            );
+            syn.value_ty.insert(v, cap.ty.clone());
+            syn.declare(name, cap.ty.clone(), Operand::Value(v), cap.label, false);
+            syn.mark_param(name);
+            syn.mark_declared(name);
+            call_params.push(cap.ty.clone());
+        }
+        let mut param_tys = Vec::with_capacity(params.len());
+        for (i, p) in params.iter().enumerate() {
+            let ty = p.ty.clone().unwrap_or_else(|| path_type("?", span));
+            let name = format!("p{i}");
+            syn.params.push(CoreParam {
+                name: name.clone(),
+                ty: ty.clone(),
+                mode: Mode::Elided,
+            });
+            let v = syn.emit_to(
+                entry,
+                Op::Ghost {
+                    note: format!("param {name}"),
+                },
+                vec![],
+                vec![],
+            );
+            syn.value_ty.insert(v, ty.clone());
+            if let Err(d) =
+                syn.bind_pattern(&p.pattern, ty.clone(), Operand::Value(v), Label::Public)
+            {
+                syn.diags.push(d);
+            }
+            param_tys.push(ty.clone());
+            call_params.push(ty);
+        }
+        let result = syn.lower_expr_expected(body, ret);
+        let mut values = Vec::new();
+        let body_ty = match result {
+            Ok(t) => {
+                if let Some(ret) = ret {
+                    if let Err(d) = syn.check_typed(ret, &t, body) {
+                        syn.diags.push(d);
+                    }
+                }
+                let ty = ret.cloned().unwrap_or(t.ty.clone());
+                syn.rets = vec![ty.clone()];
+                syn.ret_ty = syn.rets.clone();
+                syn.fn_body_ret = Some(ty.clone());
+                values = syn.value_list(&t);
+                ty
+            }
+            Err(d) => {
+                syn.diags.push(d);
+                let ty = ret.cloned().unwrap_or_else(|| path_type("?", span));
+                syn.rets = vec![ty.clone()];
+                syn.ret_ty = syn.rets.clone();
+                syn.fn_body_ret = Some(ty.clone());
+                ty
+            }
+        };
+        let cur = syn.regions[syn.cur].id;
+        let writebacks = syn.ret_writebacks();
+        syn.set_term(cur, Terminator::Ret(values, writebacks));
+        let mut f = CoreFn {
+            hash: lattice_ast::hash::Hash::zero(),
+            name: symbol.to_string(),
+            params: syn.params.clone(),
+            rets: syn.rets.clone(),
+            entry,
+            regions: std::mem::take(&mut syn.regions),
+            kind: FnKind::Sync,
+            eff: Vec::new(),
+            cost: Vec::new(),
+        };
+        crate::sew::thread_region_params(&mut f, &syn.value_ty);
+        f.hash = lattice_ast::hash::canonical_fn(&f);
+        // Everything the body proved or diagnosed travels with the enclosing
+        // function: obligations are keyed by this symbol, and a closure's own
+        // closures join the same function list.
+        self.diags.append(&mut syn.diags);
+        self.reqs.append(&mut syn.reqs);
+        self.captures.append(&mut syn.captures);
+        self.contract_skips.append(&mut syn.contract_skips);
+        self.par_discards.append(&mut syn.par_discards);
+        self.some_solved.append(&mut syn.some_solved);
+        self.closure_fns.append(&mut syn.closure_fns);
+        let closure = ClosureValue {
+            symbol: symbol.to_string(),
+            // The *caller's* captured operands, not the synthetic function's
+            // parameter ids: the call site passes these in front of its own
+            // arguments.
+            caps: caps.iter().map(|(_, t)| t.op.clone()).collect(),
+            cap_tys: caps.iter().map(|(_, t)| t.ty.clone()).collect(),
+            params: param_tys,
+            ret: body_ty.clone(),
+        };
+        Some((f, closure, body_ty))
+    }
+
+    /// `f(x)` where `f` is a `FnPtr` value this lowering produced from a
+    /// closure literal. The captured operands stand in front of the arguments,
+    /// matching the synthetic function's parameter list, and the call itself is
+    /// the ordinary direct call the rest of the pipeline already runs.
+    fn lower_fnptr_call(
+        &mut self,
+        callee: &ClosureValue,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Typed, Diagnostic> {
+        if args.len() != callee.params.len() {
+            return Err(Diagnostic::new(
+                ErrorCode::Type,
+                span,
+                format!(
+                    "`{}` is a closure taking {} argument(s), got {}",
+                    callee.symbol,
+                    callee.params.len(),
+                    args.len()
+                ),
+            )
+            .with_subcode("TYPE_MISMATCH"));
+        }
+        let mut ops: Vec<ValueId> = Vec::with_capacity(callee.caps.len() + args.len());
+        for (op, ty) in callee.caps.iter().zip(callee.cap_tys.iter()) {
+            let cap = Typed {
+                op: op.clone(),
+                ty: ty.clone(),
+                label: Label::Public,
+            };
+            ops.push(self.materialise(&cap));
+        }
+        let mut params: Vec<Type> = callee.cap_tys.clone();
+        let mut label = Label::Public;
+        for (a, formal) in args.iter().zip(callee.params.iter()) {
+            check_literal_against(formal, a)?;
+            let t = self.lower_call_argument(a, Some(formal))?;
+            self.check_typed(formal, &t, a)?;
+            label = label.join(t.label);
+            ops.push(self.materialise(&t));
+            params.push(formal.clone());
+        }
+        let v = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin(callee.symbol.clone()),
+                nargs: ops.len() as u32,
+            },
+            ops,
+            vec![],
+        );
+        self.annotate_call(v, params, vec![callee.ret.clone()], BTreeMap::new());
+        Ok(Typed {
+            op: Operand::Value(v),
+            ty: callee.ret.clone(),
+            label,
         })
     }
 
@@ -25494,6 +25782,26 @@ impl<'a> Lowerer<'a> {
             }
         }
     }
+}
+
+/// Whether a capture can be handed to a synthetic closure function as a
+/// parameter (D-93).
+///
+/// A value that owns an allocation, borrows one, or views one carries a pointer
+/// into storage the enclosing frame may free before the call, and the closure
+/// body is lowered in its own frame, so it cannot see that expiry. Only a value
+/// with no storage — a scalar, or a `Copy` aggregate of them — is passed
+/// soundly; everything else keeps the call refused. A `move` of a linear value
+/// is `FnOnce` and has no call form here either.
+fn capture_is_a_plain_value(b: &Bind, is_move: bool) -> bool {
+    !(is_move && b.linear)
+        && !b.owns
+        && !b.linear
+        && !is_addressable_at_runtime(&b.ty)
+        && !matches!(
+            b.ty.kind,
+            TypeKind::Borrow { .. } | TypeKind::Slice(_) | TypeKind::Own(_)
+        )
 }
 
 /// Whether a value of `ty` is a handle at runtime in *both* executors.
@@ -25707,10 +26015,12 @@ fn fnptr_unexecuted(span: Span, what: &str) -> Diagnostic {
         ErrorCode::Erasure,
         span,
         format!(
-            "calling {what} has no executor in this build: a closure is a `FnPtr` value, the \
-             call lowers to a symbol no backend emits, and both legs fail at run time (D-93). \
-             Call the closure where it is written, or pass a named function to `par_map` / \
-             `par_reduce`"
+            "calling {what} has no executor in this build (D-93). A closure literal is compiled \
+             and executed only where the lowering still knows it: it must stay in the frame that \
+             wrote it (a parameter or an aggregate field has no indirect-call form), and its \
+             captures must be storage-free values, since a captured allocation could be freed \
+             before the call. Call the closure where it is written over scalar captures, or pass \
+             a named function to `par_map` / `par_reduce`"
         ),
     )
     .with_subcode("FNPTR_UNEXECUTED")
