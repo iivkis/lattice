@@ -4601,3 +4601,34 @@ join (§4.7), а для `work` спавн-аксиома — 1024·(линий�
 объявлен с бюджетами, как соседние extern. Регрессии: `par.rs`
 (`single_lane_unwraps…`, `valued_par_replays…`; на базе фазы B
 `single_lane` уже был красным — поломка старше фазы C).
+
+## D-126 — no-legacy вырезка: исходниковая форма payload, cert-less бандлы и алиасы `Lt`/`Eq`/`Gt` удалены — **закрыто** (2026-12-30)
+
+**Что было видно.** Три места держали двойную поддержку вопреки правилу
+no-legacy (`AGENTS.md`) и уже принятой норме: (1) `.latb` с исходниковым
+payload по-прежнему читался — читатель заново выводил Core и LIR
+фронтендом («historical form and stays readable» в комментарии
+`container.rs`), хотя `lat build --target lbc` с D-95 пишет только LIR;
+(2) бандл без сертификатов проходил TCB-путь в `lat run`/`check`
+(«legacy path… so older artifacts still run») — при том что
+`verify-bundle` тот же бандл отказывал, а §11.4 требует canonical_hash +
+сертификатный бандл; сборка при несобравшемся бандле молча писала
+uncertified-форму; (3) `Ordering::Lt`/`Eq`/`Gt` принимались алиасами
+`Less`/`Equal`/`Greater` в `canonical_variant_name` (`lower.rs`), хотя
+спека с 3.0.4 (§12.1, §14.2) знает только канонические написания. Плюс
+stale-подсказка про несуществующую команду `lat pack` в отказе по версии
+контейнера.
+
+**Фикс.** Исходниковая форма вырезана: `payload_of_source`/
+`source_of_payload`/`Payload::Source` и trust-шаг `attach_bundle`
+удалены; `payload_lir` отказывает не-LIR payload (`E8001/PAYLOAD`).
+Cert-less бандл под TCB-довернем отказывается в одном месте —
+`establish_trust` (`E8001/NO_BUNDLE`, подписанный или нет;
+подпись-с-ключом — нормативная альтернатива §11.4 и не тронута);
+`lat build --target lbc` при несобранном сертификативном бандле
+отказывает сборку (`E8001/CERT_BUNDLE`) вместо записи uncertified-формы.
+Алиасы `Lt`/`Eq`/`Gt` удалены из `canonical_variant_name_segs`:
+написание не разрешает объявленный вариант (в match-пробе — `E2001`
+non-exhaustive). Фикстуры §14.2/`bin_search` приведены к каноническим
+написаниям; тесты перевёрнуты в отказные (`latb`, `ghost_soundness`,
+unit-тесты `container`).
