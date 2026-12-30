@@ -1109,9 +1109,9 @@ pub fn main() -> i64 {
 
 /// Growth past the arena's first buffer, read back in the same run.
 ///
-/// The arena's buffer starts at 1 MiB and moves when it grows, and a compiled
+/// The arena's buffer starts at 1 Mi and moves when it grows, and a compiled
 /// region reads the address from the state at every element for exactly this
-/// reason (`docs/perf/JIT.md` §6.1). 200 000 lanes need a 2 MiB element block, so the
+/// reason (`docs/perf/JIT.md` §6.1). 200 000 lanes need a 2 Mi element block, so the
 /// walk reads elements the arena allocated after it had already moved once — an
 /// inline read that cached the old address would read the buffer that moved.
 #[test]

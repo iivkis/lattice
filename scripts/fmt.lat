@@ -8,7 +8,7 @@
 // implements (D-65): a program that formats one cannot be built natively at all,
 // so this file stays inside the rendering both targets share. The derived half of
 // the expansion is pinned by `tests/format_expand.rs` instead.
-pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 4KiB, work <= 4KiB, mem <= 8KiB) {
+pub fn main(cap: &Cap[stdio]) -> i64 eff(stdio) cost(time <= 4Ki, work <= 4Ki, mem <= 8Ki) {
     print!(r"[{}][{}][{}][{}][{}][{:?}][{:?}][{}]
 ", 42u64, - 7i64, 255u8, true, 'x', "hey", 'y', "z");
     print!(r"{} {}

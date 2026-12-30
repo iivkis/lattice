@@ -3120,7 +3120,7 @@ fn cmd_format(args: &Args) -> Result<i32, CliError> {
                     kind: rewrite::ChangeKind::Sizes,
                     line: 1,
                     function: String::new(),
-                    why: "numeric literals rewritten with `K`/`M`/`G`/`KiB`/`MiB`/`GiB` \
+                    why: "numeric literals rewritten with `K`/`M`/`G`/`Ki`/`Mi`/`Gi` \
                           suffixes (`--sizes`)"
                         .to_string(),
                 });

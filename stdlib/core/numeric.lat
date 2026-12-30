@@ -206,7 +206,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   if wrapping_mul_u64(18446744073709551615u64, 2u64) == 18446744073709551614u64 { 0 } else { 1 }
 }
 ")]
-pub fn wrapping_mul_u64(a: u64, b: u64) -> u64 eff() cost(time <= 4KiB, work <= 4KiB, mem = 0) {
+pub fn wrapping_mul_u64(a: u64, b: u64) -> u64 eff() cost(time <= 4Ki, work <= 4Ki, mem = 0) {
     fold(i = 0u64, r = 0u64, x = a, y = b) meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia {
         if i < 64u64 {
             next i = i + 1u64, r = if(y & 1u64) == 1u64 {
@@ -280,7 +280,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 ")]
-pub fn checked_mul_u64(a: u64, b: u64) -> OptionU64 eff() cost(time <= 4KiB, work <= 4KiB, mem = 0) {
+pub fn checked_mul_u64(a: u64, b: u64) -> OptionU64 eff() cost(time <= 4Ki, work <= 4Ki, mem = 0) {
     fold(i = 0u64, r = 0u64, x = a, y = b, ok = 1u64) meas(64u64 - i, LINEAR) inv(i <= 64u64) init by lia {
         if i < 64u64 {
             next i = i + 1u64, r = if(y & 1u64) == 1u64 {
@@ -428,7 +428,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   if wrapping_mul_u32(4294967295u32, 2u32) == 4294967294u32 { 0 } else { 1 }
 }
 ")]
-pub fn wrapping_mul_u32(a: u32, b: u32) -> u32 eff() cost(time <= 2KiB, work <= 2KiB, mem = 0) {
+pub fn wrapping_mul_u32(a: u32, b: u32) -> u32 eff() cost(time <= 2Ki, work <= 2Ki, mem = 0) {
     fold(i = 0u64, r = 0u32, x = a, y = b) meas(32u64 - i, LINEAR) inv(i <= 32u64) init by lia {
         if i < 32u64 {
             next i = i + 1u64, r = if(y & 1u32) == 1u32 {
@@ -500,7 +500,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 ")]
-pub fn checked_mul_u32(a: u32, b: u32) -> OptionU32 eff() cost(time <= 2KiB, work <= 2KiB, mem = 0) {
+pub fn checked_mul_u32(a: u32, b: u32) -> OptionU32 eff() cost(time <= 2Ki, work <= 2Ki, mem = 0) {
     fold(i = 0u64, r = 0u32, x = a, y = b, ok = 1u32) meas(32u64 - i, LINEAR) inv(i <= 32u64) init by lia {
         if i < 32u64 {
             next i = i + 1u64, r = if(y & 1u32) == 1u32 {
@@ -647,7 +647,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   if wrapping_mul_u16(65535u16, 2u16) == 65534u16 { 0 } else { 1 }
 }
 ")]
-pub fn wrapping_mul_u16(a: u16, b: u16) -> u16 eff() cost(time <= 1KiB, work <= 1KiB, mem = 0) {
+pub fn wrapping_mul_u16(a: u16, b: u16) -> u16 eff() cost(time <= 1Ki, work <= 1Ki, mem = 0) {
     fold(i = 0u64, r = 0u16, x = a, y = b) meas(16u64 - i, LINEAR) inv(i <= 16u64) init by lia {
         if i < 16u64 {
             next i = i + 1u64, r = if(y & 1u16) == 1u16 {
@@ -719,7 +719,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
   }
 }
 ")]
-pub fn checked_mul_u16(a: u16, b: u16) -> OptionU16 eff() cost(time <= 1KiB, work <= 1KiB, mem = 0) {
+pub fn checked_mul_u16(a: u16, b: u16) -> OptionU16 eff() cost(time <= 1Ki, work <= 1Ki, mem = 0) {
     fold(i = 0u64, r = 0u16, x = a, y = b, ok = 1u16) meas(16u64 - i, LINEAR) inv(i <= 16u64) init by lia {
         if i < 16u64 {
             next i = i + 1u64, r = if(y & 1u16) == 1u16 {

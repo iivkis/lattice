@@ -352,11 +352,11 @@ pub fn main() -> i64
         /// `write` replaces what `read_at` later answers, and a recording
         /// provider (`Trace`) appends to its log on a read exactly as on a
         /// write — a call nobody recorded is a call the trace cannot replay.
-        fn stat(&mut self, path: &str) -> StatResult eff() cost(time <= 2KiB, work <= 2KiB, mem <= 1KiB);
+        fn stat(&mut self, path: &str) -> StatResult eff() cost(time <= 2Ki, work <= 2Ki, mem <= 1Ki);
 
         /// The byte at `off` in `path`: `FsErr::NotFound` for a name the table
         /// does not have, `IsDir` for a directory, `Eof` past the last byte.
-        fn read_at(&mut self, path: &str, off: u64) -> ByteResult eff() cost(time <= 2KiB, work <= 2KiB, mem <= 1KiB);
+        fn read_at(&mut self, path: &str, off: u64) -> ByteResult eff() cost(time <= 2Ki, work <= 2Ki, mem <= 1Ki);
 
         /// Replace the content of `path` with `data` and answer the new size.
         /// A name the table does not have claims a free slot (`Mem`: a slot
@@ -962,7 +962,7 @@ pub fn main() -> i64
         }
     }
     impl Fs for Trace {
-        fn stat(&mut self, path: &str) -> StatResult eff() cost(time <= 2KiB, work <= 2KiB, mem <= 1KiB) {
+        fn stat(&mut self, path: &str) -> StatResult eff() cost(time <= 2Ki, work <= 2Ki, mem <= 1Ki) {
             let r = self.inner.stat(path);
             let ret = match r {
                 Result::Ok(s) => s.size,
@@ -1025,7 +1025,7 @@ pub fn main() -> i64
             self.seq = self.seq + 1u64;
             r
         }
-        fn read_at(&mut self, path: &str, off: u64) -> ByteResult eff() cost(time <= 2KiB, work <= 2KiB, mem <= 1KiB) {
+        fn read_at(&mut self, path: &str, off: u64) -> ByteResult eff() cost(time <= 2Ki, work <= 2Ki, mem <= 1Ki) {
             let r = self.inner.read_at(path, off);
             let ret = match r {
                 Result::Ok(b) => b as u64,

@@ -5278,7 +5278,7 @@ impl<'p> Machine<'p> {
             // up. At depth 32 the function compiles regardless of the bank -
             // thirty-two nested calls are not a one-shot region by any
             // measure, and 32 interpreted frames fit any stack this machine
-            // runs on (a debug test thread's 2 MiB included), which is the
+            // runs on (a debug test thread's 2 Mi included), which is the
             // property the bound exists to keep.
             if banked < tier_threshold(size) && self.depth < 32 {
                 if let Some(stats) = &mut self.jit_stats {

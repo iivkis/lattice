@@ -46,7 +46,7 @@ pub fn main() -> i64
   if out == 5u64 { 0 } else { 1 }
 }
 "#)]
-pub fn echo_once(conn: Conn) -> u64 eff() cost(time <= 8KiB, work <= 8KiB, mem <= 4KiB) {
+pub fn echo_once(conn: Conn) -> u64 eff() cost(time <= 8Ki, work <= 8Ki, mem <= 4Ki) {
     match conn.recv() {
         Some(slot) => {
             let n = conn.slot_len(slot);
@@ -91,7 +91,7 @@ pub fn main() -> i64
   if out == 38u64 { 0 } else { 1 }
 }
 "#)]
-pub fn serve_http(conn: Conn, max_requests: u64) -> u64 eff() cost(time <= max_requests * 1MiB + 1MiB, work <= max_requests * 1MiB + 1MiB, mem <= 16KiB) {
+pub fn serve_http(conn: Conn, max_requests: u64) -> u64 eff() cost(time <= max_requests * 1Mi + 1Mi, work <= max_requests * 1Mi + 1Mi, mem <= 16Ki) {
     let mut total: u64 = 0u64;
     let mut done_req: u64 = 0u64;
     let mut live = true;

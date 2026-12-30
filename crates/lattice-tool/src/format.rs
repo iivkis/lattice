@@ -77,7 +77,7 @@ fn tight_right(p: Punct) -> bool {
 }
 
 /// The suffixed spelling of an integer token, when one denotes exactly its
-/// value (`--sizes`): the largest unit — binary byte units first, then the
+/// value (`--sizes`): the largest unit — binary units first, then the
 /// decimal powers of 1000 — that divides the value with a quotient below
 /// 1000. A non-integer quotient is never written (`1500` stays `1500`), an
 /// already-typed or hexadecimal literal is left alone (a scale suffix cannot
@@ -87,11 +87,11 @@ fn scaled_int(value: i128, suffix: &Option<String>, text: &str) -> Option<String
         return None;
     }
     const UNITS: &[(i128, &str)] = &[
-        (1 << 30, "GiB"),
+        (1 << 30, "Gi"),
         (1_000_000_000, "G"),
-        (1 << 20, "MiB"),
+        (1 << 20, "Mi"),
         (1_000_000, "M"),
-        (1 << 10, "KiB"),
+        (1 << 10, "Ki"),
         (1_000, "K"),
     ];
     for &(mult, name) in UNITS {
@@ -808,7 +808,7 @@ mod tests {
         )
         .text;
         assert!(
-            out.contains("1K + 1MiB + 1KiB + 4KiB + 2M + 1GiB + 2.5M"),
+            out.contains("1K + 1Mi + 1Ki + 4Ki + 2M + 1Gi + 2.5M"),
             "{out}"
         );
         // Idempotent, and the suffixed spelling is itself canonical.

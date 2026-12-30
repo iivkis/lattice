@@ -97,7 +97,6 @@ pub const ALL: &[&str] = &[
     "LAYOUT_MISMATCH",
     "LEAK",
     "LEX_FLOAT_FORM",
-    "LEX_SCALE_KIND",
     "LIB_REPLACE",
     "LIR_INVALID",
     "LIR_MISMATCH",

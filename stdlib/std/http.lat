@@ -343,7 +343,7 @@ pub fn main() -> i64
   if s.as_bytes().len() == 4u64 { 0 } else { 1 }
 }
 "#)]
-pub fn push_decimal(s: &mut String, n: u64) -> u64 eff() cost(time <= n * 64 + #len(s) * 8 + 1KiB, work <= n * 64 + #len(s) * 8 + 1KiB, mem <= 64) {
+pub fn push_decimal(s: &mut String, n: u64) -> u64 eff() cost(time <= n * 64 + #len(s) * 8 + 1Ki, work <= n * 64 + #len(s) * 8 + 1Ki, mem <= 64) {
     let mut count = 1u64;
     if n >= 10u64 {
         count + = push_decimal(s, n / 10u64);
@@ -363,7 +363,7 @@ pub fn main() -> i64
   if h.as_bytes().len() == 39u64 { 0 } else { 1 }
 }
 ")]
-pub fn head_for(body_len: u64) -> own String eff() cost(time <= 2KiB, work <= 2KiB, mem <= 512) {
+pub fn head_for(body_len: u64) -> own String eff() cost(time <= 2Ki, work <= 2Ki, mem <= 512) {
     let mut s = String::from_str(r"HTTP/1.1 200 OK
 content-length: ");
     let _n = push_decimal(&mut s, body_len);

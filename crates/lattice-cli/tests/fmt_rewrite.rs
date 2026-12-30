@@ -342,7 +342,7 @@ pub fn main(cap: &Cap[stdio]) -> i64
 }
 
 /// `--sizes` writes plain numbers with a scale suffix (`1000` → `1K`,
-/// `1048576` → `1MiB`) and nothing else changes: same SSMF, same answer, and
+/// `1048576` → `1Mi`) and nothing else changes: same SSMF, same answer, and
 /// a second run has nothing to say (`docs/design/COST-AUTO.md` §5).
 #[test]
 fn the_sizes_mode_writes_suffixes_and_keeps_the_program() {
@@ -356,7 +356,7 @@ fn the_sizes_mode_writes_suffixes_and_keeps_the_program() {
     let w = lat(&["format", "--sizes", "--write", p.to_str().unwrap()]);
     assert_eq!(w.status.code(), Some(0), "{}", text(&w));
     let after = std::fs::read_to_string(&p).unwrap();
-    assert!(after.contains("1K + 1MiB"), "{after}");
+    assert!(after.contains("1K + 1Mi"), "{after}");
     assert_eq!(ssmf(&p), before_core, "the SSMF changed: {after}");
     assert_eq!(run(&p), before_out);
     // Idempotent: the suffixed spelling is the canonical one.
