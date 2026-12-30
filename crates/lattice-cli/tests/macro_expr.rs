@@ -14,7 +14,8 @@ fn lat(args: &[&str]) -> Output {
 }
 
 fn scratch(name: &str, src: &str) -> PathBuf {
-    let dir = lattice_tool::scratch::base().join(format!("lat-macro-expr-{}", std::process::id()));
+    let dir =
+        lattice_tool::scratch::base().join(format!("lat-surface-expr-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join(format!("{name}.lat"));
     std::fs::write(&path, src).unwrap();
@@ -47,11 +48,11 @@ fn check_reject(name: &str, src: &str, want: &str) {
 const HEADER: &str = "eff() cost(time <= 16, work <= 16, mem = 0)";
 
 #[test]
-fn an_expression_macro_expands_and_runs() {
+fn a_surface_expression_expands_and_runs() {
     run_ok(
         "twice-basic",
         &format!(
-            "macro twice {{\n  ($e:expr) => {{ $e + $e }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  if twice!(21u64) == 42u64 {{ 0 }} else {{ 1 }}\n}}\n"
+            "surface twice {{\n  ($e:expr) => {{ $e + $e }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  if twice!(21u64) == 42u64 {{ 0 }} else {{ 1 }}\n}}\n"
         ),
     );
 }
@@ -62,27 +63,27 @@ fn an_expression_fragment_binds_a_whole_expression() {
     run_ok(
         "twice-arith",
         &format!(
-            "macro twice {{\n  ($e:expr) => {{ $e + $e }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  let n = 20u64;\n  if twice!(n + 1u64) == 42u64 {{ 0 }} else {{ 1 }}\n}}\n"
+            "surface twice {{\n  ($e:expr) => {{ $e + $e }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  let n = 20u64;\n  if twice!(n + 1u64) == 42u64 {{ 0 }} else {{ 1 }}\n}}\n"
         ),
     );
 }
 
 #[test]
-fn a_macro_call_as_an_argument_expands() {
+fn a_surface_call_as_an_argument_expands() {
     run_ok(
         "twice-nested",
         &format!(
-            "macro twice {{\n  ($e:expr) => {{ $e + $e }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  if twice!(twice!(21u64)) == 84u64 {{ 0 }} else {{ 1 }}\n}}\n"
+            "surface twice {{\n  ($e:expr) => {{ $e + $e }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  if twice!(twice!(21u64)) == 84u64 {{ 0 }} else {{ 1 }}\n}}\n"
         ),
     );
 }
 
 #[test]
-fn a_macro_expands_in_argument_position() {
+fn a_surface_expands_in_argument_position() {
     run_ok(
         "twice-argpos",
         &format!(
-            "macro twice {{\n  ($e:expr) => {{ $e + $e }};\n}}\n\npub fn add1(x: u64) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {{\n  x + 1u64\n}}\n\npub fn main() -> i64 {HEADER} {{\n  if add1(twice!(20u64)) == 41u64 {{ 0 }} else {{ 1 }}\n}}\n"
+            "surface twice {{\n  ($e:expr) => {{ $e + $e }};\n}}\n\npub fn add1(x: u64) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) {{\n  x + 1u64\n}}\n\npub fn main() -> i64 {HEADER} {{\n  if add1(twice!(20u64)) == 41u64 {{ 0 }} else {{ 1 }}\n}}\n"
         ),
     );
 }
@@ -95,31 +96,31 @@ fn an_introduced_binder_does_not_capture() {
     run_ok(
         "inc-hygiene",
         &format!(
-            "macro inc {{\n  ($e:expr) => {{ let tmp = $e; tmp + 1u64 }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  let tmp = 100u64;\n  if inc!(5u64) == 6u64 {{ 0 }} else {{ 1 }}\n}}\n"
+            "surface inc {{\n  ($e:expr) => {{ let tmp = $e; tmp + 1u64 }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  let tmp = 100u64;\n  if inc!(5u64) == 6u64 {{ 0 }} else {{ 1 }}\n}}\n"
         ),
     );
     run_ok(
         "with-tmp-capture",
         &format!(
-            "macro with_tmp {{\n  ($e:expr, $b:expr) => {{ let tmp = $e; $b }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  let tmp = 100u64;\n  if with_tmp!(1u64, tmp) == 100u64 {{ 0 }} else {{ 1 }}\n}}\n"
+            "surface with_tmp {{\n  ($e:expr, $b:expr) => {{ let tmp = $e; $b }};\n}}\n\npub fn main() -> i64 {HEADER} {{\n  let tmp = 100u64;\n  if with_tmp!(1u64, tmp) == 100u64 {{ 0 }} else {{ 1 }}\n}}\n"
         ),
     );
 }
 
 #[test]
-fn an_unknown_macro_stays_unexpanded() {
+fn an_unknown_surface_stays_unexpanded() {
     check_reject(
-        "unknown-macro",
+        "unknown-surface",
         "pub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0) {\n  nope!(1u64) as i64\n}\n",
         "E1003/UNEXPANDED",
     );
 }
 
 #[test]
-fn a_self_invoking_macro_burns_the_depth_budget() {
+fn a_self_invoking_surface_burns_the_depth_budget() {
     check_reject(
-        "recursive-macro",
-        "macro m {\n  () => { m!() };\n}\n\npub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0) {\n  m!() as i64\n}\n",
+        "recursive-surface",
+        "surface m {\n  () => { m!() };\n}\n\npub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0) {\n  m!() as i64\n}\n",
         "E1003/MACRO_DEPTH",
     );
 }
@@ -128,7 +129,7 @@ fn a_self_invoking_macro_burns_the_depth_budget() {
 fn an_expansion_that_is_not_an_expression_is_refused() {
     check_reject(
         "item-in-expr",
-        "macro bad {\n  () => { pub fn hidden() -> u64 { 1 } };\n}\n\npub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0) {\n  bad!() as i64\n}\n",
+        "surface bad {\n  () => { pub fn hidden() -> u64 { 1 } };\n}\n\npub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0) {\n  bad!() as i64\n}\n",
         "E1003/MACRO_NO_RULE",
     );
 }
@@ -137,7 +138,48 @@ fn an_expansion_that_is_not_an_expression_is_refused() {
 fn arguments_no_rule_matches_are_refused() {
     check_reject(
         "twice-two-args",
-        "macro twice {\n  ($e:expr) => { $e + $e };\n}\n\npub fn main() -> i64 eff() cost(time <= 8, work <= 8, mem = 0) {\n  twice!(1u64, 2u64) as i64\n}\n",
+        "surface twice {\n  ($e:expr) => { $e + $e };\n}\n\npub fn main() -> i64 eff() cost(time <= 8, work <= 8, mem = 0) {\n  twice!(1u64, 2u64) as i64\n}\n",
         "E1003/MACRO_NO_RULE",
+    );
+}
+
+/// The target form (SYNTAX.md §4): a `style`-like surface with named
+/// captures, a `context` clause and `bind`, expanding to plain core code.
+#[test]
+fn the_style_surface_expands_and_runs() {
+    run_ok(
+        "style-surface",
+        "pub struct Px { pub v: u64 }\npub struct Style { pub padding: Px }\nsurface style {\n  context item;\n  sheet ::= (rule)*;\n  rule ::= $name:ident \"{\" $decls:(decl)* \"}\" => pub fn $name() -> Style eff() cost(time <= 4, work <= 4, mem <= 64) { Style { $decls } };\n  decl ::= \"padding\" \":\" $px:int \"px\" \";\" => padding: Px { v: $px };\n  bind $name = export;\n  bound tokens <= 4096;\n}\nstyle!{ card { padding: 16px; } }\npub fn main() -> i64 eff() cost(time <= 16, work <= 16, mem <= 64) { if card().padding.v == 16u64 { 0 } else { 1 } }\n",
+    );
+}
+
+/// A surface declared for item context is refused in expression position
+/// (and the other way round) at the invocation, not guessed at.
+#[test]
+fn context_is_enforced_at_invocation() {
+    check_reject(
+        "style-in-expr",
+        "surface style {\n  context item;\n  sheet ::= (rule)*;\n  rule ::= \"x\" => pub fn made() -> u64 { 0 };\n}\npub fn main() -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { style!{ x } }\n",
+        "E1003/MACRO_CONTEXT",
+    );
+}
+
+/// The per-declaration bound bites before the global budget does.
+#[test]
+fn bound_tokens_binds_below_the_global_budget() {
+    check_reject(
+        "style-bound",
+        "surface style {\n  bound tokens <= 8;\n  sheet ::= (rule)*;\n  rule ::= \"x\" => pub fn made() -> u64 { 0 };\n}\nstyle!{ x }\npub fn main() -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { 0 }\n",
+        "E1003/MACRO_BUDGET",
+    );
+}
+
+/// `macro` is gone (no-legacy): it is no longer a keyword, so the word
+/// can name an ordinary function.
+#[test]
+fn the_word_macro_is_an_ordinary_identifier() {
+    run_ok(
+        "macro-as-name",
+        "pub fn macro() -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { 7 }\npub fn main() -> i64 eff() cost(time <= 4, work <= 4, mem = 0) { if macro() + 1u64 == 8u64 { 0 } else { 1 } }\n",
     );
 }

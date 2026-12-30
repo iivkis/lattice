@@ -28,11 +28,10 @@ fn kind_of(item: &Item) -> String {
         ItemKind::Extern(_) => "extern".into(),
         ItemKind::Mod(_) => "mod".into(),
         ItemKind::Use(_) => "use".into(),
-        ItemKind::Macro(_) => "macro".into(),
+        ItemKind::Surface(_) => "surface".into(),
         ItemKind::Opaque(_) => "opaque".into(),
         ItemKind::Lemma(_) => "lemma".into(),
-        ItemKind::Syntax(_) => "syntax".into(),
-        ItemKind::MacroInvoke { .. } => "macro-invoke".into(),
+        ItemKind::SurfaceInvoke { .. } => "surface-invoke".into(),
     }
 }
 
@@ -48,11 +47,10 @@ fn name_of(item: &Item) -> String {
         ItemKind::Extern(e) => format!("extern \"{}\"", e.abi),
         ItemKind::Mod(m) => m.name.as_str().to_string(),
         ItemKind::Use(_) => "<use>".into(),
-        ItemKind::Macro(m) => m.name.as_str().to_string(),
+        ItemKind::Surface(m) => m.name.as_str().to_string(),
         ItemKind::Opaque(o) => o.name.as_str().to_string(),
         ItemKind::Lemma(l) => l.name.as_str().to_string(),
-        ItemKind::Syntax(s) => s.name.as_str().to_string(),
-        ItemKind::MacroInvoke { name, .. } => name.as_str().to_string(),
+        ItemKind::SurfaceInvoke { name, .. } => name.as_str().to_string(),
     }
 }
 

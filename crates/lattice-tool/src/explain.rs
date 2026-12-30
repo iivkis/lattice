@@ -30,7 +30,7 @@ const fn e(code: ErrorCode, means: &'static str, fix: &'static str) -> Entry {
 pub const TABLE: &[Entry] = &[
     e(ErrorCode::Lex, "the source is not tokenisable: invalid UTF-8, a malformed number, or a reserved name used as a normal one.", "fix the character or literal; a reserved word cannot name an item."),
     e(ErrorCode::Parse, "the grammar rejects the text: a decision point of §3.1, an unknown attribute, or a bad `extern` ABI string.", "read the reported token: the message names the construct that was expected there."),
-    e(ErrorCode::Macro, "a macro invocation does not expand to parsable items, or expansions nest past the depth limit.", "make the expansion produce whole items; pass a smaller token tree when the depth is the problem."),
+    e(ErrorCode::Macro, "a surface invocation does not expand to parsable items, or expansions nest past the depth limit.", "make the expansion produce whole items; pass a smaller token tree when the depth is the problem."),
     e(
         ErrorCode::Name,
         "a name is unknown, ambiguous, shadowing a primitive or a core name, or names an item \

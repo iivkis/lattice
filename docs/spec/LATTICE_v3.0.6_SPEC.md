@@ -291,7 +291,7 @@ Resulting root manifest fragment: `[package] module = "github.com/me/vpncore"`, 
 
 ### 2.2 Keywords
 
-Hard keywords: `fn async trait impl type const struct enum mod use pub crate extern unsafe stream chor lemma macro syntax match if else for in while fold par let mut try return break continue yield stop move await as by where true false` (3.0.5). Primitive type names `bool`, `char`, `str`, and the integer and float names are prelude items resolved in type position only; they are **not** keywords and may be used as value identifiers (`let str = …;` is legal). Declaring a user `struct`/`enum`/`type`/`trait` named after a primitive is `E1004/SHADOW_PRIM`. Reserved, no production: `loop`, `dyn`, `gen`. Built-in names (`Result`, `Option`, `Ok`, `Err`, `Some`, `None`, `Arr`, `Tensor`, `Cap`, `Secret`, `Future`, `Poll`, `Never`/`!`) are `core` items (§12.1); shadowing `Result`/`Option` in a module that uses them is `E1004/SHADOW_CORE`.
+Hard keywords: `fn async trait impl type const struct enum mod use pub crate extern unsafe stream chor lemma surface match if else for in while fold par let mut try return break continue yield stop move await as by where true false` (3.0.7: `syntax` removed — see §3.4) (3.0.5). Primitive type names `bool`, `char`, `str`, and the integer and float names are prelude items resolved in type position only; they are **not** keywords and may be used as value identifiers (`let str = …;` is legal). Declaring a user `struct`/`enum`/`type`/`trait` named after a primitive is `E1004/SHADOW_PRIM`. Reserved, no production: `loop`, `dyn`, `gen`. Built-in names (`Result`, `Option`, `Ok`, `Err`, `Some`, `None`, `Arr`, `Tensor`, `Cap`, `Secret`, `Future`, `Poll`, `Never`/`!`) are `core` items (§12.1); shadowing `Result`/`Option` in a module that uses them is `E1004/SHADOW_CORE`.
 
 ### 2.3 Addressing (Core only)
 
@@ -326,7 +326,7 @@ Tactic names from 2.3.7 (`dec`, `const`, `public`, `monoid`, `post`, `ext`, `rew
 
 ### 3.1 Normative grammar (EBNF; LL(1) over token-trees)
 
-> **Determinism (corrected claim).** The grammar is unambiguous and admits a deterministic recursive-descent parser with **one token of lookahead everywhere except three named points**, where the parser uses the following deterministic rules (3.0.0's claim of strict LL(1) with 0 conflicts was false; Appendix D, R-01): (a) *block items* — an item is parsed as an expression; a following `;` classifies it as a statement; a following `}` classifies it as the block tail (must be last); a block-like expression (`if`/`match`/`for`/`while`/`fold`/`par`/block/`unsafe` block) not followed by `;` is a statement whose type must be `()` or `!`; any other expression not followed by `;` or `}` is `E1002`; (b) *generic arguments* (`Arr[T, n]`, `xs[i]`) — parsed as a type when the declared parameter kind at that position is a type, as a constant expression when it is `const`, using the symbol table (the EBNF admits both; kinds, not tokens, disambiguate); (c) *macro invocations* — `IDENT "!" BalancedDelimiter` is recognised by two-token lookahead; (d) *for-heads* — after `for IDENT in <Expr>`, a following `..` selects the range form, otherwise the iterate form (the head-`Expr` grammar has no `..` operator at this level; slice ranges live inside `[…]`). Everything else is LL(1) (four decision points). Conflict/decision counts are generated artifacts (`lat mcp --mask --stats`).
+> **Determinism (corrected claim).** The grammar is unambiguous and admits a deterministic recursive-descent parser with **one token of lookahead everywhere except three named points**, where the parser uses the following deterministic rules (3.0.0's claim of strict LL(1) with 0 conflicts was false; Appendix D, R-01): (a) *block items* — an item is parsed as an expression; a following `;` classifies it as a statement; a following `}` classifies it as the block tail (must be last); a block-like expression (`if`/`match`/`for`/`while`/`fold`/`par`/block/`unsafe` block) not followed by `;` is a statement whose type must be `()` or `!`; any other expression not followed by `;` or `}` is `E1002`; (b) *generic arguments* (`Arr[T, n]`, `xs[i]`) — parsed as a type when the declared parameter kind at that position is a type, as a constant expression when it is `const`, using the symbol table (the EBNF admits both; kinds, not tokens, disambiguate); (c) *surface invocations* — `IDENT "!" BalancedDelimiter` is recognised by two-token lookahead; (d) *for-heads* — after `for IDENT in <Expr>`, a following `..` selects the range form, otherwise the iterate form (the head-`Expr` grammar has no `..` operator at this level; slice ranges live inside `[…]`). Everything else is LL(1) (four decision points). Conflict/decision counts are generated artifacts (`lat mcp --mask --stats`).
 > Blocks are expressions everywhere: a block in statement position must have type `()` (a tail, if present, must be `()`); a block in value position must have a tail. There is one `if` and one `match` production; statement/value is a typing distinction (§4.2). In the heads of `if`/`while`/`match`, a struct literal must be parenthesised (standard disambiguation against the following block).
 
 ```ebnf
@@ -346,7 +346,7 @@ Vis          ::= "pub" ( "(" ("crate" | "mod") ")" )? ;
 
 ItemBody     ::= UseDecl | ModDecl | TypeDecl | ConstDecl | StructDecl | EnumDecl
                | OpaqueDecl | TraitDecl | ImplDecl | FnDecl | StreamDecl | ChorDecl
-               | LemmaDecl | ExternBlock | SyntaxDecl | MacroDecl | MacroInvokeItem ;
+               | LemmaDecl | ExternBlock | MacroDecl | MacroInvokeItem ;
 
 UseDecl      ::= "use" Path ("::" "{" IDENT ("," IDENT)* ","? "}")?
                  ("as" IDENT)? ("eff" "(" CapList ")")? ";"
@@ -407,13 +407,18 @@ Clause       ::= "requires" ContractExpr | "ensures" ContractExpr
 PROVIDES_ENTRY ::= IDENT "=" Expr ;   (* the value is an expression, §4.4 *)
 PROVIDES_LIST  ::= PROVIDES_ENTRY ("," PROVIDES_ENTRY)* ;
 
-SyntaxDecl   ::= "syntax" IDENT "{" SyntaxRule+ "}" ;
-SyntaxRule   ::= IDENT "::=" SyntaxSeq ("|" SyntaxSeq)* ";" ;
+SurfaceDecl  ::= "surface" IDENT "{" SurfaceBody "}" ;
+SurfaceBody  ::= (ContextClause ";" | BindClause ";" | BoundClause ";"
+               | PatternRule | Production)* ;
+ContextClause ::= "context" ("item" | "expr") ;
+BindClause   ::= "bind" "$" IDENT "=" ("caller" | "def" | "export") ;
+BoundClause  ::= "bound" "tokens" "<=" INT_LIT ;
+PatternRule  ::= BalancedTokens "=>" BalancedTokens ";" ;
+Production   ::= IDENT "::=" SyntaxSeq ("|" SyntaxSeq ("=>" BalancedTokens)?)* ";" ;
 SyntaxSeq    ::= SyntaxAtom+ ;
-SyntaxAtom   ::= STR_LIT | IDENT | "(" SyntaxSeq ("|" SyntaxSeq)* ")" ("?"|"*"|"+")? ;
-MacroDecl    ::= "macro" IDENT "{" MacroRule+ "}" ;
-MacroRule    ::= BalancedTokens "=>" BalancedTokens ";" ;
-MacroInvokeItem ::= IDENT "!" BalancedDelimiter ;
+SyntaxAtom   ::= STR_LIT | IDENT | "$" IDENT ":" SyntaxAtom
+               | "(" SyntaxSeq ("|" SyntaxSeq)* ")" ("?"|"*"|"+")? ;
+SurfaceInvokeItem ::= IDENT "!" BalancedDelimiter ;
 BalancedDelimiter ::= ("(" | "[" | "{") BalancedTokens (")" | "]" | "}") ;
 
 (* ---------------- statements & expressions ---------------- *)
@@ -555,9 +560,59 @@ In `ensures`, parameter names denote entry (pre-state) values and return names d
 
 For a hosted native executable, `main` may return one `Result[T, E]` value. The native shim keeps the result in caller-owned storage and returns process status `0` for `Ok`. For `Err`, a boolean or integer payload is converted to the C `i32` status using the same extension/truncation rules as an integer `main` result; any other error payload uses status `1`. The success payload is not printed or encoded in the process status; `lat run` retains its normal value display. A native entry with multiple flattened returns remains unsupported; use an exported function with the §7.1 result structure for a C caller.
 
-### 3.4 Macros and `syntax` blocks (contained extensibility)
+### 3.4 Surfaces: one contained-extensibility mechanism
 
-User syntax extension is **not** part of the verified core language. A `syntax` block declares a DSL (token-level, LL(1)-checked within the block); a `macro` defines token-tree transductions with typed holes (`$x:ident|expr|item|block`). Invocations are token-trees; expansion runs in the sandbox (`--caps ""`, no `extern`, no allocation of linear resources except through the expansion itself), with depth ≤ 64 (`E1003/MACRO_DEPTH`) and hygiene for `ident` holes. Expansions must re-parse as items/expressions; expanded code is subject to *all* gates in §3.3 stage 2 — macros cannot smuggle `unsafe`, binds, or terminators. Invocations are `name!{ … }`/`name!(…)`/`name![…]` where `name` is declared by a `syntax` or `macro` item in scope; any other `name!…` form is `E1002`. Expanded code may not reference the macro's own declared name recursively beyond the depth bound. DSLs that need typed AST access (the 2.3.7 `@SYNTAX`+AST-ops mechanism) are compiler/tooling plugins, not language macros, and are out of scope for v3 conformance. **Builtin invocation forms.** `format!`, `print!`, `println!`, `eprint!`, `eprintln!` are recognised by the parser in invocation position and interpreted by `lattice-expand` with typed holes (§12.2 formatting) — they are not user macros, expansions are re-checked like macro expansions, and declaring a user `macro`/`syntax` under any of those five names is `E1004/SHADOW_BUILTIN`.
+User syntax extension is **not** part of the verified core language.
+A single mechanism — `surface` — declares a package surface in one block:
+(a) token-tree pattern rules transducing with typed holes
+(`$x:ident|expr|item|block|type|…`, as before), and (b) grammar
+productions `name ::= atoms (| atoms)* (=> template)? ;` whose atoms are
+literals (`"…"`, including delimiter literals `"{"`/`"}"` that penetrate
+token-tree groups), builtin fragment categories (`ident`, `int`, `expr`,
+`ty`, `path`, `pat`, `tt`, `block`, `group`, `lit`), references to sibling
+productions, groups `( alts )` with `?`/`*`/`+` repetition, and named
+captures `$name:(atom)` / `$name:sort` whose hole `$name` the template may
+use (positional `$1..$k` holes remain for unnamed captures). Three
+contract clauses complete the declaration: `context item;` / `context expr;`
+(omitted = any) restricts where the surface may be invoked — a mismatch is
+refused at the invocation (`E1003/MACRO_CONTEXT`); `bind $name = caller|def|export;`
+declares the binding mode of a named capture (`def`/`export` require an
+`ident` capture; re-binding or naming an unknown capture is
+`E1003/MACRO_GRAMMAR` at the declaration); and `bound tokens <= N;` caps
+this surface's expansion below the global token budget (`MACRO_BUDGET`).
+There is no separate `syntax` block and no `macro` keyword (3.0.7: a
+grammar with no templates and transductions with no grammar are two halves
+of one mechanism, and holding both violates §10.2; the word `macro` is an
+ordinary identifier again). The first production is the entry point; a
+production alternative's expansion is its template with `$1..$k`/`$name`
+holes bound to the capturing atoms in order (literals do not capture; a
+nonterminal captures its own expansion, bottom-up; a group captures the
+concatenation of its iterations' expansions; a template-less alternative
+expands to the concatenation of its captures). Matching tries pattern
+rules in declaration order, then production alternatives in declaration
+order with backtracking; unknown nonterminals, duplicate productions,
+unbalanced delimiter literals, template holes naming no capture,
+named captures nested inside a group, productions unreachable from the
+entry, and unproductive productions are rejected at the declaration
+(`E1003/MACRO_GRAMMAR`). Invocations are token-trees; expansion runs in
+the sandbox (`--caps ""`, no `extern`, no allocation of linear resources
+except through the expansion itself), with depth ≤ 64
+(`E1003/MACRO_DEPTH`), token and item budgets (`MACRO_BUDGET`), and
+hygiene for identifiers the template introduces. Expansions must re-parse
+as items/expressions; expanded code is subject to *all* gates in §3.3
+stage 2 — surfaces cannot smuggle `unsafe`, binds, or terminators.
+Invocations are `name!{ … }`/`name!(…)`/`name![…]` where `name` is
+declared by a `surface` item in scope; any other `name!…` form is `E1002`.
+Expanded code may not reference the surface's own declared name
+recursively beyond the depth bound. DSLs that need typed AST access (the
+2.3.7 `@SYNTAX`+AST-ops mechanism) are compiler/tooling plugins, not
+language surfaces, and are out of scope for v3 conformance. **Builtin
+invocation forms.** `format!`, `print!`, `println!`, `eprint!`,
+`eprintln!` are recognised by the parser in invocation position and
+interpreted by `lattice-expand` with typed holes (§12.2 formatting) — they
+are not user surfaces, expansions are re-checked like surface expansions,
+and declaring a user `surface` under any of those five names is
+`E1004/SHADOW_BUILTIN`.
 
 ---
 

@@ -303,7 +303,7 @@ impl Parser {
         }
     }
     /// `IDENT "!" BalancedDelimiter` lookahead (decision point (c)).
-    fn at_macro_invocation(&self) -> bool {
+    fn at_surface_invocation(&self) -> bool {
         matches!(&self.cur().kind, TokenKind::Ident(_))
             && self.nth(1).is_punct(Punct::Bang)
             && matches!(
@@ -701,25 +701,20 @@ impl Parser {
             TokenKind::Kw("chor") => ItemKind::Fn(self.parse_chor()?),
             TokenKind::Kw("lemma") => ItemKind::Lemma(self.parse_lemma()?),
             TokenKind::Kw("extern") => ItemKind::Extern(self.parse_extern()?),
-            TokenKind::Kw("syntax") => {
-                let d = self.parse_syntax()?;
+            TokenKind::Kw("surface") => {
+                let d = self.parse_surface()?;
                 self.shadow_check(&d.name);
-                ItemKind::Syntax(d)
-            }
-            TokenKind::Kw("macro") => {
-                let d = self.parse_macro()?;
-                self.shadow_check(&d.name);
-                ItemKind::Macro(d)
+                ItemKind::Surface(d)
             }
             TokenKind::Ident(s) if s == "opaque" => ItemKind::Opaque(self.parse_opaque()?),
-            TokenKind::Ident(_) if self.at_macro_invocation() => {
+            TokenKind::Ident(_) if self.at_surface_invocation() => {
                 let name = self.ident()?;
                 self.expect(Punct::Bang);
                 let (delim, tokens) = self.parse_token_tree_delimited()?;
                 // An item-level invocation may be terminated by `;`.
                 self.eat(Punct::Semi);
                 let span = start.join(self.cur().span);
-                ItemKind::MacroInvoke {
+                ItemKind::SurfaceInvoke {
                     name,
                     delim,
                     tokens,
@@ -2483,7 +2478,7 @@ impl Parser {
                 self.parse_path_expr()
             }
             TokenKind::Ident(_) => {
-                if self.at_macro_invocation() {
+                if self.at_surface_invocation() {
                     let name = self.ident().unwrap();
                     self.expect(Punct::Bang);
                     if let Some((delim, tokens)) = self.parse_token_tree_delimited() {
@@ -2499,7 +2494,7 @@ impl Parser {
                             self.diags.extend(d);
                         }
                         return Expr::new(
-                            ExprKind::MacroCall {
+                            ExprKind::SurfaceCall {
                                 name,
                                 delim,
                                 tokens,
@@ -3058,7 +3053,7 @@ impl Parser {
     }
 
     // ---------------------------------------------------------------- token trees
-    /// `E1004/SHADOW_BUILTIN`: a user `macro`/`syntax` may not take the name of
+    /// `E1004/SHADOW_BUILTIN`: a user `macro` may not take the name of
     /// a builtin formatting form (§3.4).
     fn shadow_check(&mut self, name: &Ident) {
         if builtin_fmt::is_builtin(&name.name) {
@@ -4094,43 +4089,61 @@ impl Parser {
         })
     }
 
-    fn parse_syntax(&mut self) -> Option<SyntaxDecl> {
+    /// One grammar production inside a `surface` block: `name ::= seq (| seq (=> template)?)* ;`
+    /// The caller has already confirmed `IDENT` followed by `::=`; the head
+    /// ident is consumed here.
+    fn parse_production(&mut self) -> Option<SyntaxRule> {
         let start = self.cur().span;
-        self.bump();
         let name = self.ident()?;
-        self.expect(Punct::LBrace);
-        let mut rules = Vec::new();
-        while !self.at(Punct::RBrace) && !self.at_eof() {
-            let rname = match self.ident() {
-                Some(n) => n,
-                None => break,
-            };
-            self.expect(Punct::ColonColon);
-            self.expect(Punct::Eq);
-            let mut alts = Vec::new();
-            loop {
-                let mut seq = Vec::new();
-                while !self.at(Punct::Semi) && !self.at(Punct::Pipe) && !self.at_eof() {
-                    seq.push(self.parse_syntax_atom());
-                }
-                alts.push(seq);
-                if !self.eat(Punct::Pipe) {
-                    break;
-                }
+        self.expect(Punct::ColonColon);
+        self.expect(Punct::Eq);
+        let mut alts = Vec::new();
+        loop {
+            let mut atoms = Vec::new();
+            while !self.at(Punct::Semi)
+                && !self.at(Punct::Pipe)
+                && !self.at(Punct::FatArrow)
+                && !self.at_eof()
+            {
+                atoms.push(self.parse_syntax_atom());
             }
-            self.expect(Punct::Semi);
-            rules.push(SyntaxRule { name: rname, alts });
+            let template = if self.eat(Punct::FatArrow) {
+                // A production template ends at the alternative separator
+                // or the production terminator, whichever comes first.
+                Some(self.capture_balanced_tokens_until(true))
+            } else {
+                None
+            };
+            alts.push(SyntaxAlt { atoms, template });
+            if !self.eat(Punct::Pipe) {
+                break;
+            }
         }
-        self.expect(Punct::RBrace);
-        Some(SyntaxDecl {
+        self.expect(Punct::Semi);
+        Some(SyntaxRule {
             name,
-            rules,
+            alts,
             span: start.join(self.cur().span),
         })
     }
 
     fn parse_syntax_atom(&mut self) -> SyntaxAtom {
         match self.cur().kind.clone() {
+            TokenKind::P(Punct::Dollar) => {
+                self.bump();
+                let name = match self.ident() {
+                    Some(n) => n,
+                    None => {
+                        return SyntaxAtom::Str(String::new());
+                    }
+                };
+                self.expect(Punct::Colon);
+                let atom = self.parse_syntax_atom();
+                SyntaxAtom::Named {
+                    name,
+                    atom: Box::new(atom),
+                }
+            }
             TokenKind::Str(s) => {
                 self.bump();
                 SyntaxAtom::Str(s)
@@ -4169,42 +4182,158 @@ impl Parser {
             },
             _ => {
                 let sp = self.cur().span;
-                self.error(sp, "invalid atom in syntax block");
+                self.error(sp, "invalid atom in surface production");
                 self.bump();
                 SyntaxAtom::Str(String::new())
             }
         }
     }
 
-    fn parse_macro(&mut self) -> Option<MacroDecl> {
+    fn parse_surface(&mut self) -> Option<SurfaceDecl> {
         let start = self.cur().span;
         self.bump();
         let name = self.ident()?;
         self.expect(Punct::LBrace);
-        let mut rules = Vec::new();
+        let mut context = SurfaceContext::Any;
+        let mut seen_context = false;
+        let mut bindings: Vec<SurfaceBinding> = Vec::new();
+        let mut bound_tokens: Option<usize> = None;
+        let mut pattern_rules = Vec::new();
+        let mut productions = Vec::new();
+        let is_word = |parser: &Parser, word: &str| matches!(&parser.cur().kind, TokenKind::Ident(n) if n == word);
         while !self.at(Punct::RBrace) && !self.at_eof() {
-            let lhs = self.capture_balanced_tokens();
-            self.expect(Punct::FatArrow);
-            let rhs = self.capture_balanced_tokens();
-            self.expect(Punct::Semi);
-            rules.push(MacroRule {
-                lhs,
-                rhs,
-                span: start,
-            });
+            // Contract clauses come first by lookahead so ordinary
+            // productions and pattern rules keep their shapes.
+            if is_word(self, "context")
+                && matches!(self.nth(1).kind, TokenKind::Ident(_))
+                && matches!(self.nth(2).kind, TokenKind::P(Punct::Semi))
+            {
+                let cstart = self.cur().span;
+                self.bump();
+                let ctx = self.ident()?;
+                if seen_context {
+                    self.error(cstart, "duplicate `context` clause in surface declaration");
+                }
+                seen_context = true;
+                context = match ctx.name.as_str() {
+                    "item" => SurfaceContext::Item,
+                    "expr" => SurfaceContext::Expr,
+                    other => {
+                        self.error(
+                            ctx.span,
+                            format!("surface context must be `item` or `expr`, found `{other}`"),
+                        );
+                        SurfaceContext::Any
+                    }
+                };
+                self.expect(Punct::Semi);
+                continue;
+            }
+            if is_word(self, "bind") && matches!(self.nth(1).kind, TokenKind::P(Punct::Dollar)) {
+                let bstart = self.cur().span;
+                self.bump();
+                self.expect(Punct::Dollar);
+                let bname = self.ident()?;
+                self.expect(Punct::Eq);
+                let mode_id = self.ident()?;
+                let mode = match mode_id.name.as_str() {
+                    "caller" => SurfaceBindMode::Caller,
+                    "def" => SurfaceBindMode::Def,
+                    "export" => SurfaceBindMode::Export,
+                    "fresh" => {
+                        self.error(
+                            mode_id.span,
+                            "`fresh` binders are introduced by templates, not declared on captures",
+                        );
+                        SurfaceBindMode::Caller
+                    }
+                    other => {
+                        self.error(
+                            mode_id.span,
+                            format!("unknown surface bind mode `{other}` (caller, def, export)"),
+                        );
+                        SurfaceBindMode::Caller
+                    }
+                };
+                self.expect(Punct::Semi);
+                bindings.push(SurfaceBinding {
+                    name: bname,
+                    mode,
+                    span: bstart.join(mode_id.span),
+                });
+                continue;
+            }
+            if is_word(self, "bound")
+                && matches!(&self.nth(1).kind, TokenKind::Ident(n) if n == "tokens")
+            {
+                let bstart = self.cur().span;
+                self.bump();
+                let _ = self.ident();
+                self.expect(Punct::Le);
+                let limit = match self.cur().kind.clone() {
+                    TokenKind::Int { value, .. } if value >= 0 => {
+                        self.bump();
+                        Some(value as usize)
+                    }
+                    _ => {
+                        let sp = self.cur().span;
+                        self.error(sp, "expected a non-negative integer token bound");
+                        None
+                    }
+                };
+                if bound_tokens.is_some() {
+                    self.error(bstart, "duplicate `bound` clause in surface declaration");
+                } else {
+                    bound_tokens = limit;
+                }
+                self.expect(Punct::Semi);
+                continue;
+            }
+            // A production head is `IDENT ::= …`; anything else is a token
+            // pattern rule. `::=` lexes as two tokens (`::` then `=`).
+            let is_production = matches!(self.cur().kind, TokenKind::Ident(_))
+                && matches!(self.nth(1).kind, TokenKind::P(Punct::ColonColon))
+                && matches!(self.nth(2).kind, TokenKind::P(Punct::Eq));
+            if is_production {
+                if let Some(pr) = self.parse_production() {
+                    productions.push(pr);
+                }
+            } else {
+                let lhs = self.capture_balanced_tokens();
+                self.expect(Punct::FatArrow);
+                let rhs = self.capture_balanced_tokens();
+                self.expect(Punct::Semi);
+                pattern_rules.push(SurfacePatternRule {
+                    lhs,
+                    rhs,
+                    span: start,
+                });
+            }
         }
         self.expect(Punct::RBrace);
-        Some(MacroDecl {
+        Some(SurfaceDecl {
             name,
-            rules,
+            context,
+            pattern_rules,
+            productions,
+            bindings,
+            bound_tokens,
             span: start.join(self.cur().span),
         })
     }
 
     fn capture_balanced_tokens(&mut self) -> TokenTree {
+        self.capture_balanced_tokens_until(false)
+    }
+
+    fn capture_balanced_tokens_until(&mut self, stop_at_pipe: bool) -> TokenTree {
         let start = self.cur().span;
         let mut inner = Vec::new();
-        while !self.at(Punct::FatArrow) && !self.at(Punct::Semi) && !self.at_eof() {
+        while !self.at(Punct::FatArrow)
+            && !self.at(Punct::Semi)
+            && !(stop_at_pipe && self.at(Punct::Pipe))
+            && !self.at_eof()
+        {
             if let TokenKind::P(p @ (Punct::LParen | Punct::LBracket | Punct::LBrace)) =
                 self.cur().kind.clone()
             {

@@ -399,15 +399,23 @@ fn clos() -> some Fn(u64) -> u64 {
 
 #[test]
 fn syntax_and_macros() {
+    // One mechanism (SYNTAX.md §0): a single `surface` declaration carries
+    // pattern rules, grammar productions, context/binding clauses and its
+    // token bound. There is no `syntax` keyword and no `macro` keyword.
     parse_ok(
-        "macros",
+        "surfaces",
         r#"
-syntax dsl {
-  Query ::= "select" ident ("," ident)* ;
+surface twice {
+  ($e:expr) => { $e + $e };
 }
 
-macro twice {
-  ($e:expr) => { $e + $e };
+surface style {
+  context item;
+  sheet ::= (rule)*;
+  rule ::= $name:ident "{" $decls:(decl)* "}" => pub fn $name() -> u64 { 0 };
+  decl ::= "padding" ":" $px:int "px" ";" => padding: $px;
+  bind $name = export;
+  bound tokens <= 4096;
 }
 
 fn use_it(x: u64) -> u64 {

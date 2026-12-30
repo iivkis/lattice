@@ -25,8 +25,8 @@ use crate::derive;
 use crate::effects;
 use crate::gates::{self, CrateShape};
 use crate::lower::{self, Lowered};
-use crate::macros::MacroTable;
 use crate::name::{self, ModuleTree};
+use crate::surfaces::SurfaceTable;
 use crate::types::TypeTable;
 use crate::visibility;
 use lattice_ast::diag::{Diagnostic, ErrorCode};
@@ -89,7 +89,7 @@ pub struct Expansion {
     pub items: Vec<Item>,
     pub tree: ModuleTree,
     pub types: TypeTable,
-    pub macro_table: MacroTable,
+    pub macro_table: SurfaceTable,
     pub binds: BindTable,
     /// Declared-or-inferred effect set per function.
     pub effects: BTreeMap<String, Vec<String>>,
@@ -282,11 +282,11 @@ fn expand_once(items: &[Item], config: &ExpandConfig) -> Expansion {
     let kept = derive::expand_derives(&kept, &mut ex.diagnostics);
 
     // 2. Macro expansion (bounded, hygienic).
-    let (macro_table, macro_diags) = MacroTable::collect(&kept);
+    let (macro_table, macro_diags) = SurfaceTable::collect(&kept);
     ex.diagnostics.extend(macro_diags);
     let mut expanded = macro_table.expand_items(&kept, &mut ex.diagnostics);
     // Expression-level invocations are expanded where they are lowered.
-    expanded.retain(|i| !matches!(&i.kind, ItemKind::Macro(_) | ItemKind::Syntax(_)));
+    expanded.retain(|i| !matches!(&i.kind, ItemKind::Surface(_)));
 
     // 2b. `type` aliases expand before anything looks at a type (§3 B
     // `docs/design/TYPES.md`): a name for a type is that type, so the name may not
@@ -2371,7 +2371,7 @@ fn lower_one(
     impl_generics: Option<&lattice_ast::surface::Generics>,
     module: &[String],
     types: &TypeTable,
-    macros: &MacroTable,
+    macros: &SurfaceTable,
     is_entry: bool,
     spawn_targets: &BTreeSet<String>,
     out: &mut Lowered,
@@ -2538,7 +2538,7 @@ fn f(i: Fin[4]) -> u32 {
     #[test]
     fn macro_expansion_runs_before_collection() {
         let src = r#"
-macro idfn { ($name:ident) => { fn $name() -> u32 { 0 } }; }
+surface idfn { ($name:ident) => { fn $name() -> u32 { 0 } }; }
 idfn!(made);
 fn main() { made(); }
 "#;

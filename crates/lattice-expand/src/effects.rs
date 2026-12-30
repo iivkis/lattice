@@ -237,7 +237,7 @@ fn walk_expr(
         ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
             walk_expr(recv, callees, binds, caps)
         }
-        ExprKind::MacroCall { name, tokens, .. } => {
+        ExprKind::SurfaceCall { name, tokens, .. } => {
             // `print!`/`println!`/`eprint!`/`eprintln!` expand (§12.2) to a
             // `String` assembly — pure — followed by one `stdio` write. The
             // write is the only effectful step, so it is the one that
@@ -677,7 +677,7 @@ fn token_clean(
                 // expressions — so every identifier in the invocation is
                 // queued too, the same conservative scan `infer_effects`
                 // makes. A bind hidden in a hole is still a reach.
-                ExprKind::MacroCall { name, tokens, .. } => {
+                ExprKind::SurfaceCall { name, tokens, .. } => {
                     collect_token_idents(tokens, &mut work);
                     Some(name.name.clone())
                 }

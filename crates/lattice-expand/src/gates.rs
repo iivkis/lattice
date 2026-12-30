@@ -482,7 +482,7 @@ fn collect_expr_mentions(e: &Expr, out: &mut BTreeSet<String>, fields: &mut BTre
         // reported as `E7001` unreachable. Every identifier in the invocation is
         // treated as a mention: a conservative over-approximation, which can lose
         // a dead-declaration finding but cannot invent one.
-        ExprKind::MacroCall { tokens, .. } => {
+        ExprKind::SurfaceCall { tokens, .. } => {
             let mut pending: Vec<&lattice_ast::surface::TokenTree> = tokens.iter().collect();
             while let Some(tt) = pending.pop() {
                 match tt {

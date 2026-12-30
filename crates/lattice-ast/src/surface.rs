@@ -870,7 +870,7 @@ pub enum ExprKind {
         range_end: Option<Option<Box<Expr>>>,
         ty_arg: Option<Type>,
     },
-    MacroCall {
+    SurfaceCall {
         name: Ident,
         delim: Punct,
         tokens: Vec<TokenTree>,
@@ -1166,32 +1166,72 @@ pub enum SyntaxAtom {
         alts: Vec<Vec<SyntaxAtom>>,
         repeat: Option<char>,
     },
+    /// `$name:(atom)` — a named typed capture (§3.4): the name is the
+    /// template hole `$name`, the inner atom fixes the fragment sort.
+    Named {
+        name: Ident,
+        atom: Box<SyntaxAtom>,
+    },
+}
+
+/// Where a `surface` may be invoked (§3.4): item position, expression
+/// position, or either (the default for pattern rules).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SurfaceContext {
+    #[default]
+    Any,
+    Item,
+    Expr,
+}
+
+/// How a named capture is bound (§3.4 `bind` clause): resolved by the
+/// caller, introduced as a definition, or exported as public surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceBindMode {
+    Caller,
+    Def,
+    Export,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct SyntaxRule {
+pub struct SurfaceBinding {
     pub name: Ident,
-    pub alts: Vec<Vec<SyntaxAtom>>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct SyntaxDecl {
-    pub name: Ident,
-    pub rules: Vec<SyntaxRule>,
+    pub mode: SurfaceBindMode,
     pub span: Span,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct MacroRule {
+pub struct SurfacePatternRule {
     pub lhs: TokenTree,
     pub rhs: TokenTree,
     pub span: Span,
 }
 
+/// One grammar alternative inside a `surface` block (§3.4), with its optional
+/// template (`=>` token tree binding `$1..$k` or `$name` to the captures).
 #[derive(Clone, Debug, PartialEq)]
-pub struct MacroDecl {
+pub struct SyntaxAlt {
+    pub atoms: Vec<SyntaxAtom>,
+    pub template: Option<TokenTree>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SyntaxRule {
     pub name: Ident,
-    pub rules: Vec<MacroRule>,
+    pub alts: Vec<SyntaxAlt>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SurfaceDecl {
+    pub name: Ident,
+    pub context: SurfaceContext,
+    pub pattern_rules: Vec<SurfacePatternRule>,
+    pub productions: Vec<SyntaxRule>,
+    pub bindings: Vec<SurfaceBinding>,
+    /// `bound tokens <= N;` — the per-declaration expansion ceiling,
+    /// on top of the global token budget.
+    pub bound_tokens: Option<usize>,
     pub span: Span,
 }
 
@@ -1209,9 +1249,8 @@ pub enum ItemKind {
     Fn(FnDecl),
     Lemma(LemmaDecl),
     Extern(ExternBlock),
-    Syntax(SyntaxDecl),
-    Macro(MacroDecl),
-    MacroInvoke {
+    Surface(SurfaceDecl),
+    SurfaceInvoke {
         name: Ident,
         delim: Punct,
         tokens: Vec<TokenTree>,
@@ -1233,7 +1272,7 @@ impl Item {
     }
     pub fn name(&self) -> Option<String> {
         Some(match &self.kind {
-            ItemKind::Use(_) | ItemKind::MacroInvoke { .. } => return None,
+            ItemKind::Use(_) | ItemKind::SurfaceInvoke { .. } => return None,
             ItemKind::Mod(m) => m.name.name.clone(),
             ItemKind::TypeAlias(t) => t.name.name.clone(),
             ItemKind::Const(c) => c.name.name.clone(),
@@ -1245,8 +1284,7 @@ impl Item {
             ItemKind::Fn(f) => f.name.name.clone(),
             ItemKind::Lemma(l) => l.name.name.clone(),
             ItemKind::Extern(_) => return None,
-            ItemKind::Syntax(s) => s.name.name.clone(),
-            ItemKind::Macro(m) => m.name.name.clone(),
+            ItemKind::Surface(m) => m.name.name.clone(),
         })
     }
 }

@@ -19,8 +19,8 @@ changes rather than when someone remembers.
 | | `a_no_semi.lat` | `E1002` | any other expression without `;` or `}` is a parse error |
 | | `a_block_tail.lat` | clean | a block in value position keeps its tail |
 | §3.1 (b) generic arguments | `b_generic_args.lat` | clean | `Arr[T, n]` parses `T` as a type and `n` as a constant expression; `a[i]` parses `i` as an expression — declared kinds decide, not tokens |
-| §3.1 (c) macro invocations | `c_macro_item.lat` | clean | `IDENT "!" BalancedDelimiter` at item level expands |
-| | `c_macro_expr.lat` | clean | an *expression*-level invocation expands — **D-25** |
+| §3.1 (c) surface invocations | `c_surface_item.lat` | clean | `IDENT "!" BalancedDelimiter` at item level expands |
+| | `c_surface_expr.lat` | clean | an *expression*-level invocation expands — **D-25** |
 | §2.1 soft keywords | `soft_keywords.lat` | clean | all eighteen (`requires`, `ensures`, `eff`, `cost`, `state`, `inv`, `meas`, `init`, `by`, `with`, `cap`, `as`, `in`, `where`, `ref`, `own`, `forall`, `exists`) as function names, parameter names and `let` bindings |
 | §3.2 `#[cfg]` expression | `cfg_expr.lat` | clean | precedence `!` > `&&` > `||`, parentheses, the comma sugar of the general attribute form |
 | | `cfg_unknown_fact.lat` | `E1005/CFG_UNKNOWN_FACT` | an unknown fact is never silently false |

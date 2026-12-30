@@ -103,9 +103,9 @@ impl Punct {
 /// identifiers and recognised contextually by the parser.
 pub const HARD_KEYWORDS: &[&str] = &[
     "fn", "async", "trait", "impl", "type", "const", "struct", "enum", "mod", "use", "pub",
-    "crate", "extern", "unsafe", "stream", "chor", "lemma", "macro", "syntax", "match", "if",
-    "else", "for", "while", "fold", "par", "return", "break", "continue", "yield", "stop", "move",
-    "await", "true", "false",
+    "crate", "extern", "unsafe", "stream", "chor", "lemma", "surface", "match", "if", "else",
+    "for", "while", "fold", "par", "return", "break", "continue", "yield", "stop", "move", "await",
+    "true", "false",
 ];
 
 /// Reserved words with no production (§2.2).

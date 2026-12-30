@@ -1,5 +1,5 @@
 // §3.1 (c) recognises an expression-level invocation, and it expands (D-25).
-macro twice {
+surface twice {
   ($e:expr) => { $e + $e };
 }
 

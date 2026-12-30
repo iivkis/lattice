@@ -15,7 +15,7 @@
 //! * Terminator contexts are checked, never repaired (`E1004/TERMINATOR_CONTEXT`).
 
 use crate::capture;
-use crate::macros::MacroTable;
+use crate::surfaces::SurfaceTable;
 use crate::types::{
     head_name, index_bound, infer_types, named_type, scalar_primitive, substitute, type_arg_expr,
     type_args, type_key, FnSignature, TypeTable,
@@ -2763,7 +2763,7 @@ fn collect_quantifier_candidates(e: &Expr, out: &mut Vec<Expr>) {
         | ExprKind::Fold { .. }
         | ExprKind::Par { .. }
         | ExprKind::Closure { .. }
-        | ExprKind::MacroCall { .. }
+        | ExprKind::SurfaceCall { .. }
         | ExprKind::Builtin(_)
         | ExprKind::Lit(_)
         | ExprKind::Path { .. } => {}
@@ -3532,7 +3532,7 @@ fn assigned_names_in_expr(e: &Expr, leaves_root: LeavesRoot<'_>, out: &mut BTree
         ExprKind::Closure { .. }
         | ExprKind::Quantified { .. }
         | ExprKind::Par { .. }
-        | ExprKind::MacroCall { .. }
+        | ExprKind::SurfaceCall { .. }
         | ExprKind::Builtin(_)
         | ExprKind::Lit(_)
         | ExprKind::Path { .. } => {}
@@ -4202,7 +4202,7 @@ pub struct Lowerer<'a> {
     /// Declarative macros, for expression-position expansion (D-25). The
     /// table `check` collected before item expansion; `expand_items` has
     /// already run on items, this is the same table consulted again here.
-    macros: &'a MacroTable,
+    macros: &'a SurfaceTable,
     /// Live macro-expansion nesting inside this lowering, so a macro whose
     /// expansion invokes itself burns the shared depth budget instead of
     /// recursing forever (§3.4, `MACRO_DEPTH`).
@@ -4383,7 +4383,7 @@ pub struct Lowerer<'a> {
 impl<'a> Lowerer<'a> {
     pub fn new(
         table: &'a TypeTable,
-        macros: &'a MacroTable,
+        macros: &'a SurfaceTable,
         module: Vec<String>,
         fn_name: String,
     ) -> Lowerer<'a> {
@@ -11814,7 +11814,7 @@ impl<'a> Lowerer<'a> {
                 )
                 .with_subcode("ASYNC_REMOVED"))
             }
-            ExprKind::MacroCall { name, tokens, .. } => {
+            ExprKind::SurfaceCall { name, tokens, .. } => {
                 // The five builtin formatting forms are not user macros: the
                 // parser validates them at the literal (§3.4) and this pass
                 // expands them into `String` assembly and one write (§12.2).
@@ -11871,17 +11871,21 @@ impl<'a> Lowerer<'a> {
         tokens: &[TokenTree],
         span: Span,
     ) -> Result<Expr, Diagnostic> {
-        if !self.macros.is_macro(name) {
+        if !self.macros.is_surface(name) {
             return Err(Diagnostic::new(
                 ErrorCode::Macro,
                 span,
-                format!("macro `{name}` was not expanded before lowering"),
+                format!("surface `{name}` was not expanded before lowering"),
             )
             .with_subcode("UNEXPANDED"));
         }
-        let expanded = self
-            .macros
-            .expand_tokens(name, tokens, self.macro_depth, span)?;
+        let expanded = self.macros.expand_tokens_in(
+            name,
+            tokens,
+            self.macro_depth,
+            span,
+            lattice_ast::surface::SurfaceContext::Expr,
+        )?;
         if let Ok(expr) = lattice_parser::parse_expr_tokens(&expanded, false, false) {
             return Ok(expr);
         }

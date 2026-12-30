@@ -3,7 +3,7 @@
 > **Статус.** Реализация частичная: CLI — 4 команды полностью, 12 частично,
 > 0 отсутствуют. `lat mod`, `replay`, `lsp` и `conformance`
 > реализованы частично; статический аудит видит 53 из 59 кодов (6 объявлены names-only). Открытых расхождений со спекой —
-> 53 открытых записей `DEVIATIONS.md` (9 «не сделано», 37 «частично», 7 «осознанно»)
+> 52 открытых записей `DEVIATIONS.md` (8 «не сделано», 37 «частично», 7 «осознанно»)
 > при 72 закрытых. Классы тихих ошибок **executor'ов** закрыты:
 > дифференциальное исполнение, валидация бэкенда, бюджет обязательств и обе
 > половины сдвига (значение — D-75, величина — D-77). Поверхность §7.1 больше
@@ -262,6 +262,10 @@ These are host measurements, not a claim of complete §11.4/§16 conformance.
   specification.
 - [`AGENTS.md`](AGENTS.md) — how to build and test in a fresh sandbox, and the
   rules a change is reviewed against.
+- [`docs/design/SYNTAX.md`](docs/design/SYNTAX.md) — the single contained-extensibility
+  mechanism: `surface` (pattern rules plus grammar productions, `context`/`bind`/`bound`
+  clauses, named captures), written 2026-12-30 and closed as D-106; `macro` and
+  `syntax` keywords are gone, the word `macro` is an ordinary identifier again.
 - [`docs/design/WEB.md`](docs/design/WEB.md) — why a Next.js-shaped framework must be a plain
   `.lat` library here, and what the language still lacks for that: structural
   derivation without a compiler plugin, sealable invariants, expression macros and
