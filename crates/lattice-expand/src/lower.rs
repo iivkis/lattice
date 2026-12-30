@@ -9263,29 +9263,17 @@ impl<'a> Lowerer<'a> {
         self.materialise(&t)
     }
 
-    /// Canonical runtime variant name.  The historical §14.2 spelling uses
-    /// `Lt`/`Eq`/`Gt`, while the core `Ordering` declaration uses
-    /// `Less`/`Equal`/`Greater`; these are source aliases, not extra tags.
+    /// Canonical runtime variant name: the variant as the enum declares
+    /// it. `Ordering` has exactly one spelling set — `Less`/`Equal`/
+    /// `Greater` (§12.1; §14.2 since 3.0.4). The 3.0.3 `Lt`/`Eq`/`Gt`
+    /// aliases were removed under no-legacy (D-126): they resolve to no
+    /// declared variant here, and the caller reports an unknown variant.
     fn canonical_variant_name(&self, enum_name: &str, variant: &str) -> Option<String> {
         self.canonical_variant_name_segs(&[enum_name.to_string()], variant)
     }
 
     fn canonical_variant_name_segs(&self, segs: &[String], variant: &str) -> Option<String> {
         let info = self.table.enum_for_segments(segs, &self.module)?;
-        let core_ordering = segs.len() == 1
-            && segs[0] == "Ordering"
-            && info.variants.len() == 3
-            && ["Less", "Equal", "Greater"]
-                .iter()
-                .all(|name| info.variants.iter().any(|(actual, _)| actual == name));
-        if core_ordering {
-            return match variant {
-                "Lt" | "Less" => Some("Less".to_string()),
-                "Eq" | "Equal" => Some("Equal".to_string()),
-                "Gt" | "Greater" => Some("Greater".to_string()),
-                _ => None,
-            };
-        }
         info.variants
             .iter()
             .any(|(name, _)| name == variant)

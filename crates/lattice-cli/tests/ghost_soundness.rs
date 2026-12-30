@@ -1195,35 +1195,40 @@ fn normative_bin_search_two_sided_contract_is_proved_and_checked() {
 }
 
 #[test]
-fn normative_bin_search_requested_spellings_are_proved() {
+fn normative_bin_search_cmp_argument_spellings_are_proved() {
     let base = normative_bin_search_source();
-    let exact = base
-        .replace("sorted[m].cmp(&key)", "sorted[m].cmp(key)")
-        .replace("Ordering::Less", "Ordering::Lt")
-        .replace("Ordering::Equal", "Ordering::Eq")
-        .replace("Ordering::Greater", "Ordering::Gt");
-    clean("normative-bin-search-lt-cmp-value", &exact);
+    // Borrowed (`cmp(&key)`, the base) and by-value (`cmp(key)`) calls both
+    // prove under the canonical `Less`/`Equal`/`Greater` spellings (§14.2).
+    let by_value = base.replace("sorted[m].cmp(&key)", "sorted[m].cmp(key)");
+    clean("normative-bin-search-cmp-value", &by_value);
 
-    let exact_borrowed = base
-        .replace("Ordering::Less", "Ordering::Lt")
-        .replace("Ordering::Equal", "Ordering::Eq")
-        .replace("Ordering::Greater", "Ordering::Gt");
-    clean("normative-bin-search-lt-cmp-borrowed", &exact_borrowed);
-
-    let canonical_value = base.replace("sorted[m].cmp(&key)", "sorted[m].cmp(key)");
-    clean("normative-bin-search-less-cmp-value", &canonical_value);
+    // No-legacy (D-126): the 3.0.3 `Lt`/`Eq`/`Gt` spellings are gone —
+    // spec since 3.0.4 is `Less`/`Equal`/`Greater` (§12.1, §14.2). `Lt`
+    // resolves to no declared variant, so the match is non-exhaustive
+    // and refused (the same program with `Less` checks clean).
+    rejected(
+        "ordering-lt-spelling-refused",
+        r#"
+pub fn classify(a: &Arr[u8, 2]) -> u64
+  eff() cost(time <= 16, work <= 16, mem = 0)
+{
+  match a[0].cmp(&a[1]) {
+    Ordering::Lt => 1,
+    Ordering::Equal => 2,
+    Ordering::Greater => 3,
+  }
+}
+"#,
+        "E2001",
+    );
 }
 
 #[test]
 fn normative_bin_search_false_and_missing_invariants_fail_closed() {
     let base = normative_bin_search_source();
-    let exact = base
-        .replace("sorted[m].cmp(&key)", "sorted[m].cmp(key)")
-        .replace("Ordering::Less", "Ordering::Lt")
-        .replace("Ordering::Equal", "Ordering::Eq")
-        .replace("Ordering::Greater", "Ordering::Gt");
+    let exact = base.replace("sorted[m].cmp(&key)", "sorted[m].cmp(key)");
     rejected(
-        "normative-bin-search-lt-false-ensures",
+        "normative-bin-search-value-false-ensures",
         &exact.replace(
             "(ans == Some(k) -> sorted[k] == key)",
             "(ans == Some(k) -> sorted[k] != key)",

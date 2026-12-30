@@ -32,6 +32,7 @@ pub const ALL: &[&str] = &[
     "CAP_DENIED",
     "CAP_GRANT",
     "CAP_MISSING",
+    "CERT_BUNDLE",
     "CFG_SYNTAX",
     "CFG_UNKNOWN_FACT",
     "CHOR_KOC",

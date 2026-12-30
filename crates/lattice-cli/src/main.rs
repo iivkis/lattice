@@ -328,26 +328,19 @@ fn load(args: &Args) -> Result<pipeline::Analyzed, CliError> {
         args.command.as_str(),
         "check" | "build" | "run" | "test" | "replay"
     );
-    // §11.4/§15.2: a `.latb` argument is a container, and `run` accepts one. Its
-    // payload is the checked source, so the analysis runs on the payload rather
-    // than on the envelope; the trust step then needs a manifest and the analysed
-    // program, which is more than `verify-bundle` has, so it runs here.
+    // §11.4/§15.2: a `.latb` argument is a container, and `run` accepts one.
+    // The payload is the precomputed LIR program: decoded and linearly
+    // verified by the container, so there is nothing to analyse and nothing
+    // to re-derive (`docs/perf/BENCH.md` §2.16). The trust step needs a
+    // manifest, which is more than `verify-bundle` has, so it runs here.
+    // A payload that is not LIR is refused (D-126).
     if path.ends_with(".latb") {
         let container = match read_container(path) {
             Ok(c) => c,
             Err(d) => return Ok(broken(path, d)),
         };
-        // The payload decides whether the frontend runs at all: a LIR payload was
-        // decoded and linearly verified by the container, so there is nothing to
-        // analyse and nothing to re-derive (`docs/perf/BENCH.md` §2.16).
-        return match lattice_vm::container::payload_of(&container.payload) {
-            Ok(lattice_vm::container::Payload::Source(src)) => {
-                let a = pipeline::analyze(path, src, &opts);
-                Ok(attach_bundle(a, &container, args, &st))
-            }
-            Ok(lattice_vm::container::Payload::Lir(program)) => {
-                Ok(attach_artifact(path, *program, &container, args))
-            }
+        return match lattice_vm::container::payload_lir(&container.payload) {
+            Ok(program) => Ok(attach_artifact(path, *program, &container, args)),
             Err(d) => Ok(broken(path, d)),
         };
     }
@@ -446,17 +439,20 @@ fn attach_artifact(
         return a;
     }
     // The mask must fit the manifest the bundle is run under, and any `--caps`
-    // grant must fit the mask (§11.4 `E8002`). Same rule for both payload forms.
-    // A bundle carrying certificates is held to them (§11.4, D-96): every
-    // cert-claiming instruction must be justified by a receipt whose derivation
-    // re-checks, chained to the declared Core program. A bundle without
-    // certificates keeps the legacy path (linear validation by the container,
-    // the `lir_hash` check above, the mask here) so older artifacts still run.
+    // grant must fit the mask (§11.4 `E8002`). The certificate bundle is held
+    // to its receipts (§11.4, D-96): every cert-claiming instruction must be
+    // justified by a receipt whose derivation re-checks, chained to the
+    // declared Core program. A bundle without certificates establishes no
+    // trust on this path — `establish_trust` refuses it before the closure
+    // runs (NO_BUNDLE, D-126); the `None` arm here is defence in depth.
     let certs = container.certs.clone();
     let check = |claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> {
         match &certs {
             Some(bytes) => lattice_vm::container::verify_cert_bundle(claim, program, bytes),
-            None => Ok(()),
+            None => Err(bundle_diagnostic(
+                "bundle without a certificate bundle cannot establish trust (§11.4)",
+            )
+            .with_subcode("NO_BUNDLE")),
         }
     };
     let trust = lattice_vm::container::Trust::Tcb(&check);
@@ -478,75 +474,6 @@ fn attach_artifact(
         }
     }
 }
-
-/// The trust step of a `.latb` input, run where the analysed program exists
-/// (§11.4). Every claim is checked against the program in hand rather than
-/// trusted: `canonical_hash` against the checked Core, `lir_hash` against the
-/// erased LIR (the `erase(core) == lir` obligation), and the capability mask
-/// against the manifest and `--caps`. A bundle that fails keeps its file and
-/// gains a diagnostic: it is rejected, not run.
-fn attach_bundle(
-    mut a: pipeline::Analyzed,
-    container: &lattice_vm::container::Container,
-    args: &Args,
-    st: &settings::Settings,
-) -> pipeline::Analyzed {
-    if a.failed() {
-        return a;
-    }
-    let refuse = |a: &mut pipeline::Analyzed, d: Diagnostic| a.diagnostics.push(d);
-    // The program in hand *is* the payload: `load` analysed `source_of_payload`,
-    // so the claims below are checked against exactly the bytes the container
-    // carries rather than against a second read of the file.
-    let (lir, _erase) = match erase_checked_for_execution(&a) {
-        Ok(v) => v,
-        Err(d) => {
-            refuse(&mut a, d);
-            return a;
-        }
-    };
-    let core_hash = core_program_hash(&a.core, &provider_set(&a));
-    let lir_hash = lir.hash().hex;
-    let check = |claim: &Claim, _payload: &[u8]| -> Result<(), Diagnostic> {
-        if claim.canonical_hash != core_hash {
-            return Err(bundle_diagnostic(&format!(
-                "bundle canonical_hash {} does not match the checked Core {core_hash}",
-                claim.canonical_hash
-            ))
-            .with_subcode("CORE_MISMATCH"));
-        }
-        if claim.lir_hash != lir_hash {
-            return Err(bundle_diagnostic(&format!(
-                "bundle lir_hash {} does not match the erased program {lir_hash}",
-                claim.lir_hash
-            ))
-            .with_subcode("LIR_MISMATCH"));
-        }
-        Ok(())
-    };
-    // `manifest_hash` is carried, not compared: §11.4 asks for the mask to fit the
-    // manifest the bundle is *run* under, which keeps a container portable between
-    // projects with the same dependency authority instead of tying it to one.
-    // §15.2 no-legacy cleanup removed `run --trusted-pubkey` as an inert flag, and
-    // this path does not bring it back: a signature is checked by `verify-bundle`,
-    // while `run` does the §11.4 TCB step, which is stronger — it re-derives the
-    // claims from the program instead of trusting whoever signed them. A signed
-    // bundle with no key to check it against is refused by the container itself
-    // (`NO_BUNDLE`), so the flag would only change *who* vouched, not whether
-    // anything was checked.
-    let trust = lattice_vm::container::Trust::Tcb(&check);
-    match lattice_vm::container::verify(container, trust, &st.manifest, &args.values("caps")) {
-        Ok(v) => {
-            a.bundle_caps = Some(v.caps);
-            a
-        }
-        Err(d) => {
-            refuse(&mut a, d);
-            a
-        }
-    }
-}
-
 /// The hash that names a checked program: over the `#H` of every function, in a
 /// fixed order, in the canonical domain — the same shape as `LirProgram::hash`,
 /// so the two claims in a container name two different layers of one program.
@@ -785,8 +712,9 @@ fn cmd_build(args: &Args) -> Result<i32, CliError> {
 /// program carries the cert-claiming instructions in the same relative order
 /// (erasure, literal folding and promotion never drop or reorder an
 /// arithmetic instruction). Any mismatch — a count that differs, a hash with
-/// no retained discharge — returns `None`: the bundle is written whole or
-/// not at all, and a program without one keeps the previous form.
+/// no retained discharge — returns `None`, and the build refuses rather
+/// than writing an uncertified bundle (D-126): the bundle is written
+/// whole or not at all.
 fn cert_bundle_for(
     a: &pipeline::Analyzed,
     lir: &lattice_lir::LirProgram,
@@ -883,31 +811,37 @@ fn build_bundle(args: &Args) -> Result<i32, CliError> {
     let providers = provider_set(&a);
     // The §11.4 certificate bundle (D-96): one receipt per cert-claiming
     // instruction, so a reader holding no Core program re-checks the
-    // discharges instead of trusting the opcode names. Fail-closed: a program
-    // whose receipts cannot be paired completely is written without a bundle
-    // (the previous form), never with a partial one.
-    let certs = cert_bundle_for(&a, &lir, &providers);
+    // discharges instead of trusting the opcode names. A program whose
+    // receipts cannot be paired completely fails the build (D-126): there
+    // is no uncertified form to fall back to, and a partial bundle is
+    // never written either.
+    let Some(certs) = cert_bundle_for(&a, &lir, &providers) else {
+        return Ok(report_one(
+            &a.path,
+            &a.src,
+            &bundle_diagnostic(
+                "certificate bundle could not be assembled completely for this program; \
+                 refusing to write an uncertified bundle (§11.4)",
+            )
+            .with_subcode("CERT_BUNDLE"),
+            args.flag("json"),
+        ));
+    };
     let claim = Claim {
         canonical_hash: core_program_hash(&a.core, &providers),
         lir_hash: lir.hash().hex,
         manifest_hash: lattice_vm::container::manifest_hash(&st.manifest),
         caps: st.manifest.capabilities.clone(),
-        has_bundle: certs.is_some(),
+        has_bundle: true,
     };
     // The payload is the executable program, not the source it was derived from:
     // a reader then decodes and validates linearly instead of running the frontend
-    // (`docs/perf/BENCH.md` §2.16). The container, the claims and the mask are the same
-    // for both forms (`docs/design/DIRECTION.md` §11).
+    // (`docs/perf/BENCH.md` §2.16); the source form is not read (D-126).
     let payload = match lattice_vm::container::payload_of_lir(&lir) {
         Ok(p) => p,
         Err(d) => return Ok(report_one(&a.path, &a.src, &d, args.flag("json"))),
     };
-    let container = match &certs {
-        Some(bytes) => {
-            lattice_vm::container::Container::new_certified(claim, payload, bytes.clone())
-        }
-        None => lattice_vm::container::Container::new(claim, payload),
-    };
+    let container = lattice_vm::container::Container::new_certified(claim, payload, certs);
     let bytes = container.encode();
     if let Err(e) = std::fs::write(&out, &bytes) {
         return Err(io_error(&out, "write", &e));
@@ -3554,24 +3488,19 @@ fn cmd_verify_bundle(args: &Args) -> Result<i32, CliError> {
     // Without a key the §11.4 TCB check runs — and for a LIR-form bundle that
     // check *is* the certificate bundle (D-96): receipts re-checked against
     // their goals, chained to the declared Core program, covering every
-    // cert-claiming instruction. A source-form bundle is re-derived by
-    // `run`/`check`, which hold the frontend; here it establishes nothing.
+    // cert-claiming instruction. `establish_trust` already refuses a
+    // cert-less bundle on this branch (D-126), so the `None` arm is defence
+    // in depth; a payload that is not LIR is refused by `payload_lir`.
     let certs = container.certs.clone();
     let check = |claim: &Claim, payload: &[u8]| -> Result<(), Diagnostic> {
-        match lattice_vm::container::payload_of(payload)? {
-            lattice_vm::container::Payload::Lir(program) => {
-                let Some(bytes) = &certs else {
-                    return Err(bundle_diagnostic(
-                        "LIR bundle without a certificate bundle cannot establish trust",
-                    )
-                    .with_subcode("NO_BUNDLE"));
-                };
-                lattice_vm::container::verify_cert_bundle(claim, &program, bytes)
-            }
-            lattice_vm::container::Payload::Source(_) => Err(bundle_diagnostic(
-                "source-form bundle: the certificate TCB step applies to LIR payloads; `run`/`check` re-derive this form",
-            )),
-        }
+        let program = lattice_vm::container::payload_lir(payload)?;
+        let Some(bytes) = &certs else {
+            return Err(bundle_diagnostic(
+                "LIR bundle without a certificate bundle cannot establish trust",
+            )
+            .with_subcode("NO_BUNDLE"));
+        };
+        lattice_vm::container::verify_cert_bundle(claim, &program, bytes)
     };
     let trust = match key {
         Some(pk) => lattice_vm::container::Trust::Pubkey(pk),

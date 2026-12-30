@@ -220,7 +220,12 @@ fn the_vm_refuses_a_capability_call_it_was_not_granted() {
 #[test]
 fn an_untrusted_bundle_without_a_tcb_never_runs() {
     let program = lir_from_core();
-    let container = Container::new(claim_for(&program, vec![]), b"x".to_vec());
+    // Certified shape since D-126: a cert-less bundle is refused in
+    // `establish_trust` (NO_BUNDLE) before the TCB closure runs; this test
+    // exercises the closure's own refusal.
+    let mut claim = claim_for(&program, vec![]);
+    claim.has_bundle = true;
+    let container = Container::new_certified(claim, b"x".to_vec(), vec![1, 2, 3]);
     let halt = |_: &Claim, _: &[u8]| {
         Err(Diagnostic::new(
             ErrorCode::Bundle,

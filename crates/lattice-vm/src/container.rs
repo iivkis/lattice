@@ -41,28 +41,14 @@ pub const FORMAT_VERSION: u32 = 3;
 /// The container magic.
 pub const MAGIC: &[u8; 4] = b"LATB";
 
-/// §11.4: the payload begins with `FORMAT_VERSION=3`. The rest of the payload is
-/// defined by its producer (the envelope treats it as opaque bytes), and the
-/// producer `lat build --target lbc` writes uses [`payload_of_source`].
+/// §11.4: the payload begins with `FORMAT_VERSION=3`, followed by the LIR
+/// program [`payload_of_lir`] writes — the only payload form this toolchain
+/// produces or reads (D-95; the historical source form was removed, D-126).
 pub const PAYLOAD_VERSION: &[u8] = b"FORMAT_VERSION=3\n";
 
-/// A payload carrying a program's checked source. `lat run x.latb` re-derives the
-/// Core and the LIR from it and compares both hashes with the claims (the §11.4
-/// TCB step `lir == erase(core)`), so an edited payload is refused rather than
-/// run. This is the historical form and stays readable.
-pub fn payload_of_source(source: &str) -> Vec<u8> {
-    let mut out = PAYLOAD_VERSION.to_vec();
-    out.extend_from_slice(source.as_bytes());
-    out
-}
-
-/// A payload carrying a decode-ready LIR program (`lattice_lir::payload`).
-///
-/// It is the same container, the same claims and the same mask: only the kind of
-/// payload changes (`docs/design/DIRECTION.md` §11, D-95). The kind line sits inside the
-/// `FORMAT_VERSION=3` payload that §11.4 reserves, and it cannot collide with a
-/// source payload: no program's first line is `LATTICE_LIR=…`, because that is not
-/// Lattice syntax.
+/// A payload carrying a decode-ready LIR program (`lattice_lir::payload`):
+/// the container, the claims and the mask of §11.4 around a precomputed,
+/// linearly validated program (`docs/design/DIRECTION.md` §11, D-95).
 pub fn payload_of_lir(program: &LirProgram) -> Result<Vec<u8>, Diagnostic> {
     let mut out = PAYLOAD_VERSION.to_vec();
     out.extend_from_slice(lattice_lir::payload::MAGIC);
@@ -70,50 +56,30 @@ pub fn payload_of_lir(program: &LirProgram) -> Result<Vec<u8>, Diagnostic> {
     Ok(out)
 }
 
-/// What a payload turned out to be.
-pub enum Payload<'a> {
-    /// Checked source, to be re-derived and verified by the reader.
-    Source(&'a str),
-    /// A decoded and linearly verified LIR program. Boxed: a program is a heap
-    /// structure, and the other variant is a borrowed slice.
-    Lir(Box<LirProgram>),
-}
-
-/// Read a payload of either form.
-///
-/// The LIR form is decoded and *verified* here, because the decode alone answers
-/// "can these bytes be read", not "is this a program": `lattice_lir::payload::verify`
-/// is the trust step for this form, and a caller that ran a program without it
-/// would be trusting the sender (`docs/perf/BENCH.md` §2.16).
-pub fn payload_of(bytes: &[u8]) -> Result<Payload<'_>, Diagnostic> {
+/// Read a bundle payload: decoded and *verified* here, because the decode
+/// alone answers "can these bytes be read", not "is this a program":
+/// `lattice_lir::payload::verify` is the trust step for this form, and a
+/// caller that ran a program without it would be trusting the sender
+/// (`docs/perf/BENCH.md` §2.16). A payload that is not LIR is refused —
+/// the historical source form is not re-derived through the frontend
+/// (no-legacy, D-126).
+pub fn payload_lir(bytes: &[u8]) -> Result<Box<LirProgram>, Diagnostic> {
     let Some(rest) = bytes.strip_prefix(PAYLOAD_VERSION) else {
         return Err(bundle_error(
-            "bundle payload is not `FORMAT_VERSION=3` + source or LIR; refusing to guess its form",
+            "bundle payload is not `FORMAT_VERSION=3` + LIR; refusing to guess its form",
         )
         .with_subcode("LATB_VERSION"));
     };
-    if let Some(body) = rest.strip_prefix(lattice_lir::payload::MAGIC) {
-        let program = lattice_lir::payload::decode(body)?;
-        lattice_lir::payload::verify(body, &program)?;
-        return Ok(Payload::Lir(Box::new(program)));
-    }
-    let src = std::str::from_utf8(rest).map_err(|_| {
-        bundle_error("bundle payload is not valid UTF-8 source").with_subcode("LATB")
-    })?;
-    Ok(Payload::Source(src))
-}
-
-/// The source a payload carries, or a diagnostic when the payload is not one this
-/// toolchain produces (a foreign or older bundle is refused, never guessed at).
-pub fn source_of_payload(payload: &[u8]) -> Result<&str, Diagnostic> {
-    let Some(rest) = payload.strip_prefix(PAYLOAD_VERSION) else {
+    let Some(body) = rest.strip_prefix(lattice_lir::payload::MAGIC) else {
         return Err(bundle_error(
-            "bundle payload is not `FORMAT_VERSION=3` + source; refusing to guess its form",
+            "bundle payload is not LIR; the source form was removed (no-legacy, D-126) \
+             — rebuild the bundle with `lat build --target lbc`",
         )
-        .with_subcode("LATB_VERSION"));
+        .with_subcode("PAYLOAD"));
     };
-    std::str::from_utf8(rest)
-        .map_err(|_| bundle_error("bundle payload is not valid UTF-8 source").with_subcode("LATB"))
+    let program = lattice_lir::payload::decode(body)?;
+    lattice_lir::payload::verify(body, &program)?;
+    Ok(Box::new(program))
 }
 
 /// The signature domain separation tag (§2.4).
@@ -244,7 +210,7 @@ impl Container {
         if version != FORMAT_VERSION {
             return Err(bad(&format!(
                 ".latb version {version} rejected; this build accepts {FORMAT_VERSION} only \
-                 (re-pack the bundle with `lat pack`)"
+                 (rebuild the bundle with `lat build --target lbc`)"
             ))
             .with_subcode("LATB_VERSION"));
         }
@@ -550,15 +516,18 @@ pub fn establish_trust(container: &Container, trust: Trust<'_>) -> Result<Verifi
             VerifiedBy::Signature
         }
         Trust::Tcb(tcb) => {
-            if container.sig.is_some() {
-                // A signature without a key to check it against proves nothing; the
-                // TCB path is used instead, and the bundle must carry its bundle.
-                if !container.claim.has_bundle {
-                    return Err(bundle_error(
-                        "signed bundle without --trusted-pubkey must carry a certificate bundle",
-                    )
-                    .with_subcode("NO_BUNDLE"));
-                }
+            // §11.4: the TCB check is canonical_hash plus the certificate
+            // bundle re-checked without a Core program (D-96). Without a
+            // bundle there is nothing to re-check — signed or not, since a
+            // signature with no key to check it against proves nothing.
+            // The cert-less form is not a trust path (no-legacy, D-126):
+            // `lat build --target lbc` writes bundles whole or not at all.
+            if !container.claim.has_bundle {
+                return Err(bundle_error(
+                    "bundle without a certificate bundle cannot pass TCB verification (§11.4); \
+                     rebuild it with `lat build --target lbc`",
+                )
+                .with_subcode("NO_BUNDLE"));
             }
             tcb.check(&container.claim, &container.payload)?;
             VerifiedBy::Tcb
@@ -646,6 +615,15 @@ mod tests {
         }
     }
 
+    /// A bundle carrying a (dummy) certificate bundle: the TCB branch
+    /// requires one since D-126, and these tests exercise the closure and
+    /// the mask, not the receipts.
+    fn certified() -> Container {
+        let mut cl = claim();
+        cl.has_bundle = true;
+        Container::new_certified(cl, b"x".to_vec(), vec![1, 2, 3])
+    }
+
     fn manifest() -> Manifest {
         let mut m = Manifest::default_for("demo");
         m.capabilities = vec!["sql".into(), "net".into()];
@@ -657,19 +635,31 @@ mod tests {
     }
 
     #[test]
-    fn a_source_payload_round_trips_and_refuses_other_versions() {
-        let payload = payload_of_source("pub fn main() -> u64 { 1u64 }\n");
-        assert!(payload.starts_with(b"FORMAT_VERSION=3\n"));
-        assert_eq!(
-            source_of_payload(&payload).expect("source"),
-            "pub fn main() -> u64 { 1u64 }\n"
-        );
-        // A payload from another producer is refused, not guessed at: the first
-        // byte of a container's payload is a promise about its form.
-        let old = source_of_payload(b"FORMAT_VERSION=2\nfn main").expect_err("version");
-        assert_eq!(old.code, lattice_ast::diag::ErrorCode::Bundle);
-        let not_source = source_of_payload(b"FORMAT_VERSION=3\n\xff\xfe").expect_err("utf8");
-        assert_eq!(not_source.subcode, Some("LATB"));
+    fn a_source_payload_is_refused_not_rederived() {
+        // No-legacy (D-126): the historical source payload is not read. A
+        // payload that is not LIR is refused, never re-derived through the
+        // frontend — the LIR payload is the only form (D-95).
+        let mut payload = PAYLOAD_VERSION.to_vec();
+        payload.extend_from_slice(b"pub fn main() -> u64 { 1u64 }\n");
+        let d = payload_lir(&payload).expect_err("source form removed");
+        assert_eq!(d.code, lattice_ast::diag::ErrorCode::Bundle);
+        assert_eq!(d.subcode, Some("PAYLOAD"));
+        // A payload from another version is refused, not guessed at: the
+        // first bytes of a container's payload promise its form.
+        let old = payload_lir(b"FORMAT_VERSION=2\nfn main").expect_err("version");
+        assert_eq!(old.subcode, Some("LATB_VERSION"));
+    }
+
+    #[test]
+    fn a_certless_bundle_cannot_pass_tcb_verification() {
+        // D-126: the cert-less "legacy path" is gone. TCB trust requires
+        // the certificate bundle (§11.4) even when the TCB closure itself
+        // would accept — the signature branch is the only alternative.
+        let c = Container::new(claim(), b"x".to_vec());
+        let ok = |_: &Claim, _: &[u8]| Ok(());
+        let d = verify(&c, Trust::Tcb(&ok), &manifest(), &[]).expect_err("no bundle, no TCB");
+        assert_eq!(d.code.code(), "E8001");
+        assert_eq!(d.subcode, Some("NO_BUNDLE"));
     }
 
     #[test]
@@ -720,7 +710,7 @@ mod tests {
 
     #[test]
     fn an_unsigned_bundle_needs_a_tcb() {
-        let c = Container::new(claim(), b"x".to_vec());
+        let c = certified();
         let halt = |_: &Claim, _: &[u8]| {
             Err(
                 bundle_error("no TCB verifier available: refusing to execute an unverified bundle")
@@ -756,7 +746,7 @@ mod tests {
 
     #[test]
     fn a_tcb_that_accepts_lets_the_bundle_through() {
-        let c = Container::new(claim(), b"x".to_vec());
+        let c = certified();
         let ok = |_: &Claim, _: &[u8]| Ok(());
         let v = verify(&c, Trust::Tcb(&ok), &manifest(), &[]).expect("verify");
         assert_eq!(v.by, VerifiedBy::Tcb);
@@ -766,7 +756,8 @@ mod tests {
     fn an_undeclared_capability_is_refused_with_e8002() {
         let mut cl = claim();
         cl.caps.push("fs".into());
-        let c = Container::new(cl, b"x".to_vec());
+        cl.has_bundle = true;
+        let c = Container::new_certified(cl, b"x".to_vec(), vec![1, 2, 3]);
         let ok = |_: &Claim, _: &[u8]| Ok(());
         let d = verify(&c, Trust::Tcb(&ok), &manifest(), &[]).expect_err("reject");
         assert_eq!(d.code, ErrorCode::RuntimeCap);
@@ -775,7 +766,7 @@ mod tests {
 
     #[test]
     fn a_cli_grant_wider_than_the_bundle_is_refused_with_e8002() {
-        let c = Container::new(claim(), b"x".to_vec());
+        let c = certified();
         let ok = |_: &Claim, _: &[u8]| Ok(());
         let d = verify(&c, Trust::Tcb(&ok), &manifest(), &["net".to_string()]).expect_err("reject");
         assert_eq!(d.code.code(), "E8002");
@@ -783,7 +774,7 @@ mod tests {
 
     #[test]
     fn a_cli_grant_inside_the_mask_is_fine() {
-        let c = Container::new(claim(), b"x".to_vec());
+        let c = certified();
         let ok = |_: &Claim, _: &[u8]| Ok(());
         verify(&c, Trust::Tcb(&ok), &manifest(), &["sql".to_string()]).expect("verify");
     }
@@ -795,7 +786,7 @@ mod tests {
         let old = text.replacen("LATB 3", "LATB 2", 1).into_bytes();
         let d = Container::parse(&old).expect_err("reject");
         assert_eq!(d.subcode, Some("LATB_VERSION"));
-        assert!(d.message.contains("lat pack"));
+        assert!(d.message.contains("lat build --target lbc"));
     }
 
     #[test]

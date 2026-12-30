@@ -54,9 +54,9 @@ fn bin_search[const n: Nat](sorted: &Arr[u64, n], key: u64)
     if lo < hi {
       let mid = mid(lo, hi);
       match xs[mid].cmp(key) {
-        Ordering::Lt => { next lo = mid + 1, hi = hi, xs = xs; }
-        Ordering::Eq => { done Some(mid); }
-        Ordering::Gt => { next lo = lo, hi = mid, xs = xs; }
+        Ordering::Less => { next lo = mid + 1, hi = hi, xs = xs; }
+        Ordering::Equal => { done Some(mid); }
+        Ordering::Greater => { next lo = lo, hi = mid, xs = xs; }
       }
     } else { done None; }
   }
