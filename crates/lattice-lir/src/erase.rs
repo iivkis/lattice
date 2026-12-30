@@ -2276,6 +2276,42 @@ fn translate(
                 true,
             )
         }
+        FutureNew { target } => {
+            // D-104 phase 1 (ASYNC.md): the callee identity must survive
+            // erasure or the VM cannot poll the future this constructs; the
+            // generic runtime arm below would keep only the primitive name.
+            // The aggregate flag mirrors `Call`'s: a multi-component output
+            // tuple polls back as one aggregate value, not its first part.
+            ctx.runtime += 1;
+            let sym = match target {
+                CallTarget::Hash(h) => format!("#{h}"),
+                CallTarget::Builtin(b) => b.clone(),
+                CallTarget::Bind(b) => b.clone(),
+            };
+            let result_ty: Option<Type> = ins
+                .signature
+                .as_ref()
+                .and_then(|s| s.rets.first().cloned())
+                .or_else(|| ins.result_ty.clone());
+            let aggregate = result_ty
+                .as_ref()
+                .is_some_and(|ty| match &ty.strip_mode().kind {
+                    TypeKind::Path { args, .. } => args.first().is_some_and(|a| match a {
+                        lattice_ast::surface::TypeArg::Type(out) => {
+                            matches!(&out.strip_mode().kind, TypeKind::Tuple(f) if f.len() > 1)
+                        }
+                        _ => false,
+                    }),
+                    _ => false,
+                });
+            (
+                LirInstr::Runtime {
+                    primitive: format!("future.new:{}:{sym}", u8::from(aggregate)),
+                    args: ctx.values(&ins.operands),
+                },
+                true,
+            )
+        }
         ChanSend
         | ChanRecv
         | MutexLock
@@ -2291,7 +2327,6 @@ fn translate(
         | BoxNew
         | BoxIntoInner
         | Atomic { .. }
-        | FutureNew { .. }
         | Poll
         | Spawn
         | Join

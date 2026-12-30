@@ -143,6 +143,11 @@ pub struct FnSignature {
     /// capability and effect measurements of §14.9 and `cap_in_stream_state`
     /// read.
     pub suspends: bool,
+    /// `async fn` (§4.6.3): a call constructs a future (`Op::FutureNew`) and
+    /// executes nothing; the body runs at `.await`/poll.  The flag rides on
+    /// the signature so the call site can choose FutureNew over Call and
+    /// wrap the result type in `Future[_]` (D-104 phase 1, ASYNC.md).
+    pub is_async: bool,
 }
 
 impl FnSignature {
@@ -178,6 +183,7 @@ impl FnSignature {
             symbol,
             clauses: clauses.clone(),
             suspends: false,
+            is_async: false,
         }
     }
 
@@ -862,6 +868,7 @@ impl TypeTable {
                         symbol.clone(),
                     );
                     signature.suspends = f.is_stream;
+                    signature.is_async = f.is_async;
                     self.functions.insert(symbol, signature);
                 }
                 ItemKind::Extern(b) => {
@@ -902,17 +909,19 @@ impl TypeTable {
                                 }
                             }
                             let symbol = qualified(module, &format!("{name}::{}", f.name.name));
-                            self.trait_methods.entry(name.clone()).or_default().insert(
-                                f.name.name.clone(),
-                                FnSignature::new_with_clauses(
-                                    &generics,
-                                    &f.params,
-                                    &f.ret,
-                                    &f.clauses,
-                                    Some(name.clone()),
-                                    symbol,
-                                ),
+                            let mut trait_sig = FnSignature::new_with_clauses(
+                                &generics,
+                                &f.params,
+                                &f.ret,
+                                &f.clauses,
+                                Some(name.clone()),
+                                symbol,
                             );
+                            trait_sig.is_async = f.is_async;
+                            self.trait_methods
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(f.name.name.clone(), trait_sig);
                         }
                     }
                 }
@@ -958,43 +967,24 @@ impl TypeTable {
                                 None => format!("{owner}::{}", f.name.name),
                             };
                             let symbol = qualified(module, &name);
-                            self.functions.insert(
+                            let mut impl_sig = FnSignature::new_with_clauses(
+                                &generics,
+                                &f.params,
+                                &f.ret,
+                                &f.clauses,
+                                Some(owner.clone()),
                                 symbol.clone(),
-                                FnSignature::new_with_clauses(
-                                    &generics,
-                                    &f.params,
-                                    &f.ret,
-                                    &f.clauses,
-                                    Some(owner.clone()),
-                                    symbol.clone(),
-                                ),
                             );
+                            impl_sig.is_async = f.is_async;
+                            self.functions.insert(symbol.clone(), impl_sig.clone());
                             self.impl_methods
                                 .entry(format!("{owner}::{}", f.name.name))
-                                .or_insert_with(|| {
-                                    FnSignature::new_with_clauses(
-                                        &generics,
-                                        &f.params,
-                                        &f.ret,
-                                        &f.clauses,
-                                        Some(owner.clone()),
-                                        symbol.clone(),
-                                    )
-                                });
+                                .or_insert(impl_sig.clone());
                             if arg.is_some() {
                                 // The unspecialised key is useful for receiver/type
                                 // resolution; runtime selection still uses the full key.
                                 let key = qualified(module, &format!("{owner}::{}", f.name.name));
-                                self.functions.entry(key).or_insert_with(|| {
-                                    FnSignature::new_with_clauses(
-                                        &generics,
-                                        &f.params,
-                                        &f.ret,
-                                        &f.clauses,
-                                        Some(owner.clone()),
-                                        symbol.clone(),
-                                    )
-                                });
+                                self.functions.entry(key).or_insert(impl_sig);
                             }
                         }
                     }
@@ -1914,7 +1904,7 @@ fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<Strin
             ItemKind::Fn(f) => {
                 let name = f.name.name.clone();
                 let symbol = format!("{module}::{name}");
-                let sig = FnSignature::new_with_clauses(
+                let mut sig = FnSignature::new_with_clauses(
                     &f.generics,
                     &f.params,
                     &f.ret,
@@ -1922,6 +1912,7 @@ fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<Strin
                     None,
                     symbol.clone(),
                 );
+                sig.is_async = f.is_async;
                 out.insert(symbol, sig.clone());
                 if module.starts_with("core::") && module.matches("::").count() == 1 {
                     out.entry(name).or_insert(sig);
@@ -1933,7 +1924,7 @@ fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<Strin
                     if let TraitItem::Fn(f) = item {
                         let name = f.name.name.clone();
                         let symbol = format!("{module}::{owner}::{name}");
-                        let sig = FnSignature::new_with_clauses(
+                        let mut sig = FnSignature::new_with_clauses(
                             &f.generics,
                             &f.params,
                             &f.ret,
@@ -1941,6 +1932,7 @@ fn collect_standard_items(module: &str, items: &[Item], out: &mut BTreeMap<Strin
                             Some(owner.clone()),
                             symbol.clone(),
                         );
+                        sig.is_async = f.is_async;
                         out.insert(symbol, sig.clone());
                         out.entry(format!("{owner}::{name}")).or_insert(sig);
                     }

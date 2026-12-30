@@ -1025,6 +1025,11 @@ pub struct FnSig {
     pub ret: Option<RetTy>,
     pub clauses: Clauses,
     pub body: Option<Block>,
+    /// `async fn` in a trait (§4.6.3, 3.0.5). The parser used to discard
+    /// this flag (`let _ = (is_async, is_unsafe)`); D-104 phase 1 needs it
+    /// on the signature so async trait methods can be recognised (and, for
+    /// now, refused at the call) instead of executing as sync calls.
+    pub is_async: bool,
     pub span: Span,
 }
 

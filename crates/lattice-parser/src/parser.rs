@@ -3905,7 +3905,7 @@ impl Parser {
                     self.expect(Punct::Semi);
                     None
                 };
-                let _ = (is_async, is_unsafe);
+                let _ = is_unsafe;
                 items.push(TraitItem::Fn(FnSig {
                     name: fname,
                     generics: fgenerics,
@@ -3913,6 +3913,7 @@ impl Parser {
                     ret: fret,
                     clauses: fclauses,
                     body,
+                    is_async,
                     span: istart.join(self.cur().span),
                 }));
                 continue;

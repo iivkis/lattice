@@ -2437,7 +2437,26 @@ impl<'p> Machine<'p> {
                 for a in args {
                     vals.push(self.value(*a)?);
                 }
-                Some(self.runtime.call(primitive, &vals)?)
+                // D-104 phase 1 (ASYNC.md): futures are machine values, not
+                // hook business -- the hook has no machine to poll with.
+                // `future.new:{agg}:{target}` (erase) captures without
+                // executing; `future.poll` runs the callee body. Every
+                // future in this build is Ready: there is no Pending source
+                // until timers/channels arrive (phase 2), and a body that
+                // nevertheless suspends traps honestly instead of being
+                // silently re-polled here.
+                if let Some(rest) = primitive.strip_prefix("future.new:") {
+                    let (agg, target) = rest.split_once(':').unwrap_or(("0", rest));
+                    Some(Value::Future {
+                        target: target.to_string(),
+                        aggregate: agg == "1",
+                        args: vals,
+                    })
+                } else if primitive == "future.poll" {
+                    Some(self.poll_future(vals.into_iter().next())?)
+                } else {
+                    Some(self.runtime.call(primitive, &vals)?)
+                }
             }
             LirInstr::FoldBegin { decay, state_slots } => {
                 // The decay is a proof obligation discharged at compile time; the
@@ -2951,6 +2970,52 @@ impl<'p> Machine<'p> {
     /// interpreter's depth plus this call. `Ok(None)` means "interpret it" — the
     /// same answer the planner gives an operation it has no template for, and the
     /// answer is remembered, so a refused shape is asked once.
+    /// Poll a constructed future (D-104 phase 1): run the callee body with
+    /// its captured arguments and return its output. Nested `.await`s inside
+    /// the body execute recursively through this same path. `&mut` captures
+    /// are refused in lowering, so callee writebacks (`outcome.updates`,
+    /// which only `&mut` parameters produce) cannot be lost here.
+    fn poll_future(&mut self, fut: Option<Value>) -> Result<Value, Trap> {
+        let Some(Value::Future {
+            target,
+            aggregate,
+            args,
+        }) = fut
+        else {
+            return Err(Trap::Runtime(
+                "future.poll requires a future value (D-104)".into(),
+            ));
+        };
+        let Some(index) = self.by_name.get(target.as_str()).copied() else {
+            return Err(Trap::NoSuchFunction(target));
+        };
+        let out = match self.run_compiled_function(index, &args)? {
+            Some(out) => out,
+            None => self.call(index, &args)?,
+        };
+        if let Some(state) = out.pending {
+            return Err(Trap::Runtime(format!(
+                "future `{target}` suspended at state {state}: no re-poll driver \
+                 is attached yet (D-104 phase 2)"
+            )));
+        }
+        let return_count = out.rets.len();
+        let value = match return_count {
+            0 => Value::Unit,
+            1 => out.rets.into_iter().next().unwrap_or(Value::Unit),
+            _ => Value::Agg(out.rets),
+        };
+        Ok(if aggregate && return_count <= 1 {
+            match value {
+                Value::Agg(_) => value,
+                Value::Unit if return_count == 0 => Value::Agg(Vec::new()),
+                other => Value::Agg(vec![other]),
+            }
+        } else {
+            value
+        })
+    }
+
     fn run_compiled_function(
         &mut self,
         fn_at: usize,
