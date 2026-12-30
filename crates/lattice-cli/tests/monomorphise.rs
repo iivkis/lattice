@@ -80,6 +80,111 @@ pub fn main() -> u64 {
     assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "8");
 }
 
+/// D-30: the standard library spells the const generic implicitly —
+/// `Arr[u32, n]` with `n` never declared in `[...]` (and a like-named
+/// `usize` value parameter beside it). The call site must substitute it
+/// from the actual argument (`Arr[u32, 4]` there, `Arr[u32, 3]` here)
+/// instead of refusing `Arr[u32, 4]` against the raw `Arr[u32, n]`.
+#[test]
+fn an_implicit_const_generic_is_substituted_at_the_call_site() {
+    let path = scratch(
+        "implicit_const_generic",
+        r#"pub fn linear_search(a: Arr[u32, n], key: u32, n: usize) -> usize eff() cost(time <= 6 * (n + 1), work <= 6 * (n + 1), mem = 0) {
+    fold(i = 0) meas(n - i, LINEAR) inv(i <= n) init by lia {
+        if i < n {
+            if a[i] == key {
+                done i;
+            } else {
+                next i = i + 1;
+            }
+        } else {
+            done n;
+        }
+    }
+}
+pub fn main() -> u64 {
+  let a: Arr[u32, 4] = [30, 10, 40, 20];
+  let b: Arr[u32, 3] = [7, 8, 9];
+  let p = linear_search(a, 40, 4);
+  let q = linear_search(b, 9, 3);
+  (p as u64) * 10 + (q as u64)
+}
+"#,
+    );
+    let check = lat(&["check", path.to_str().unwrap(), "--json"]);
+    assert_eq!(check.status.code(), Some(0), "{}", both(&check));
+    let ir = path.with_extension("ll");
+    let build = lat(&[
+        "build",
+        path.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        ir.to_str().unwrap(),
+    ]);
+    assert_eq!(build.status.code(), Some(0), "{}", both(&build));
+    let ir = std::fs::read_to_string(ir).unwrap();
+    assert_eq!(
+        ir.matches("define i64 @lat_linear_search_").count(),
+        2,
+        "{ir}"
+    );
+    let run = lat(&["run", path.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", both(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "22");
+}
+
+/// D-30 nested form: a generic caller (`selection_sort`) calls another
+/// generic callee (`swap_at`) with its own still-open `n`. Instantiating
+/// the caller must rewrite the inner call to the callee's closed instance
+/// — leaving the bare `swap_at` target made the VM trap
+/// `no such function` and the LLVM link dangling.
+#[test]
+fn a_generic_caller_instantiates_its_generic_callee() {
+    let path = scratch(
+        "generic_calls_generic",
+        r#"pub fn swap_at(a: Arr[u32, n], i: usize, j: usize, n: usize) -> Arr[u32, n] requires i < n requires j < n eff() cost(time <= 4, work <= 4, mem = 0) {
+    let vi = a[i];
+    let vj = a[j];
+    a.with(i, vj).with(j, vi)
+}
+pub fn selection_sort(a: Arr[u32, n], n: usize) -> Arr[u32, n] eff() cost(time <= 16 * (n + 1) * (n + 1), work <= 16 * (n + 1) * (n + 1), mem = 0) {
+    fold(i = 0, arr = a) meas(n - i, LINEAR) inv(i <= n) init by lia {
+        if i < n {
+            let(arr2, k) = fold(j = i, m = i, b = arr) meas(n - j, LINEAR) inv(j <= n && m < n) init by lia {
+                if j < n {
+                    if b[j] < b[m] { next j = j + 1, m = j, b = b; } else { next j = j + 1, m = m, b = b; }
+                } else { done(b, m); }
+            };
+            next i = i + 1, arr = swap_at(arr2, i, k, n);
+        } else { done arr; }
+    }
+}
+pub fn main() -> u64 {
+  let a: Arr[u32, 4] = [30, 10, 40, 20];
+  let s = selection_sort(a, 4);
+  (s[0] as u64) * 1000 + (s[3] as u64)
+}
+"#,
+    );
+    let run = lat(&["run", path.to_str().unwrap()]);
+    assert_eq!(run.status.code(), Some(0), "{}", both(&run));
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "10040");
+    let ir = path.with_extension("ll");
+    let build = lat(&[
+        "build",
+        path.to_str().unwrap(),
+        "--target",
+        "llvm-ir",
+        "-o",
+        ir.to_str().unwrap(),
+    ]);
+    assert_eq!(build.status.code(), Some(0), "{}", both(&build));
+    let ir = std::fs::read_to_string(ir).unwrap();
+    assert!(ir.contains("@lat_swap_at_"), "{ir}");
+    assert!(!ir.contains("@lat_swap_at("), "bare call left: {ir}");
+}
+
 #[test]
 fn an_uninstantiated_template_is_not_emitted_as_invalid_lir() {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

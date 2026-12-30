@@ -147,6 +147,83 @@ pub struct FnSignature {
     pub suspends: bool,
 }
 
+/// Collect the implicit const-generic names of one signature type (D-30):
+/// a bare lowercase name in a const argument position — `TypeArg::Const` of
+/// any nominal head, or the parser's `Type(Path(name))` spelling of an
+/// `Arr` length — that no `[...]` declared. `Fin`/`Nat` are excluded: their
+/// argument is a value occurrence (§11.1), so `Fin[n]` over a parameter `n`
+/// must not turn `n` into a type parameter. Compound const expressions
+/// (`Arr[u32, n + 1]`) are not collected and stay unclosed, as before.
+fn collect_implicit_const_generics(
+    ty: &Type,
+    declared: &BTreeSet<String>,
+    out: &mut Vec<(String, lattice_ast::Span)>,
+) {
+    match &ty.kind {
+        TypeKind::Path { path, args } => {
+            let head = path
+                .segments
+                .last()
+                .map(|segment| segment.name.as_str())
+                .unwrap_or_default();
+            let value_dependent = matches!(head, "Fin" | "Nat");
+            for (index, arg) in args.iter().enumerate() {
+                let bare = match arg {
+                    TypeArg::Const(expr) => bare_const_name(expr),
+                    // The surface parser spells a const generic in type
+                    // position as `Type(Path(n))` (see `infer_types`); for
+                    // `Arr` every argument after the element is a length.
+                    TypeArg::Type(inner) if head == "Arr" && index > 0 => match &inner.kind {
+                        TypeKind::Path {
+                            path,
+                            args: inner_args,
+                        } if inner_args.is_empty() && path.segments.len() == 1 => {
+                            let segment = &path.segments[0];
+                            Some((segment.name.clone(), segment.span))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((name, span)) = bare {
+                    if !value_dependent
+                        && name.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                        && !declared.contains(&name)
+                        && !out.iter().any(|(known, _)| known == &name)
+                    {
+                        out.push((name, span));
+                    }
+                }
+                if let TypeArg::Type(inner) = arg {
+                    collect_implicit_const_generics(inner, declared, out);
+                }
+            }
+        }
+        TypeKind::Own(inner) | TypeKind::Slice(inner) => {
+            collect_implicit_const_generics(inner, declared, out)
+        }
+        TypeKind::Borrow { inner, .. } => collect_implicit_const_generics(inner, declared, out),
+        TypeKind::Tuple(types) => {
+            for inner in types {
+                collect_implicit_const_generics(inner, declared, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The name of a const argument that is a bare single-segment path, with
+/// its span — the only implicit-const-generic shape collected (D-30).
+fn bare_const_name(expr: &Expr) -> Option<(String, lattice_ast::Span)> {
+    match &expr.kind {
+        ExprKind::Path { path, args } if args.is_empty() && path.segments.len() == 1 => {
+            let segment = &path.segments[0];
+            Some((segment.name.clone(), segment.span))
+        }
+        _ => None,
+    }
+}
+
 impl FnSignature {
     fn new_with_clauses(
         generics: &Generics,
@@ -171,10 +248,38 @@ impl FnSignature {
                     .collect()
             })
             .unwrap_or_default();
+        let ret_ty = ret_type_of(ret);
+        // D-30: a bare lowercase name in a const argument position that no
+        // `[...]` declares (`Arr[u32, n]`, the standard library's own
+        // spelling) is an implicit const generic. Declaring it here, in the
+        // one constructor every signature funnels through, lets call-site
+        // inference (`infer_types`) bind it from the actual argument and
+        // monomorphisation close it — instead of comparing `Arr[u32, 4]`
+        // against the raw `Arr[u32, n]` and refusing the call. `Fin`/`Nat`
+        // lengths are value-dependent occurrences (§11.1), not parameters,
+        // and an uppercase name is a module constant's spelling, never
+        // collected.
+        let mut generic_params = generics.params.clone();
+        {
+            let declared: BTreeSet<String> = generic_params.iter().map(|g| g.name()).collect();
+            let mut implicit: Vec<(String, lattice_ast::Span)> = Vec::new();
+            for param in params {
+                if let Some(ty) = param.ty() {
+                    collect_implicit_const_generics(ty, &declared, &mut implicit);
+                }
+            }
+            collect_implicit_const_generics(&ret_ty, &declared, &mut implicit);
+            for (name, span) in implicit {
+                generic_params.push(GenericParam::Const(
+                    Ident::new(name, span),
+                    Type::path(Path::single(Ident::new("usize", span))),
+                ));
+            }
+        }
         Self {
-            generics: generics.params.clone(),
+            generics: generic_params,
             params: params.to_vec(),
-            ret: ret_type_of(ret),
+            ret: ret_ty,
             return_names,
             owner,
             symbol,

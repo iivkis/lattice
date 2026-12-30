@@ -79,37 +79,20 @@ const ALLOCATING_BUILTINS: &[&str] = &[
     "__lat_str_concat",
 ];
 
-/// Functions whose `#[example]` cannot exist yet, each with the open deviation
-/// that blocks it. An exemption is *named* and counted in the check's detail, so
-/// it stays visible: this is not a whitelist of "do not care".
-const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
-    ("std::search::linear_search", "D-30"),
-    ("std::search::binary_search", "D-30"),
-    ("std::sort::swap_at", "D-30"),
-    ("std::sort::argmin", "D-30"),
-    ("std::sort::selection_sort", "D-30"),
-    // A digest is an `Arr[u8, 32]`, and the length of a returned array does not
-    // survive the call (D-30) while a multi-value return has no cross-module ABI
-    // (D-55): `sha256` is the byte form, `sha256_word` is what a program reads.
-    ("core::hash::sha256", "D-30/D-55"),
-];
+// The six functions that used to be exempt here (the `Arr[u32, n]`
+// search/sort five and `core::hash::sha256`) carry examples since D-30
+// closed: the implicit const generic is substituted at the call site, so a
+// program calling them checks. There is no exemption list any more — a
+// missing example is a missing example.
 
 /// Every public function has an `#[example]` — the §12.4 half that makes
 /// `GET_EXAMPLE` answer for the surface a program actually calls.
 fn example_coverage(functions: &[&Entry]) -> Check {
-    let mut missing: Vec<String> = Vec::new();
-    let mut blocked: Vec<String> = Vec::new();
-    for entry in functions.iter().filter(|e| e.example.is_none()) {
-        let path = entry.path();
-        match EXAMPLE_BLOCKED.iter().find(|(p, _)| *p == path) {
-            // `Arr[u32, n]` cannot be instantiated at a call site (D-30), so a
-            // program that calls this function does not check: the example that
-            // §12.4 wants cannot be written until the const generic is
-            // substituted.
-            Some((_, why)) => blocked.push(format!("{path} ({why})")),
-            None => missing.push(path),
-        }
-    }
+    let missing: Vec<String> = functions
+        .iter()
+        .filter(|e| e.example.is_none())
+        .map(|e| e.path())
+        .collect();
     Check {
         id: "stdlib-examples",
         claim: "every public `core`/`std` function carries an `#[example]` program (§12.4)".into(),
@@ -121,16 +104,8 @@ fn example_coverage(functions: &[&Entry]) -> Check {
                 functions.len(),
                 list(&missing)
             )
-        } else if blocked.is_empty() {
-            format!("{} functions, each with an example", functions.len())
         } else {
-            format!(
-                "{} of {} functions have an example; {} cannot have one yet: {}",
-                functions.len() - blocked.len(),
-                functions.len(),
-                blocked.len(),
-                list(&blocked)
-            )
+            format!("{} functions, each with an example", functions.len())
         },
     }
 }

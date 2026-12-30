@@ -535,7 +535,23 @@ fn arg_mentions_generic(arg: &TypeArg, names: &BTreeSet<String>) -> bool {
 
 fn substitute_arg(arg: &TypeArg, map: &BTreeMap<String, TypeArg>) -> TypeArg {
     match arg {
-        TypeArg::Type(ty) => TypeArg::Type(substitute(ty, map)),
+        // A const generic spelled as a bare type (`Type(Path(n))`, the
+        // parser's form inside a signature recorded for a generic caller)
+        // bound to a constant must flip to the const form (D-30): nested
+        // instantiation — `selection_sort` calling `swap_at` — otherwise
+        // keeps `n` open in the recorded generic arguments even though
+        // every parameter type substituted to a closed `4`, and the inner
+        // call is never rewritten to its instance.
+        TypeArg::Type(ty) => {
+            if let TypeKind::Path { path, args } = &ty.kind {
+                if args.is_empty() && path.segments.len() == 1 {
+                    if let Some(TypeArg::Const(replacement)) = map.get(&path.segments[0].name) {
+                        return TypeArg::Const(substitute_const_expr(replacement, map));
+                    }
+                }
+            }
+            TypeArg::Type(substitute(ty, map))
+        }
         TypeArg::Const(expr) => TypeArg::Const(substitute_const_expr(expr, map)),
         TypeArg::Range(lo, hi) => TypeArg::Range(
             substitute_const_expr(lo, map),

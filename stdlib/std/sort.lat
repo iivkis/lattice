@@ -6,6 +6,16 @@
 //! proves each `a[k]` read is in bounds.
 
 /// Swap two positions of an array, returning the new array.
+#[example(r"use std::sort::swap_at;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512)
+{
+  let a: Arr[u32, 4] = [30u32, 10, 40, 20];
+  let b = swap_at(a, 0, 3, 4);
+  if b[0] == 20u32 && b[3] == 30u32 { 0 } else { 1 }
+}
+")]
 pub fn swap_at(a: Arr[u32, n], i: usize, j: usize, n: usize) -> Arr[u32, n] requires i < n requires j < n eff() cost(time <= 4, work <= 4, mem = 0) {
     let vi = a[i];
     let vj = a[j];
@@ -13,6 +23,16 @@ pub fn swap_at(a: Arr[u32, n], i: usize, j: usize, n: usize) -> Arr[u32, n] requ
 }
 
 /// Smallest index in `[from, n)` of the smallest value there.
+#[example(r"use std::sort::argmin;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512)
+{
+  let a: Arr[u32, 4] = [30u32, 10, 40, 20];
+  let (b, m) = argmin(a, 0, 4);
+  if m == 1 && b[1] == 10u32 { 0 } else { 1 }
+}
+")]
 pub fn argmin(a: Arr[u32, n], from: usize, n: usize) -> (Arr[u32, n], usize) requires from < n eff() cost(time <= 6 * (n + 1), work <= 6 * (n + 1), mem = 0) {
     fold(j = from, m = from, b = a) meas(n - j, LINEAR) inv(j <= n && m < n) init by lia {
         if j < n {
@@ -32,6 +52,16 @@ pub fn argmin(a: Arr[u32, n], from: usize, n: usize) -> (Arr[u32, n], usize) req
 /// The inner `argmin` is inlined rather than called: its postcondition
 /// (`result.1 < n`) is not something this verifier discharges, whereas the inner
 /// loop's invariant `m < n` is, and that is what makes `swap_at` in bounds.
+#[example(r"use std::sort::selection_sort;
+
+pub fn main(cap: &Cap[stdio]) -> i64
+  eff(stdio) cost(time <= 65536, work <= 65536, mem <= 512)
+{
+  let a: Arr[u32, 4] = [30u32, 10, 40, 20];
+  let s = selection_sort(a, 4);
+  if s[0] == 10u32 && s[1] == 20u32 && s[2] == 30u32 && s[3] == 40u32 { 0 } else { 1 }
+}
+")]
 pub fn selection_sort(a: Arr[u32, n], n: usize) -> Arr[u32, n] eff() cost(time <= 16 * (n + 1) * (n + 1), work <= 16 * (n + 1) * (n + 1), mem = 0) {
     fold(i = 0, arr = a) meas(n - i, LINEAR) inv(i <= n) init by lia {
         if i < n {
