@@ -76,7 +76,7 @@ D-01…D-32 — исторический журнал v3.0.1; некоторые
 | D-53 | LIR validation, export symbols and arithmetic edges |
 | D-54 | source `par`, valued joins and deterministic schedule replay |
 | D-55 | multi-value tuple-return ABI |
-| D-58 | undischarged checked arithmetic overflow: coverage частично |
+| D-58 | undischarged checked arithmetic overflow: receipts прямолинейно; покрытие аудировано 2026-12-30 (DivZero/Index — статика, Cast — sat-контракт, Alloc — fail-stop, знаковое div — всегда checked); индукция в циклах открыта |
 | D-59 | native entry result ABI: full entry/corpus conformance открыт |
 | D-60 | quantified/implication contracts: bounded support |
 | D-65 | native: строка и производный обход (fail-closed) |
@@ -2312,7 +2312,7 @@ declared precondition и не используется как доказател
 `sum_to` сохраняет counting loop и получает sound linear invariant
 `acc <= 4294967295 * i`.
 
-## D-58 — undischarged checked arithmetic overflow — **частично** (`Add`/`Sub`/`Mul`/`Neg` — да, coverage — нет)
+## D-58 — undischarged checked arithmetic overflow — **частично** (coverage аудирована 2026-12-30; loop-induction receipts — нет)
 
 Коммит `3438000b28ff861a6185d4042659eacc44ddea5b` сохраняет проверку
 operational overflow вместо молчаливого отбрасывания obligation:
@@ -2340,9 +2340,37 @@ operational overflow вместо молчаливого отбрасывани�
 внутри цикла с литеральным пределом остаётся `*Trap`, потому что solver не
 снимает obligation через индукцию.
 
-Это не полная operational conformance: `DivZero`, `Cast`, `Index` и `Alloc`
-ещё не прошли отдельную audit coverage, а величина сдвига отвергается на
-компиляции вместо ловушки (D-77). D-51 закрыт только для host
+**Аудит покрытия (2026-12-30).** Остальные классы obligations измерены на
+обеих ногах; молчаливых расхождений, кроме одного, не нашлось:
+
+- `DivZero` — контрактный, полностью статический: pipeline превращает в
+  trap только `Overflow` (не `SOLVER_BUDGET`), всё прочее отклоняется
+  `E2002`; недоказанный делитель не доходит до кодогена. Замеры: делитель-
+  литерал 0, параметр, произведение `a*a+1`, чтение из массива — везде
+  `E2002` на обеих ногах. Операционного состояния у класса нет.
+- Переполнение деления `INT_MIN / -1` obligation не имело: VM ловила
+  checked-арифметикой, native опускал `sdiv` в poison (мусор вместо
+  ловушки). Исправлено: знаковое `div` всегда идёт через trap-helper
+  (`lat_trap_div_*`, `llvm.trap`), `mod` уже был safe-denominator (= 0,
+  как VM). Пины: `tests/backend.rs`
+  (`int_min_div_minus_one_traps_on_both_executors`,
+  `int_min_mod_minus_one_and_signed_division_agree`).
+- `Cast`: float→int — сатурирующие интринсики `llvm.fptosi.sat` /
+  `llvm.fptoui.sat` совпадают с VM-семантикой `as` (переполнение
+  насыщается, NaN → 0; замеры `1e300`, `-1e300`, `0.0/0.0` — обе ноги
+  согласны); сужающие int→int касты контрактны (`E2002`, пока диапазон
+  не доказан).
+- `Index` — контрактный, как `DivZero`: недоказанный индекс отклоняется
+  `E2002` на обеих ногах (замер через параметр), доказанный (`Fin`,
+  константа, guard) discharge'ится; `E4004` в VM — глухая защита.
+- `Alloc`: `lat_alloc` fail-stop (`abort()` при OOM и при размере за
+  пределом `SIZE_MAX`), null не возвращается; VM исчерпывает арену
+  `Trap::ArenaFull`. Досягаемой из исходника формы wrap'а размера не
+  нашлось (ёмкости ограничены типом, `try_push` возвращает `false`).
+
+Это не полная conformance: loop-carried obligation (`acc + i` в цикле с
+литеральным пределом) остаётся `*Trap` (см. выше), а величина сдвига
+отвергается на компиляции вместо ловушки (D-77). D-51 закрыт только для host
 Core/LIR/VM/LLVM; это не расширяет claim на общую conformance.
 
 ## D-59 — native entry result ABI — **частично** (`Result` в entry есть, full conformance — нет)

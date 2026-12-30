@@ -59,6 +59,7 @@ enum TrapHelperOp {
     Sub,
     Mul,
     Neg,
+    Div,
 }
 
 impl TrapHelperOp {
@@ -68,6 +69,7 @@ impl TrapHelperOp {
             TrapHelperOp::Sub => "sub",
             TrapHelperOp::Mul => "mul",
             TrapHelperOp::Neg => "neg",
+            TrapHelperOp::Div => "div",
         }
     }
 }
@@ -509,11 +511,35 @@ fn emit_trap_helpers(e: &mut Emitter) {
             LirTy::Int { bits, signed } => (bits, signed),
             _ => (64, true),
         };
+        if op == TrapHelperOp::Div {
+            // `MIN / -1` is the one overflowing signed division, and
+            // there is no `sdiv.with.overflow` intrinsic: test for it
+            // directly. A zero divisor never reaches here — DivZero
+            // obligations are contractual and decided statically
+            // (D-58 audit, 2026-12-30).
+            let trap = e.need_intrinsic("llvm.trap", "void", &[]);
+            let min = -(1i128 << (bits - 1));
+            let _ = writeln!(e.out, "define {it} @{name}({it} %a, {it} %b) {{");
+            let _ = writeln!(e.out, "entry:");
+            let _ = writeln!(e.out, "  %neg1 = icmp eq {it} %b, -1");
+            let _ = writeln!(e.out, "  %ismin = icmp eq {it} %a, {min}");
+            let _ = writeln!(e.out, "  %ovf = and i1 %neg1, %ismin");
+            let _ = writeln!(e.out, "  br i1 %ovf, label %trap, label %ok");
+            let _ = writeln!(e.out, "trap:");
+            let _ = writeln!(e.out, "  call void @{trap}()");
+            let _ = writeln!(e.out, "  unreachable");
+            let _ = writeln!(e.out, "ok:");
+            let _ = writeln!(e.out, "  %q = sdiv {it} %a, %b");
+            let _ = writeln!(e.out, "  ret {it} %q");
+            let _ = writeln!(e.out, "}}\n");
+            continue;
+        }
         let prefix = if signed { "s" } else { "u" };
         let operation = match op {
             TrapHelperOp::Add => "add",
             TrapHelperOp::Sub | TrapHelperOp::Neg => "sub",
             TrapHelperOp::Mul => "mul",
+            TrapHelperOp::Div => "div",
         };
         let intrinsic = format!("llvm.{prefix}{operation}.with.overflow.i{bits}");
         let pair = format!("{{ {it}, i1 }}");
@@ -2044,7 +2070,19 @@ fn emit_instr(e: &mut Emitter, ins: &LirInstr, dst: Option<u32>) {
                 if matches!(ty, LirTy::Int { signed: false, .. }) {
                     "udiv"
                 } else {
-                    "sdiv"
+                    // Signed division: `MIN / -1` overflows, and a plain
+                    // `sdiv` is poison there while the VM traps (checked
+                    // arithmetic, §11.2). There is no DivOverflow
+                    // obligation to discharge — divisor-zero is
+                    // contractual and fully static (D-58 audit) — so the
+                    // check is operational and always on, in the trap
+                    // helper the `*Trap` ops already use.
+                    let helper = e.trap_helper(TrapHelperOp::Div, ty);
+                    let _ = writeln!(
+                        e.out,
+                        "  {v} = call {it} @{helper}({it} %v{lhs}, {it} %v{rhs})"
+                    );
+                    return;
                 }
             } else if op == "mod" {
                 if matches!(ty, LirTy::Int { signed: false, .. }) {
