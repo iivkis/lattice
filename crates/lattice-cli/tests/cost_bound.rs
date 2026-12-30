@@ -585,18 +585,74 @@ fn a_tied_atom_is_not_sent_to_infinity() {
 }
 
 #[test]
-fn an_opaque_requires_falls_back_to_the_ray_witness() {
-    // A disjunctive requires is opaque to the lineariser: no hypothesis is
-    // read, and the comparison falls back to Block 4's ray — which refuses
-    // here although `a <= b || a == 0` would save the bound. The fallback
-    // is the named remainder, not a countermodel claim.
+fn an_opaque_requires_no_longer_refuses_a_bound_it_saves() {
+    // Block 11 flips Block 7's pin: the disjunctive requires is opaque to
+    // the lineariser, but the comparison no longer falls back to a
+    // hypothesis-free ray. `a <= b || a == 0` admits no exceeding input —
+    // every candidate point is either excluded by the clauses or fits —
+    // so the pair passes instead of the false refusal Block 4 made here.
     let o = check(
-        "req-opaque",
+        "req-opaque-saves",
         &trait_program_req(AB, None, "a + b", Some("a <= b || a == 0u64"), "2 * a"),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn an_opaque_requires_that_admits_the_witness_still_refuses() {
+    // Same shape, other disjunct: `a >= 100` admits axis points where `2a`
+    // exceeds `a + b`, and the verified point (a = 512, b = 0 on the
+    // ladder) refuses with the countermodel message, never a ray guess.
+    let o = check(
+        "req-opaque-refuses",
+        &trait_program_req(AB, Some("a <= b || a >= 100u64"), "a + b", None, "2 * a"),
     );
     let out = text(&o);
     assert!(!o.status.success(), "{out}");
     assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
-    assert!(out.contains("outgrows"), "{out}");
-    assert!(!out.contains("requires admitted"), "{out}");
+    assert!(out.contains("requires admitted"), "{out}");
+    assert!(out.contains("a = 512"), "{out}");
+}
+
+#[test]
+fn a_readable_conjunct_beside_an_opaque_one_still_saves_the_bound() {
+    // Conjunct-wise reading (Block 11): the disjunctive conjunct cannot
+    // linearise and drops out of the hypotheses, but `a <= 100` alone
+    // entails `2a <= 200` — acceptance rides on the readable subset.
+    // (A nonlinear comparison never reaches this pass at all: the
+    // contract fragment refuses it with `E2002/UNPROVABLE` first.)
+    let o = check(
+        "req-mixed-saves",
+        &trait_program_req(
+            AB,
+            None,
+            "200",
+            Some("(a <= 100u64) && (a == b || a == 0u64)"),
+            "2 * a",
+        ),
+    );
+    let out = text(&o);
+    assert!(o.status.success(), "{out}");
+}
+
+#[test]
+fn an_opaquely_admitted_zero_input_refuses_at_zero() {
+    // The disjunction admits `n = 0`, where the constant margin exceeds:
+    // the refusal is the verified zero point, not a hypothesis-free ray.
+    let o = check(
+        "req-opaque-zero",
+        &trait_program_req(
+            N1,
+            Some("n == 0u64 || n >= 5u64"),
+            "10 * n",
+            None,
+            "5 * n + 100",
+        ),
+    );
+    let out = text(&o);
+    assert!(!o.status.success(), "{out}");
+    assert!(out.contains("E4007/COST_EXCEEDS_TRAIT"), "{out}");
+    assert!(out.contains("zero inputs"), "{out}");
+    assert!(out.contains("requires admitted"), "{out}");
 }

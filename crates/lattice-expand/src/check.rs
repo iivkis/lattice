@@ -994,23 +994,16 @@ impl LinForm {
     }
 }
 
-/// Collect one `requires` expression into linear forms (`None` = a conjunct
-/// this pass cannot read — a disjunction, `!=`, a nonlinear comparison;
-/// the whole clause set then counts as opaque and no hypothesis is used).
-fn collect_requires(
+/// Collect one leaf conjunct of a `requires` clause into linear forms
+/// (`None` = a conjunct this pass cannot read — a disjunction, `!=`, a
+/// nonlinear comparison). The leaf's forms land only on success, so a
+/// failed conjunct leaves `out` untouched.
+fn collect_conjunct(
     expr: &Expr,
     positions: &BTreeMap<String, usize>,
     out: &mut Vec<LinForm>,
 ) -> Option<()> {
     match &expr.kind {
-        ExprKind::Binary {
-            op: BinOp::And,
-            lhs,
-            rhs,
-        } => {
-            collect_requires(lhs, positions, out)?;
-            collect_requires(rhs, positions, out)
-        }
         ExprKind::Lit(Lit::Bool(true)) => Some(()),
         ExprKind::Lit(Lit::Bool(false)) => {
             out.push(LinForm {
@@ -1057,23 +1050,200 @@ fn collect_requires(
     }
 }
 
+/// Collect a `requires` clause conjunct by conjunct (Block 11): readable
+/// conjuncts land in `out`, unreadable ones are skipped and reported.
+/// Dropping a conjunct only weakens the hypothesis set, so entailment over
+/// what remains is sound; the dropped conjuncts are not forgotten either —
+/// a refusal point is verified against the full clauses by evaluation
+/// (see `opaque_witness`). Returns false when any conjunct was opaque.
+fn collect_requires(
+    expr: &Expr,
+    positions: &BTreeMap<String, usize>,
+    out: &mut Vec<LinForm>,
+) -> bool {
+    match &expr.kind {
+        ExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            let l = collect_requires(lhs, positions, out);
+            let r = collect_requires(rhs, positions, out);
+            l && r
+        }
+        _ => {
+            let mut leaf = Vec::new();
+            if collect_conjunct(expr, positions, &mut leaf).is_some() {
+                out.extend(leaf);
+                true
+            } else {
+                false
+            }
+        }
+    }
+}
+
 /// The linear hypotheses both sides' `requires` clauses state, over the
-/// shared position atoms. `Some(empty)` — no constraint either side —
-/// reads exactly as Block 4's hypothesis-free comparison.
+/// shared position atoms, and whether any conjunct stayed opaque. With no
+/// opaque conjunct the forms are the whole hypothesis set (possibly empty:
+/// no constraint reads exactly as Block 4's hypothesis-free comparison).
 fn requires_hypotheses(
     impl_requires: &[Expr],
     impl_pos: &BTreeMap<String, usize>,
     trait_requires: &[Expr],
     trait_pos: &BTreeMap<String, usize>,
-) -> Option<Vec<LinForm>> {
+) -> (Vec<LinForm>, bool) {
     let mut out = Vec::new();
+    let mut opaque = false;
     for expr in impl_requires {
-        collect_requires(expr, impl_pos, &mut out)?;
+        opaque |= !collect_requires(expr, impl_pos, &mut out);
     }
     for expr in trait_requires {
-        collect_requires(expr, trait_pos, &mut out)?;
+        opaque |= !collect_requires(expr, trait_pos, &mut out);
     }
-    Some(out)
+    (out, opaque)
+}
+
+/// Evaluate a polynomial bound at a candidate point (atoms absent from the
+/// point read 0), checked.
+fn eval_poly(p: &PolyBound, point: &BTreeMap<String, i128>) -> Option<i128> {
+    let mut sum = p.constant;
+    for (mono, coeff) in &p.terms {
+        let mut prod: i128 = 1;
+        for atom in mono {
+            prod = prod.checked_mul(point.get(atom).copied().unwrap_or(0))?;
+        }
+        sum = sum.checked_add(coeff.checked_mul(prod)?)?;
+    }
+    Some(sum)
+}
+
+/// Evaluate an integer subexpression of a `requires` clause at a candidate
+/// point, mirroring `poly_bound`'s decomposition: literals and
+/// `+`/`-`/`*`/unary `-` compute structurally; anything else is one atom
+/// keyed exactly as `poly_of` keys it. A plain atom absent from the point
+/// reads 0 (the Fourier–Motzkin completion); a tied atom absent from the
+/// point cannot be evaluated — `None`, and the point verifies nothing.
+fn eval_int(
+    expr: &Expr,
+    positions: &BTreeMap<String, usize>,
+    point: &BTreeMap<String, i128>,
+) -> Option<i128> {
+    match &expr.kind {
+        ExprKind::Lit(Lit::Int { value, .. }) => Some(*value),
+        ExprKind::Binary {
+            op: BinOp::Add,
+            lhs,
+            rhs,
+        } => eval_int(lhs, positions, point)?.checked_add(eval_int(rhs, positions, point)?),
+        ExprKind::Binary {
+            op: BinOp::Sub,
+            lhs,
+            rhs,
+        } => eval_int(lhs, positions, point)?.checked_sub(eval_int(rhs, positions, point)?),
+        ExprKind::Binary {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+        } => eval_int(lhs, positions, point)?.checked_mul(eval_int(rhs, positions, point)?),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr,
+        } => eval_int(expr, positions, point)?.checked_neg(),
+        _ => {
+            let key = crate::lower::expr_text(&rewrite_param_positions(expr, positions));
+            match point.get(&key) {
+                Some(v) => Some(*v),
+                None if plain_atom(&key) => Some(0),
+                None => None,
+            }
+        }
+    }
+}
+
+/// Evaluate a boolean subexpression of a `requires` clause at a candidate
+/// point. `&&`/`||` short-circuit: a pure clause decided by one operand is
+/// decided whatever the other side would compute, so an unevaluable other
+/// side does not block the verdict (it does block it when it is needed).
+fn eval_bool(
+    expr: &Expr,
+    positions: &BTreeMap<String, usize>,
+    point: &BTreeMap<String, i128>,
+) -> Option<bool> {
+    match &expr.kind {
+        ExprKind::Lit(Lit::Bool(b)) => Some(*b),
+        ExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => match eval_bool(lhs, positions, point)? {
+            false => Some(false),
+            true => eval_bool(rhs, positions, point),
+        },
+        ExprKind::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => match eval_bool(lhs, positions, point)? {
+            true => Some(true),
+            false => eval_bool(rhs, positions, point),
+        },
+        ExprKind::Unary {
+            op: UnOp::Not,
+            expr,
+        } => eval_bool(expr, positions, point).map(|b| !b),
+        ExprKind::Binary { op, lhs, rhs }
+            if matches!(
+                op,
+                BinOp::Le | BinOp::Lt | BinOp::Ge | BinOp::Gt | BinOp::Eq | BinOp::Ne
+            ) =>
+        {
+            if let (Some(l), Some(r)) = (
+                eval_int(lhs, positions, point),
+                eval_int(rhs, positions, point),
+            ) {
+                return Some(match op {
+                    BinOp::Le => l <= r,
+                    BinOp::Lt => l < r,
+                    BinOp::Ge => l >= r,
+                    BinOp::Gt => l > r,
+                    BinOp::Eq => l == r,
+                    _ => l != r,
+                });
+            }
+            if matches!(op, BinOp::Eq | BinOp::Ne) {
+                let (l, r) = (
+                    eval_bool(lhs, positions, point)?,
+                    eval_bool(rhs, positions, point)?,
+                );
+                return Some(if matches!(op, BinOp::Eq) {
+                    l == r
+                } else {
+                    l != r
+                });
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Do both sides' full `requires` clauses hold at the candidate point?
+/// An unevaluable clause (a tied atom the point does not carry, overflow)
+/// verifies nothing: the point is not admitted.
+fn requires_hold(
+    impl_requires: &[Expr],
+    impl_pos: &BTreeMap<String, usize>,
+    trait_requires: &[Expr],
+    trait_pos: &BTreeMap<String, usize>,
+    point: &BTreeMap<String, i128>,
+) -> bool {
+    impl_requires
+        .iter()
+        .all(|e| eval_bool(e, impl_pos, point) == Some(true))
+        && trait_requires
+            .iter()
+            .all(|e| eval_bool(e, trait_pos, point) == Some(true))
 }
 
 enum FmOutcome {
@@ -1232,6 +1402,135 @@ fn plain_atom(key: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
 }
 
+/// The opaque-`requires` comparison (Block 11): some conjunct of either
+/// side's clauses is unreadable as a linear form — a disjunction, a
+/// nonlinear comparison. Block 4's fallback refused on hypothesis-free
+/// rays here, which is a guess: the clauses might exclude every exceeding
+/// input (and in the pin that named this remainder, they did). Two tiers,
+/// neither of which guesses:
+///
+/// * acceptance by entailment over the readable conjuncts alone — they
+///   are a subset of the true hypotheses, so entailment under them is
+///   entailment under all;
+/// * refusal only on a candidate point verified against the full clauses
+///   by evaluation (`requires_hold`): the Fourier–Motzkin countermodel
+///   over the readable subset when every atom is plain, the zero point,
+///   axis points, and the all-atoms point on a ladder of magnitudes. A
+///   point the clauses exclude, or that cannot be evaluated (a tied atom
+///   it does not carry), verifies nothing.
+///
+/// No verified point and no entailment: the pair passes undecided, like
+/// every other undecidable pair in this pass.
+#[allow(clippy::too_many_arguments)] // mirrors `bound_witness`'s inputs, plus the readable forms
+fn opaque_witness(
+    d: &PolyBound,
+    li: &PolyBound,
+    lt: &PolyBound,
+    forms: &[LinForm],
+    linear: &Option<(i128, BTreeMap<String, i128>)>,
+    impl_requires: &[Expr],
+    trait_requires: &[Expr],
+    impl_pos: &BTreeMap<String, usize>,
+    trait_pos: &BTreeMap<String, usize>,
+    names: &[(usize, String)],
+    dim_name: &str,
+) -> Option<(String, String)> {
+    let display = |key: &str| -> String {
+        let mut out = key.to_string();
+        for (i, n) in names {
+            out = out.replace(&format!("#{i}"), n);
+        }
+        out
+    };
+    let mut d_atoms: BTreeSet<&String> = BTreeSet::new();
+    for mono in d.terms.keys() {
+        d_atoms.extend(mono.iter());
+    }
+    let d_plain = d_atoms.iter().all(|a| plain_atom(a));
+    let forms_plain = forms.iter().all(|f| f.coeffs.keys().all(|a| plain_atom(a)));
+    // A verified point: full clauses hold there and the impl bound exceeds
+    // the trait's — `(impl value, trait value, rendered point)`.
+    let verified = |point: &BTreeMap<String, i128>| -> Option<(i128, i128, String)> {
+        if !requires_hold(impl_requires, impl_pos, trait_requires, trait_pos, point) {
+            return None;
+        }
+        let iv = eval_poly(li, point)?;
+        let tv = eval_poly(lt, point)?;
+        if iv <= tv {
+            return None;
+        }
+        let rendered: Vec<String> = point
+            .iter()
+            .filter(|(_, v)| **v != 0)
+            .map(|(atom, val)| format!("{} = {}", display(atom), val))
+            .collect();
+        let at = if rendered.is_empty() {
+            "zero inputs".to_string()
+        } else {
+            rendered.join(", ")
+        };
+        Some((iv, tv, at))
+    };
+    let refuse = |iv: i128, tv: i128, at: &str| -> (String, String) {
+        (
+            format!(
+                "at {at}: the impl's `{dim_name}` is {iv} against the \
+                 trait's {tv} — the requires clauses admit this input"
+            ),
+            format!(
+                "{dim_name} exceeds the trait bound by {} at {at} \
+                 (requires admitted)",
+                iv - tv
+            ),
+        )
+    };
+    // Tier 1 (entailment over the readable subset) + its countermodel as
+    // the first tier-2 candidate.
+    if let Some((d_constant, d_terms)) = linear {
+        match fm_decide(forms, *d_constant, d_terms) {
+            FmOutcome::Entailed => return None,
+            FmOutcome::Countermodel(point) if d_plain && forms_plain => {
+                if let Some((iv, tv, at)) = verified(&point) {
+                    return Some(refuse(iv, tv, &at));
+                }
+            }
+            FmOutcome::Countermodel(_) | FmOutcome::Unknown => {}
+        }
+    }
+    // Tier 2 candidates: zero, axis rays, all-atoms ray — concrete points
+    // on a magnitude ladder, each verified by evaluation before it may
+    // refuse anything.
+    const LADDER: [i128; 8] = [1, 8, 64, 512, 4096, 32768, 262144, 2097152];
+    if let Some((iv, tv, at)) = verified(&BTreeMap::new()) {
+        return Some(refuse(iv, tv, &at));
+    }
+    for atom in &d_atoms {
+        if !plain_atom(atom) {
+            continue;
+        }
+        for t in LADDER {
+            let mut point = BTreeMap::new();
+            point.insert((*atom).clone(), t);
+            if let Some((iv, tv, at)) = verified(&point) {
+                return Some(refuse(iv, tv, &at));
+            }
+        }
+    }
+    let plain_atoms: Vec<&String> = d_atoms.iter().filter(|a| plain_atom(a)).copied().collect();
+    if plain_atoms.len() > 1 {
+        for t in LADDER {
+            let mut point = BTreeMap::new();
+            for atom in &plain_atoms {
+                point.insert((*atom).clone(), t);
+            }
+            if let Some((iv, tv, at)) = verified(&point) {
+                return Some(refuse(iv, tv, &at));
+            }
+        }
+    }
+    None
+}
+
 /// Decide `impl ≤ trait` for one dimension. Returns
 /// `Some((clause, counterexample))` only on a witness, never on a guess:
 ///
@@ -1242,8 +1541,12 @@ fn plain_atom(key: &str) -> bool {
 ///   outgrowing the trait along a ray (`atom = t`, or every atom `= t`)
 ///   that the `requires` forms admit. With no readable requires this is
 ///   Block 4's comparison: constant margin, then coefficient margins in
-///   atom order, with the same messages. An opaque requires (a conjunct
-///   this pass cannot linearise) falls back to that same reading.
+///   atom order, with the same messages.
+///
+/// When some conjunct is opaque (Block 11) the readable ones still form
+/// hypotheses, but no refusal rides on them alone: entailment over the
+/// readable subset accepts, and any refusal needs a candidate point the
+/// full clauses evaluate true at (`opaque_witness`).
 ///
 /// Atoms are independent nonnegative quantities (the omega convention), so
 /// a missed refusal is possible where atoms correlate in ways neither the
@@ -1284,7 +1587,24 @@ fn bound_witness(
         }
         out
     };
-    let hypotheses = requires_hypotheses(impl_requires, &impl_pos, trait_requires, &trait_pos);
+    let linear = d.linear_part();
+    let (forms, opaque) = requires_hypotheses(impl_requires, &impl_pos, trait_requires, &trait_pos);
+    if opaque {
+        return opaque_witness(
+            &d,
+            &li,
+            &lt,
+            &forms,
+            &linear,
+            impl_requires,
+            trait_requires,
+            &impl_pos,
+            &trait_pos,
+            &names,
+            dim_name,
+        );
+    }
+    let hypotheses = Some(forms);
     let h: Option<&[LinForm]> = hypotheses.as_deref();
     let has_h = matches!(h, Some(forms) if !forms.is_empty());
     let mut d_atoms: BTreeSet<&String> = BTreeSet::new();
@@ -1294,25 +1614,13 @@ fn bound_witness(
     let d_plain = d_atoms.iter().all(|a| plain_atom(a));
     let h_plain =
         h.is_none_or(|forms| forms.iter().all(|f| f.coeffs.keys().all(|a| plain_atom(a))));
-    let linear = d.linear_part();
     if has_h {
         if let Some((d_constant, d_terms)) = &linear {
             match fm_decide(h.unwrap(), *d_constant, d_terms) {
                 FmOutcome::Entailed => return None,
                 FmOutcome::Countermodel(point) if d_plain && h_plain => {
-                    let eval_poly = |p: &PolyBound| -> Option<i128> {
-                        let mut sum = p.constant;
-                        for (mono, coeff) in &p.terms {
-                            let mut prod: i128 = 1;
-                            for atom in mono {
-                                prod = prod.checked_mul(point.get(atom).copied().unwrap_or(0))?;
-                            }
-                            sum = sum.checked_add(coeff.checked_mul(prod)?)?;
-                        }
-                        Some(sum)
-                    };
-                    let impl_val = eval_poly(&li)?;
-                    let trait_val = eval_poly(&lt)?;
+                    let impl_val = eval_poly(&li, &point)?;
+                    let trait_val = eval_poly(&lt, &point)?;
                     let rendered: Vec<String> = point
                         .iter()
                         .filter(|(_, v)| **v != 0)
