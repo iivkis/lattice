@@ -320,6 +320,7 @@ fn classify_brace(tokens: &[Token], i: usize) -> BraceKind {
     let prev = kind_at(ii - 1);
     let next = kind_at(ii + 1);
     let next2 = kind_at(ii + 2);
+    let next3 = kind_at(ii + 3);
     let is_p = |k: Option<&TokenKind>, q: Punct| matches!(k, Some(TokenKind::P(p)) if *p == q);
     if is_match_brace(tokens, i) {
         return BraceKind::Match;
@@ -328,8 +329,13 @@ fn classify_brace(tokens: &[Token], i: usize) -> BraceKind {
         return BraceKind::Block;
     }
     // `ident { field :` — struct literal, enum-variant fields, or a
-    // struct declaration header.
-    if name_of(prev).is_some() && name_of(next).is_some() && is_p(next2, Punct::Colon) {
+    // struct declaration header (a `pub` on the field is allowed).
+    if name_of(prev).is_some()
+        && ((name_of(next).is_some() && is_p(next2, Punct::Colon))
+            || (name_of(next) == Some("pub")
+                && name_of(next2).is_some()
+                && is_p(next3, Punct::Colon)))
+    {
         return BraceKind::Literal;
     }
     BraceKind::Block
@@ -362,6 +368,26 @@ fn spans_lines(tokens: &[Token], lbrace: usize, src: &str) -> bool {
             TokenKind::P(Punct::RBrace) => {
                 if lvl == 0 {
                     return line_of(t.span.start) > open_line;
+                }
+                lvl -= 1;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Does the `]` at `close` end an attribute (`#[...]`)?
+fn is_attr_close(tokens: &[Token], close: usize) -> bool {
+    let mut lvl = 0i32;
+    let mut j = close;
+    while j > 0 {
+        j -= 1;
+        match &tokens[j].kind {
+            TokenKind::P(Punct::RBracket) => lvl += 1,
+            TokenKind::P(Punct::LBracket) => {
+                if lvl == 0 {
+                    return j > 0 && matches!(tokens[j - 1].kind, TokenKind::P(Punct::Hash));
                 }
                 lvl -= 1;
             }
@@ -592,6 +618,24 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
             _ => {}
         }
         match p {
+            Some(Punct::RBracket) => {
+                // An attribute's `]` ends its line at statement level: the
+                // item it decorates starts a fresh one (`#[test]` then
+                // `pub fn ...`), never glued (`#[test] pub fn ...`).
+                if depth == 0
+                    && is_attr_close(&toks, i)
+                    && matches!(
+                        toks.get(i + 1).map(|t| &t.kind),
+                        Some(TokenKind::Ident(_))
+                            | Some(TokenKind::Kw(_))
+                            | Some(TokenKind::HashIdent(_))
+                            | Some(TokenKind::P(Punct::Hash))
+                    )
+                {
+                    out.push('\n');
+                    at_line_start = true;
+                }
+            }
             Some(Punct::Semi) => {
                 // A `;` ends the statement line — except inside parens or
                 // brackets (`[u64; 4]`), where it stays inline. Never on a
@@ -625,7 +669,7 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
                 }
             }
             Some(Punct::RBrace) => {
-                let popped = braces.pop();
+                braces.pop();
                 // A top-level `}` ends its item's line, and inside a body a
                 // block statement ends its own: whatever follows starts a
                 // new line — unless it continues the expression (`;`, `,`,
@@ -643,12 +687,21 @@ pub fn format_source_with(src: &str, opts: FormatOptions) -> Formatted {
                         | Some(TokenKind::Kw("match"))
                         | Some(TokenKind::Kw("for"))
                         | Some(TokenKind::Kw("loop"))
+                        | Some(TokenKind::Kw("pub"))
+                        | Some(TokenKind::Kw("fn"))
+                        | Some(TokenKind::Kw("impl"))
+                        | Some(TokenKind::Kw("struct"))
+                        | Some(TokenKind::Kw("enum"))
+                        | Some(TokenKind::Kw("trait"))
+                        | Some(TokenKind::Kw("mod"))
+                        | Some(TokenKind::Kw("use"))
+                        | Some(TokenKind::Kw("const"))
+                        | Some(TokenKind::Kw("static"))
+                        | Some(TokenKind::Kw("type"))
+                        | Some(TokenKind::Kw("unsafe"))
                 );
                 let has_next = matches!(next_kind, Some(k) if !matches!(k, TokenKind::Eof));
-                if popped != Some(BraceKind::Literal)
-                    && has_next
-                    && (braces.is_empty() || statement_start)
-                {
+                if has_next && (braces.is_empty() || statement_start) {
                     out.push('\n');
                     at_line_start = true;
                 }
@@ -876,5 +929,27 @@ pub fn inc(x: u64) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { x + 1 }
         assert!(out.contains("1K + 1500 + 2M"), "{out}");
         assert_eq!(token_values(&out), token_values(src), "{out}");
         assert_eq!(format_source_with(&out, opts).text, out, "idempotent");
+    }
+
+    #[test]
+    fn items_break_after_attributes_and_brace_blocks() {
+        let src = r#"#[test]
+pub fn a() -> bool eff() cost(time <= 4, work <= 4, mem = 0) { true }
+pub mod m {
+    pub struct Fixed { pub at: u64 }
+    impl Fixed {
+    fn one(&self) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { 1 }
+    fn two(&self) -> u64 eff() cost(time <= 4, work <= 4, mem = 0) { 2 }
+    }
+}
+"#;
+        let out = format_source(src).text;
+        assert!(out.contains("#[test]\npub fn a()"), "{out}");
+        assert!(out.contains("pub struct Fixed { pub at: u64 }"), "{out}");
+        assert!(!out.contains("] pub"), "attribute glued to item:\n{out}");
+        assert!(!out.contains("} fn two"), "item glued after block:\n{out}");
+        assert!(!out.contains("} impl"), "item glued after block:\n{out}");
+        assert_eq!(token_values(&out), token_values(src), "{out}");
+        assert_eq!(format_source(&out).text, out, "idempotent");
     }
 }
