@@ -292,6 +292,36 @@ fn append_bytes(
 }
 
 /// Execute one `__lat_str_*` builtin.
+/// The code point at byte `off`, packed with its UTF-8 width as
+/// `(cp << 3) | width` — the lowering of a text iterate form (§3.3) reads the
+/// char as `packed >> 3` and advances its byte cursor by `packed & 7`. The
+/// decode masks continuation bytes without validating them: a text value is
+/// valid UTF-8 by construction (`String`/`&str` are built from checked
+/// sources), so validation could only turn a lowering bug into a trap; past
+/// the end the replacement char with width 1 keeps the cursor moving instead
+/// of trapping. The C runtime's `lat_str_decode_at` is the same algorithm.
+fn decode_at(bytes: &[u8], off: usize) -> u64 {
+    const REPLACEMENT: u64 = 0xFFFD;
+    if off >= bytes.len() {
+        return (REPLACEMENT << 3) | 1;
+    }
+    let b0 = bytes[off];
+    let (mut cp, width) = if b0 < 0x80 {
+        (u64::from(b0), 1usize)
+    } else if b0 < 0xE0 {
+        (u64::from(b0 & 0x1F), 2)
+    } else if b0 < 0xF0 {
+        (u64::from(b0 & 0x0F), 3)
+    } else {
+        (u64::from(b0 & 0x07), 4)
+    };
+    for k in 1..width {
+        let b = bytes.get(off + k).copied().unwrap_or(0);
+        cp = (cp << 6) | u64::from(b & 0x3F);
+    }
+    (cp << 3) | width as u64
+}
+
 pub fn execute(
     target: &str,
     args: &[Value],
@@ -360,6 +390,23 @@ pub fn execute(
                 value => bytes_of(host, value)?.len() as u64,
             };
             Ok(DerivedResult::plain(Value::Int(i128::from(len))))
+        }
+        // Codepoint count of a text view (§3.3 iterate form): the bound a text
+        // loop counts characters against. Lead bytes are exactly the bytes
+        // that are not continuations (`10xxxxxx`).
+        "char_count" => {
+            require(args, 1, operation)?;
+            let bytes = bytes_of(host, &args[0])?;
+            let n = bytes.iter().filter(|&&b| b & 0xC0 != 0x80).count();
+            Ok(DerivedResult::plain(Value::Int(n as i128)))
+        }
+        "decode_at" => {
+            require(args, 2, operation)?;
+            let bytes = bytes_of(host, &args[0])?;
+            let off = args[1].as_int().unwrap_or(0).max(0) as usize;
+            Ok(DerivedResult::plain(Value::Int(i128::from(decode_at(
+                &bytes, off,
+            )))))
         }
         // `String::as_str()` (§12.2) is a view on the object's bytes: the address
         // of the payload and its count, with no copy (D-01.5).
@@ -513,6 +560,49 @@ mod tests {
             unreachable!("the string runtime never touches vector elements")
         }
         fn drop_vector(&mut self, _object: u32) {}
+    }
+
+    #[test]
+    fn decode_at_packs_codepoint_and_width_and_clamps() {
+        // "aé€" — 1, 2 and 3-byte chars (Block 9): the pack is
+        // `(code << 3) | width`, the two halves the text iterate form reads.
+        let bytes = "aé€".as_bytes();
+        let at = |off: usize| decode_at(bytes, off);
+        assert_eq!(at(0), (97 << 3) | 1);
+        assert_eq!(at(1), (233 << 3) | 2);
+        assert_eq!(at(3), (8364 << 3) | 3);
+        // Past the end: replacement char, width 1 — defined, never a trap.
+        assert_eq!(at(6), (0xFFFD << 3) | 1);
+        assert_eq!(at(100), (0xFFFD << 3) | 1);
+        // Truncated tail (unreachable for valid UTF-8): zero-padded decode —
+        // the missing third byte still shifts the accumulator once.
+        assert_eq!(decode_at(&[0xE2, 0x82], 0), 66563);
+    }
+
+    #[test]
+    fn char_count_counts_lead_bytes() {
+        let mut h = host();
+        let mut run = |text: &str| {
+            execute(
+                "__lat_str_char_count",
+                &[Value::Str(text.to_string())],
+                &mut h,
+            )
+            .unwrap()
+            .value
+        };
+        assert_eq!(run(""), Value::Int(0));
+        assert_eq!(run("abc"), Value::Int(3));
+        assert_eq!(run("aé€\u{1F600}"), Value::Int(4));
+        // The decode builtin through the same entry the machine dispatches.
+        let packed = execute(
+            "__lat_str_decode_at",
+            &[Value::Str("aé€".to_string()), Value::Int(3)],
+            &mut h,
+        )
+        .unwrap()
+        .value;
+        assert_eq!(packed, Value::Int(((8364 << 3) | 3) as i128));
     }
 
     fn host() -> Host {

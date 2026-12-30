@@ -1319,6 +1319,38 @@ fn emit_string_runtime(e: &mut Emitter, operation: &str, args: &[(u32, LirTy)], 
                 return;
             }
         },
+        "char_count" => match args.first() {
+            Some((value, ty)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_char_count", "i64", &["ptr", "i64"]),
+                    "i64",
+                    vec![p, n],
+                )
+            }
+            None => {
+                e.fail("a text iterate bound needs a `&str` operand");
+                return;
+            }
+        },
+        "decode_at" => match (args.first(), num(1)) {
+            (Some((value, ty)), Some(off)) => {
+                let Some((p, n)) = text_parts(e, *value, ty) else {
+                    return;
+                };
+                (
+                    e.need_intrinsic("lat_str_decode_at", "i64", &["ptr", "i64", "i64"]),
+                    "i64",
+                    vec![p, n, off],
+                )
+            }
+            _ => {
+                e.fail("a text iterate item needs a `&str` view and a byte offset");
+                return;
+            }
+        },
         "as_str" => match arg(0) {
             Some(a) => (
                 e.need_intrinsic("lat_str_as_str", "{ ptr, i64 }", &["ptr"]),

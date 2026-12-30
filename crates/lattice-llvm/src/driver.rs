@@ -185,6 +185,38 @@ void *lat_str_from_str(const char *src, uint64_t len) {
 
 uint64_t lat_str_len(void *s) { return lat_str_fields(s)[0]; }
 
+/* Codepoint count and decode for the text iterate form (§3.3). The bound a
+   text loop counts against is codepoints, not bytes; the item and the cursor
+   advance come from one decode packing `(code << 3) | width`, the same
+   algorithm the VM's `strbuf::decode_at` implements. Continuation bytes are
+   masked, not validated, and past the end the replacement char with width 1
+   keeps the cursor moving: a text value is valid UTF-8 by construction, so
+   this only ever answers for a lowering bug, as a defined value rather than
+   a trap. */
+uint64_t lat_str_char_count(const char *p, uint64_t n) {
+  uint64_t count = 0;
+  for (uint64_t i = 0; i < n; i++) {
+    if (((unsigned char)p[i] & 0xC0) != 0x80) count++;
+  }
+  return count;
+}
+
+uint64_t lat_str_decode_at(const char *p, uint64_t n, uint64_t off) {
+  if (off >= n) return ((uint64_t)0xFFFD << 3) | 1;
+  unsigned char b0 = (unsigned char)p[off];
+  uint64_t cp;
+  uint64_t width;
+  if (b0 < 0x80) { cp = b0; width = 1; }
+  else if (b0 < 0xE0) { cp = b0 & 0x1F; width = 2; }
+  else if (b0 < 0xF0) { cp = b0 & 0x0F; width = 3; }
+  else { cp = b0 & 0x07; width = 4; }
+  for (uint64_t k = 1; k < width; k++) {
+    unsigned char b = off + k < n ? (unsigned char)p[off + k] : 0;
+    cp = (cp << 6) | (uint64_t)(b & 0x3F);
+  }
+  return (cp << 3) | width;
+}
+
 /* `String::as_str()` (§12.2): the object's bytes as a view, so a caller reads
    the length from the value rather than from an allocator header. */
 LatView lat_str_as_str(void *s) {

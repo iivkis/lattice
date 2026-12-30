@@ -1368,6 +1368,20 @@ pub fn lin_of(e: &Expr) -> Option<LinExpr> {
             }
             Some(LinExpr::var(format!("#len({})", expr_text(recv))))
         }
+        // The synthetic bound of a text iterate form (§3.3): the parser's
+        // desugar states the range against `coll.len()`, and lowering a text
+        // collection executes the codepoint count instead. It needs its own
+        // atom — a codepoint count is not the byte length `#len` denotes
+        // everywhere else, and conflating them would let the loop's ghost
+        // facts about the index be read as byte-index facts.
+        ExprKind::MethodCall {
+            recv,
+            name,
+            call_args,
+            ..
+        } if name.name == "__lat_str_char_count__" && call_args.is_empty() => {
+            Some(LinExpr::var(format!("#chars({})", expr_text(recv))))
+        }
         ExprKind::Index {
             recv,
             index,
@@ -3621,6 +3635,20 @@ struct FoldDone {
     local_names: BTreeSet<String>,
 }
 
+/// An active text iterate form (§3.3): while its body lowers, the synthetic
+/// item binding (`let x = coll[__iterN]`) decodes a `char` at the byte cursor
+/// instead of indexing bytes. `coll_text` is the `expr_text` of the
+/// collection place the desugar indexed; matches are textual because the
+/// binding is the desugar's own statement, not user code.
+#[derive(Clone)]
+struct TextIter {
+    coll_text: String,
+    var: String,
+    /// The byte-cursor slot the fold carries beside `var` — the item decodes
+    /// at the cursor, not at the character index the desugar wrote.
+    off: String,
+}
+
 struct FoldSpec {
     /// `fold`, `for` or `while` — used in the obligation statements.
     kind: &'static str,
@@ -4126,6 +4154,9 @@ pub struct Lowerer<'a> {
     fn_return_names: Vec<Option<String>>,
     /// Enclosing `fold` bodies, innermost last.
     fold_specs: Vec<FoldSpec>,
+    /// The text iterate form whose body is lowering, innermost last
+    /// (`lower_text_item`).
+    text_iterate: Option<TextIter>,
     /// Done paths collected while lowering a fold body, keyed by its exit.
     fold_done_paths: BTreeMap<RegionId, Vec<FoldDone>>,
     /// Done-path records attached to the SSA value of a completed fold.
@@ -4244,6 +4275,7 @@ impl<'a> Lowerer<'a> {
             fn_ensures: Vec::new(),
             fn_return_names: Vec::new(),
             fold_specs: Vec::new(),
+            text_iterate: None,
             fold_done_paths: BTreeMap::new(),
             fold_results: BTreeMap::new(),
             value_ty: BTreeMap::new(),
@@ -18709,6 +18741,195 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// The collection operand of a text iterate form, canonicalised to a
+    /// `&str` view: an owned `String` place goes through `as_str` first, so
+    /// every executor's decode runtime reads one shape (a view). The byte
+    /// read `coll[i]` lowers to reaches the same view through the borrow it
+    /// is handed.
+    fn text_view_operand(
+        &mut self,
+        recv: &Expr,
+        span: Span,
+    ) -> Result<(ValueId, Label), Diagnostic> {
+        let t = self.lower_borrowed_receiver(recv)?;
+        let base = self.materialise(&t);
+        if head_name(t.ty.strip_mode()) == "String" {
+            let view = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_str_as_str".to_string()),
+                    nargs: 1,
+                },
+                vec![base],
+                vec![],
+            );
+            self.annotate_call(
+                view,
+                vec![],
+                vec![borrowed_type(path_type("str", span), span)],
+                BTreeMap::new(),
+            );
+            Ok((view, t.label))
+        } else {
+            Ok((base, t.label))
+        }
+    }
+
+    /// The item binding of a text iterate form (§3.3): decode the char at the
+    /// byte cursor. The runtime packs `(code << 3) | width`; the item is the
+    /// code point, and the fold's back edge advances the cursor by the width.
+    /// No index obligation is stated: the cursor is a lowering-internal slot
+    /// the invariant and measure never mention (they are over the character
+    /// index, whose step stays the affine `i + 1`), its coupling to that
+    /// index is by construction — decode at `off`, advance by its width —
+    /// and the runtime clamps past the end instead of reading out of bounds.
+    /// That trades the proof obligation `coll[i]` carries for the
+    /// construction, inside a form the compiler itself desugared; the clamp
+    /// is the backstop a violated coupling would meet (DEVIATIONS D-119
+    /// Block 9).
+    fn lower_text_item(&mut self, recv: &Expr, off: &str, span: Span) -> Result<Typed, Diagnostic> {
+        let (view, label) = self.text_view_operand(recv, span)?;
+        // The cursor, not the character index the desugar wrote into the
+        // synthetic binding: `coll[__iterN]` indexes by character here.
+        let off_expr = Expr::new(
+            ExprKind::Path {
+                path: Path::single(Ident::new(off.to_string(), span)),
+                args: Vec::new(),
+            },
+            span,
+        );
+        let idx_t = self.lower_borrowed_receiver(&off_expr)?;
+        let idx = self.materialise(&idx_t);
+        let packed = self.emit(
+            Op::Call {
+                target: CallTarget::Builtin("__lat_str_decode_at".to_string()),
+                nargs: 2,
+            },
+            vec![view, idx],
+            vec![],
+        );
+        self.annotate_call(
+            packed,
+            vec![],
+            vec![path_type("u64", span)],
+            BTreeMap::new(),
+        );
+        let three = self.const_operand(3, path_type("u64", span));
+        let g = self.make_goal(
+            LinExpr::constant(3).sub(&LinExpr::constant(63)),
+            &[],
+            "shift amount below 64".to_string(),
+        );
+        let conn = self.regions[self.cur].id;
+        let site = self.regions[self.cur].instrs.len();
+        self.obligation(
+            ObligationKind::Shift,
+            g,
+            span,
+            "lia",
+            Some(CertSite {
+                region: conn,
+                instr: site,
+            }),
+        );
+        let cp = self.emit_typed(
+            Op::Bit(
+                lattice_ast::core::BitKind::Shr,
+                scalar_of(&path_type("u64", span)),
+            ),
+            vec![packed, three],
+            vec![],
+            path_type("u64", span),
+        );
+        let decoded = Typed {
+            op: Operand::Value(cp),
+            ty: path_type("u64", span),
+            label,
+        };
+        let cast = self.coerce_to(&decoded, &path_type("char", span));
+        Ok(Typed {
+            op: Operand::Value(cast),
+            ty: path_type("char", span),
+            label,
+        })
+    }
+
+    /// The collection expression of a text iterate form, if this `for` is
+    /// one (§3.3): the parser's desugar over a `str`/`String` place. The
+    /// shape is the desugar's own — the synthetic index `__iter<offset>`, a
+    /// `len()` bound, and a first statement binding the item by indexing the
+    /// same place — and the typing is the place's static type, which the
+    /// cursor encoding needs before any bound is lowered. A collection the
+    /// body assigns is excluded: the cursor and the codepoint bound are
+    /// taken once at entry, so a body that replaces the collection would
+    /// decode the new bytes at the old cursor.
+    fn text_iterate_coll(&self, var: &Ident, hi: &Expr, body: &Block) -> Option<Expr> {
+        let digits = var.name.strip_prefix("__iter")?;
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let ExprKind::MethodCall {
+            recv,
+            name: bound,
+            args,
+            call_args,
+        } = &hi.kind
+        else {
+            return None;
+        };
+        if bound.name != "len" || !args.is_empty() || !call_args.is_empty() {
+            return None;
+        }
+        let Stmt::Let {
+            pattern: Pattern::Bind(_),
+            value,
+            ..
+        } = body.stmts.first()?
+        else {
+            return None;
+        };
+        let ExprKind::Index {
+            recv: item_recv,
+            index,
+            range_end,
+            ..
+        } = &value.kind
+        else {
+            return None;
+        };
+        if range_end.is_some() || expr_text(item_recv) != expr_text(recv) {
+            return None;
+        }
+        let ExprKind::Path { path, .. } = &index.kind else {
+            return None;
+        };
+        if path.segments.len() != 1 || path.segments[0].name != var.name {
+            return None;
+        }
+        let owned = self.receiver_type(recv)?;
+        if !matches!(head_name(owned.strip_mode()).as_str(), "str" | "String") {
+            return None;
+        }
+        let mut root: &Expr = recv;
+        while let ExprKind::Field { recv: base, .. } = &root.kind {
+            root = base;
+        }
+        let ExprKind::Path { path, .. } = &root.kind else {
+            return None;
+        };
+        if path.segments.len() != 1 {
+            return None;
+        }
+        let root_name = &path.segments[0].name;
+        if self
+            .loop_carried_locals(body)
+            .iter()
+            .any(|(n, _)| n == root_name)
+        {
+            return None;
+        }
+        Some((**recv).clone())
+    }
+
     fn lower_index(
         &mut self,
         recv: &Expr,
@@ -18717,6 +18938,21 @@ impl<'a> Lowerer<'a> {
         ty_arg: &Option<Type>,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // §3.3 text iterate form: the desugar's synthetic item binding reads
+        // a decoded `char` at the byte cursor instead of indexing bytes
+        // (`lower_text_item`). Only the exact synthetic shape matches, so a
+        // hand-written `coll[k]` in the same body keeps byte indexing.
+        if range_end.is_none() {
+            if let Some(ctx) = self.text_iterate.clone() {
+                if expr_text(recv) == ctx.coll_text {
+                    if let ExprKind::Path { path, .. } = &index.kind {
+                        if path.segments.len() == 1 && path.segments[0].name == ctx.var {
+                            return self.lower_text_item(recv, &ctx.off, span);
+                        }
+                    }
+                }
+            }
+        }
         match self.lower_index_parts(recv, None, index, range_end, ty_arg, span)? {
             IndexPlace::Slice(t) => Ok(t),
             IndexPlace::Element {
@@ -19747,17 +19983,76 @@ impl<'a> Lowerer<'a> {
         body: &Block,
         span: Span,
     ) -> Result<Typed, Diagnostic> {
+        // §3.3 iterate form over text: the desugar states the bound as
+        // `coll.len()` (bytes), but the loop counts codepoints. The executed
+        // bound is the codepoint count; the invariant and measure are stated
+        // against the synthetic call, whose atom is `#chars(...)` (`lin_of`).
+        // The loop variable stays a character index — its step is the affine
+        // `i + 1` the obligations already prove — and a byte cursor the fold
+        // carries beside it (`__off<offset>`) feeds the item decode.
+        let text_coll = self.text_iterate_coll(var, hi, body);
         let lo_t = self.lower_expr(lo)?;
-        let hi_t = self.lower_expr(hi)?;
         // §3.3: the induction variable is a `u64` index, and the head's guard is
         // `i < hi`. The bounds are converted once, before the head, so the guard
         // compares like with like — `for i in 0..n` with `n: u32` used to declare
         // a `u64` parameter and feed it an `i32`.
         let index_ty = path_type("u64", span);
         let lo_v = self.coerce_to(&lo_t, &index_ty);
-        let hi_v = self.coerce_to(&hi_t, &index_ty);
+        let (hi_v, hi_lin, hi_surface) = match &text_coll {
+            Some(coll) => {
+                let (view, _label) = self.text_view_operand(coll, span)?;
+                let hi_v = self.emit(
+                    Op::Call {
+                        target: CallTarget::Builtin("__lat_str_char_count".to_string()),
+                        nargs: 1,
+                    },
+                    vec![view],
+                    vec![],
+                );
+                self.annotate_call(hi_v, vec![], vec![path_type("u64", span)], BTreeMap::new());
+                // A count is never negative: the entry obligation reads the
+                // same floor `push_binding_facts` states for `#len`. And a
+                // codepoint count never exceeds the byte count — the relation
+                // a hand-written byte index in the body is proved against
+                // (`0 < #len` from `i < #chars`, which the byte form got from
+                // its guard directly).
+                let chars_atom = format!("#chars({})", expr_text(coll));
+                self.hyps.push(LinExpr::var(chars_atom.clone()).neg());
+                if let Some(rel) = LinExpr::var(chars_atom.clone())
+                    .checked_sub(&LinExpr::var(format!("#len({})", expr_text(coll))))
+                {
+                    self.hyps.push(rel);
+                }
+                self.ranges.insert(
+                    chars_atom,
+                    VarRange {
+                        lo: Some(0),
+                        hi: None,
+                        integer: true,
+                    },
+                );
+                let hi_surface = Expr::new(
+                    ExprKind::MethodCall {
+                        recv: Box::new(coll.clone()),
+                        name: Ident::new("__lat_str_char_count__", coll.span),
+                        args: Vec::new(),
+                        call_args: Vec::new(),
+                    },
+                    coll.span,
+                );
+                let hi_lin =
+                    lin_of(&hi_surface).unwrap_or_else(|| LinExpr::var(format!("#v{hi_v}")));
+                (hi_v, hi_lin, hi_surface)
+            }
+            None => {
+                let hi_t = self.lower_expr(hi)?;
+                let hi_v = self.coerce_to(&hi_t, &index_ty);
+                let hi_lin = lin_of(hi).unwrap_or_else(|| LinExpr::var(format!("#v{hi_v}")));
+                (hi_v, hi_lin, hi.clone())
+            }
+        };
+        let off_name: Option<String> = text_coll.as_ref().map(|_| format!("__off{}", span.start));
         let lo_lin = lin_of(lo).unwrap_or_else(|| LinExpr::constant(0));
-        let hi_lin = lin_of(hi).unwrap_or_else(|| LinExpr::var(format!("#v{hi_v}")));
         let mut slot_vals = Vec::new();
         let mut slot_names = Vec::new();
         for st in state {
@@ -19797,11 +20092,11 @@ impl<'a> Lowerer<'a> {
                 span,
             )
         };
-        let measure = cmp(hi.clone(), BinOp::Sub, ivar());
+        let measure = cmp(hi_surface.clone(), BinOp::Sub, ivar());
         let bounds = cmp(
             cmp(lo.clone(), BinOp::Le, ivar()),
             BinOp::And,
-            cmp(ivar(), BinOp::Le, hi.clone()),
+            cmp(ivar(), BinOp::Le, hi_surface.clone()),
         );
         let full_inv = match inv {
             Some(i) => cmp(bounds, BinOp::And, i.clone()),
@@ -19809,6 +20104,18 @@ impl<'a> Lowerer<'a> {
         };
         let mut init = BTreeMap::new();
         init.insert(var.name.clone(), lo.clone());
+        if let Some(off) = &off_name {
+            init.insert(
+                off.clone(),
+                Expr::new(
+                    ExprKind::Lit(Lit::Int {
+                        value: 0,
+                        suffix: None,
+                    }),
+                    span,
+                ),
+            );
+        }
         for st in state {
             init.insert(st.name.name.clone(), st.value.clone());
         }
@@ -19816,6 +20123,7 @@ impl<'a> Lowerer<'a> {
         self.fold_specs.push(FoldSpec {
             kind: "for",
             slots: std::iter::once(var.name.clone())
+                .chain(off_name.iter().cloned())
                 .chain(state.iter().map(|st| st.name.name.clone()))
                 .collect(),
             inv: Some(full_inv.clone()),
@@ -19849,7 +20157,7 @@ impl<'a> Lowerer<'a> {
         self.emit_void(
             Op::FoldBegin {
                 decay: Decay::Linear,
-                state_slots: (slot_vals.len() + 1) as u32,
+                state_slots: (slot_vals.len() + 1 + usize::from(off_name.is_some())) as u32,
             },
             vec![hi_v],
             vec![LitVal::Int(0)],
@@ -19868,6 +20176,9 @@ impl<'a> Lowerer<'a> {
             .collect();
         let carried_init = self.snapshot_state(&carried);
         let mut args = vec![lo_v];
+        if off_name.is_some() {
+            args.push(self.const_operand(0, path_type("u64", span)));
+        }
         args.extend(slot_vals.iter().copied());
         args.extend(carried_init);
         let pre_region = self.regions[self.cur].id;
@@ -19884,6 +20195,15 @@ impl<'a> Lowerer<'a> {
         self.regions[self.cur]
             .params
             .push((iv, path_type("u64", span)));
+        let off_pv = if off_name.is_some() {
+            let pv = self.fresh_value();
+            self.regions[self.cur]
+                .params
+                .push((pv, path_type("u64", span)));
+            Some(pv)
+        } else {
+            None
+        };
         let mut state_params = Vec::new();
         for (_, ty) in &slot_names {
             let pv = self.fresh_value();
@@ -19952,6 +20272,16 @@ impl<'a> Lowerer<'a> {
             false,
         );
         self.push_binding_facts(&var.name, &index_ty);
+        if let (Some(off), Some(pv)) = (&off_name, off_pv) {
+            self.declare(
+                off,
+                path_type("u64", span),
+                Operand::Value(pv),
+                Label::Public,
+                false,
+            );
+            self.push_binding_facts(off, &index_ty);
+        }
         for (i, (name, ty)) in slot_names.iter().enumerate() {
             self.declare(
                 name,
@@ -19985,12 +20315,26 @@ impl<'a> Lowerer<'a> {
         let step_context = (self.hyps.clone(), self.ranges.clone());
         self.capture_region_context(body_r);
         self.fixed.push(var.name.clone());
+        if let Some(off) = &off_name {
+            self.fixed.push(off.clone());
+        }
         self.loop_state_args = {
             let mut v = vec![iv];
             v.extend(state_params.iter().copied());
             v
         };
+        let mut saved_text_iterate: Option<Option<TextIter>> = None;
+        if let Some(coll) = &text_coll {
+            saved_text_iterate = Some(self.text_iterate.replace(TextIter {
+                coll_text: expr_text(coll),
+                var: var.name.clone(),
+                off: off_name.clone().expect("text coll implies a cursor slot"),
+            }));
+        }
         let body_result = self.lower_block(body);
+        if let Some(old) = saved_text_iterate {
+            self.text_iterate = old;
+        }
         // Snapshot the slot *values* before the body scope is popped: the
         // bindings (and their SSA ids) live only there, and re-deriving them
         // afterwards produced a back edge with missing arguments — `LIR value …
@@ -19998,6 +20342,9 @@ impl<'a> Lowerer<'a> {
         let state_after = self.snapshot_state(&slot_names);
         let carried_after = self.snapshot_state(&carried);
         self.fixed.pop();
+        if off_name.is_some() {
+            self.fixed.pop();
+        }
         self.pop_scope();
         let _ = body_result?;
         // back edge: `i + 1` and the current values of the state slots.
@@ -20033,6 +20380,48 @@ impl<'a> Lowerer<'a> {
             vec![],
         );
         let mut next_args = vec![one];
+        if let (Some(coll), Some(off_pv)) = (&text_coll, off_pv) {
+            // §3.3 text cursor: advance by the width of the char just read.
+            // The proof obligations never mention the cursor (invariant and
+            // measure are over the character index), so the step is stated
+            // for the back edge only — `lower_text_item` has the rationale.
+            let (view, _label) = self.text_view_operand(coll, span)?;
+            let packed = self.emit(
+                Op::Call {
+                    target: CallTarget::Builtin("__lat_str_decode_at".to_string()),
+                    nargs: 2,
+                },
+                vec![view, off_pv],
+                vec![],
+            );
+            self.annotate_call(
+                packed,
+                vec![],
+                vec![path_type("u64", span)],
+                BTreeMap::new(),
+            );
+            let seven = self.const_operand(7, path_type("u64", span));
+            let width = self.emit_typed(
+                Op::Bit(
+                    lattice_ast::core::BitKind::And,
+                    scalar_of(&path_type("u64", span)),
+                ),
+                vec![packed, seven],
+                vec![],
+                path_type("u64", span),
+            );
+            let advanced = self.emit_typed(
+                Op::Arith {
+                    kind: ArithKind::Add,
+                    ty: PrimTy::U64,
+                    mode: ArithMode::Wrap,
+                },
+                vec![off_pv, width],
+                vec![],
+                path_type("u64", span),
+            );
+            next_args.push(advanced);
+        }
         next_args.extend(state_after.iter().copied());
         next_args.extend(carried_after);
         let recorded: BTreeMap<String, Expr> = self
@@ -20055,6 +20444,36 @@ impl<'a> Lowerer<'a> {
                 ),
             ),
         );
+        if let (Some(coll), Some(off)) = (&text_coll, &off_name) {
+            step.insert(
+                off.clone(),
+                cmp(
+                    Expr::new(
+                        ExprKind::Path {
+                            path: Path::single(Ident::new(off.clone(), span)),
+                            args: Vec::new(),
+                        },
+                        span,
+                    ),
+                    BinOp::Add,
+                    Expr::new(
+                        ExprKind::MethodCall {
+                            recv: Box::new(coll.clone()),
+                            name: Ident::new("__lat_str_decode_at__", coll.span),
+                            args: Vec::new(),
+                            call_args: vec![Expr::new(
+                                ExprKind::Path {
+                                    path: Path::single(Ident::new(off.clone(), span)),
+                                    args: Vec::new(),
+                                },
+                                span,
+                            )],
+                        },
+                        span,
+                    ),
+                ),
+            );
+        }
         for (name, _) in &slot_names {
             // The state slot's value after the body: the assignment recorded
             // inside the loop, else the slot itself.

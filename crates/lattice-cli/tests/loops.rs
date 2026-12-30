@@ -527,23 +527,172 @@ pub fn sum(data: &Arr[u8, 4]) -> u64
 }
 
 #[test]
-fn an_iterate_loop_over_text_yields_bytes() {
-    // Text indexes by byte in this language, so the item is a `u8` — the
-    // typed binding is what pins it (§3.3 promises `char`; see D-119).
+fn an_iterate_loop_over_text_yields_chars() {
+    // §3.3: text items are `char` — the typed binding is what pins it. (The
+    // byte form this replaced was the D-119 gap, closed in Block 9.)
     let src = r#"
 pub fn probe(s: &str) -> u64
   eff() cost(time <= 8 * (s.len() + 4), work <= 8 * (s.len() + 4), mem = 0)
 {
   let mut t: u64 = 0;
   for c in s {
-    let b: u8 = c;
-    t = t + b as u64;
+    let ch: char = c;
+    t = t + ch as u32 as u64;
   }
   t
 }
 "#;
-    let (code, out) = check("iterate_text_bytes", src);
+    let (code, out) = check("iterate_text_chars", src);
     assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn text_items_are_codepoints_not_bytes() {
+    // "héllo" is five chars and six bytes: the count is 5 and the sum is over
+    // code points (104 + 233 + 108 + 108 + 111), so the bound the loop counts
+    // against is the codepoint count, not `len()`.
+    let src = r#"
+pub fn main() -> u64
+  eff() cost(time <= 65536, work <= 65536, mem = 0)
+{
+  let s: &str = "héllo";
+  let mut n: u64 = 0;
+  let mut sum: u64 = 0;
+  for c in s {
+    n = n + 1;
+    sum = sum + c as u32 as u64;
+  }
+  n * 10000 + sum
+}
+"#;
+    assert_eq!(run("text_codepoints", src, "main", &[]), "50664");
+}
+
+#[test]
+fn an_empty_text_iterates_never() {
+    let src = r#"
+pub fn main() -> u64
+  eff() cost(time <= 64, work <= 64, mem = 0)
+{
+  let s: &str = "";
+  let mut n: u64 = 0;
+  for c in s {
+    n = n + 1;
+  }
+  n
+}
+"#;
+    assert_eq!(run("text_empty", src, "main", &[]), "0");
+}
+
+#[test]
+fn an_owned_string_iterates_its_chars() {
+    // An `own String` head is borrowed for the loop (never consumed), and its
+    // items are codepoints: "aé€" — 97 + 233 + 8364 over three chars.
+    let src = r#"
+pub fn main() -> u64
+  eff() cost(time <= 65536, work <= 65536, mem <= 1024)
+{
+  let text: own String = String::from_str("aé€");
+  let mut n: u64 = 0;
+  let mut sum: u64 = 0;
+  for c in text {
+    n = n + 1;
+    sum = sum + c as u32 as u64;
+  }
+  text.free();
+  n * 100000 + sum
+}
+"#;
+    assert_eq!(run("text_owned_string", src, "main", &[]), "308694");
+}
+
+#[test]
+fn a_byte_index_in_a_text_loop_still_reads_bytes() {
+    // Indexing text is still by byte (§3.3/§4.3): inside a char loop `s[0]`
+    // is the first *byte* (0xC3 of é), and the obligation is discharged from
+    // the guard through `#chars(s) <= #len(s)`.
+    let src = r#"
+pub fn main() -> u64
+  eff() cost(time <= 65536, work <= 65536, mem = 0)
+{
+  let s: &str = "é€";
+  let mut n: u64 = 0;
+  for c in s {
+    let b: u8 = s[0];
+    n = n + b as u64;
+  }
+  n
+}
+"#;
+    assert_eq!(run("text_byte_index", src, "main", &[]), "390");
+}
+
+#[test]
+fn a_text_loop_carries_with_state_and_an_invariant() {
+    let src = r#"
+pub fn main() -> u64
+  eff() cost(time <= 65536, work <= 65536, mem = 0)
+{
+  let s: &str = "é€x";
+  let r = for c in s with (acc = 0u64, k = 0u64) inv(acc == k) {
+    acc = acc + 1;
+    k = k + 1;
+  };
+  let (a, _b) = r;
+  a
+}
+"#;
+    assert_eq!(run("text_with_state", src, "main", &[]), "3");
+}
+
+#[test]
+fn text_loops_nest_independently() {
+    // The inner text loop's cursor is its own slot; the outer item binding
+    // must not be disturbed by it (two chars, two chars: four bodies).
+    let src = r#"
+pub fn main() -> u64
+  eff() cost(time <= 65536, work <= 65536, mem = 0)
+{
+  let s: &str = "é€";
+  let mut total: u64 = 0;
+  for a in s {
+    for b in s {
+      total = total + 1;
+    }
+  }
+  total
+}
+"#;
+    assert_eq!(run("text_nested", src, "main", &[]), "4");
+}
+
+#[test]
+fn a_string_buf_still_iterates_bytes() {
+    // `StringBuf` holds bytes (§3.3): its items stay `u8` — only
+    // `&str`/`&String` iterate codepoints. The five-byte text therefore
+    // takes five steps (char iteration would take two, and the `u8`
+    // binding would not type-check against a `char` item).
+    let src = r#"
+pub fn main() -> u64
+  eff() cost(time <= 65536, work <= 65536, mem <= 1024)
+{
+  let made: Result[own StringBuf[16], u64] = StringBuf::from_str("é€");
+  match made {
+    Ok(buf) => {
+      let mut steps: u64 = 0;
+      for byte in buf {
+        let b: u8 = byte;
+        steps = steps + 1;
+      }
+      buf.free();
+      steps
+    },
+    Err(_) => 0u64,
+  }
+}
+"#;
+    assert_eq!(run("text_stringbuf_bytes", src, "main", &[]), "5");
 }
 
 #[test]
