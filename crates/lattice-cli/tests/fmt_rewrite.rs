@@ -34,7 +34,7 @@ pub fn id_u64(v: u64) -> u64
 /// A contract that only *constrains* the result: it is not a body, so the body
 /// stays written.
 pub fn at_least(x: u64) -> ret: u64
-  requires x <= 1000u64
+  requires true && x <= 1000u64
   ensures ret >= x
   eff() cost(time <= 1, work <= 1, mem = 0)
 {
@@ -156,6 +156,10 @@ fn the_derived_body_and_the_written_one_are_the_same_program() {
     );
     assert!(!after.contains("requires true"), "{after}");
     assert!(!after.contains("ensures true"), "{after}");
+    // The trivial conjunct inside a kept clause is dropped too, and the
+    // SSMF equality asserted below pins that this changes nothing.
+    assert!(after.contains("requires x <= 1000u64\n"), "{after}");
+    assert!(!after.contains("true &&"), "{after}");
     // The constraining contract kept its body.
     assert!(
         after.contains("ensures ret >= x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}"),

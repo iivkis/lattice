@@ -11,18 +11,22 @@
 //!   (`lattice-expand/src/lower.rs::derived_body`, `DEVIATIONS.md` D-73): one
 //!   `ensures ret == e`, and no second definition. A contract that merely
 //!   *constrains* the result (`ret >= x`) is not a body, so nothing is replaced.
-//! * **A clause that is literally `true` is dropped, never a clause is
-//!   invented.** The absence of `requires`/`ensures` (and of a loop `inv`)
-//!   already means `true`, so a written `requires true` says nothing the
-//!   absence does not — it only costs a line. `--contracts` therefore removes
-//!   exactly those clauses (`requires true`, `ensures true`, a stream `inv
-//!   true`, a loop `inv(true)`) and leaves everything stronger untouched;
-//!   dropping one changes nothing, which is why the rewritten program must
-//!   have the same SSMF and pass the same `lat check`. Anything derived from
-//!   the body's obligations would be a new claim (`docs/design/TYPES.md` §3 D
-//!   tier 2/3), and it is not this mode. (Until 2026-12-30 this mode did the
-//!   opposite — it wrote the missing clauses as `true`; the author ruled the
-//!   lines noise, and the absence is the canonical spelling of `true`.)
+//! * **A proof fragment that is trivial by syntax alone is not written.**
+//!   A clause or loop invariant whose expression is literally `true` — or
+//!   trivially so: `p -> true`, `true && true`, `!false`, a reflexive
+//!   `x <= x`, `forall(..) => true` — says nothing its absence does not, so
+//!   `--contracts` removes it; inside a clause that stays, the trivial
+//!   parts are dropped the same way (`true && p` becomes `p`). (`assert`
+//!   statements are body, not contract surface: even a trivially true one
+//!   lowers to a Core op, so dropping it would change the SSMF — they stay.)
+//!   Only forms decidable from the syntax qualify — no solver, no type
+//!   inference — so anything whose triviality needs an actual proof stays
+//!   exactly as written. What remains in the code is what changes the
+//!   program; the rest is not written. Dropping changes nothing, which is
+//!   why the rewritten program must have the same SSMF and pass the same
+//!   `lat check`. (Until 2026-12-30 this mode wrote missing clauses as
+//!   `true`; the author ruled the lines noise — absence is the canonical
+//!   spelling of `true`.)
 //!
 //! The rewrite is a pure function of `(source, options)`: no file system, no
 //! expansion, no solver. `lat format --check --derived --contracts` therefore
@@ -30,8 +34,10 @@
 //! twice answers "no" the second time.
 
 use lattice_ast::span::Span;
-use lattice_ast::surface::{BinOp, Block, Builtin, Expr, ExprKind, FnDecl, ItemKind, Lit, Stmt};
-use lattice_ast::tok::{Token, TokenKind};
+use lattice_ast::surface::{
+    BinOp, Block, Builtin, Expr, ExprKind, FnDecl, ItemKind, Lit, Stmt, UnOp,
+};
+use lattice_ast::tok::{Punct, Token, TokenKind};
 use lattice_expand::typeform::Kind;
 
 /// Which rewrites to apply.
@@ -39,8 +45,9 @@ use lattice_expand::typeform::Kind;
 pub struct Options {
     /// Replace a body that *is* the term its contract defines with `derived;`.
     pub derived: bool,
-    /// Drop clauses that are literally `true` (`requires true`, `ensures
-    /// true`, `inv true`, `inv(true)`): their absence already means `true`.
+    /// Drop the parts of contracts that are trivially true by syntax
+    /// (`requires true`, `x -> true`, `true && p`, …): their absence
+    /// already means `true`.
     pub contracts: bool,
     /// Report the type normal form (`docs/design/TYPES.md` §3 B): composite type text
     /// over the token budget, and the same composite type written twice in one
@@ -241,11 +248,12 @@ fn plan_fn(
     plan_contract_trims(src, tokens, decl, body_replaced, edits, skipped);
 }
 
-/// `--contracts`: drop every clause that is literally `true` — `requires
-/// true`, `ensures true`, a stream header's `inv true`, a loop's `inv(true)`.
-/// Their absence already means `true`, so the clause says nothing and costs
-/// a line. A clause that is stronger than `true` (`requires x > 0`, even
-/// `requires true && x > 0`) is never touched: only the literal is trivial.
+/// `--contracts`: what stays in the source is what changes the program.
+/// A clause or loop invariant whose expression is trivially true
+/// by syntax alone (`triviality`) is dropped whole — its absence already
+/// means `true`; inside an expression that stays, the trivial parts are
+/// dropped the same way (`true && p` → `p`). Anything stronger, or trivial
+/// only with a solver's help, is left exactly as written.
 fn plan_contract_trims(
     src: &str,
     tokens: &[Token],
@@ -260,33 +268,52 @@ fn plan_contract_trims(
         (ChangeKind::Ensures, "ensures", &decl.clauses.ensures),
     ] {
         for expr in exprs {
-            if !is_true(expr) {
-                continue;
-            }
-            match true_clause_removal(src, kw, expr.span) {
-                Some((a, b)) => edits.push(Edit {
-                    start: a,
-                    end: b,
-                    replacement: String::new(),
-                    changes: vec![Change {
-                        kind,
-                        line: line_of(src, a),
-                        function: name.clone(),
-                        why: format!(
-                            "`{kw} true` says what the absence of the clause already \
-                             means, so the line is dropped, not weakened"
-                        ),
-                    }],
-                }),
-                None => skipped.push(format!(
-                    "{name}: `{kw} true` left as written (clause span not recognised)"
-                )),
+            if triviality(expr, src, tokens) == Some(true) {
+                match true_clause_removal(src, tokens, kw, expr) {
+                    Some((a, b)) => edits.push(Edit {
+                        start: a,
+                        end: b,
+                        replacement: String::new(),
+                        changes: vec![Change {
+                            kind,
+                            line: line_of(src, a),
+                            function: name.clone(),
+                            why: format!(
+                                "the `{kw}` clause is trivially true, which is what its \
+                                 absence already means, so it is dropped, not weakened"
+                            ),
+                        }],
+                    }),
+                    None => skipped.push(format!(
+                        "{name}: trivial `{kw}` clause left as written (clause span not recognised)"
+                    )),
+                }
+            } else {
+                let text = simplified_text(expr, src, tokens);
+                let orig = tight_slice(src, tokens, expr);
+                if text != orig {
+                    edits.push(Edit {
+                        start: expr.span.start,
+                        end: expr_end(tokens, expr),
+                        replacement: text,
+                        changes: vec![Change {
+                            kind,
+                            line: line_of(src, expr.span.start),
+                            function: name.clone(),
+                            why: format!(
+                                "the `{kw}` clause had a part that is trivially true or \
+                                 false and changes nothing; it is dropped"
+                            ),
+                        }],
+                    });
+                }
             }
         }
     }
     // A `stream fn` header's `inv <expr>` — the parser reads it and does not
     // retain it on `FnDecl`, so its trivial form is found on the token stream
-    // before the clauses proper.
+    // before the clauses proper. (Only the literal form is reachable there:
+    // the expression was discarded, token adjacency is all that remains.)
     if decl.is_stream {
         if let Some((a, b)) = stream_inv_true_removal(src, tokens, decl) {
             edits.push(Edit {
@@ -297,67 +324,565 @@ fn plan_contract_trims(
                     kind: ChangeKind::Inv,
                     line: line_of(src, a),
                     function: name.clone(),
-                    why: "`inv true` says what having no `inv` already means, so                           the line is dropped, not weakened"
+                    why: "`inv true` says what having no `inv` already means, so \
+                          the line is dropped, not weakened"
                         .to_string(),
                 }],
             });
         }
     }
-    // Loop invariants live in the body; a body replaced by `derived;` above
-    // takes its `inv(true)` with it, and the two edits would overlap.
+    // Loop invariants and `assert`s live in the body; a body replaced by
+    // `derived;` above takes them with it, and the two edits would overlap.
     if !body_replaced {
-        let mut spans = Vec::new();
-        collect_inv_true_block(&decl.body, &mut spans);
-        for span in spans {
-            match loop_inv_removal(src, span) {
-                Some((a, b)) => edits.push(Edit {
-                    start: a,
-                    end: b,
-                    replacement: String::new(),
-                    changes: vec![Change {
-                        kind: ChangeKind::Inv,
-                        line: line_of(src, a),
-                        function: name.clone(),
-                        why: "`inv(true)` says what having no `inv` already means,                               so it is dropped, not weakened"
-                            .to_string(),
-                    }],
-                }),
-                None => skipped.push(format!(
-                    "{name}: `inv(true)` left as written (clause span not recognised)"
-                )),
+        let mut invs = Vec::new();
+        collect_trivia_block(&decl.body, &mut invs);
+        for inv in &invs {
+            if triviality(inv, src, tokens) == Some(true) {
+                match loop_inv_removal(src, tokens, inv) {
+                    Some((a, b)) => edits.push(Edit {
+                        start: a,
+                        end: b,
+                        replacement: String::new(),
+                        changes: vec![Change {
+                            kind: ChangeKind::Inv,
+                            line: line_of(src, a),
+                            function: name.clone(),
+                            why: "`inv(...)` is trivially true, which is what having \
+                                  no `inv` already means, so it is dropped, not weakened"
+                                .to_string(),
+                        }],
+                    }),
+                    None => skipped.push(format!(
+                        "{name}: trivial `inv(...)` left as written (clause span not recognised)"
+                    )),
+                }
+            } else {
+                let text = simplified_text(inv, src, tokens);
+                let orig = tight_slice(src, tokens, inv);
+                if text != orig {
+                    edits.push(Edit {
+                        start: inv.span.start,
+                        end: expr_end(tokens, inv),
+                        replacement: text,
+                        changes: vec![Change {
+                            kind: ChangeKind::Inv,
+                            line: line_of(src, inv.span.start),
+                            function: name.clone(),
+                            why: "`inv(...)` had a part that is trivially true or \
+                                  false and changes nothing; it is dropped"
+                                .to_string(),
+                        }],
+                    });
+                }
             }
         }
     }
 }
 
-/// `true`, the literal — `(true)` too, since the parser keeps no parenthesis
-/// node. `true && …` is a conjunction somebody wrote on purpose; it stays.
-fn is_true(expr: &Expr) -> bool {
-    matches!(expr.kind, ExprKind::Lit(Lit::Bool(true)))
+/// Whether `expr` is trivially true (`Some(true)`) or trivially false
+/// (`Some(false)`) **by syntax alone** — the boundary of what `--contracts`
+/// may drop. Decidable without a solver or types: the boolean literals and
+/// their combinations (`true && true`, `p || true`, `!false`, `p -> true`),
+/// reflexive comparisons of token-identical sides (`x <= x`), and a
+/// `forall` whose body is trivially true. Anything else — including
+/// `exists(..) => true`, which needs a witness — is `None`: it stays.
+fn triviality(expr: &Expr, src: &str, tokens: &[Token]) -> Option<bool> {
+    match &expr.kind {
+        ExprKind::Lit(Lit::Bool(b)) => Some(*b),
+        ExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => match (triviality(lhs, src, tokens), triviality(rhs, src, tokens)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        },
+        ExprKind::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => match (triviality(lhs, src, tokens), triviality(rhs, src, tokens)) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        },
+        ExprKind::Implies {
+            lhs,
+            rhs,
+            iff: false,
+        } => match (triviality(lhs, src, tokens), triviality(rhs, src, tokens)) {
+            (_, Some(true)) => Some(true),
+            (Some(true), Some(false)) => Some(false),
+            (Some(false), _) => Some(true),
+            _ => None,
+        },
+        ExprKind::Implies {
+            lhs,
+            rhs,
+            iff: true,
+        } => match (triviality(lhs, src, tokens), triviality(rhs, src, tokens)) {
+            (Some(a), Some(b)) => Some(a == b),
+            _ => None,
+        },
+        ExprKind::Unary {
+            op: UnOp::Not,
+            expr,
+        } => triviality(expr, src, tokens).map(|b| !b),
+        ExprKind::Quantified {
+            forall: true, body, ..
+        } => (triviality(body, src, tokens) == Some(true)).then_some(true),
+        ExprKind::Quantified {
+            forall: false,
+            body,
+            ..
+        } => (triviality(body, src, tokens) == Some(false)).then_some(false),
+        ExprKind::Binary { op, lhs, rhs }
+            if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Le | BinOp::Ge)
+                && same_spelling(src, tokens, lhs, rhs) =>
+        {
+            Some(matches!(op, BinOp::Eq | BinOp::Le | BinOp::Ge))
+        }
+        _ => None,
+    }
+}
+
+/// The same tokens on both sides (`x <= x`): the comparison is reflexive,
+/// whatever `x` is.
+fn same_spelling(src: &str, tokens: &[Token], lhs: &Expr, rhs: &Expr) -> bool {
+    let a = trimmed_spellings(src, tokens, lhs.span);
+    !a.is_empty() && a == trimmed_spellings(src, tokens, rhs.span)
+}
+
+/// `spellings` with trailing operator tokens dropped. The parser's spans
+/// run past the operand to the following operator (`x <=` for the `x` in
+/// `x <= x`); an operand never legitimately ends with an operator, so the
+/// overshoot is exactly what is trimmed.
+fn trimmed_spellings(src: &str, tokens: &[Token], span: Span) -> Vec<String> {
+    let mut v = spellings(src, tokens, span);
+    while matches!(
+        v.last().map(|s| s.as_str()),
+        Some(
+            "==" | "="
+                | "!="
+                | "<="
+                | ">="
+                | "<"
+                | ">"
+                | "&&"
+                | "||"
+                | "+"
+                | "-"
+                | "*"
+                | "/"
+                | "%"
+                | "&"
+                | "|"
+                | "^"
+                | "!"
+                | "<<"
+                | ">>"
+                | "->"
+                | "<->"
+                | "in"
+        )
+    ) {
+        v.pop();
+    }
+    v
+}
+
+/// Is this token an operator a complete operand cannot end with?
+fn is_trailing_op(tok: &Token) -> bool {
+    match &tok.kind {
+        TokenKind::P(p) => matches!(
+            p,
+            Punct::Plus
+                | Punct::Minus
+                | Punct::Star
+                | Punct::Slash
+                | Punct::Percent
+                | Punct::EqEq
+                | Punct::NotEq
+                | Punct::Lt
+                | Punct::Le
+                | Punct::Gt
+                | Punct::Ge
+                | Punct::AndAnd
+                | Punct::OrOr
+                | Punct::Bang
+                | Punct::Amp
+                | Punct::Pipe
+                | Punct::Caret
+                | Punct::Shl
+                | Punct::Shr
+                | Punct::Eq
+                | Punct::FatArrow
+                | Punct::Arrow
+                | Punct::LArrow
+                | Punct::Semi
+                | Punct::Comma
+        ),
+        TokenKind::Ident(s) => {
+            s == "in"
+                || matches!(
+                    s.as_str(),
+                    "requires"
+                        | "ensures"
+                        | "eff"
+                        | "cost"
+                        | "where"
+                        | "meas"
+                        | "inv"
+                        | "init"
+                        | "by"
+                        | "state"
+                        | "with"
+                )
+        }
+        _ => false,
+    }
+}
+
+/// The end of `span` without the parser's overshoot into the following
+/// operator or clause keyword: the end of the last token inside the span
+/// that cannot be trailing junk. A fallback for expression kinds whose end
+/// `expr_end` does not compute structurally.
+fn token_tight_end(tokens: &[Token], span: Span) -> u32 {
+    let mut end = span.start;
+    for t in tokens {
+        if t.span.start >= span.start && t.span.start < span.end && !is_trailing_op(t) {
+            end = t.span.end;
+        }
+    }
+    end
+}
+
+/// The end of what `expr` actually spells, computed from the inside out.
+/// The parser's spans run one token past the expression (to the following
+/// operator, or to the next clause's keyword), so a span end is never
+/// trusted for an edit range: the end is the end of the last constituent.
+fn expr_end(tokens: &[Token], expr: &Expr) -> u32 {
+    match &expr.kind {
+        ExprKind::Lit(_) => tokens
+            .iter()
+            .find(|t| t.span.start == expr.span.start)
+            .map(|t| t.span.end)
+            .unwrap_or(expr.span.start),
+        ExprKind::Path { path, args } => {
+            let seg_end = path
+                .segments
+                .last()
+                .map(|s| s.span.end)
+                .unwrap_or(expr.span.start);
+            if args.is_empty() {
+                seg_end
+            } else {
+                token_tight_end(tokens, expr.span).max(seg_end)
+            }
+        }
+        ExprKind::Binary { rhs, .. } | ExprKind::Implies { rhs, .. } => expr_end(tokens, rhs),
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
+        | ExprKind::Propagate(inner)
+        | ExprKind::Await(inner) => expr_end(tokens, inner),
+        ExprKind::Call { callee, args } => args
+            .last()
+            .map(|a| expr_end(tokens, a))
+            .unwrap_or_else(|| expr_end(tokens, callee)),
+        ExprKind::MethodCall {
+            recv,
+            name,
+            call_args,
+            ..
+        } => call_args
+            .last()
+            .map(|a| expr_end(tokens, a))
+            .unwrap_or_else(|| name.span.end.max(expr_end(tokens, recv))),
+        ExprKind::Field { name, .. } => name.span.end,
+        ExprKind::Array { elems } | ExprKind::Tuple(elems) => elems
+            .last()
+            .map(|e| expr_end(tokens, e))
+            .unwrap_or(expr.span.start),
+        ExprKind::StructLit { fields, base, .. } => base
+            .as_ref()
+            .map(|b| expr_end(tokens, b))
+            .or_else(|| fields.last().map(|f| expr_end(tokens, &f.value)))
+            .unwrap_or(expr.span.start),
+        ExprKind::Quantified { body, .. } => expr_end(tokens, body),
+        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => block_end(tokens, b),
+        ExprKind::If {
+            then_block,
+            else_block,
+            ..
+        } => else_block
+            .as_ref()
+            .map(|e| expr_end(tokens, e))
+            .unwrap_or_else(|| block_end(tokens, then_block)),
+        ExprKind::Closure { body, .. } => expr_end(tokens, body),
+        ExprKind::TryElse { handler, .. } => block_end(tokens, handler),
+        ExprKind::Builtin(b) => match b {
+            Builtin::Alloc { args } | Builtin::TryAlloc { args } => args
+                .last()
+                .map(|a| expr_end(tokens, a))
+                .unwrap_or(expr.span.start),
+            Builtin::Send { value, within, .. } => within
+                .as_ref()
+                .map(|w| expr_end(tokens, w))
+                .unwrap_or_else(|| expr_end(tokens, value)),
+        },
+        _ => token_tight_end(tokens, expr.span),
+    }
+}
+
+/// The end of a block: its closing brace, found by depth from the opening
+/// one (the block span itself runs past it).
+fn block_end(tokens: &[Token], block: &Block) -> u32 {
+    let mut depth = 0i32;
+    for t in tokens {
+        if t.span.start < block.span.start {
+            continue;
+        }
+        if let TokenKind::P(p) = &t.kind {
+            match p {
+                Punct::LBrace => depth += 1,
+                Punct::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return t.span.end;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    block.span.end
+}
+
+/// The operand's own source text: from its start to its tight end.
+fn tight_slice(src: &str, tokens: &[Token], expr: &Expr) -> String {
+    src[expr.span.start as usize..expr_end(tokens, expr) as usize].to_string()
+}
+
+/// `expr` with its trivial parts dropped, as source text: `true && p` →
+/// `p`, `p || false` → `p`, `true -> p` → `p`, `p -> false` → `!(p)`,
+/// `!!p` → `p`, and the literal `true`/`false` for a wholly trivial
+/// expression. Unchanged subexpressions keep their original text; a
+/// changed binary operand is parenthesised so precedence cannot shift.
+fn simplified_text(expr: &Expr, src: &str, tokens: &[Token]) -> String {
+    match triviality(expr, src, tokens) {
+        Some(true) => return "true".to_string(),
+        Some(false) => return "false".to_string(),
+        None => {}
+    }
+    let slice = |e: &Expr| tight_slice(src, tokens, e);
+    match &expr.kind {
+        ExprKind::Binary {
+            op: BinOp::And,
+            lhs,
+            rhs,
+        } => {
+            if triviality(lhs, src, tokens) == Some(true) {
+                return simplified_text(rhs, src, tokens);
+            }
+            if triviality(rhs, src, tokens) == Some(true) {
+                return simplified_text(lhs, src, tokens);
+            }
+            let (lt, lc) = simplified_changed(lhs, src, tokens);
+            let (rt, rc) = simplified_changed(rhs, src, tokens);
+            if lc || rc {
+                format!("{} && {}", operand(lhs, lt, lc), operand(rhs, rt, rc))
+            } else {
+                slice(expr)
+            }
+        }
+        ExprKind::Binary {
+            op: BinOp::Or,
+            lhs,
+            rhs,
+        } => {
+            if triviality(lhs, src, tokens) == Some(false) {
+                return simplified_text(rhs, src, tokens);
+            }
+            if triviality(rhs, src, tokens) == Some(false) {
+                return simplified_text(lhs, src, tokens);
+            }
+            let (lt, lc) = simplified_changed(lhs, src, tokens);
+            let (rt, rc) = simplified_changed(rhs, src, tokens);
+            if lc || rc {
+                format!("{} || {}", operand(lhs, lt, lc), operand(rhs, rt, rc))
+            } else {
+                slice(expr)
+            }
+        }
+        ExprKind::Implies {
+            lhs,
+            rhs,
+            iff: false,
+        } => {
+            if triviality(lhs, src, tokens) == Some(true) {
+                return simplified_text(rhs, src, tokens);
+            }
+            if triviality(rhs, src, tokens) == Some(false) {
+                return format!("!({})", simplified_text(lhs, src, tokens));
+            }
+            let (lt, lc) = simplified_changed(lhs, src, tokens);
+            let (rt, rc) = simplified_changed(rhs, src, tokens);
+            if lc || rc {
+                format!("{} -> {}", operand(lhs, lt, lc), operand(rhs, rt, rc))
+            } else {
+                slice(expr)
+            }
+        }
+        ExprKind::Implies {
+            lhs,
+            rhs,
+            iff: true,
+        } => {
+            if triviality(lhs, src, tokens) == Some(true) {
+                return simplified_text(rhs, src, tokens);
+            }
+            if triviality(rhs, src, tokens) == Some(true) {
+                return simplified_text(lhs, src, tokens);
+            }
+            if triviality(lhs, src, tokens) == Some(false) {
+                return format!("!({})", simplified_text(rhs, src, tokens));
+            }
+            if triviality(rhs, src, tokens) == Some(false) {
+                return format!("!({})", simplified_text(lhs, src, tokens));
+            }
+            let (lt, lc) = simplified_changed(lhs, src, tokens);
+            let (rt, rc) = simplified_changed(rhs, src, tokens);
+            if lc || rc {
+                format!("{} <-> {}", operand(lhs, lt, lc), operand(rhs, rt, rc))
+            } else {
+                slice(expr)
+            }
+        }
+        ExprKind::Unary {
+            op: UnOp::Not,
+            expr: inner,
+        } => {
+            if let ExprKind::Unary {
+                op: UnOp::Not,
+                expr: p,
+            } = &inner.kind
+            {
+                return simplified_text(p, src, tokens);
+            }
+            let (et, ec) = simplified_changed(inner, src, tokens);
+            if ec {
+                format!("!{}", operand(inner, et, ec))
+            } else {
+                slice(expr)
+            }
+        }
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: inner,
+        } => {
+            let (et, ec) = simplified_changed(inner, src, tokens);
+            if ec {
+                format!("-{}", operand(inner, et, ec))
+            } else {
+                slice(expr)
+            }
+        }
+        ExprKind::Binary { op, lhs, rhs } => {
+            let (lt, lc) = simplified_changed(lhs, src, tokens);
+            let (rt, rc) = simplified_changed(rhs, src, tokens);
+            if lc || rc {
+                format!(
+                    "{} {} {}",
+                    operand(lhs, lt, lc),
+                    binop_str(op),
+                    operand(rhs, rt, rc)
+                )
+            } else {
+                slice(expr)
+            }
+        }
+        ExprKind::Quantified { body, .. } => {
+            let (bt, bc) = simplified_changed(body, src, tokens);
+            if bc {
+                let prefix = src[expr.span.start as usize..body.span.start as usize].trim_end();
+                format!("{prefix} {bt}")
+            } else {
+                slice(expr)
+            }
+        }
+        _ => slice(expr),
+    }
+}
+
+fn simplified_changed(expr: &Expr, src: &str, tokens: &[Token]) -> (String, bool) {
+    let text = simplified_text(expr, src, tokens);
+    let changed = text != tight_slice(src, tokens, expr);
+    (text, changed)
+}
+
+/// A rebuilt operand that was itself a compound expression keeps its own
+/// grouping: `(a && b) || c`, never `a && b || c`.
+fn operand(child: &Expr, text: String, changed: bool) -> String {
+    if changed
+        && matches!(
+            child.kind,
+            ExprKind::Binary { .. } | ExprKind::Implies { .. } | ExprKind::Quantified { .. }
+        )
+    {
+        format!("({text})")
+    } else {
+        text
+    }
+}
+
+fn binop_str(op: &BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::Eq => "==",
+        BinOp::Ne => "!=",
+        BinOp::Lt => "<",
+        BinOp::Le => "<=",
+        BinOp::Gt => ">",
+        BinOp::Ge => ">=",
+        BinOp::And => "&&",
+        BinOp::Or => "||",
+        BinOp::BitAnd => "&",
+        BinOp::BitOr => "|",
+        BinOp::BitXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+        BinOp::In => "in",
+    }
 }
 
 /// The byte range to delete for a `requires true` / `ensures true` clause:
 /// from the keyword to the end of `true`, expanded to the whole line when the
 /// clause is alone on it.
-fn true_clause_removal(src: &str, kw: &str, expr: Span) -> Option<(u32, u32)> {
-    let upto = src.get(..expr.start as usize)?.trim_end();
+fn true_clause_removal(src: &str, tokens: &[Token], kw: &str, expr: &Expr) -> Option<(u32, u32)> {
+    let upto = src.get(..expr.span.start as usize)?.trim_end();
     let kw_start = upto.len().checked_sub(kw.len())?;
     if !upto.ends_with(kw) || !ident_boundary_before(src, kw_start) {
         return None;
     }
-    removal_range(src, kw_start, expr.end as usize)
+    removal_range(src, kw_start, expr_end(tokens, expr) as usize)
 }
 
 /// The byte range to delete for a loop `inv(true)`: the keyword, the
 /// parentheses and the literal, validated against the source text.
-fn loop_inv_removal(src: &str, expr: Span) -> Option<(u32, u32)> {
-    let after = src.get(expr.end as usize..)?;
+fn loop_inv_removal(src: &str, tokens: &[Token], expr: &Expr) -> Option<(u32, u32)> {
+    let expr_end = expr_end(tokens, expr) as usize;
+    let after = src.get(expr_end..)?;
     let lead = after.len() - after.trim_start().len();
     if !after[lead..].starts_with(')') {
         return None;
     }
-    let end = expr.end as usize + lead + 1;
-    let upto = src.get(..expr.start as usize)?.trim_end();
+    let end = expr_end + lead + 1;
+    let upto = src.get(..expr.span.start as usize)?.trim_end();
     let upto = upto.strip_suffix('(')?.trim_end();
     let kw_start = upto.len().checked_sub(3)?;
     if !upto.ends_with("inv") || !ident_boundary_before(src, kw_start) {
@@ -428,69 +953,73 @@ fn stream_inv_true_removal(src: &str, tokens: &[Token], decl: &FnDecl) -> Option
     None
 }
 
-/// Every loop/fold `inv` in `block` whose expression is literally `true`,
-/// collected over the whole body (a loop invariant can hide in any nested
-/// block, lane or closure). Proof terms hold no loops and are not walked.
-fn collect_inv_true_block(block: &Block, out: &mut Vec<Span>) {
+/// Every loop/fold `inv` expression in `block`, collected over the whole
+/// body (an invariant can hide in any nested block, lane or closure) for
+/// `--contracts` to judge. Proof terms hold no loops and are not walked.
+/// `assert` statements are deliberately not collected: they are body, not
+/// contract surface, and even a trivially true one lowers to a Core `assert`
+/// op — dropping it would change the SSMF and the canonical hash, which
+/// this mode promises to preserve.
+fn collect_trivia_block(block: &Block, invs: &mut Vec<Expr>) {
     for stmt in &block.stmts {
-        collect_inv_true_stmt(stmt, out);
+        collect_trivia_stmt(stmt, invs);
     }
     if let Some(tail) = &block.tail {
-        collect_inv_true_expr(tail, out);
+        collect_trivia_expr(tail, invs);
     }
 }
 
-fn collect_inv_true_stmt(stmt: &Stmt, out: &mut Vec<Span>) {
+fn collect_trivia_stmt(stmt: &Stmt, invs: &mut Vec<Expr>) {
     match stmt {
         Stmt::Let { value, .. } | Stmt::Assign { value, .. } | Stmt::AssignPlace { value, .. } => {
-            collect_inv_true_expr(value, out)
+            collect_trivia_expr(value, invs)
         }
-        Stmt::Assert { cond, .. } => collect_inv_true_expr(cond, out),
+        Stmt::Assert { cond, .. } => collect_trivia_expr(cond, invs),
         Stmt::Return { values, .. } | Stmt::Break { values, .. } => {
             for v in values {
-                collect_inv_true_expr(v, out);
+                collect_trivia_expr(v, invs);
             }
         }
         Stmt::Next { assigns, .. } => {
             for a in assigns {
-                collect_inv_true_expr(&a.value, out);
+                collect_trivia_expr(&a.value, invs);
             }
         }
         Stmt::Done { value, .. } | Stmt::Yield { value, .. } | Stmt::Stop { value, .. } => {
-            collect_inv_true_expr(value, out)
+            collect_trivia_expr(value, invs)
         }
-        Stmt::Expr(e) | Stmt::Value(e) => collect_inv_true_expr(e, out),
+        Stmt::Expr(e) | Stmt::Value(e) => collect_trivia_expr(e, invs),
         Stmt::Continue { .. } | Stmt::SendTag { .. } => {}
     }
 }
 
-fn collect_inv_true_expr(expr: &Expr, out: &mut Vec<Span>) {
+fn collect_trivia_expr(expr: &Expr, invs: &mut Vec<Expr>) {
     match &expr.kind {
         ExprKind::Lit(_) | ExprKind::Path { .. } | ExprKind::SurfaceCall { .. } => {}
         ExprKind::Array { elems } | ExprKind::Tuple(elems) => {
             for e in elems {
-                collect_inv_true_expr(e, out);
+                collect_trivia_expr(e, invs);
             }
         }
-        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => collect_inv_true_block(b, out),
+        ExprKind::Block(b) | ExprKind::UnsafeBlock(b) => collect_trivia_block(b, invs),
         ExprKind::If {
             cond,
             then_block,
             else_block,
         } => {
-            collect_inv_true_expr(cond, out);
-            collect_inv_true_block(then_block, out);
+            collect_trivia_expr(cond, invs);
+            collect_trivia_block(then_block, invs);
             if let Some(e) = else_block {
-                collect_inv_true_expr(e, out);
+                collect_trivia_expr(e, invs);
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            collect_inv_true_expr(scrutinee, out);
+            collect_trivia_expr(scrutinee, invs);
             for arm in arms {
                 if let Some(g) = &arm.guard {
-                    collect_inv_true_expr(g, out);
+                    collect_trivia_expr(g, invs);
                 }
-                collect_inv_true_block(&arm.body, out);
+                collect_trivia_block(&arm.body, invs);
             }
         }
         ExprKind::For {
@@ -501,13 +1030,15 @@ fn collect_inv_true_expr(expr: &Expr, out: &mut Vec<Span>) {
             body,
             ..
         } => {
-            collect_inv_true_expr(lo, out);
-            collect_inv_true_expr(hi, out);
+            collect_trivia_expr(lo, invs);
+            collect_trivia_expr(hi, invs);
             for s in state {
-                collect_inv_true_expr(&s.value, out);
+                collect_trivia_expr(&s.value, invs);
             }
-            collect_inv(inv.as_deref(), out);
-            collect_inv_true_block(body, out);
+            if let Some(e) = inv {
+                invs.push((**e).clone());
+            }
+            collect_trivia_block(body, invs);
         }
         ExprKind::While {
             cond,
@@ -518,17 +1049,19 @@ fn collect_inv_true_expr(expr: &Expr, out: &mut Vec<Span>) {
             else_block,
             ..
         } => {
-            collect_inv_true_expr(cond, out);
+            collect_trivia_expr(cond, invs);
             for s in state {
-                collect_inv_true_expr(&s.value, out);
+                collect_trivia_expr(&s.value, invs);
             }
             if let Some((m, _)) = meas {
-                collect_inv_true_expr(m, out);
+                collect_trivia_expr(m, invs);
             }
-            collect_inv(inv.as_deref(), out);
-            collect_inv_true_block(body, out);
+            if let Some(e) = inv {
+                invs.push((**e).clone());
+            }
+            collect_trivia_block(body, invs);
             if let Some(b) = else_block {
-                collect_inv_true_block(b, out);
+                collect_trivia_block(b, invs);
             }
         }
         ExprKind::Fold {
@@ -539,56 +1072,58 @@ fn collect_inv_true_expr(expr: &Expr, out: &mut Vec<Span>) {
             ..
         } => {
             for s in state {
-                collect_inv_true_expr(&s.value, out);
+                collect_trivia_expr(&s.value, invs);
             }
             if let Some((m, _)) = meas {
-                collect_inv_true_expr(m, out);
+                collect_trivia_expr(m, invs);
             }
-            collect_inv(inv.as_deref(), out);
-            collect_inv_true_block(body, out);
+            if let Some(e) = inv {
+                invs.push((**e).clone());
+            }
+            collect_trivia_block(body, invs);
         }
         ExprKind::Par { lanes, .. } => {
             for lane in lanes {
-                collect_inv_true_expr(&lane.value, out);
+                collect_trivia_expr(&lane.value, invs);
             }
         }
-        ExprKind::Closure { body, .. } => collect_inv_true_expr(body, out),
+        ExprKind::Closure { body, .. } => collect_trivia_expr(body, invs),
         ExprKind::StructLit { fields, base, .. } => {
             for f in fields {
-                collect_inv_true_expr(&f.value, out);
+                collect_trivia_expr(&f.value, invs);
             }
             if let Some(b) = base {
-                collect_inv_true_expr(b, out);
+                collect_trivia_expr(b, invs);
             }
         }
         ExprKind::Unary { expr, .. }
         | ExprKind::Cast { expr, .. }
         | ExprKind::Propagate(expr)
-        | ExprKind::Await(expr) => collect_inv_true_expr(expr, out),
+        | ExprKind::Await(expr) => collect_trivia_expr(expr, invs),
         ExprKind::Binary { lhs, rhs, .. } | ExprKind::Implies { lhs, rhs, .. } => {
-            collect_inv_true_expr(lhs, out);
-            collect_inv_true_expr(rhs, out);
+            collect_trivia_expr(lhs, invs);
+            collect_trivia_expr(rhs, invs);
         }
         ExprKind::TryElse { expr, handler, .. } => {
-            collect_inv_true_expr(expr, out);
-            collect_inv_true_block(handler, out);
+            collect_trivia_expr(expr, invs);
+            collect_trivia_block(handler, invs);
         }
         ExprKind::Call { callee, args } => {
-            collect_inv_true_expr(callee, out);
+            collect_trivia_expr(callee, invs);
             for a in args {
-                collect_inv_true_expr(a, out);
+                collect_trivia_expr(a, invs);
             }
         }
         ExprKind::MethodCall {
             recv, call_args, ..
         } => {
-            collect_inv_true_expr(recv, out);
+            collect_trivia_expr(recv, invs);
             for a in call_args {
-                collect_inv_true_expr(a, out);
+                collect_trivia_expr(a, invs);
             }
         }
         ExprKind::Field { recv, .. } | ExprKind::TupleIndex { recv, .. } => {
-            collect_inv_true_expr(recv, out)
+            collect_trivia_expr(recv, invs)
         }
         ExprKind::Index {
             recv,
@@ -596,34 +1131,26 @@ fn collect_inv_true_expr(expr: &Expr, out: &mut Vec<Span>) {
             range_end,
             ..
         } => {
-            collect_inv_true_expr(recv, out);
-            collect_inv_true_expr(index, out);
+            collect_trivia_expr(recv, invs);
+            collect_trivia_expr(index, invs);
             if let Some(Some(e)) = range_end {
-                collect_inv_true_expr(e, out);
+                collect_trivia_expr(e, invs);
             }
         }
-        ExprKind::Quantified { body, .. } => collect_inv_true_expr(body, out),
+        ExprKind::Quantified { body, .. } => collect_trivia_expr(body, invs),
         ExprKind::Builtin(b) => match b {
             Builtin::Alloc { args } | Builtin::TryAlloc { args } => {
                 for a in args {
-                    collect_inv_true_expr(a, out);
+                    collect_trivia_expr(a, invs);
                 }
             }
             Builtin::Send { value, within, .. } => {
-                collect_inv_true_expr(value, out);
+                collect_trivia_expr(value, invs);
                 if let Some(w) = within {
-                    collect_inv_true_expr(w, out);
+                    collect_trivia_expr(w, invs);
                 }
             }
         },
-    }
-}
-
-fn collect_inv(inv: Option<&Expr>, out: &mut Vec<Span>) {
-    if let Some(e) = inv {
-        if is_true(e) {
-            out.push(e.span);
-        }
     }
 }
 
@@ -1102,13 +1629,80 @@ mod tests {
     }
 
     #[test]
-    fn only_the_literal_true_is_dropped() {
-        // A conjunction that happens to start with `true` is a clause somebody
-        // wrote on purpose; so is every clause stronger than `true`.
+    fn trivial_parts_inside_a_kept_clause_are_dropped() {
+        // `true &&` changes nothing, so the kept clause loses it; the part
+        // that does change the meaning (`x <= 1000u64`) stays verbatim.
         let src = "pub fn at_least(x: u64) -> ret: u64\n  requires true && x <= 1000u64\n  ensures ret >= x\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n";
         let out = rewrite(src, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
+        assert_eq!(out.changes.len(), 1, "{:?}", out.changes);
+        assert_eq!(out.changes[0].kind, ChangeKind::Requires);
+        assert!(
+            out.text.contains("  requires x <= 1000u64\n"),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("true &&"), "{}", out.text);
+    }
+
+    #[test]
+    fn a_clause_trivially_true_without_being_literal_true_is_dropped() {
+        // Each of these is decided by syntax alone: an implication to `true`,
+        // a negation of `false`, a reflexive comparison, a vacuous `forall`.
+        let src = "pub fn f(x: u64) -> ret: u64\n  requires !false\n  ensures ret >= x -> true\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n\npub fn g(x: u64) -> u64\n  requires x <= x\n  requires forall(a: Nat) => true\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n";
+        let out = rewrite(src, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
+        assert_eq!(out.changes.len(), 4, "{:?}", out.changes);
+        assert!(!out.text.contains("!false"), "{}", out.text);
+        assert!(!out.text.contains("-> true"), "{}", out.text);
+        assert!(!out.text.contains("x <= x"), "{}", out.text);
+        assert!(!out.text.contains("forall(a: Nat) => true"), "{}", out.text);
+        assert!(
+            out.text.contains("pub fn f(x: u64) -> ret: u64\n  eff()"),
+            "{}",
+            out.text
+        );
+    }
+
+    #[test]
+    fn trivial_parts_inside_quantifiers_and_implications_are_dropped() {
+        let src = "pub fn f(x: u64) -> ret: u64\n  requires forall(a: Nat) => true && a <= 1000\n  ensures ret >= x -> false\n  eff() cost(time <= 1, work <= 1, mem = 0)\n{\n  x\n}\n";
+        let out = rewrite(src, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
+        assert_eq!(out.changes.len(), 2, "{:?}", out.changes);
+        assert!(
+            out.text.contains("requires forall(a: Nat) => a <= 1000\n"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("ensures !(ret >= x)\n"), "{}", out.text);
+    }
+
+    #[test]
+    fn a_trivial_assert_stays_because_it_is_body_not_contract() {
+        // Boundary (measured): `assert true;` lowers to a Core `assert` op,
+        // so dropping it changes the SSMF and the canonical hash — the two
+        // things this mode promises to preserve. Clauses and invariants are
+        // contract surface and trim freely; statements are body and stay.
+        let src = "pub fn f(x: u64) -> u64\n  eff() cost(time <= 9, work <= 9, mem = 0)\n{\n  assert true;\n  assert x <= x;\n  x\n}\n";
+        let out = rewrite(src, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
         assert!(out.changes.is_empty(), "{:?}", out.changes);
         assert_eq!(out.text, src);
+    }
+
+    #[test]
+    fn a_loop_inv_with_a_trivial_part_is_simplified() {
+        let src = "pub fn first(xs: &Arr[u64, 4]) -> u64\n  eff() cost(time <= 9, work <= 9, mem = 0)\n{\n  fold (lo = 0)\n    meas(4 - lo, HALF) inv(true && lo <= 4) init by lia\n  {\n    done xs[0];\n  }\n}\n";
+        let out = rewrite(src, CONTRACTS);
+        assert!(out.refused.is_none(), "{:?}", out.refused);
+        assert_eq!(out.changes.len(), 1, "{:?}", out.changes);
+        assert_eq!(out.changes[0].kind, ChangeKind::Inv);
+        assert!(
+            out.text.contains("inv(lo <= 4) init by lia"),
+            "{}",
+            out.text
+        );
     }
 
     #[test]
