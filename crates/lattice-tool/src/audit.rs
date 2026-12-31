@@ -36,8 +36,9 @@ pub const FORBIDDEN_FLAGS: &[&str] = &[
 /// exactly what `STATUS.md` must say out loud instead of claiming coverage.
 pub const NAMES_ONLY: &[&str] = &[
     "E2004", // EXHAUSTIVE — no exhaustiveness rule in `match` checking yet
+    "E3006", // LOCK_ORDER — raised only through the CLI obligation mapping (lattice-cli, which the scanner skips); the only library raise site was lattice-exec's sync module, deleted with the async model
+    "E8004", // LOCK — raised by lattice-cli's package commands, which the scanner skips
     "E3004", // SECRET_LEAK — labels exist, the flow check does not
-    "E3009", // CLEANUP — abortable futures do not exist yet
     "E4006", // SEPARATION — region split/merge not implemented
     "E4008", // COST_UNDERIVABLE — app cost synthesis not implemented
     "E7013", // TRAP_SITE — trap-site strict policy not implemented

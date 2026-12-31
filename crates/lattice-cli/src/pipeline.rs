@@ -658,7 +658,6 @@ fn error_code(code: &str) -> ErrorCode {
         "E3005" => Capability,
         "E3006" => LockOrder,
         "E3007" => Concurrency,
-        "E3009" => Cleanup,
         "E4001" => Contract,
         "E4003" => Assert,
         "E4004" => Bounds,

@@ -1743,7 +1743,7 @@ Four-digit codes by domain; subcodes (`/TAG`) refine without changing parent or 
 | `E8006` | FETCH | git missing (`/NO_GIT`), network/auth failure, unresolved ref, offline miss (`/OFFLINE_MISSING`) (§1.3.8) |
 
 #### 15.1.1 Precedence
-Manifest/lock stage precedes compilation for `check`/`build`/`run`/`test` (§1.3.12): manifest parse (`E1002`) → lock consistency (`E8004`/`E8005`) → import package resolution (`E1006`) — these are whole-run fatal and are not interleaved with compilation diagnostics. Thereafter collect-then-order (deterministic): `E1xxx (remaining) → E5xxx(bind preflight) → E2xxx (incl. E2008) → E3xxx → E4xxx → E6xxx → E7xxx → E5xxx(backend) → E8xxx`. Within a class, numeric order (`E3007`/`E3009` included). `E3005` is reported at the first use-site of the declared effect. `E5006` is never ordered with program diagnostics — it aborts with exit 2 (§15.2). `--first` only truncates display.
+Manifest/lock stage precedes compilation for `check`/`build`/`run`/`test` (§1.3.12): manifest parse (`E1002`) → lock consistency (`E8004`/`E8005`) → import package resolution (`E1006`) — these are whole-run fatal and are not interleaved with compilation diagnostics. Thereafter collect-then-order (deterministic): `E1xxx (remaining) → E5xxx(bind preflight) → E2xxx (incl. E2008) → E3xxx → E4xxx → E6xxx → E7xxx → E5xxx(backend) → E8xxx`. Within a class, numeric order. `E3005` is reported at the first use-site of the declared effect. `E5006` is never ordered with program diagnostics — it aborts with exit 2 (§15.2). `--first` only truncates display.
 
 ### 15.2 CLI (`lat`)
 
