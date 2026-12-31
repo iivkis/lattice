@@ -719,3 +719,113 @@ pub fn main(cap: &Cap[fs]) -> i64 eff(fs) cost(time <= 4000000, work <= 4000000,
         "the native leg wrote the second file"
     );
 }
+
+/// D-119 step 0 continued: the `std::rand` facade over `std::sys::rand`
+/// executes on both legs — two `fill`s of an 8-byte buffer, asserting
+/// only what entropy guarantees: the bytes are not all zero and two
+/// fills differ (each failure is a 2^-64-class event; the assertions
+/// are on the *shape* of the crossing, never on values). The trace
+/// replay is the determinism leg: the recorded bytes are written back,
+/// so the replayed program recomputes the same verdicts and answers
+/// identical without touching the kernel source.
+#[test]
+fn rand_facade_executes_over_sys() {
+    let Some(clang) = frontend() else { return };
+    let dir = scratch("rand-facade");
+    std::fs::write(
+        dir.join("lat.toml"),
+        "[package]\nname = \"randfacade\"\nedition = \"3.0.6\"\nkind = \"bin\"\nentry = \"src/main.lat\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("src/main.lat"), r#"use std::rand::RandErr;
+use std::rand::fill;
+
+pub fn main(cap: &Cap[rand]) -> i64 eff(rand) cost(time <= 4096, work <= 4096, mem <= 4096) {
+    let mut b: own ByteBuf[8] = ByteBuf::new();
+    let mut i: u64 = 0u64;
+    while i < 8u64 {
+        match b.try_push(0u8) { Ok(_) => {} Err(_) => {} }
+        i = i + 1u64;
+    }
+    let v = b.as_mut_bytes();
+    let mut ok1: bool = false;
+    match fill(v, cap) {
+        Ok(_) => { ok1 = true; }
+        Err(RandErr::Failed) => { ok1 = false; }
+    }
+    let s1 = b.as_bytes();
+    let w1: u8 = if s1.len() > 0u64 { s1[0u64] } else { 0u8 };
+    let w2: u8 = if s1.len() > 1u64 { s1[1u64] } else { 0u8 };
+    let w3: u8 = if s1.len() > 2u64 { s1[2u64] } else { 0u8 };
+    let w4: u8 = if s1.len() > 3u64 { s1[3u64] } else { 0u8 };
+    let w5: u8 = if s1.len() > 4u64 { s1[4u64] } else { 1u8 };
+    let w6: u8 = if s1.len() > 5u64 { s1[5u64] } else { 2u8 };
+    let w7: u8 = if s1.len() > 6u64 { s1[6u64] } else { 3u8 };
+    let w8: u8 = if s1.len() > 7u64 { s1[7u64] } else { 4u8 };
+    let v2 = b.as_mut_bytes();
+    let mut ok2: bool = false;
+    match fill(v2, cap) {
+        Ok(_) => { ok2 = true; }
+        Err(RandErr::Failed) => { ok2 = false; }
+    }
+    let s2 = b.as_bytes();
+    let x1: u8 = if s2.len() > 0u64 { s2[0u64] } else { 0u8 };
+    let x2: u8 = if s2.len() > 1u64 { s2[1u64] } else { 0u8 };
+    let x3: u8 = if s2.len() > 2u64 { s2[2u64] } else { 0u8 };
+    let x4: u8 = if s2.len() > 3u64 { s2[3u64] } else { 0u8 };
+    let x5: u8 = if s2.len() > 4u64 { s2[4u64] } else { 1u8 };
+    let x6: u8 = if s2.len() > 5u64 { s2[5u64] } else { 2u8 };
+    let x7: u8 = if s2.len() > 6u64 { s2[6u64] } else { 3u8 };
+    let x8: u8 = if s2.len() > 7u64 { s2[7u64] } else { 4u8 };
+    b.free();
+    let nonzero = w1 != 0u8 || w2 != 0u8 || w3 != 0u8 || w4 != 0u8 || w5 != 0u8 || w6 != 0u8 || w7 != 0u8 || w8 != 0u8;
+    let differs = w1 != x1 || w2 != x2 || w3 != x3 || w4 != x4 || w5 != x5 || w6 != x6 || w7 != x7 || w8 != x8;
+    if ok1 && ok2 && nonzero && differs { 42i64 } else { -1i64 }
+}"#).unwrap();
+    let manifest = dir.join("lat.toml");
+
+    let run = lat(
+        &dir,
+        &[
+            "run",
+            manifest.to_str().unwrap(),
+            "--trace",
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(run.code, 0, "run stderr: {}", run.stderr);
+    assert_eq!(run.stdout.trim(), "42", "VM leg");
+
+    let trace = std::fs::read_to_string(dir.join("trace.latr")).unwrap();
+    assert_eq!(trace.matches("b1|getrandom|").count(), 2, "trace:\n{trace}");
+
+    let replay = lat(
+        &dir,
+        &[
+            "replay",
+            manifest.to_str().unwrap(),
+            dir.join("trace.latr").to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(replay.code, 0, "replay stderr: {}", replay.stderr);
+    assert!(replay.stdout.contains("identical"), "{}", replay.stdout);
+
+    let exe = dir.join("randfacade_native");
+    let build = lat(
+        &dir,
+        &[
+            "build",
+            manifest.to_str().unwrap(),
+            "--target",
+            "llvm",
+            "-o",
+            exe.to_str().unwrap(),
+        ],
+        &clang,
+    );
+    assert_eq!(build.code, 0, "build stderr: {}", build.stderr);
+    let native = Command::new(&exe).output().unwrap();
+    assert_eq!(native.status.code(), Some(42), "native exit code");
+}

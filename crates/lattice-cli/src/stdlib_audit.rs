@@ -115,6 +115,8 @@ const EXAMPLE_BLOCKED: &[(&str, &str)] = &[
     ("std::fs::read", "D-119/D-105"),
     ("std::fs::write", "D-119/D-105"),
     ("std::fs::exists", "D-119/D-105"),
+    ("std::sys::rand::fill_bytes", "D-119/D-105"),
+    ("std::rand::fill", "D-119/D-105"),
 ];
 
 /// Every public function has an `#[example]` — the §12.4 half that makes

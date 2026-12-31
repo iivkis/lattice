@@ -1,0 +1,43 @@
+//! `std::rand` — the system random source facade (SPEC §12.2 *Crypto/
+//! metadata honesty*): `fill` over the sealed `getrandom` of
+//! `std::sys::rand`.
+//!
+//! The facade split of §12.2: this module declares no bind of its own.
+//! Every byte comes through `std::sys::rand::fill_bytes`, so when the
+//! `Cap[k]` elaboration lands (D-119) the sys side is substituted
+//! underneath this surface and nothing here moves — exactly the seam a
+//! provider (`std::sim::rand::Tape`, seeded and replayable) answers from
+//! the other side. What a program must not do is mistake the two: this
+//! facade is the kernel's entropy, nondeterministic by design, and a
+//! test that needs the same bytes twice seeds a `Tape` instead.
+//!
+//! One measured deviation from the SPEC schematic, forced by the same
+//! sys-layer limit as `std::fs`: `fill` answers `Result[(), RandErr]`
+//! rather than nothing, because a refused fill must be visible — a
+//! silently short or zero buffer in a fill whose whole job is
+//! unpredictability is a lie by omission. `RandErr` has the one variant
+//! `Failed` today: the errno kind is not crossed (see `std::fs`).
+
+/// Why a fill failed. One variant today — see the file header for the
+/// errno(kind) deviation this records honestly instead of hiding.
+pub enum RandErr { Failed }
+
+/// Fill `buf` with bytes from the kernel random source (SPEC §12.2
+/// `std::rand::fill(&mut [u8], &Cap[rand])`). On `Err` the buffer may
+/// hold bytes granted before the refusal; a caller that sees `Err`
+/// discards the buffer either way.
+///
+/// No `#[example]`: calling this function splices the sys bind block,
+/// and a bind boundary that has not passed the header preflight is
+/// refused under default-options analysis (E5003 — see `std::sys`).
+/// The executing form is regression-tested in
+/// `bind_execution::rand_facade_executes_over_sys`.
+pub fn fill(buf: &mut [u8], cap: &Cap[rand]) -> Result[(), RandErr]
+    eff(rand) cost(time <= 64 * (buf.len() + 1), work <= 64 * (buf.len() + 1), mem <= 64 * (buf.len() + 1))
+{
+    if std::sys::rand::fill_bytes(cap, buf) == 0i64 {
+        Ok(())
+    } else {
+        Err(RandErr::Failed)
+    }
+}

@@ -193,3 +193,52 @@ pub mod fs {
         fsync(fd)
     }
 }
+
+/// The system random source: kernel entropy from `getrandom(2)` through
+/// libc. This is the executable half the `std::rand` facade is built
+/// over, exactly as `clock` stands under `std::time` and `fs` under
+/// `std::fs`: one stateless syscall per fill, no descriptor to own, so
+/// unlike `fs` there is nothing here for a facade to wrap beyond the
+/// error shape. Determinism is the provider's business (`sim::rand::Tape`
+/// answers the same trait question from a seeded state); the sys side
+/// promises only that the bytes came from the kernel, and says so by
+/// refusing (`-1`) when the kernel does not answer.
+pub mod rand {
+    #[bind(lib = "c", header = "sys/random.h", cap = "rand")]
+    extern "C" {
+        fn getrandom(buf: &mut [u8], count: u64, flags: u32) -> i64;
+    }
+
+    /// Fill `buf` entirely from the kernel random source: `0` when every
+    /// byte was filled, `-1` when the source refused (an error, or a
+    /// zero-progress answer the loop will not spin on). A short fill is
+    /// looped over here, in the sealed module, so the facade sees one
+    /// crossing per call-site fill the kernel grants at once — on a
+    /// refusal partway the buffer holds the bytes granted before it and
+    /// the caller discards them by construction of the error path.
+    // No `#[example]` for the reason `clock::now_nanos` carries.
+    pub fn fill_bytes(cap: &Cap[rand], buf: &mut [u8]) -> i64
+        requires true
+        ensures true
+        eff(rand) cost(time <= 32 * (buf.len() + 1), work <= 32 * (buf.len() + 1), mem <= 32 * (buf.len() + 1))
+    {
+        let n: u64 = buf.len();
+        fold (off = 0u64) meas(n - off, LINEAR) inv(off <= n) init by lia {
+            if off < n {
+                let r = getrandom(&mut buf[off..], n - off, 0u32);
+                if r > 0i64 {
+                    let nxt = off + (r as u64);
+                    if nxt > off && nxt <= n {
+                        next off = nxt;
+                    } else {
+                        done -1i64;
+                    }
+                } else {
+                    done -1i64;
+                }
+            } else {
+                done 0i64;
+            }
+        }
+    }
+}
