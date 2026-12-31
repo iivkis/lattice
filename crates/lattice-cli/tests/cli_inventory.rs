@@ -116,7 +116,6 @@ const FLAGS: &[(&str, &str, Flag)] = &[
     ("mcp", "--stats", Flag::Present),
     ("replay", "--entry", Flag::Present),
     ("format", "--surface", Flag::Present),
-    ("format", "--ssmf", Flag::Present),
     ("view", "--human", Flag::Present),
     ("view", "--skel", Flag::Present),
     ("hash", "--domain", Flag::Present),
@@ -144,11 +143,11 @@ fn the_categories_are_a_partition() {
     assert_eq!((present, partial, absent), (3, 13, 0), "command partition");
     assert_eq!(present + partial + absent, cmds);
 
-    assert_eq!(FLAGS.len(), 34, "§15.2 mentions 34 command+flag pairs");
+    assert_eq!(FLAGS.len(), 33, "§15.2 mentions 33 command+flag pairs");
     let f_present = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Present).count();
     let f_stub = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Stub).count();
     let f_absent = FLAGS.iter().filter(|(_, _, f)| *f == Flag::Absent).count();
-    assert_eq!((f_present, f_stub, f_absent), (30, 0, 4), "flag partition");
+    assert_eq!((f_present, f_stub, f_absent), (29, 0, 4), "flag partition");
     assert_eq!(f_present + f_stub + f_absent, FLAGS.len());
 
     // Every flag's command is a command we know about.
@@ -194,6 +193,7 @@ fn flags_outside_the_command_whitelist_are_usage_errors() {
         vec!["run", p, "--allow-retracted"],
         vec!["check", p, "--lib"],
         vec!["view", p, "--ssmf"],
+        vec!["format", p, "--ssmf"],
         vec!["view", p, "--json"],
         vec!["verify-bundle", "--json", "/tmp/x.latb"],
         vec!["mod", "add", "x", "--caps", "sql"],
@@ -332,9 +332,9 @@ fn present_flags_reach_their_command() {
         "format --surface: {surface:?}"
     );
     assert_eq!(surface.stdout, default_surface.stdout);
-    let ssmf = lat(&["format", p, "--ssmf"]);
-    assert_eq!(ssmf.status.code(), Some(0), "format --ssmf: {ssmf:?}");
-    assert!(String::from_utf8_lossy(&ssmf.stdout).contains("fn y0 add"));
+    let core = lat(&["view", "--core", p]);
+    assert_eq!(core.status.code(), Some(0), "view --core: {core:?}");
+    assert!(String::from_utf8_lossy(&core.stdout).contains("fn y0 add"));
 
     let trace = file("entry.latr", "LATR\t3\t7\t0\n");
     let replay = lat(&["replay", p, trace.to_str().unwrap(), "--entry", "t_add"]);
@@ -388,6 +388,15 @@ fn a_retired_flag_refuses_and_names_its_replacement() {
     assert!(err.contains("E1002/RETIRED_FLAG"), "{err}");
     assert!(err.contains("[quality]"), "{err}");
     assert!(!out.exists(), "--fp-mode must not build anything");
+
+    // `--ssmf` was the 3.0.1 spelling of the Core view, kept on `format`
+    // after `view --core` became canonical. It is retired the same way:
+    // refused, and the refusal names the command that replaced it.
+    let o = lat(&["format", p.to_str().unwrap(), "--ssmf"]);
+    assert_eq!(o.status.code(), Some(2), "format --ssmf: {o:?}");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("E1002/RETIRED_FLAG"), "{err}");
+    assert!(err.contains("view --core"), "{err}");
 }
 
 /// `test --suite` selects explicit semantic assignments, never test positions.

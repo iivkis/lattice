@@ -85,7 +85,7 @@ lat check program.lat              # CEGSS one-liners, exit 1 on rejection
 lat check program.lat --json       # the §13 machine-readable contract
 lat run program.lat --entry main --arg 20 --arg 22
 lat test program.lat               # runs #[test] functions in the VM
-lat format program.lat --ssmf      # stable, unbounded SSA naming
+lat view program.lat --core        # stable, unbounded SSA naming
 lat stats program.lat --json       # developer helper (§13), outside the 16 commands
 lat mask program.lat --stats       # developer helper (§13)
 lat doc program.lat               # single-file Markdown; directory/std input is unsupported

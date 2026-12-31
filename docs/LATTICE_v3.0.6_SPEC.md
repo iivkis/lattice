@@ -710,7 +710,7 @@ Cost is `(time, work, mem)` in the PRAM sense — abstract steps/work and bytes 
 
 ## 5. Core SSMF (SSA Region Graph) and Operations
 
-Core is a list of functions; each function is a list of labelled **regions** (basic blocks with loop/par/chor structure). Values are SSA names `%v<n>`; state slots are named. This replaces 2.3.7's 64×16 sliced tensor encoding, whose ceilings rejected large functions for no semantic reason (Appendix A, F-10). The `--core` view renders regions as `y<k> | …` lines (the 3.0.1 `--ssmf` spelling is retained only on `format`, §15.2).
+Core is a list of functions; each function is a list of labelled **regions** (basic blocks with loop/par/chor structure). Values are SSA names `%v<n>`; state slots are named. This replaces 2.3.7's 64×16 sliced tensor encoding, whose ceilings rejected large functions for no semantic reason (Appendix A, F-10). The `--core` view renders regions as `y<k> | …` lines.
 
 ```
 CoreFn    ::= "corefn" HashLit IDENT "(" CoreParam* ")" "->" "(" CoreType* ")"   (* params/types: §4.1 types with modes *)
@@ -1195,7 +1195,7 @@ Removed as language-relevant: `lin:Heap`/`lin:Shim`/`lin:Task` (an `impl` cannot
 - `check --json` emits `{code, subcode, span{file,line,col,end_line,end_col}, message, goal, counterexample|null, residual|null, cert_ref|null}` (§15.1) in the precedence order of §15.1.1.
 - `--mask --stats` emits JSON: `{attributes[], tactics[], predicates[], opcode_families[], error_codes[], stdlib_modules[], policy_tables{…}, counts{…}}`. The spec's lists (Appendix D) are the *snapshot*; the generator is authoritative and `lat audit-repo` asserts snapshot ≡ generator at release.
 - Queries: `LIST_STDLIB` (the §12 tree with layers/availability), `LIST_TRAITS`, `GET_SIGNATURE <path>`, `GET_MASK`, `GET_EXAMPLE <path>` (a §14-style minimal program for a std item, generated from `#[example]` doc attributes in `std` sources).
-- `lat format --surface|--ssmf`, `lat view [--human|--skel|--core|--lir]` (mutually exclusive layers, §15.2; `--lir` prints typed erased calls for the §11.1 layer gate; `--core` is the SSMF view, `--ssmf` spelling retained only for `format`), `lat doc` preserve `#H` (formatting) resp. render contracts. `lat doc` output for `std` is generated from the sources and must match §12's signatures. `///` doc comments (§2.1) attach to the following item and are rendered; `#[example]` paths (§2.1 attribute set, R-28) are validated to exist by `lat audit-repo`.
+- `lat format --surface`, `lat view [--human|--skel|--core|--lir]` (mutually exclusive layers, §15.2; `--lir` prints typed erased calls for the §11.1 layer gate; `--core` is the SSMF view), `lat doc` preserve `#H` (formatting) resp. render contracts. `lat doc` output for `std` is generated from the sources and must match §12's signatures. `///` doc comments (§2.1) attach to the following item and are rendered; `#[example]` paths (§2.1 attribute set, R-28) are validated to exist by `lat audit-repo`.
 
 Implementations must not require an LLM (or human) to read prose to discover a signature: every `pub` item in `core`/`std` is discoverable via `GET_SIGNATURE`, and every diagnostic is JSON-complete.
 
@@ -1792,7 +1792,7 @@ lat replay <file.lat> <file.latr> [--entry n]
 lat conformance --op-matrix all [--fp-mode strict|fast] [--json]
 lat audit-repo [--std-dir std/] [--runtime-dir crates/lattice-runtime] [--json]
 lat doc <file|std/> -o <dir>
-lat format <file> [--surface|--ssmf]   |   lat view <file> [--human|--skel|--core|--lir]
+lat format <file> [--surface]   |   lat view <file> [--human|--skel|--core|--lir]
 lat hash <file> | lat hash --domain constants | lat hash --regression <prev>
 lat mcp [--mask <file|surface>] [--stats]     |     lat lsp
 lat --help [--json]   |   lat --version
@@ -1802,7 +1802,7 @@ lat --help [--json]   |   lat --version
 
 **`--json` whitelist and schemas.** `--json` is accepted only by `check`, `test`, `conformance`, `audit-repo`, `mod *`, and `--help`. Schemas: `check` (§13 diagnostic object); `test` (`{suite, passed, failed, failures:[{code,span,message}]}`); `conformance`/`audit-repo` (§13 stats objects); `mod` (§1.3.12 object); `--help` (the §15.2 inventory itself: commands with category, flags, and one-line summaries — generated from one table in `lattice-cli`, which is the single source both human help and this section's conformance test read). `lat run` never accepts `--json`; `--deterministic` is the run-mode selector (§12.6).
 
-**Flag semantics pinned in 3.0.2.** `check --triple T` selects the target facts/ABI tables for `#[cfg]` evaluation and bounds checking only — it is **cfg-by-triple, not cross-codegen** (the implementation's D-25-era naming is retained, its meaning is this sentence; cross-target code generation is `build --triple T`). `view` layers are mutually exclusive, default `--human`: `--human` (normalised surface), `--skel` (signatures/contracts skeleton), `--core` (typed Core SSMF, §5 — the `--ssmf` spelling is a deprecated alias accepted only by `format`), `--lir` (erased, typed LIR of §11.1 — signatures and typed calls, the middle layer the D-28 diagnosis needed). `build --target lbc` requests the `.latb` bundle target; `lbc` as a *value* is listed here once, as a flag value, never as a command.
+**Flag semantics pinned in 3.0.2.** `check --triple T` selects the target facts/ABI tables for `#[cfg]` evaluation and bounds checking only — it is **cfg-by-triple, not cross-codegen** (the implementation's D-25-era naming is retained, its meaning is this sentence; cross-target code generation is `build --triple T`). `view` layers are mutually exclusive, default `--human`: `--human` (normalised surface), `--skel` (signatures/contracts skeleton), `--core` (typed Core SSMF, §5), `--lir` (erased, typed LIR of §11.1 — signatures and typed calls, the middle layer the D-28 diagnosis needed). `build --target lbc` requests the `.latb` bundle target; `lbc` as a *value* is listed here once, as a flag value, never as a command.
 
 **Exit codes (all commands).** `0` success. `1` a `REJECT` diagnostic was emitted (E1xxx–E7xxx, `E8001`–`E8005`). `2` usage/internal failure: bad arguments (`E1002/CLI_FLAG`), or `E5006` compiler-invariant violation (always an implementation bug, §11.1 — never a relaxation path). `3` fetch/backend unavailable (`E8006`, `E5005`). Exception: when `lat run`/`lat test` actually executed the program, the exit code is the program's (`process::exit(n)` → `n`, normal completion `0`; failing tests → `1`); if the program never ran, the table above applies. Diagnostics in text mode go to stderr; stdout carries only the command's defined output (with `--json`, exactly one JSON object).
 

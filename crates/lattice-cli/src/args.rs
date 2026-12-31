@@ -51,16 +51,25 @@ const VALUE_FLAGS: &[&str] = &[
 /// A removed flag must explain itself (§15.2's surface is a contract): "unknown
 /// flag" alone would leave the author of a working build script guessing why a
 /// command that accepted `--fp-mode` yesterday now rejects it (D-84).
-const RETIRED_FLAGS: &[(&str, &str, &str)] = &[(
-    "build",
-    "fp-mode",
-    "the FP contract is manifest-declared: put `fp = \"strict\"` (default) or `fp = \"fast\"` in [quality] of lat.toml (§10, §11.3)",
-)];
+const RETIRED_FLAGS: &[(&str, &str, &str)] = &[
+    (
+        "build",
+        "fp-mode",
+        "the FP contract is manifest-declared: put `fp = \"strict\"` (default) or `fp = \"fast\"` in [quality] of lat.toml (§10, §11.3)",
+    ),
+    (
+        "format",
+        "ssmf",
+        "the SSMF (Core) view is `view --core` (§5)",
+    ),
+];
 
 /// Boolean flags known to the parser.
 const BOOL_FLAGS: &[&str] = &[
     "json",
     "first",
+    // Parseable so `format --ssmf` reaches the whitelist check and is
+    // retired by name (`RETIRED_FLAGS` below), not by a bare "unknown flag".
     "ssmf",
     "core",
     "human",
@@ -176,8 +185,8 @@ pub const COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         name: "format",
         category: "Tooling & IDE",
-        summary: "canonical surface/SSMF formatting",
-        flags: &["--surface", "--ssmf"],
+        summary: "canonical surface formatting",
+        flags: &["--surface"],
     },
     CommandSpec {
         name: "view",

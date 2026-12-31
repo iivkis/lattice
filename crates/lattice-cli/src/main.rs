@@ -2615,7 +2615,7 @@ fn cmd_view(args: &Args) -> Result<i32, CliError> {
     }
     if args.flag("lir") {
         // The middle layer, made observable: Core → LIR is where ghost erasure
-        // can drop a value the backend still needs (D-28). `format --ssmf` shows
+        // can drop a value the backend still needs (D-28). `view --core` shows
         // Core, `build` shows LLVM; without this there was no way to see the
         // layer in between except `LAT_DUMP_ERASE` on stderr (`docs/DEBUGGING.md`).
         let (lir, templates) = match erase_for_view(&a) {
@@ -2915,15 +2915,6 @@ fn checked_aliases(
 
 fn cmd_format(args: &Args) -> Result<i32, CliError> {
     let path = input(args)?.to_string();
-    if args.flag("ssmf") {
-        // §15.2: `--ssmf` is a `format` flag; it prints the SSMF (Core) view.
-        let a = load(args)?;
-        if a.failed() {
-            return Ok(report(&a, args.flag("json"), args.flag("first")));
-        }
-        print!("{}", ssmf_view(&a.core));
-        return Ok(OK);
-    }
     let src = std::fs::read_to_string(&path).map_err(|e| io_error(&path, "read", &e))?;
     // `--derived` / `--contracts` are the *semantic* modes (`docs/TYPES.md` §3
     // D/E): they write the parts the pipeline already knows into the source. The

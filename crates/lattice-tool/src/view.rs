@@ -1,4 +1,4 @@
-//! `lat view --ssmf` (§5): the projection that names regions `y0, y1, …` and
+//! `lat view --core` (§5): the projection that names regions `y0, y1, …` and
 //! values `x0, x1, …` without bound, so a view never leaks internal SSA ids.
 
 use lattice_ast::core::CoreProgram;
