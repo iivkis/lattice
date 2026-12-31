@@ -38,7 +38,7 @@ impl TimerWheel {
     }
 
     /// The next deadline, if any.
-    pub fn next_deadline(&self) -> Option<u64> {
+    fn next_deadline(&self) -> Option<u64> {
         self.timers.keys().next().map(|(d, _)| *d)
     }
 

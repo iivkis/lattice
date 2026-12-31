@@ -164,7 +164,7 @@ impl Container {
     }
 
     /// The bytes covered by the signature: header, claim and payload.
-    pub fn signed_region(&self) -> Vec<u8> {
+    fn signed_region(&self) -> Vec<u8> {
         let mut out = self.claim.encode().into_bytes();
         out.extend_from_slice(format!("payload {}\n", self.payload.len()).as_bytes());
         out.extend_from_slice(&self.payload);

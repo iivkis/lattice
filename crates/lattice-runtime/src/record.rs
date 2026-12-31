@@ -46,7 +46,7 @@ impl RecordKind {
             RecordKind::Alloc => "alloc",
         }
     }
-    pub fn from_tag(t: &str) -> Option<RecordKind> {
+    fn from_tag(t: &str) -> Option<RecordKind> {
         Some(match t {
             "bind" => RecordKind::Bind,
             "cap" => RecordKind::CapCheck,
@@ -107,14 +107,6 @@ impl TraceRecord {
     }
     pub fn with_worker(mut self, worker: u32) -> TraceRecord {
         self.worker = worker;
-        self
-    }
-    pub fn with_out_bufs(mut self, bufs: Vec<String>) -> TraceRecord {
-        self.out_bufs = bufs;
-        self
-    }
-    pub fn with_handle(mut self, id: u64) -> TraceRecord {
-        self.synthetic_handle_id = id;
         self
     }
 
@@ -189,11 +181,11 @@ mod tests {
 
     #[test]
     fn records_round_trip() {
-        let r = TraceRecord::new(7, RecordKind::Bind, "abcd")
+        let mut r = TraceRecord::new(7, RecordKind::Bind, "abcd")
             .with_cap("sql")
-            .with_ret(-1)
-            .with_out_bufs(vec!["h1".into(), "h2".into()])
-            .with_handle(42);
+            .with_ret(-1);
+        r.out_bufs = vec!["h1".into(), "h2".into()];
+        r.synthetic_handle_id = 42;
         let line = r.encode();
         assert_eq!(TraceRecord::decode(&line), Some(r));
     }

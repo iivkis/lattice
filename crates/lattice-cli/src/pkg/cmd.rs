@@ -140,7 +140,7 @@ fn write_all(files: &[(PathBuf, String)]) -> PkgResult<()> {
 }
 
 /// Replace the `[dependencies]` section with `deps`, keeping comments.
-pub fn set_dependencies(text: &str, deps: &[(String, String, Option<String>)]) -> String {
+fn set_dependencies(text: &str, deps: &[(String, String, Option<String>)]) -> String {
     let mut lines = Vec::new();
     let mut in_deps = false;
     let mut seen = false;
@@ -186,7 +186,7 @@ pub fn set_dependencies(text: &str, deps: &[(String, String, Option<String>)]) -
 /// Replace the `[replace]` section with `entries`, keeping unrelated text and
 /// comments. Only the normative inline-table spelling is written, so the
 /// manifest deterministically round-trips through `Manifest::parse`.
-pub fn set_replace(text: &str, entries: &[(String, String)]) -> String {
+fn set_replace(text: &str, entries: &[(String, String)]) -> String {
     let mut lines = Vec::new();
     let mut in_replace = false;
     let mut seen = false;
@@ -841,7 +841,7 @@ pub fn lat_files_of(dir: &Path) -> Vec<PathBuf> {
 
 /// String (path) imports of every root source file, in sorted order (§1.3.9).
 /// Content imports `"#<hash>"` are not module paths and are not collected.
-pub fn string_imports(files: &[PathBuf]) -> BTreeSet<String> {
+fn string_imports(files: &[PathBuf]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for f in files {
         let Ok(src) = std::fs::read_to_string(f) else {

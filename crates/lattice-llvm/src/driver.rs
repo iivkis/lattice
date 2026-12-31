@@ -35,7 +35,7 @@ pub enum BuildTarget {
 }
 
 impl BuildTarget {
-    pub fn needs_toolchain(self) -> bool {
+    fn needs_toolchain(self) -> bool {
         !matches!(self, BuildTarget::LlvmIr)
     }
     pub fn name(self) -> &'static str {

@@ -8,8 +8,7 @@
 //! callee's own canonical hash so mutual recursion needs no index convention.
 
 use crate::core::{
-    CallTarget, CoreFn, CoreInstr, CoreRegion, FnKind, LitVal, Op, Terminator, DOMAIN_CANON,
-    DOMAIN_WIRE,
+    CallTarget, CoreFn, CoreRegion, FnKind, LitVal, Op, Terminator, DOMAIN_CANON, DOMAIN_WIRE,
 };
 use crate::surface::{Mode, Type, TypeArg, TypeKind};
 use std::fmt;
@@ -560,25 +559,10 @@ pub fn canonical_fn(f: &CoreFn) -> Hash {
     e.finish_hash()
 }
 
-/// Canonical hash over an arbitrary instruction list (used by the tool layer for
-/// skeleton hashing, §8 `E7006`).
-pub fn skeleton_hash(instrs: &[CoreInstr]) -> Hash {
-    let mut e = Encoder::new();
-    e.tag(0x41);
-    for i in instrs {
-        e.str(i.op.family());
-        // Trap and non-trap instructions have different runtime semantics;
-        // do not collapse them in the skeleton used by policy checks.
-        e.bool(i.trap);
-        e.u32(i.operands.len() as u32);
-        e.u32(i.lits.len() as u32);
-    }
-    e.finish_hash()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::CoreInstr;
 
     #[test]
     fn sha256_known_vectors() {
@@ -646,14 +630,10 @@ mod tests {
     }
 
     #[test]
-    fn trap_markers_change_canonical_and_skeleton_hashes() {
+    fn trap_markers_change_the_canonical_hash() {
         assert_ne!(
             canonical_fn(&trap_function(false)),
             canonical_fn(&trap_function(true))
-        );
-        assert_ne!(
-            skeleton_hash(&[trap_instruction(false)]),
-            skeleton_hash(&[trap_instruction(true)])
         );
     }
 }

@@ -220,7 +220,7 @@ fn for_each_path(ty: &Type, f: &mut impl FnMut(&lattice_ast::surface::Path)) {
 /// Tokens in a canonical spelling. The count is lexical — the same tokens the
 /// reader's eye stops on — and the spelling is canonical, so two runs of the same
 /// program cannot disagree about it.
-pub fn token_count(text: &str) -> usize {
+fn token_count(text: &str) -> usize {
     let (tokens, _) = lattice_parser::lex(text);
     // The lexer always ends with `Eof` (`lexer.rs`); it is not a token of the
     // type, and counting it would let the budget drift by one for every type.

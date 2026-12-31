@@ -31,13 +31,13 @@ impl TomlValue {
             _ => None,
         }
     }
-    pub fn as_array(&self) -> Option<&[TomlValue]> {
+    fn as_array(&self) -> Option<&[TomlValue]> {
         match self {
             TomlValue::Array(a) => Some(a),
             _ => None,
         }
     }
-    pub fn as_table(&self) -> Option<&BTreeMap<String, TomlValue>> {
+    fn as_table(&self) -> Option<&BTreeMap<String, TomlValue>> {
         match self {
             TomlValue::Table(t) => Some(t),
             _ => None,
@@ -181,7 +181,7 @@ impl Toml {
         }
     }
 
-    pub fn bool_val(&self, section: &str, key: &str) -> Option<bool> {
+    fn bool_val(&self, section: &str, key: &str) -> Option<bool> {
         self.get(section, key).and_then(|v| v.as_bool())
     }
 

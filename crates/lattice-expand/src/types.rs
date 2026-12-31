@@ -1950,7 +1950,7 @@ pub fn named_type(name: &str, args: Vec<TypeArg>, span: lattice_ast::Span) -> Ty
 
 impl TypeTable {
     /// Environment consumed by the TCB's predicate derivation.
-    pub fn def_env(&self) -> TypeDefEnv {
+    fn def_env(&self) -> TypeDefEnv {
         let mut env = TypeDefEnv::default();
         // Keyed by qualified name first (D-119): predicate derivation looks a
         // type up by its rendered path (`inner::Mem`), so the environment must

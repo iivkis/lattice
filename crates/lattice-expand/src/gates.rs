@@ -93,7 +93,7 @@ impl Finding {
         }
     }
 
-    pub fn into_diagnostic(self) -> Diagnostic {
+    fn into_diagnostic(self) -> Diagnostic {
         Diagnostic::new(self.code, self.span, self.message).with_subcode(self.subcode)
     }
 }

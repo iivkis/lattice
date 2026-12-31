@@ -522,9 +522,6 @@ pub struct Region {
 /// A compiled region: executable bytes plus the label of its entry.
 pub struct Program {
     code: Executable,
-    /// `true` when the terminator always leaves or returns (no internal branch),
-    /// which the caller does not care about but the tests assert.
-    exits: bool,
     /// Value ids whose slot holds a raw lane because an edge *inside* the body
     /// stored it there: the target region's parameters. A slot normally holds a
     /// `Value`, which is what the interpreter reads; these slots hold the 64-bit
@@ -980,7 +977,7 @@ pub fn fingerprint(region: &Region) -> u64 {
 /// The fingerprint of a chain: the fingerprint of each region, mixed in order.
 /// A chain shares one key space with single regions, so a chain of one region
 /// has exactly the key that region had before chains existed.
-pub fn fingerprint_chain(regions: &[Region]) -> u64 {
+fn fingerprint_chain(regions: &[Region]) -> u64 {
     let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
     h ^= regions.len() as u64;
     for region in regions {
@@ -1361,12 +1358,6 @@ impl Program {
     /// Whether the region is empty, for the lint that pairs with `len`.
     pub fn is_empty(&self) -> bool {
         self.code.len == 0
-    }
-
-    /// Whether the region's terminator always leaves it (no self-edge), which is
-    /// what the caller uses to decide whether a return is final.
-    pub fn always_exits(&self) -> bool {
-        self.exits
     }
 }
 
@@ -2600,7 +2591,6 @@ impl Asm {
         let code = Executable::new(&self.code).ok()?;
         Some(Program {
             code,
-            exits: true,
             written_params: self.written_params,
         })
     }
@@ -3001,7 +2991,7 @@ mod sys {
             off: i64,
         ) -> *mut c_void;
         pub fn mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
-        pub fn munmap(addr: *mut c_void, len: usize) -> c_int;
+        pub(crate) fn munmap(addr: *mut c_void, len: usize) -> c_int;
     }
 }
 

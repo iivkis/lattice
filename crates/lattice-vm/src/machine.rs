@@ -198,7 +198,7 @@ impl Arena {
     }
 
     /// Bytes from `ptr` to the end of its block: the length a view has.
-    pub fn len_at(&self, ptr: u32) -> Result<usize, Trap> {
+    fn len_at(&self, ptr: u32) -> Result<usize, Trap> {
         let (start, b) = self.block_at(ptr)?;
         Ok(b.len - (ptr as usize - start as usize))
     }
@@ -1337,11 +1337,6 @@ impl<'p> Machine<'p> {
     /// The second executor's counters, when `LAT_JIT_STATS` asked for them.
     pub fn jit_stats(&self) -> Option<&JitStats> {
         self.jit_stats.as_ref()
-    }
-
-    /// Whether machine code is on for this machine (`LAT_JIT`, or `enable_jit`).
-    pub fn jit_on(&self) -> bool {
-        self.jit_on
     }
 
     /// Turn machine code on without an environment variable, and start counting.

@@ -103,7 +103,7 @@ pub fn segments(fmt: &str) -> Result<Vec<Segment>, String> {
 /// This is `segments(..)` counted: the parser needs the number at the literal,
 /// the lowering needs the pieces themselves, and both must agree on what a
 /// placeholder is.
-pub fn placeholder_count(fmt: &str) -> Result<usize, String> {
+fn placeholder_count(fmt: &str) -> Result<usize, String> {
     Ok(segments(fmt)?
         .into_iter()
         .filter(|segment| !matches!(segment, Segment::Text(_)))
@@ -143,7 +143,7 @@ pub fn call_parts(name: &str, tokens: &[TokenTree]) -> Option<(String, Vec<Vec<T
 
 /// Split the argument token trees at top-level commas. A trailing comma is
 /// allowed; an empty argument between commas is not.
-pub fn split_args(rest: &[TokenTree]) -> Result<Vec<Vec<TokenTree>>, Span> {
+fn split_args(rest: &[TokenTree]) -> Result<Vec<Vec<TokenTree>>, Span> {
     let mut args: Vec<Vec<TokenTree>> = vec![Vec::new()];
     for (index, tt) in rest.iter().enumerate() {
         let is_comma = matches!(

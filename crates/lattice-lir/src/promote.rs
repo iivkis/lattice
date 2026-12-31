@@ -40,7 +40,7 @@ impl FramePlan {
     /// array as `Arr[T, count]`; a heap allocation keeps `count` on `Alloc`.
     /// Dropping the count here used to allocate one element for `par_map` and
     /// for every other fixed-size array.
-    pub fn instr_count(self, ty: LirTy, count: u32) -> LirInstr {
+    fn instr_count(self, ty: LirTy, count: u32) -> LirInstr {
         match self {
             FramePlan::Stack => LirInstr::Alloca {
                 ty: LirTy::Arr {

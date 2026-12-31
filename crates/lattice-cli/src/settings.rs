@@ -38,7 +38,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    pub fn defaults_for(target: &Path) -> Settings {
+    fn defaults_for(target: &Path) -> Settings {
         Settings {
             manifest: Manifest::default_for(&default_name(target)),
             source: None,

@@ -135,21 +135,6 @@ impl DeriveSchema {
     pub fn operation(&self, operation: &str) -> String {
         format!("{operation}:{}", hex_encode(&self.encode()))
     }
-
-    pub fn parse_operation(text: &str) -> Result<(String, DeriveSchema), String> {
-        let (operation, hex) = text
-            .split_once(':')
-            .ok_or_else(|| "derive operation has no schema separator".to_string())?;
-        if operation.is_empty()
-            || !operation
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return Err("invalid derive operation name".into());
-        }
-        let bytes = hex_decode(hex)?;
-        Ok((operation.to_string(), Self::decode(&bytes)?))
-    }
 }
 
 fn validate_refs(ty: &DeriveType, count: usize) -> Result<(), String> {
@@ -429,7 +414,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_round_trip_and_bounds_are_checked() {
+    fn schema_operation_prefix_and_bounds_are_checked() {
         let schema = DeriveSchema::new(
             vec![
                 DeriveType::Int {
@@ -449,9 +434,6 @@ mod tests {
             1,
         );
         let encoded = schema.operation("debug");
-        let (op, decoded) = DeriveSchema::parse_operation(&encoded).unwrap();
-        assert_eq!(op, "debug");
-        assert_eq!(decoded, schema);
-        assert!(DeriveSchema::parse_operation("debug:00").is_err());
+        assert!(encoded.starts_with("debug:"), "{encoded}");
     }
 }

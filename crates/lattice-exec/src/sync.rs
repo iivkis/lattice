@@ -172,11 +172,6 @@ impl<T> Sender<T> {
 }
 
 impl<T> Receiver<T> {
-    /// Non-blocking receive: `None` when empty or closed.
-    pub fn try_recv(&self) -> Option<T> {
-        let mut state = self.shared.lock().expect("channel lock");
-        state.queue.pop_front()
-    }
     pub fn len(&self) -> usize {
         self.shared.lock().expect("channel lock").queue.len()
     }
@@ -190,6 +185,12 @@ impl<T> Receiver<T> {
     pub fn drain(&self) -> Vec<T> {
         let mut state = self.shared.lock().expect("channel lock");
         state.queue.drain(..).collect()
+    }
+    /// Non-blocking receive: `None` when empty or closed.
+    #[cfg(test)]
+    fn try_recv(&self) -> Option<T> {
+        let mut state = self.shared.lock().expect("channel lock");
+        state.queue.pop_front()
     }
 }
 

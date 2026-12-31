@@ -148,16 +148,6 @@ impl Single {
         self.drive(None)
     }
 
-    /// Run with a hard bound on polls, for tests that must not hang.
-    ///
-    /// The bound applies to this invocation, including jobs requeued by
-    /// `Pending`. If work remains when the bound is reached, the jobs stay in
-    /// the queue and `TaskError::Budget` is returned; a completed queue returns
-    /// the report even when it finished on the final permitted poll.
-    pub fn run_bounded(&mut self, max_polls: usize) -> Result<RunReport, TaskError> {
-        self.drive(Some(max_polls))
-    }
-
     fn drive(&mut self, max_polls: Option<usize>) -> Result<RunReport, TaskError> {
         let mut polls = 0usize;
         let mut steps = 0u64;
@@ -222,6 +212,10 @@ impl Single {
 
     pub fn report(&self) -> &RunReport {
         &self.report
+    }
+    #[cfg(test)]
+    fn run_bounded(&mut self, max_polls: usize) -> Result<RunReport, TaskError> {
+        self.drive(Some(max_polls))
     }
 }
 

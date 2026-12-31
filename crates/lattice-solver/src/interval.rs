@@ -274,14 +274,6 @@ fn missing(name: &str) -> Reject {
     )
 }
 
-/// Shorthand used by expansion when it only knows a variable's domain.
-pub fn single_obligation(var: &str) -> BitObligation {
-    BitObligation {
-        var: var.to_string(),
-        domain: BitDomain::Range,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -311,7 +303,10 @@ mod tests {
             )
             .with_conclusion(LinExpr::var("m").sub(&LinExpr::constant(255)));
         let obs = vec![
-            single_obligation("x"),
+            BitObligation {
+                var: "x".into(),
+                domain: BitDomain::Range,
+            },
             BitObligation {
                 var: "m".into(),
                 domain: BitDomain::AndMask {

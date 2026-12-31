@@ -15,13 +15,14 @@ impl VirtualClock {
     pub fn now_ns(&self) -> u64 {
         self.now_ns
     }
-    pub fn advance_to(&mut self, t: u64) {
+    pub fn advance_by(&mut self, d: u64) {
+        self.now_ns = self.now_ns.saturating_add(d);
+    }
+    #[cfg(test)]
+    fn advance_to(&mut self, t: u64) {
         if t > self.now_ns {
             self.now_ns = t;
         }
-    }
-    pub fn advance_by(&mut self, d: u64) {
-        self.now_ns = self.now_ns.saturating_add(d);
     }
 }
 
@@ -31,8 +32,8 @@ impl VirtualClock {
 pub struct Clock16;
 
 impl Clock16 {
-    /// Milliseconds since the Unix epoch, or 0 when the platform cannot say.
-    pub fn now_millis() -> u64 {
+    #[cfg(test)]
+    fn now_millis() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)

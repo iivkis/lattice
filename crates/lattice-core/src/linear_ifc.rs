@@ -231,9 +231,9 @@ impl Residual {
         }
         format!("{{{}}}", parts.join(", "))
     }
-
     /// `par` lanes must have disjoint footprints (§4.6.5, `E3003/PAR_ALIAS`).
-    pub fn disjoint_with(&self, other: &Residual) -> Result<(), LinearError> {
+    #[cfg(test)]
+    fn disjoint_with(&self, other: &Residual) -> Result<(), LinearError> {
         for (name, state) in &self.bindings {
             if *state == BindState::Live && other.live(name) {
                 return Err(LinearError::new(format!(

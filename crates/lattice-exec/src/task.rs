@@ -13,9 +13,6 @@ pub enum ExecutorMode {
 }
 
 impl ExecutorMode {
-    pub fn is_replayable(self) -> bool {
-        matches!(self, ExecutorMode::Deterministic)
-    }
     pub fn workers(self) -> usize {
         match self {
             ExecutorMode::Single | ExecutorMode::Deterministic => 1,
@@ -28,6 +25,10 @@ impl ExecutorMode {
             ExecutorMode::Deterministic => "deterministic",
             ExecutorMode::Multi => "multi",
         }
+    }
+    #[cfg(test)]
+    fn is_replayable(self) -> bool {
+        matches!(self, ExecutorMode::Deterministic)
     }
 }
 

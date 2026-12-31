@@ -8,6 +8,18 @@
 use lattice_ast::diag::{Diagnostic, ErrorCode};
 use lattice_ast::surface::{Item, ItemKind, Path, UseDecl, Vis};
 use lattice_ast::Span;
+/// The visibility certificate for a use of `entry` from `use_site`.
+#[cfg(test)]
+fn visibility_cert(entry: &ItemEntry, use_site: &[String]) -> VisibilityCert {
+    VisibilityCert {
+        module: entry.module.clone(),
+        item: entry.name.clone(),
+        visibility: entry.vis_kind(),
+        use_site: use_site.to_vec(),
+    }
+}
+
+#[cfg(test)]
 use lattice_core::{VisKind, VisibilityCert};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,7 +43,7 @@ pub enum ItemClass {
 }
 
 impl ItemClass {
-    pub fn is_type_like(self) -> bool {
+    fn is_type_like(self) -> bool {
         matches!(
             self,
             ItemClass::Struct | ItemClass::Enum | ItemClass::Opaque | ItemClass::TypeAlias
@@ -58,7 +70,8 @@ impl ItemEntry {
             format!("{}::{}", self.module.join("::"), self.name)
         }
     }
-    pub fn vis_kind(&self) -> VisKind {
+    #[cfg(test)]
+    fn vis_kind(&self) -> VisKind {
         match self.vis {
             Vis::Pub => VisKind::Pub,
             Vis::PubCrate => VisKind::PubCrate,
@@ -404,16 +417,6 @@ fn use_entry(module: &[String], u: &UseDecl) -> UseEntry {
             .map(|e| e.caps.iter().map(|c| c.name.clone()).collect())
             .unwrap_or_default(),
         span: u.span,
-    }
-}
-
-/// The visibility certificate for a use of `entry` from `use_site`.
-pub fn visibility_cert(entry: &ItemEntry, use_site: &[String]) -> VisibilityCert {
-    VisibilityCert {
-        module: entry.module.clone(),
-        item: entry.name.clone(),
-        visibility: entry.vis_kind(),
-        use_site: use_site.to_vec(),
     }
 }
 

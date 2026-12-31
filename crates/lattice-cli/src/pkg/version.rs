@@ -148,7 +148,7 @@ pub fn pseudo_prefix(version: &str) -> Option<String> {
 }
 
 /// `yyyymmddhhmmss` for a Unix timestamp, in UTC (civil-from-days).
-pub fn utc_stamp(secs: i64) -> String {
+fn utc_stamp(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let z = days + 719_468;

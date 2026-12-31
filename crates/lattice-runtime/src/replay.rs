@@ -53,12 +53,6 @@ impl TraceError {
         };
         Diagnostic::new(code, lattice_ast::Span::dummy(), msg).with_subcode("LATR")
     }
-
-    /// `E8003` is a *warning-level* outcome: the trace verifies, it just cannot
-    /// support a determinism claim.
-    pub fn is_fatal(&self) -> bool {
-        !matches!(self, TraceError::TooOld(_))
-    }
 }
 
 /// A parsed trace.
@@ -194,7 +188,6 @@ mod tests {
         let d = TraceError::TooOld(2).diagnostic();
         assert_eq!(d.code, ErrorCode::LatrTooOld);
         assert_eq!(d.code.code(), "E8003");
-        assert!(!TraceError::TooOld(2).is_fatal());
     }
 
     #[test]

@@ -76,14 +76,6 @@ pub fn constants_table() -> Vec<(&'static str, String)> {
     ]
 }
 
-pub fn constants_doc() -> String {
-    let mut out = String::new();
-    for (k, v) in constants_table() {
-        out.push_str(&format!("{k} = {v}\n"));
-    }
-    out
-}
-
 /// One audit result.
 #[derive(Clone, Debug)]
 pub struct Check {
@@ -256,7 +248,7 @@ fn json_object_refs(pairs: Vec<(String, Json)>) -> Json {
 ///
 /// Tests are excluded because they are evidence, not TCB: counting them would
 /// let a crate buy budget by writing more assertions.
-pub fn loc_of(path: &Path) -> usize {
+fn loc_of(path: &Path) -> usize {
     let Ok(text) = std::fs::read_to_string(path) else {
         return 0;
     };
@@ -284,7 +276,7 @@ pub fn loc_of(path: &Path) -> usize {
 }
 
 /// LoC of every `.rs` file under `<root>/crates/<crate>/src`.
-pub fn crate_loc(root: &Path, krate: &str) -> usize {
+fn crate_loc(root: &Path, krate: &str) -> usize {
     let mut total = 0usize;
     let mut stack = vec![root.join("crates").join(krate).join("src")];
     while let Some(dir) = stack.pop() {
@@ -868,7 +860,12 @@ mod tests {
             "crates/lattice-parser/Cargo.toml",
             "[package]\nname = \"lattice-parser\"\n\n[dependencies]\nlattice-ast.workspace = true\n",
         );
-        t.write("docs/constants.md", &constants_doc());
+        let constants_doc: String = constants_table()
+            .iter()
+            .map(|(name, value)| format!("{name} = {value}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        t.write("docs/constants.md", &constants_doc);
         for i in 0..10 {
             t.write(&format!("corpus/min/{i:02}.lat"), "fn f() {}\n");
         }

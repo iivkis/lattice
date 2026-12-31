@@ -38,8 +38,8 @@ impl SplitMix64 {
         }
         ((self.next_u64() as u128 * n as u128) >> 64) as u64
     }
-    /// The replay-side check: the same seed replays the same draws.
-    pub fn replay_check(&mut self, expected: &[u64]) -> bool {
+    #[cfg(test)]
+    fn replay_check(&mut self, expected: &[u64]) -> bool {
         expected.iter().all(|e| self.next_u64() == *e)
     }
 }

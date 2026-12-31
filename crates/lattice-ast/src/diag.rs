@@ -459,7 +459,7 @@ fn json_str(s: &str) -> String {
     out
 }
 
-pub fn opt_json_str(s: Option<&str>) -> String {
+fn opt_json_str(s: Option<&str>) -> String {
     match s {
         Some(s) => json_str(s),
         None => "null".to_string(),

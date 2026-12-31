@@ -28,7 +28,7 @@ impl Env {
     }
 
     /// The single node an expression lives at, or `E6001` when it mixes nodes.
-    pub fn location_of(&mut self, e: &ChorExpr) -> Option<String> {
+    fn location_of(&mut self, e: &ChorExpr) -> Option<String> {
         match e {
             // A literal is location-free; it is materialised where it is used.
             ChorExpr::Lit(_) => None,

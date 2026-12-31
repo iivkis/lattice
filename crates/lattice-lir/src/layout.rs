@@ -91,15 +91,6 @@ pub struct LayoutEnv {
 }
 
 impl LayoutEnv {
-    pub fn add_struct(&mut self, name: impl Into<String>, repr: Repr, fields: Vec<Type>) {
-        let name = name.into();
-        self.field_names.insert(
-            name.clone(),
-            (0..fields.len()).map(|i| format!("f{i}")).collect(),
-        );
-        self.structs.insert(name, (repr, fields));
-    }
-
     /// Add a declaration while retaining its source-level C member names.
     pub fn add_named_struct(
         &mut self,
@@ -202,32 +193,6 @@ impl LayoutEnv {
             _ => None,
         }
     }
-
-    /// `_Static_assert` lines for every `repr(C)` struct in the environment.
-    pub fn static_asserts(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for (name, (repr, _)) in &self.structs {
-            // A qualified key cannot be spelled as a C identifier here; the
-            // layout still serves erasure and execution (D-119).
-            if *repr != Repr::C || name.contains("::") {
-                continue;
-            }
-            if let Some(l) = self.layout(&{
-                let id = lattice_ast::surface::Ident::new(name.clone(), lattice_ast::Span::dummy());
-                lattice_ast::surface::Type::path(lattice_ast::surface::Path::single(id))
-            }) {
-                out.push(format!(
-                    "_Static_assert(sizeof({name}) == {0}, \"lat: {name} layout\");",
-                    l.size
-                ));
-                out.push(format!(
-                    "_Static_assert(_Alignof({name}) == {0}, \"lat: {name} alignment\");",
-                    l.align
-                ));
-            }
-        }
-        out
-    }
 }
 
 /// A `const` expression as a `u32` array length, when it literally is one.
@@ -254,18 +219,32 @@ mod tests {
 
     fn env() -> LayoutEnv {
         let mut e = LayoutEnv::default();
-        e.add_struct(
+        e.add_named_struct(
             "UartTxResult",
             Repr::C,
-            vec![parse_type("u32"), parse_type("u8")],
+            vec![
+                ("f0".into(), parse_type("u32")),
+                ("f1".into(), parse_type("u8")),
+            ],
         );
-        e.add_struct("Pair", Repr::C, vec![parse_type("u8"), parse_type("u32")]);
-        e.add_struct(
+        e.add_named_struct(
+            "Pair",
+            Repr::C,
+            vec![
+                ("f0".into(), parse_type("u8")),
+                ("f1".into(), parse_type("u32")),
+            ],
+        );
+        e.add_named_struct(
             "Triple",
             Repr::C,
-            vec![parse_type("u8"), parse_type("u32"), parse_type("u8")],
+            vec![
+                ("f0".into(), parse_type("u8")),
+                ("f1".into(), parse_type("u32")),
+                ("f2".into(), parse_type("u8")),
+            ],
         );
-        e.add_struct("Opaque", Repr::None, vec![parse_type("u64")]);
+        e.add_named_struct("Opaque", Repr::None, vec![("f0".into(), parse_type("u64"))]);
         e
     }
 
@@ -289,16 +268,6 @@ mod tests {
         assert!(e.layout(&parse_type("Cap[sql]")).is_none());
         assert!(e.layout(&parse_type("Fin[8]")).is_none());
         assert!(e.layout(&parse_type("Opaque")).is_none());
-    }
-
-    #[test]
-    fn static_asserts_are_generated_for_repr_c_only() {
-        let e = env();
-        let lines = e.static_asserts();
-        assert!(lines
-            .iter()
-            .any(|l| l.contains("sizeof(UartTxResult) == 8")));
-        assert!(!lines.iter().any(|l| l.contains("Opaque")));
     }
 
     #[test]

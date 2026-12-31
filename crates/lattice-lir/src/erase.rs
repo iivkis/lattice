@@ -74,7 +74,7 @@ pub struct EraseReport {
 }
 
 /// Is this type gone after erasure? (§11.1)
-pub fn is_erased_type(ty: &Type) -> bool {
+fn is_erased_type(ty: &Type) -> bool {
     match &ty.kind {
         TypeKind::Unit | TypeKind::Never => true,
         TypeKind::Path { path, .. } => {
@@ -355,7 +355,7 @@ fn struct_lir_ty(name: &str, ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
 }
 
 /// The LIR type of a Core type, or `None` when it is erased.
-pub fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
+fn lir_ty(ty: &Type, env: &LayoutEnv) -> Option<LirTy> {
     if is_erased_type(ty) {
         return None;
     }
@@ -516,7 +516,7 @@ fn tuple_name(arity: usize) -> String {
 
 /// The `Secret` wrapper is transparent in LIR but its temporaries must be
 /// zeroised, so erasure tracks them by value.
-pub fn is_secret(ty: &Type) -> bool {
+fn is_secret(ty: &Type) -> bool {
     match &ty.kind {
         TypeKind::Path { path, .. } => path
             .segments

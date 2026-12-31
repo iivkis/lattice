@@ -893,7 +893,7 @@ fn div_rewrite_with_sign(
 
 /// `lin_of` with the division rewrite above; returns the linear form and the
 /// facts that must be assumed alongside it.
-pub fn lin_div(e: &Expr) -> Option<(LinExpr, Vec<LinExpr>)> {
+fn lin_div(e: &Expr) -> Option<(LinExpr, Vec<LinExpr>)> {
     let mut ax = Vec::new();
     let rewritten = div_rewrite(e, &mut ax)?;
     Some((lin_of(&rewritten)?, ax))
@@ -1285,7 +1285,7 @@ fn slice_view_length(e: &Expr) -> Option<LinExpr> {
     hi.checked_sub(&lo)
 }
 
-pub fn lin_of(e: &Expr) -> Option<LinExpr> {
+fn lin_of(e: &Expr) -> Option<LinExpr> {
     match &e.kind {
         ExprKind::Lit(Lit::Int { value, .. }) => Some(LinExpr::constant(*value)),
         ExprKind::Path { path, args } => {
@@ -2711,7 +2711,7 @@ fn proof_tactic(p: Option<&lattice_ast::surface::Proof>) -> String {
     }
 }
 
-pub fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
+fn constraints_of(e: &Expr, positive: bool) -> Option<Vec<LinExpr>> {
     if let ExprKind::Block(block) = &e.kind {
         if block.stmts.is_empty() {
             if let Some(tail) = block.tail.as_deref() {
@@ -2960,7 +2960,7 @@ pub fn method_symbol(owner: &str, name: &str, arg: Option<&str>) -> String {
     }
 }
 
-pub fn ghost_name(name: &str) -> String {
+fn ghost_name(name: &str) -> String {
     name.to_string()
 }
 

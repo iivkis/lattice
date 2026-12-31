@@ -477,7 +477,7 @@ const H512: [u64; 8] = [
 ];
 
 /// SHA-512 of a byte string.
-pub fn sha512(data: &[u8]) -> [u8; 64] {
+fn sha512(data: &[u8]) -> [u8; 64] {
     let mut h = H512;
     let mut msg = data.to_vec();
     let bit_len = (data.len() as u128) * 8;
